@@ -191,10 +191,7 @@ pub enum BrowserTokenError {
     /// or vice-versa. A refresh token must never authenticate a session
     /// directly — it only mints access tokens.
     #[error("wrong token type: expected {}, got {got:?}", expected.as_str())]
-    WrongType {
-        expected: TokenType,
-        got: String,
-    },
+    WrongType { expected: TokenType, got: String },
     /// `exp` is at or before now.
     #[error("token expired")]
     Expired,
@@ -674,7 +671,10 @@ impl BrowserTokenAuthority {
 }
 
 fn owner_for_identity(identity: &BrowserIdentity) -> String {
-    owner_key(&UserId::from_parts(identity.tenant.as_deref(), &identity.username))
+    owner_key(&UserId::from_parts(
+        identity.tenant.as_deref(),
+        &identity.username,
+    ))
 }
 
 /// Extract a named cookie's value from a raw `Cookie:` request header.
@@ -705,26 +705,40 @@ mod tests {
     }
 
     fn identity() -> BrowserIdentity {
-        BrowserIdentity { username: "alice".into(), tenant: Some("acme".into()), role: Role::Write }
+        BrowserIdentity {
+            username: "alice".into(),
+            tenant: Some("acme".into()),
+            role: Role::Write,
+        }
     }
 
     #[test]
     fn rejects_short_secret() {
-        assert!(BrowserTokenAuthority::new(BrowserTokenConfig::new(b"too-short".to_vec())).is_err());
+        assert!(
+            BrowserTokenAuthority::new(BrowserTokenConfig::new(b"too-short".to_vec())).is_err()
+        );
     }
 
     #[test]
     fn issue_then_validate_access_roundtrip() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        assert_eq!(auth.validate_access(&tokens.access_token, NOW + 60).unwrap(), identity());
+        assert_eq!(
+            auth.validate_access(&tokens.access_token, NOW + 60)
+                .unwrap(),
+            identity()
+        );
         assert_eq!(tokens.access_expires_in, 15 * 60);
     }
 
     #[test]
     fn platform_scoped_identity_has_no_tenant() {
         let auth = authority();
-        let id = BrowserIdentity { username: "root".into(), tenant: None, role: Role::Admin };
+        let id = BrowserIdentity {
+            username: "root".into(),
+            tenant: None,
+            role: Role::Admin,
+        };
         let tokens = auth.issue(&id, NOW).unwrap();
         let got = auth.validate_access(&tokens.access_token, NOW + 1).unwrap();
         assert_eq!((got.tenant, got.role), (None, Role::Admin));
@@ -735,7 +749,11 @@ mod tests {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
         // 15-minute TTL; ask at now + 16 minutes.
-        assert_eq!(auth.validate_access(&tokens.access_token, NOW + 16 * 60).unwrap_err(), BrowserTokenError::Expired);
+        assert_eq!(
+            auth.validate_access(&tokens.access_token, NOW + 16 * 60)
+                .unwrap_err(),
+            BrowserTokenError::Expired
+        );
     }
 
     #[test]
@@ -743,49 +761,83 @@ mod tests {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
         // nbf = NOW; validate at NOW - 10.
-        assert_eq!(auth.validate_access(&tokens.access_token, NOW - 10).unwrap_err(), BrowserTokenError::NotYetValid);
+        assert_eq!(
+            auth.validate_access(&tokens.access_token, NOW - 10)
+                .unwrap_err(),
+            BrowserTokenError::NotYetValid
+        );
     }
 
     #[test]
     fn refresh_token_cannot_authenticate_a_session() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        assert!(matches!(auth.validate_access(&tokens.refresh_token, NOW + 60).unwrap_err(), BrowserTokenError::WrongType { .. }));
+        assert!(matches!(
+            auth.validate_access(&tokens.refresh_token, NOW + 60)
+                .unwrap_err(),
+            BrowserTokenError::WrongType { .. }
+        ));
     }
 
     #[test]
     fn access_token_cannot_be_used_at_refresh_endpoint() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        assert!(matches!(auth.validate_refresh(&tokens.access_token, NOW + 60).unwrap_err(), BrowserTokenError::WrongType { .. }));
+        assert!(matches!(
+            auth.validate_refresh(&tokens.access_token, NOW + 60)
+                .unwrap_err(),
+            BrowserTokenError::WrongType { .. }
+        ));
     }
 
     #[test]
     fn refresh_validates_and_mints_new_access() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        let new_access = auth.issue_access(&tokens.refresh_token, NOW + 10 * 60).unwrap();
-        assert_eq!(auth.validate_access(&new_access, NOW + 20 * 60).unwrap(), identity());
+        let new_access = auth
+            .issue_access(&tokens.refresh_token, NOW + 10 * 60)
+            .unwrap();
+        assert_eq!(
+            auth.validate_access(&new_access, NOW + 20 * 60).unwrap(),
+            identity()
+        );
     }
 
     #[test]
     fn token_signed_by_a_different_secret_is_rejected() {
         let other = authority_with(|c| c.secret = b"FEDCBA9876543210FEDCBA9876543210".to_vec());
         let tokens = other.issue(&identity(), NOW).unwrap();
-        assert!(matches!(authority().validate_access(&tokens.access_token, NOW + 60).unwrap_err(), BrowserTokenError::Decode(_)));
+        assert!(matches!(
+            authority()
+                .validate_access(&tokens.access_token, NOW + 60)
+                .unwrap_err(),
+            BrowserTokenError::Decode(_)
+        ));
     }
 
     #[test]
     fn wrong_audience_rejected() {
         let other = authority_with(|c| c.audience = "someone-else".into());
         let tokens = other.issue(&identity(), NOW).unwrap();
-        assert!(matches!(authority().validate_access(&tokens.access_token, NOW + 60).unwrap_err(), BrowserTokenError::Decode(_)));
+        assert!(matches!(
+            authority()
+                .validate_access(&tokens.access_token, NOW + 60)
+                .unwrap_err(),
+            BrowserTokenError::Decode(_)
+        ));
     }
 
     #[test]
     fn refresh_cookie_carries_security_attributes() {
         let cookie = authority().refresh_cookie("the.jwt.value");
-        for attr in ["reddb_refresh=the.jwt.value", "HttpOnly", "Secure", "SameSite=Strict", "Path=/auth/browser", "Max-Age=2592000"] {
+        for attr in [
+            "reddb_refresh=the.jwt.value",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Strict",
+            "Path=/auth/browser",
+            "Max-Age=2592000",
+        ] {
             assert!(cookie.contains(attr), "missing {attr} in {cookie}");
         }
     }
@@ -817,6 +869,9 @@ mod tests {
 
     #[test]
     fn cookie_value_handles_single_cookie() {
-        assert_eq!(cookie_value("reddb_refresh=solo", "reddb_refresh"), Some("solo"));
+        assert_eq!(
+            cookie_value("reddb_refresh=solo", "reddb_refresh"),
+            Some("solo")
+        );
     }
 }

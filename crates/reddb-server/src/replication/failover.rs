@@ -191,8 +191,10 @@ pub enum FailoverError {
     /// the frozen frontier before the deadline. Writes have been resumed
     /// on the old primary; no acknowledged write was lost. Use
     /// [`FailoverMode::Force`] to hand over anyway.
-    #[error("coordinated failover aborted: target reached LSN {reached_lsn} of {frontier_lsn} \
-                 after {waited:?}; writes resumed on the old primary, no write lost")]
+    #[error(
+        "coordinated failover aborted: target reached LSN {reached_lsn} of {frontier_lsn} \
+                 after {waited:?}; writes resumed on the old primary, no write lost"
+    )]
     CatchUpTimedOut {
         frontier_lsn: u64,
         reached_lsn: u64,
@@ -393,43 +395,97 @@ mod tests {
     #[test]
     fn fast_path_and_coordinated_catchup_handover_zero_rpo() {
         let mut tx = FakeTransport::new(100, &[]);
-        let req = request(FailoverMode::Coordinated { catch_up_deadline: Duration::from_secs(5) }, 100);
+        let req = request(
+            FailoverMode::Coordinated {
+                catch_up_deadline: Duration::from_secs(5),
+            },
+            100,
+        );
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("fast path");
         assert!(tx.froze && !tx.resumed && outcome.is_zero_rpo());
-        assert_eq!((tx.committed_term, outcome.waited, outcome.skipped_lsn), (Some(5), Duration::ZERO, 0));
-        assert_eq!(outcome.timeline_history.current(), Some(reddb_file::TimelineId(2)));
-        assert_eq!(outcome.timeline_history.ancestor_lsn(reddb_file::TimelineId(2)), Some(100));
+        assert_eq!(
+            (tx.committed_term, outcome.waited, outcome.skipped_lsn),
+            (Some(5), Duration::ZERO, 0)
+        );
+        assert_eq!(
+            outcome.timeline_history.current(),
+            Some(reddb_file::TimelineId(2))
+        );
+        assert_eq!(
+            outcome
+                .timeline_history
+                .ancestor_lsn(reddb_file::TimelineId(2)),
+            Some(100)
+        );
 
         // Poll 60 -> 80 -> 100 completes on poll 3 (30ms).
         let mut tx = FakeTransport::new(100, &[60, 80, 100]);
-        let req = request(FailoverMode::Coordinated { catch_up_deadline: Duration::from_secs(5) }, 50);
+        let req = request(
+            FailoverMode::Coordinated {
+                catch_up_deadline: Duration::from_secs(5),
+            },
+            50,
+        );
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("catchup");
         assert!(!tx.resumed && outcome.is_zero_rpo());
         assert_eq!(
-            (tx.committed_term, outcome.new_term, outcome.frontier_lsn, outcome.reached_lsn, outcome.waited),
+            (
+                tx.committed_term,
+                outcome.new_term,
+                outcome.frontier_lsn,
+                outcome.reached_lsn,
+                outcome.waited
+            ),
             (Some(5), 5, 100, 100, Duration::from_millis(30))
         );
         assert_eq!(outcome.roles.new_primary, NodeRole::Primary { term: 5 });
         assert_eq!(
             outcome.roles.old_primary,
-            NodeRole::Replica { primary_addr: "http://n2:55055".to_string(), term: 5 }
+            NodeRole::Replica {
+                primary_addr: "http://n2:55055".to_string(),
+                term: 5
+            }
         );
     }
 
     #[test]
     fn coordinated_handover_appends_second_timeline_promotion() {
         let mut tx = FakeTransport::new(200, &[]);
-        let mut req = request(FailoverMode::Coordinated { catch_up_deadline: Duration::from_secs(5) }, 200);
+        let mut req = request(
+            FailoverMode::Coordinated {
+                catch_up_deadline: Duration::from_secs(5),
+            },
+            200,
+        );
         req.current_term = 5;
         req.timeline_history
-            .fork(reddb_file::TimelineId(2), reddb_file::TimelineId(1), 100, 20, "promote replica-a")
+            .fork(
+                reddb_file::TimelineId(2),
+                reddb_file::TimelineId(1),
+                100,
+                20,
+                "promote replica-a",
+            )
             .expect("seed previous promotion");
 
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("second handover");
         assert_eq!(outcome.new_term, 6);
-        assert_eq!(outcome.timeline_history.current(), Some(reddb_file::TimelineId(3)));
-        assert_eq!(outcome.timeline_history.ancestor_lsn(reddb_file::TimelineId(2)), Some(100));
-        assert_eq!(outcome.timeline_history.ancestor_lsn(reddb_file::TimelineId(3)), Some(200));
+        assert_eq!(
+            outcome.timeline_history.current(),
+            Some(reddb_file::TimelineId(3))
+        );
+        assert_eq!(
+            outcome
+                .timeline_history
+                .ancestor_lsn(reddb_file::TimelineId(2)),
+            Some(100)
+        );
+        assert_eq!(
+            outcome
+                .timeline_history
+                .ancestor_lsn(reddb_file::TimelineId(3)),
+            Some(200)
+        );
         let chain = outcome
             .timeline_history
             .descendant_chain_from(reddb_file::TimelineId(1))
@@ -445,29 +501,53 @@ mod tests {
         // Coordinated stalls at 70 -> aborts and resumes old primary.
         let mut tx = FakeTransport::new(100, &[60, 65, 70]);
         let err = FailoverCoordinator::run(
-            &request(FailoverMode::Coordinated { catch_up_deadline: Duration::from_millis(50) }, 50),
+            &request(
+                FailoverMode::Coordinated {
+                    catch_up_deadline: Duration::from_millis(50),
+                },
+                50,
+            ),
             &mut tx,
         )
         .expect_err("must abort");
         assert!(tx.resumed && tx.committed_term.is_none());
         assert!(matches!(
             err,
-            FailoverError::CatchUpTimedOut { frontier_lsn: 100, reached_lsn: 70, .. }
+            FailoverError::CatchUpTimedOut {
+                frontier_lsn: 100,
+                reached_lsn: 70,
+                ..
+            }
         ));
 
         // Force stalls at 70 -> hands over with skipped_lsn = 30.
         let mut tx = FakeTransport::new(100, &[60, 65, 70]);
         let outcome = FailoverCoordinator::run(
-            &request(FailoverMode::Force { timeout: Duration::from_millis(50) }, 50),
+            &request(
+                FailoverMode::Force {
+                    timeout: Duration::from_millis(50),
+                },
+                50,
+            ),
             &mut tx,
         )
         .expect("forced handover");
         assert!(!tx.resumed && outcome.forced && !outcome.is_zero_rpo());
         assert_eq!(
-            (tx.committed_term, outcome.frontier_lsn, outcome.reached_lsn, outcome.skipped_lsn),
+            (
+                tx.committed_term,
+                outcome.frontier_lsn,
+                outcome.reached_lsn,
+                outcome.skipped_lsn
+            ),
             (Some(5), 100, 70, 30)
         );
-        assert_eq!(outcome.timeline_history.ancestor_lsn(reddb_file::TimelineId(2)), Some(70));
+        assert_eq!(
+            outcome
+                .timeline_history
+                .ancestor_lsn(reddb_file::TimelineId(2)),
+            Some(70)
+        );
         assert!(outcome.waited <= Duration::from_millis(60));
         assert_eq!(outcome.roles.new_primary, NodeRole::Primary { term: 5 });
 
@@ -477,11 +557,9 @@ mod tests {
             (&[90, 100][..], Duration::from_secs(5), 50),
         ] {
             let mut tx = FakeTransport::new(100, readings);
-            let outcome = FailoverCoordinator::run(
-                &request(FailoverMode::Force { timeout }, hint),
-                &mut tx,
-            )
-            .expect("clean force handover");
+            let outcome =
+                FailoverCoordinator::run(&request(FailoverMode::Force { timeout }, hint), &mut tx)
+                    .expect("clean force handover");
             assert!(!outcome.forced && outcome.skipped_lsn == 0 && outcome.is_zero_rpo());
         }
     }

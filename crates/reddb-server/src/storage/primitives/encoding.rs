@@ -245,12 +245,30 @@ mod tests {
 
     #[test]
     fn varint_roundtrip_and_errors() {
-        for (val, expected) in [(0u32, &[0][..]), (1, &[1]), (127, &[127]), (128, &[0x80, 0x01])] {
+        for (val, expected) in [
+            (0u32, &[0][..]),
+            (1, &[1]),
+            (127, &[127]),
+            (128, &[0x80, 0x01]),
+        ] {
             let mut buf = Vec::new();
             write_varu32(&mut buf, val);
             assert_eq!(buf, expected);
         }
-        for val in [0u32, 1, 127, 128, 255, 256, 300, 16383, 16384, 2097151, 2097152, u32::MAX] {
+        for val in [
+            0u32,
+            1,
+            127,
+            128,
+            255,
+            256,
+            300,
+            16383,
+            16384,
+            2097151,
+            2097152,
+            u32::MAX,
+        ] {
             roundtrip(val, |b, v| write_varu32(b, *v), read_varu32);
         }
         for val in [0u64, 1, 127, 128, 255, 16384, u32::MAX as u64, u64::MAX] {
@@ -270,7 +288,10 @@ mod tests {
     fn ip_bytes_string_and_sequential_encoding() {
         let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
         let k4 = IpKey::from(&v4);
-        assert_eq!((k4.len, &k4.bytes[..4], k4.to_ip()), (4, &[192, 168, 1, 1][..], v4));
+        assert_eq!(
+            (k4.len, &k4.bytes[..4], k4.to_ip()),
+            (4, &[192, 168, 1, 1][..], v4)
+        );
 
         let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let k6 = IpKey::from(&v6);
@@ -289,15 +310,27 @@ mod tests {
             assert_eq!((buf.len(), buf[0]), (len, tag));
             assert_eq!(read_ip(&buf, &mut 0).unwrap(), addr);
         }
-        for bad in [&[2u8, 0, 0, 0, 0][..], &[0, 192, 168], &[1, 0, 0, 0, 0, 0, 0, 0, 0]] {
+        for bad in [
+            &[2u8, 0, 0, 0, 0][..],
+            &[0, 192, 168],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
             assert!(read_ip(bad, &mut 0).is_err());
         }
 
         let large: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
         for data in [&[][..], b"hello", large.as_slice()] {
-            roundtrip(data.to_vec(), |b, v| write_bytes(b, v), |b, p| read_bytes(b, p).map(|s| s.to_vec()));
+            roundtrip(
+                data.to_vec(),
+                |b, v| write_bytes(b, v),
+                |b, p| read_bytes(b, p).map(|s| s.to_vec()),
+            );
         }
-        roundtrip("Hello, World! 🌍".to_string(), |b, v| write_string(b, v), |b, p| read_string(b, p).map(str::to_owned));
+        roundtrip(
+            "Hello, World! 🌍".to_string(),
+            |b, v| write_string(b, v),
+            |b, p| read_string(b, p).map(str::to_owned),
+        );
 
         let mut bad_utf8 = Vec::new();
         write_varu32(&mut bad_utf8, 3);
@@ -316,7 +349,10 @@ mod tests {
         write_vari32(&mut seq, -100);
         let mut pos = 0;
         assert_eq!(read_varu32(&seq, &mut pos).unwrap(), 42);
-        assert_eq!(read_ip(&seq, &mut pos).unwrap(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(
+            read_ip(&seq, &mut pos).unwrap(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+        );
         assert_eq!(read_string(&seq, &mut pos).unwrap(), "test");
         assert_eq!(read_vari32(&seq, &mut pos).unwrap(), -100);
         assert_eq!(pos, seq.len());

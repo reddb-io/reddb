@@ -10,8 +10,11 @@ const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
     match value {
         Value::Null => JsonValue::Null,
-        Value::Integer(value) | Value::Timestamp(value) | Value::Duration(value)
-        | Value::TimestampMs(value) | Value::BigInt(value) => exact_i64_to_json(*value),
+        Value::Integer(value)
+        | Value::Timestamp(value)
+        | Value::Duration(value)
+        | Value::TimestampMs(value)
+        | Value::BigInt(value) => exact_i64_to_json(*value),
         Value::UnsignedInteger(value) | Value::Phone(value) => exact_u64_to_json(*value),
         Value::Float(value) if value.is_finite() => JsonValue::Number(*value),
         // Canonical query envelopes use the same lossless non-finite tags
@@ -23,9 +26,12 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Boolean(value) => JsonValue::Bool(*value),
         Value::IpAddr(value) => JsonValue::String(value.to_string()),
         Value::MacAddr(value) => JsonValue::String(format_mac(value)),
-        Value::Vector(value) => {
-            JsonValue::Array(value.iter().map(|entry| JsonValue::Number(*entry as f64)).collect())
-        }
+        Value::Vector(value) => JsonValue::Array(
+            value
+                .iter()
+                .map(|entry| JsonValue::Number(*entry as f64))
+                .collect(),
+        ),
         Value::Json(value) => storage_json_bytes_to_json(value),
         Value::Uuid(value) => JsonValue::String(hex::encode(value)),
         Value::NodeRef(value)
@@ -36,7 +42,10 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         | Value::TableRef(value) => JsonValue::String(value.clone()),
         Value::VectorRef(collection, id) | Value::DocRef(collection, id) => {
             JsonValue::Object(Map::from([
-                ("collection".to_string(), JsonValue::String(collection.to_string())),
+                (
+                    "collection".to_string(),
+                    JsonValue::String(collection.to_string()),
+                ),
                 ("id".to_string(), exact_u64_to_json(*id)),
             ]))
         }
@@ -54,7 +63,9 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Cidr(ip, prefix) => JsonValue::String(format!("{}/{prefix}", format_ipv4(*ip))),
         Value::Date(days) => JsonValue::Integer(i64::from(*days)),
         Value::Time(ms) => JsonValue::Integer(i64::from(*ms)),
-        Value::Decimal(v) => exact_decimal_to_json(reddb_types::Value::Decimal(*v).display_string()),
+        Value::Decimal(v) => {
+            exact_decimal_to_json(reddb_types::Value::Decimal(*v).display_string())
+        }
         Value::DecimalText(v) => exact_decimal_to_json(v.clone()),
         Value::EnumValue(i) => JsonValue::Integer(i64::from(*i)),
         Value::Array(elems) => JsonValue::Array(elems.iter().map(storage_value_to_json).collect()),
@@ -79,9 +90,18 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Currency(c) => JsonValue::String(String::from_utf8_lossy(c).to_string()),
         Value::Temperature(_) | Value::Cron(_) => value.to_json(),
         Value::Money(money) => JsonValue::Object(Map::from([
-            ("asset_code".to_string(), JsonValue::String(money.asset_code.clone())),
-            ("minor_units".to_string(), exact_i64_to_json(money.minor_units)),
-            ("scale".to_string(), exact_i64_to_json(i64::from(money.scale))),
+            (
+                "asset_code".to_string(),
+                JsonValue::String(money.asset_code.clone()),
+            ),
+            (
+                "minor_units".to_string(),
+                exact_i64_to_json(money.minor_units),
+            ),
+            (
+                "scale".to_string(),
+                exact_i64_to_json(i64::from(money.scale)),
+            ),
         ])),
         Value::ColorAlpha([r, g, b, a]) => {
             JsonValue::String(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a))
@@ -152,7 +172,10 @@ pub(crate) fn storage_json_bytes_to_json(bytes: &[u8]) -> JsonValue {
     }
     json_from_slice::<JsonValue>(bytes).unwrap_or_else(|_| {
         JsonValue::Object(Map::from([
-            ("code".to_string(), JsonValue::String("INVALID_JSON".to_string())),
+            (
+                "code".to_string(),
+                JsonValue::String("INVALID_JSON".to_string()),
+            ),
             ("hex".to_string(), JsonValue::String(hex::encode(bytes))),
         ]))
     })
@@ -168,7 +191,10 @@ fn format_mac(bytes: &[u8; 6]) -> String {
 
 pub(crate) fn unified_record_json(record: &UnifiedRecord, columns: &[String]) -> JsonValue {
     let mut object = Map::from([
-        ("values".to_string(), JsonValue::Object(projected_values_json(record, columns))),
+        (
+            "values".to_string(),
+            JsonValue::Object(projected_values_json(record, columns)),
+        ),
         (
             "nodes".to_string(),
             JsonValue::Object(
@@ -322,7 +348,10 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
             "red_collection".to_string(),
             JsonValue::String(result.collection.clone()),
         ),
-        ("red_kind".to_string(), JsonValue::String("vector".to_string())),
+        (
+            "red_kind".to_string(),
+            JsonValue::String("vector".to_string()),
+        ),
         (
             "red_entity_type".to_string(),
             JsonValue::String("vector".to_string()),
@@ -348,19 +377,27 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
         (
             "vector".to_string(),
             result.vector.as_ref().map_or(JsonValue::Null, |vector| {
-                JsonValue::Array(vector.iter().map(|v| JsonValue::Number(*v as f64)).collect())
+                JsonValue::Array(
+                    vector
+                        .iter()
+                        .map(|v| JsonValue::Number(*v as f64))
+                        .collect(),
+                )
             }),
         ),
         (
             "metadata".to_string(),
-            result.metadata.as_ref().map_or(JsonValue::Null, |metadata| {
-                JsonValue::Object(
-                    metadata
-                        .iter()
-                        .map(|(k, v)| (k.clone(), storage_value_to_json(v)))
-                        .collect(),
-                )
-            }),
+            result
+                .metadata
+                .as_ref()
+                .map_or(JsonValue::Null, |metadata| {
+                    JsonValue::Object(
+                        metadata
+                            .iter()
+                            .map(|(k, v)| (k.clone(), storage_value_to_json(v)))
+                            .collect(),
+                    )
+                }),
         ),
         (
             "linked_node".to_string(),

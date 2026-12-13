@@ -420,20 +420,56 @@ mod tests {
         let inter = CascadeUpstream::new("inter", "http://inter:55055");
         let self_up = CascadeUpstream::new("self", "http://self:55055");
         let cases = [
-            ("r1", ReplicaClass::AsyncReadReplica, None, UpstreamChoice::Primary, None),
-            ("leaf", ReplicaClass::AsyncReadReplica, Some(&inter), UpstreamChoice::Intermediate(inter.clone()), None),
-            ("voter", ReplicaClass::Voting, Some(&inter), UpstreamChoice::Primary, Some(CascadeRefusal::VotingMemberDirectOnly)),
-            ("self", ReplicaClass::AsyncReadReplica, Some(&self_up), UpstreamChoice::Primary, Some(CascadeRefusal::SelfReference)),
+            (
+                "r1",
+                ReplicaClass::AsyncReadReplica,
+                None,
+                UpstreamChoice::Primary,
+                None,
+            ),
+            (
+                "leaf",
+                ReplicaClass::AsyncReadReplica,
+                Some(&inter),
+                UpstreamChoice::Intermediate(inter.clone()),
+                None,
+            ),
+            (
+                "voter",
+                ReplicaClass::Voting,
+                Some(&inter),
+                UpstreamChoice::Primary,
+                Some(CascadeRefusal::VotingMemberDirectOnly),
+            ),
+            (
+                "self",
+                ReplicaClass::AsyncReadReplica,
+                Some(&self_up),
+                UpstreamChoice::Primary,
+                Some(CascadeRefusal::SelfReference),
+            ),
         ];
         for (id, class, req, expected_choice, expected_refusal) in cases {
             let (choice, refusal) = plan_upstream(id, class, req);
-            assert_eq!(choice.is_cascade(), matches!(expected_choice, UpstreamChoice::Intermediate(_)));
+            assert_eq!(
+                choice.is_cascade(),
+                matches!(expected_choice, UpstreamChoice::Intermediate(_))
+            );
             assert_eq!((choice, refusal), (expected_choice, expected_refusal));
         }
 
-        assert_eq!(ReplicaClass::from_member(&Member::data_voting("v")), ReplicaClass::Voting);
-        assert_eq!(ReplicaClass::from_member(&Member::witness("w")), ReplicaClass::Voting);
-        assert_eq!(ReplicaClass::from_member(&Member::data_catching_up("c")), ReplicaClass::AsyncReadReplica);
+        assert_eq!(
+            ReplicaClass::from_member(&Member::data_voting("v")),
+            ReplicaClass::Voting
+        );
+        assert_eq!(
+            ReplicaClass::from_member(&Member::witness("w")),
+            ReplicaClass::Voting
+        );
+        assert_eq!(
+            ReplicaClass::from_member(&Member::data_catching_up("c")),
+            ReplicaClass::AsyncReadReplica
+        );
     }
 
     #[test]
@@ -478,7 +514,10 @@ mod tests {
         let mut relay = relay_with(4, &[]);
         let available = vec![(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (6, "f")];
         let lsns = |r: &CascadeRelay| {
-            r.records_to_forward(2, &available).iter().map(|(l, _)| *l).collect::<Vec<_>>()
+            r.records_to_forward(2, &available)
+                .iter()
+                .map(|(l, _)| *l)
+                .collect::<Vec<_>>()
         };
         assert_eq!(lsns(&relay), vec![3, 4]);
         relay.record_self_applied(6);

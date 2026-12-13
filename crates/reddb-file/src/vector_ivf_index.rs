@@ -180,9 +180,19 @@ pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFra
     })
 }
 
-fn read_fixed<const N: usize>(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<[u8; N], IvfIndexFrameError> {
-    let end = (*pos).checked_add(N).ok_or(IvfIndexFrameError::Truncated { offset: *pos, reason })?;
-    let slice = bytes.get(*pos..end).ok_or(IvfIndexFrameError::Truncated { offset: *pos, reason })?;
+fn read_fixed<const N: usize>(
+    bytes: &[u8],
+    pos: &mut usize,
+    reason: &'static str,
+) -> Result<[u8; N], IvfIndexFrameError> {
+    let end = (*pos).checked_add(N).ok_or(IvfIndexFrameError::Truncated {
+        offset: *pos,
+        reason,
+    })?;
+    let slice = bytes.get(*pos..end).ok_or(IvfIndexFrameError::Truncated {
+        offset: *pos,
+        reason,
+    })?;
     *pos = end;
     Ok(slice.try_into().expect("checked length"))
 }
@@ -191,15 +201,27 @@ fn read_u8(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<u8, Iv
     Ok(read_fixed::<1>(bytes, pos, reason)?[0])
 }
 
-fn read_u32(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<u32, IvfIndexFrameError> {
+fn read_u32(
+    bytes: &[u8],
+    pos: &mut usize,
+    reason: &'static str,
+) -> Result<u32, IvfIndexFrameError> {
     Ok(u32::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
-fn read_u64(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<u64, IvfIndexFrameError> {
+fn read_u64(
+    bytes: &[u8],
+    pos: &mut usize,
+    reason: &'static str,
+) -> Result<u64, IvfIndexFrameError> {
     Ok(u64::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
-fn read_f32(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<f32, IvfIndexFrameError> {
+fn read_f32(
+    bytes: &[u8],
+    pos: &mut usize,
+    reason: &'static str,
+) -> Result<f32, IvfIndexFrameError> {
     Ok(f32::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
@@ -218,8 +240,16 @@ mod tests {
             count: 3,
             next_id: 9,
             lists: vec![
-                IvfListFrame { centroid: vec![0.5, 0.5, 0.5], ids: vec![1, 2], vectors: vec![vec![0.4, 0.4, 0.4], vec![0.6, 0.6, 0.6]] },
-                IvfListFrame { centroid: vec![9.0, 9.0, 9.0], ids: vec![8], vectors: vec![vec![9.1, 9.0, 8.9]] },
+                IvfListFrame {
+                    centroid: vec![0.5, 0.5, 0.5],
+                    ids: vec![1, 2],
+                    vectors: vec![vec![0.4, 0.4, 0.4], vec![0.6, 0.6, 0.6]],
+                },
+                IvfListFrame {
+                    centroid: vec![9.0, 9.0, 9.0],
+                    ids: vec![8],
+                    vectors: vec![vec![9.1, 9.0, 8.9]],
+                },
             ],
         }
     }
@@ -243,12 +273,21 @@ mod tests {
 
     #[test]
     fn ivf_index_frame_rejects_bad_input() {
-        assert_eq!(decode_ivf_index_frame(&[0u8; 8]), Err(IvfIndexFrameError::TooShort));
+        assert_eq!(
+            decode_ivf_index_frame(&[0u8; 8]),
+            Err(IvfIndexFrameError::TooShort)
+        );
         let encoded = encode_ivf_index_frame(&sample_frame());
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
-        assert_eq!(decode_ivf_index_frame(&bad_magic), Err(IvfIndexFrameError::InvalidMagic));
-        assert!(matches!(decode_ivf_index_frame(&encoded[..encoded.len() - 1]), Err(IvfIndexFrameError::Truncated { .. })));
+        assert_eq!(
+            decode_ivf_index_frame(&bad_magic),
+            Err(IvfIndexFrameError::InvalidMagic)
+        );
+        assert!(matches!(
+            decode_ivf_index_frame(&encoded[..encoded.len() - 1]),
+            Err(IvfIndexFrameError::Truncated { .. })
+        ));
     }
 
     #[test]
@@ -258,6 +297,9 @@ mod tests {
         let mut encoded = encode_ivf_index_frame(&frame);
         let off = IVF_INDEX_HEADER_LEN - 4;
         encoded[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(decode_ivf_index_frame(&encoded), Err(IvfIndexFrameError::Truncated { .. })));
+        assert!(matches!(
+            decode_ivf_index_frame(&encoded),
+            Err(IvfIndexFrameError::Truncated { .. })
+        ));
     }
 }

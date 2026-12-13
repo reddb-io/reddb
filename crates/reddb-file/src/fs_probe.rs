@@ -174,7 +174,11 @@ impl FsProfile {
         let trimmed = name.trim();
         let lower = trimmed.to_ascii_lowercase();
         let kind = if is_remote {
-            if lower.contains("nfs") { FsKind::Nfs } else { FsKind::Smb }
+            if lower.contains("nfs") {
+                FsKind::Nfs
+            } else {
+                FsKind::Smb
+            }
         } else {
             match lower.as_str() {
                 "ntfs" => FsKind::Ntfs,

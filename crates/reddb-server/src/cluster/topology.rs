@@ -532,7 +532,13 @@ mod tests {
         )
     }
 
-    fn split_range(coll: &CollectionId, id: u64, lower: RangeBound, upper: RangeBound, owner: &str) -> RangeOwnership {
+    fn split_range(
+        coll: &CollectionId,
+        id: u64,
+        lower: RangeBound,
+        upper: RangeBound,
+        owner: &str,
+    ) -> RangeOwnership {
         RangeOwnership::establish(
             coll.clone(),
             RangeId::new(id),
@@ -546,8 +552,20 @@ mod tests {
 
     fn two_part_catalog(parts: &CollectionId) -> ShardOwnershipCatalog {
         catalog_with([
-            split_range(parts, 1, RangeBound::Min, RangeBound::key(b"m"), "CN=node-a"),
-            split_range(parts, 2, RangeBound::key(b"m"), RangeBound::Max, "CN=node-b"),
+            split_range(
+                parts,
+                1,
+                RangeBound::Min,
+                RangeBound::key(b"m"),
+                "CN=node-a",
+            ),
+            split_range(
+                parts,
+                2,
+                RangeBound::key(b"m"),
+                RangeBound::Max,
+                "CN=node-b",
+            ),
         ])
     }
 
@@ -570,9 +588,16 @@ mod tests {
         catalog
     }
 
-    fn transfer(cat: &mut ShardOwnershipCatalog, coll: &CollectionId, id: u64, to: &str, replicas: &[&str]) {
+    fn transfer(
+        cat: &mut ShardOwnershipCatalog,
+        coll: &CollectionId,
+        id: u64,
+        to: &str,
+        replicas: &[&str],
+    ) {
         let cur = cat.range(coll, RangeId::new(id)).unwrap().clone();
-        cat.apply_update(cur.transfer_to(ident(to), replicas.iter().map(|r| ident(r)))).unwrap();
+        cat.apply_update(cur.transfer_to(ident(to), replicas.iter().map(|r| ident(r))))
+            .unwrap();
     }
 
     fn tx_hint(cat: &ShardOwnershipCatalog, from: &str, coll: &CollectionId) -> RoutingHint {
@@ -588,11 +613,19 @@ mod tests {
         let orders = collection("orders");
         let base_cat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
         let snap = base_cat.topology_snapshot();
-        assert_eq!((snap.version(), snap.ranges().len()), (CatalogVersion::initial(), 1));
+        assert_eq!(
+            (snap.version(), snap.ranges().len()),
+            (CatalogVersion::initial(), 1)
+        );
         let r = snap.route(&orders, b"any-key").unwrap();
         assert_eq!(
             (r.owner(), r.replicas(), r.epoch(), r.range_id()),
-            (&ident("CN=node-a"), &[ident("CN=node-b")][..], OwnershipEpoch::initial(), RangeId::new(1))
+            (
+                &ident("CN=node-a"),
+                &[ident("CN=node-b")][..],
+                OwnershipEpoch::initial(),
+                RangeId::new(1)
+            )
         );
 
         // Explicit replica roles + group/authority projection across transitions.
@@ -604,25 +637,77 @@ mod tests {
         assert_eq!(rsnap.authority(), TopologyAuthority::RoutingMetadataOnly);
         let rr = rsnap.route(&orders, b"any-key").unwrap();
         assert_eq!(
-            (rr.owner(), rr.range_owner(), rr.collection_group(), rr.placement_authority()),
-            (&ident("CN=node-a"), &ident("CN=node-a"), &CollectionGroupId::new("commerce").unwrap(), &PlacementAuthorityId::new("pa-commerce-1").unwrap())
+            (
+                rr.owner(),
+                rr.range_owner(),
+                rr.collection_group(),
+                rr.placement_authority()
+            ),
+            (
+                &ident("CN=node-a"),
+                &ident("CN=node-a"),
+                &CollectionGroupId::new("commerce").unwrap(),
+                &PlacementAuthorityId::new("pa-commerce-1").unwrap()
+            )
         );
-        assert_eq!((rr.hot_mirror_replicas(), rr.compressed_archive_replicas(), rr.promotion_candidates()), (&[ident("CN=node-b")][..], &[ident("CN=node-c")][..], &[ident("CN=node-b")][..]));
-        assert_eq!((rr.replica_role_of(&ident("CN=node-b")), rr.replica_role_of(&ident("CN=node-c"))), (Some(ReplicaRole::HotMirror), Some(ReplicaRole::CompressedArchive)));
+        assert_eq!(
+            (
+                rr.hot_mirror_replicas(),
+                rr.compressed_archive_replicas(),
+                rr.promotion_candidates()
+            ),
+            (
+                &[ident("CN=node-b")][..],
+                &[ident("CN=node-c")][..],
+                &[ident("CN=node-b")][..]
+            )
+        );
+        assert_eq!(
+            (
+                rr.replica_role_of(&ident("CN=node-b")),
+                rr.replica_role_of(&ident("CN=node-c"))
+            ),
+            (
+                Some(ReplicaRole::HotMirror),
+                Some(ReplicaRole::CompressedArchive)
+            )
+        );
 
         transfer(&mut role_cat, &orders, 1, "CN=node-b", &["CN=node-a"]);
         let cur = role_cat.range(&orders, RangeId::new(1)).unwrap().clone();
-        role_cat.apply_update(cur.update_replica_roles([ident("CN=node-a")], [ident("CN=node-d")])).unwrap();
-        let proj = role_cat.topology_snapshot().range(&orders, RangeId::new(1)).unwrap().clone();
+        role_cat
+            .apply_update(cur.update_replica_roles([ident("CN=node-a")], [ident("CN=node-d")]))
+            .unwrap();
+        let proj = role_cat
+            .topology_snapshot()
+            .range(&orders, RangeId::new(1))
+            .unwrap()
+            .clone();
         assert_eq!(
-            (proj.range_owner(), proj.hot_mirror_replicas(), proj.compressed_archive_replicas(), proj.placement_authority()),
-            (&ident("CN=node-b"), &[ident("CN=node-a")][..], &[ident("CN=node-d")][..], &PlacementAuthorityId::new("pa-commerce-1").unwrap())
+            (
+                proj.range_owner(),
+                proj.hot_mirror_replicas(),
+                proj.compressed_archive_replicas(),
+                proj.placement_authority()
+            ),
+            (
+                &ident("CN=node-b"),
+                &[ident("CN=node-a")][..],
+                &[ident("CN=node-d")][..],
+                &PlacementAuthorityId::new("pa-commerce-1").unwrap()
+            )
         );
 
         // Multi-range ordered routing + hash shard-key slot routing.
         let parts = collection("parts");
         let psnap = two_part_catalog(&parts).topology_snapshot();
-        assert_eq!((psnap.route(&parts, b"apple").unwrap().owner(), psnap.route(&parts, b"zebra").unwrap().owner()), (&ident("CN=node-a"), &ident("CN=node-b")));
+        assert_eq!(
+            (
+                psnap.route(&parts, b"apple").unwrap().owner(),
+                psnap.route(&parts, b"zebra").unwrap().owner()
+            ),
+            (&ident("CN=node-a"), &ident("CN=node-b"))
+        );
 
         let key = b"tenant:42";
         let slot_cat = catalog_with([RangeOwnership::establish(
@@ -636,7 +721,10 @@ mod tests {
         )]);
         let client = ClientTopology::from_snapshot(slot_cat.topology_snapshot());
         assert!(!client.needs_refresh());
-        assert_eq!(client.route_shard_key(&orders, key).unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(
+            client.route_shard_key(&orders, key).unwrap().owner(),
+            &ident("CN=node-a")
+        );
         assert_eq!(client.resolve(&orders, key).unwrap(), &ident("CN=node-a"));
     }
 
@@ -650,7 +738,10 @@ mod tests {
         transfer(&mut cat, &orders, 1, "CN=node-b", &["CN=node-a"]);
         let fresh = cat.topology_snapshot();
         assert!(fresh.version() > v1);
-        assert_eq!(client.apply_refresh(fresh.clone()), RefreshOutcome::Applied { ranges_changed: 1 });
+        assert_eq!(
+            client.apply_refresh(fresh.clone()),
+            RefreshOutcome::Applied { ranges_changed: 1 }
+        );
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
         assert_eq!(client.apply_refresh(fresh), RefreshOutcome::Ignored);
 
@@ -662,22 +753,40 @@ mod tests {
         let mut c_parts = ClientTopology::from_snapshot(live.topology_snapshot());
 
         transfer(&mut live, &parts, 1, "CN=node-c", &[]);
-        assert_eq!(c_parts.apply_refresh(live.topology_snapshot()), RefreshOutcome::Applied { ranges_changed: 1 });
-        assert_eq!(c_parts.resolve(&parts, b"apple").unwrap(), &ident("CN=node-c"));
+        assert_eq!(
+            c_parts.apply_refresh(live.topology_snapshot()),
+            RefreshOutcome::Applied { ranges_changed: 1 }
+        );
+        assert_eq!(
+            c_parts.resolve(&parts, b"apple").unwrap(),
+            &ident("CN=node-c")
+        );
 
         // Fork only moved range 2 (range 1 is still v1) -> rejected so range 1 never rolls back.
         transfer(&mut fork, &parts, 2, "CN=node-d", &[]);
         let fork_snap = fork.topology_snapshot();
         assert_eq!(fork_snap.version(), c_parts.version());
         assert_eq!(c_parts.apply_refresh(fork_snap), RefreshOutcome::Ignored);
-        assert_eq!((c_parts.resolve(&parts, b"apple").unwrap(), c_parts.resolve(&parts, b"zebra").unwrap()), (&ident("CN=node-c"), &ident("CN=node-b")));
+        assert_eq!(
+            (
+                c_parts.resolve(&parts, b"apple").unwrap(),
+                c_parts.resolve(&parts, b"zebra").unwrap()
+            ),
+            (&ident("CN=node-c"), &ident("CN=node-b"))
+        );
 
         // Live moves range 2 as well (same max version, no rollback) -> applied!
         transfer(&mut live, &parts, 2, "CN=node-d", &[]);
         let same_gen = live.topology_snapshot();
         assert_eq!(same_gen.version(), c_parts.version());
-        assert_eq!(c_parts.apply_refresh(same_gen), RefreshOutcome::Applied { ranges_changed: 1 });
-        assert_eq!(c_parts.resolve(&parts, b"zebra").unwrap(), &ident("CN=node-d"));
+        assert_eq!(
+            c_parts.apply_refresh(same_gen),
+            RefreshOutcome::Applied { ranges_changed: 1 }
+        );
+        assert_eq!(
+            c_parts.resolve(&parts, b"zebra").unwrap(),
+            &ident("CN=node-d")
+        );
     }
 
     #[test]
@@ -697,7 +806,10 @@ mod tests {
         assert!(client.needs_refresh());
         assert!(client.apply_refresh(cat.topology_snapshot()).was_applied());
         assert!(!client.needs_refresh());
-        assert_eq!(client.range(&orders, RangeId::new(1)).unwrap().replicas(), &[ident("CN=node-a")]);
+        assert_eq!(
+            client.range(&orders, RangeId::new(1)).unwrap().replicas(),
+            &[ident("CN=node-a")]
+        );
 
         // Stale early hint is ignored once authoritative cache is ahead.
         assert_eq!(client.apply_hint(&early_hint), HintOutcome::AlreadyCurrent);
@@ -707,7 +819,10 @@ mod tests {
         // Hint for unknown range never invents topology, only raises needs_refresh.
         let other = collection("other");
         let foreign = catalog_with([full_range(&other, 9, "CN=node-z", &[])]);
-        assert_eq!(client.apply_hint(&tx_hint(&foreign, "CN=node-b", &other)), HintOutcome::UnknownRange);
+        assert_eq!(
+            client.apply_hint(&tx_hint(&foreign, "CN=node-b", &other)),
+            HintOutcome::UnknownRange
+        );
         assert!(client.range(&other, RangeId::new(9)).is_none() && client.needs_refresh());
     }
 
@@ -725,29 +840,62 @@ mod tests {
 
         // c_miss dropped the push -> converges via redirect hint + baseline poll.
         assert_eq!(c_miss.resolve(&orders, b"k").unwrap(), &ident("CN=node-a"));
-        assert_eq!(c_miss.apply_hint(&tx_hint(&cat, "CN=node-a", &orders)), HintOutcome::Corrected);
+        assert_eq!(
+            c_miss.apply_hint(&tx_hint(&cat, "CN=node-a", &orders)),
+            HintOutcome::Corrected
+        );
         assert_eq!(c_miss.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-        assert!(c_miss.needs_refresh() && c_miss.apply_refresh(cat.topology_snapshot()).was_applied() && !c_miss.needs_refresh());
+        assert!(
+            c_miss.needs_refresh()
+                && c_miss.apply_refresh(cat.topology_snapshot()).was_applied()
+                && !c_miss.needs_refresh()
+        );
 
         // Single-range delta push advances only target range.
         let parts = collection("parts");
         let mut pcat = two_part_catalog(&parts);
         let mut pc = ClientTopology::from_snapshot(pcat.topology_snapshot());
         transfer(&mut pcat, &parts, 2, "CN=node-c", &[]);
-        let moved = pcat.topology_snapshot().range(&parts, RangeId::new(2)).unwrap().clone();
-        assert_eq!(pc.apply_update(TopologyUpdate::Range(moved)), RefreshOutcome::Applied { ranges_changed: 1 });
-        assert_eq!((pc.resolve(&parts, b"apple").unwrap(), pc.resolve(&parts, b"zebra").unwrap()), (&ident("CN=node-a"), &ident("CN=node-c")));
+        let moved = pcat
+            .topology_snapshot()
+            .range(&parts, RangeId::new(2))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            pc.apply_update(TopologyUpdate::Range(moved)),
+            RefreshOutcome::Applied { ranges_changed: 1 }
+        );
+        assert_eq!(
+            (
+                pc.resolve(&parts, b"apple").unwrap(),
+                pc.resolve(&parts, b"zebra").unwrap()
+            ),
+            (&ident("CN=node-a"), &ident("CN=node-c"))
+        );
 
         // Out-of-order delta pushes: v3 arrives before v2; late v2 is ignored.
         let mut ocat = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
         let mut oc = ClientTopology::from_snapshot(ocat.topology_snapshot());
         transfer(&mut ocat, &orders, 1, "CN=node-b", &["CN=node-a"]);
-        let push_v2 = ocat.topology_snapshot().range(&orders, RangeId::new(1)).unwrap().clone();
+        let push_v2 = ocat
+            .topology_snapshot()
+            .range(&orders, RangeId::new(1))
+            .unwrap()
+            .clone();
         transfer(&mut ocat, &orders, 1, "CN=node-c", &["CN=node-b"]);
-        let push_v3 = ocat.topology_snapshot().range(&orders, RangeId::new(1)).unwrap().clone();
-        assert!(oc.apply_update(TopologyUpdate::Range(push_v3)).was_applied());
+        let push_v3 = ocat
+            .topology_snapshot()
+            .range(&orders, RangeId::new(1))
+            .unwrap()
+            .clone();
+        assert!(oc
+            .apply_update(TopologyUpdate::Range(push_v3))
+            .was_applied());
         assert_eq!(oc.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
-        assert_eq!(oc.apply_update(TopologyUpdate::Range(push_v2)), RefreshOutcome::Ignored);
+        assert_eq!(
+            oc.apply_update(TopologyUpdate::Range(push_v2)),
+            RefreshOutcome::Ignored
+        );
         assert_eq!(oc.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
     }
 }

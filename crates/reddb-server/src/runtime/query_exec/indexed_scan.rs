@@ -690,44 +690,86 @@ mod tests {
     }
 
     fn cmp(table: &str, col: &str, op: CompareOp, value: Value) -> Filter {
-        Filter::Compare { field: FieldRef::column(table, col), op, value }
+        Filter::Compare {
+            field: FieldRef::column(table, col),
+            op,
+            value,
+        }
     }
 
     fn build_seq(store: &IndexStore, table: &str, col: &str, n: u64) {
-        let entities: Vec<_> = (1..=n).map(|i| (EntityId::new(i), vec![(col.into(), Value::Integer(i as i64))])).collect();
+        let entities: Vec<_> = (1..=n)
+            .map(|i| {
+                (
+                    EntityId::new(i),
+                    vec![(col.into(), Value::Integer(i as i64))],
+                )
+            })
+            .collect();
         store.sorted.build_index(table, col, &entities);
     }
 
-    fn expected_ids(entities: &[(EntityId, Vec<(String, Value)>)], filter: &Filter, col: &str) -> Vec<EntityId> {
-        entities.iter().filter_map(|(eid, fields)| {
-            let cand = fields.iter().find(|(f, _)| f == col).map(|(_, v)| v)?;
-            let ok = match filter {
-                Filter::Compare { op, value, .. } => compare_runtime_values(cand, value, *op),
-                Filter::Between { low, high, .. } => compare_runtime_values(cand, low, CompareOp::Ge) && compare_runtime_values(cand, high, CompareOp::Le),
-                _ => false,
-            };
-            ok.then_some(*eid)
-        }).collect()
+    fn expected_ids(
+        entities: &[(EntityId, Vec<(String, Value)>)],
+        filter: &Filter,
+        col: &str,
+    ) -> Vec<EntityId> {
+        entities
+            .iter()
+            .filter_map(|(eid, fields)| {
+                let cand = fields.iter().find(|(f, _)| f == col).map(|(_, v)| v)?;
+                let ok = match filter {
+                    Filter::Compare { op, value, .. } => compare_runtime_values(cand, value, *op),
+                    Filter::Between { low, high, .. } => {
+                        compare_runtime_values(cand, low, CompareOp::Ge)
+                            && compare_runtime_values(cand, high, CompareOp::Le)
+                    }
+                    _ => false,
+                };
+                ok.then_some(*eid)
+            })
+            .collect()
     }
 
     #[test]
     fn test_try_sorted_index_lookup_matches_full_scan_for_integral_boundaries() {
         let store = IndexStore::new();
         let entities: Vec<_> = [
-            (1, Value::Integer(i64::MIN)), (2, Value::Integer(-1)), (3, Value::Integer(i64::MAX)),
-            (4, Value::UnsignedInteger(i64::MAX as u64 + 1)), (5, Value::UnsignedInteger(u64::MAX)),
-        ].into_iter().map(|(id, v)| (EntityId::new(id), vec![("n".into(), v)])).collect();
+            (1, Value::Integer(i64::MIN)),
+            (2, Value::Integer(-1)),
+            (3, Value::Integer(i64::MAX)),
+            (4, Value::UnsignedInteger(i64::MAX as u64 + 1)),
+            (5, Value::UnsignedInteger(u64::MAX)),
+        ]
+        .into_iter()
+        .map(|(id, v)| (EntityId::new(id), vec![("n".into(), v)]))
+        .collect();
         store.sorted.build_index("numbers", "n", &entities);
         let filters = [
             cmp("numbers", "n", CompareOp::Le, Value::Integer(i64::MIN)),
             cmp("numbers", "n", CompareOp::Lt, Value::UnsignedInteger(0)),
             cmp("numbers", "n", CompareOp::Gt, Value::Integer(i64::MAX)),
-            cmp("numbers", "n", CompareOp::Ge, Value::UnsignedInteger(i64::MAX as u64 + 1)),
-            Filter::Between { field: FieldRef::column("numbers", "n"), low: Value::Integer(i64::MAX), high: Value::UnsignedInteger(i64::MAX as u64 + 1) },
+            cmp(
+                "numbers",
+                "n",
+                CompareOp::Ge,
+                Value::UnsignedInteger(i64::MAX as u64 + 1),
+            ),
+            Filter::Between {
+                field: FieldRef::column("numbers", "n"),
+                low: Value::Integer(i64::MAX),
+                high: Value::UnsignedInteger(i64::MAX as u64 + 1),
+            },
         ];
         for f in filters {
-            let got = try_sorted_index_lookup(&f, "numbers", &store, None).expect("admit").expect("sorted");
-            assert_eq!(sort_ids(got), sort_ids(expected_ids(&entities, &f, "n")), "{f:?}");
+            let got = try_sorted_index_lookup(&f, "numbers", &store, None)
+                .expect("admit")
+                .expect("sorted");
+            assert_eq!(
+                sort_ids(got),
+                sort_ids(expected_ids(&entities, &f, "n")),
+                "{f:?}"
+            );
         }
     }
 
@@ -739,19 +781,54 @@ mod tests {
             (EntityId::new(2), vec![("score".into(), Value::Float(10.5))]),
         ];
         store.sorted.build_index("metrics", "score", &entities);
-        assert!(try_sorted_index_lookup(&cmp("metrics", "score", CompareOp::Ge, Value::Integer(10)), "metrics", &store, None).expect("admit").is_none());
+        assert!(try_sorted_index_lookup(
+            &cmp("metrics", "score", CompareOp::Ge, Value::Integer(10)),
+            "metrics",
+            &store,
+            None
+        )
+        .expect("admit")
+        .is_none());
     }
 
     #[test]
     fn test_composite_city_age_lookup_matches_filtered_shape() {
         let store = IndexStore::new();
-        let entities: Vec<_> = [(1, "NYC", 25), (2, "LA", 40), (3, "NYC", 35), (4, "NYC", 45), (5, "NYC", 30)]
-            .into_iter().map(|(id, city, age)| (EntityId::new(id), vec![("city".into(), Value::text(city)), ("age".into(), Value::Integer(age))])).collect();
-        store.sorted.build_composite("users", &["city".into(), "age".into()], &entities);
+        let entities: Vec<_> = [
+            (1, "NYC", 25),
+            (2, "LA", 40),
+            (3, "NYC", 35),
+            (4, "NYC", 45),
+            (5, "NYC", 30),
+        ]
+        .into_iter()
+        .map(|(id, city, age)| {
+            (
+                EntityId::new(id),
+                vec![
+                    ("city".into(), Value::text(city)),
+                    ("age".into(), Value::Integer(age)),
+                ],
+            )
+        })
+        .collect();
+        store
+            .sorted
+            .build_composite("users", &["city".into(), "age".into()], &entities);
         let city_eq = cmp("users", "city", CompareOp::Eq, Value::text("NYC"));
         let age_gt = cmp("users", "age", CompareOp::Gt, Value::Integer(30));
-        for f in [Filter::And(Box::new(city_eq.clone()), Box::new(age_gt.clone())), Filter::And(Box::new(age_gt), Box::new(city_eq))] {
-            assert_eq!(sort_ids(try_sorted_index_lookup(&f, "users", &store, None).expect("admit").expect("composite")), vec![3, 4]);
+        for f in [
+            Filter::And(Box::new(city_eq.clone()), Box::new(age_gt.clone())),
+            Filter::And(Box::new(age_gt), Box::new(city_eq)),
+        ] {
+            assert_eq!(
+                sort_ids(
+                    try_sorted_index_lookup(&f, "users", &store, None)
+                        .expect("admit")
+                        .expect("composite")
+                ),
+                vec![3, 4]
+            );
         }
     }
 
@@ -759,10 +836,18 @@ mod tests {
     fn test_limit_aware_between_stops_early() {
         let store = IndexStore::new();
         build_seq(&store, "t", "age", 1000);
-        let filter = Filter::Between { field: FieldRef::column("t", "age"), low: Value::Integer(1), high: Value::Integer(1000) };
-        let all = try_sorted_index_lookup(&filter, "t", &store, None).expect("admit").expect("sorted");
+        let filter = Filter::Between {
+            field: FieldRef::column("t", "age"),
+            low: Value::Integer(1),
+            high: Value::Integer(1000),
+        };
+        let all = try_sorted_index_lookup(&filter, "t", &store, None)
+            .expect("admit")
+            .expect("sorted");
         assert_eq!(all.len(), 1000);
-        let limited = try_sorted_index_lookup(&filter, "t", &store, Some(10)).expect("admit").expect("limited");
+        let limited = try_sorted_index_lookup(&filter, "t", &store, Some(10))
+            .expect("admit")
+            .expect("limited");
         assert_eq!(limited.len(), 10);
         let all_set: std::collections::HashSet<u64> = all.iter().map(|id| id.raw()).collect();
         assert!(limited.iter().all(|id| all_set.contains(&id.raw())));
@@ -772,15 +857,38 @@ mod tests {
     fn test_limit_bypasses_200k_cap_for_large_ranges() {
         let store = IndexStore::new();
         build_seq(&store, "t", "score", 210_000);
-        let filter = Filter::Between { field: FieldRef::column("t", "score"), low: Value::Integer(1), high: Value::Integer(210_000) };
-        assert!(try_sorted_index_lookup(&filter, "t", &store, None).expect("admit").is_none());
-        assert_eq!(try_sorted_index_lookup(&filter, "t", &store, Some(100)).expect("admit").expect("limited").len(), 100);
+        let filter = Filter::Between {
+            field: FieldRef::column("t", "score"),
+            low: Value::Integer(1),
+            high: Value::Integer(210_000),
+        };
+        assert!(try_sorted_index_lookup(&filter, "t", &store, None)
+            .expect("admit")
+            .is_none());
+        assert_eq!(
+            try_sorted_index_lookup(&filter, "t", &store, Some(100))
+                .expect("admit")
+                .expect("limited")
+                .len(),
+            100
+        );
     }
 
     #[test]
     fn test_limit_aware_gt_stops_early() {
         let store = IndexStore::new();
         build_seq(&store, "t", "n", 500);
-        assert_eq!(try_sorted_index_lookup(&cmp("t", "n", CompareOp::Gt, Value::Integer(0)), "t", &store, Some(50)).expect("admit").expect("limited").len(), 50);
+        assert_eq!(
+            try_sorted_index_lookup(
+                &cmp("t", "n", CompareOp::Gt, Value::Integer(0)),
+                "t",
+                &store,
+                Some(50)
+            )
+            .expect("admit")
+            .expect("limited")
+            .len(),
+            50
+        );
     }
 }

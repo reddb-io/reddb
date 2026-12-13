@@ -1589,7 +1589,11 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(rt);
         let task = tokio::spawn(async move { handle(&mut server, &rt_clone, None, sql).await });
-        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G', "server must send CopyInResponse");
+        assert_eq!(
+            read_backend_tag_and_body(&mut client).await.0,
+            b'G',
+            "server must send CopyInResponse"
+        );
         for (tag, payload) in frames {
             write_client_frame(&mut client, *tag, payload).await;
         }
@@ -1601,14 +1605,20 @@ mod tests {
     #[tokio::test]
     async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
         let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
-        rt.execute_query("CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)")
-            .expect("create table");
+        rt.execute_query(
+            "CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)",
+        )
+        .expect("create table");
 
         // 1. Default FORMAT text with split frames + NULLs + escapes.
         let (tag, body) = run_copy_in(
             &rt,
             "COPY public.ledger (id, label, active) FROM STDIN;",
-            &[(b'd', b"1\talpha\\t1\tt\n2\tbe"), (b'd', b"ta\t\\N\n"), (b'c', b"")],
+            &[
+                (b'd', b"1\talpha\\t1\tt\n2\tbe"),
+                (b'd', b"ta\t\\N\n"),
+                (b'c', b""),
+            ],
         )
         .await;
         assert_eq!((tag, body.as_slice()), (b'C', b"COPY 2\0".as_slice()));
@@ -1617,7 +1627,10 @@ mod tests {
         let (tag, body) = run_copy_in(
             &rt,
             "COPY ledger FROM STDIN WITH (FORMAT csv, HEADER true)",
-            &[(b'd', b"id,label,active\n3,\"gamma,3\",false\n"), (b'c', b"")],
+            &[
+                (b'd', b"id,label,active\n3,\"gamma,3\",false\n"),
+                (b'c', b""),
+            ],
         )
         .await;
         assert_eq!((tag, body.as_slice()), (b'C', b"COPY 1\0".as_slice()));
@@ -1626,7 +1639,10 @@ mod tests {
         let (tag, body) = run_copy_in(
             &rt,
             "COPY ledger FROM STDIN",
-            &[(b'd', b"99\tshould_abort\tt\n"), (b'f', b"client aborted\0")],
+            &[
+                (b'd', b"99\tshould_abort\tt\n"),
+                (b'f', b"client aborted\0"),
+            ],
         )
         .await;
         assert_eq!(tag, b'E', "CopyFail must yield ErrorResponse");
@@ -1644,25 +1660,43 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(tag, b'E', "malformed row must yield ErrorResponse after drain");
+        assert_eq!(
+            tag, b'E',
+            "malformed row must yield ErrorResponse after drain"
+        );
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
 
         // Verify only the 3 rows from the two successful COPYs exist.
-        let res = rt.execute_query("SELECT id, label, active FROM ledger ORDER BY id ASC").expect("select after copy");
+        let res = rt
+            .execute_query("SELECT id, label, active FROM ledger ORDER BY id ASC")
+            .expect("select after copy");
         assert_eq!(res.result.records.len(), 3);
         assert_eq!(res.result.records[0].get("id"), Some(&Value::BigInt(1)));
-        assert_eq!(res.result.records[0].get("label"), Some(&Value::text("alpha\t1")));
+        assert_eq!(
+            res.result.records[0].get("label"),
+            Some(&Value::text("alpha\t1"))
+        );
         assert_eq!(res.result.records[1].get("active"), Some(&Value::Null));
-        assert_eq!(res.result.records[2].get("label"), Some(&Value::text("gamma,3")));
+        assert_eq!(
+            res.result.records[2].get("label"),
+            Some(&Value::text("gamma,3"))
+        );
     }
 
     #[test]
     fn csv_custom_escape_preserves_literal_escape_before_non_quote_chars() {
-        let cols = [("id", Some(DataType::Integer)), ("val", Some(DataType::Text))];
+        let cols = [
+            ("id", Some(DataType::Integer)),
+            ("val", Some(DataType::Text)),
+        ];
         let mut opts = CopyOptions::defaults_for(CopyFormat::Csv);
         opts.escape = b'!';
-        let rows = decode_with(&[b"1,\"literal!x\"\n2,\"a!\"b\"\n3,\"a!!b\"\n4,\"tail!!\"\n"], &cols, opts)
-            .expect("PG 18 CSV ESCAPE semantics");
+        let rows = decode_with(
+            &[b"1,\"literal!x\"\n2,\"a!\"b\"\n3,\"a!!b\"\n4,\"tail!!\"\n"],
+            &cols,
+            opts,
+        )
+        .expect("PG 18 CSV ESCAPE semantics");
         assert_eq!(rows[0], vec![Value::Integer(1), Value::text("literal!x")]);
         assert_eq!(rows[1], vec![Value::Integer(2), Value::text("a\"b")]);
         assert_eq!(rows[2], vec![Value::Integer(3), Value::text("a!b")]);
@@ -1686,17 +1720,39 @@ mod tests {
         escape_pg_text_bytes(b"azul\\", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\\\");
 
-        let rows = decode_with(&[b"1|azul\\|verde|ok\n2|azul\\\\|verde\n3|\\N|tail\\|end\n"], &cols, opts)
-            .expect("PG 18 text custom DELIMITER semantics");
-        assert_eq!(rows[0], vec![Value::Integer(1), Value::text("azul|verde"), Value::text("ok")]);
-        assert_eq!(rows[1], vec![Value::Integer(2), Value::text("azul\\"), Value::text("verde")]);
-        assert_eq!(rows[2], vec![Value::Integer(3), Value::Null, Value::text("tail|end")]);
+        let rows = decode_with(
+            &[b"1|azul\\|verde|ok\n2|azul\\\\|verde\n3|\\N|tail\\|end\n"],
+            &cols,
+            opts,
+        )
+        .expect("PG 18 text custom DELIMITER semantics");
+        assert_eq!(
+            rows[0],
+            vec![
+                Value::Integer(1),
+                Value::text("azul|verde"),
+                Value::text("ok")
+            ]
+        );
+        assert_eq!(
+            rows[1],
+            vec![
+                Value::Integer(2),
+                Value::text("azul\\"),
+                Value::text("verde")
+            ]
+        );
+        assert_eq!(
+            rows[2],
+            vec![Value::Integer(3), Value::Null, Value::text("tail|end")]
+        );
     }
 
     #[tokio::test]
     async fn pgwire_copy_round_trip_custom_text_delimiter_and_csv_escape() {
         let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
-        rt.execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)").expect("create table");
+        rt.execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)")
+            .expect("create table");
         rt.execute_query(
             "INSERT INTO items (id, status, note) VALUES \
              (1, 'azul|verde', 'literal!x'), \
@@ -1706,8 +1762,10 @@ mod tests {
         .expect("seed rows");
 
         // 1. Export TEXT with DELIMITER '|' and re-import into a copy table.
-        rt.execute_query("CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)")
-            .expect("create text copy table");
+        rt.execute_query(
+            "CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
+        )
+        .expect("create text copy table");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let export_task = tokio::spawn(async move {
@@ -1728,7 +1786,10 @@ mod tests {
                 (other, _) => panic!("unexpected tag {other}"),
             }
         }
-        assert_eq!(read_backend_tag_and_body(&mut client).await, (b'C', b"COPY 3\0".to_vec()));
+        assert_eq!(
+            read_backend_tag_and_body(&mut client).await,
+            (b'C', b"COPY 3\0".to_vec())
+        );
         assert!(export_task.await.unwrap().unwrap());
         assert!(
             String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"),
@@ -1744,17 +1805,33 @@ mod tests {
         .await;
         assert_eq!((tag, body.as_slice()), (b'C', b"COPY 3\0".as_slice()));
 
-        let got = rt.execute_query("SELECT id, status, note FROM items_text_rt ORDER BY id ASC").expect("select");
+        let got = rt
+            .execute_query("SELECT id, status, note FROM items_text_rt ORDER BY id ASC")
+            .expect("select");
         assert_eq!(got.result.records.len(), 3);
-        assert_eq!(got.result.records[0].get("status"), Some(&Value::text("azul|verde")));
-        assert_eq!(got.result.records[0].get("note"), Some(&Value::text("literal!x")));
-        assert_eq!(got.result.records[1].get("status"), Some(&Value::text("back\\slash")));
-        assert_eq!(got.result.records[1].get("note"), Some(&Value::text("quote\"and!bang")));
+        assert_eq!(
+            got.result.records[0].get("status"),
+            Some(&Value::text("azul|verde"))
+        );
+        assert_eq!(
+            got.result.records[0].get("note"),
+            Some(&Value::text("literal!x"))
+        );
+        assert_eq!(
+            got.result.records[1].get("status"),
+            Some(&Value::text("back\\slash"))
+        );
+        assert_eq!(
+            got.result.records[1].get("note"),
+            Some(&Value::text("quote\"and!bang"))
+        );
         assert_eq!(got.result.records[2].get("note"), Some(&Value::Null));
 
         // 2. Import CSV with ESCAPE '!' containing quoted `"literal!x"` and `"quote!"and!!bang"`.
-        rt.execute_query("CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)")
-            .expect("create csv copy table");
+        rt.execute_query(
+            "CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
+        )
+        .expect("create csv copy table");
         let (tag, body) = run_copy_in(
             &rt,
             "COPY items_csv_rt (id, status, note) FROM STDIN WITH (FORMAT csv, QUOTE '\"', ESCAPE '!')",
@@ -1763,9 +1840,17 @@ mod tests {
         .await;
         assert_eq!((tag, body.as_slice()), (b'C', b"COPY 2\0".as_slice()));
 
-        let got_csv = rt.execute_query("SELECT id, note FROM items_csv_rt ORDER BY id ASC").expect("select csv");
+        let got_csv = rt
+            .execute_query("SELECT id, note FROM items_csv_rt ORDER BY id ASC")
+            .expect("select csv");
         assert_eq!(got_csv.result.records.len(), 2);
-        assert_eq!(got_csv.result.records[0].get("note"), Some(&Value::text("literal!x")));
-        assert_eq!(got_csv.result.records[1].get("note"), Some(&Value::text("quote\"and!bang")));
+        assert_eq!(
+            got_csv.result.records[0].get("note"),
+            Some(&Value::text("literal!x"))
+        );
+        assert_eq!(
+            got_csv.result.records[1].get("note"),
+            Some(&Value::text("quote\"and!bang"))
+        );
     }
 }

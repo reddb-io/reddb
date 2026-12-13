@@ -791,18 +791,53 @@ mod tests {
 
     #[test]
     fn classify_move_and_split_range_tiling_validation_and_apply() {
-        let policy = SplitPolicy { max_whole_move_bytes: 1_000, hot_traffic_threshold: 500 };
-        assert_eq!(classify_move(RangeLoad::idle(900), &policy), MoveKind::Whole);
-        assert_eq!(classify_move(RangeLoad::idle(1_001), &policy), MoveKind::Split);
-        assert_eq!(classify_move(RangeLoad { bytes_used: 10, read_ops: 300, write_ops: 200 }, &policy), MoveKind::Split);
-        assert_eq!(classify_move(RangeLoad { bytes_used: 10, read_ops: 250, write_ops: 249 }, &policy), MoveKind::Whole);
+        let policy = SplitPolicy {
+            max_whole_move_bytes: 1_000,
+            hot_traffic_threshold: 500,
+        };
+        assert_eq!(
+            classify_move(RangeLoad::idle(900), &policy),
+            MoveKind::Whole
+        );
+        assert_eq!(
+            classify_move(RangeLoad::idle(1_001), &policy),
+            MoveKind::Split
+        );
+        assert_eq!(
+            classify_move(
+                RangeLoad {
+                    bytes_used: 10,
+                    read_ops: 300,
+                    write_ops: 200
+                },
+                &policy
+            ),
+            MoveKind::Split
+        );
+        assert_eq!(
+            classify_move(
+                RangeLoad {
+                    bytes_used: 10,
+                    read_ops: 250,
+                    write_ops: 249
+                },
+                &policy
+            ),
+            MoveKind::Whole
+        );
 
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
         let range = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
 
         // Reject id collision & out-of-range split key.
         assert!(matches!(
-            split_range(&range, b"m", SplitSide::Upper, RangeId::new(1), ident("CN=node-b")),
+            split_range(
+                &range,
+                b"m",
+                SplitSide::Upper,
+                RangeId::new(1),
+                ident("CN=node-b")
+            ),
             Err(SplitError::MovedIdCollision { .. })
         ));
         let bounded = RangeOwnership::establish(
@@ -815,29 +850,62 @@ mod tests {
             PlacementMetadata::with_replication_factor(1),
         );
         assert!(matches!(
-            split_range(&bounded, b"z", SplitSide::Upper, RangeId::new(6), ident("CN=node-b")),
+            split_range(
+                &bounded,
+                b"z",
+                SplitSide::Upper,
+                RangeId::new(6),
+                ident("CN=node-b")
+            ),
             Err(SplitError::Bounds(_))
         ));
 
         // Valid split tiles [Min, "m") and ["m", Max) with target enlisted on moved child.
-        let split = split_range(&range, b"m", SplitSide::Upper, RangeId::new(2), ident("CN=node-b")).unwrap();
+        let split = split_range(
+            &range,
+            b"m",
+            SplitSide::Upper,
+            RangeId::new(2),
+            ident("CN=node-b"),
+        )
+        .unwrap();
         assert_eq!(
-            (split.retained().range_id(), split.retained().bounds().lower(), split.retained().bounds().upper()),
+            (
+                split.retained().range_id(),
+                split.retained().bounds().lower(),
+                split.retained().bounds().upper()
+            ),
             (RangeId::new(1), &RangeBound::Min, &RangeBound::key(b"m"))
         );
         assert_eq!(
-            (split.moved().range_id(), split.moved().bounds().lower(), split.moved().bounds().upper()),
+            (
+                split.moved().range_id(),
+                split.moved().bounds().lower(),
+                split.moved().bounds().upper()
+            ),
             (RangeId::new(2), &RangeBound::key(b"m"), &RangeBound::Max)
         );
-        assert_eq!((split.retained().owner(), split.moved().owner()), (&ident("CN=node-a"), &ident("CN=node-a")));
-        assert_eq!(split.moved().role_of(&ident("CN=node-b")), RangeRole::Replica);
+        assert_eq!(
+            (split.retained().owner(), split.moved().owner()),
+            (&ident("CN=node-a"), &ident("CN=node-a"))
+        );
+        assert_eq!(
+            split.moved().role_of(&ident("CN=node-b")),
+            RangeRole::Replica
+        );
         assert_eq!(split.retained().epoch(), range.epoch());
         assert!(split.retained().version() > range.version());
 
         split.apply(&mut catalog).unwrap();
         assert_eq!(catalog.range_count(), 2);
-        assert_eq!(catalog.route(&orders, b"a").unwrap().range_id(), RangeId::new(1));
-        assert_eq!(catalog.route(&orders, b"z").unwrap().range_id(), RangeId::new(2));
+        assert_eq!(
+            catalog.route(&orders, b"a").unwrap().range_id(),
+            RangeId::new(1)
+        );
+        assert_eq!(
+            catalog.route(&orders, b"z").unwrap().range_id(),
+            RangeId::new(2)
+        );
     }
 
     #[test]
@@ -845,16 +913,38 @@ mod tests {
         // Reject incumbent target; valid begin enlists target as replica.
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
         assert!(matches!(
-            MoveRange::begin(&mut catalog, orders.clone(), RangeId::new(1), ident("CN=node-a")),
+            MoveRange::begin(
+                &mut catalog,
+                orders.clone(),
+                RangeId::new(1),
+                ident("CN=node-a")
+            ),
             Err(MoveError::TargetIsOwner { .. })
         ));
-        let mut mv = MoveRange::begin(&mut catalog, orders.clone(), RangeId::new(1), ident("CN=node-b")).unwrap();
-        assert_eq!((mv.phase(), mv.source()), (MovePhase::CopyingSnapshot, &ident("CN=node-a")));
-        assert_eq!(catalog.range(&orders, RangeId::new(1)).unwrap().role_of(&ident("CN=node-b")), RangeRole::Replica);
+        let mut mv = MoveRange::begin(
+            &mut catalog,
+            orders.clone(),
+            RangeId::new(1),
+            ident("CN=node-b"),
+        )
+        .unwrap();
+        assert_eq!(
+            (mv.phase(), mv.source()),
+            (MovePhase::CopyingSnapshot, &ident("CN=node-a"))
+        );
+        assert_eq!(
+            catalog
+                .range(&orders, RangeId::new(1))
+                .unwrap()
+                .role_of(&ident("CN=node-b")),
+            RangeRole::Replica
+        );
 
         // During snapshot copy: old owner serves writes; target rejected.
         let serving_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
-        assert!(catalog.admit_public_write(&ident("CN=node-a"), &orders, b"k", serving_epoch).is_ok());
+        assert!(catalog
+            .admit_public_write(&ident("CN=node-a"), &orders, b"k", serving_epoch)
+            .is_ok());
         assert!(matches!(
             catalog.admit_public_write(&ident("CN=node-b"), &orders, b"k", serving_epoch),
             Err(RangeWriteReject::NotOwner { .. })
@@ -872,7 +962,14 @@ mod tests {
                 record(1, 1, 130, 1),
             ])
             .unwrap();
-        assert_eq!((plan.apply_count(), plan.rejected.len(), mv.position().unwrap().applied_lsn), (3, 1, 130));
+        assert_eq!(
+            (
+                plan.apply_count(),
+                plan.rejected.len(),
+                mv.position().unwrap().applied_lsn
+            ),
+            (3, 1, 130)
+        );
         assert!(mv.has_caught_up(CommitWatermark::new(1, 130)));
         assert!(!mv.has_caught_up(CommitWatermark::new(1, 200)));
 
@@ -881,18 +978,31 @@ mod tests {
             mv.cut_over(&mut catalog, CommitWatermark::new(1, 200)),
             Err(MoveError::TargetBehindWatermark { .. })
         ));
-        assert_eq!((mv.phase(), catalog.range(&orders, RangeId::new(1)).unwrap().owner()), (MovePhase::CatchingUp, &ident("CN=node-a")));
+        assert_eq!(
+            (
+                mv.phase(),
+                catalog.range(&orders, RangeId::new(1)).unwrap().owner()
+            ),
+            (MovePhase::CatchingUp, &ident("CN=node-a"))
+        );
 
         // Cutover at caught-up watermark completes, fences old owner, admits new owner.
-        let outcome = mv.cut_over(&mut catalog, CommitWatermark::new(1, 130)).unwrap();
-        assert_eq!((mv.phase(), outcome.kind), (MovePhase::Completed, TransitionKind::Handoff));
+        let outcome = mv
+            .cut_over(&mut catalog, CommitWatermark::new(1, 130))
+            .unwrap();
+        assert_eq!(
+            (mv.phase(), outcome.kind),
+            (MovePhase::Completed, TransitionKind::Handoff)
+        );
         assert!(outcome.fenced_old_owner());
         assert!(matches!(
             catalog.admit_public_write(&ident("CN=node-a"), &orders, b"k", serving_epoch),
             Err(RangeWriteReject::NotOwner { .. } | RangeWriteReject::StaleEpoch { .. })
         ));
         let new_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
-        assert!(catalog.admit_public_write(&ident("CN=node-b"), &orders, b"k", new_epoch).is_ok());
+        assert!(catalog
+            .admit_public_write(&ident("CN=node-b"), &orders, b"k", new_epoch)
+            .is_ok());
 
         // Authorized cutover rejects wrong authority and succeeds for matching authority.
         let (mut auth_cat, o2) = catalog_with("CN=node-a", &[]);
@@ -902,15 +1012,35 @@ mod tests {
             [o2.clone()],
         )
         .unwrap();
-        let mut amv = MoveRange::begin_authorized(&mut auth_cat, o2.clone(), RangeId::new(1), ident("CN=node-b"), auth, &ident("CN=pa-commerce")).unwrap();
+        let mut amv = MoveRange::begin_authorized(
+            &mut auth_cat,
+            o2.clone(),
+            RangeId::new(1),
+            ident("CN=node-b"),
+            auth,
+            &ident("CN=pa-commerce"),
+        )
+        .unwrap();
         amv.complete_snapshot(CommitWatermark::new(1, 10)).unwrap();
         amv.record_catch_up(&[record(1, 1, 20, 1)]).unwrap();
         assert!(matches!(
-            amv.cut_over_authorized(&mut auth_cat, CommitWatermark::new(1, 20), &ident("CN=pa-analytics")),
+            amv.cut_over_authorized(
+                &mut auth_cat,
+                CommitWatermark::new(1, 20),
+                &ident("CN=pa-analytics")
+            ),
             Err(MoveError::WrongPlacementAuthority { .. })
         ));
-        assert_eq!(auth_cat.range(&o2, RangeId::new(1)).unwrap().owner(), &ident("CN=node-a"));
-        amv.cut_over_authorized(&mut auth_cat, CommitWatermark::new(1, 20), &ident("CN=pa-commerce")).unwrap();
+        assert_eq!(
+            auth_cat.range(&o2, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-a")
+        );
+        amv.cut_over_authorized(
+            &mut auth_cat,
+            CommitWatermark::new(1, 20),
+            &ident("CN=pa-commerce"),
+        )
+        .unwrap();
         let moved = auth_cat.range(&o2, RangeId::new(1)).unwrap();
         assert_eq!(moved.owner(), &ident("CN=node-b"));
         assert!(moved.epoch().value() > OwnershipEpoch::initial().value());
@@ -918,18 +1048,43 @@ mod tests {
         // End-to-end split-and-move relocates only upper subrange (id 2).
         let (mut split_cat, o3) = catalog_with("CN=node-a", &[]);
         let r = split_cat.range(&o3, RangeId::new(1)).unwrap().clone();
-        split_range(&r, b"m", SplitSide::Upper, RangeId::new(2), ident("CN=node-b"))
-            .unwrap()
-            .apply(&mut split_cat)
-            .unwrap();
-        let mut smv = MoveRange::begin(&mut split_cat, o3.clone(), RangeId::new(2), ident("CN=node-b")).unwrap();
+        split_range(
+            &r,
+            b"m",
+            SplitSide::Upper,
+            RangeId::new(2),
+            ident("CN=node-b"),
+        )
+        .unwrap()
+        .apply(&mut split_cat)
+        .unwrap();
+        let mut smv = MoveRange::begin(
+            &mut split_cat,
+            o3.clone(),
+            RangeId::new(2),
+            ident("CN=node-b"),
+        )
+        .unwrap();
         smv.complete_snapshot(CommitWatermark::new(1, 10)).unwrap();
         smv.record_catch_up(&[record(2, 1, 20, 1)]).unwrap();
-        smv.cut_over(&mut split_cat, CommitWatermark::new(1, 20)).unwrap();
-        assert_eq!(split_cat.range(&o3, RangeId::new(1)).unwrap().owner(), &ident("CN=node-a"));
-        assert_eq!(split_cat.range(&o3, RangeId::new(2)).unwrap().owner(), &ident("CN=node-b"));
-        assert_eq!(split_cat.route(&o3, b"a").unwrap().owner(), &ident("CN=node-a"));
-        assert_eq!(split_cat.route(&o3, b"z").unwrap().owner(), &ident("CN=node-b"));
+        smv.cut_over(&mut split_cat, CommitWatermark::new(1, 20))
+            .unwrap();
+        assert_eq!(
+            split_cat.range(&o3, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-a")
+        );
+        assert_eq!(
+            split_cat.range(&o3, RangeId::new(2)).unwrap().owner(),
+            &ident("CN=node-b")
+        );
+        assert_eq!(
+            split_cat.route(&o3, b"a").unwrap().owner(),
+            &ident("CN=node-a")
+        );
+        assert_eq!(
+            split_cat.route(&o3, b"z").unwrap().owner(),
+            &ident("CN=node-b")
+        );
     }
 
     #[test]
@@ -945,7 +1100,10 @@ mod tests {
         )
         .unwrap();
         assert!(ok.promoted());
-        assert_eq!(cat_ok.range(&orders, RangeId::new(1)).unwrap().owner(), &ident("CN=node-b"));
+        assert_eq!(
+            cat_ok.range(&orders, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-b")
+        );
 
         let (mut cat_lag, orders2) = catalog_with("CN=node-a", &["CN=node-b"]);
         let lag = recover_interrupted_move(
@@ -958,8 +1116,17 @@ mod tests {
         )
         .unwrap();
         assert!(!lag.promoted());
-        assert!(matches!(lag, MoveRecovery::AbortedSourceRetained { applied_lsn: 40, .. }));
+        assert!(matches!(
+            lag,
+            MoveRecovery::AbortedSourceRetained {
+                applied_lsn: 40,
+                ..
+            }
+        ));
         let r = cat_lag.range(&orders2, RangeId::new(1)).unwrap();
-        assert_eq!((r.owner(), r.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
+        assert_eq!(
+            (r.owner(), r.epoch()),
+            (&ident("CN=node-a"), OwnershipEpoch::initial())
+        );
     }
 }

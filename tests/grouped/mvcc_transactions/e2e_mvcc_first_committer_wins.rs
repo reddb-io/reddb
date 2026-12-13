@@ -52,8 +52,15 @@ fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
 }
 
 fn seed_row(rt: &RedDBRuntime, conn: u64, table: &str) -> u64 {
-    exec_on(rt, conn, &format!("CREATE TABLE {table} (id INT, label TEXT)"));
-    exec(rt, &format!("INSERT INTO {table} (id, label) VALUES (1, 'base')"));
+    exec_on(
+        rt,
+        conn,
+        &format!("CREATE TABLE {table} (id INT, label TEXT)"),
+    );
+    exec(
+        rt,
+        &format!("INSERT INTO {table} (id, label) VALUES (1, 'base')"),
+    );
     rid(rt, table, 1)
 }
 
@@ -281,8 +288,14 @@ fn concurrent_updates_different_logical_rows_both_commit() {
     exec_on(&rt, 43913, "COMMIT");
 
     set_current_connection_id(43914);
-    assert_eq!(label_for(&rt, "fcw_distinct", eid1).as_deref(), Some("first"));
-    assert_eq!(label_for(&rt, "fcw_distinct", eid2).as_deref(), Some("second"));
+    assert_eq!(
+        label_for(&rt, "fcw_distinct", eid1).as_deref(),
+        Some("first")
+    );
+    assert_eq!(
+        label_for(&rt, "fcw_distinct", eid2).as_deref(),
+        Some("second")
+    );
     clear_current_connection_id();
 }
 
@@ -297,11 +310,18 @@ fn update_then_delete_same_logical_row_conflicts() {
         43922,
         &format!("UPDATE fcw_update_delete SET label = 'kept' WHERE rid = {eid}"),
     );
-    exec_on(&rt, 43923, &format!("DELETE FROM fcw_update_delete WHERE rid = {eid}"));
+    exec_on(
+        &rt,
+        43923,
+        &format!("DELETE FROM fcw_update_delete WHERE rid = {eid}"),
+    );
     exec_on(&rt, 43922, "COMMIT");
     assert_conflict(&err_on(&rt, 43923, "COMMIT"));
     set_current_connection_id(43924);
-    assert_eq!(label_for(&rt, "fcw_update_delete", eid).as_deref(), Some("kept"));
+    assert_eq!(
+        label_for(&rt, "fcw_update_delete", eid).as_deref(),
+        Some("kept")
+    );
     clear_current_connection_id();
 }
 
@@ -311,7 +331,11 @@ fn delete_then_update_same_logical_row_conflicts() {
     let eid = seed_row(&rt, 43931, "fcw_delete_update");
     exec_on(&rt, 43932, "BEGIN");
     exec_on(&rt, 43933, "BEGIN");
-    exec_on(&rt, 43932, &format!("DELETE FROM fcw_delete_update WHERE rid = {eid}"));
+    exec_on(
+        &rt,
+        43932,
+        &format!("DELETE FROM fcw_delete_update WHERE rid = {eid}"),
+    );
     exec_on(
         &rt,
         43933,
@@ -330,7 +354,10 @@ fn enclosing_rollback_discards_released_writes_on_reopen() {
     let path = dir.path().join("released.rdb");
     let rt = open_wal(&path);
     exec(&rt, "CREATE TABLE released_writes (id INT, label TEXT)");
-    exec(&rt, "INSERT INTO released_writes (id, label) VALUES (1,'base')");
+    exec(
+        &rt,
+        "INSERT INTO released_writes (id, label) VALUES (1,'base')",
+    );
     let row = rid(&rt, "released_writes", 1);
     rt.checkpoint().expect("checkpoint");
     for sql in [
@@ -347,7 +374,10 @@ fn enclosing_rollback_discards_released_writes_on_reopen() {
     ] {
         exec(&rt, sql);
     }
-    assert_eq!(label_for(&rt, "released_writes", row).as_deref(), Some("keep"));
+    assert_eq!(
+        label_for(&rt, "released_writes", row).as_deref(),
+        Some("keep")
+    );
     drop(rt);
     let reopened = open_wal(&path);
     let rows = query(&reopened, "SELECT id, label, rid FROM released_writes");
@@ -383,19 +413,31 @@ fn stale_transaction_conflicts_with_autocommit_update() {
 
     exec_on(&rt, 43945, "SAVEPOINT before_delete");
     exec(&rt, "SAVEPOINT inner_delete");
-    exec(&rt, &format!("DELETE FROM fcw_autocommit WHERE rid = {eid}"));
+    exec(
+        &rt,
+        &format!("DELETE FROM fcw_autocommit WHERE rid = {eid}"),
+    );
     exec(&rt, "RELEASE SAVEPOINT inner_delete");
-    assert!(query(&rt, "SELECT label FROM fcw_autocommit").result.records.is_empty());
+    assert!(query(&rt, "SELECT label FROM fcw_autocommit")
+        .result
+        .records
+        .is_empty());
     set_current_connection_id(43944);
     let scanned = query(&rt, "SELECT label FROM fcw_autocommit");
     assert_eq!(scanned.result.records.len(), 1);
     assert_eq!(text(&scanned.result.records[0], "label"), "auto");
 
     exec_on(&rt, 43945, "ROLLBACK TO SAVEPOINT before_delete");
-    assert_eq!(label_for(&rt, "fcw_autocommit", eid).as_deref(), Some("base"));
+    assert_eq!(
+        label_for(&rt, "fcw_autocommit", eid).as_deref(),
+        Some("base")
+    );
     exec(&rt, "COMMIT");
     set_current_connection_id(43944);
-    assert_eq!(label_for(&rt, "fcw_autocommit", eid).as_deref(), Some("auto"));
+    assert_eq!(
+        label_for(&rt, "fcw_autocommit", eid).as_deref(),
+        Some("auto")
+    );
     clear_current_connection_id();
 }
 
@@ -406,12 +448,16 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
 
     exec_on(&rt, 43962, "BEGIN");
     let first_id = text(
-        &query(&rt, "QUEUE PUSH fcw_dedup 'first' DEDUP 'producer-1'").result.records[0],
+        &query(&rt, "QUEUE PUSH fcw_dedup 'first' DEDUP 'producer-1'")
+            .result
+            .records[0],
         "message_id",
     );
     exec_on(&rt, 43963, "BEGIN");
     let second_id = text(
-        &query(&rt, "QUEUE PUSH fcw_dedup 'second' DEDUP 'producer-1'").result.records[0],
+        &query(&rt, "QUEUE PUSH fcw_dedup 'second' DEDUP 'producer-1'")
+            .result
+            .records[0],
         "message_id",
     );
     assert_ne!(
@@ -426,12 +472,19 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
     let retry = query(&rt, "QUEUE PUSH fcw_dedup 'retry' DEDUP 'producer-1'");
     assert_eq!(text(&retry.result.records[0], "message_id"), first_id);
     exec(&rt, "COMMIT");
-    assert_eq!(uint(&query(&rt, "QUEUE LEN fcw_dedup").result.records[0], "len"), 1);
+    assert_eq!(
+        uint(&query(&rt, "QUEUE LEN fcw_dedup").result.records[0], "len"),
+        1
+    );
 
     exec_on(&rt, 43965, "BEGIN");
     let rolled_back_id = text(
-        &query(&rt, "QUEUE PUSH fcw_dedup 'rolled-back' DEDUP 'producer-rollback'").result.records
-            [0],
+        &query(
+            &rt,
+            "QUEUE PUSH fcw_dedup 'rolled-back' DEDUP 'producer-rollback'",
+        )
+        .result
+        .records[0],
         "message_id",
     );
     exec(&rt, "ROLLBACK");
@@ -446,7 +499,10 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
         rolled_back_id,
         "rolled-back dedup outcome must not be reused"
     );
-    assert_eq!(uint(&query(&rt, "QUEUE LEN fcw_dedup").result.records[0], "len"), 2);
+    assert_eq!(
+        uint(&query(&rt, "QUEUE LEN fcw_dedup").result.records[0], "len"),
+        2
+    );
     clear_current_connection_id();
 }
 
@@ -459,7 +515,10 @@ fn read_committed_stale_update_conflicts_with_concurrent_commit() {
     assert_eq!(label_for(&rt, "fcw_rc", eid).as_deref(), Some("base"));
 
     exec_on(&rt, 43953, "BEGIN");
-    exec(&rt, &format!("UPDATE fcw_rc SET label = 'first' WHERE rid = {eid}"));
+    exec(
+        &rt,
+        &format!("UPDATE fcw_rc SET label = 'first' WHERE rid = {eid}"),
+    );
     exec(&rt, "COMMIT");
 
     exec_on(

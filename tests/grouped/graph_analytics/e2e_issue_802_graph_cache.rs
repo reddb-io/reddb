@@ -16,10 +16,10 @@
 
 use crate::support::graph_node_id;
 
+use crate::support::PersistentDbPath;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use crate::support::PersistentDbPath;
 
 /// Run `louvain(g)` and return a map of node_id -> community_id.
 fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {

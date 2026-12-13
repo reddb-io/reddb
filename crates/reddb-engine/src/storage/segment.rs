@@ -3120,7 +3120,9 @@ mod tests {
     }
 
     fn keyed_probe(segment: &GrowingSegment, key: &str) -> Option<EntityId> {
-        segment.find_key_entity(key, true, &mut |_| true).map(|e| e.id)
+        segment
+            .find_key_entity(key, true, &mut |_| true)
+            .map(|e| e.id)
     }
 
     fn dedup_row(id: u64, queue: &str, key: &str, expires: u64) -> UnifiedEntity {
@@ -3132,7 +3134,12 @@ mod tests {
                 Value::text(key),
                 Value::UnsignedInteger(expires),
             ],
-            vec!["kind".into(), "queue".into(), "dedup_key".into(), "expires_at_ns".into()],
+            vec![
+                "kind".into(),
+                "queue".into(),
+                "dedup_key".into(),
+                "expires_at_ns".into(),
+            ],
         ));
         entity
     }
@@ -3142,13 +3149,23 @@ mod tests {
     }
 
     fn pruning_edge(id: u64) -> UnifiedEntity {
-        UnifiedEntity::graph_edge(EntityId::new(id), "mixed", "a", "b", 1.0, Default::default())
+        UnifiedEntity::graph_edge(
+            EntityId::new(id),
+            "mixed",
+            "a",
+            "b",
+            1.0,
+            Default::default(),
+        )
     }
 
     fn primary_key_row(id: u64, key: Value) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(id),
-            EntityKind::TableRow { table: "keys".into(), row_id: id },
+            EntityKind::TableRow {
+                table: "keys".into(),
+                row_id: id,
+            },
             EntityData::Row(RowData::with_names(
                 vec![Value::text("payload"), key],
                 vec!["payload".into(), "primary".into()],
@@ -3156,21 +3173,39 @@ mod tests {
         )
     }
 
-    fn primary_key_probe(segment: &GrowingSegment, key: Value, exclude: Option<EntityId>) -> Option<EntityId> {
-        segment.find_unique_key_conflict(&[vec!["primary".into()]], 0, &[format!("{key:?}")], exclude, &|_| true)
+    fn primary_key_probe(
+        segment: &GrowingSegment,
+        key: Value,
+        exclude: Option<EntityId>,
+    ) -> Option<EntityId> {
+        segment.find_unique_key_conflict(
+            &[vec!["primary".into()]],
+            0,
+            &[format!("{key:?}")],
+            exclude,
+            &|_| true,
+        )
     }
 
     #[test]
     fn bulk_checkpoint_journal_preserves_prior_changes_and_ignores_rejected_batches() {
         let mut segment = GrowingSegment::new(1, "keys");
         segment.insert(keyed_row(1, "one", 1, 0)).expect("row");
-        segment.bulk_insert(vec![keyed_row(2, "two", 1, 0), keyed_row(3, "three", 1, 0)]).expect("batch");
-        assert_eq!(segment.checkpoint_mutations_since(0), Some(vec![EntityId::new(1), EntityId::new(2), EntityId::new(3)]));
+        segment
+            .bulk_insert(vec![keyed_row(2, "two", 1, 0), keyed_row(3, "three", 1, 0)])
+            .expect("batch");
+        assert_eq!(
+            segment.checkpoint_mutations_since(0),
+            Some(vec![EntityId::new(1), EntityId::new(2), EntityId::new(3)])
+        );
         let revision = segment.checkpoint_revision();
         segment.bulk_insert(Vec::new()).expect("empty batch");
         assert_eq!(segment.checkpoint_revision(), revision);
         segment.seal().expect("seal segment");
-        assert!(matches!(segment.bulk_insert(vec![keyed_row(4, "four", 1, 0)]), Err(SegmentError::NotWritable)));
+        assert!(matches!(
+            segment.bulk_insert(vec![keyed_row(4, "four", 1, 0)]),
+            Err(SegmentError::NotWritable)
+        ));
         assert_eq!(segment.checkpoint_revision(), revision);
         assert_eq!(segment.checkpoint_mutations_since(revision), Some(vec![]));
     }
@@ -3180,16 +3215,32 @@ mod tests {
         const ROWS: u64 = 1700;
         let mut segment = GrowingSegment::new(1, "keys");
         for id in 1..=ROWS {
-            segment.insert(keyed_row(id, "export", 1, 0)).expect("seed export");
+            segment
+                .insert(keyed_row(id, "export", 1, 0))
+                .expect("seed export");
         }
         let baseline = segment.checkpoint_revision();
         for id in 1..=ROWS {
-            segment.update(keyed_row(id, "export", 1, 2)).expect("supersede");
+            segment
+                .update(keyed_row(id, "export", 1, 2))
+                .expect("supersede");
             let delivered = ROWS + id;
-            segment.insert(keyed_row(delivered, "export", 2, 0)).expect("delivered");
-            segment.update(keyed_row(delivered, "export", 2, 3)).expect("acknowledge");
-            segment.insert(keyed_row(2 * ROWS + id, "export", 3, 0)).expect("final version");
-            assert_eq!(segment.delete_batch(&[EntityId::new(id), EntityId::new(delivered)]).expect("GC").len(), 2);
+            segment
+                .insert(keyed_row(delivered, "export", 2, 0))
+                .expect("delivered");
+            segment
+                .update(keyed_row(delivered, "export", 2, 3))
+                .expect("acknowledge");
+            segment
+                .insert(keyed_row(2 * ROWS + id, "export", 3, 0))
+                .expect("final version");
+            assert_eq!(
+                segment
+                    .delete_batch(&[EntityId::new(id), EntityId::new(delivered)])
+                    .expect("GC")
+                    .len(),
+                2
+            );
         }
         let actual: BTreeSet<_> = segment
             .checkpoint_mutations_since(baseline)
@@ -3203,18 +3254,28 @@ mod tests {
     #[test]
     fn checkpoint_journal_preserves_cold_changes_during_hot_row_churn() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.insert(keyed_row(1, "cold", 1, 0)).expect("cold row");
+        segment
+            .insert(keyed_row(1, "cold", 1, 0))
+            .expect("cold row");
         segment.insert(keyed_row(2, "hot", 1, 0)).expect("hot row");
         for xid in 2..=(5 * CHECKPOINT_MUTATIONS_MAX) as u64 {
-            segment.update(keyed_row(2, "hot", xid, 0)).expect("hot edit");
+            segment
+                .update(keyed_row(2, "hot", xid, 0))
+                .expect("hot edit");
         }
         let changed: BTreeSet<_> = segment
             .checkpoint_mutations_since(0)
             .expect("two physical IDs never exhaust the distinct-ID bound")
             .into_iter()
             .collect();
-        assert_eq!(changed, [EntityId::new(1), EntityId::new(2)].into_iter().collect());
-        assert!(segment.checkpoint_tracking_bytes() <= 1024 * 1024, "retained proof memory must stay bounded");
+        assert_eq!(
+            changed,
+            [EntityId::new(1), EntityId::new(2)].into_iter().collect()
+        );
+        assert!(
+            segment.checkpoint_tracking_bytes() <= 1024 * 1024,
+            "retained proof memory must stay bounded"
+        );
     }
 
     #[test]
@@ -3236,7 +3297,10 @@ mod tests {
             history.push(id);
         }
         let now = segment.checkpoint_revision();
-        assert!(segment.checkpoint_mutations_since(0).is_none(), "evicted ID must invalidate older baseline");
+        assert!(
+            segment.checkpoint_mutations_since(0).is_none(),
+            "evicted ID must invalidate older baseline"
+        );
         let mut complete = 0;
         for baseline in [0, 1, now / 3, now / 2, now - 2048, now - 128, now] {
             if let Some(ids) = segment.checkpoint_mutations_since(baseline) {
@@ -3246,7 +3310,10 @@ mod tests {
                 complete += 1;
             }
         }
-        assert!(complete >= 3, "recent baselines must retain a complete proof");
+        assert!(
+            complete >= 3,
+            "recent baselines must retain a complete proof"
+        );
         assert!(segment.checkpoint_mutations_since(now + 1).is_none());
         assert!(segment.checkpoint_tracking_bytes() <= 1024 * 1024);
     }
@@ -3255,13 +3322,25 @@ mod tests {
     fn bulk_checkpoint_journal_exhaustion_keeps_a_bounded_complete_suffix() {
         let mut segment = GrowingSegment::new(1, "keys");
         segment
-            .bulk_insert((1..=CHECKPOINT_MUTATIONS_MAX as u64 + 1).map(|id| keyed_row(id, "key", 1, 0)).collect())
+            .bulk_insert(
+                (1..=CHECKPOINT_MUTATIONS_MAX as u64 + 1)
+                    .map(|id| keyed_row(id, "key", 1, 0))
+                    .collect(),
+            )
             .expect("large batch");
         assert!(segment.checkpoint_mutations_since(0).is_none());
-        assert_eq!(segment.checkpoint_mutations_since(1).expect("complete suffix").len(), CHECKPOINT_MUTATIONS_MAX);
+        assert_eq!(
+            segment
+                .checkpoint_mutations_since(1)
+                .expect("complete suffix")
+                .len(),
+            CHECKPOINT_MUTATIONS_MAX
+        );
         let revision = segment.checkpoint_revision();
         let id = EntityId::new(CHECKPOINT_MUTATIONS_MAX as u64 + 2);
-        segment.bulk_insert(vec![keyed_row(id.raw(), "next", 1, 0)]).expect("later batch");
+        segment
+            .bulk_insert(vec![keyed_row(id.raw(), "next", 1, 0)])
+            .expect("later batch");
         assert_eq!(segment.checkpoint_mutations_since(revision), Some(vec![id]));
         assert_eq!(segment.checkpoint_mutations.len(), CHECKPOINT_MUTATIONS_MAX);
     }
@@ -3269,9 +3348,19 @@ mod tests {
     #[test]
     fn queue_dedup_candidates_exclude_unrelated_history_and_track_mutations() {
         let mut segment = GrowingSegment::new(1, "meta");
-        segment.bulk_insert((1..=4096).map(|id| dedup_row(id, "other", "same", 1)).collect()).expect("unrelated");
-        segment.insert(dedup_row(5000, "wanted", "same", 100)).expect("live key");
-        segment.insert(dedup_row(5001, "wanted", "old", 50)).expect("expired key");
+        segment
+            .bulk_insert(
+                (1..=4096)
+                    .map(|id| dedup_row(id, "other", "same", 1))
+                    .collect(),
+            )
+            .expect("unrelated");
+        segment
+            .insert(dedup_row(5000, "wanted", "same", 100))
+            .expect("live key");
+        segment
+            .insert(dedup_row(5001, "wanted", "old", 50))
+            .expect("expired key");
         let candidates = |segment: &GrowingSegment, key, now| {
             let mut ids = Vec::new();
             segment.visit_queue_dedup("wanted", key, now, &mut |e| {
@@ -3284,10 +3373,13 @@ mod tests {
         assert_eq!(candidates(&segment, Some("same"), 50), vec![5000]);
         assert!(candidates(&segment, Some("absent"), 50).is_empty());
         assert_eq!(candidates(&segment, None, 50), vec![5001]);
-        segment.update(dedup_row(5000, "wanted", "changed", 40)).expect("replace indexed fields");
+        segment
+            .update(dedup_row(5000, "wanted", "changed", 40))
+            .expect("replace indexed fields");
         assert!(candidates(&segment, Some("same"), 50).is_empty());
         assert_eq!(candidates(&segment, None, 50), vec![5000, 5001]);
-        *segment.get_mut(EntityId::new(5000)).expect("raw access") = dedup_row(5000, "wanted", "raw", 200);
+        *segment.get_mut(EntityId::new(5000)).expect("raw access") =
+            dedup_row(5000, "wanted", "raw", 200);
         assert_eq!(candidates(&segment, Some("raw"), 100), vec![5000]);
         assert_eq!(candidates(&segment, None, 100), vec![5001]);
         segment.force_delete(EntityId::new(5001));
@@ -3298,31 +3390,55 @@ mod tests {
     fn key_lookup_visits_only_requested_key_versions() {
         let mut segment = GrowingSegment::new(1, "keys");
         segment
-            .bulk_insert((1..=4096).map(|id| keyed_row(id, &format!("other-{id}"), 1, 0)).collect())
+            .bulk_insert(
+                (1..=4096)
+                    .map(|id| keyed_row(id, &format!("other-{id}"), 1, 0))
+                    .collect(),
+            )
             .expect("unrelated rows");
-        segment.insert(keyed_row(5000, "wanted", 2, 8)).expect("old version");
-        segment.insert(keyed_row(5001, "wanted", 8, 0)).expect("new version");
+        segment
+            .insert(keyed_row(5000, "wanted", 2, 8))
+            .expect("old version");
+        segment
+            .insert(keyed_row(5001, "wanted", 8, 0))
+            .expect("new version");
         let mut visits = 0;
         let result = segment.find_key_entity("wanted", true, &mut |e| {
             visits += 1;
             e.xmin < 8
         });
         assert_eq!(result.map(|e| e.id), Some(EntityId::new(5000)));
-        assert_eq!(visits, 2, "unrelated rows must never reach visibility evaluation");
+        assert_eq!(
+            visits, 2,
+            "unrelated rows must never reach visibility evaluation"
+        );
         assert_eq!(keyed_probe(&segment, "wanted"), Some(EntityId::new(5001)));
         let mut misses = 0;
-        assert!(segment.find_key_entity("absent", true, &mut |_| { misses += 1; true }).is_none());
+        assert!(segment
+            .find_key_entity("absent", true, &mut |_| {
+                misses += 1;
+                true
+            })
+            .is_none());
         assert_eq!(misses, 0);
 
         let mut collision = SegmentKeyLookup::default();
         collision.insert(&keyed_row(1, "wanted", 1, 0));
-        assert!(segment.find_key_candidate(&collision, "wanted", true, &mut |_| true).is_none());
+        assert!(segment
+            .find_key_candidate(&collision, "wanted", true, &mut |_| true)
+            .is_none());
     }
 
     #[test]
     fn raw_mutation_does_not_disable_unrelated_key_candidates() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.bulk_insert((1..=4096).map(|id| keyed_row(id, &format!("key-{id}"), 1, 0)).collect()).expect("rows");
+        segment
+            .bulk_insert(
+                (1..=4096)
+                    .map(|id| keyed_row(id, &format!("key-{id}"), 1, 0))
+                    .collect(),
+            )
+            .expect("rows");
         for _ in 0..3 {
             *segment.get_mut(EntityId::new(1)).expect("mutable") = keyed_row(1, "renamed", 2, 0);
         }
@@ -3333,33 +3449,81 @@ mod tests {
         assert_eq!(keyed_probe(&segment, "renamed"), Some(EntityId::new(1)));
         assert_eq!(keyed_probe(&segment, "key-4096"), Some(EntityId::new(4096)));
         segment.delete(EntityId::new(1)).expect("delete raw row");
-        assert_eq!(segment.key_lookup.as_ref().unwrap().mutated_candidates().count(), 0);
+        assert_eq!(
+            segment
+                .key_lookup
+                .as_ref()
+                .unwrap()
+                .mutated_candidates()
+                .count(),
+            0
+        );
         assert_eq!(keyed_probe(&segment, "renamed"), None);
     }
 
     #[test]
     fn key_lookup_tracks_mutations_sealing_and_adoption() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.bulk_insert(vec![keyed_row(1, "flat", 1, 0)]).expect("flat row");
-        segment.insert(keyed_row(3, "hash", 1, 0)).expect("hash fallback");
-        segment.bulk_insert(vec![keyed_row(5, "gap", 1, 0)]).expect("bulk gap");
+        segment
+            .bulk_insert(vec![keyed_row(1, "flat", 1, 0)])
+            .expect("flat row");
+        segment
+            .insert(keyed_row(3, "hash", 1, 0))
+            .expect("hash fallback");
+        segment
+            .bulk_insert(vec![keyed_row(5, "gap", 1, 0)])
+            .expect("bulk gap");
         assert!(segment.key_lookup.as_ref().expect("index").memory_bytes() > 0);
         assert_eq!(keyed_probe(&segment, "gap"), Some(EntityId::new(5)));
-        segment.update(keyed_row(3, "renamed", 2, 0)).expect("rename key");
-        assert!(segment.key_lookup.is_some(), "key replacements maintain the index");
-        assert_eq!((keyed_probe(&segment, "hash"), keyed_probe(&segment, "renamed")), (None, Some(EntityId::new(3))));
+        segment
+            .update(keyed_row(3, "renamed", 2, 0))
+            .expect("rename key");
+        assert!(
+            segment.key_lookup.is_some(),
+            "key replacements maintain the index"
+        );
+        assert_eq!(
+            (
+                keyed_probe(&segment, "hash"),
+                keyed_probe(&segment, "renamed")
+            ),
+            (None, Some(EntityId::new(3)))
+        );
 
         *segment.get_mut(EntityId::new(3)).expect("mutable row") = keyed_row(3, "raw", 3, 0);
-        assert!(segment.key_lookup.is_some(), "raw mutation preserves unaffected key candidates");
-        assert_eq!((keyed_probe(&segment, "renamed"), keyed_probe(&segment, "raw")), (None, Some(EntityId::new(3))));
+        assert!(
+            segment.key_lookup.is_some(),
+            "raw mutation preserves unaffected key candidates"
+        );
+        assert_eq!(
+            (
+                keyed_probe(&segment, "renamed"),
+                keyed_probe(&segment, "raw")
+            ),
+            (None, Some(EntityId::new(3)))
+        );
         segment.seal().expect("seal");
-        segment.force_update_with_metadata(&keyed_row(5, "sealed", 4, 0), &["key".into()], None).expect("sealed rename");
-        assert_eq!((keyed_probe(&segment, "gap"), keyed_probe(&segment, "sealed")), (None, Some(EntityId::new(5))));
+        segment
+            .force_update_with_metadata(&keyed_row(5, "sealed", 4, 0), &["key".into()], None)
+            .expect("sealed rename");
+        assert_eq!(
+            (
+                keyed_probe(&segment, "gap"),
+                keyed_probe(&segment, "sealed")
+            ),
+            (None, Some(EntityId::new(5)))
+        );
         assert!(segment.force_delete(EntityId::new(1)) && segment.force_delete(EntityId::new(3)));
-        assert_eq!((keyed_probe(&segment, "flat"), keyed_probe(&segment, "raw")), (None, None));
+        assert_eq!(
+            (keyed_probe(&segment, "flat"), keyed_probe(&segment, "raw")),
+            (None, None)
+        );
 
         let mut adopted = GrowingSegment::new(2, "keys");
-        segment.for_each_fast(|e| { adopted.adopt_entity(e.clone(), None); true });
+        segment.for_each_fast(|e| {
+            adopted.adopt_entity(e.clone(), None);
+            true
+        });
         assert_eq!(keyed_probe(&adopted, "sealed"), Some(EntityId::new(5)));
         assert!(adopted.evict_entity(EntityId::new(5)));
         assert_eq!(keyed_probe(&adopted, "sealed"), None);
@@ -3368,11 +3532,21 @@ mod tests {
     #[test]
     fn graph_presence_covers_bulk_gaps_inserts_and_adoption() {
         let mut segment = GrowingSegment::new(1, "mixed");
-        assert!(!segment.may_contain_graph_kind(GraphEntityKind::Node) && !segment.may_contain_graph_kind(GraphEntityKind::Edge));
+        assert!(
+            !segment.may_contain_graph_kind(GraphEntityKind::Node)
+                && !segment.may_contain_graph_kind(GraphEntityKind::Edge)
+        );
         segment
-            .bulk_insert(vec![UnifiedEntity::vector(EntityId::new(1), "mixed", vec![]), pruning_node(2), pruning_edge(4)])
+            .bulk_insert(vec![
+                UnifiedEntity::vector(EntityId::new(1), "mixed", vec![]),
+                pruning_node(2),
+                pruning_edge(4),
+            ])
             .expect("mixed bulk with gap");
-        assert!(segment.may_contain_graph_kind(GraphEntityKind::Node) && segment.may_contain_graph_kind(GraphEntityKind::Edge));
+        assert!(
+            segment.may_contain_graph_kind(GraphEntityKind::Node)
+                && segment.may_contain_graph_kind(GraphEntityKind::Edge)
+        );
         segment.seal().expect("seal");
         assert!(segment.force_delete(EntityId::new(2)) && segment.force_delete(EntityId::new(4)));
         // Deletion must not erase presence; reconstruction may safely tighten it.
@@ -3381,7 +3555,10 @@ mod tests {
         for item in segment.iter() {
             rebuilt.adopt_entity(item.clone(), None);
         }
-        assert!(!rebuilt.may_contain_graph_kind(GraphEntityKind::Node) && !rebuilt.may_contain_graph_kind(GraphEntityKind::Edge));
+        assert!(
+            !rebuilt.may_contain_graph_kind(GraphEntityKind::Node)
+                && !rebuilt.may_contain_graph_kind(GraphEntityKind::Edge)
+        );
         rebuilt.adopt_entity(pruning_node(5), None);
         assert!(rebuilt.may_contain_graph_kind(GraphEntityKind::Node));
         rebuilt.insert(pruning_edge(6)).expect("single edge");
@@ -3401,20 +3578,35 @@ mod tests {
                 }
                 match operation {
                     0 => segment.update(pruning_node(1)).expect("replace with node"),
-                    1 => segment.update_hot(pruning_node(1), &[]).expect("hot replacement"),
+                    1 => segment
+                        .update_hot(pruning_node(1), &[])
+                        .expect("hot replacement"),
                     2 => {
                         segment.seal().expect("seal vector");
-                        segment.force_update_with_metadata(&pruning_node(1), &[], None).expect("sealed replacement");
+                        segment
+                            .force_update_with_metadata(&pruning_node(1), &[], None)
+                            .expect("sealed replacement");
                     }
-                    _ => *segment.get_mut(EntityId::new(1)).expect("mutable vector") = pruning_node(1),
+                    _ => {
+                        *segment.get_mut(EntityId::new(1)).expect("mutable vector") =
+                            pruning_node(1)
+                    }
                 }
                 assert!(segment.may_contain_graph_kind(GraphEntityKind::Node));
-                assert!(matches!(segment.get(EntityId::new(1)).expect("node").kind, EntityKind::GraphNode(_)));
+                assert!(matches!(
+                    segment.get(EntityId::new(1)).expect("node").kind,
+                    EntityKind::GraphNode(_)
+                ));
                 if operation == 3 {
                     assert!(segment.may_contain_graph_kind(GraphEntityKind::Edge));
                 }
-                segment.force_update_with_metadata(&pruning_edge(1), &[], None).expect("replace with edge");
-                assert!(segment.may_contain_graph_kind(GraphEntityKind::Edge) && segment.may_contain_graph_kind(GraphEntityKind::Node));
+                segment
+                    .force_update_with_metadata(&pruning_edge(1), &[], None)
+                    .expect("replace with edge");
+                assert!(
+                    segment.may_contain_graph_kind(GraphEntityKind::Edge)
+                        && segment.may_contain_graph_kind(GraphEntityKind::Node)
+                );
             }
         }
     }
@@ -3422,24 +3614,67 @@ mod tests {
     #[test]
     fn unique_key_lookup_follows_segment_mutations_and_sealing() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.bulk_insert(vec![primary_key_row(1, Value::Integer(10))]).expect("bulk row");
+        segment
+            .bulk_insert(vec![primary_key_row(1, Value::Integer(10))])
+            .expect("bulk row");
         let payload_bytes = segment.memory_bytes();
-        assert_eq!(primary_key_probe(&segment, Value::Integer(10), None), Some(EntityId::new(1)));
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(10), None),
+            Some(EntityId::new(1))
+        );
         assert!(segment.memory_bytes() > payload_bytes);
-        segment.insert(primary_key_row(3, Value::Integer(30))).expect("hashmap fallback row");
-        segment.bulk_insert(vec![primary_key_row(4, Value::Integer(40))]).expect("bulk gap row");
-        assert_eq!(primary_key_probe(&segment, Value::Integer(40), None), Some(EntityId::new(4)));
-        assert_eq!(primary_key_probe(&segment, Value::Integer(30), None), Some(EntityId::new(3)));
-        segment.update_hot(primary_key_row(1, Value::Integer(11)), &["primary".into()]).expect("replace flat key");
+        segment
+            .insert(primary_key_row(3, Value::Integer(30)))
+            .expect("hashmap fallback row");
+        segment
+            .bulk_insert(vec![primary_key_row(4, Value::Integer(40))])
+            .expect("bulk gap row");
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(40), None),
+            Some(EntityId::new(4))
+        );
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(30), None),
+            Some(EntityId::new(3))
+        );
+        segment
+            .update_hot(primary_key_row(1, Value::Integer(11)), &["primary".into()])
+            .expect("replace flat key");
         assert_eq!(segment.unique_key_lookup_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(primary_key_probe(&segment, Value::Integer(10), None), None);
-        assert_eq!(primary_key_probe(&segment, Value::Integer(11), None), Some(EntityId::new(1)));
-        segment.delete_batch(&[EntityId::new(1), EntityId::new(3)]).expect("delete flat and map");
-        assert_eq!((primary_key_probe(&segment, Value::Integer(11), None), primary_key_probe(&segment, Value::Integer(30), None)), (None, None));
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(11), None),
+            Some(EntityId::new(1))
+        );
+        segment
+            .delete_batch(&[EntityId::new(1), EntityId::new(3)])
+            .expect("delete flat and map");
+        assert_eq!(
+            (
+                primary_key_probe(&segment, Value::Integer(11), None),
+                primary_key_probe(&segment, Value::Integer(30), None)
+            ),
+            (None, None)
+        );
         segment.seal().expect("seal");
-        assert_eq!(primary_key_probe(&segment, Value::Integer(40), None), Some(EntityId::new(4)));
-        segment.force_update_with_metadata(&primary_key_row(4, Value::Integer(41)), &["primary".into()], None).expect("sealed update");
-        assert_eq!((primary_key_probe(&segment, Value::Integer(40), None), primary_key_probe(&segment, Value::Integer(41), None)), (None, Some(EntityId::new(4))));
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(40), None),
+            Some(EntityId::new(4))
+        );
+        segment
+            .force_update_with_metadata(
+                &primary_key_row(4, Value::Integer(41)),
+                &["primary".into()],
+                None,
+            )
+            .expect("sealed update");
+        assert_eq!(
+            (
+                primary_key_probe(&segment, Value::Integer(40), None),
+                primary_key_probe(&segment, Value::Integer(41), None)
+            ),
+            (None, Some(EntityId::new(4)))
+        );
         assert!(segment.force_delete(EntityId::new(4)));
         assert_eq!(primary_key_probe(&segment, Value::Integer(41), None), None);
     }
@@ -3447,16 +3682,33 @@ mod tests {
     #[test]
     fn unique_key_lookup_survives_mvcc_xmax_update() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.bulk_insert(vec![primary_key_row(1, Value::Integer(10)), primary_key_row(2, Value::Integer(20))]).expect("bulk rows");
-        assert_eq!(primary_key_probe(&segment, Value::Integer(10), None), Some(EntityId::new(1)));
+        segment
+            .bulk_insert(vec![
+                primary_key_row(1, Value::Integer(10)),
+                primary_key_row(2, Value::Integer(20)),
+            ])
+            .expect("bulk rows");
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(10), None),
+            Some(EntityId::new(1))
+        );
         let bytes_before = segment.unique_key_lookup_bytes.load(Ordering::Relaxed);
         assert!(bytes_before > 0);
         let mut retired = primary_key_row(1, Value::Integer(10));
         retired.xmax = 42;
         segment.update_hot(retired, &[]).expect("mvcc xmax update");
-        assert_eq!(segment.unique_key_lookup_bytes.load(Ordering::Relaxed), bytes_before);
         assert_eq!(
-            segment.find_unique_key_conflict(&[vec!["primary".into()]], 0, &[format!("{:?}", Value::Integer(10))], None, &|e| e.xmax == 0),
+            segment.unique_key_lookup_bytes.load(Ordering::Relaxed),
+            bytes_before
+        );
+        assert_eq!(
+            segment.find_unique_key_conflict(
+                &[vec!["primary".into()]],
+                0,
+                &[format!("{:?}", Value::Integer(10))],
+                None,
+                &|e| e.xmax == 0
+            ),
             None
         );
     }
@@ -3464,26 +3716,70 @@ mod tests {
     #[test]
     fn unique_lookup_retains_all_current_definitions_and_rechecks_candidates() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.bulk_insert(vec![primary_key_row(1, Value::Integer(10)), primary_key_row(2, Value::Integer(20))]).expect("initial rows");
-        let definitions = vec![vec!["primary".into()], vec!["payload".into()], vec!["primary".into(), "payload".into()]];
+        segment
+            .bulk_insert(vec![
+                primary_key_row(1, Value::Integer(10)),
+                primary_key_row(2, Value::Integer(20)),
+            ])
+            .expect("initial rows");
+        let definitions = vec![
+            vec!["primary".into()],
+            vec!["payload".into()],
+            vec!["primary".into(), "payload".into()],
+        ];
         let payload = format!("{:?}", Value::text("payload"));
         assert_eq!(
-            segment.find_unique_key_conflict(&definitions, 1, std::slice::from_ref(&payload), None, &|e| e.id != EntityId::new(1)),
+            segment.find_unique_key_conflict(
+                &definitions,
+                1,
+                std::slice::from_ref(&payload),
+                None,
+                &|e| e.id != EntityId::new(1)
+            ),
             Some(EntityId::new(2))
         );
         assert_eq!(segment.unique_key_lookup.read().len(), 3);
-        segment.insert(primary_key_row(3, Value::Integer(30))).expect("append");
+        segment
+            .insert(primary_key_row(3, Value::Integer(30)))
+            .expect("append");
         assert_eq!(
-            segment.find_unique_key_conflict(&definitions, 2, &[format!("{:?}", Value::Integer(30)), payload.clone()], None, &|_| true),
+            segment.find_unique_key_conflict(
+                &definitions,
+                2,
+                &[format!("{:?}", Value::Integer(30)), payload.clone()],
+                None,
+                &|_| true
+            ),
             Some(EntityId::new(3))
         );
         let bytes = segment.unique_key_lookup_bytes.load(Ordering::Relaxed);
         assert_eq!(
-            segment.find_unique_key_conflict(&definitions, 0, &[format!("{:?}", Value::Integer(20))], None, &|_| true),
+            segment.find_unique_key_conflict(
+                &definitions,
+                0,
+                &[format!("{:?}", Value::Integer(20))],
+                None,
+                &|_| true
+            ),
             Some(EntityId::new(2))
         );
-        assert_eq!((segment.unique_key_lookup.read().len(), segment.unique_key_lookup_bytes.load(Ordering::Relaxed)), (3, bytes));
-        assert_eq!(segment.find_unique_key_conflict(&[vec!["payload".into()]], 0, &[payload], None, &|_| true), Some(EntityId::new(1)));
+        assert_eq!(
+            (
+                segment.unique_key_lookup.read().len(),
+                segment.unique_key_lookup_bytes.load(Ordering::Relaxed)
+            ),
+            (3, bytes)
+        );
+        assert_eq!(
+            segment.find_unique_key_conflict(
+                &[vec!["payload".into()]],
+                0,
+                &[payload],
+                None,
+                &|_| true
+            ),
+            Some(EntityId::new(1))
+        );
         assert_eq!(segment.unique_key_lookup.read().len(), 1);
         assert!(segment.unique_key_lookup_bytes.load(Ordering::Relaxed) < bytes);
     }
@@ -3491,25 +3787,61 @@ mod tests {
     #[test]
     fn unique_key_lookup_preserves_signature_semantics_and_exclusion() {
         let mut segment = GrowingSegment::new(1, "keys");
-        let values = [Value::Float(f64::NAN), Value::Float(-0.0), Value::Float(0.0), Value::Integer(1), Value::UnsignedInteger(1), Value::text("1")];
+        let values = [
+            Value::Float(f64::NAN),
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Integer(1),
+            Value::UnsignedInteger(1),
+            Value::text("1"),
+        ];
         for (offset, value) in values.iter().enumerate() {
             let id = offset as u64 + 1;
-            segment.insert(primary_key_row(id, value.clone())).expect("distinct physical row");
-            assert_eq!(primary_key_probe(&segment, value.clone(), None), Some(EntityId::new(id)));
-            assert_eq!(primary_key_probe(&segment, value.clone(), Some(EntityId::new(id))), None);
+            segment
+                .insert(primary_key_row(id, value.clone()))
+                .expect("distinct physical row");
+            assert_eq!(
+                primary_key_probe(&segment, value.clone(), None),
+                Some(EntityId::new(id))
+            );
+            assert_eq!(
+                primary_key_probe(&segment, value.clone(), Some(EntityId::new(id))),
+                None
+            );
         }
-        segment.insert(primary_key_row(20, Value::Integer(1))).expect("duplicate physical key");
-        assert_eq!(primary_key_probe(&segment, Value::Integer(1), Some(EntityId::new(4))), Some(EntityId::new(20)));
-        segment.entities.insert(EntityId::new(4), primary_key_row(4, Value::Integer(99)));
-        assert_eq!(primary_key_probe(&segment, Value::Integer(1), Some(EntityId::new(20))), None);
-        *segment.get_mut(EntityId::new(4)).expect("mutable row") = primary_key_row(4, Value::Integer(100));
-        assert_eq!(primary_key_probe(&segment, Value::Integer(100), None), Some(EntityId::new(4)));
+        segment
+            .insert(primary_key_row(20, Value::Integer(1)))
+            .expect("duplicate physical key");
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(1), Some(EntityId::new(4))),
+            Some(EntityId::new(20))
+        );
+        segment
+            .entities
+            .insert(EntityId::new(4), primary_key_row(4, Value::Integer(99)));
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(1), Some(EntityId::new(20))),
+            None
+        );
+        *segment.get_mut(EntityId::new(4)).expect("mutable row") =
+            primary_key_row(4, Value::Integer(100));
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(100), None),
+            Some(EntityId::new(4))
+        );
     }
 
     #[test]
     fn test_growing_segment_basic() {
         let mut segment = GrowingSegment::new(1, "test");
-        let id = segment.insert(UnifiedEntity::table_row(EntityId::new(1), "users", 1, vec![Value::text("Alice".to_string())])).unwrap();
+        let id = segment
+            .insert(UnifiedEntity::table_row(
+                EntityId::new(1),
+                "users",
+                1,
+                vec![Value::text("Alice".to_string())],
+            ))
+            .unwrap();
         assert_eq!(id, EntityId::new(1));
         assert!(segment.contains(id));
         let stats = segment.stats();
@@ -3519,43 +3851,88 @@ mod tests {
     #[test]
     fn test_segment_metadata() {
         let mut segment = GrowingSegment::new(1, "test");
-        segment.insert(UnifiedEntity::table_row(EntityId::new(1), "users", 1, vec![Value::text("Alice".to_string())])).unwrap();
+        segment
+            .insert(UnifiedEntity::table_row(
+                EntityId::new(1),
+                "users",
+                1,
+                vec![Value::text("Alice".to_string())],
+            ))
+            .unwrap();
         let mut meta = Metadata::new();
         meta.set("role", MetadataValue::String("admin".to_string()));
         meta.set("level", MetadataValue::Int(5));
         segment.set_metadata(EntityId::new(1), meta).unwrap();
-        assert_eq!(segment.get_metadata(EntityId::new(1)).unwrap().get("role"), Some(&MetadataValue::String("admin".to_string())));
+        assert_eq!(
+            segment.get_metadata(EntityId::new(1)).unwrap().get("role"),
+            Some(&MetadataValue::String("admin".to_string()))
+        );
     }
 
     #[test]
     fn test_segment_seal() {
         let mut segment = GrowingSegment::new(1, "test");
-        segment.insert(UnifiedEntity::vector(EntityId::new(1), "embeddings", vec![0.1, 0.2, 0.3])).unwrap();
+        segment
+            .insert(UnifiedEntity::vector(
+                EntityId::new(1),
+                "embeddings",
+                vec![0.1, 0.2, 0.3],
+            ))
+            .unwrap();
         assert!(segment.state().is_writable());
         segment.seal().unwrap();
         assert_eq!(segment.state(), SegmentState::Sealed);
-        assert!(segment.insert(UnifiedEntity::vector(EntityId::new(2), "embeddings", vec![0.4, 0.5, 0.6])).is_err());
+        assert!(segment
+            .insert(UnifiedEntity::vector(
+                EntityId::new(2),
+                "embeddings",
+                vec![0.4, 0.5, 0.6]
+            ))
+            .is_err());
     }
 
     #[test]
     fn test_should_seal() {
         let mut segment = GrowingSegment::new(1, "test");
-        let config = SegmentConfig { max_entities: 2, ..Default::default() };
+        let config = SegmentConfig {
+            max_entities: 2,
+            ..Default::default()
+        };
         assert!(!segment.should_seal(&config));
-        segment.insert(UnifiedEntity::vector(EntityId::new(1), "v", vec![0.1])).unwrap();
+        segment
+            .insert(UnifiedEntity::vector(EntityId::new(1), "v", vec![0.1]))
+            .unwrap();
         assert!(!segment.should_seal(&config));
-        segment.insert(UnifiedEntity::vector(EntityId::new(2), "v", vec![0.2])).unwrap();
+        segment
+            .insert(UnifiedEntity::vector(EntityId::new(2), "v", vec![0.2]))
+            .unwrap();
         assert!(segment.should_seal(&config));
     }
 
     #[test]
     fn test_cross_references() {
         let mut segment = GrowingSegment::new(1, "test");
-        let mut entity1 = UnifiedEntity::table_row(EntityId::new(1), "hosts", 1, vec![Value::text("192.168.1.1".to_string())]);
-        entity1.add_cross_ref(CrossRef::new(EntityId::new(1), EntityId::new(2), "nodes", RefType::RowToNode));
+        let mut entity1 = UnifiedEntity::table_row(
+            EntityId::new(1),
+            "hosts",
+            1,
+            vec![Value::text("192.168.1.1".to_string())],
+        );
+        entity1.add_cross_ref(CrossRef::new(
+            EntityId::new(1),
+            EntityId::new(2),
+            "nodes",
+            RefType::RowToNode,
+        ));
         segment.insert(entity1).unwrap();
-        assert_eq!(segment.get_references_from(EntityId::new(1)), vec![(EntityId::new(2), RefType::RowToNode)]);
-        assert_eq!(segment.get_references_to(EntityId::new(2)), vec![(EntityId::new(1), RefType::RowToNode)]);
+        assert_eq!(
+            segment.get_references_from(EntityId::new(1)),
+            vec![(EntityId::new(2), RefType::RowToNode)]
+        );
+        assert_eq!(
+            segment.get_references_to(EntityId::new(2)),
+            vec![(EntityId::new(1), RefType::RowToNode)]
+        );
     }
 
     #[test]
@@ -3569,7 +3946,9 @@ mod tests {
     #[test]
     fn sealed_zone_includes_individual_inserts_after_bulk_load() {
         let mut segment = GrowingSegment::new(1, "keys");
-        segment.bulk_insert(vec![keyed_row(1, "one", 1, 0), keyed_row(2, "two", 1, 0)]).unwrap();
+        segment
+            .bulk_insert(vec![keyed_row(1, "one", 1, 0), keyed_row(2, "two", 1, 0)])
+            .unwrap();
         segment.insert(keyed_row(9, "nine", 1, 0)).unwrap();
         segment.seal().unwrap();
         assert!(!segment.can_skip_zone_preds(&[("value", ZoneColPred::Eq(&Value::Integer(9)))]));
@@ -3582,8 +3961,14 @@ mod tests {
             segment
                 .insert(UnifiedEntity::new(
                     EntityId::new(row_id),
-                    EntityKind::TableRow { table: "users".into(), row_id },
-                    EntityData::Row(RowData::with_names(vec![Value::Integer(age)], vec!["age".to_string()])),
+                    EntityKind::TableRow {
+                        table: "users".into(),
+                        row_id,
+                    },
+                    EntityData::Row(RowData::with_names(
+                        vec![Value::Integer(age)],
+                        vec!["age".to_string()],
+                    )),
                 ))
                 .unwrap();
         }
@@ -3604,7 +3989,9 @@ mod tests {
         hm.insert(keyed_row(100, "v2", 2, 0)).unwrap();
         assert_eq!(hm.entity_count(), 1);
         assert!(hm.get(EntityId::new(100)).is_some());
-        assert!(matches!(hm.insert(keyed_row(100, "dup", 3, 0)), Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(100)));
+        assert!(
+            matches!(hm.insert(keyed_row(100, "dup", 3, 0)), Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(100))
+        );
         assert!(hm.delete(EntityId::new(100)).unwrap());
         hm.insert(keyed_row(100, "v3", 4, 0)).unwrap();
         assert_eq!(hm.entity_count(), 1);
@@ -3612,17 +3999,30 @@ mod tests {
 
         // 2. Flat mode (activated by bulk_insert)
         let mut flat = GrowingSegment::new(2, "events");
-        flat.bulk_insert(vec![keyed_row(50, "a", 1, 0), keyed_row(51, "b", 2, 0), keyed_row(52, "c", 3, 0)]).unwrap();
+        flat.bulk_insert(vec![
+            keyed_row(50, "a", 1, 0),
+            keyed_row(51, "b", 2, 0),
+            keyed_row(52, "c", 3, 0),
+        ])
+        .unwrap();
         assert_eq!(flat.entity_count(), 3);
-        assert_eq!(flat.delete_batch(&[EntityId::new(51)]).unwrap(), vec![EntityId::new(51)]);
+        assert_eq!(
+            flat.delete_batch(&[EntityId::new(51)]).unwrap(),
+            vec![EntityId::new(51)]
+        );
         assert_eq!(flat.entity_count(), 2);
         assert!(flat.get(EntityId::new(51)).is_none());
         flat.insert(keyed_row(51, "b_restored", 2, 0)).unwrap();
         assert_eq!(flat.entity_count(), 3);
         assert!(flat.get(EntityId::new(51)).is_some());
         let mut scanned = 0usize;
-        flat.for_each_fast(|_| { scanned += 1; true });
+        flat.for_each_fast(|_| {
+            scanned += 1;
+            true
+        });
         assert_eq!(scanned, 3);
-        assert!(matches!(flat.insert(keyed_row(51, "dup", 2, 0)), Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(51)));
+        assert!(
+            matches!(flat.insert(keyed_row(51, "dup", 2, 0)), Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(51))
+        );
     }
 }

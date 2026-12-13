@@ -55,8 +55,14 @@ fn voter_watermark_term_double_vote_and_probe_rules() {
 
     // Same-term: idempotent re-ask granted, competing candidate refused, higher term clears vote.
     let v = Voter::new("v", MemoryLastVoteStore::new());
-    assert_eq!(v.consider(&VoteRequest::real("a", 7, 200), 100).unwrap(), VoteDecision::Granted);
-    assert!(v.consider(&VoteRequest::real("a", 7, 200), 100).unwrap().is_granted());
+    assert_eq!(
+        v.consider(&VoteRequest::real("a", 7, 200), 100).unwrap(),
+        VoteDecision::Granted
+    );
+    assert!(v
+        .consider(&VoteRequest::real("a", 7, 200), 100)
+        .unwrap()
+        .is_granted());
     assert_eq!(
         v.consider(&VoteRequest::real("b", 7, 200), 100).unwrap(),
         VoteDecision::Refused(RefusalReason::AlreadyVoted {
@@ -64,7 +70,10 @@ fn voter_watermark_term_double_vote_and_probe_rules() {
             voted_for: "a".to_string(),
         })
     );
-    assert!(v.consider(&VoteRequest::real("b", 8, 200), 100).unwrap().is_granted());
+    assert!(v
+        .consider(&VoteRequest::real("b", 8, 200), 100)
+        .unwrap()
+        .is_granted());
     assert_eq!(v.current_term().unwrap(), 8);
 
     // Stale term refused.
@@ -76,7 +85,9 @@ fn voter_watermark_term_double_vote_and_probe_rules() {
         }),
     );
     assert_eq!(
-        seeded.consider(&VoteRequest::real("old", 6, 200), 100).unwrap(),
+        seeded
+            .consider(&VoteRequest::real("old", 6, 200), 100)
+            .unwrap(),
         VoteDecision::Refused(RefusalReason::StaleTerm {
             candidate_term: 6,
             voter_term: 10,
@@ -85,9 +96,15 @@ fn voter_watermark_term_double_vote_and_probe_rules() {
 
     // Dry-run probe does not persist or advance term, leaving term 7 open to another candidate.
     let probe_v = Voter::new("v", MemoryLastVoteStore::new());
-    assert!(probe_v.consider(&VoteRequest::probe("a", 7, 200), 100).unwrap().is_granted());
+    assert!(probe_v
+        .consider(&VoteRequest::probe("a", 7, 200), 100)
+        .unwrap()
+        .is_granted());
     assert_eq!(probe_v.current_term().unwrap(), 0);
-    assert!(probe_v.consider(&VoteRequest::real("b", 7, 200), 100).unwrap().is_granted());
+    assert!(probe_v
+        .consider(&VoteRequest::real("b", 7, 200), 100)
+        .unwrap()
+        .is_granted());
 }
 
 #[test]
@@ -149,7 +166,10 @@ fn quorum_threshold_electability_and_randomized_timeout() {
     );
 
     assert!(Member::data_voting("a").is_electable());
-    assert!(!Member::witness("w").is_electable(), "witness holds no data");
+    assert!(
+        !Member::witness("w").is_electable(),
+        "witness holds no data"
+    );
     assert!(
         !Member::data_catching_up("d").is_electable(),
         "catch-up replica is not healthy"
@@ -311,7 +331,14 @@ fn coordinator_outcomes_cover_majority_watermark_witness_catchup_and_probe() {
         &candidate_request("a", 4, 150, 100),
         LONG,
     );
-    assert_eq!(outcome, ElectionOutcome::Elected { term: 5, votes: 2, needed: 2 });
+    assert_eq!(
+        outcome,
+        ElectionOutcome::Elected {
+            term: 5,
+            votes: 2,
+            needed: 2
+        }
+    );
     assert_eq!((tx.bumped_term, tx.promoted_term), (Some(5), Some(5)));
 
     // 2. Candidate below its own watermark is not electable; no term bump.
@@ -333,7 +360,13 @@ fn coordinator_outcomes_cover_majority_watermark_witness_catchup_and_probe() {
         &candidate_request("a", 4, 120, 100),
         LONG,
     );
-    assert_eq!(outcome, ElectionOutcome::ProbeFailed { votes: 1, needed: 2 });
+    assert_eq!(
+        outcome,
+        ElectionOutcome::ProbeFailed {
+            votes: 1,
+            needed: 2
+        }
+    );
     assert_eq!(tx.bumped_term, None);
 
     // 4. Failed dry-run probe on minority side of 5-node partition does not bump term or promote.
@@ -344,18 +377,35 @@ fn coordinator_outcomes_cover_majority_watermark_witness_catchup_and_probe() {
         &candidate_request("a", 4, 150, 100),
         LONG,
     );
-    assert_eq!(outcome, ElectionOutcome::ProbeFailed { votes: 2, needed: 3 });
+    assert_eq!(
+        outcome,
+        ElectionOutcome::ProbeFailed {
+            votes: 2,
+            needed: 3
+        }
+    );
     assert_eq!((tx.bumped_term, tx.promoted_term), (None, None));
 
     // 5. Witness vote counts toward majority when the other data peer is partitioned away.
     let (outcome, _) = run_election(
-        vec![Member::data_voting("a"), Member::data_voting("b"), Member::witness("w")],
+        vec![
+            Member::data_voting("a"),
+            Member::data_voting("b"),
+            Member::witness("w"),
+        ],
         100,
         &["b"],
         &candidate_request("a", 4, 150, 100),
         LONG,
     );
-    assert_eq!(outcome, ElectionOutcome::Elected { term: 5, votes: 2, needed: 2 });
+    assert_eq!(
+        outcome,
+        ElectionOutcome::Elected {
+            term: 5,
+            votes: 2,
+            needed: 2
+        }
+    );
 
     // 6. Catching-up replica neither votes nor enlarges quorum.
     let (outcome, _) = run_election(
@@ -369,7 +419,14 @@ fn coordinator_outcomes_cover_majority_watermark_witness_catchup_and_probe() {
         &candidate_request("a", 4, 150, 100),
         LONG,
     );
-    assert_eq!(outcome, ElectionOutcome::Elected { term: 5, votes: 2, needed: 2 });
+    assert_eq!(
+        outcome,
+        ElectionOutcome::Elected {
+            term: 5,
+            votes: 2,
+            needed: 2
+        }
+    );
 
     // 7. Tiny timeout trips mid-collection without bumping term.
     let (outcome, tx) = run_election(
@@ -379,7 +436,10 @@ fn coordinator_outcomes_cover_majority_watermark_witness_catchup_and_probe() {
         &candidate_request("a", 4, 150, 100),
         Duration::from_millis(5),
     );
-    assert!(matches!(outcome, ElectionOutcome::TimedOut { needed: 2, .. }));
+    assert!(matches!(
+        outcome,
+        ElectionOutcome::TimedOut { needed: 2, .. }
+    ));
     assert_eq!(tx.bumped_term, None);
 }
 
@@ -402,7 +462,11 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
     majority.partition_many(&["a", "b"]);
     assert_eq!(
         ElectionCoordinator::run(&candidate_request("c", 4, 150, 100), &mut majority, LONG),
-        ElectionOutcome::Elected { term: 5, votes: 3, needed: 3 }
+        ElectionOutcome::Elected {
+            term: 5,
+            votes: 3,
+            needed: 3
+        }
     );
     assert_eq!(majority.promoted_term, Some(5));
 
@@ -418,7 +482,9 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
     // Durable barrier: voter d already persisted term-5 vote for c and refuses a.
     let shared_voter = Voter::new("d", RcStore(Rc::clone(&stores["d"])));
     assert_eq!(
-        shared_voter.consider(&VoteRequest::real("a", 5, 150), 100).unwrap(),
+        shared_voter
+            .consider(&VoteRequest::real("a", 5, 150), 100)
+            .unwrap(),
         VoteDecision::Refused(RefusalReason::AlreadyVoted {
             term: 5,
             voted_for: "c".to_string(),

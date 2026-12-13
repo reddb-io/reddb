@@ -35,7 +35,11 @@ fn seed() -> Database {
     database
 }
 fn scope(table: &str, field: &str, value: Value) -> ReadScope {
-    ReadScope { table: table.into(), field: field.into(), value }
+    ReadScope {
+        table: table.into(),
+        field: field.into(),
+        value,
+    }
 }
 fn assert_no_plaintext(file: &pager::MemoryFile, secrets: &[&str]) {
     let bytes = file.bytes.borrow();
@@ -63,10 +67,19 @@ fn sweep_commit_failures(
         file.fail_at = Some(fail_at);
         let mut database = Database::open(file, "sql.rdb").expect("open before failure");
         stage(&mut database);
-        assert!(database.query("COMMIT", 2000).is_err(), "failure at {fail_at}");
-        assert!(database.query("SELECT * FROM people", 2000).is_err(), "failed I/O must fence the handle");
+        assert!(
+            database.query("COMMIT", 2000).is_err(),
+            "failure at {fail_at}"
+        );
+        assert!(
+            database.query("SELECT * FROM people", 2000).is_err(),
+            "failed I/O must fence the handle"
+        );
         if check_healthy {
-            assert!(database.check_healthy().is_err(), "host backup reads must honor the publication fence");
+            assert!(
+                database.check_healthy().is_err(),
+                "host backup reads must honor the publication fence"
+            );
         }
         let file = database.into_inner();
         for bytes in [file.bytes.into_inner(), file.durable.into_inner()] {
@@ -89,8 +102,18 @@ fn inspection_filters_sources_before_caller_predicates_and_limits() {
         "SELECT f.body FROM files f ORDER BY f.id",
         "SELECT body FROM files WHERE body = $1",
     ] {
-        let params = if sql.contains("$1") { vec![Value::text("clue")] } else { vec![] };
-        assert_eq!(database.read_query(sql, &params, &scopes).expect("scoped read").rows, [vec![Value::text("clue")]]);
+        let params = if sql.contains("$1") {
+            vec![Value::text("clue")]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            database
+                .read_query(sql, &params, &scopes)
+                .expect("scoped read")
+                .rows,
+            [vec![Value::text("clue")]]
+        );
     }
     let wrong = [scope("files", "missing", Value::text("mine"))];
     let duplicate = [
@@ -98,7 +121,9 @@ fn inspection_filters_sources_before_caller_predicates_and_limits() {
         scope("files", "tenant_id", Value::text("other")),
     ];
     for bad in [&[][..], &wrong, &duplicate] {
-        assert!(database.read_query("SELECT * FROM files", &[], bad).is_err());
+        assert!(database
+            .read_query("SELECT * FROM files", &[], bad)
+            .is_err());
     }
 }
 
@@ -116,9 +141,15 @@ fn inspection_cannot_mutate_the_database_or_control_transactions() {
         "ROLLBACK",
         "SELECT * FROM people; DELETE FROM people",
     ] {
-        assert!(database.read_query(sql, &[], &scopes).is_err(), "must reject {sql}");
+        assert!(
+            database.read_query(sql, &[], &scopes).is_err(),
+            "must reject {sql}"
+        );
     }
-    assert_eq!(rows(&mut database, "SELECT name FROM people ORDER BY id"), [vec![Value::text("Ana")], vec![Value::text("Bia")]]);
+    assert_eq!(
+        rows(&mut database, "SELECT name FROM people ORDER BY id"),
+        [vec![Value::text("Ana")], vec![Value::text("Bia")]]
+    );
     assert_eq!(database.catalog().expect("catalog").rows.len(), 3);
 }
 
@@ -126,15 +157,27 @@ fn inspection_cannot_mutate_the_database_or_control_transactions() {
 fn catalog_tracks_real_contracts_and_transaction_rollback() {
     let mut database = seed();
     let expected = database.catalog().expect("catalog");
-    assert_eq!(expected.columns, ["table_name", "column_name", "data_type", "nullable"]);
-    assert!(expected.rows.iter().all(|row| row[0] == Value::text("people")));
-    run_all(&mut database, &["BEGIN", "CREATE TABLE provisional (id INTEGER PRIMARY KEY)"]);
+    assert_eq!(
+        expected.columns,
+        ["table_name", "column_name", "data_type", "nullable"]
+    );
+    assert!(expected
+        .rows
+        .iter()
+        .all(|row| row[0] == Value::text("people")));
+    run_all(
+        &mut database,
+        &["BEGIN", "CREATE TABLE provisional (id INTEGER PRIMARY KEY)"],
+    );
     assert_eq!(database.catalog().expect("staged catalog").rows.len(), 4);
     assert!(database.query("SELECT missing FROM people", 2000).is_err());
     assert!(database.catalog().is_err());
     run(&mut database, "ROLLBACK");
     let database = Database::open(database.into_inner(), "sql.rdb").expect("reopen");
-    assert_eq!(database.catalog().expect("reopened catalog").rows, expected.rows);
+    assert_eq!(
+        database.catalog().expect("reopened catalog").rows,
+        expected.rows
+    );
 }
 
 #[test]
@@ -142,54 +185,111 @@ fn sql_crud_recovers_canonical_artifact() {
     let mut database = seed();
     assert_eq!(
         rows(&mut database, "SELECT rid FROM people ORDER BY id"),
-        [vec![Value::UnsignedInteger(1024)], vec![Value::UnsignedInteger(1025)]]
+        [
+            vec![Value::UnsignedInteger(1024)],
+            vec![Value::UnsignedInteger(1025)]
+        ]
     );
-    run_all(&mut database, &[
-        "UPDATE people SET name = UPPER(name), total = total + 5 WHERE id = 1",
-        "DELETE FROM people WHERE id = 2",
-    ]);
-    let expected = vec![vec![Value::Integer(1), Value::text("ANA"), Value::Integer(15)]];
-    assert_eq!(rows(&mut database, "SELECT id, name, total FROM people"), expected);
-    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("reopen snapshot and WAL");
-    assert_eq!(rows(&mut database, "SELECT id, name, total FROM people"), expected);
-    let read = LocalReadDatabase::open(database.into_inner(), "sql.rdb").expect("canonical reader interoperability");
-    assert_eq!(read.query("SELECT id, name, total FROM people").expect("shared SELECT").rows, expected);
+    run_all(
+        &mut database,
+        &[
+            "UPDATE people SET name = UPPER(name), total = total + 5 WHERE id = 1",
+            "DELETE FROM people WHERE id = 2",
+        ],
+    );
+    let expected = vec![vec![
+        Value::Integer(1),
+        Value::text("ANA"),
+        Value::Integer(15),
+    ]];
+    assert_eq!(
+        rows(&mut database, "SELECT id, name, total FROM people"),
+        expected
+    );
+    let mut database =
+        Database::open(database.into_inner(), "sql.rdb").expect("reopen snapshot and WAL");
+    assert_eq!(
+        rows(&mut database, "SELECT id, name, total FROM people"),
+        expected
+    );
+    let read = LocalReadDatabase::open(database.into_inner(), "sql.rdb")
+        .expect("canonical reader interoperability");
+    assert_eq!(
+        read.query("SELECT id, name, total FROM people")
+            .expect("shared SELECT")
+            .rows,
+        expected
+    );
 }
 
 #[test]
 fn commit_rollback_and_close_have_real_transaction_boundaries() {
     let mut database = seed();
-    run_all(&mut database, &["BEGIN", "UPDATE people SET total = 99 WHERE id = 1"]);
-    assert_eq!(rows(&mut database, "SELECT total FROM people WHERE id = 1"), [vec![Value::Integer(99)]]);
+    run_all(
+        &mut database,
+        &["BEGIN", "UPDATE people SET total = 99 WHERE id = 1"],
+    );
+    assert_eq!(
+        rows(&mut database, "SELECT total FROM people WHERE id = 1"),
+        [vec![Value::Integer(99)]]
+    );
     run(&mut database, "ROLLBACK");
-    assert_eq!(rows(&mut database, "SELECT total FROM people WHERE id = 1"), [vec![Value::Integer(10)]]);
-    run_all(&mut database, &[
-        "BEGIN",
-        "UPDATE people SET total = 22 WHERE id = 2",
-        "DELETE FROM people WHERE id = 1",
-        "COMMIT",
-        "BEGIN",
-        "UPDATE people SET total = 999",
-    ]);
-    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("close discards uncommitted state");
-    assert_eq!(rows(&mut database, "SELECT id, total FROM people"), [vec![Value::Integer(2), Value::Integer(22)]]);
+    assert_eq!(
+        rows(&mut database, "SELECT total FROM people WHERE id = 1"),
+        [vec![Value::Integer(10)]]
+    );
+    run_all(
+        &mut database,
+        &[
+            "BEGIN",
+            "UPDATE people SET total = 22 WHERE id = 2",
+            "DELETE FROM people WHERE id = 1",
+            "COMMIT",
+            "BEGIN",
+            "UPDATE people SET total = 999",
+        ],
+    );
+    let mut database =
+        Database::open(database.into_inner(), "sql.rdb").expect("close discards uncommitted state");
+    assert_eq!(
+        rows(&mut database, "SELECT id, total FROM people"),
+        [vec![Value::Integer(2), Value::Integer(22)]]
+    );
 }
 
 #[test]
 fn schema_and_rows_commit_or_rollback_together() {
     let mut database = seed();
-    run_all(&mut database, &["BEGIN", "CREATE TABLE extra (id INTEGER PRIMARY KEY)", "INSERT INTO extra VALUES (7)", "ROLLBACK"]);
+    run_all(
+        &mut database,
+        &[
+            "BEGIN",
+            "CREATE TABLE extra (id INTEGER PRIMARY KEY)",
+            "INSERT INTO extra VALUES (7)",
+            "ROLLBACK",
+        ],
+    );
     assert!(database.query("SELECT * FROM extra", 2000).is_err());
-    run_all(&mut database, &[
-        "BEGIN",
-        "CREATE TABLE extra (id INTEGER PRIMARY KEY)",
-        "INSERT INTO extra VALUES (8)",
-        "UPDATE people SET total = 55",
-        "COMMIT",
-    ]);
-    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("catalog + rows recovered together");
-    assert_eq!(rows(&mut database, "SELECT id FROM extra"), [vec![Value::Integer(8)]]);
-    assert_eq!(rows(&mut database, "SELECT total FROM people ORDER BY id"), [vec![Value::Integer(55)], vec![Value::Integer(55)]]);
+    run_all(
+        &mut database,
+        &[
+            "BEGIN",
+            "CREATE TABLE extra (id INTEGER PRIMARY KEY)",
+            "INSERT INTO extra VALUES (8)",
+            "UPDATE people SET total = 55",
+            "COMMIT",
+        ],
+    );
+    let mut database = Database::open(database.into_inner(), "sql.rdb")
+        .expect("catalog + rows recovered together");
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM extra"),
+        [vec![Value::Integer(8)]]
+    );
+    assert_eq!(
+        rows(&mut database, "SELECT total FROM people ORDER BY id"),
+        [vec![Value::Integer(55)], vec![Value::Integer(55)]]
+    );
 }
 
 #[test]
@@ -206,14 +306,30 @@ fn rejected_batches_are_atomic_and_abort_explicit_transactions() {
     }
     assert_eq!(
         rows(&mut database, "SELECT id, total FROM people ORDER BY id"),
-        [vec![Value::Integer(1), Value::Integer(10)], vec![Value::Integer(2), Value::Integer(10)]]
+        [
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(2), Value::Integer(10)]
+        ]
     );
-    run_all(&mut database, &["BEGIN", "INSERT INTO people (id, name) VALUES (3, 'staged')"]);
-    for sql in ["INSERT INTO people (id, name) VALUES (1, 'duplicate')", "COMMIT", "SELECT * FROM people"] {
+    run_all(
+        &mut database,
+        &[
+            "BEGIN",
+            "INSERT INTO people (id, name) VALUES (3, 'staged')",
+        ],
+    );
+    for sql in [
+        "INSERT INTO people (id, name) VALUES (1, 'duplicate')",
+        "COMMIT",
+        "SELECT * FROM people",
+    ] {
         assert!(database.query(sql, 2000).is_err());
     }
     run(&mut database, "ROLLBACK");
-    assert_eq!(rows(&mut database, "SELECT id FROM people ORDER BY id"), [vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM people ORDER BY id"),
+        [vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
 }
 
 #[test]
@@ -230,14 +346,20 @@ fn insert_checks_composite_keys_against_committed_and_staged_rows() {
         let error = database.query(sql, 2000).expect_err("reject duplicate key");
         assert!(error.to_string().contains("pair_key"), "{error}");
     }
-    run_all(&mut database, &["BEGIN", "INSERT INTO pairs VALUES (4, 'south', 'a')"]);
+    run_all(
+        &mut database,
+        &["BEGIN", "INSERT INTO pairs VALUES (4, 'south', 'a')"],
+    );
     let error = database
         .query("INSERT INTO pairs VALUES (5, 'south', 'a')", 2000)
         .expect_err("reject a key already staged in the transaction");
     assert!(error.to_string().contains("pair_key"), "{error}");
     run(&mut database, "ROLLBACK");
     let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("reopen");
-    assert_eq!(rows(&mut database, "SELECT id FROM pairs ORDER BY id"), [1, 2, 3].map(|id| vec![Value::Integer(id)]));
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM pairs ORDER BY id"),
+        [1, 2, 3].map(|id| vec![Value::Integer(id)])
+    );
 }
 
 #[test]
@@ -247,11 +369,21 @@ fn native_constraints_defaults_and_generated_fields_are_shared() {
         "CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER DEFAULT = 3 CHECK (qty > 0), doubled INTEGER GENERATED ALWAYS AS (qty * 2) STORED)",
         "INSERT INTO items (id) VALUES (1)",
     ]);
-    assert_eq!(rows(&mut database, "SELECT qty, doubled FROM items"), [vec![Value::Integer(3), Value::Integer(6)]]);
-    assert!(database.query("INSERT INTO items (id, qty) VALUES (2, -1)", 2000).is_err());
-    assert!(database.query("INSERT INTO items (id, doubled) VALUES (2, 7)", 2000).is_err());
+    assert_eq!(
+        rows(&mut database, "SELECT qty, doubled FROM items"),
+        [vec![Value::Integer(3), Value::Integer(6)]]
+    );
+    assert!(database
+        .query("INSERT INTO items (id, qty) VALUES (2, -1)", 2000)
+        .is_err());
+    assert!(database
+        .query("INSERT INTO items (id, doubled) VALUES (2, 7)", 2000)
+        .is_err());
     run(&mut database, "UPDATE items SET qty = 5 WHERE id = 1");
-    assert_eq!(rows(&mut database, "SELECT qty, doubled FROM items"), [vec![Value::Integer(5), Value::Integer(10)]]);
+    assert_eq!(
+        rows(&mut database, "SELECT qty, doubled FROM items"),
+        [vec![Value::Integer(5), Value::Integer(10)]]
+    );
 }
 
 #[test]
@@ -259,7 +391,17 @@ fn catalog_transaction_survives_every_interrupted_publication_barrier() {
     let baseline = seed().into_inner().durable.into_inner();
     sweep_commit_failures(
         &baseline,
-        |db| run_all(db, &["BEGIN", "CREATE TABLE extra (id INTEGER)", "INSERT INTO extra VALUES (8)", "UPDATE people SET total = 55"]),
+        |db| {
+            run_all(
+                db,
+                &[
+                    "BEGIN",
+                    "CREATE TABLE extra (id INTEGER)",
+                    "INSERT INTO extra VALUES (8)",
+                    "UPDATE people SET total = 55",
+                ],
+            )
+        },
         true,
         |_, recovered| {
             let totals = rows(recovered, "SELECT total FROM people ORDER BY id");
@@ -277,20 +419,34 @@ fn catalog_transaction_survives_every_interrupted_publication_barrier() {
 #[test]
 fn wal_transaction_never_recovers_a_partial_commit() {
     let baseline = seed().into_inner().durable.into_inner();
-    let old = vec![vec![Value::Integer(1), Value::Integer(10)], vec![Value::Integer(2), Value::Integer(10)]];
-    let new = vec![vec![Value::Integer(1), Value::Integer(42)], vec![Value::Integer(3), Value::Integer(77)]];
+    let old = vec![
+        vec![Value::Integer(1), Value::Integer(10)],
+        vec![Value::Integer(2), Value::Integer(10)],
+    ];
+    let new = vec![
+        vec![Value::Integer(1), Value::Integer(42)],
+        vec![Value::Integer(3), Value::Integer(77)],
+    ];
     sweep_commit_failures(
         &baseline,
-        |db| run_all(db, &[
-            "BEGIN",
-            "UPDATE people SET total = 42 WHERE id = 1",
-            "DELETE FROM people WHERE id = 2",
-            "INSERT INTO people (id, name, total) VALUES (3, 'Caio', 77)",
-        ]),
+        |db| {
+            run_all(
+                db,
+                &[
+                    "BEGIN",
+                    "UPDATE people SET total = 42 WHERE id = 1",
+                    "DELETE FROM people WHERE id = 2",
+                    "INSERT INTO people (id, name, total) VALUES (3, 'Caio', 77)",
+                ],
+            )
+        },
         false,
         |fail_at, recovered| {
             let actual = rows(recovered, "SELECT id, total FROM people ORDER BY id");
-            assert!(actual == old || actual == new, "partial transaction after failure {fail_at}: {actual:?}");
+            assert!(
+                actual == old || actual == new,
+                "partial transaction after failure {fail_at}: {actual:?}"
+            );
         },
     );
 }
@@ -311,22 +467,54 @@ fn unsupported_writes_fail_before_creating_catalog_or_rows() {
         assert!(database.query(sql, 2000).is_err(), "{sql}");
     }
     assert!(database.query("SELECT * FROM bad", 2000).is_err());
-    assert_eq!(rows(&mut database, "SELECT id FROM people ORDER BY id"), [vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM people ORDER BY id"),
+        [vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
 }
 
 #[test]
 fn positional_parameters_bind_crud_ast_and_recover_without_sql_interpolation() {
     let mut database = seed();
     let text = "O'Reilly'); DELETE FROM people; -- $1 \0 🦊";
-    database.query_with_params("INSERT INTO people (id, name) VALUES ($1, $2)", &[Value::Integer(3), Value::text(text)], 2000).expect("bind values");
-    database.query_with_params("UPDATE people SET total = total + $1 WHERE id = $2", &[Value::Integer(5), Value::Integer(3)], 2000).expect("bound update");
-    database.query_with_params("DELETE FROM people WHERE id = ?1", &[Value::Integer(2)], 2000).expect("numbered question placeholder");
-    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("recover bound writes");
+    database
+        .query_with_params(
+            "INSERT INTO people (id, name) VALUES ($1, $2)",
+            &[Value::Integer(3), Value::text(text)],
+            2000,
+        )
+        .expect("bind values");
+    database
+        .query_with_params(
+            "UPDATE people SET total = total + $1 WHERE id = $2",
+            &[Value::Integer(5), Value::Integer(3)],
+            2000,
+        )
+        .expect("bound update");
+    database
+        .query_with_params(
+            "DELETE FROM people WHERE id = ?1",
+            &[Value::Integer(2)],
+            2000,
+        )
+        .expect("numbered question placeholder");
+    let mut database =
+        Database::open(database.into_inner(), "sql.rdb").expect("recover bound writes");
     assert_eq!(
-        database.query_with_params("SELECT name, total FROM people WHERE id = $1 OR id = $1", &[Value::Integer(3)], 2000).expect("reused bound index").rows,
+        database
+            .query_with_params(
+                "SELECT name, total FROM people WHERE id = $1 OR id = $1",
+                &[Value::Integer(3)],
+                2000
+            )
+            .expect("reused bound index")
+            .rows,
         [vec![Value::text(text), Value::Integer(15)]]
     );
-    assert_eq!(rows(&mut database, "SELECT id FROM people ORDER BY id").len(), 2);
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM people ORDER BY id").len(),
+        2
+    );
 }
 
 #[test]
@@ -342,7 +530,11 @@ fn positional_parameters_preserve_scalar_types_and_bind_limit_offset() {
     ] {
         assert_eq!(
             database
-                .query_with_params("SELECT $1 AS value FROM people WHERE id = 1", std::slice::from_ref(&value), 2000)
+                .query_with_params(
+                    "SELECT $1 AS value FROM people WHERE id = 1",
+                    std::slice::from_ref(&value),
+                    2000
+                )
                 .expect("bound literal projection")
                 .rows,
             [vec![value]]
@@ -350,7 +542,11 @@ fn positional_parameters_preserve_scalar_types_and_bind_limit_offset() {
     }
     assert_eq!(
         database
-            .query_with_params("SELECT '$1' AS quoted, id FROM people ORDER BY id LIMIT $1 OFFSET $2", &[Value::Integer(1), Value::Integer(1)], 2000)
+            .query_with_params(
+                "SELECT '$1' AS quoted, id FROM people ORDER BY id LIMIT $1 OFFSET $2",
+                &[Value::Integer(1), Value::Integer(1)],
+                2000
+            )
             .expect("bind pagination, preserve quoted placeholder")
             .rows,
         [vec![Value::text("$1"), Value::Integer(2)]]
@@ -361,47 +557,117 @@ fn positional_parameters_preserve_scalar_types_and_bind_limit_offset() {
 fn binding_failures_do_not_mutate_rows_and_abort_explicit_transactions() {
     let mut database = seed();
     for (sql, parameters) in [
-        ("INSERT INTO people (id, name) VALUES ($1, $2)", vec![Value::Integer(3)]),
-        ("DELETE FROM people WHERE id = $1", vec![Value::Integer(1), Value::Integer(2)]),
-        ("UPDATE people SET total = $2", vec![Value::Integer(1), Value::Integer(2)]),
+        (
+            "INSERT INTO people (id, name) VALUES ($1, $2)",
+            vec![Value::Integer(3)],
+        ),
+        (
+            "DELETE FROM people WHERE id = $1",
+            vec![Value::Integer(1), Value::Integer(2)],
+        ),
+        (
+            "UPDATE people SET total = $2",
+            vec![Value::Integer(1), Value::Integer(2)],
+        ),
         ("SELECT id FROM people LIMIT $1", vec![Value::Integer(-1)]),
     ] {
-        assert_eq!(database.query_with_params(sql, &parameters, 2000).expect_err(sql).code(), "INVALID_PARAMS");
+        assert_eq!(
+            database
+                .query_with_params(sql, &parameters, 2000)
+                .expect_err(sql)
+                .code(),
+            "INVALID_PARAMS"
+        );
     }
-    assert!(database.query_with_params("SELECT id FROM people", &vec![Value::Null; MAX_QUERY_PARAMETERS + 1], 2000).is_err());
+    assert!(database
+        .query_with_params(
+            "SELECT id FROM people",
+            &vec![Value::Null; MAX_QUERY_PARAMETERS + 1],
+            2000
+        )
+        .is_err());
     run(&mut database, "BEGIN");
-    assert!(database.query_with_params("DELETE FROM people WHERE id = $1", &[], 2000).is_err());
+    assert!(database
+        .query_with_params("DELETE FROM people WHERE id = $1", &[], 2000)
+        .is_err());
     assert!(database.query("COMMIT", 2000).is_err());
     run(&mut database, "ROLLBACK");
-    assert_eq!(rows(&mut database, "SELECT id FROM people ORDER BY id"), [vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM people ORDER BY id"),
+        [vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
 }
 
 #[test]
 fn local_vault_reopen_rollback_and_locked_metadata() {
     let mut database = create();
-    let key = database.vault_unlock("master password", true).expect("initialize");
+    let key = database
+        .vault_unlock("master password", true)
+        .expect("initialize");
     run(&mut database, "CREATE TABLE profiles (name TEXT)");
-    database.vault_put(&key, "admin", Some("a secret with tabs\tand\nnewlines")).expect("put");
-    run_all(&mut database, &["BEGIN", "INSERT INTO profiles VALUES ('pending')"]);
-    database.vault_put(&key, "admin", Some("pending-secret")).expect("pending");
-    assert_eq!(database.vault_reveal(&key, "admin").expect("read own write").as_deref(), Some("pending-secret"));
+    database
+        .vault_put(&key, "admin", Some("a secret with tabs\tand\nnewlines"))
+        .expect("put");
+    run_all(
+        &mut database,
+        &["BEGIN", "INSERT INTO profiles VALUES ('pending')"],
+    );
+    database
+        .vault_put(&key, "admin", Some("pending-secret"))
+        .expect("pending");
+    assert_eq!(
+        database
+            .vault_reveal(&key, "admin")
+            .expect("read own write")
+            .as_deref(),
+        Some("pending-secret")
+    );
     run(&mut database, "ROLLBACK");
-    assert_eq!(database.vault_reveal(&key, "admin").expect("rollback").as_deref(), Some("a secret with tabs\tand\nnewlines"));
+    assert_eq!(
+        database
+            .vault_reveal(&key, "admin")
+            .expect("rollback")
+            .as_deref(),
+        Some("a secret with tabs\tand\nnewlines")
+    );
     assert!(rows(&mut database, "SELECT * FROM profiles").is_empty());
 
     let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("reopen");
-    assert_eq!(database.vault_keys(&key).expect("session key survives file release"), ["admin"]);
+    assert_eq!(
+        database
+            .vault_keys(&key)
+            .expect("session key survives file release"),
+        ["admin"]
+    );
     assert!(database.vault_unlock("wrong password", true).is_err());
     assert_eq!(database.catalog().expect("locked catalog").rows.len(), 1);
     assert!(database.query("SELECT * FROM red.local.vault", 0).is_err());
-    let other = create().vault_unlock("master password", true).expect("other profile");
+    let other = create()
+        .vault_unlock("master password", true)
+        .expect("other profile");
     assert!(database.vault_keys(&other).is_err());
     run(&mut database, "BEGIN");
-    database.vault_put(&key, "admin", Some("abandoned plaintext")).expect("stage");
+    database
+        .vault_put(&key, "admin", Some("abandoned plaintext"))
+        .expect("stage");
     let file = database.into_inner();
-    assert_no_plaintext(&file, &["master password", "pending-secret", "abandoned plaintext", "a secret with tabs"]);
+    assert_no_plaintext(
+        &file,
+        &[
+            "master password",
+            "pending-secret",
+            "abandoned plaintext",
+            "a secret with tabs",
+        ],
+    );
     let database = LocalDatabase::open(file, "sql.rdb").expect("drop discards transaction");
-    assert_eq!(database.vault_reveal(&key, "admin").expect("prior committed secret").as_deref(), Some("a secret with tabs\tand\nnewlines"));
+    assert_eq!(
+        database
+            .vault_reveal(&key, "admin")
+            .expect("prior committed secret")
+            .as_deref(),
+        Some("a secret with tabs\tand\nnewlines")
+    );
 }
 
 #[test]
@@ -409,11 +675,17 @@ fn local_vault_failure_boundaries_preserve_atomic_profile_and_secret() {
     let mut baseline = create();
     let key = baseline.vault_unlock("password", true).expect("initialize");
     run(&mut baseline, "CREATE TABLE profiles (name TEXT)");
-    baseline.vault_put(&key, "admin", Some("old credential")).expect("seed");
+    baseline
+        .vault_put(&key, "admin", Some("old credential"))
+        .expect("seed");
     let image = baseline.into_inner().durable.into_inner();
     let stage_vault = |db: &mut Database| {
-        run_all(db, &["BEGIN", "INSERT INTO profiles VALUES ('new profile')"]);
-        db.vault_put(&key, "admin", Some("new credential")).expect("stage");
+        run_all(
+            db,
+            &["BEGIN", "INSERT INTO profiles VALUES ('new profile')"],
+        );
+        db.vault_put(&key, "admin", Some("new credential"))
+            .expect("stage");
     };
     let mut successful = open(image.clone());
     stage_vault(&mut successful);
@@ -434,7 +706,11 @@ fn local_vault_failure_boundaries_preserve_atomic_profile_and_secret() {
             let secret = recovered.vault_reveal(&key, "admin").expect("reveal");
             assert_eq!(
                 secret.as_deref(),
-                Some(if profiles.is_empty() { "old credential" } else { "new credential" }),
+                Some(if profiles.is_empty() {
+                    "old credential"
+                } else {
+                    "new credential"
+                }),
                 "boundary {boundary}/{prefix}"
             );
         }

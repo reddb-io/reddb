@@ -181,7 +181,10 @@ fn check_entity_read_limit(entity: &UnifiedEntity, limit_bytes: usize) -> Result
     if limit_bytes == usize::MAX {
         return Ok(());
     }
-    check_read_limit(crate::storage::memory_size::entity_bytes(entity), limit_bytes)
+    check_read_limit(
+        crate::storage::memory_size::entity_bytes(entity),
+        limit_bytes,
+    )
 }
 
 impl BackingRead {

@@ -249,13 +249,11 @@ fn validate_topology_node_role(
         ) | (
             OperationalTopology::Cluster,
             OperationalNodeRole::ClusterMember
-        ) | (
-            OperationalTopology::Cluster,
-            OperationalNodeRole::Witness
-        ) | (
-            OperationalTopology::Cluster,
-            OperationalNodeRole::Standalone
-        )
+        ) | (OperationalTopology::Cluster, OperationalNodeRole::Witness)
+            | (
+                OperationalTopology::Cluster,
+                OperationalNodeRole::Standalone
+            )
     );
     if ok {
         Ok(())

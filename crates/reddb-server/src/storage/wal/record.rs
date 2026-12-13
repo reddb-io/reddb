@@ -340,25 +340,61 @@ mod tests {
     fn every_record_variant() -> Vec<WalRecord> {
         vec![
             WalRecord::PageOwnership {
-                record: reddb_file::page_ownership_journal::PageOwnershipRecord::Reserve { epoch: 7, page_id: 67 },
+                record: reddb_file::page_ownership_journal::PageOwnershipRecord::Reserve {
+                    epoch: 7,
+                    page_id: 67,
+                },
             },
             WalRecord::Begin { tx_id: 12345 },
             WalRecord::Commit { tx_id: 99999 },
             WalRecord::Rollback { tx_id: 54321 },
             WalRecord::Checkpoint { lsn: 1_000_000 },
-            WalRecord::PageWrite { tx_id: 100, page_id: 42, data: vec![1, 2, 3, 4, 5] },
-            WalRecord::PageWrite { tx_id: 1, page_id: 0, data: Vec::new() },
-            WalRecord::PageWrite { tx_id: 7, page_id: 3, data: vec![0xABu8; 1024] },
-            WalRecord::PageWrite { tx_id: 1, page_id: 0, data: (0..4096).map(|i| (i % 256) as u8).collect() },
+            WalRecord::PageWrite {
+                tx_id: 100,
+                page_id: 42,
+                data: vec![1, 2, 3, 4, 5],
+            },
+            WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 0,
+                data: Vec::new(),
+            },
+            WalRecord::PageWrite {
+                tx_id: 7,
+                page_id: 3,
+                data: vec![0xABu8; 1024],
+            },
+            WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 0,
+                data: (0..4096).map(|i| (i % 256) as u8).collect(),
+            },
             WalRecord::PageWrite {
                 tx_id: 8,
                 page_id: 4,
-                data: (0..300u32).map(|i| i.wrapping_mul(2_654_435_761) as u8).collect(),
+                data: (0..300u32)
+                    .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+                    .collect(),
             },
-            WalRecord::TxCommitBatch { tx_id: 7, actions: vec![b"insert".to_vec(), Vec::new(), b"update".to_vec()] },
-            WalRecord::TxCommitBatch { tx_id: 8, actions: Vec::new() },
-            WalRecord::FullPageImage { tx_id: 11, page_id: 9, ckpt_epoch: 42, data: (0..4096).map(|i| (i % 251) as u8).collect() },
-            WalRecord::VectorInsert { collection: "turbo".into(), entity_id: 42, vector: vec![1.0, -0.5, 0.25] },
+            WalRecord::TxCommitBatch {
+                tx_id: 7,
+                actions: vec![b"insert".to_vec(), Vec::new(), b"update".to_vec()],
+            },
+            WalRecord::TxCommitBatch {
+                tx_id: 8,
+                actions: Vec::new(),
+            },
+            WalRecord::FullPageImage {
+                tx_id: 11,
+                page_id: 9,
+                ckpt_epoch: 42,
+                data: (0..4096).map(|i| (i % 251) as u8).collect(),
+            },
+            WalRecord::VectorInsert {
+                collection: "turbo".into(),
+                entity_id: 42,
+                vector: vec![1.0, -0.5, 0.25],
+            },
             WalRecord::ProbabilisticDelta {
                 kind: 1,
                 operation: 2,
@@ -370,30 +406,55 @@ mod tests {
 
     #[test]
     fn all_variants_roundtrip_encode_into_and_match_owning_frame() {
-        let authority = WalRecordAuthority { term: 17, ownership_epoch: Some(5) };
+        let authority = WalRecordAuthority {
+            term: 17,
+            ownership_epoch: Some(5),
+        };
         for record in every_record_variant() {
             let encoded = record.encode();
             assert!(!encoded.is_empty());
-            assert_eq!(WalRecord::read(&mut Cursor::new(&encoded)).unwrap().unwrap(), record);
+            assert_eq!(
+                WalRecord::read(&mut Cursor::new(&encoded))
+                    .unwrap()
+                    .unwrap(),
+                record
+            );
 
             let mut scratch = Vec::new();
             record.encode_into(&mut scratch);
             assert_eq!(scratch, encoded, "encode_into mismatch for {record:?}");
 
             let mut owned_term = Vec::new();
-            encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_term).unwrap();
+            encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_term)
+                .unwrap();
             let mut borrowed_term = Vec::new();
             record.encode_with_term_into(&mut borrowed_term, 17);
-            assert_eq!(borrowed_term, owned_term, "borrowed term encode diverged for {record:?}");
-            let (term, decoded) = WalRecord::read_with_term(&mut Cursor::new(&borrowed_term)).unwrap().unwrap();
+            assert_eq!(
+                borrowed_term, owned_term,
+                "borrowed term encode diverged for {record:?}"
+            );
+            let (term, decoded) = WalRecord::read_with_term(&mut Cursor::new(&borrowed_term))
+                .unwrap()
+                .unwrap();
             assert_eq!((term, decoded), (17, record.clone()));
 
             let mut owned_auth = Vec::new();
-            encode_main_wal_record_frame_with_authority_into(&record.to_file_frame(), authority, &mut owned_auth).unwrap();
+            encode_main_wal_record_frame_with_authority_into(
+                &record.to_file_frame(),
+                authority,
+                &mut owned_auth,
+            )
+            .unwrap();
             let mut borrowed_auth = Vec::new();
             record.encode_with_authority_into(&mut borrowed_auth, authority);
-            assert_eq!(borrowed_auth, owned_auth, "borrowed auth encode diverged for {record:?}");
-            let (decoded_auth, decoded) = WalRecord::read_with_authority(&mut Cursor::new(&borrowed_auth)).unwrap().unwrap();
+            assert_eq!(
+                borrowed_auth, owned_auth,
+                "borrowed auth encode diverged for {record:?}"
+            );
+            let (decoded_auth, decoded) =
+                WalRecord::read_with_authority(&mut Cursor::new(&borrowed_auth))
+                    .unwrap()
+                    .unwrap();
             assert_eq!((decoded_auth, decoded), (authority, record));
         }
 
@@ -409,8 +470,16 @@ mod tests {
     fn sequential_stream_and_scratch_reuse_roundtrip() {
         let records = vec![
             WalRecord::Begin { tx_id: 1 },
-            WalRecord::PageWrite { tx_id: 1, page_id: 10, data: vec![1, 2, 3] },
-            WalRecord::PageWrite { tx_id: 1, page_id: 20, data: vec![4, 5, 6] },
+            WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 10,
+                data: vec![1, 2, 3],
+            },
+            WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 20,
+                data: vec![4, 5, 6],
+            },
             WalRecord::Commit { tx_id: 1 },
             WalRecord::Checkpoint { lsn: 100 },
         ];
@@ -430,13 +499,33 @@ mod tests {
 
     #[test]
     fn eof_invalid_type_and_corruption_detected() {
-        assert!(WalRecord::read(&mut Cursor::new(Vec::<u8>::new())).unwrap().is_none());
-        assert!(WalRecord::read(&mut Cursor::new(vec![99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).is_err());
+        assert!(WalRecord::read(&mut Cursor::new(Vec::<u8>::new()))
+            .unwrap()
+            .is_none());
+        assert!(WalRecord::read(&mut Cursor::new(vec![
+            99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]))
+        .is_err());
 
         for (record, flip_at) in [
             (WalRecord::Begin { tx_id: 42 }, usize::MAX),
-            (WalRecord::PageWrite { tx_id: 1, page_id: 2, data: vec![1, 2, 3, 4] }, 15),
-            (WalRecord::FullPageImage { tx_id: 1, page_id: 2, ckpt_epoch: 3, data: vec![0xAA; 32] }, 25),
+            (
+                WalRecord::PageWrite {
+                    tx_id: 1,
+                    page_id: 2,
+                    data: vec![1, 2, 3, 4],
+                },
+                15,
+            ),
+            (
+                WalRecord::FullPageImage {
+                    tx_id: 1,
+                    page_id: 2,
+                    ckpt_epoch: 3,
+                    data: vec![0xAA; 32],
+                },
+                25,
+            ),
         ] {
             let mut encoded = record.encode();
             let idx = flip_at.min(encoded.len() - 1);

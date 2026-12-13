@@ -195,7 +195,10 @@ mod tests {
     #[test]
     fn unlock_policy_compiles() {
         let p = unlock_policy();
-        assert_eq!((p.id.as_str(), p.statements.len()), (PLATFORM_OWNER_UNLOCK_POLICY_ID, 1));
+        assert_eq!(
+            (p.id.as_str(), p.statements.len()),
+            (PLATFORM_OWNER_UNLOCK_POLICY_ID, 1)
+        );
     }
 
     #[test]
@@ -208,7 +211,10 @@ mod tests {
 
     #[test]
     fn invariant_ok_when_only_unlock() {
-        assert!(matches!(check_self_lock_invariant(&[]), InvariantOutcome::Ok));
+        assert!(matches!(
+            check_self_lock_invariant(&[]),
+            InvariantOutcome::Ok
+        ));
     }
 
     #[test]
@@ -218,7 +224,10 @@ mod tests {
         );
         match check_self_lock_invariant(&[p]) {
             InvariantOutcome::Blocked { policy_id, sid, .. } => {
-                assert_eq!((policy_id.as_str(), sid.as_deref()), ("p-self-lock", Some("lock")));
+                assert_eq!(
+                    (policy_id.as_str(), sid.as_deref()),
+                    ("p-self-lock", Some("lock"))
+                );
             }
             other => panic!("expected Blocked, got {other:?}"),
         }
@@ -229,7 +238,10 @@ mod tests {
         let p = parse(
             r#"{"id":"p-policy-lock","version":1,"statements":[{"effect":"deny","actions":["policy:detach"],"resources":["policy:*"]}]}"#,
         );
-        assert!(matches!(check_self_lock_invariant(&[p]), InvariantOutcome::Blocked { .. }));
+        assert!(matches!(
+            check_self_lock_invariant(&[p]),
+            InvariantOutcome::Blocked { .. }
+        ));
     }
 
     #[test]
@@ -237,7 +249,10 @@ mod tests {
         let p = parse(
             r#"{"id":"p-narrow","version":1,"statements":[{"effect":"deny","actions":["policy:detach"],"resources":["*"],"condition":{"platform_scoped":false}}]}"#,
         );
-        assert!(matches!(check_self_lock_invariant(&[p]), InvariantOutcome::Ok));
+        assert!(matches!(
+            check_self_lock_invariant(&[p]),
+            InvariantOutcome::Ok
+        ));
     }
 
     #[test]
@@ -280,7 +295,11 @@ mod tests {
 
         struct NoopLedger;
         impl ControlEventLedger for NoopLedger {
-            fn emit(&self, _: &ControlEventCtx<'_>, _: ControlEvent) -> Result<EventId, ControlEventError> {
+            fn emit(
+                &self,
+                _: &ControlEventCtx<'_>,
+                _: ControlEvent,
+            ) -> Result<EventId, ControlEventError> {
                 Ok(EventId("test".into()))
             }
         }
@@ -302,7 +321,12 @@ mod tests {
             actor: &UserId,
         ) -> Result<(), AuthError> {
             let ledger = NoopLedger;
-            let ctx = ControlEventCtx { actor: ActorRef::User(actor), scope: None, request_id: None, trace_id: None };
+            let ctx = ControlEventCtx {
+                actor: ActorRef::User(actor),
+                scope: None,
+                request_id: None,
+                trace_id: None,
+            };
             let eval_ctx = synthetic_eval_context();
             let control = PolicyMutationControl {
                 ctx: &ctx,
@@ -320,11 +344,23 @@ mod tests {
         #[test]
         fn attach_refuses_self_lock_policy() {
             let (store, alice) = store_with_alice();
-            store.put_policy(Policy::from_json_str(SELF_LOCK_JSON).unwrap()).unwrap();
-            let err = attach_with_ledger(&store, PrincipalRef::User(alice.clone()), "p-self-lock", &alice)
-                .expect_err("self-lock attach must be refused");
+            store
+                .put_policy(Policy::from_json_str(SELF_LOCK_JSON).unwrap())
+                .unwrap();
+            let err = attach_with_ledger(
+                &store,
+                PrincipalRef::User(alice.clone()),
+                "p-self-lock",
+                &alice,
+            )
+            .expect_err("self-lock attach must be refused");
             let msg = err.to_string();
-            assert!(msg.contains("self-lock invariant") && msg.contains("p-self-lock") && msg.contains("brick"), "msg={msg}");
+            assert!(
+                msg.contains("self-lock invariant")
+                    && msg.contains("p-self-lock")
+                    && msg.contains("brick"),
+                "msg={msg}"
+            );
         }
 
         #[test]
@@ -335,17 +371,30 @@ mod tests {
             )
             .unwrap();
             store.put_policy(narrow).unwrap();
-            attach_with_ledger(&store, PrincipalRef::User(alice.clone()), "p-narrow", &alice)
-                .expect("narrower deny attaches normally");
+            attach_with_ledger(
+                &store,
+                PrincipalRef::User(alice.clone()),
+                "p-narrow",
+                &alice,
+            )
+            .expect("narrower deny attaches normally");
         }
 
         #[test]
         fn break_glass_installs_rebinds_and_hides_synthetic() {
             let store = fresh_store();
-            store.apply_policy_break_glass(123_000).expect("break-glass");
+            store
+                .apply_policy_break_glass(123_000)
+                .expect("break-glass");
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
-            assert!(!store.list_users().iter().any(|u| u.username == PLATFORM_OWNER_USERNAME));
-            assert!(!store.list_users_scoped(Some(None)).iter().any(|u| u.username == PLATFORM_OWNER_USERNAME));
+            assert!(!store
+                .list_users()
+                .iter()
+                .any(|u| u.username == PLATFORM_OWNER_USERNAME));
+            assert!(!store
+                .list_users_scoped(Some(None))
+                .iter()
+                .any(|u| u.username == PLATFORM_OWNER_USERNAME));
             let err = store
                 .authenticate_in_tenant(None, PLATFORM_OWNER_USERNAME, "")
                 .expect_err("synthetic principal must not authenticate");
@@ -359,9 +408,17 @@ mod tests {
             let store = fresh_store();
             store.apply_policy_break_glass(100).expect("install");
             let owner = UserId::platform(PLATFORM_OWNER_USERNAME);
-            store.detach_policy(PrincipalRef::User(owner.clone()), PLATFORM_OWNER_UNLOCK_POLICY_ID).expect("detach");
+            store
+                .detach_policy(
+                    PrincipalRef::User(owner.clone()),
+                    PLATFORM_OWNER_UNLOCK_POLICY_ID,
+                )
+                .expect("detach");
             store.apply_policy_break_glass(200).expect("rebind");
-            assert!(store.effective_policies(&owner).iter().any(|p| p.id == PLATFORM_OWNER_UNLOCK_POLICY_ID));
+            assert!(store
+                .effective_policies(&owner)
+                .iter()
+                .any(|p| p.id == PLATFORM_OWNER_UNLOCK_POLICY_ID));
         }
 
         #[test]
@@ -378,14 +435,24 @@ mod tests {
                 .expect("linter must flag SelfLockRisk")
                 .message;
             let (store, alice) = store_with_alice();
-            store.put_policy(Policy::from_json_str(SELF_LOCK_JSON).unwrap()).unwrap();
-            let err = attach_with_ledger(&store, PrincipalRef::User(alice.clone()), "p-self-lock", &alice)
-                .expect_err("attach must refuse");
+            store
+                .put_policy(Policy::from_json_str(SELF_LOCK_JSON).unwrap())
+                .unwrap();
+            let err = attach_with_ledger(
+                &store,
+                PrincipalRef::User(alice.clone()),
+                "p-self-lock",
+                &alice,
+            )
+            .expect_err("attach must refuse");
             let attach_msg = match err {
                 AuthError::Forbidden(s) => s,
                 other => panic!("expected Forbidden, got {other:?}"),
             };
-            assert_eq!(lint_msg, attach_msg, "linter and attach must surface identical self-lock explanations");
+            assert_eq!(
+                lint_msg, attach_msg,
+                "linter and attach must surface identical self-lock explanations"
+            );
         }
     }
 }

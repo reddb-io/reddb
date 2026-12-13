@@ -117,7 +117,12 @@ mod tests {
     fn cli_context_defaults_and_accessors() {
         let def = CliContext::default();
         assert!(def.raw.is_empty() && def.args.is_empty() && def.flags.is_empty());
-        assert!(def.domain.is_none() && def.resource.is_none() && def.verb.is_none() && def.target.is_none());
+        assert!(
+            def.domain.is_none()
+                && def.resource.is_none()
+                && def.verb.is_none()
+                && def.target.is_none()
+        );
 
         let new_ctx = CliContext::new();
         assert!(new_ctx.raw.is_empty() && new_ctx.domain_only().is_none());
@@ -132,7 +137,11 @@ mod tests {
         assert_eq!(ctx.get_flag_or("missing", "0.0.0.0:6380"), "0.0.0.0:6380");
 
         let flags_ctx = ctx_with_flags(&[("verbose", "true"), ("quiet", "")]);
-        assert!(flags_ctx.has_flag("verbose") && flags_ctx.has_flag("quiet") && !flags_ctx.has_flag("nonexistent"));
+        assert!(
+            flags_ctx.has_flag("verbose")
+                && flags_ctx.has_flag("quiet")
+                && !flags_ctx.has_flag("nonexistent")
+        );
     }
 
     #[test]
@@ -157,7 +166,10 @@ mod tests {
 
     #[test]
     fn output_format_resolution_and_conversions() {
-        assert_eq!(CliContext::new().get_output_format(), OutputFormat::default());
+        assert_eq!(
+            CliContext::new().get_output_format(),
+            OutputFormat::default()
+        );
 
         for (flags, expected, machine) in [
             (&[("output", "json")][..], OutputFormat::Json, true),
@@ -166,7 +178,11 @@ mod tests {
             (&[("json", "true")][..], OutputFormat::Json, true),
             (&[("j", "true")][..], OutputFormat::Json, true),
             (&[("output", "yaml")][..], OutputFormat::Yaml, true),
-            (&[("output", "json"), ("o", "text"), ("format", "csv")][..], OutputFormat::Json, true),
+            (
+                &[("output", "json"), ("o", "text"), ("format", "csv")][..],
+                OutputFormat::Json,
+                true,
+            ),
         ] {
             let ctx = ctx_with_flags(flags);
             assert_eq!(ctx.get_output_format(), expected, "flags={flags:?}");

@@ -843,7 +843,10 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
         let _cancellation = active.cancellation.install();
         let scope = runtime.ai_scope();
         let _scope = AskScopeGuard::install(&runtime, &scope);
-        runtime.execute_ask("ASK <acp>", &ask_query(job.question, job.session_id.clone()))
+        runtime.execute_ask(
+            "ASK <acp>",
+            &ask_query(job.question, job.session_id.clone()),
+        )
     });
 
     let cancelled = active.cancelled.load(Ordering::Acquire);

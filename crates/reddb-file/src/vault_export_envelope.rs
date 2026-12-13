@@ -150,25 +150,55 @@ mod tests {
 
     #[test]
     fn encode_lays_out_frozen_header() {
-        let (salt, nonce, ct) = ([0xABu8; VAULT_EXPORT_SALT_SIZE], [0xCDu8; VAULT_EXPORT_NONCE_SIZE], vec![0xEFu8; GCM_TAG_SIZE + 8]);
+        let (salt, nonce, ct) = (
+            [0xABu8; VAULT_EXPORT_SALT_SIZE],
+            [0xCDu8; VAULT_EXPORT_NONCE_SIZE],
+            vec![0xEFu8; GCM_TAG_SIZE + 8],
+        );
         let raw = hex::decode(encode(&salt, &nonce, &ct)).unwrap();
-        assert_eq!((&raw[0..4], raw[4], &raw[5..21], &raw[21..33], &raw[33..]), (b"RDVX".as_slice(), 1, salt.as_slice(), nonce.as_slice(), ct.as_slice()));
+        assert_eq!(
+            (&raw[0..4], raw[4], &raw[5..21], &raw[21..33], &raw[33..]),
+            (
+                b"RDVX".as_slice(),
+                1,
+                salt.as_slice(),
+                nonce.as_slice(),
+                ct.as_slice()
+            )
+        );
     }
 
     #[test]
     fn round_trip_is_byte_identical() {
-        let (salt, nonce, ct) = ([7u8; VAULT_EXPORT_SALT_SIZE], [9u8; VAULT_EXPORT_NONCE_SIZE], (0..(GCM_TAG_SIZE as u8 + 40)).collect::<Vec<_>>());
+        let (salt, nonce, ct) = (
+            [7u8; VAULT_EXPORT_SALT_SIZE],
+            [9u8; VAULT_EXPORT_NONCE_SIZE],
+            (0..(GCM_TAG_SIZE as u8 + 40)).collect::<Vec<_>>(),
+        );
         let hexed = encode(&salt, &nonce, &ct);
         let decoded = decode(&hexed).unwrap();
-        assert_eq!((decoded.salt, decoded.nonce, decoded.ciphertext.as_slice()), (salt, nonce, ct.as_slice()));
-        assert_eq!(encode(&decoded.salt, &decoded.nonce, &decoded.ciphertext), hexed);
+        assert_eq!(
+            (decoded.salt, decoded.nonce, decoded.ciphertext.as_slice()),
+            (salt, nonce, ct.as_slice())
+        );
+        assert_eq!(
+            encode(&decoded.salt, &decoded.nonce, &decoded.ciphertext),
+            hexed
+        );
     }
 
     #[test]
     fn decodes_pinned_legacy_blob() {
-        let (salt, nonce, ct) = ([0x11u8; VAULT_EXPORT_SALT_SIZE], [0x22u8; VAULT_EXPORT_NONCE_SIZE], vec![0xDEu8; GCM_TAG_SIZE + 4]);
+        let (salt, nonce, ct) = (
+            [0x11u8; VAULT_EXPORT_SALT_SIZE],
+            [0x22u8; VAULT_EXPORT_NONCE_SIZE],
+            vec![0xDEu8; GCM_TAG_SIZE + 4],
+        );
         let decoded = decode(&hex::encode(raw_blob(b"RDVX", 1, &salt, &nonce, &ct))).unwrap();
-        assert_eq!((decoded.salt, decoded.nonce, decoded.ciphertext), (salt, nonce, ct));
+        assert_eq!(
+            (decoded.salt, decoded.nonce, decoded.ciphertext),
+            (salt, nonce, ct)
+        );
     }
 
     #[test]
@@ -178,18 +208,39 @@ mod tests {
 
     #[test]
     fn rejects_short_blob() {
-        assert_eq!(decode(&hex::encode(b"RDVX\x01tooshort")), Err(VaultExportEnvelopeError::TooShort));
+        assert_eq!(
+            decode(&hex::encode(b"RDVX\x01tooshort")),
+            Err(VaultExportEnvelopeError::TooShort)
+        );
     }
 
     #[test]
     fn rejects_bad_magic() {
-        let raw = raw_blob(b"XXXX", 1, &[0u8; VAULT_EXPORT_SALT_SIZE], &[0u8; VAULT_EXPORT_NONCE_SIZE], &[0u8; GCM_TAG_SIZE]);
-        assert_eq!(decode(&hex::encode(raw)), Err(VaultExportEnvelopeError::BadMagic));
+        let raw = raw_blob(
+            b"XXXX",
+            1,
+            &[0u8; VAULT_EXPORT_SALT_SIZE],
+            &[0u8; VAULT_EXPORT_NONCE_SIZE],
+            &[0u8; GCM_TAG_SIZE],
+        );
+        assert_eq!(
+            decode(&hex::encode(raw)),
+            Err(VaultExportEnvelopeError::BadMagic)
+        );
     }
 
     #[test]
     fn rejects_unsupported_version() {
-        let raw = raw_blob(b"RDVX", 9, &[0u8; VAULT_EXPORT_SALT_SIZE], &[0u8; VAULT_EXPORT_NONCE_SIZE], &[0u8; GCM_TAG_SIZE]);
-        assert_eq!(decode(&hex::encode(raw)), Err(VaultExportEnvelopeError::UnsupportedVersion(9)));
+        let raw = raw_blob(
+            b"RDVX",
+            9,
+            &[0u8; VAULT_EXPORT_SALT_SIZE],
+            &[0u8; VAULT_EXPORT_NONCE_SIZE],
+            &[0u8; GCM_TAG_SIZE],
+        );
+        assert_eq!(
+            decode(&hex::encode(raw)),
+            Err(VaultExportEnvelopeError::UnsupportedVersion(9))
+        );
     }
 }

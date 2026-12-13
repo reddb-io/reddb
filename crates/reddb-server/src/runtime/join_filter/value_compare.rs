@@ -1,13 +1,13 @@
 //! Native comparison entry points retain ambient secret admission.
 use super::*;
-pub(in crate::runtime::join_filter) use reddb_engine::query::runtime::values::{
-    value_as_i64, value_as_u64,
-};
+#[cfg(test)]
+pub(in crate::runtime) use reddb_engine::query::runtime::values::runtime_values_equal;
 pub(in crate::runtime) use reddb_engine::query::runtime::values::{
     runtime_value_number, runtime_value_text, runtime_value_text_cow,
 };
-#[cfg(test)]
-pub(in crate::runtime) use reddb_engine::query::runtime::values::runtime_values_equal;
+pub(in crate::runtime::join_filter) use reddb_engine::query::runtime::values::{
+    value_as_i64, value_as_u64,
+};
 
 pub(in crate::runtime) fn compare_runtime_values(
     left: &Value,

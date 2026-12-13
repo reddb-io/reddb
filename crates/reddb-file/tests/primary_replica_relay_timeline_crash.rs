@@ -30,10 +30,18 @@ fn relay_manifest_write_survives_atomic_crash_points() {
     for point in CRASH_POINTS {
         let root = temp_root("relay", point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
-        initial_relay().write_to_path(plan.relay_manifest_path("replica-a")).expect("write initial relay manifest");
+        initial_relay()
+            .write_to_path(plan.relay_manifest_path("replica-a"))
+            .expect("write initial relay manifest");
         run_child(root.path(), "relay", point);
-        let manifest = ReplicaRelayLogManifest::read_from_path(plan.relay_manifest_path("replica-a")).expect("relay manifest decodes");
-        assert!(manifest.flushed_lsn == 10 || manifest.flushed_lsn == 80, "relay manifest must be old or new after {point}, got flushed_lsn={}", manifest.flushed_lsn);
+        let manifest =
+            ReplicaRelayLogManifest::read_from_path(plan.relay_manifest_path("replica-a"))
+                .expect("relay manifest decodes");
+        assert!(
+            manifest.flushed_lsn == 10 || manifest.flushed_lsn == 80,
+            "relay manifest must be old or new after {point}, got flushed_lsn={}",
+            manifest.flushed_lsn
+        );
         assert_eq!(manifest.applied_lsn, manifest.flushed_lsn);
     }
 }
@@ -47,10 +55,17 @@ fn relay_segment_write_survives_atomic_crash_points() {
         let root = temp_root("relay-segment", point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         let segment_path = plan.relay_dir("replica-a").join(RELAY_SEG_FILE);
-        relay_segment(false).write_to_path(&segment_path).expect("write initial relay segment");
+        relay_segment(false)
+            .write_to_path(&segment_path)
+            .expect("write initial relay segment");
         run_child(root.path(), "relay-segment", point);
-        let segment = ReplicaRelayLogSegment::read_from_path(&segment_path).expect("relay segment decodes");
-        assert!(segment.end_lsn == 10 || segment.end_lsn == 80, "relay segment must be old or new after {point}, got end_lsn={}", segment.end_lsn);
+        let segment =
+            ReplicaRelayLogSegment::read_from_path(&segment_path).expect("relay segment decodes");
+        assert!(
+            segment.end_lsn == 10 || segment.end_lsn == 80,
+            "relay segment must be old or new after {point}, got end_lsn={}",
+            segment.end_lsn
+        );
         if segment.end_lsn == 10 {
             assert_eq!(segment.records.len(), 1);
             assert_eq!(segment.records[0].payload, b"old".to_vec());
@@ -69,10 +84,17 @@ fn timeline_history_write_survives_atomic_crash_points() {
     for point in CRASH_POINTS {
         let root = temp_root("timeline", point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
-        TimelineHistory::new(1).write_to_path(plan.timeline_history_path()).expect("write initial timeline history");
+        TimelineHistory::new(1)
+            .write_to_path(plan.timeline_history_path())
+            .expect("write initial timeline history");
         run_child(root.path(), "timeline", point);
-        let history = TimelineHistory::read_from_path(plan.timeline_history_path()).expect("history decodes");
-        assert!(history.current() == Some(TimelineId(1)) || history.current() == Some(TimelineId(2)), "timeline history must be old or new after {point}, got {:?}", history.current());
+        let history =
+            TimelineHistory::read_from_path(plan.timeline_history_path()).expect("history decodes");
+        assert!(
+            history.current() == Some(TimelineId(1)) || history.current() == Some(TimelineId(2)),
+            "timeline history must be old or new after {point}, got {:?}",
+            history.current()
+        );
         if history.current() == Some(TimelineId(2)) {
             assert_eq!(history.ancestor_lsn(TimelineId(2)), Some(80));
         }
@@ -89,16 +111,22 @@ fn primary_replica_atomic_crash_child() -> ExitCode {
     match std::env::var(ARTIFACT_ENV).expect("artifact env").as_str() {
         "relay" => {
             let mut m = initial_relay();
-            m.push_segment(RelayLogSegmentRef::new("relay-0002.redwal", 10, 80, 0x80).expect("segment")).expect("push segment");
+            m.push_segment(
+                RelayLogSegmentRef::new("relay-0002.redwal", 10, 80, 0x80).expect("segment"),
+            )
+            .expect("push segment");
             m.mark_applied(80).expect("mark applied");
             let _ = m.write_to_path(plan.relay_manifest_path("replica-a"));
         }
         "relay-segment" => {
-            let _ = relay_segment(true).write_to_path(plan.relay_dir("replica-a").join(RELAY_SEG_FILE));
+            let _ =
+                relay_segment(true).write_to_path(plan.relay_dir("replica-a").join(RELAY_SEG_FILE));
         }
         "timeline" => {
             let mut history = TimelineHistory::new(1);
-            history.fork(TimelineId(2), TimelineId(1), 80, 2, "promote replica-a").expect("fork timeline");
+            history
+                .fork(TimelineId(2), TimelineId(1), 80, 2, "promote replica-a")
+                .expect("fork timeline");
             let _ = history.write_to_path(plan.timeline_history_path());
         }
         other => panic!("unknown artifact {other}"),
@@ -108,19 +136,28 @@ fn primary_replica_atomic_crash_child() -> ExitCode {
 
 fn run_child(root: &Path, artifact: &str, point: &str) {
     let child = Command::new(std::env::current_exe().expect("current test exe"))
-        .args(["--exact", "primary_replica_atomic_crash_child", "--nocapture"])
+        .args([
+            "--exact",
+            "primary_replica_atomic_crash_child",
+            "--nocapture",
+        ])
         .env(CHILD_ENV, "1")
         .env(ROOT_ENV, root)
         .env(ARTIFACT_ENV, artifact)
         .env(CRASH_ENV, point)
         .status()
         .expect("run crash child");
-    assert_eq!(child.code(), Some(173), "child should crash at {point} for {artifact}, status={child:?}");
+    assert_eq!(
+        child.code(),
+        Some(173),
+        "child should crash at {point} for {artifact}, status={child:?}"
+    );
 }
 
 fn initial_relay() -> ReplicaRelayLogManifest {
     let mut m = ReplicaRelayLogManifest::new("replica-a", TimelineId(1));
-    m.push_segment(RelayLogSegmentRef::new("relay-0001.redwal", 1, 10, 0x10).expect("segment")).expect("push segment");
+    m.push_segment(RelayLogSegmentRef::new("relay-0001.redwal", 1, 10, 0x10).expect("segment"))
+        .expect("push segment");
     m.mark_applied(10).expect("mark applied");
     m
 }
@@ -134,5 +171,8 @@ fn relay_segment(updated: bool) -> ReplicaRelayLogSegment {
 }
 
 fn temp_root(artifact: &str, point: &str) -> tempfile::TempDir {
-    tempfile::Builder::new().prefix(&format!("reddb-test-primary-{artifact}-crash-{point}-")).tempdir().expect("temp dir")
+    tempfile::Builder::new()
+        .prefix(&format!("reddb-test-primary-{artifact}-crash-{point}-"))
+        .tempdir()
+        .expect("temp dir")
 }

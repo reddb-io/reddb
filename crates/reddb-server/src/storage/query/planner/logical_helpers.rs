@@ -8,8 +8,8 @@ use reddb_rql::ast::{
 };
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 
-use crate::query::CostEstimator;
 use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate};
+use crate::query::CostEstimator;
 pub(crate) use reddb_engine::query::planning::helpers::{
     btree_details, field_ref_uses_document_path, filter_summary, has_explicit_projection,
     limit_cardinality, offset_cardinality, operator_cost_estimate, order_by_summary,

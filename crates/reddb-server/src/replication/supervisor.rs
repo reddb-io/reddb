@@ -29,10 +29,9 @@ use reddb_grpc_proto::supervisor::{
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
     ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
-    ClusterTopologyRequest,
-    SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
-    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
-    SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
+    ClusterTopologyRequest, SupervisorControlPlaneEntry, SupervisorControlPlaneProposal,
+    SupervisorControlPlaneReply, SupervisorHeartbeatReply, SupervisorHeartbeatRequest,
+    SupervisorSignalFrame, SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
     SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
     SupervisorVoteRequest,
 };
@@ -182,8 +181,8 @@ impl SupervisorConfig {
             None => return Ok(None),
         };
         let node_id = env_str("REDDB_NODE_ID").unwrap_or_else(|| default_node_id.to_string());
-        let advertise_addr =
-            env_str("REDDB_GRPC_ADVERTISE_ADDR").unwrap_or_else(|| default_advertise_addr.to_string());
+        let advertise_addr = env_str("REDDB_GRPC_ADVERTISE_ADDR")
+            .unwrap_or_else(|| default_advertise_addr.to_string());
 
         let mut cfg = Self::from_failover_profile(node_id, advertise_addr, peers, profile);
         if let Some(v) = parse_env_u64("REDDB_SUPERVISOR_HEARTBEAT_MS")? {
@@ -458,7 +457,11 @@ impl SupervisorNode {
             };
         let now = Instant::now();
         let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster {
-            Some(now + Duration::from_millis(config.lease_window_ms.max(config.lease_safety_margin_ms)))
+            Some(
+                now + Duration::from_millis(
+                    config.lease_window_ms.max(config.lease_safety_margin_ms),
+                ),
+            )
         } else {
             None
         };
@@ -735,12 +738,15 @@ impl SupervisorNode {
 
         for attempt in 0..5usize {
             if self.is_control_leader() {
-                let reply = self.handle_propose_control_plane_entry(proposal.clone()).await;
+                let reply = self
+                    .handle_propose_control_plane_entry(proposal.clone())
+                    .await;
                 if reply.committed {
                     return Ok(reply);
                 }
                 let is_not_leader = reply.error.contains("not leader");
-                if !reply.leader_addr.is_empty() && reply.leader_addr != self.config.advertise_addr {
+                if !reply.leader_addr.is_empty() && reply.leader_addr != self.config.advertise_addr
+                {
                     hint_addr = reply.leader_addr.clone();
                 }
                 last_reply = Some(reply);
@@ -1060,7 +1066,12 @@ impl SupervisorNode {
                 && self.config.self_fence_on_quorum_loss
                 && runtime.supervisor_lease_remaining_ms() > 0
             {
-                return vote_reply(false, "leader_alive".to_string(), required_lsn, String::new());
+                return vote_reply(
+                    false,
+                    "leader_alive".to_string(),
+                    required_lsn,
+                    String::new(),
+                );
             }
         }
 
@@ -1099,7 +1110,12 @@ impl SupervisorNode {
                 SupervisorProfileInner::Witness { .. } => recent_leader_contact(),
             };
             if leader_alive {
-                return vote_reply(false, "leader_alive".to_string(), required_lsn, String::new());
+                return vote_reply(
+                    false,
+                    "leader_alive".to_string(),
+                    required_lsn,
+                    String::new(),
+                );
             }
         }
 
@@ -1149,7 +1165,12 @@ impl SupervisorNode {
                     error = %err,
                     "durable last-vote persistence failed; failing closed"
                 );
-                vote_reply(false, format!("store_error: {err}"), watermark, String::new())
+                vote_reply(
+                    false,
+                    format!("store_error: {err}"),
+                    watermark,
+                    String::new(),
+                )
             }
         }
     }
@@ -1264,8 +1285,10 @@ impl SupervisorNode {
                                     new_leader_addr = %req.leader_addr,
                                     "heartbeat from higher-term leader received on primary; auto-demoting in-process"
                                 );
-                                let _ = runtime
-                                    .demote_to_replica_in_process(req.leader_addr.clone(), req.term);
+                                let _ = runtime.demote_to_replica_in_process(
+                                    req.leader_addr.clone(),
+                                    req.term,
+                                );
                             }
                         }
                         ReplicationRole::Replica { primary_addr } => {
@@ -1344,16 +1367,15 @@ impl SupervisorNode {
                 leader_addr: tracker.leader_addr.clone().unwrap_or_default(),
             }
         };
-        let leader_reply = |committed: bool, index: u64, term: u64, error: String| {
-            SupervisorControlPlaneReply {
+        let leader_reply =
+            |committed: bool, index: u64, term: u64, error: String| SupervisorControlPlaneReply {
                 committed,
                 index,
                 term,
                 error,
                 leader_id: self.config.node_id.clone(),
                 leader_addr: self.config.advertise_addr.clone(),
-            }
-        };
+            };
 
         let SupervisorProfileInner::Data { .. } = &self.profile else {
             return not_leader_reply("witness nodes cannot lead control-plane proposals");
@@ -1395,7 +1417,12 @@ impl SupervisorNode {
         let entry = match self.control_log().append(term, kind, req.payload) {
             Ok(e) => e,
             Err(err) => {
-                return leader_reply(false, 0, term, format!("persist control-plane entry: {err}"));
+                return leader_reply(
+                    false,
+                    0,
+                    term,
+                    format!("persist control-plane entry: {err}"),
+                );
             }
         };
 
@@ -1917,7 +1944,9 @@ impl SupervisorNode {
                     } else {
                         reply.peer_id.clone()
                     };
-                    tracker.peer_last_seen.insert(responder_id.clone(), Instant::now());
+                    tracker
+                        .peer_last_seen
+                        .insert(responder_id.clone(), Instant::now());
                     tracker
                         .peer_range_watermarks
                         .retain(|(pid, _, _), _| pid != &responder_id);
@@ -2523,7 +2552,12 @@ mod tests {
         (rt.clone(), SupervisorNode::new_data(rt, cfg))
     }
 
-    fn vote_req(candidate: &str, term: u64, last_log_lsn: u64, dry_run: bool) -> SupervisorVoteRequest {
+    fn vote_req(
+        candidate: &str,
+        term: u64,
+        last_log_lsn: u64,
+        dry_run: bool,
+    ) -> SupervisorVoteRequest {
         SupervisorVoteRequest {
             candidate_id: candidate.into(),
             term,

@@ -40,8 +40,7 @@ use crate::storage::unified::store::{
 };
 use crate::storage::unified::{Metadata, MetadataValue as UnifiedMetadataValue, RefTarget};
 use crate::storage::{
-    EntityData, EntityId, EntityKind, RedDB, SimilarResult, StoreStats, UnifiedEntity,
-    UnifiedStore,
+    EntityData, EntityId, EntityKind, RedDB, SimilarResult, StoreStats, UnifiedEntity, UnifiedStore,
 };
 use reddb_rql::ast::{
     AlterOperation, AlterQueueQuery, AlterTableQuery, CompareOp, CreateCollectionQuery,

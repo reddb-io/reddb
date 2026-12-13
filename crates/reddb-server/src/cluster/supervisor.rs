@@ -751,20 +751,30 @@ mod tests {
         }
 
         fn with_catch_up(mut self, cn: &str, applied_term: u64, applied_lsn: u64) -> Self {
-            self.catch_up
-                .insert(ident(cn), CatchUpEvidence::new(ident(cn), applied_term, applied_lsn));
+            self.catch_up.insert(
+                ident(cn),
+                CatchUpEvidence::new(ident(cn), applied_term, applied_lsn),
+            );
             self
         }
     }
 
     impl ClusterSignals for FakeSignals {
         fn member_signals(&self, member: &NodeIdentity) -> MemberSignals {
-            self.members.get(member).copied().unwrap_or_else(MemberSignals::healthy)
+            self.members
+                .get(member)
+                .copied()
+                .unwrap_or_else(MemberSignals::healthy)
         }
         fn commit_watermark(&self, _: &CollectionId, _: RangeId) -> CommitWatermark {
             self.watermark
         }
-        fn catch_up(&self, _: &CollectionId, _: RangeId, c: &NodeIdentity) -> Option<CatchUpEvidence> {
+        fn catch_up(
+            &self,
+            _: &CollectionId,
+            _: RangeId,
+            c: &NodeIdentity,
+        ) -> Option<CatchUpEvidence> {
             self.catch_up.get(c).cloned()
         }
     }
@@ -822,15 +832,43 @@ mod tests {
         let policy = HealthPolicy::default();
         // (signals, expected_overall, expected_class, expected_subscores_opt)
         let cases = [
-            (MemberSignals::healthy(), 100, HealthClass::Healthy, Some((100, 100, 100))),
-            (sig(2, 0, 0, 0), 86, HealthClass::Healthy, Some((80, 100, 100))),
-            (sig(0, 10_000, 20, 0), 70, HealthClass::Degraded, Some((100, 0, 0))),
-            (sig(30, 0, 0, 30), 30, HealthClass::Failed, Some((0, 100, 100))),
-            (sig(30, 50_000, 100, 30), 0, HealthClass::Failed, Some((0, 0, 0))),
+            (
+                MemberSignals::healthy(),
+                100,
+                HealthClass::Healthy,
+                Some((100, 100, 100)),
+            ),
+            (
+                sig(2, 0, 0, 0),
+                86,
+                HealthClass::Healthy,
+                Some((80, 100, 100)),
+            ),
+            (
+                sig(0, 10_000, 20, 0),
+                70,
+                HealthClass::Degraded,
+                Some((100, 0, 0)),
+            ),
+            (
+                sig(30, 0, 0, 30),
+                30,
+                HealthClass::Failed,
+                Some((0, 100, 100)),
+            ),
+            (
+                sig(30, 50_000, 100, 30),
+                0,
+                HealthClass::Failed,
+                Some((0, 0, 0)),
+            ),
         ];
         for (signals, expected_overall, expected_class, subs) in cases {
             let score = policy.evaluate(&signals);
-            assert_eq!((score.overall, score.class), (expected_overall, expected_class));
+            assert_eq!(
+                (score.overall, score.class),
+                (expected_overall, expected_class)
+            );
             if let Some((liv, lag, err)) = subs {
                 assert_eq!((score.liveness, score.lag, score.errors), (liv, lag, err));
             }
@@ -845,7 +883,11 @@ mod tests {
         let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (catalog, _) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
         assert!(supervisor
-            .plan_failovers(&members, &catalog, &FakeSignals::new(CommitWatermark::new(1, 10)))
+            .plan_failovers(
+                &members,
+                &catalog,
+                &FakeSignals::new(CommitWatermark::new(1, 10))
+            )
             .is_empty());
 
         // Degraded owner is observable as Degraded but not failed over.
@@ -853,15 +895,29 @@ mod tests {
         let (catalog, _) = catalog_with("CN=node-a", &["CN=node-b"]);
         let degraded = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_member("CN=node-a", sig(0, 10_000, 20, 0));
-        assert_eq!(supervisor.assess(&degraded.member_signals(&ident("CN=node-a"))).class, HealthClass::Degraded);
-        assert!(supervisor.plan_failovers(&members, &catalog, &degraded).is_empty());
+        assert_eq!(
+            supervisor
+                .assess(&degraded.member_signals(&ident("CN=node-a")))
+                .class,
+            HealthClass::Degraded
+        );
+        assert!(supervisor
+            .plan_failovers(&members, &catalog, &degraded)
+            .is_empty());
 
         // Flapping owner scored Failed but inside 30s grace period is damped.
         let flapping = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_member("CN=node-a", sig(30, 50_000, 100, 2))
             .with_catch_up("CN=node-b", 1, 10);
-        assert_eq!(supervisor.assess(&flapping.member_signals(&ident("CN=node-a"))).class, HealthClass::Failed);
-        assert!(supervisor.plan_failovers(&members, &catalog, &flapping).is_empty());
+        assert_eq!(
+            supervisor
+                .assess(&flapping.member_signals(&ident("CN=node-a")))
+                .class,
+            HealthClass::Failed
+        );
+        assert!(supervisor
+            .plan_failovers(&members, &catalog, &flapping)
+            .is_empty());
     }
 
     #[test]
@@ -878,7 +934,10 @@ mod tests {
         assert_eq!(plan.promotions.len(), 1);
         assert!(plan.blocked.is_empty());
         assert_eq!(
-            (&plan.promotions[0].failed_owner, &plan.promotions[0].candidate),
+            (
+                &plan.promotions[0].failed_owner,
+                &plan.promotions[0].candidate
+            ),
             (&ident("CN=node-a"), &ident("CN=node-b"))
         );
         let outcome = outcomes[0].as_ref().expect("promotion should activate");
@@ -887,13 +946,21 @@ mod tests {
         assert_eq!(outcome.new_owner, ident("CN=node-b"));
 
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!((range.owner(), range.role_of(&ident("CN=node-b"))), (&ident("CN=node-b"), RangeRole::Owner));
+        assert_eq!(
+            (range.owner(), range.role_of(&ident("CN=node-b"))),
+            (&ident("CN=node-b"), RangeRole::Owner)
+        );
         assert!(!range.replicas().contains(&ident("CN=node-b")));
         assert!(range.replicas().contains(&ident("CN=node-c")));
         assert!(!range.replicas().contains(&ident("CN=node-a")));
         assert!(matches!(
             catalog
-                .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
+                .admit_public_write(
+                    &ident("CN=node-a"),
+                    &orders,
+                    b"k",
+                    OwnershipEpoch::initial()
+                )
                 .unwrap_err(),
             RangeWriteReject::NotOwner { .. } | RangeWriteReject::StaleEpoch { .. }
         ));
@@ -924,9 +991,19 @@ mod tests {
         let (outcomes, plan) = supervisor.run_failovers(&members, &mut catalog, &behind);
         assert!(plan.promotions.is_empty() && outcomes.is_empty());
         assert_eq!(plan.blocked.len(), 1);
-        assert_eq!((&plan.blocked[0].reason, &plan.blocked[0].failed_owner), (&BlockedReason::NoSafeCandidate, &ident("CN=node-a")));
+        assert_eq!(
+            (&plan.blocked[0].reason, &plan.blocked[0].failed_owner),
+            (&BlockedReason::NoSafeCandidate, &ident("CN=node-a"))
+        );
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!((range.owner(), range.epoch(), range.version()), (&ident("CN=node-a"), OwnershipEpoch::initial(), CatalogVersion::initial()));
+        assert_eq!(
+            (range.owner(), range.epoch(), range.version()),
+            (
+                &ident("CN=node-a"),
+                OwnershipEpoch::initial(),
+                CatalogVersion::initial()
+            )
+        );
 
         // 2. Unknown catch-up progress -> blocked.
         let unknown = FakeSignals::new(CommitWatermark::new(1, 10))
@@ -969,21 +1046,36 @@ mod tests {
         // Gossip Alive observation keeps member healthy without direct heartbeat.
         let policy = HealthPolicy::default();
         let alive_gossip = gossip_with("CN=node-c", "CN=node-a", 1, LivenessStatus::Alive, 0, 0);
-        let s = alive_gossip.member_signals_at(&ident("CN=node-a"), Duration::from_secs(60), &policy);
+        let s =
+            alive_gossip.member_signals_at(&ident("CN=node-a"), Duration::from_secs(60), &policy);
         assert_eq!(s, MemberSignals::healthy());
         assert_eq!(policy.evaluate(&s).class, HealthClass::Healthy);
 
         // Gossip Unreachable observation crosses grace period and triggers failover.
-        let fast_policy = HealthPolicy { grace_period: Duration::from_secs(5), ..HealthPolicy::default() };
+        let fast_policy = HealthPolicy {
+            grace_period: Duration::from_secs(5),
+            ..HealthPolicy::default()
+        };
         let fast_sup = ClusterSupervisor::new(fast_policy);
         let (mut catalog, _) = catalog_with("CN=node-a", &["CN=node-b"]);
         let base = FakeSignals::new(CommitWatermark::new(1, 10)).with_catch_up("CN=node-b", 1, 10);
-        let dead_gossip = gossip_with("CN=node-b", "CN=node-a", 2, LivenessStatus::Unreachable, 100, 50_000);
-        let derived = GossipDerivedSignals::new(&dead_gossip, &base, fast_policy.grace_period, fast_policy);
+        let dead_gossip = gossip_with(
+            "CN=node-b",
+            "CN=node-a",
+            2,
+            LivenessStatus::Unreachable,
+            100,
+            50_000,
+        );
+        let derived =
+            GossipDerivedSignals::new(&dead_gossip, &base, fast_policy.grace_period, fast_policy);
         let (outcomes, plan) = fast_sup.run_failovers(&members, &mut catalog, &derived);
         assert_eq!(plan.promotions.len(), 1);
         assert_eq!(
-            (&plan.promotions[0].failed_owner, &plan.promotions[0].candidate),
+            (
+                &plan.promotions[0].failed_owner,
+                &plan.promotions[0].candidate
+            ),
             (&ident("CN=node-a"), &ident("CN=node-b"))
         );
         assert!(outcomes[0].as_ref().unwrap().fenced_old_owner());

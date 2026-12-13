@@ -168,7 +168,11 @@ pub(super) fn policy_actions_snapshot() -> Vec<UnifiedRecord> {
                 LifecycleState::Deprecated {
                     replacement,
                     since_version,
-                } => ("deprecated", opt_text(*replacement), Value::text(*since_version)),
+                } => (
+                    "deprecated",
+                    opt_text(*replacement),
+                    Value::text(*since_version),
+                ),
                 LifecycleState::Removed => ("removed", Value::Null, Value::Null),
             };
             record(
@@ -291,7 +295,10 @@ pub(super) fn policies_snapshot(
     if let Some(auth_store) = runtime.inner.auth_store.read().clone() {
         for policy in auth_store.list_policies() {
             if tenant.is_some_and(|active| {
-                policy.tenant.as_deref().is_some_and(|owner| owner != active)
+                policy
+                    .tenant
+                    .as_deref()
+                    .is_some_and(|owner| owner != active)
             }) {
                 continue;
             }
@@ -432,8 +439,16 @@ pub(crate) fn render_filter_for_catalog(filter: &Filter) -> String {
             render_expr_for_catalog(lhs),
             render_expr_for_catalog(rhs)
         ),
-        Filter::And(l, r) => format!("({}) AND ({})", render_filter_for_catalog(l), render_filter_for_catalog(r)),
-        Filter::Or(l, r) => format!("({}) OR ({})", render_filter_for_catalog(l), render_filter_for_catalog(r)),
+        Filter::And(l, r) => format!(
+            "({}) AND ({})",
+            render_filter_for_catalog(l),
+            render_filter_for_catalog(r)
+        ),
+        Filter::Or(l, r) => format!(
+            "({}) OR ({})",
+            render_filter_for_catalog(l),
+            render_filter_for_catalog(r)
+        ),
         Filter::Not(inner) => format!("NOT ({})", render_filter_for_catalog(inner)),
         Filter::IsNull(field) => format!("{} IS NULL", render_field_for_catalog(field)),
         Filter::IsNotNull(field) => format!("{} IS NOT NULL", render_field_for_catalog(field)),
@@ -480,7 +495,11 @@ fn render_expr_for_catalog(expr: &Expr) -> String {
         Expr::Column { field, .. } => render_field_for_catalog(field),
         Expr::Parameter { index, .. } => format!("${index}"),
         Expr::BinaryOp { op, lhs, rhs, .. } => {
-            format!("{} {op:?} {}", render_expr_for_catalog(lhs), render_expr_for_catalog(rhs))
+            format!(
+                "{} {op:?} {}",
+                render_expr_for_catalog(lhs),
+                render_expr_for_catalog(rhs)
+            )
         }
         Expr::UnaryOp { op, operand, .. } => match op {
             UnaryOp::Not => format!("NOT {}", render_expr_for_catalog(operand)),
@@ -491,18 +510,31 @@ fn render_expr_for_catalog(expr: &Expr) -> String {
         }
         Expr::FunctionCall { name, args, .. } => format!("{name}({})", join_exprs(args)),
         Expr::Case { .. } => format!("{expr:?}"),
-        Expr::IsNull { operand, negated, .. } => format!(
+        Expr::IsNull {
+            operand, negated, ..
+        } => format!(
             "{} IS {}NULL",
             render_expr_for_catalog(operand),
             if *negated { "NOT " } else { "" }
         ),
-        Expr::InList { target, values, negated, .. } => format!(
+        Expr::InList {
+            target,
+            values,
+            negated,
+            ..
+        } => format!(
             "{} {}IN ({})",
             render_expr_for_catalog(target),
             if *negated { "NOT " } else { "" },
             join_exprs(values)
         ),
-        Expr::Between { target, low, high, negated, .. } => format!(
+        Expr::Between {
+            target,
+            low,
+            high,
+            negated,
+            ..
+        } => format!(
             "{} {}BETWEEN {} AND {}",
             render_expr_for_catalog(target),
             if *negated { "NOT " } else { "" },
@@ -520,8 +552,9 @@ fn render_field_for_catalog(field: &FieldRef) -> String {
     match field {
         FieldRef::TableColumn { table, column } if table.is_empty() => column.clone(),
         FieldRef::TableColumn { table, column } => format!("{table}.{column}"),
-        FieldRef::NodeProperty { alias, property }
-        | FieldRef::EdgeProperty { alias, property } => format!("{alias}.{property}"),
+        FieldRef::NodeProperty { alias, property } | FieldRef::EdgeProperty { alias, property } => {
+            format!("{alias}.{property}")
+        }
         FieldRef::NodeId { alias } => format!("{alias}.id"),
     }
 }

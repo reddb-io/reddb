@@ -22,11 +22,7 @@ fn mem_rt() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt")
 }
 
-fn profile_opts(
-    path: &Path,
-    preset: StorageDeployPreset,
-    auto_ckpt: Option<u32>,
-) -> RedDBOptions {
+fn profile_opts(path: &Path, preset: StorageDeployPreset, auto_ckpt: Option<u32>) -> RedDBOptions {
     let mut opts = RedDBOptions::persistent(path)
         .with_storage_profile(preset.selection())
         .expect("storage profile")

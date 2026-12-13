@@ -2221,8 +2221,10 @@ impl StoreCommitCoordinator {
                                     state.pending_statements.saturating_sub(drained_stmts);
                                 state.pending_wal_bytes =
                                     state.pending_wal_bytes.saturating_sub(drained_bytes);
-                                state.first_pending_at =
-                                    state.next_pending_at.take().or_else(|| Some(Instant::now()));
+                                state.first_pending_at = state
+                                    .next_pending_at
+                                    .take()
+                                    .or_else(|| Some(Instant::now()));
                             }
                             state.last_error = None;
                             cond.notify_all();
@@ -2355,7 +2357,12 @@ impl StoreCommitCoordinator {
                 guard.flushing = true;
                 let drained_stmts = guard.pending_statements;
                 let drained_bytes = guard.pending_wal_bytes;
-                (guard.pending_target_lsn, started, drained_stmts, drained_bytes)
+                (
+                    guard.pending_target_lsn,
+                    started,
+                    drained_stmts,
+                    drained_bytes,
+                )
             };
 
             // Drain the current epoch even when reset is waiting: outstanding
@@ -2951,7 +2958,8 @@ impl UnifiedStore {
             let mut extra_actions = Vec::new();
             let epoch_guard =
                 self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
-            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+            let mut payloads: Vec<Vec<u8>> =
+                Vec::with_capacity(actions.len() + extra_actions.len());
             for action in actions {
                 payloads.push(action.encode());
             }
@@ -3548,7 +3556,9 @@ mod tests {
         assert_eq!(coordinator.fsync_count(), 3);
         assert_eq!(
             read_wal_records(&path),
-            (1..=3).map(|tx_id| WalRecord::Commit { tx_id }).collect::<Vec<_>>()
+            (1..=3)
+                .map(|tx_id| WalRecord::Commit { tx_id })
+                .collect::<Vec<_>>()
         );
 
         let _epoch = coordinator.queue.epoch.read();
@@ -3572,7 +3582,8 @@ mod tests {
                 std::thread::spawn(move || {
                     b.wait();
                     for index in 0..20u8 {
-                        c.append_single_record(delta_record(&[worker, index])).unwrap();
+                        c.append_single_record(delta_record(&[worker, index]))
+                            .unwrap();
                     }
                 })
             })
@@ -3608,9 +3619,16 @@ mod tests {
                 let coordinator = open_coord(&path, mode);
                 let create = |name: &str| StoreWalAction::CreateCollection { name: name.into() };
                 coordinator.append_actions(&[create("before")]).unwrap();
-                coordinator.append_single_record(delta_record(&[1])).unwrap();
-                let (boundary, stale) = (coordinator.checkpoint_boundary(), coordinator.checkpoint_boundary());
-                coordinator.append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 1 }).unwrap();
+                coordinator
+                    .append_single_record(delta_record(&[1]))
+                    .unwrap();
+                let (boundary, stale) = (
+                    coordinator.checkpoint_boundary(),
+                    coordinator.checkpoint_boundary(),
+                );
+                coordinator
+                    .append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 1 })
+                    .unwrap();
                 let mut page = Page::new(PageType::BTreeLeaf, 100);
                 page.update_checksum();
                 coordinator
@@ -3626,10 +3644,16 @@ mod tests {
                     .unwrap();
                 let actions = [create("a"), create("b")];
                 coordinator.append_actions(&actions).unwrap();
-                coordinator.append_single_record(delta_record(&[2])).unwrap();
-                coordinator.append_durable_page_ownership(PageOwnershipRecord::Finish { epoch: 1 }).unwrap();
+                coordinator
+                    .append_single_record(delta_record(&[2]))
+                    .unwrap();
+                coordinator
+                    .append_durable_page_ownership(PageOwnershipRecord::Finish { epoch: 1 })
+                    .unwrap();
                 coordinator.release_completed_ownership_wal().unwrap();
-                coordinator.truncate_through(boundary, snapshot_durable).unwrap();
+                coordinator
+                    .truncate_through(boundary, snapshot_durable)
+                    .unwrap();
 
                 let bytes = std::fs::read(&path).unwrap();
                 assert!(coordinator.truncate_through(stale, true).is_err());
@@ -3638,7 +3662,10 @@ mod tests {
                 if !snapshot_durable {
                     assert_eq!(records.next(), Some(delta_record(&[1])));
                 }
-                let Some(WalRecord::TxCommitBatch { actions: retained, .. }) = records.next() else {
+                let Some(WalRecord::TxCommitBatch {
+                    actions: retained, ..
+                }) = records.next()
+                else {
                     panic!("later transaction missing");
                 };
                 assert_eq!(retained, actions.map(|a| a.encode()));
@@ -3650,8 +3677,13 @@ mod tests {
                 coordinator.truncate_through(next, true).unwrap();
                 assert!(read_wal_records(&path).is_empty());
                 let after = std::fs::read(&path).unwrap();
-                assert_eq!(&after[..reddb_file::WAL_FILE_HEADER_BYTES], &reddb_file::encode_wal_file_header_v4());
-                assert!(after[reddb_file::WAL_FILE_HEADER_BYTES..].iter().all(|&b| b == 0));
+                assert_eq!(
+                    &after[..reddb_file::WAL_FILE_HEADER_BYTES],
+                    &reddb_file::encode_wal_file_header_v4()
+                );
+                assert!(after[reddb_file::WAL_FILE_HEADER_BYTES..]
+                    .iter()
+                    .all(|&b| b == 0));
             }
         }
     }
@@ -3667,7 +3699,11 @@ mod tests {
                 let entity = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]);
                 StoreWalAction::UpsertEntityRecord {
                     collection: "rows".into(),
-                    record: UnifiedStore::serialize_entity_record(&entity, None, store.format_version()),
+                    record: UnifiedStore::serialize_entity_record(
+                        &entity,
+                        None,
+                        store.format_version(),
+                    ),
                 }
             });
             commit.append_actions(&rows).unwrap();
@@ -3689,10 +3725,18 @@ mod tests {
                 "checkpoint_boundary_recovers_later_batch_on_either_side_of_wal_replacement",
                 &[(CHILD, path.as_os_str()), (hook, "1".as_ref())],
             );
-            assert_eq!(child.status.code(), Some(code), "{}", String::from_utf8_lossy(&child.stderr));
+            assert_eq!(
+                child.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
             let recovered = UnifiedStore::open(&path).unwrap();
             for id in [101, 102] {
-                assert_eq!(recovered.get("rows", EntityId::new(id)).unwrap().id.raw(), id);
+                assert_eq!(
+                    recovered.get("rows", EntityId::new(id)).unwrap().id.raw(),
+                    id
+                );
             }
         }
     }
@@ -3721,15 +3765,23 @@ mod tests {
             std::fs::write(&source, bytes).unwrap();
             let tap = WalArchiveTap::new(1, 1, None, 1);
             tap.reset_cursor(1, cut, version);
-            tap.cut(&source, 1, cut, |n| copy_logical_wal_prefix(&source, n, &prefix))
-                .unwrap();
+            tap.cut(&source, 1, cut, |n| {
+                copy_logical_wal_prefix(&source, n, &prefix)
+            })
+            .unwrap();
             tap.capture(&source, 1, end).unwrap();
             let archived = std::fs::read(&prefix).unwrap();
-            assert_eq!(&archived[..header.len()], &reddb_file::encode_wal_file_header());
+            assert_eq!(
+                &archived[..header.len()],
+                &reddb_file::encode_wal_file_header()
+            );
             tap.upload_front_below(u64::MAX, |sealed| {
                 let bytes = std::fs::read(sealed.file.path()).unwrap();
                 let segment = reddb_file::decode_serverless_wal_segment(&bytes).unwrap();
-                assert_eq!(segment.header.wal_format_version, reddb_file::WAL_FILE_VERSION);
+                assert_eq!(
+                    segment.header.wal_format_version,
+                    reddb_file::WAL_FILE_VERSION
+                );
                 assert_eq!(segment.frames, [tail]);
                 Ok::<_, io::Error>(())
             })
@@ -3752,7 +3804,10 @@ mod tests {
             let mut frame = Vec::new();
             record.encode_with_authority_into(
                 &mut frame,
-                WalRecordAuthority { term: 42, ownership_epoch: Some(9) },
+                WalRecordAuthority {
+                    term: 42,
+                    ownership_epoch: Some(9),
+                },
             );
             {
                 let mut writer = WalWriter::open(&path).unwrap();
@@ -3770,8 +3825,13 @@ mod tests {
             coordinator.append_single_record(later.clone()).unwrap();
             coordinator.truncate().unwrap();
             assert_eq!(read_wal_records(&path), vec![record, later]);
-            coordinator.truncate_through(coordinator.checkpoint_boundary(), true).unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), reddb_file::encode_wal_file_header());
+            coordinator
+                .truncate_through(coordinator.checkpoint_boundary(), true)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                reddb_file::encode_wal_file_header()
+            );
         }
     }
 
@@ -3779,7 +3839,9 @@ mod tests {
     fn runtime_wal_rewrite_survives_interruption() {
         const CHILD: &str = "REDDB_TEST_RUNTIME_WAL_REWRITE_PATH";
         if let Some(path) = std::env::var_os(CHILD) {
-            open_coord(path, DurabilityMode::Strict).truncate().expect("fault injection");
+            open_coord(path, DurabilityMode::Strict)
+                .truncate()
+                .expect("fault injection");
             panic!("interruption point was not reached");
         }
         for (hook, code, replaced) in [
@@ -3801,7 +3863,12 @@ mod tests {
                 "runtime_wal_rewrite_survives_interruption",
                 &[(CHILD, path.as_os_str()), (hook, "1".as_ref())],
             );
-            assert_eq!(child.status.code(), Some(code), "{}", String::from_utf8_lossy(&child.stderr));
+            assert_eq!(
+                child.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
             let after = std::fs::read(&path).unwrap();
             if replaced {
                 let mut expected = reddb_file::encode_wal_file_header().to_vec();
@@ -3810,7 +3877,9 @@ mod tests {
             } else {
                 assert_eq!(after, original);
             }
-            open_coord(&path, DurabilityMode::Strict).truncate().unwrap();
+            open_coord(&path, DurabilityMode::Strict)
+                .truncate()
+                .unwrap();
             assert_eq!(read_wal_records(&path), vec![record]);
         }
     }
@@ -3837,7 +3906,10 @@ mod tests {
     fn a_rewritten_page_is_undoable_until_its_generation_is_published() {
         use crate::storage::engine::pager::PageOwnershipRecorder;
         let dir = tempfile::tempdir().unwrap();
-        let coordinator = Arc::new(open_coord(dir.path().join("ownership.wal"), DurabilityMode::Strict));
+        let coordinator = Arc::new(open_coord(
+            dir.path().join("ownership.wal"),
+            DurabilityMode::Strict,
+        ));
         let recorder = StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).unwrap();
         recorder.reserve_pages(90, 1).unwrap();
         let mut rewritten = Page::new(PageType::BTreeLeaf, 80);
@@ -3883,11 +3955,26 @@ mod tests {
             read_wal_records(&wal_path),
             vec![
                 rec(PageOwnershipRecord::Begin { epoch: 7 }),
-                rec(PageOwnershipRecord::Reserve { epoch: 7, page_id: 90 }),
-                rec(PageOwnershipRecord::Reserve { epoch: 7, page_id: 91 }),
-                rec(PageOwnershipRecord::Retire { epoch: 7, page_id: 70 }),
-                rec(PageOwnershipRecord::Retire { epoch: 7, page_id: 71 }),
-                rec(PageOwnershipRecord::Retire { epoch: 7, page_id: 72 }),
+                rec(PageOwnershipRecord::Reserve {
+                    epoch: 7,
+                    page_id: 90
+                }),
+                rec(PageOwnershipRecord::Reserve {
+                    epoch: 7,
+                    page_id: 91
+                }),
+                rec(PageOwnershipRecord::Retire {
+                    epoch: 7,
+                    page_id: 70
+                }),
+                rec(PageOwnershipRecord::Retire {
+                    epoch: 7,
+                    page_id: 71
+                }),
+                rec(PageOwnershipRecord::Retire {
+                    epoch: 7,
+                    page_id: 72
+                }),
             ]
         );
     }
@@ -3899,7 +3986,8 @@ mod tests {
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let pager = Pager::open(&path, Default::default()).unwrap();
         let coordinator = Arc::new(open_coord(&wal_path, DurabilityMode::Async));
-        let recorder = Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).unwrap());
+        let recorder =
+            Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).unwrap());
         pager.install_ownership_recorder(recorder).unwrap();
         let page = alloc_leaf_id(&pager);
         pager.record_retirement_intent(&[page]).unwrap();
@@ -3909,9 +3997,18 @@ mod tests {
             read_wal_records(&wal_path),
             vec![
                 rec(PageOwnershipRecord::Begin { epoch: 7 }),
-                rec(PageOwnershipRecord::Reserve { epoch: 7, page_id: page }),
-                rec(PageOwnershipRecord::Retire { epoch: 7, page_id: page }),
-                rec(PageOwnershipRecord::Retire { epoch: 7, page_id: page }),
+                rec(PageOwnershipRecord::Reserve {
+                    epoch: 7,
+                    page_id: page
+                }),
+                rec(PageOwnershipRecord::Retire {
+                    epoch: 7,
+                    page_id: page
+                }),
+                rec(PageOwnershipRecord::Retire {
+                    epoch: 7,
+                    page_id: page
+                }),
             ]
         );
         assert!(coordinator.fsync_count() >= 3);
@@ -3930,7 +4027,8 @@ mod tests {
                 .map(|_| pager.allocate_page(PageType::BTreeLeaf).unwrap())
                 .collect();
             pager.flush().unwrap();
-            let recorder = Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).unwrap());
+            let recorder =
+                Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).unwrap());
             pager.install_ownership_recorder(recorder).unwrap();
             let syncs = coordinator.fsync_count();
             for page in &published {
@@ -3958,7 +4056,11 @@ mod tests {
                 })
                 .collect();
             assert_eq!(reserved, pages, "{mode:?}");
-            assert_eq!(images, published.iter().map(|p| p.page_id()).collect::<Vec<_>>(), "{mode:?}");
+            assert_eq!(
+                images,
+                published.iter().map(|p| p.page_id()).collect::<Vec<_>>(),
+                "{mode:?}"
+            );
             if mode == DurabilityMode::Strict {
                 assert!(coordinator.fsync_count() - syncs < pages.len() as u64 / 4);
             }
@@ -3983,8 +4085,14 @@ mod tests {
             coordinator
                 .append_durable_page_ownership_batch(&[
                     PageOwnershipRecord::Begin { epoch: 2 },
-                    PageOwnershipRecord::Reserve { epoch: 2, page_id: first },
-                    PageOwnershipRecord::Reserve { epoch: 2, page_id: first + 1 },
+                    PageOwnershipRecord::Reserve {
+                        epoch: 2,
+                        page_id: first,
+                    },
+                    PageOwnershipRecord::Reserve {
+                        epoch: 2,
+                        page_id: first + 1,
+                    },
                 ])
                 .unwrap();
             ids = [alloc_leaf_id(&pager), alloc_leaf_id(&pager)];
@@ -3999,7 +4107,9 @@ mod tests {
         let records = read_wal_records(&wal_path);
         assert!(matches!(
             records.last(),
-            Some(WalRecord::PageOwnership { record: PageOwnershipRecord::Finish { epoch: 2 } })
+            Some(WalRecord::PageOwnership {
+                record: PageOwnershipRecord::Finish { epoch: 2 }
+            })
         ));
         reopened.commit.as_ref().unwrap().truncate().unwrap();
     }
@@ -4081,7 +4191,10 @@ mod tests {
                 let pager = reopened.pager.as_ref().unwrap();
                 let (a, b) = (alloc_leaf_id(pager), alloc_leaf_id(pager));
                 assert_ne!(a, b, "published={published} {hook}");
-                assert!(ids.contains(&a) && ids.contains(&b), "published={published} {hook}");
+                assert!(
+                    ids.contains(&a) && ids.contains(&b),
+                    "published={published} {hook}"
+                );
             }
         }
     }
@@ -4096,9 +4209,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("ownership");
             let coordinator = open_coord(&path, mode);
-            let intent = PageOwnershipRecord::Reserve { epoch: 1, page_id: 67 };
-            let detach = PageOwnershipRecord::DetachFree { epoch: 1, page_id: 68 };
-            coordinator.append_durable_page_ownership_batch(&[intent, detach]).unwrap();
+            let intent = PageOwnershipRecord::Reserve {
+                epoch: 1,
+                page_id: 67,
+            };
+            let detach = PageOwnershipRecord::DetachFree {
+                epoch: 1,
+                page_id: 68,
+            };
+            coordinator
+                .append_durable_page_ownership_batch(&[intent, detach])
+                .unwrap();
             assert!(coordinator.fsync_count() > 0, "{mode:?}");
             assert_eq!(
                 read_wal_records(&path),
@@ -4107,8 +4228,12 @@ mod tests {
                     WalRecord::PageOwnership { record: detach },
                 ]
             );
-            assert!(coordinator.append_single_record(WalRecord::PageOwnership { record: intent }).is_err());
-            assert!(coordinator.append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 0 }).is_err());
+            assert!(coordinator
+                .append_single_record(WalRecord::PageOwnership { record: intent })
+                .is_err());
+            assert!(coordinator
+                .append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 0 })
+                .is_err());
             assert!(coordinator.truncate().is_err());
             let before = std::fs::read(&path).unwrap();
             drop(coordinator);
@@ -4132,24 +4257,38 @@ mod tests {
                 let mut writer = WalWriter::open(&wal_path).unwrap();
                 writer
                     .append(&WalRecord::PageOwnership {
-                        record: PageOwnershipRecord::Reserve { epoch: 1, page_id: 67 },
+                        record: PageOwnershipRecord::Reserve {
+                            epoch: 1,
+                            page_id: 67,
+                        },
                     })
                     .unwrap();
                 writer.sync().unwrap();
                 writer.current_lsn()
             };
             if truncated {
-                let wal = std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+                let wal = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&wal_path)
+                    .unwrap();
                 wal.set_len(record_end - 1).unwrap();
                 wal.sync_all().unwrap();
             }
             let before = std::fs::read(&path).unwrap();
             let opened = UnifiedStore::open(&path);
             if truncated {
-                assert!(opened.expect("torn ownership record ignored").get_collection("rows").is_some());
+                assert!(opened
+                    .expect("torn ownership record ignored")
+                    .get_collection("rows")
+                    .is_some());
             } else {
                 let error = opened.err().expect("unresolved ownership blocks open");
-                assert!(error.to_string().contains("page ownership journal requires recovery"), "{error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("page ownership journal requires recovery"),
+                    "{error}"
+                );
                 assert_eq!(std::fs::read(&path).unwrap(), before);
             }
         }
@@ -4167,21 +4306,53 @@ mod tests {
             } else {
                 store.insert_auto("replay", entity).unwrap();
             }
-            let metadata = Metadata::with_fields(HashMap::from([("source".into(), MetadataValue::String("wal".into()))]));
+            let metadata = Metadata::with_fields(HashMap::from([(
+                "source".into(),
+                MetadataValue::String("wal".into()),
+            )]));
             for sequence in 100..104 {
-                let delete = StoreWalAction::DeleteEntityRecord { collection: "replay".into(), entity_id: id.raw() };
-                store.apply_encoded_store_wal_action(&delete.encode()).unwrap();
-                let mut restored = UnifiedEntity::table_row(id, "replay", 42, vec![Value::Integer(2)]);
+                let delete = StoreWalAction::DeleteEntityRecord {
+                    collection: "replay".into(),
+                    entity_id: id.raw(),
+                };
+                store
+                    .apply_encoded_store_wal_action(&delete.encode())
+                    .unwrap();
+                let mut restored =
+                    UnifiedEntity::table_row(id, "replay", 42, vec![Value::Integer(2)]);
                 restored.ensure_table_logical_id();
                 restored.sequence_id = sequence;
-                let upsert = StoreWalAction::upsert_entity("replay", &restored, Some(&metadata), store.format_version());
-                store.apply_encoded_store_wal_action(&upsert.encode()).unwrap();
+                let upsert = StoreWalAction::upsert_entity(
+                    "replay",
+                    &restored,
+                    Some(&metadata),
+                    store.format_version(),
+                );
+                store
+                    .apply_encoded_store_wal_action(&upsert.encode())
+                    .unwrap();
                 let manager = store.get_collection("replay").unwrap();
                 let stored = manager.get(id).unwrap();
-                assert_eq!((store.entity_cache_stats().entries, manager.count(), manager.query_all(|_| true).len(), stored.sequence_id), (0, 1, 1, sequence));
                 assert_eq!(
-                    UnifiedStore::serialize_entity_record(&stored, manager.get_metadata(id).as_ref(), store.format_version()),
-                    UnifiedStore::serialize_entity_record(&restored, Some(&metadata), store.format_version())
+                    (
+                        store.entity_cache_stats().entries,
+                        manager.count(),
+                        manager.query_all(|_| true).len(),
+                        stored.sequence_id
+                    ),
+                    (0, 1, 1, sequence)
+                );
+                assert_eq!(
+                    UnifiedStore::serialize_entity_record(
+                        &stored,
+                        manager.get_metadata(id).as_ref(),
+                        store.format_version()
+                    ),
+                    UnifiedStore::serialize_entity_record(
+                        &restored,
+                        Some(&metadata),
+                        store.format_version()
+                    )
                 );
                 assert!(store.get_any(id).is_some());
             }
@@ -4194,25 +4365,36 @@ mod tests {
     ) -> (tempfile::TempDir, PathBuf, UnifiedStore) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.rdb");
-        let mut store = UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
+        let mut store =
+            UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
         store.create_collection("keys").unwrap();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let aux: Vec<u8> = (0..background_bytes)
             .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (seed >> 33) as u8
             })
             .collect();
         store.set_aux_metadata(aux);
-        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &store.to_binary_dump_bytes()).unwrap();
+        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
+            &path,
+            &store.to_binary_dump_bytes(),
+        )
+        .unwrap();
         store.config.embedded_wal_path = Some(path.clone());
         (dir, path, store)
     }
 
     fn recover_embedded(path: &Path) -> UnifiedStore {
         let open = crate::storage::EmbeddedRdbArtifact::open(path).unwrap();
-        let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
-        let recovered = UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default()).unwrap();
+        let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
+            .unwrap()
+            .unwrap();
+        let recovered =
+            UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
+                .unwrap();
         for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap() {
             recovered.apply_encoded_store_wal_action(&payload).unwrap();
         }
@@ -4223,14 +4405,32 @@ mod tests {
     fn embedded_stale_full_result_does_not_checkpoint_reclaimed_space() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
             let (_dir, path, store) = embedded_fixture(mode, 0);
-            store.append_embedded_store_wal_actions(&[StoreWalAction::CreateCollection { name: "keys".into() }]).unwrap();
+            store
+                .append_embedded_store_wal_actions(&[StoreWalAction::CreateCollection {
+                    name: "keys".into(),
+                }])
+                .unwrap();
             let before = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
-            let payloads = vec![StoreWalAction::CreateCollection { name: "after".into() }.encode()];
-            let length = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).unwrap();
-            store.recover_full_embedded_wal(&path, &payloads, length).unwrap();
+            let payloads = vec![StoreWalAction::CreateCollection {
+                name: "after".into(),
+            }
+            .encode()];
+            let length =
+                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).unwrap();
+            store
+                .recover_full_embedded_wal(&path, &payloads, length)
+                .unwrap();
             let after = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
-            assert_eq!(after.selected_superblock.generation, before.selected_superblock.generation + 1);
-            assert_eq!(crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after).unwrap().len(), 2);
+            assert_eq!(
+                after.selected_superblock.generation,
+                before.selected_superblock.generation + 1
+            );
+            assert_eq!(
+                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after)
+                    .unwrap()
+                    .len(),
+                2
+            );
         }
     }
 
@@ -4239,9 +4439,12 @@ mod tests {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
             let (_dir, path, store) = embedded_fixture(mode, 2 * 1024 * 1024);
             let initial = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
-            let action = StoreWalAction::CreateCollection { name: "keys".into() };
+            let action = StoreWalAction::CreateCollection {
+                name: "keys".into(),
+            };
             let payloads = vec![action.encode()];
-            let length = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).unwrap();
+            let length =
+                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).unwrap();
             crate::storage::EmbeddedRdbArtifact::append_wal_payloads(
                 &path,
                 &vec![payloads[0].clone(); (initial.manifest.wal_region_bytes / length) as usize],
@@ -4251,7 +4454,10 @@ mod tests {
             let open = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
             assert_eq!(open.manifest.wal_region_bytes, 1024 * 1024);
             let recovered = recover_embedded(&path);
-            assert_eq!(recovered.resident.aux_metadata.read().len(), 2 * 1024 * 1024);
+            assert_eq!(
+                recovered.resident.aux_metadata.read().len(),
+                2 * 1024 * 1024
+            );
             assert!(recovered.get_collection("keys").is_some());
         }
     }
@@ -4268,15 +4474,28 @@ mod tests {
                 .collect();
             let mut entity = UnifiedEntity::table_row(EntityId::new(0), "keys", 0, vec![]);
             entity.data = EntityData::Row(RowData::with_names(
-                vec![Value::text(format!("k{writer}")), Value::text(format!("{round}:{payload}"))],
+                vec![
+                    Value::text(format!("k{writer}")),
+                    Value::text(format!("{round}:{payload}")),
+                ],
                 vec!["key".into(), "value".into()],
             ));
             entity
         }
-        let (_dir, path, store) = embedded_fixture(DurabilityMode::WalDurableGrouped, 2 * 1024 * 1024);
-        assert!(StoreWalAction::upsert_entity("keys", &row(0, 0), None, store.format_version()).encode().len() >= 2048);
+        let (_dir, path, store) =
+            embedded_fixture(DurabilityMode::WalDurableGrouped, 2 * 1024 * 1024);
+        assert!(
+            StoreWalAction::upsert_entity("keys", &row(0, 0), None, store.format_version())
+                .encode()
+                .len()
+                >= 2048
+        );
         let mut ids: Vec<_> = (0..8)
-            .map(|w| store.write_keyed_row("keys", row(w, 0), None, None).unwrap())
+            .map(|w| {
+                store
+                    .write_keyed_row("keys", row(w, 0), None, None)
+                    .unwrap()
+            })
             .collect();
         let mut previous_snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(
             &crate::storage::EmbeddedRdbArtifact::open(&path).unwrap(),
@@ -4295,7 +4514,12 @@ mod tests {
                             let mut id = *previous;
                             for round in 0..64 {
                                 id = store
-                                    .write_keyed_row("keys", row(writer, wave * 64 + round), None, Some(id))
+                                    .write_keyed_row(
+                                        "keys",
+                                        row(writer, wave * 64 + round),
+                                        None,
+                                        Some(id),
+                                    )
                                     .unwrap();
                             }
                             id
@@ -4308,7 +4532,9 @@ mod tests {
             });
             let open = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
             assert_eq!(open.manifest.wal_region_bytes, EMBEDDED_WAL_HEADROOM_LIMIT);
-            let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
+            let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
+                .unwrap()
+                .unwrap();
             assert!(snapshot != previous_snapshot, "wave {wave} must checkpoint");
             previous_snapshot = snapshot;
         }
@@ -4316,7 +4542,13 @@ mod tests {
         assert_eq!(recovered.get_collection("keys").unwrap().count(), 8);
         for (writer, id) in ids.iter().enumerate() {
             assert_eq!(
-                recovered.get("keys", *id).unwrap().data.as_row().unwrap().get_field("value"),
+                recovered
+                    .get("keys", *id)
+                    .unwrap()
+                    .data
+                    .as_row()
+                    .unwrap()
+                    .get_field("value"),
                 row(writer, 191).data.as_row().unwrap().get_field("value")
             );
         }
@@ -4328,7 +4560,10 @@ mod tests {
     }
 
     fn temp_wal(name: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let path = reddb_file::layout::store_commit_coord_temp_wal_path(
             &std::env::temp_dir(),
             name,
@@ -4386,7 +4621,10 @@ mod tests {
                 "interrupted_checkpoint_reclaims_unpublished_pages",
                 &[
                     (CHILD_PATH, path.as_os_str()),
-                    ("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1".as_ref()),
+                    (
+                        "REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD",
+                        "1".as_ref(),
+                    ),
                 ],
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4400,7 +4638,10 @@ mod tests {
         let recovered = UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
         assert_eq!(recovered.get_collection("rows").unwrap().count(), 200);
         assert_row_texts(&recovered, 200, |id| format!("initial-{id}"));
-        assert!(last <= first + 2 * crate::storage::engine::PAGE_SIZE as u64, "first={first} after_12={last}");
+        assert!(
+            last <= first + 2 * crate::storage::engine::PAGE_SIZE as u64,
+            "first={first} after_12={last}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -4418,7 +4659,12 @@ mod tests {
             for action in &actions {
                 store.apply_replayed_action(action, false).unwrap();
             }
-            store.commit.as_ref().unwrap().append_actions(&actions).unwrap();
+            store
+                .commit
+                .as_ref()
+                .unwrap()
+                .append_actions(&actions)
+                .unwrap();
             store.persist().expect("must exit during checkpoint");
             panic!("checkpoint rebuild hook was not reached");
         }
@@ -4433,7 +4679,10 @@ mod tests {
                 &[
                     (CHILD_PATH, path.as_os_str()),
                     (ROUND, round_s.as_ref()),
-                    ("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1".as_ref()),
+                    (
+                        "REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD",
+                        "1".as_ref(),
+                    ),
                 ],
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4451,7 +4700,10 @@ mod tests {
         drop(recovered);
         let reopened = UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
         assert_row_texts(&reopened, 200, |id| replay_crash_payload(id, 12));
-        assert!(last <= fourth + 2 * crate::storage::engine::PAGE_SIZE as u64, "round4={fourth} round12={last}");
+        assert!(
+            last <= fourth + 2 * crate::storage::engine::PAGE_SIZE as u64,
+            "round4={fourth} round12={last}"
+        );
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -4466,15 +4718,31 @@ mod tests {
         }
         let mut reuse = Vec::new();
         for (label, env_name, exit_code, message) in [
-            ("before", "REDDB_EXPERIMENTAL_EXIT_BEFORE_RETIRED_FREE", 184, "experimental exit before retired free"),
-            ("enqueued", "REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_ENQUEUE", 186, "experimental exit after retired enqueue"),
-            ("after", "REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_FREE", 185, "experimental exit after retired free"),
+            (
+                "before",
+                "REDDB_EXPERIMENTAL_EXIT_BEFORE_RETIRED_FREE",
+                184,
+                "experimental exit before retired free",
+            ),
+            (
+                "enqueued",
+                "REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_ENQUEUE",
+                186,
+                "experimental exit after retired enqueue",
+            ),
+            (
+                "after",
+                "REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_FREE",
+                185,
+                "experimental exit after retired free",
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("data.rdb");
             seed_initial_rows(&path, 200, strict_small_cache_config());
             {
-                let store = UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
+                let store =
+                    UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
                 apply_round_upserts(&store, 200, 1);
                 store.persist().unwrap();
             }
@@ -4489,7 +4757,8 @@ mod tests {
             assert_row_texts(&store, 200, |id| replay_crash_payload(id, 2));
             let reused = probe_page_reuse(store.pager.as_ref().unwrap(), 256);
             drop(store);
-            let reopened = UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
+            let reopened =
+                UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
             assert_row_texts(&reopened, 200, |id| replay_crash_payload(id, 2));
             reuse.push(reused);
         }
@@ -4532,7 +4801,10 @@ mod tests {
         else {
             panic!("expected page integrity error");
         };
-        assert_eq!((integrity.zone.as_str(), integrity.detail.as_str()), ("page", "missing published tree generation proof"));
+        assert_eq!(
+            (integrity.zone.as_str(), integrity.detail.as_str()),
+            ("page", "missing published tree generation proof")
+        );
         let retained = format!("experimental retained released root {}", integrity.id);
         assert!(stderr.lines().any(|line| line == retained), "{integrity:?}");
         assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -4549,7 +4821,10 @@ mod tests {
         let path = dir.path().join("data.rdb");
         seed_initial_rows(&path, 200, strict_small_cache_config());
         {
-            let coord = open_coord(reddb_file::layout::unified_wal_path(&path), DurabilityMode::Strict);
+            let coord = open_coord(
+                reddb_file::layout::unified_wal_path(&path),
+                DurabilityMode::Strict,
+            );
             coord.append_actions(&make_round_actions(200, 8)).unwrap();
         }
         let test_name = if after_publication {
@@ -4560,16 +4835,26 @@ mod tests {
             "interrupted_replay_reclaims_unpublished_pages"
         };
         let (exit_env, message) = if after_publication {
-            ("REDDB_EXPERIMENTAL_EXIT_AFTER_REPLAY_PUBLICATION", "experimental replay exit after manifest")
+            (
+                "REDDB_EXPERIMENTAL_EXIT_AFTER_REPLAY_PUBLICATION",
+                "experimental replay exit after manifest",
+            )
         } else {
-            ("REDDB_EXPERIMENTAL_EXIT_DURING_REPLAY_REBUILD", "experimental replay rebuild exit before manifest")
+            (
+                "REDDB_EXPERIMENTAL_EXIT_DURING_REPLAY_REBUILD",
+                "experimental replay rebuild exit before manifest",
+            )
         };
         let (mut first_len, mut last_len) = (0, 0);
         for cycle in 1..=12 {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", &format!("storage::unified::store::commit::tests::{test_name}"), "--nocapture"])
-                .env(CHILD_PATH, &path)
-                .env(exit_env, "1");
+            cmd.args([
+                "--exact",
+                &format!("storage::unified::store::commit::tests::{test_name}"),
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path)
+            .env(exit_env, "1");
             if !force_sync {
                 cmd.env("REDDB_EXPERIMENTAL_REPLAY_NO_SYNC", "1");
             } else {
@@ -4596,7 +4881,10 @@ mod tests {
         drop(reopened);
         let verified = UnifiedStore::open_with_config(&path, strict_small_cache_config()).unwrap();
         assert_row_texts(&verified, 200, |id| replay_crash_payload(id, 8));
-        assert!(last_len <= first_len + 2 * crate::storage::engine::PAGE_SIZE as u64, "first={first_len} after_12={last_len}");
+        assert!(
+            last_len <= first_len + 2 * crate::storage::engine::PAGE_SIZE as u64,
+            "first={first_len} after_12={last_len}"
+        );
     }
 
     #[test]
@@ -4612,9 +4900,14 @@ mod tests {
         let path = dir.path().join("data.rdb");
         seed_initial_rows(&path, 400, config());
         {
-            let coord = open_coord(reddb_file::layout::unified_wal_path(&path), DurabilityMode::Strict);
+            let coord = open_coord(
+                reddb_file::layout::unified_wal_path(&path),
+                DurabilityMode::Strict,
+            );
             for round in 0..3 {
-                coord.append_actions(&make_round_actions(400, round)).unwrap();
+                coord
+                    .append_actions(&make_round_actions(400, round))
+                    .unwrap();
             }
         }
         let output = run_self_test(
@@ -4644,13 +4937,22 @@ mod tests {
         let writer = std::thread::spawn(move || {
             wc.check_write_error().unwrap();
             let _epoch = wc.queue.epoch.read();
-            let action = StoreWalAction::CreateCollection { name: "acknowledged".into() }.encode();
+            let action = StoreWalAction::CreateCollection {
+                name: "acknowledged".into(),
+            }
+            .encode();
             let wal_bytes = action.len() as u64;
-            let blob = WalRecord::TxCommitBatch { tx_id: 1, actions: vec![action] }.encode();
+            let blob = WalRecord::TxCommitBatch {
+                tx_id: 1,
+                actions: vec![action],
+            }
+            .encode();
             let target_lsn = wc.queue.enqueue(blob);
             enqueued_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
-            written_tx.send(wc.wait_until_durable_batch(target_lsn, wal_bytes, false)).unwrap();
+            written_tx
+                .send(wc.wait_until_durable_batch(target_lsn, wal_bytes, false))
+                .unwrap();
         });
         enqueued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let state = coordinator.state.0.lock();
@@ -4677,7 +4979,10 @@ mod tests {
             coordinator.state.1.notify_all();
         }
         writer.join().unwrap();
-        reset_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        reset_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
         reset.join().unwrap();
         assert!(!discarded_before_ack);
         assert!(acknowledged.unwrap().is_ok());
@@ -4688,15 +4993,26 @@ mod tests {
     #[test]
     fn ready_publication_requests_flush_but_waits_for_durability() {
         let path = temp_wal("ready-publication");
-        let options = GroupCommitOptions { max_statements: 8, window_ms: 1000, ..Default::default() };
+        let options = GroupCommitOptions {
+            max_statements: 8,
+            window_ms: 1000,
+            ..Default::default()
+        };
         let coordinator = Arc::new(
-            StoreCommitCoordinator::open(path.clone(), DurabilityMode::WalDurableGrouped, options).unwrap(),
+            StoreCommitCoordinator::open(path.clone(), DurabilityMode::WalDurableGrouped, options)
+                .unwrap(),
         );
         let wal = coordinator.wal.lock();
         let acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (c, ack) = (Arc::clone(&coordinator), Arc::clone(&acknowledged));
         let writer = std::thread::spawn(move || {
-            c.append_ready_actions(&[StoreWalAction::CreateCollection { name: "ready".into() }], false).unwrap();
+            c.append_ready_actions(
+                &[StoreWalAction::CreateCollection {
+                    name: "ready".into(),
+                }],
+                false,
+            )
+            .unwrap();
             ack.store(true, Ordering::Release);
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4704,7 +5020,10 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert_eq!(coordinator.state.0.lock().pending_statements, options.max_statements);
+        assert_eq!(
+            coordinator.state.0.lock().pending_statements,
+            options.max_statements
+        );
         assert!(!acknowledged.load(Ordering::Acquire));
         drop(wal);
         writer.join().unwrap();
@@ -4723,7 +5042,9 @@ mod tests {
                 let (c, b, p) = (Arc::clone(&coord), Arc::clone(&barrier), prefix.to_string());
                 std::thread::spawn(move || {
                     b.wait();
-                    let action = StoreWalAction::CreateCollection { name: format!("{p}{tx}") };
+                    let action = StoreWalAction::CreateCollection {
+                        name: format!("{p}{tx}"),
+                    };
                     c.append_actions(std::slice::from_ref(&action)).unwrap();
                 })
             })
@@ -4742,7 +5063,10 @@ mod tests {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
         let fsyncs = run_concurrent_autocommits("coalesce", 32, "c");
-        assert!(fsyncs > 0 && fsyncs < 32, "expected 0 < fsyncs < 32, got {fsyncs}");
+        assert!(
+            fsyncs > 0 && fsyncs < 32,
+            "expected 0 < fsyncs < 32, got {fsyncs}"
+        );
     }
 
     #[test]
@@ -4759,14 +5083,32 @@ mod tests {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
         let cfg = GroupCommitOptions::default();
-        let cfg_ms = GroupCommitOptions { window_ms: 5, ..cfg };
-        assert_eq!(StoreCommitCoordinator::resolve_window(&cfg), Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US));
-        assert_eq!(StoreCommitCoordinator::resolve_window(&cfg_ms), Duration::from_millis(5));
+        let cfg_ms = GroupCommitOptions {
+            window_ms: 5,
+            ..cfg
+        };
+        assert_eq!(
+            StoreCommitCoordinator::resolve_window(&cfg),
+            Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
+        );
+        assert_eq!(
+            StoreCommitCoordinator::resolve_window(&cfg_ms),
+            Duration::from_millis(5)
+        );
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "750");
-        assert_eq!(StoreCommitCoordinator::resolve_window(&cfg), Duration::from_micros(750));
-        assert_eq!(StoreCommitCoordinator::resolve_window(&cfg_ms), Duration::from_micros(750));
+        assert_eq!(
+            StoreCommitCoordinator::resolve_window(&cfg),
+            Duration::from_micros(750)
+        );
+        assert_eq!(
+            StoreCommitCoordinator::resolve_window(&cfg_ms),
+            Duration::from_micros(750)
+        );
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "0");
-        assert_eq!(StoreCommitCoordinator::resolve_window(&cfg), Duration::from_micros(0));
+        assert_eq!(
+            StoreCommitCoordinator::resolve_window(&cfg),
+            Duration::from_micros(0)
+        );
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
     }
 
@@ -4819,9 +5161,18 @@ mod tests {
             "expected sustained concurrent writes to coalesce fsyncs ({fsyncs} < {total_commits})"
         );
         let state = coord.state.0.lock();
-        assert_eq!(state.pending_statements, 0, "pending_statements must reset to 0");
-        assert_eq!(state.pending_wal_bytes, 0, "pending_wal_bytes must reset to 0");
-        assert!(state.first_pending_at.is_none(), "first_pending_at must reset to None");
+        assert_eq!(
+            state.pending_statements, 0,
+            "pending_statements must reset to 0"
+        );
+        assert_eq!(
+            state.pending_wal_bytes, 0,
+            "pending_wal_bytes must reset to 0"
+        );
+        assert!(
+            state.first_pending_at.is_none(),
+            "first_pending_at must reset to None"
+        );
         drop(state);
 
         drop(coord);

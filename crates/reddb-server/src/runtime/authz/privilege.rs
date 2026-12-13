@@ -861,43 +861,127 @@ impl RedDBRuntime {
                 return policy_gate(action, "*");
             }
             // DROP, TRUNCATE and remaining DDL (#753) — hybrid policy-aware gate.
-            QueryExpr::DropTable(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropGraph(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropVector(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropDocument(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropKv(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropCollection(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::Truncate(q) => return ddl("truncate", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateTable(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateCollection(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateVector(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::AlterTable(q) => return ddl("alter", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateIndex(q) => return ddl("create", "collection", &q.table, crate::auth::Role::Write),
-            QueryExpr::DropIndex(q) => return ddl("drop", "collection", &q.table, crate::auth::Role::Write),
-            QueryExpr::CreateSchema(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
-            QueryExpr::DropSchema(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
-            QueryExpr::CreateSequence(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropSequence(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateView(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropView(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::RefreshMaterializedView(q) => return ddl("alter", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreatePolicy(q) => return ddl("create", "collection", &q.table, crate::auth::Role::Write),
-            QueryExpr::DropPolicy(q) => return ddl("drop", "collection", &q.table, crate::auth::Role::Write),
-            QueryExpr::CreateServer(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
-            QueryExpr::DropServer(q) => return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin),
-            QueryExpr::CreateForeignTable(q) => return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropForeignTable(q) => return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateTimeSeries(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateMetric(q) => return ddl("create", "collection", &q.path, crate::auth::Role::Write),
-            QueryExpr::AlterMetric(q) => return ddl("alter", "collection", &q.path, crate::auth::Role::Write),
-            QueryExpr::CreateSlo(q) => return ddl("create", "collection", &q.path, crate::auth::Role::Write),
-            QueryExpr::DropTimeSeries(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateQueue(q) => return ddl("create", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::AlterQueue(q) => return ddl("alter", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::DropQueue(q) => return ddl("drop", "collection", &q.name, crate::auth::Role::Write),
-            QueryExpr::CreateTree(q) => return ddl("create", "collection", &q.collection, crate::auth::Role::Write),
-            QueryExpr::DropTree(q) => return ddl("drop", "collection", &q.collection, crate::auth::Role::Write),
-            QueryExpr::CreateMigration(q) => return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write),
+            QueryExpr::DropTable(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropGraph(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropVector(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropDocument(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropKv(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropCollection(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::Truncate(q) => {
+                return ddl("truncate", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateTable(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateCollection(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateVector(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::AlterTable(q) => {
+                return ddl("alter", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateIndex(q) => {
+                return ddl("create", "collection", &q.table, crate::auth::Role::Write)
+            }
+            QueryExpr::DropIndex(q) => {
+                return ddl("drop", "collection", &q.table, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateSchema(q) => {
+                return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin)
+            }
+            QueryExpr::DropSchema(q) => {
+                return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin)
+            }
+            QueryExpr::CreateSequence(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropSequence(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateView(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropView(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::RefreshMaterializedView(q) => {
+                return ddl("alter", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreatePolicy(q) => {
+                return ddl("create", "collection", &q.table, crate::auth::Role::Write)
+            }
+            QueryExpr::DropPolicy(q) => {
+                return ddl("drop", "collection", &q.table, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateServer(q) => {
+                return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin)
+            }
+            QueryExpr::DropServer(q) => {
+                return ddl("schema:admin", "schema", &q.name, crate::auth::Role::Admin)
+            }
+            QueryExpr::CreateForeignTable(q) => {
+                return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropForeignTable(q) => {
+                return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateTimeSeries(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateMetric(q) => {
+                return ddl("create", "collection", &q.path, crate::auth::Role::Write)
+            }
+            QueryExpr::AlterMetric(q) => {
+                return ddl("alter", "collection", &q.path, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateSlo(q) => {
+                return ddl("create", "collection", &q.path, crate::auth::Role::Write)
+            }
+            QueryExpr::DropTimeSeries(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateQueue(q) => {
+                return ddl("create", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::AlterQueue(q) => {
+                return ddl("alter", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::DropQueue(q) => {
+                return ddl("drop", "collection", &q.name, crate::auth::Role::Write)
+            }
+            QueryExpr::CreateTree(q) => {
+                return ddl(
+                    "create",
+                    "collection",
+                    &q.collection,
+                    crate::auth::Role::Write,
+                )
+            }
+            QueryExpr::DropTree(q) => {
+                return ddl(
+                    "drop",
+                    "collection",
+                    &q.collection,
+                    crate::auth::Role::Write,
+                )
+            }
+            QueryExpr::CreateMigration(q) => {
+                return ddl("schema:write", "schema", &q.name, crate::auth::Role::Write)
+            }
             // APPLY / ROLLBACK change data and schema — require Admin.
             QueryExpr::ApplyMigration(_) | QueryExpr::RollbackMigration(_) => {
                 return if role == crate::auth::Role::Admin {
@@ -1637,7 +1721,9 @@ impl RedDBRuntime {
         action: &str,
         collection: &str,
     ) -> Result<(), String> {
-        check_iam_op(auth_store, principal, role, tenant, action, "vector", collection)
+        check_iam_op(
+            auth_store, principal, role, tenant, action, "vector", collection,
+        )
     }
 
     /// IAM privilege check for DROP / TRUNCATE on a named collection.

@@ -56,7 +56,10 @@ impl SchemaParser {
                     // `no-<name>` flag (e.g. `--no-auth`) is declared in the schema.
                     if !long_map.contains_key(name.as_str()) {
                         if let Some(base) = name.strip_prefix("no-") {
-                            if long_map.get(base).is_some_and(|s| s.value_type == ValueType::Bool) {
+                            if long_map
+                                .get(base)
+                                .is_some_and(|s| s.value_type == ValueType::Bool)
+                            {
                                 flags.insert(base.to_string(), FlagValue::Bool(false));
                                 i += 1;
                                 continue;
@@ -72,7 +75,12 @@ impl SchemaParser {
                                 .collect(),
                         }),
                         Some(schema) => self.process_flag(
-                            schema, value, tokens, &mut i, &mut flags, &mut errors,
+                            schema,
+                            value,
+                            tokens,
+                            &mut i,
+                            &mut flags,
+                            &mut errors,
                         ),
                     }
                     i += 1;
@@ -85,7 +93,12 @@ impl SchemaParser {
                             suggestions: vec![],
                         }),
                         Some(schema) => self.process_flag(
-                            schema, value, tokens, &mut i, &mut flags, &mut errors,
+                            schema,
+                            value,
+                            tokens,
+                            &mut i,
+                            &mut flags,
+                            &mut errors,
                         ),
                     }
                     i += 1;
@@ -307,13 +320,22 @@ mod tests {
 
     #[test]
     fn parse_valid_flags_clusters_negation_defaults_and_positionals() {
-        let r = parse(vec![FlagSchema::boolean("verbose").with_short('v')], &["--verbose"]);
+        let r = parse(
+            vec![FlagSchema::boolean("verbose").with_short('v')],
+            &["--verbose"],
+        );
         assert!(r.errors.is_empty() && r.flags.get("verbose") == Some(&FlagValue::Bool(true)));
 
-        let r = parse(vec![FlagSchema::boolean("verbose").with_short('v')], &["-v"]);
+        let r = parse(
+            vec![FlagSchema::boolean("verbose").with_short('v')],
+            &["-v"],
+        );
         assert!(r.errors.is_empty() && r.flags.get("verbose") == Some(&FlagValue::Bool(true)));
 
-        let r = parse(vec![FlagSchema::boolean("verbose").with_short('v')], &["--no-verbose"]);
+        let r = parse(
+            vec![FlagSchema::boolean("verbose").with_short('v')],
+            &["--no-verbose"],
+        );
         assert!(r.errors.is_empty() && r.flags.get("verbose") == Some(&FlagValue::Bool(false)));
 
         for argv in [&["--output", "json"][..], &["--output=json"][..]] {
@@ -373,7 +395,10 @@ mod tests {
 
     #[test]
     fn parse_errors_and_explicit_no_prefix_precedence() {
-        let r = parse(vec![FlagSchema::boolean("verbose"), FlagSchema::new("output")], &["--verbos"]);
+        let r = parse(
+            vec![FlagSchema::boolean("verbose"), FlagSchema::new("output")],
+            &["--verbos"],
+        );
         assert_eq!(r.errors.len(), 1);
         match &r.errors[0] {
             ParseError::UnknownFlag { flag, suggestions } => {
@@ -384,21 +409,29 @@ mod tests {
         }
 
         let r = parse(vec![FlagSchema::new("output")], &["--output"]);
-        assert!(matches!(&r.errors[..], [ParseError::MissingFlagValue { flag, .. }] if flag == "--output"));
+        assert!(
+            matches!(&r.errors[..], [ParseError::MissingFlagValue { flag, .. }] if flag == "--output")
+        );
 
         let mut int_flag = FlagSchema::new("threads");
         int_flag.value_type = ValueType::Integer;
         let r = parse(vec![int_flag], &["--threads=abc"]);
-        assert!(matches!(&r.errors[..], [ParseError::InvalidValue { flag, value, .. }] if flag == "--threads" && value == "abc"));
+        assert!(
+            matches!(&r.errors[..], [ParseError::InvalidValue { flag, value, .. }] if flag == "--threads" && value == "abc")
+        );
 
         let r = parse(
             vec![FlagSchema::new("output").with_choices(&["text", "json", "yaml"])],
             &["--output=xml"],
         );
-        assert!(matches!(&r.errors[..], [ParseError::InvalidChoice { flag, value, .. }] if flag == "--output" && value == "xml"));
+        assert!(
+            matches!(&r.errors[..], [ParseError::InvalidChoice { flag, value, .. }] if flag == "--output" && value == "xml")
+        );
 
         let r = parse(vec![FlagSchema::new("target").required()], &[]);
-        assert!(matches!(&r.errors[..], [ParseError::MissingRequired { flag }] if flag == "--target"));
+        assert!(
+            matches!(&r.errors[..], [ParseError::MissingRequired { flag }] if flag == "--target")
+        );
 
         let r = parse(
             vec![
@@ -426,12 +459,26 @@ mod tests {
                     .with_choices(&["text", "json", "yaml"]),
                 FlagSchema::boolean("no-color"),
             ],
-            &["server", "--path", "/data", "--bind", "0.0.0.0:6380", "--role", "primary", "-vo", "json", "--no-color"],
+            &[
+                "server",
+                "--path",
+                "/data",
+                "--bind",
+                "0.0.0.0:6380",
+                "--role",
+                "primary",
+                "-vo",
+                "json",
+                "--no-color",
+            ],
         );
         assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
         assert_eq!(r.positionals, vec!["server"]);
         assert_eq!(r.flags.get("path"), Some(&FlagValue::Str("/data".into())));
-        assert_eq!(r.flags.get("bind"), Some(&FlagValue::Str("0.0.0.0:6380".into())));
+        assert_eq!(
+            r.flags.get("bind"),
+            Some(&FlagValue::Str("0.0.0.0:6380".into()))
+        );
         assert_eq!(r.flags.get("role"), Some(&FlagValue::Str("primary".into())));
         assert_eq!(r.flags.get("verbose"), Some(&FlagValue::Bool(true)));
         assert_eq!(r.flags.get("output"), Some(&FlagValue::Str("json".into())));

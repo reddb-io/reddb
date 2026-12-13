@@ -198,7 +198,10 @@ mod tests {
             std::env::remove_var("REDDB_PASSWORD");
             std::env::set_var("REDDB_PASSWORD_FILE", &path);
         }
-        assert_eq!(resolve_password(&base_args(true, None)).expect("resolve"), "from-file");
+        assert_eq!(
+            resolve_password(&base_args(true, None)).expect("resolve"),
+            "from-file"
+        );
         unsafe {
             match old {
                 Some(v) => std::env::set_var("REDDB_PASSWORD", v),

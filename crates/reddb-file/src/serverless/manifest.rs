@@ -54,12 +54,21 @@ pub struct ServerlessManifest {
 
 impl ServerlessManifest {
     pub fn new(namespace: impl Into<String>, generation: u64) -> Self {
-        Self { namespace: namespace.into(), generation, entries: Vec::new() }
+        Self {
+            namespace: namespace.into(),
+            generation,
+            entries: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, entry: ServerlessManifestEntry) {
         self.entries.push(entry);
-        self.entries.sort_by_key(|e| (u8::from(e.kind), e.relative_path.to_string_lossy().to_string()));
+        self.entries.sort_by_key(|e| {
+            (
+                u8::from(e.kind),
+                e.relative_path.to_string_lossy().to_string(),
+            )
+        });
     }
 
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
@@ -86,7 +95,8 @@ impl ServerlessManifest {
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let mut cursor = decode_frame_header(bytes, SERVERLESS_MANIFEST_MAGIC, "serverless manifest")?;
+        let mut cursor =
+            decode_frame_header(bytes, SERVERLESS_MANIFEST_MAGIC, "serverless manifest")?;
         let generation = take_u64(bytes, &mut cursor)?;
         let namespace = take_string(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
@@ -101,6 +111,10 @@ impl ServerlessManifest {
             });
         }
         reject_trailing_bytes(bytes, cursor)?;
-        Ok(Self { namespace, generation, entries })
+        Ok(Self {
+            namespace,
+            generation,
+            entries,
+        })
     }
 }

@@ -325,7 +325,11 @@ pub fn build_sql_fixture(rt: &RedDBRuntime) {
     let gateway = graph_node_id(rt, "network", "gateway");
     let app = graph_node_id(rt, "network", "app");
     let db = graph_node_id(rt, "network", "db");
-    for (from, to, weight) in [(&gateway, &app, 1.0), (&app, &db, 1.0), (&gateway, &db, 5.0)] {
+    for (from, to, weight) in [
+        (&gateway, &app, 1.0),
+        (&app, &db, 1.0),
+        (&gateway, &db, 5.0),
+    ] {
         exec(
             rt,
             &format!("INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, {weight:.1})"),
@@ -382,20 +386,21 @@ pub fn logical_insert_record(
 pub fn build_api_fixture(rt: &RedDBRuntime) {
     let schema = SchemaUseCases::new(rt);
     let entity = EntityUseCases::new(rt);
-    let col = |name: &str, data_type: &str, primary_key, unique, not_null, default: Option<&str>| {
-        CreateTableColumnInput {
-            name: name.into(),
-            data_type: data_type.into(),
-            not_null,
-            default: default.map(Into::into),
-            compress: None,
-            unique,
-            primary_key,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
-        }
-    };
+    let col =
+        |name: &str, data_type: &str, primary_key, unique, not_null, default: Option<&str>| {
+            CreateTableColumnInput {
+                name: name.into(),
+                data_type: data_type.into(),
+                not_null,
+                default: default.map(Into::into),
+                compress: None,
+                unique,
+                primary_key,
+                enum_variants: Vec::new(),
+                array_element: None,
+                decimal_precision: None,
+            }
+        };
 
     schema
         .create_table(CreateTableInput {
@@ -418,9 +423,35 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
         .expect("api create_table accounts should succeed");
 
     for (label, fields) in [
-        ("alice", vec![("id", Value::text("u1")), ("username", Value::text("alice")), ("status", Value::text("active")), ("score", Value::Float(91.5))]),
-        ("bob", vec![("id", Value::text("u2")), ("username", Value::text("bob")), ("status", Value::text("suspended")), ("tier", Value::text("enterprise")), ("score", Value::Float(72.0))]),
-        ("carol", vec![("id", Value::text("u3")), ("username", Value::text("carol")), ("status", Value::text("active")), ("tier", Value::text("pro")), ("score", Value::Float(88.25))]),
+        (
+            "alice",
+            vec![
+                ("id", Value::text("u1")),
+                ("username", Value::text("alice")),
+                ("status", Value::text("active")),
+                ("score", Value::Float(91.5)),
+            ],
+        ),
+        (
+            "bob",
+            vec![
+                ("id", Value::text("u2")),
+                ("username", Value::text("bob")),
+                ("status", Value::text("suspended")),
+                ("tier", Value::text("enterprise")),
+                ("score", Value::Float(72.0)),
+            ],
+        ),
+        (
+            "carol",
+            vec![
+                ("id", Value::text("u3")),
+                ("username", Value::text("carol")),
+                ("status", Value::text("active")),
+                ("tier", Value::text("pro")),
+                ("score", Value::Float(88.25)),
+            ],
+        ),
     ] {
         entity
             .create_row(CreateRowInput {
@@ -738,20 +769,48 @@ pub fn apply_end_to_end_mutations(rt: &RedDBRuntime) {
         exec(rt, sql);
     }
 
-    let delivered = exec(rt, "QUEUE READ workflow GROUP workers CONSUMER worker1 COUNT 1");
+    let delivered = exec(
+        rt,
+        "QUEUE READ workflow GROUP workers CONSUMER worker1 COUNT 1",
+    );
     let rec = &delivered.result.records[0];
     let message_id = text(rec, "message_id");
-    assert_eq!(text(rec, "payload"), "task-a", "workflow read should deliver the inserted payload");
-    assert_eq!(text(rec, "consumer"), "worker1", "workflow read should bind the first consumer");
+    assert_eq!(
+        text(rec, "payload"),
+        "task-a",
+        "workflow read should deliver the inserted payload"
+    );
+    assert_eq!(
+        text(rec, "consumer"),
+        "worker1",
+        "workflow read should bind the first consumer"
+    );
 
     std::thread::sleep(Duration::from_millis(5));
-    let claimed = exec(rt, "QUEUE CLAIM workflow GROUP workers CONSUMER worker2 MIN_IDLE 0");
+    let claimed = exec(
+        rt,
+        "QUEUE CLAIM workflow GROUP workers CONSUMER worker2 MIN_IDLE 0",
+    );
     let crec = &claimed.result.records[0];
-    assert_eq!(text(crec, "message_id"), message_id, "workflow claim should keep the same message id");
-    assert_eq!(text(crec, "consumer"), "worker2", "workflow claim should transfer the pending message");
+    assert_eq!(
+        text(crec, "message_id"),
+        message_id,
+        "workflow claim should keep the same message id"
+    );
+    assert_eq!(
+        text(crec, "consumer"),
+        "worker2",
+        "workflow claim should transfer the pending message"
+    );
 
-    exec(rt, &format!("QUEUE ACK workflow GROUP workers '{message_id}'"));
-    exec(rt, "INSERT INTO network NODE (label, node_type, role) VALUES ('cache', 'Host', 'cache')");
+    exec(
+        rt,
+        &format!("QUEUE ACK workflow GROUP workers '{message_id}'"),
+    );
+    exec(
+        rt,
+        "INSERT INTO network NODE (label, node_type, role) VALUES ('cache', 'Host', 'cache')",
+    );
     let app = graph_node_id(rt, "network", "app");
     let cache = graph_node_id(rt, "network", "cache");
     exec(rt, &format!("INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', {app}, {cache}, 0.5)"));
@@ -1569,8 +1628,8 @@ pub fn http_request_json(
 ) -> (u16, ::serde_json::Value) {
     let body_text = body.map(|b| b.to_string());
     let (status, raw) = http_request_str(addr, method, path, body_text.as_deref());
-    let parsed = ::serde_json::from_str(&raw)
-        .unwrap_or_else(|_| ::serde_json::json!({ "raw": raw }));
+    let parsed =
+        ::serde_json::from_str(&raw).unwrap_or_else(|_| ::serde_json::json!({ "raw": raw }));
     (status, parsed)
 }
 
@@ -1581,7 +1640,10 @@ pub fn http_get_json(addr: &str, path: &str) -> (u16, ::serde_json::Value) {
 pub fn post_query_json(addr: &str, query: &str) -> ::serde_json::Value {
     let payload = ::serde_json::json!({ "query": query });
     let (status, parsed) = http_request_json(addr, "POST", "/query", Some(payload));
-    assert_eq!(status, 200, "expected 200 for query {query:?}, got {parsed}");
+    assert_eq!(
+        status, 200,
+        "expected 200 for query {query:?}, got {parsed}"
+    );
     assert_eq!(
         parsed.get("ok").and_then(::serde_json::Value::as_bool),
         Some(true),

@@ -18,7 +18,6 @@
 //! insta::assert_snapshot!(name, formatted);
 //! ```
 
-
 use insta::internals::SettingsBindDropGuard;
 use insta::Settings;
 

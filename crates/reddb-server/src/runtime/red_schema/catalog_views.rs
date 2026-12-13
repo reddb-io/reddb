@@ -18,7 +18,9 @@ pub(super) fn indices_snapshot(
     let mut seen = HashSet::new();
 
     for status in snapshot.index_statuses {
-        if !visible_collections.is_none_or(|v| status.collection.as_deref().is_some_and(|c| v.contains(c))) {
+        if !visible_collections
+            .is_none_or(|v| status.collection.as_deref().is_some_and(|c| v.contains(c)))
+        {
             continue;
         }
         seen.insert((status.collection.clone(), status.name.clone()));
@@ -130,7 +132,9 @@ pub(super) fn describe_snapshot(
         .into_iter()
         .any(|entry| entry.name == collection);
     if !exists || !collection_is_visible(&collection, visible_collections) {
-        return Err(RedDBError::Query(format!("COLLECTION_NOT_FOUND: {collection}")));
+        return Err(RedDBError::Query(format!(
+            "COLLECTION_NOT_FOUND: {collection}"
+        )));
     }
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
@@ -176,7 +180,9 @@ pub(super) fn show_create_snapshot(
         .find(|entry| entry.name == collection)
         .filter(|_| collection_is_visible(&collection, visible_collections))
     else {
-        return Err(RedDBError::Query(format!("COLLECTION_NOT_FOUND: {collection}")));
+        return Err(RedDBError::Query(format!(
+            "COLLECTION_NOT_FOUND: {collection}"
+        )));
     };
     if catalog_entry.model != CollectionModel::Table {
         return Err(RedDBError::Query(format!(
@@ -535,7 +541,11 @@ pub(super) fn collections_snapshot(
     snapshot
         .collections
         .into_iter()
-        .filter(|c| candidate_names.as_ref().is_none_or(|cand| cand.contains(&c.name)))
+        .filter(|c| {
+            candidate_names
+                .as_ref()
+                .is_none_or(|cand| cand.contains(&c.name))
+        })
         .filter(|c| collection_is_visible(&c.name, visible_collections))
         .filter(|c| catalog_collection_visible(runtime, tenant, &c.name))
         .map(|collection| {
@@ -547,14 +557,20 @@ pub(super) fn collections_snapshot(
                 Value::Null
             };
             let queue_mode = if collection.model == CollectionModel::Queue {
-                Value::text(super::impl_queue::queue_mode_str(store.as_ref(), &collection.name))
+                Value::text(super::impl_queue::queue_mode_str(
+                    store.as_ref(),
+                    &collection.name,
+                ))
             } else {
                 Value::Null
             };
             let index_count = if collection.contract_present {
                 collection.indices.len()
             } else {
-                runtime.index_store_ref().list_indices(&collection.name).len()
+                runtime
+                    .index_store_ref()
+                    .list_indices(&collection.name)
+                    .len()
             };
             let entities = if !needs_entities {
                 Value::Null
@@ -661,7 +677,12 @@ pub(super) fn stats_snapshot(
 
     let mut rows = Vec::new();
     append_memory_budget_stats(&mut rows, &schema, runtime, target.as_deref());
-    append_scrub_stats(&mut rows, &schema, &runtime.scrub_stats_snapshot(), target.as_deref());
+    append_scrub_stats(
+        &mut rows,
+        &schema,
+        &runtime.scrub_stats_snapshot(),
+        target.as_deref(),
+    );
     append_consolidation_thresholds(&mut rows, &schema, target.as_deref());
     for collection in snapshot.collections {
         if target.as_deref().is_some_and(|t| collection.name != t)
@@ -679,7 +700,10 @@ pub(super) fn stats_snapshot(
                 ("last_materialized_lsn", checkpoint.last_materialized_lsn),
                 ("projection_lag", checkpoint.projection_lag),
                 ("checkpoints_completed", checkpoint.checkpoints_completed),
-                ("last_checkpoint_duration_ms", checkpoint.last_checkpoint_duration_ms),
+                (
+                    "last_checkpoint_duration_ms",
+                    checkpoint.last_checkpoint_duration_ms,
+                ),
             ],
         );
         append_consolidation_stats(&mut rows, &schema, store.as_ref(), &collection.name);
@@ -741,8 +765,14 @@ fn push_column_profile_stats(
 ) {
     for (metric, value) in [
         ("null_count", Value::UnsignedInteger(column.null_count)),
-        ("distinct_count", Value::UnsignedInteger(column.distinct_count)),
-        ("most_common_values", Value::Array(most_common_values(column.mcv.as_ref()))),
+        (
+            "distinct_count",
+            Value::UnsignedInteger(column.distinct_count),
+        ),
+        (
+            "most_common_values",
+            Value::Array(most_common_values(column.mcv.as_ref())),
+        ),
     ] {
         rows.push(stats_row(
             schema,
@@ -784,7 +814,10 @@ fn append_scrub_stats(
         schema,
         SCRUB_COLLECTION,
         &[
-            ("background_verified_objects", scrub.background_verified_objects),
+            (
+                "background_verified_objects",
+                scrub.background_verified_objects,
+            ),
             ("background_total_objects", scrub.background_total_objects),
         ],
     );
@@ -858,7 +891,10 @@ fn append_memory_budget_stats(
                 "pressure_reclamations_triggered",
                 enforcement.pressure_reclamations_triggered,
             ),
-            ("pressure_bytes_reclaimed", enforcement.pressure_bytes_reclaimed),
+            (
+                "pressure_bytes_reclaimed",
+                enforcement.pressure_bytes_reclaimed,
+            ),
             ("high_water_bytes", enforcement.high_water_bytes),
         ],
     );
@@ -877,11 +913,26 @@ fn append_consolidation_thresholds(
         return;
     }
     for (metric, value) in [
-        ("tombstone_ratio_threshold", Value::Float(CONSOLIDATION_TOMBSTONE_RATIO)),
-        ("fragmentation_ratio_threshold", Value::Float(CONSOLIDATION_FRAGMENTATION_RATIO)),
-        ("entities_per_tick", Value::UnsignedInteger(CONSOLIDATION_ENTITIES_PER_TICK as u64)),
+        (
+            "tombstone_ratio_threshold",
+            Value::Float(CONSOLIDATION_TOMBSTONE_RATIO),
+        ),
+        (
+            "fragmentation_ratio_threshold",
+            Value::Float(CONSOLIDATION_FRAGMENTATION_RATIO),
+        ),
+        (
+            "entities_per_tick",
+            Value::UnsignedInteger(CONSOLIDATION_ENTITIES_PER_TICK as u64),
+        ),
     ] {
-        rows.push(stats_row(schema, CONSOLIDATION_COLLECTION, Value::Null, metric, value));
+        rows.push(stats_row(
+            schema,
+            CONSOLIDATION_COLLECTION,
+            Value::Null,
+            metric,
+            value,
+        ));
     }
 }
 
@@ -891,7 +942,9 @@ fn append_consolidation_stats(
     store: &UnifiedStore,
     collection: &str,
 ) {
-    let Some(manager) = store.get_collection(collection) else { return };
+    let Some(manager) = store.get_collection(collection) else {
+        return;
+    };
     let c = manager.stats().consolidation;
     push_uint_stats(
         rows,
@@ -918,7 +971,12 @@ fn append_table_stats(
     else {
         return;
     };
-    push_uint_stats(rows, schema, collection, &[("row_count", analyzed.row_count)]);
+    push_uint_stats(
+        rows,
+        schema,
+        collection,
+        &[("row_count", analyzed.row_count)],
+    );
     for column in &analyzed.columns {
         push_column_profile_stats(rows, schema, collection, column);
     }
@@ -997,7 +1055,9 @@ fn append_document_stats(
             row_count,
             |visit| {
                 manager.for_each_entity(|entity| {
-                    let EntityData::Row(row) = &entity.data else { return true };
+                    let EntityData::Row(row) = &entity.data else {
+                        return true;
+                    };
                     let cols = column_schema.as_deref().map(Vec::as_slice);
                     if let Some(value) = stats_row_field(row, cols, &name) {
                         visit(Some(value));
@@ -1015,8 +1075,18 @@ fn append_document_stats(
     }
 
     for (name, count) in key_counts {
-        let coverage = if row_count == 0 { 0.0 } else { count as f64 / row_count as f64 };
-        rows.push(stats_row(schema, collection, Value::text(name.clone()), "coverage", Value::Float(coverage)));
+        let coverage = if row_count == 0 {
+            0.0
+        } else {
+            count as f64 / row_count as f64
+        };
+        rows.push(stats_row(
+            schema,
+            collection,
+            Value::text(name.clone()),
+            "coverage",
+            Value::Float(coverage),
+        ));
         if let Some(counts) = type_counts.remove(&name) {
             for (value_type, count) in counts {
                 rows.push(stats_row(
@@ -1039,10 +1109,14 @@ fn append_kv_stats(
 ) {
     let (mut entry_count, mut total_key_bytes, mut total_value_bytes) = (0u64, 0u64, 0u64);
     let mut type_counts = BTreeMap::<&'static str, u64>::new();
-    let Some(manager) = store.get_collection(collection) else { return };
+    let Some(manager) = store.get_collection(collection) else {
+        return;
+    };
     let column_schema = manager.column_schema();
     manager.for_each_entity(|entity| {
-        let EntityData::Row(row) = &entity.data else { return true };
+        let EntityData::Row(row) = &entity.data else {
+            return true;
+        };
         let cols = column_schema.as_deref().map(Vec::as_slice);
         entry_count += 1;
         if let Some(Value::Text(key)) = stats_row_field(row, cols, "key") {
@@ -1082,9 +1156,14 @@ fn append_graph_stats(
     collection: &str,
 ) {
     let (mut node_count, mut edge_count) = (0u64, 0u64);
-    let (mut degree, mut node_labels, mut edge_labels) =
-        (BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new());
-    let Some(manager) = store.get_collection(collection) else { return };
+    let (mut degree, mut node_labels, mut edge_labels) = (
+        BTreeMap::<String, u64>::new(),
+        BTreeMap::<String, u64>::new(),
+        BTreeMap::<String, u64>::new(),
+    );
+    let Some(manager) = store.get_collection(collection) else {
+        return;
+    };
     manager.for_each_entity(|entity| {
         match &entity.kind {
             crate::storage::unified::EntityKind::GraphNode(node) => {
@@ -1103,7 +1182,11 @@ fn append_graph_stats(
         true
     });
     let max_degree = degree.values().copied().max().unwrap_or(0);
-    let avg_degree = degree.values().sum::<u64>().checked_div(node_count).unwrap_or(0);
+    let avg_degree = degree
+        .values()
+        .sum::<u64>()
+        .checked_div(node_count)
+        .unwrap_or(0);
     push_uint_stats(
         rows,
         schema,
@@ -1115,7 +1198,10 @@ fn append_graph_stats(
             ("avg_degree", avg_degree),
         ],
     );
-    for (metric, labels) in [("node_label_count", node_labels), ("edge_label_count", edge_labels)] {
+    for (metric, labels) in [
+        ("node_label_count", node_labels),
+        ("edge_label_count", edge_labels),
+    ] {
         for (label, count) in labels {
             rows.push(stats_row(
                 schema,
@@ -1137,9 +1223,13 @@ fn append_vector_stats(
     declared_metric: Option<crate::storage::engine::distance::DistanceMetric>,
 ) {
     let (mut vector_count, mut hybrid_count, mut observed_dimension) = (0u64, 0u64, None);
-    let Some(manager) = store.get_collection(collection) else { return };
+    let Some(manager) = store.get_collection(collection) else {
+        return;
+    };
     manager.for_each_entity(|entity| {
-        let EntityData::Vector(vector) = &entity.data else { return true };
+        let EntityData::Vector(vector) = &entity.data else {
+            return true;
+        };
         vector_count += 1;
         observed_dimension.get_or_insert_with(|| vector.dimension());
         if vector.is_hybrid() {
@@ -1153,7 +1243,10 @@ fn append_vector_stats(
         collection,
         &[
             ("vector_count", vector_count),
-            ("dimension", declared_dimension.or(observed_dimension).unwrap_or(0) as u64),
+            (
+                "dimension",
+                declared_dimension.or(observed_dimension).unwrap_or(0) as u64,
+            ),
         ],
     );
     if let Some(metric) = declared_metric {
@@ -1165,7 +1258,12 @@ fn append_vector_stats(
             Value::text(distance_metric_name(metric)),
         ));
     }
-    push_uint_stats(rows, schema, collection, &[("hybrid_vector_count", hybrid_count)]);
+    push_uint_stats(
+        rows,
+        schema,
+        collection,
+        &[("hybrid_vector_count", hybrid_count)],
+    );
 }
 
 fn append_queue_stats(
@@ -1174,11 +1272,20 @@ fn append_queue_stats(
     store: &UnifiedStore,
     collection: &str,
 ) {
-    let (mut message_count, mut pending_count, mut delivered_count, mut acked_count, mut max_attempts) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
-    let Some(manager) = store.get_collection(collection) else { return };
+    let (
+        mut message_count,
+        mut pending_count,
+        mut delivered_count,
+        mut acked_count,
+        mut max_attempts,
+    ) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let Some(manager) = store.get_collection(collection) else {
+        return;
+    };
     manager.for_each_entity(|entity| {
-        let EntityData::QueueMessage(message) = &entity.data else { return true };
+        let EntityData::QueueMessage(message) = &entity.data else {
+            return true;
+        };
         message_count += 1;
         max_attempts = max_attempts.max(message.attempts as u64);
         if message.acked {
@@ -1214,9 +1321,13 @@ fn append_timeseries_stats(
     let mut series_keys = std::collections::BTreeSet::<String>::new();
     let mut metric_counts = BTreeMap::<String, u64>::new();
     let (mut oldest, mut newest) = (None::<u64>, None::<u64>);
-    let Some(manager) = store.get_collection(collection) else { return };
+    let Some(manager) = store.get_collection(collection) else {
+        return;
+    };
     manager.for_each_entity(|entity| {
-        let EntityData::TimeSeries(point) = &entity.data else { return true };
+        let EntityData::TimeSeries(point) = &entity.data else {
+            return true;
+        };
         point_count += 1;
         series_keys.insert(timeseries_series_key(&point.metric, &point.tags));
         *metric_counts.entry(point.metric.clone()).or_default() += 1;
@@ -1233,8 +1344,20 @@ fn append_timeseries_stats(
             ("series_count", series_keys.len() as u64),
         ],
     );
-    rows.push(stats_row(schema, collection, Value::Null, "oldest_timestamp_ns", opt_uint(oldest)));
-    rows.push(stats_row(schema, collection, Value::Null, "newest_timestamp_ns", opt_uint(newest)));
+    rows.push(stats_row(
+        schema,
+        collection,
+        Value::Null,
+        "oldest_timestamp_ns",
+        opt_uint(oldest),
+    ));
+    rows.push(stats_row(
+        schema,
+        collection,
+        Value::Null,
+        "newest_timestamp_ns",
+        opt_uint(newest),
+    ));
     for (metric, count) in metric_counts {
         rows.push(stats_row(
             schema,
@@ -1488,7 +1611,9 @@ fn infer_document_columns(
         if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
             return true;
         }
-        let EntityData::Row(row) = &entity.data else { return true };
+        let EntityData::Row(row) = &entity.data else {
+            return true;
+        };
         if !row
             .iter_fields()
             .any(|(name, value)| name == "body" && matches!(value, Value::Json(_) | Value::Text(_)))
@@ -1724,7 +1849,10 @@ mod scoped_stats_memory_tests {
 }
 
 #[cfg(test)]
-fn seed_bounded_persistent_fixture(file_name: &str, setup_sql: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
+fn seed_bounded_persistent_fixture(
+    file_name: &str,
+    setup_sql: &[&str],
+) -> (tempfile::TempDir, RedDBRuntime) {
     let directory = tempfile::tempdir().expect("introspection fixture");
     let options = crate::RedDBOptions::persistent(directory.path().join(file_name))
         .with_memory_budget(64 * 1024 * 1024)
@@ -1735,7 +1863,9 @@ fn seed_bounded_persistent_fixture(file_name: &str, setup_sql: &[&str]) -> (temp
             runtime.execute_query(sql).expect(sql);
         }
         let store = runtime.db().store();
-        store.create_collection("unrelated_payloads").expect("unrelated collection");
+        store
+            .create_collection("unrelated_payloads")
+            .expect("unrelated collection");
         for id in 1..=4_096 {
             store
                 .insert(
@@ -1751,7 +1881,10 @@ fn seed_bounded_persistent_fixture(file_name: &str, setup_sql: &[&str]) -> (temp
         }
         runtime.checkpoint().expect("persist fixture");
     }
-    (directory, RedDBRuntime::with_options(options).expect("cold reopen"))
+    (
+        directory,
+        RedDBRuntime::with_options(options).expect("cold reopen"),
+    )
 }
 
 #[cfg(test)]
@@ -1769,13 +1902,22 @@ mod scoped_index_introspection_io_tests {
             ],
         );
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime.execute_query("SHOW INDEXES ON target").expect("target index introspection")
+            runtime
+                .execute_query("SHOW INDEXES ON target")
+                .expect("target index introspection")
         });
         assert!(
-            result.result.records.iter().any(|r| r.get("name") == Some(&Value::text("target_value_idx"))),
+            result
+                .result
+                .records
+                .iter()
+                .any(|r| r.get("name") == Some(&Value::text("target_value_idx"))),
             "target index remains visible"
         );
-        assert!(read_bytes <= 64 * 1024, "SHOW INDEXES ON target read {read_bytes} bytes from unrelated payloads");
+        assert!(
+            read_bytes <= 64 * 1024,
+            "SHOW INDEXES ON target read {read_bytes} bytes from unrelated payloads"
+        );
     }
 }
 
@@ -1799,12 +1941,20 @@ mod scoped_collection_introspection_io_tests {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
             runtime
-                .execute_query("SELECT name, on_disk_bytes FROM red.collections WHERE name IN ('target')")
+                .execute_query(
+                    "SELECT name, on_disk_bytes FROM red.collections WHERE name IN ('target')",
+                )
                 .expect("target collection introspection")
         });
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(result.result.records[0].get("name"), Some(&Value::text("target")));
-        assert!(read_bytes <= 64 * 1024, "filtered red.collections read {read_bytes} bytes");
+        assert_eq!(
+            result.result.records[0].get("name"),
+            Some(&Value::text("target"))
+        );
+        assert!(
+            read_bytes <= 64 * 1024,
+            "filtered red.collections read {read_bytes} bytes"
+        );
     }
 
     #[test]
@@ -1831,7 +1981,9 @@ mod scoped_collection_introspection_io_tests {
     fn unfiltered_red_collections_counts_rows_without_reading_payload_pages() {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime.execute_query("SELECT name, entities FROM red.collections").expect("collection listing")
+            runtime
+                .execute_query("SELECT name, entities FROM red.collections")
+                .expect("collection listing")
         });
         let entities = |name: &str| {
             result
@@ -1842,8 +1994,14 @@ mod scoped_collection_introspection_io_tests {
                 .and_then(|r| r.get("entities").cloned())
         };
         assert_eq!(entities("target"), Some(Value::UnsignedInteger(1)));
-        assert_eq!(entities("unrelated_payloads"), Some(Value::UnsignedInteger(4_096)));
-        assert!(read_bytes <= 64 * 1024, "listing red.collections read {read_bytes} bytes");
+        assert_eq!(
+            entities("unrelated_payloads"),
+            Some(Value::UnsignedInteger(4_096))
+        );
+        assert!(
+            read_bytes <= 64 * 1024,
+            "listing red.collections read {read_bytes} bytes"
+        );
     }
 
     #[test]
@@ -1855,8 +2013,14 @@ mod scoped_collection_introspection_io_tests {
                 .expect("projected collection introspection")
         });
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(result.result.records[0].get("name"), Some(&Value::text("target")));
-        assert!(read_bytes <= 64 * 1024, "projected red.collections read {read_bytes} bytes");
+        assert_eq!(
+            result.result.records[0].get("name"),
+            Some(&Value::text("target"))
+        );
+        assert!(
+            read_bytes <= 64 * 1024,
+            "projected red.collections read {read_bytes} bytes"
+        );
     }
 
     #[test]
@@ -1871,22 +2035,33 @@ mod scoped_collection_introspection_io_tests {
                 .expect("large collection introspection")
         });
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(result.result.records[0].get("name"), Some(&Value::text("unrelated_payloads")));
+        assert_eq!(
+            result.result.records[0].get("name"),
+            Some(&Value::text("unrelated_payloads"))
+        );
         assert_eq!(
             result.result.records[0].get("on_disk_bytes"),
             Some(&Value::Null),
             "large trees must report unknown rather than synchronously walking every page"
         );
-        assert!(read_bytes <= 2 * 1024 * 1024, "large red.collections disk accounting read {read_bytes} bytes");
+        assert!(
+            read_bytes <= 2 * 1024 * 1024,
+            "large red.collections disk accounting read {read_bytes} bytes"
+        );
     }
 
     #[test]
     fn selected_legacy_collection_still_observes_payload_when_model_is_requested() {
         let (_directory, runtime) = persistent_fixture();
         let result = runtime
-            .execute_query("SELECT name, model FROM red.collections WHERE name = 'unrelated_payloads'")
+            .execute_query(
+                "SELECT name, model FROM red.collections WHERE name = 'unrelated_payloads'",
+            )
             .expect("legacy model introspection");
         assert_eq!(result.result.records.len(), 1);
-        assert_eq!(result.result.records[0].get("model"), Some(&Value::text("table")));
+        assert_eq!(
+            result.result.records[0].get("model"),
+            Some(&Value::text("table"))
+        );
     }
 }

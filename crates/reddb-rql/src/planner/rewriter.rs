@@ -137,7 +137,11 @@ impl Default for QueryRewriter {
 // Built-in Rewrite Rules
 // =============================================================================
 
-fn rewrite_children(rule: &impl RewriteRule, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
+fn rewrite_children(
+    rule: &impl RewriteRule,
+    query: QueryExpr,
+    ctx: &mut RewriteContext,
+) -> QueryExpr {
     match query {
         QueryExpr::Join(jq) => QueryExpr::Join(JoinQuery {
             left: Box::new(rule.apply(*jq.left, ctx)),

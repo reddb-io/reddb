@@ -694,8 +694,11 @@ fn handle_declare_cursor(
         },
     );
     let column_names: Vec<&str> = columns.iter().map(|col| col.as_ref()).collect();
-    match reddb_wire::redwire::encode_cursor_ok_payload(request.cursor_id, &column_names, total_rows)
-    {
+    match reddb_wire::redwire::encode_cursor_ok_payload(
+        request.cursor_id,
+        &column_names,
+        total_rows,
+    ) {
         Ok(body) => reddb_wire::legacy::build_legacy_cursor_ok_frame(&body),
         Err(err) => make_error(err.to_string().as_bytes()),
     }
@@ -924,8 +927,24 @@ mod tests {
         }
     }
 
-    fn alice_row() -> (u64, &'static str, &'static str, i64, &'static str, f64, &'static str) {
-        (1, "alice", "alice@example.com", 30, "NYC", 1.5, "2026-05-04T00:00:00Z")
+    fn alice_row() -> (
+        u64,
+        &'static str,
+        &'static str,
+        i64,
+        &'static str,
+        f64,
+        &'static str,
+    ) {
+        (
+            1,
+            "alice",
+            "alice@example.com",
+            30,
+            "NYC",
+            1.5,
+            "2026-05-04T00:00:00Z",
+        )
     }
 
     #[test]
@@ -993,7 +1012,11 @@ mod tests {
     #[test]
     fn prepare_ok_returns_stmt_id_and_param_count() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let resp = handle_prepare(&runtime, &prepare_payload(42, "SELECT * FROM users WHERE id = 5"), &mut stmts);
+        let resp = handle_prepare(
+            &runtime,
+            &prepare_payload(42, "SELECT * FROM users WHERE id = 5"),
+            &mut stmts,
+        );
         let (sid, npc) = decode_prepared_ok(&resp);
         assert_eq!(sid, 42);
         assert_eq!(npc, 1, "WHERE id = 5 should parameterize one literal");
@@ -1004,15 +1027,24 @@ mod tests {
     #[test]
     fn prepare_with_no_literals_returns_zero_params() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let resp = handle_prepare(&runtime, &prepare_payload(7, "SELECT * FROM users"), &mut stmts);
+        let resp = handle_prepare(
+            &runtime,
+            &prepare_payload(7, "SELECT * FROM users"),
+            &mut stmts,
+        );
         assert_eq!(decode_prepared_ok(&resp).1, 0);
     }
 
     #[test]
     fn execute_prepared_returns_same_rows_as_inline_query() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let _ = handle_prepare(&runtime, &prepare_payload(1, "SELECT * FROM users WHERE id = 5"), &mut stmts);
-        let prepared_resp = handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
+        let _ = handle_prepare(
+            &runtime,
+            &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
+            &mut stmts,
+        );
+        let prepared_resp =
+            handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
         assert_eq!(prepared_resp.get(4), Some(&MSG_RESULT));
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
@@ -1024,7 +1056,10 @@ mod tests {
             let mut stmts = PreparedStatements::default();
             let prepare = handle_prepare(
                 runtime,
-                &prepare_payload(77, "INSERT INTO wire_prepared_ack (id, name) VALUES (1, 'alpha')"),
+                &prepare_payload(
+                    77,
+                    "INSERT INTO wire_prepared_ack (id, name) VALUES (1, 'alpha')",
+                ),
                 &mut stmts,
             );
             let (_, parameter_count) = decode_prepared_ok(&prepare);
@@ -1038,20 +1073,41 @@ mod tests {
     #[test]
     fn execute_prepared_after_ddl_returns_needs_replan() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let _ = handle_prepare(&runtime, &prepare_payload(101, "SELECT * FROM users WHERE id = 1"), &mut stmts);
-        let ok = handle_execute_prepared(&runtime, &execute_payload(101, &[Value::Integer(1)]), &stmts);
+        let _ = handle_prepare(
+            &runtime,
+            &prepare_payload(101, "SELECT * FROM users WHERE id = 1"),
+            &mut stmts,
+        );
+        let ok = handle_execute_prepared(
+            &runtime,
+            &execute_payload(101, &[Value::Integer(1)]),
+            &stmts,
+        );
         assert_eq!(ok.get(4), Some(&MSG_RESULT));
-        runtime.execute_query("CREATE INDEX idx_id ON users (id) USING HASH").unwrap();
-        let stale = handle_execute_prepared(&runtime, &execute_payload(101, &[Value::Integer(1)]), &stmts);
+        runtime
+            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
+            .unwrap();
+        let stale = handle_execute_prepared(
+            &runtime,
+            &execute_payload(101, &[Value::Integer(1)]),
+            &stmts,
+        );
         assert_eq!(decode_error_message(&stale), "prepared_needs_replan");
     }
 
     #[test]
     fn execute_prepared_uses_direct_scan_for_eligible_shape() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        runtime.execute_query("CREATE INDEX idx_id ON users (id) USING HASH").unwrap();
-        let _ = handle_prepare(&runtime, &prepare_payload(50, "SELECT * FROM users WHERE id = 5"), &mut stmts);
-        let prepared = handle_execute_prepared(&runtime, &execute_payload(50, &[Value::Integer(5)]), &stmts);
+        runtime
+            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
+            .unwrap();
+        let _ = handle_prepare(
+            &runtime,
+            &prepare_payload(50, "SELECT * FROM users WHERE id = 5"),
+            &mut stmts,
+        );
+        let prepared =
+            handle_execute_prepared(&runtime, &execute_payload(50, &[Value::Integer(5)]), &stmts);
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared, inline, "prepared+direct-scan must match inline");
     }
@@ -1081,7 +1137,11 @@ mod tests {
     #[test]
     fn execute_prepared_rejects_wrong_param_count() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let _ = handle_prepare(&runtime, &prepare_payload(1, "SELECT * FROM users WHERE id = 5"), &mut stmts);
+        let _ = handle_prepare(
+            &runtime,
+            &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
+            &mut stmts,
+        );
         let resp = handle_execute_prepared(&runtime, &execute_payload(1, &[]), &stmts);
         assert_eq!(decode_error_message(&resp), "prepared param count mismatch");
     }
@@ -1089,7 +1149,11 @@ mod tests {
     #[test]
     fn deallocate_removes_stmt() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let _ = handle_prepare(&runtime, &prepare_payload(3, "SELECT * FROM users WHERE id = 1"), &mut stmts);
+        let _ = handle_prepare(
+            &runtime,
+            &prepare_payload(3, "SELECT * FROM users WHERE id = 1"),
+            &mut stmts,
+        );
         assert!(stmts.wire_ids.contains_key(&3));
         let prepared_id = stmts.wire_ids[&3].0;
         let payload = reddb_wire::redwire::encode_deallocate_payload(3);
@@ -1118,7 +1182,11 @@ mod tests {
     #[test]
     fn prepare_disabled_flag_errors_out() {
         let (runtime, mut stmts) = seeded_users_runtime();
-        let resp = handle_prepare(&runtime, &prepare_payload(11, "SELECT * FROM users WHERE id = 1"), &mut stmts);
+        let resp = handle_prepare(
+            &runtime,
+            &prepare_payload(11, "SELECT * FROM users WHERE id = 1"),
+            &mut stmts,
+        );
         assert_eq!(resp.get(4), Some(&MSG_PREPARED_OK));
     }
 
@@ -1151,14 +1219,21 @@ mod tests {
     fn decode_batch_header(frame: &[u8]) -> (u32, bool) {
         assert_eq!(frame.get(4), Some(&MSG_CURSOR_BATCH));
         let body = &frame[5..];
-        (u32::from_le_bytes(body[4..8].try_into().unwrap()), body[8] != 0)
+        (
+            u32::from_le_bytes(body[4..8].try_into().unwrap()),
+            body[8] != 0,
+        )
     }
 
     #[test]
     fn declare_cursor_returns_schema_and_total_rows() {
         let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let resp = handle_declare_cursor(&runtime, &declare_cursor_payload(100, "SELECT id, name FROM users"), &mut cursors);
+        let resp = handle_declare_cursor(
+            &runtime,
+            &declare_cursor_payload(100, "SELECT id, name FROM users"),
+            &mut cursors,
+        );
         assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK));
         let body = &resp[5..];
         assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 100);
@@ -1171,8 +1246,14 @@ mod tests {
     fn fetch_returns_batches_and_signals_end() {
         let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(1, "SELECT id, name FROM users"), &mut cursors);
-        for (req_rows, exp_rows, exp_more) in [(7, 7, true), (7, 7, true), (50, 6, false), (10, 0, false)] {
+        let _ = handle_declare_cursor(
+            &runtime,
+            &declare_cursor_payload(1, "SELECT id, name FROM users"),
+            &mut cursors,
+        );
+        for (req_rows, exp_rows, exp_more) in
+            [(7, 7, true), (7, 7, true), (50, 6, false), (10, 0, false)]
+        {
             let resp = handle_fetch(&fetch_payload(1, req_rows), &mut cursors);
             assert_eq!(decode_batch_header(&resp), (exp_rows, exp_more));
         }
@@ -1189,7 +1270,11 @@ mod tests {
     fn close_cursor_removes_state() {
         let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(5, "SELECT id FROM users"), &mut cursors);
+        let _ = handle_declare_cursor(
+            &runtime,
+            &declare_cursor_payload(5, "SELECT id FROM users"),
+            &mut cursors,
+        );
         assert!(cursors.contains_key(&5));
         assert!(handle_close_cursor(&close_cursor_payload(5), &mut cursors).is_empty());
         assert!(!cursors.contains_key(&5));
@@ -1201,7 +1286,11 @@ mod tests {
     fn cursor_captures_snapshot_bundle() {
         let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
-        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(77, "SELECT id FROM users"), &mut cursors);
+        let _ = handle_declare_cursor(
+            &runtime,
+            &declare_cursor_payload(77, "SELECT id FROM users"),
+            &mut cursors,
+        );
         let _ = &cursors.get(&77).unwrap().bundle;
     }
 
@@ -1210,7 +1299,11 @@ mod tests {
         let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
         crate::runtime::mvcc::set_current_tenant("tenant-A".to_string());
-        let _ = handle_declare_cursor(&runtime, &declare_cursor_payload(88, "SELECT id FROM users"), &mut cursors);
+        let _ = handle_declare_cursor(
+            &runtime,
+            &declare_cursor_payload(88, "SELECT id FROM users"),
+            &mut cursors,
+        );
         crate::runtime::mvcc::clear_current_tenant();
         assert_eq!(crate::runtime::mvcc::current_tenant(), None);
         let _ = handle_fetch(&fetch_payload(88, 5), &mut cursors);
@@ -1222,17 +1315,26 @@ mod tests {
         let (runtime, _) = seeded_users_runtime();
         let mut cursors = std::collections::HashMap::new();
         for i in 0..MAX_CURSORS_PER_CONN as u32 {
-            let resp = handle_declare_cursor(&runtime, &declare_cursor_payload(i, "SELECT id FROM users"), &mut cursors);
+            let resp = handle_declare_cursor(
+                &runtime,
+                &declare_cursor_payload(i, "SELECT id FROM users"),
+                &mut cursors,
+            );
             assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK), "i={i}");
         }
-        let over = handle_declare_cursor(&runtime, &declare_cursor_payload(999, "SELECT id FROM users"), &mut cursors);
+        let over = handle_declare_cursor(
+            &runtime,
+            &declare_cursor_payload(999, "SELECT id FROM users"),
+            &mut cursors,
+        );
         assert_eq!(decode_error_message(&over), "cursor limit exceeded");
     }
 
     // ── Bounded bulk-stream tests ────────────────────────────────
 
     fn seed_target_table(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE target (id INT, name TEXT)").unwrap();
+        rt.execute_query("CREATE TABLE target (id INT, name TEXT)")
+            .unwrap();
     }
 
     fn stream_rows_payload(rows: &[(i64, &str)]) -> Vec<u8> {
@@ -1257,7 +1359,11 @@ mod tests {
         })
     }
 
-    fn run_stream_rows(runtime: &RedDBRuntime, session: &mut Option<BulkStreamSession>, count: i64) -> Vec<u8> {
+    fn run_stream_rows(
+        runtime: &RedDBRuntime,
+        session: &mut Option<BulkStreamSession>,
+        count: i64,
+    ) -> Vec<u8> {
         let rows: Vec<(i64, &str)> = (0..count).map(|i| (i, "x")).collect();
         handle_stream_rows(runtime, &stream_rows_payload(&rows), session)
     }
@@ -1267,7 +1373,10 @@ mod tests {
         let runtime = create_runtime();
         seed_target_table(&runtime);
         let mut session = with_test_session(3, 0);
-        assert!(run_stream_rows(&runtime, &mut session, 7).is_empty(), "success path emits no ack");
+        assert!(
+            run_stream_rows(&runtime, &mut session, 7).is_empty(),
+            "success path emits no ack"
+        );
         let state = session.as_ref().unwrap();
         assert_eq!(state.total_flushed, 6, "two flushes of 3 rows each");
         assert_eq!(state.pending.len(), 1, "residual row not yet flushed");
@@ -1311,9 +1420,17 @@ mod tests {
     #[test]
     fn bounded_stream_value_bytes_estimate_is_monotonic() {
         assert!(value_bytes_estimate(&Value::Null) < value_bytes_estimate(&Value::Boolean(true)));
-        assert!(value_bytes_estimate(&Value::Boolean(true)) < value_bytes_estimate(&Value::Integer(1)));
-        assert!(value_bytes_estimate(&Value::text("hello".to_string())) > value_bytes_estimate(&Value::Integer(1)));
-        assert!(value_bytes_estimate(&Value::text("a".repeat(100))) > value_bytes_estimate(&Value::text("a".to_string())));
+        assert!(
+            value_bytes_estimate(&Value::Boolean(true)) < value_bytes_estimate(&Value::Integer(1))
+        );
+        assert!(
+            value_bytes_estimate(&Value::text("hello".to_string()))
+                > value_bytes_estimate(&Value::Integer(1))
+        );
+        assert!(
+            value_bytes_estimate(&Value::text("a".repeat(100)))
+                > value_bytes_estimate(&Value::text("a".to_string()))
+        );
     }
 
     #[test]
@@ -1321,7 +1438,10 @@ mod tests {
         let runtime = create_runtime();
         let payload = vec![1, 0, b't', 1, 0, 1, 0, b'x', 1, 0, 0, 0, VAL_I64];
         let response = handle_bulk_insert_binary(&runtime, &payload);
-        assert_eq!(decode_error_message(&response), "binary bulk: truncated i64 value");
+        assert_eq!(
+            decode_error_message(&response),
+            "binary bulk: truncated i64 value"
+        );
     }
 
     #[test]
@@ -1330,9 +1450,15 @@ mod tests {
         let payload = build_user_payload("role_protected", &[alice_row()]);
         crate::runtime::mvcc::with_snapshot_bundle(&reader_bundle(), || {
             let binary = handle_bulk_insert_binary(&runtime, &payload);
-            assert!(decode_error_message(&binary).contains("cannot insert"), "binary bulk must enforce the role floor");
+            assert!(
+                decode_error_message(&binary).contains("cannot insert"),
+                "binary bulk must enforce the role floor"
+            );
             let prevalidated = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
-            assert!(decode_error_message(&prevalidated).contains("cannot insert"), "prevalidated bulk must enforce the role floor");
+            assert!(
+                decode_error_message(&prevalidated).contains("cannot insert"),
+                "prevalidated bulk must enforce the role floor"
+            );
         });
         match runtime.scan_collection("role_protected", None, 10) {
             Ok(page) => assert!(page.items.is_empty()),
@@ -1351,8 +1477,16 @@ mod tests {
         let response = crate::runtime::mvcc::with_snapshot_bundle(&reader_bundle(), || {
             handle_stream_commit(&runtime, &mut session)
         });
-        assert!(decode_error_message(&response).contains("cannot insert"), "streaming bulk must enforce the role floor");
-        assert!(runtime.execute_query("SELECT id FROM target").expect("query").result.records.is_empty());
+        assert!(
+            decode_error_message(&response).contains("cannot insert"),
+            "streaming bulk must enforce the role floor"
+        );
+        assert!(runtime
+            .execute_query("SELECT id FROM target")
+            .expect("query")
+            .result
+            .records
+            .is_empty());
     }
 
     fn build_user_payload(
@@ -1404,7 +1538,10 @@ mod tests {
     fn binary_bulk_accepts_one_row_user_payload() {
         let runtime = create_runtime();
         let payload = build_user_payload("users_one", &[alice_row()]);
-        assert_eq!(decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)), 1);
+        assert_eq!(
+            decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)),
+            1
+        );
     }
 
     #[test]
@@ -1434,10 +1571,21 @@ mod tests {
             "users_two",
             &[
                 alice_row(),
-                (2, "bob", "bob@example.com", 25, "LAX", 2.0, "2026-05-04T00:00:01Z"),
+                (
+                    2,
+                    "bob",
+                    "bob@example.com",
+                    25,
+                    "LAX",
+                    2.0,
+                    "2026-05-04T00:00:01Z",
+                ),
             ],
         );
-        assert_eq!(decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)), 2);
+        assert_eq!(
+            decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)),
+            2
+        );
     }
 
     #[test]
@@ -1458,9 +1606,14 @@ mod tests {
             .collect();
         let rows: Vec<(u64, &str, &str, i64, &str, f64, &str)> = owned
             .iter()
-            .map(|(id, n, e, a, c, s, t)| (*id, n.as_str(), e.as_str(), *a, c.as_str(), *s, t.as_str()))
+            .map(|(id, n, e, a, c, s, t)| {
+                (*id, n.as_str(), e.as_str(), *a, c.as_str(), *s, t.as_str())
+            })
             .collect();
         let payload = build_user_payload("users_n", &rows);
-        assert_eq!(decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)), 100);
+        assert_eq!(
+            decode_bulk_ok_count(&handle_bulk_insert_binary(&runtime, &payload)),
+            100
+        );
     }
 }

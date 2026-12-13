@@ -838,7 +838,9 @@ mod tests {
     fn membership(members: &[&str]) -> MembershipCatalog {
         MembershipCatalog::new(
             ClusterId::new("cluster-x").unwrap(),
-            members.iter().map(|m| ClusterMember::joined_empty(ident(m), MemberKind::Data)),
+            members
+                .iter()
+                .map(|m| ClusterMember::joined_empty(ident(m), MemberKind::Data)),
         )
     }
 
@@ -862,7 +864,11 @@ mod tests {
             .unwrap();
     }
 
-    fn catalog_with_rf(owner: &str, replicas: &[&str], rf: usize) -> (ShardOwnershipCatalog, CollectionId) {
+    fn catalog_with_rf(
+        owner: &str,
+        replicas: &[&str],
+        rf: usize,
+    ) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
         add_range(&mut catalog, &orders, owner, replicas, rf);
@@ -884,10 +890,14 @@ mod tests {
 
     impl FakeSignals {
         fn new(watermark: CommitWatermark) -> Self {
-            Self { watermark, catch_up: HashMap::new() }
+            Self {
+                watermark,
+                catch_up: HashMap::new(),
+            }
         }
         fn with_catch_up(mut self, cn: &str, term: u64, lsn: u64) -> Self {
-            self.catch_up.insert(ident(cn), CatchUpEvidence::new(ident(cn), term, lsn));
+            self.catch_up
+                .insert(ident(cn), CatchUpEvidence::new(ident(cn), term, lsn));
             self
         }
     }
@@ -899,7 +909,12 @@ mod tests {
         fn commit_watermark(&self, _: &CollectionId, _: RangeId) -> CommitWatermark {
             self.watermark
         }
-        fn catch_up(&self, _: &CollectionId, _: RangeId, c: &NodeIdentity) -> Option<CatchUpEvidence> {
+        fn catch_up(
+            &self,
+            _: &CollectionId,
+            _: RangeId,
+            c: &NodeIdentity,
+        ) -> Option<CatchUpEvidence> {
             self.catch_up.get(c).cloned()
         }
     }
@@ -907,13 +922,22 @@ mod tests {
     #[test]
     fn begin_drain_state_and_removal_gate_rejections() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
-        assert!(members.member(&ident("CN=node-a")).unwrap().is_placement_eligible());
+        assert!(members
+            .member(&ident("CN=node-a"))
+            .unwrap()
+            .is_placement_eligible());
         assert_eq!(members.begin_drain(&ident("CN=node-a")), Some(true));
         assert!(members.member(&ident("CN=node-a")).unwrap().is_draining());
         assert_eq!(members.begin_drain(&ident("CN=node-a")), Some(false));
-        assert!(!members.member(&ident("CN=node-a")).unwrap().is_placement_eligible());
+        assert!(!members
+            .member(&ident("CN=node-a"))
+            .unwrap()
+            .is_placement_eligible());
         assert_eq!(
-            members.placement_eligible_members().map(|m| m.identity().clone()).collect::<Vec<_>>(),
+            members
+                .placement_eligible_members()
+                .map(|m| m.identity().clone())
+                .collect::<Vec<_>>(),
             vec![ident("CN=node-b")]
         );
         assert_eq!(members.begin_drain(&ident("CN=ghost")), None);
@@ -935,7 +959,13 @@ mod tests {
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (orders, events) = (collection("orders"), collection("events"));
         let mut catalog = ShardOwnershipCatalog::new();
-        add_range(&mut catalog, &orders, "CN=node-a", &["CN=node-b", "CN=node-c"], 2);
+        add_range(
+            &mut catalog,
+            &orders,
+            "CN=node-a",
+            &["CN=node-b", "CN=node-c"],
+            2,
+        );
         add_range(&mut catalog, &events, "CN=node-b", &["CN=node-a"], 1);
         let signals = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_catch_up("CN=node-b", 1, 10)
@@ -944,7 +974,14 @@ mod tests {
         // Pre-drain status.
         let pre = drain_status(&ident("CN=node-a"), &members, &catalog, &signals);
         assert!(pre.is_member && !pre.is_draining && !pre.removable);
-        assert_eq!((pre.owned_ranges.len(), pre.replicated_ranges.len(), pre.planned_steps), (1, 1, 2));
+        assert_eq!(
+            (
+                pre.owned_ranges.len(),
+                pre.replicated_ranges.len(),
+                pre.planned_steps
+            ),
+            (1, 1, 2)
+        );
 
         members.begin_drain(&ident("CN=node-a")).unwrap();
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
@@ -955,17 +992,31 @@ mod tests {
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert!(r1.epoch().value() > 1);
-        assert!(!catalog.range(&events, RangeId::new(1)).unwrap().replicas().contains(&ident("CN=node-a")));
+        assert!(!catalog
+            .range(&events, RangeId::new(1))
+            .unwrap()
+            .replicas()
+            .contains(&ident("CN=node-a")));
 
         let post = drain_status(&ident("CN=node-a"), &members, &catalog, &signals);
-        assert!(post.is_draining && post.owned_ranges.is_empty() && post.replicated_ranges.is_empty() && post.removable);
+        assert!(
+            post.is_draining
+                && post.owned_ranges.is_empty()
+                && post.replicated_ranges.is_empty()
+                && post.removable
+        );
 
         let removed = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).unwrap();
         assert_eq!(removed.identity(), &ident("CN=node-a"));
         assert!(!members.is_authorized(&ident("CN=node-a")));
         assert!(matches!(
             catalog
-                .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
+                .admit_public_write(
+                    &ident("CN=node-a"),
+                    &orders,
+                    b"k",
+                    OwnershipEpoch::initial()
+                )
                 .unwrap_err(),
             RangeWriteReject::NotOwner { .. } | RangeWriteReject::StaleEpoch { .. }
         ));
@@ -981,11 +1032,19 @@ mod tests {
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &lag);
         assert!(!outcome.is_drained() && outcome.handoffs.is_empty());
         assert_eq!(outcome.blocked.len(), 1);
-        assert_eq!(outcome.blocked[0].reason, DrainBlockReason::NoSafeHandoffTarget);
+        assert_eq!(
+            outcome.blocked[0].reason,
+            DrainBlockReason::NoSafeHandoffTarget
+        );
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!((r1.owner(), r1.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
+        assert_eq!(
+            (r1.owner(), r1.epoch()),
+            (&ident("CN=node-a"), OwnershipEpoch::initial())
+        );
         match commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).unwrap_err() {
-            RemovalRejection::StillOwnsRanges { ranges, .. } => assert_eq!(ranges, vec![(orders, RangeId::new(1))]),
+            RemovalRejection::StillOwnsRanges { ranges, .. } => {
+                assert_eq!(ranges, vec![(orders, RangeId::new(1))])
+            }
             other => panic!("expected StillOwnsRanges, got {other:?}"),
         }
         assert!(members.is_authorized(&ident("CN=node-a")));
@@ -994,9 +1053,17 @@ mod tests {
         let mut members2 = membership(&["CN=node-a", "CN=node-b"]);
         let (mut cat2, _) = catalog_with_rf("CN=node-b", &["CN=node-a"], 2);
         members2.begin_drain(&ident("CN=node-a")).unwrap();
-        let out2 = run_drain(&ident("CN=node-a"), &members2, &mut cat2, &FakeSignals::new(CommitWatermark::new(1, 10)));
+        let out2 = run_drain(
+            &ident("CN=node-a"),
+            &members2,
+            &mut cat2,
+            &FakeSignals::new(CommitWatermark::new(1, 10)),
+        );
         assert_eq!(out2.blocked.len(), 1);
-        assert_eq!(out2.blocked[0].reason, DrainBlockReason::NoReplacementReplica);
+        assert_eq!(
+            out2.blocked[0].reason,
+            DrainBlockReason::NoReplacementReplica
+        );
 
         // 3. Free host receives replacement replica to preserve RF without bumping epoch.
         let mut members3 = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
@@ -1011,8 +1078,14 @@ mod tests {
         }
         run_drain(&ident("CN=node-a"), &members3, &mut cat3, &sig3);
         let r3 = cat3.range(&orders3, RangeId::new(1)).unwrap();
-        assert!(!r3.replicas().contains(&ident("CN=node-a")) && r3.replicas().contains(&ident("CN=node-c")));
-        assert_eq!((r3.owner(), r3.epoch()), (&ident("CN=node-b"), OwnershipEpoch::initial()));
+        assert!(
+            !r3.replicas().contains(&ident("CN=node-a"))
+                && r3.replicas().contains(&ident("CN=node-c"))
+        );
+        assert_eq!(
+            (r3.owner(), r3.epoch()),
+            (&ident("CN=node-b"), OwnershipEpoch::initial())
+        );
 
         // 4. Draining peer node-b is skipped in favor of active node-c.
         let mut members4 = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
@@ -1027,13 +1100,21 @@ mod tests {
             other => panic!("expected Handoff, got {other:?}"),
         }
         run_drain(&ident("CN=node-a"), &members4, &mut cat4, &sig4);
-        assert_eq!(cat4.range(&orders4, RangeId::new(1)).unwrap().owner(), &ident("CN=node-c"));
+        assert_eq!(
+            cat4.range(&orders4, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-c")
+        );
     }
 
     #[test]
     fn force_remove_covers_caught_up_lagging_unrecoverable_replica_drop_and_empty_reason() {
         assert_eq!(
-            ForceRemoveOrder::new(ForceCapability::granted("ops:eve"), ident("CN=node-a"), "   ").unwrap_err(),
+            ForceRemoveOrder::new(
+                ForceCapability::granted("ops:eve"),
+                ident("CN=node-a"),
+                "   "
+            )
+            .unwrap_err(),
             ForceRemoveOrderError::EmptyReason
         );
 
@@ -1041,21 +1122,36 @@ mod tests {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let res = run_force_remove(
-            &force_order("ops:alice", "CN=node-a", "node-a hardware failure, unrecoverable"),
+            &force_order(
+                "ops:alice",
+                "CN=node-a",
+                "node-a hardware failure, unrecoverable",
+            ),
             &mut members,
             &mut catalog,
             &FakeSignals::new(CommitWatermark::new(1, 10)).with_catch_up("CN=node-b", 1, 10),
         );
         assert_eq!(res.promotions.len(), 1);
         assert_eq!(res.promotions[0].new_owner, ident("CN=node-b"));
-        assert!(res.promotions[0].fenced_old_owner() && res.unrecoverable.is_empty() && res.removed.is_some());
+        assert!(
+            res.promotions[0].fenced_old_owner()
+                && res.unrecoverable.is_empty()
+                && res.removed.is_some()
+        );
         assert!(!members.is_authorized(&ident("CN=node-a")));
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
-        assert_eq!((r1.owner(), r1.role_of(&ident("CN=node-b"))), (&ident("CN=node-b"), RangeRole::Owner));
+        assert_eq!(
+            (r1.owner(), r1.role_of(&ident("CN=node-b"))),
+            (&ident("CN=node-b"), RangeRole::Owner)
+        );
         assert!(r1.epoch().value() > 1);
         assert!(!res.audit.has_potential_write_loss());
         let line = res.audit.to_string();
-        assert!(line.contains("FORCE remove") && line.contains("ops:alice") && line.contains("hardware failure"));
+        assert!(
+            line.contains("FORCE remove")
+                && line.contains("ops:alice")
+                && line.contains("hardware failure")
+        );
 
         // 2. Behind replica still promoted; audit records POTENTIAL WRITE LOSS.
         let mut m2 = membership(&["CN=node-a", "CN=node-b"]);
@@ -1069,7 +1165,10 @@ mod tests {
         assert_eq!(r2.promotions.len(), 1);
         assert!(!r2.audit.promotions[0].3 && r2.audit.has_potential_write_loss());
         assert!(r2.audit.to_string().contains("POTENTIAL WRITE LOSS"));
-        assert_eq!(c2.range(&o2, RangeId::new(1)).unwrap().owner(), &ident("CN=node-b"));
+        assert_eq!(
+            c2.range(&o2, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-b")
+        );
 
         // 3. No surviving replica -> unrecoverable, dead member still removed, range stays orphaned.
         let mut m3 = membership(&["CN=node-a", "CN=node-b"]);
@@ -1080,10 +1179,18 @@ mod tests {
             &mut c3,
             &FakeSignals::new(CommitWatermark::new(1, 10)),
         );
-        assert!(r3.promotions.is_empty() && r3.audit.has_potential_write_loss() && r3.removed.is_some());
-        assert_eq!((r3.unrecoverable.len(), r3.unrecoverable[0].range_id), (1, RangeId::new(1)));
+        assert!(
+            r3.promotions.is_empty() && r3.audit.has_potential_write_loss() && r3.removed.is_some()
+        );
+        assert_eq!(
+            (r3.unrecoverable.len(), r3.unrecoverable[0].range_id),
+            (1, RangeId::new(1))
+        );
         assert!(!m3.is_authorized(&ident("CN=node-a")));
-        assert_eq!(c3.range(&o3, RangeId::new(1)).unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(
+            c3.range(&o3, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-a")
+        );
 
         // 4. Dead member was only a replica -> stale copy dropped, live owner & epoch unchanged.
         let mut m4 = membership(&["CN=node-a", "CN=node-b"]);
@@ -1096,7 +1203,10 @@ mod tests {
         );
         assert!(r4.promotions.is_empty() && r4.audit.replica_copies_dropped == 1);
         let range4 = c4.range(&o4, RangeId::new(1)).unwrap();
-        assert_eq!((range4.owner(), range4.epoch()), (&ident("CN=node-b"), OwnershipEpoch::initial()));
+        assert_eq!(
+            (range4.owner(), range4.epoch()),
+            (&ident("CN=node-b"), OwnershipEpoch::initial())
+        );
         assert!(!range4.replicas().contains(&ident("CN=node-a")));
     }
 }

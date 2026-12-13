@@ -98,10 +98,12 @@ pub enum DocBodyError {
     #[error("document body: unsupported version {0}")]
     UnsupportedVersion(u8),
     /// Version byte is from a pre-lossless-integer format that must not be reinterpreted.
-    #[error("document body: format version {0} is superseded by version {VERSION} for the \
+    #[error(
+        "document body: format version {0} is superseded by version {VERSION} for the \
                  lossless-integer clean break (#1768). Pre-bump bodies stored numbers as f64, \
                  so they are refused rather than silently reinterpreted; re-insert the document \
-                 to rewrite it in the current format.")]
+                 to rewrite it in the current format."
+    )]
     SupersededVersion(u8),
     /// A field name or value points outside the container buffer.
     #[error("document body: offset points outside buffer")]

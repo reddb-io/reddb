@@ -494,23 +494,38 @@ mod tests {
 
     fn fixture() -> RedDBRuntime {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime opens");
-        rt.execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false").unwrap();
-        rt.execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)").unwrap();
+        rt.execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)")
+            .unwrap();
         rt
     }
 
-    fn drain_collection(store: &UnifiedStore, name: &str, snapshots: &SnapshotManager, cutoff: u64, scan: usize, reclaim: usize, max_ticks: usize) -> usize {
+    fn drain_collection(
+        store: &UnifiedStore,
+        name: &str,
+        snapshots: &SnapshotManager,
+        cutoff: u64,
+        scan: usize,
+        reclaim: usize,
+        max_ticks: usize,
+    ) -> usize {
         let mut cursor = store.mvcc_reclaim_cursor(name.to_string()).unwrap();
         let mut total = 0;
         for _ in 0..max_ticks {
-            let n = store.reclaim_mvcc_tick(&mut cursor, snapshots, cutoff, scan, reclaim).unwrap();
+            let n = store
+                .reclaim_mvcc_tick(&mut cursor, snapshots, cutoff, scan, reclaim)
+                .unwrap();
             assert!(n <= reclaim);
             total += n;
             if cursor.finished() {
                 break;
             }
         }
-        assert!(cursor.finished(), "bounded scan failed to finish for {name}");
+        assert!(
+            cursor.finished(),
+            "bounded scan failed to finish for {name}"
+        );
         total
     }
 
@@ -531,7 +546,12 @@ mod tests {
             let aborted = snapshots.begin();
             snapshots.rollback(aborted);
             for id in 1..=5 {
-                let mut e = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::Integer(id as i64)]);
+                let mut e = UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "rows",
+                    id,
+                    vec![Value::Integer(id as i64)],
+                );
                 match id {
                     1 | 2 | 5 => e.xmax = 5,
                     3 => e.xmin = active,
@@ -543,16 +563,34 @@ mod tests {
             store.persist().unwrap();
             let manager = store.get_collection("rows").unwrap();
             assert!(manager.has_backing());
-            let mut revived = manager.try_get(EntityId::new(2), usize::MAX).unwrap().unwrap();
+            let mut revived = manager
+                .try_get(EntityId::new(2), usize::MAX)
+                .unwrap()
+                .unwrap();
             revived.xmax = 0;
             manager.update(revived).unwrap();
 
-            assert_eq!(drain_collection(&store, "rows", &snapshots, 10, 1, 1, 32), 3);
+            assert_eq!(
+                drain_collection(&store, "rows", &snapshots, 10, 1, 1, 32),
+                3
+            );
             for gone in [1, 4, 5] {
-                assert!(manager.try_get(EntityId::new(gone), usize::MAX).unwrap().is_none(), "row {gone}");
+                assert!(
+                    manager
+                        .try_get(EntityId::new(gone), usize::MAX)
+                        .unwrap()
+                        .is_none(),
+                    "row {gone}"
+                );
             }
             for kept in [2, 3] {
-                assert!(manager.try_get(EntityId::new(kept), usize::MAX).unwrap().is_some(), "row {kept}");
+                assert!(
+                    manager
+                        .try_get(EntityId::new(kept), usize::MAX)
+                        .unwrap()
+                        .is_some(),
+                    "row {kept}"
+                );
             }
             store.persist().unwrap();
             drop((manager, store));
@@ -564,7 +602,8 @@ mod tests {
     #[test]
     fn maintenance_ticks_fence_replacement_and_delete_budget() {
         let rt = fixture();
-        rt.execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)").unwrap();
+        rt.execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)")
+            .unwrap();
         let store = rt.db().store();
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -587,18 +626,62 @@ mod tests {
 
         let mut stale = store.mvcc_reclaim_cursor("reclaim_rows".into()).unwrap();
         rt.execute_query("DROP TABLE reclaim_rows").unwrap();
-        rt.execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)").unwrap();
-        rt.execute_query("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)").unwrap();
-        assert_eq!(store.reclaim_mvcc_tick(&mut stale, &rt.snapshot_manager(), rt.mvcc_vacuum_cutoff_xid(), 4096, 256).unwrap(), 0);
+        rt.execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)")
+            .unwrap();
+        rt.execute_query("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)")
+            .unwrap();
+        assert_eq!(
+            store
+                .reclaim_mvcc_tick(
+                    &mut stale,
+                    &rt.snapshot_manager(),
+                    rt.mvcc_vacuum_cutoff_xid(),
+                    4096,
+                    256
+                )
+                .unwrap(),
+            0
+        );
         assert!(stale.finished());
-        assert_eq!(rt.execute_query("SELECT n FROM reclaim_rows WHERE id = 2").unwrap().result.records.len(), 1);
+        assert_eq!(
+            rt.execute_query("SELECT n FROM reclaim_rows WHERE id = 2")
+                .unwrap()
+                .result
+                .records
+                .len(),
+            1
+        );
 
         let rt2 = fixture();
-        let values = (0..128).map(|id| format!("({id}, 0)")).collect::<Vec<_>>().join(",");
-        rt2.execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {values}")).unwrap();
+        let values = (0..128)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        rt2.execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {values}"))
+            .unwrap();
         rt2.execute_query("UPDATE reclaim_rows SET n = 1").unwrap();
-        assert_eq!(drain_collection(&rt2.db().store(), "reclaim_rows", &rt2.snapshot_manager(), rt2.mvcc_vacuum_cutoff_xid(), 32, 8, 64), 128);
-        assert_eq!(rt2.execute_query("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1").unwrap().result.records[0].get("n").unwrap().to_string(), "128");
+        assert_eq!(
+            drain_collection(
+                &rt2.db().store(),
+                "reclaim_rows",
+                &rt2.snapshot_manager(),
+                rt2.mvcc_vacuum_cutoff_xid(),
+                32,
+                8,
+                64
+            ),
+            128
+        );
+        assert_eq!(
+            rt2.execute_query("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")
+                .unwrap()
+                .result
+                .records[0]
+                .get("n")
+                .unwrap()
+                .to_string(),
+            "128"
+        );
     }
 
     #[test]
@@ -608,19 +691,37 @@ mod tests {
         rt.execute_query("CREATE TABLE reclaim_event_source (id INT, payload TEXT) WITH EVENTS (DELETE) TO reclaim_events").unwrap();
         let payload = "x".repeat(8192);
         rt.execute_query(&format!("INSERT INTO reclaim_event_source (id, payload) VALUES (1, '{payload}'), (2, '{payload}'), (3, '{payload}')")).unwrap();
-        rt.enqueue_event_payload("reclaim_events", Value::text("committed")).unwrap();
+        rt.enqueue_event_payload("reclaim_events", Value::text("committed"))
+            .unwrap();
         set_current_connection_id(873);
         rt.execute_query("BEGIN").unwrap();
-        rt.enqueue_event_payload("reclaim_events", Value::text("pending")).unwrap();
+        rt.enqueue_event_payload("reclaim_events", Value::text("pending"))
+            .unwrap();
         clear_current_connection_id();
         let store = rt.db().store();
         let queue = store.get_collection("reclaim_events").unwrap();
-        let drain = || drain_collection(&store, "reclaim_events", &rt.snapshot_manager(), rt.mvcc_vacuum_cutoff_xid(), 2, 1, 128);
+        let drain = || {
+            drain_collection(
+                &store,
+                "reclaim_events",
+                &rt.snapshot_manager(),
+                rt.mvcc_vacuum_cutoff_xid(),
+                2,
+                1,
+                128,
+            )
+        };
 
         for cycle in 0..100 {
-            store.test_fail_deferred_wal_append.store(true, Ordering::SeqCst);
-            let err = rt.execute_query("DELETE FROM reclaim_event_source").unwrap_err();
-            assert!(err.to_string().contains("injected deferred WAL append failure"));
+            store
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::SeqCst);
+            let err = rt
+                .execute_query("DELETE FROM reclaim_event_source")
+                .unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("injected deferred WAL append failure"));
             assert_eq!(drain(), 3, "cycle {cycle}");
             assert_eq!(queue.count(), 2);
             queue.force_seal().unwrap();
@@ -629,17 +730,40 @@ mod tests {
                     break;
                 }
             }
-            assert!(queue.resident_bytes() < 64 * 1024, "cycle {cycle}: {} bytes", queue.resident_bytes());
-            assert_eq!(rt.execute_query("QUEUE LEN reclaim_events").unwrap().result.records[0].get("len"), Some(&Value::UnsignedInteger(1)));
+            assert!(
+                queue.resident_bytes() < 64 * 1024,
+                "cycle {cycle}: {} bytes",
+                queue.resident_bytes()
+            );
+            assert_eq!(
+                rt.execute_query("QUEUE LEN reclaim_events")
+                    .unwrap()
+                    .result
+                    .records[0]
+                    .get("len"),
+                Some(&Value::UnsignedInteger(1))
+            );
         }
         set_current_connection_id(873);
         rt.execute_query("ROLLBACK").unwrap();
         clear_current_connection_id();
         assert_eq!(drain(), 1);
         assert_eq!(queue.count(), 1);
-        assert_eq!(rt.execute_query("DELETE FROM reclaim_event_source").unwrap().affected_rows, 3);
+        assert_eq!(
+            rt.execute_query("DELETE FROM reclaim_event_source")
+                .unwrap()
+                .affected_rows,
+            3
+        );
         assert_eq!(drain(), 0);
-        assert_eq!(rt.execute_query("QUEUE LEN reclaim_events").unwrap().result.records[0].get("len"), Some(&Value::UnsignedInteger(4)));
+        assert_eq!(
+            rt.execute_query("QUEUE LEN reclaim_events")
+                .unwrap()
+                .result
+                .records[0]
+                .get("len"),
+            Some(&Value::UnsignedInteger(4))
+        );
     }
 
     #[test]
@@ -656,17 +780,36 @@ mod tests {
         let aborted_delete = snapshots.begin();
         snapshots.rollback(aborted_delete);
         for stamp in [0, committed_delete, pending_delete, aborted_delete] {
-            let id = rt.enqueue_event_payload("retained_queue", Value::text("retained")).unwrap();
+            let id = rt
+                .enqueue_event_payload("retained_queue", Value::text("retained"))
+                .unwrap();
             let mut entity = queue.get(id).unwrap();
             entity.set_xmax(stamp);
             queue.update(entity).unwrap();
         }
-        let reclaim = || drain_collection(&store, "retained_queue", &snapshots, rt.mvcc_vacuum_cutoff_xid(), 2, 1, 32);
+        let reclaim = || {
+            drain_collection(
+                &store,
+                "retained_queue",
+                &snapshots,
+                rt.mvcc_vacuum_cutoff_xid(),
+                2,
+                1,
+                32,
+            )
+        };
         assert_eq!((reclaim(), queue.count()), (0, 4));
         snapshots.rollback(old_reader);
         assert_eq!((reclaim(), queue.count()), (1, 3));
         snapshots.rollback(pending_delete);
         assert_eq!(reclaim(), 0);
-        assert_eq!(rt.execute_query("QUEUE LEN retained_queue").unwrap().result.records[0].get("len"), Some(&Value::UnsignedInteger(3)));
+        assert_eq!(
+            rt.execute_query("QUEUE LEN retained_queue")
+                .unwrap()
+                .result
+                .records[0]
+                .get("len"),
+            Some(&Value::UnsignedInteger(3))
+        );
     }
 }

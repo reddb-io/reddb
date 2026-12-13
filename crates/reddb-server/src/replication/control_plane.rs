@@ -237,7 +237,10 @@ impl DurableControlPlane {
         self.has_quorum = has_quorum;
     }
 
-    pub fn commit_up_to(&self, index: ControlPlaneLogIndex) -> Result<ControlPlaneLogIndex, String> {
+    pub fn commit_up_to(
+        &self,
+        index: ControlPlaneLogIndex,
+    ) -> Result<ControlPlaneLogIndex, String> {
         self.log
             .advance_commit_index(index)
             .map_err(|err| err.to_string())
@@ -311,13 +314,26 @@ mod tests {
     }
 
     impl ControlPlaneConsensus for FakeConsensus {
-        fn role(&self) -> ControlPlaneRole { self.role }
-        fn term(&self) -> u64 { self.term }
-        fn leader(&self) -> Option<MemberId> { self.leader.clone() }
-        fn committed_index(&self) -> ControlPlaneLogIndex { self.committed }
-        fn propose(&mut self, _entry: ControlPlaneEntry) -> Result<ControlPlaneLogIndex, ProposeRefusal> {
+        fn role(&self) -> ControlPlaneRole {
+            self.role
+        }
+        fn term(&self) -> u64 {
+            self.term
+        }
+        fn leader(&self) -> Option<MemberId> {
+            self.leader.clone()
+        }
+        fn committed_index(&self) -> ControlPlaneLogIndex {
+            self.committed
+        }
+        fn propose(
+            &mut self,
+            _entry: ControlPlaneEntry,
+        ) -> Result<ControlPlaneLogIndex, ProposeRefusal> {
             if self.role != ControlPlaneRole::Leader {
-                return Err(ProposeRefusal::NotLeader { leader: self.leader.clone() });
+                return Err(ProposeRefusal::NotLeader {
+                    leader: self.leader.clone(),
+                });
             }
             if !self.has_quorum {
                 return Err(ProposeRefusal::NoQuorum);
@@ -332,11 +348,24 @@ mod tests {
     fn entry_variants_closed_and_payload_accessible() {
         let m = ControlPlaneEntry::MembershipChange(payload());
         let o = ControlPlaneEntry::OwnershipTransition(payload());
-        assert_eq!((m.kind(), o.kind()), (ControlPlaneEntryKind::MembershipChange, ControlPlaneEntryKind::OwnershipTransition));
-        assert_eq!((m.payload().as_bytes(), o.payload().as_bytes()), (&[1, 2, 3][..], &[1, 2, 3][..]));
-        for kind in [ControlPlaneEntryKind::MembershipChange, ControlPlaneEntryKind::OwnershipTransition] {
+        assert_eq!(
+            (m.kind(), o.kind()),
+            (
+                ControlPlaneEntryKind::MembershipChange,
+                ControlPlaneEntryKind::OwnershipTransition
+            )
+        );
+        assert_eq!(
+            (m.payload().as_bytes(), o.payload().as_bytes()),
+            (&[1, 2, 3][..], &[1, 2, 3][..])
+        );
+        for kind in [
+            ControlPlaneEntryKind::MembershipChange,
+            ControlPlaneEntryKind::OwnershipTransition,
+        ] {
             match kind {
-                ControlPlaneEntryKind::MembershipChange | ControlPlaneEntryKind::OwnershipTransition => {}
+                ControlPlaneEntryKind::MembershipChange
+                | ControlPlaneEntryKind::OwnershipTransition => {}
             }
         }
     }
@@ -344,26 +373,50 @@ mod tests {
     #[test]
     fn consensus_propose_enforces_leader_and_quorum() {
         let mut follower = FakeConsensus {
-            role: ControlPlaneRole::Follower, term: 7, leader: Some("n1".into()),
-            committed: 42, next_index: 43, has_quorum: true,
+            role: ControlPlaneRole::Follower,
+            term: 7,
+            leader: Some("n1".into()),
+            committed: 42,
+            next_index: 43,
+            has_quorum: true,
         };
         assert!(!follower.is_leader() && follower.term() == 7 && follower.committed_index() == 42);
         assert_eq!(
-            follower.propose(ControlPlaneEntry::OwnershipTransition(payload())).unwrap_err(),
-            ProposeRefusal::NotLeader { leader: Some("n1".into()) }
+            follower
+                .propose(ControlPlaneEntry::OwnershipTransition(payload()))
+                .unwrap_err(),
+            ProposeRefusal::NotLeader {
+                leader: Some("n1".into())
+            }
         );
 
         let mut leader = FakeConsensus {
-            role: ControlPlaneRole::Leader, term: 9, leader: Some("self".into()),
-            committed: 10, next_index: 11, has_quorum: true,
+            role: ControlPlaneRole::Leader,
+            term: 9,
+            leader: Some("self".into()),
+            committed: 10,
+            next_index: 11,
+            has_quorum: true,
         };
         assert!(leader.is_leader());
-        assert_eq!(leader.propose(ControlPlaneEntry::OwnershipTransition(payload())).unwrap(), 11);
-        assert_eq!(leader.propose(ControlPlaneEntry::MembershipChange(payload())).unwrap(), 12);
+        assert_eq!(
+            leader
+                .propose(ControlPlaneEntry::OwnershipTransition(payload()))
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            leader
+                .propose(ControlPlaneEntry::MembershipChange(payload()))
+                .unwrap(),
+            12
+        );
 
         leader.has_quorum = false;
         assert_eq!(
-            leader.propose(ControlPlaneEntry::MembershipChange(payload())).unwrap_err(),
+            leader
+                .propose(ControlPlaneEntry::MembershipChange(payload()))
+                .unwrap_err(),
             ProposeRefusal::NoQuorum
         );
     }

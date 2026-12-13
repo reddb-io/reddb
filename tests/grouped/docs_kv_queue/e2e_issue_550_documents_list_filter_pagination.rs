@@ -1,4 +1,6 @@
-use crate::support::{http_request_json as http_request, in_memory_runtime as runtime, text_ref as text_field};
+use crate::support::{
+    http_request_json as http_request, in_memory_runtime as runtime, text_ref as text_field,
+};
 // Regression coverage for issue #550 — Documents: list/filter with pagination.
 //
 // Each test maps to one bullet in the issue's `## Acceptance` list:

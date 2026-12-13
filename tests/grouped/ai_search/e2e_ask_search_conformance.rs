@@ -83,10 +83,22 @@ fn search_context_returns_each_model_bucket() {
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
     assert!(!result.tables.is_empty(), "table bucket empty: {result:#?}");
-    assert!(!result.documents.is_empty(), "document bucket empty: {result:#?}");
-    assert!(!result.key_values.is_empty(), "kv bucket empty: {result:#?}");
-    assert!(!result.graph.nodes.is_empty(), "graph bucket empty: {result:#?}");
-    assert!(!result.vectors.is_empty(), "vector bucket empty: {result:#?}");
+    assert!(
+        !result.documents.is_empty(),
+        "document bucket empty: {result:#?}"
+    );
+    assert!(
+        !result.key_values.is_empty(),
+        "kv bucket empty: {result:#?}"
+    );
+    assert!(
+        !result.graph.nodes.is_empty(),
+        "graph bucket empty: {result:#?}"
+    );
+    assert!(
+        !result.vectors.is_empty(),
+        "vector bucket empty: {result:#?}"
+    );
 }
 
 #[test]
@@ -100,7 +112,10 @@ fn search_context_no_match_yields_empty_grounded_response() {
         + result.graph.nodes.len()
         + result.graph.edges.len()
         + result.vectors.len();
-    assert_eq!(total, 0, "missing query should produce zero matches: {result:#?}");
+    assert_eq!(
+        total, 0,
+        "missing query should produce zero matches: {result:#?}"
+    );
     assert_eq!(result.summary.total_entities, 0);
 }
 
@@ -108,7 +123,9 @@ fn search_context_no_match_yields_empty_grounded_response() {
 fn deterministic_sql_aggregate_skips_ai_provider() {
     let rt = open_rt();
     seed_multi_model(&rt);
-    let result = rt.execute_query("SELECT COUNT(*) AS n FROM incidents").expect("count(*)");
+    let result = rt
+        .execute_query("SELECT COUNT(*) AS n FROM incidents")
+        .expect("count(*)");
     let record = result.result.records.first().expect("count row");
     assert_eq!(column_as_i64(record, &result.result.columns, "n"), Some(2));
 }
@@ -121,12 +138,19 @@ fn ask_with_mock_provider_cites_grounded_sources() {
     let rt = open_rt();
     exec(&rt, "SET CONFIG ai.ask.planner = false");
     seed_multi_model(&rt);
-    exec(&rt, "SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
+    exec(
+        &rt,
+        "SET CONFIG runtime.ai.transport_retry_max_attempts = 1",
+    );
 
     let result = rt
         .execute_query("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5")
         .expect("ASK should succeed against the mock provider");
-    let record = result.result.records.first().expect("ASK returns one canonical row");
+    let record = result
+        .result
+        .records
+        .first()
+        .expect("ASK returns one canonical row");
 
     let answer = text(record, "answer");
     assert!(answer.contains("the incident is mocked"), "got: {answer:?}");
@@ -136,7 +160,10 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         Some(Value::Integer(n)) => *n,
         other => panic!("expected Integer sources_count, got {other:?}"),
     };
-    assert!(sources_count > 0, "ASK must ship at least one grounded source, got {sources_count}");
+    assert!(
+        sources_count > 0,
+        "ASK must ship at least one grounded source, got {sources_count}"
+    );
 
     let sources_flat = match record.get("sources_flat") {
         Some(Value::Json(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
@@ -147,7 +174,10 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         sources_flat.contains("incidents") || sources_flat.contains("INC-001"),
         "sources_flat must reference grounded incident: {sources_flat}"
     );
-    assert!(stub.request_count() >= 1, "mock provider should have received a request");
+    assert!(
+        stub.request_count() >= 1,
+        "mock provider should have received a request"
+    );
 }
 
 #[test]
@@ -157,14 +187,24 @@ fn ask_without_grounding_yields_clear_limitation() {
 
     let rt = open_rt();
     seed_multi_model(&rt);
-    exec(&rt, "SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
+    exec(
+        &rt,
+        "SET CONFIG runtime.ai.transport_retry_max_attempts = 1",
+    );
 
     let err = rt
         .execute_query("ASK '??? ...' STRICT OFF LIMIT 5")
         .expect_err("ASK with no usable tokens must surface a clear limitation");
     let msg = err.to_string().to_lowercase();
-    assert!(msg.contains("token") || msg.contains("ground") || msg.contains("usable"), "got: {msg}");
-    assert_eq!(stub.request_count(), 0, "LLM must not be invoked when grounding fails");
+    assert!(
+        msg.contains("token") || msg.contains("ground") || msg.contains("usable"),
+        "got: {msg}"
+    );
+    assert_eq!(
+        stub.request_count(),
+        0,
+        "LLM must not be invoked when grounding fails"
+    );
 }
 
 #[test]
@@ -176,7 +216,10 @@ fn unsupported_sql_function_resolves_deterministically() {
         .expect("engine must produce a deterministic result without AI");
     for record in &result.result.records {
         if let Some(overflow) = record.overflow().as_ref() {
-            assert!(overflow.get("x").is_some_and(|v| v.is_null()), "got {overflow:?}");
+            assert!(
+                overflow.get("x").is_some_and(|v| v.is_null()),
+                "got {overflow:?}"
+            );
         }
     }
     assert_eq!(result.engine, "runtime-table");
@@ -192,37 +235,57 @@ struct MockOpenAiStub {
 impl MockOpenAiStub {
     fn start(answer: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let addr = listener.local_addr().expect("local addr");
-        let (shutdown, requests) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (shutdown, requests) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let (s_shut, s_req) = (Arc::clone(&shutdown), Arc::clone(&requests));
         let handle = thread::spawn(move || {
             while !s_shut.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).expect("blocking mock request");
+                        stream
+                            .set_nonblocking(false)
+                            .expect("blocking mock request");
                         let path = read_request_path(&mut stream);
                         s_req.fetch_add(1, Ordering::Relaxed);
                         let body = if path.contains("/embeddings") {
                             r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3]}],"model":"mock-embedding","usage":{"prompt_tokens":1,"total_tokens":1}}"#.to_string()
                         } else {
                             let escaped = answer.replace('\\', "\\\\").replace('"', "\\\"");
-                            format!(r#"{{"id":"chatcmpl-mock","object":"chat.completion","model":"mock-chat","choices":[{{"index":0,"message":{{"role":"assistant","content":"{escaped}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8}}}}"#)
+                            format!(
+                                r#"{{"id":"chatcmpl-mock","object":"chat.completion","model":"mock-chat","choices":[{{"index":0,"message":{{"role":"assistant","content":"{escaped}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8}}}}"#
+                            )
                         };
                         let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.shutdown(Shutdown::Write);
                         let _ = stream.read(&mut [0u8; 1]);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
                     Err(_) => break,
                 }
             }
         });
-        Self { addr, shutdown, requests, handle: Some(handle) }
+        Self {
+            addr,
+            shutdown,
+            requests,
+            handle: Some(handle),
+        }
     }
-    fn addr(&self) -> SocketAddr { self.addr }
-    fn request_count(&self) -> usize { self.requests.load(Ordering::Relaxed) }
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+    fn request_count(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for MockOpenAiStub {

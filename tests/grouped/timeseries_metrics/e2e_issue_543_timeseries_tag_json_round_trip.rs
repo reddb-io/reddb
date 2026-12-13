@@ -14,8 +14,8 @@
 //! Those quoted-number and stringified-array shapes are exactly the
 //! "placeholder strings" user-story 26 calls out as broken.
 
-use crate::support::{exec, in_memory_runtime as runtime, only_record};
 use crate::support;
+use crate::support::{exec, in_memory_runtime as runtime, only_record};
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

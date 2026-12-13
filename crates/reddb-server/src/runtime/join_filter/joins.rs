@@ -263,7 +263,8 @@ pub(crate) fn execute_runtime_hash_join(
     // Fast probe: check if right side is pure integer (+ optional NULL/missing)
     // and fits in u32 row indices. This avoids `Value::to_string()` formatting
     // completely on the dominant SQL BIGINT/INT foreign-key join workload.
-    let mut right_is_pure_int = !right_records.is_empty() && right_records.len() < u32::MAX as usize;
+    let mut right_is_pure_int =
+        !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_entries: Vec<(i64, u32)> = Vec::new();
     let mut right_nulls: Vec<u32> = Vec::new();
     let mut right_missing: Vec<u32> = Vec::new();

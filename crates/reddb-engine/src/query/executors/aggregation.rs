@@ -860,7 +860,10 @@ mod tests {
             None,
             Some(Value::Null),
         ];
-        assert_eq!(run_agg(CountAggregator::count_all(), &vals), Value::Integer(4));
+        assert_eq!(
+            run_agg(CountAggregator::count_all(), &vals),
+            Value::Integer(4)
+        );
     }
 
     #[test]
@@ -899,7 +902,10 @@ mod tests {
 
     #[test]
     fn test_min_max() {
-        let vals: Vec<_> = [5, 2, 8, 1, 9].into_iter().map(|v| Some(Value::Integer(v))).collect();
+        let vals: Vec<_> = [5, 2, 8, 1, 9]
+            .into_iter()
+            .map(|v| Some(Value::Integer(v)))
+            .collect();
         assert_eq!(run_agg(MinAggregator::new(), &vals), Value::Integer(1));
         assert_eq!(run_agg(MaxAggregator::new(), &vals), Value::Integer(9));
     }
@@ -957,6 +963,9 @@ mod tests {
     #[test]
     fn test_percentile() {
         let vals: Vec<_> = (1..=9).map(|v| Some(Value::Integer(v))).collect();
-        assert_eq!(run_agg(PercentileAggregator::median(), &vals), Value::Float(5.0));
+        assert_eq!(
+            run_agg(PercentileAggregator::median(), &vals),
+            Value::Float(5.0)
+        );
     }
 }

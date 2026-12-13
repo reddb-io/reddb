@@ -42,7 +42,8 @@ impl RedDBRuntime {
         self.refresh_replication_flow_control();
         self.inner.write_gate.check(kind)?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .ensure_pager_writeback_available()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;

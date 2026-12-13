@@ -129,7 +129,10 @@ pub(crate) fn parse_graph_centrality_input(
 }
 
 pub(crate) fn graph_centrality_kind(algorithm: RuntimeGraphCentralityAlgorithm) -> String {
-    format!("graph.centrality.{}", graph_centrality_algorithm_to_str(algorithm))
+    format!(
+        "graph.centrality.{}",
+        graph_centrality_algorithm_to_str(algorithm)
+    )
 }
 
 pub(crate) fn graph_centrality_metadata(input: &GraphCentralityInput) -> BTreeMap<String, String> {
@@ -154,7 +157,10 @@ pub(crate) fn parse_graph_communities_input(
 }
 
 pub(crate) fn graph_communities_kind(algorithm: RuntimeGraphCommunityAlgorithm) -> String {
-    format!("graph.community.{}", graph_community_algorithm_to_str(algorithm))
+    format!(
+        "graph.community.{}",
+        graph_community_algorithm_to_str(algorithm)
+    )
 }
 
 pub(crate) fn graph_communities_metadata(
@@ -229,7 +235,9 @@ pub(crate) fn parse_graph_cycles_input(
 ) -> GraphCyclesInput {
     GraphCyclesInput {
         max_length: json_usize_field(payload, "max_length").unwrap_or(10).max(2),
-        max_cycles: json_usize_field(payload, "max_cycles").unwrap_or(100).max(1),
+        max_cycles: json_usize_field(payload, "max_cycles")
+            .unwrap_or(100)
+            .max(1),
         projection,
     }
 }

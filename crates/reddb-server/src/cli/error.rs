@@ -179,7 +179,10 @@ impl ParseError {
 
     /// Is this a "not really an error" variant (help/version)?
     pub fn is_info(&self) -> bool {
-        matches!(self, Self::HelpRequested { .. } | Self::VersionRequested { .. })
+        matches!(
+            self,
+            Self::HelpRequested { .. } | Self::VersionRequested { .. }
+        )
     }
 }
 
@@ -206,7 +209,11 @@ pub fn suggest(input: &str, candidates: &[&str], max_results: usize) -> Vec<Stri
         .filter(|(d, _)| *d <= threshold)
         .collect();
     scored.sort_by_key(|(d, _)| *d);
-    scored.into_iter().take(max_results).map(|(_, c)| c.to_string()).collect()
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, c)| c.to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -240,7 +247,9 @@ mod tests {
             suggestions: vec!["--json".into()],
         };
         let human = unknown_flag.format_human();
-        assert!(human.contains("unknown flag") && human.contains("--jsno") && human.contains("--json"));
+        assert!(
+            human.contains("unknown flag") && human.contains("--jsno") && human.contains("--json")
+        );
         let json = unknown_flag.format_json();
         assert!(
             json.contains("\"error\":\"unknown_flag\"")
@@ -253,7 +262,11 @@ mod tests {
             suggestions: vec!["server".into()],
         };
         let cmd_msg = unknown_cmd.format_human();
-        assert!(cmd_msg.contains("unknown command") && cmd_msg.contains("serv start") && cmd_msg.contains("server"));
+        assert!(
+            cmd_msg.contains("unknown command")
+                && cmd_msg.contains("serv start")
+                && cmd_msg.contains("server")
+        );
 
         let bad_choice = ParseError::InvalidChoice {
             flag: "--output".into(),
@@ -265,15 +278,28 @@ mod tests {
             assert!(choice_msg.contains(needle), "missing {needle}");
         }
 
-        assert!(ParseError::HelpRequested { text: "usage: red ...".into() }.is_info());
-        assert!(ParseError::VersionRequested { text: "red 0.1.0".into() }.is_info());
+        assert!(ParseError::HelpRequested {
+            text: "usage: red ...".into()
+        }
+        .is_info());
+        assert!(ParseError::VersionRequested {
+            text: "red 0.1.0".into()
+        }
+        .is_info());
         assert!(!ParseError::Other("something went wrong".into()).is_info());
-        assert!(!ParseError::MissingRequired { flag: "--target".into() }.is_info());
+        assert!(!ParseError::MissingRequired {
+            flag: "--target".into()
+        }
+        .is_info());
 
         let boom = ParseError::Other("boom".into());
         assert_eq!(format!("{boom}"), boom.format_human());
 
         let escaped = ParseError::Other("line1\nline2\t\"quoted\"".into()).format_json();
-        assert!(escaped.contains("\\n") && escaped.contains("\\t") && escaped.contains("\\\"quoted\\\""));
+        assert!(
+            escaped.contains("\\n")
+                && escaped.contains("\\t")
+                && escaped.contains("\\\"quoted\\\"")
+        );
     }
 }

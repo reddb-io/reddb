@@ -24,11 +24,11 @@
 //! header records every codec used so downstream readers don't need
 //! the schema declaration — just the byte buffer.
 
-#[cfg(test)]
-use crate::storage::timeseries::compression::{t64_decode, t64_encode, zstd_compress};
 use crate::storage::timeseries::compression::{
     delta_encode_timestamps, xor_encode_values, zstd_decompress,
 };
+#[cfg(test)]
+use crate::storage::timeseries::compression::{t64_decode, t64_encode, zstd_compress};
 
 /// Codec identifiers. Stored as a single byte in the header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,16 +576,43 @@ mod tests {
         let lz4_raw: Vec<u8> = (0..4096).map(|i| (i % 19) as u8).collect();
         let zstd_raw: Vec<u8> = (0..4096).map(|i| (i % 7) as u8).collect();
         let chain_raw: Vec<u8> = (0..4096).map(|i| (i as u8).wrapping_mul(17)).collect();
-        let ts_raw = u64_stream(&(0..1000).map(|i| 1_700_000_000 + i * 1000).collect::<Vec<_>>());
-        let dict_raw = str_stream(&["us-east-1", "us-east-1", "eu-west-1", "us-east-1", "apac-south-1", "eu-west-1"]);
-        let xor_raw = f64_stream(&(0..2000).map(|i| 95.0 + (i % 13) as f64 * 0.125).collect::<Vec<_>>());
-        let special_raw = f64_stream(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, 1.5, -1.5]);
+        let ts_raw = u64_stream(
+            &(0..1000)
+                .map(|i| 1_700_000_000 + i * 1000)
+                .collect::<Vec<_>>(),
+        );
+        let dict_raw = str_stream(&[
+            "us-east-1",
+            "us-east-1",
+            "eu-west-1",
+            "us-east-1",
+            "apac-south-1",
+            "eu-west-1",
+        ]);
+        let xor_raw = f64_stream(
+            &(0..2000)
+                .map(|i| 95.0 + (i % 13) as f64 * 0.125)
+                .collect::<Vec<_>>(),
+        );
+        let special_raw = f64_stream(&[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+        ]);
 
         for (codecs, raw, must_shrink) in [
             (&[ColumnCodec::None][..], b"hello world".as_slice(), false),
             (&[ColumnCodec::Lz4][..], &lz4_raw, true),
             (&[ColumnCodec::Zstd { level: 6 }][..], &zstd_raw, false),
-            (&[ColumnCodec::Lz4, ColumnCodec::Zstd { level: 3 }][..], &chain_raw, false),
+            (
+                &[ColumnCodec::Lz4, ColumnCodec::Zstd { level: 3 }][..],
+                &chain_raw,
+                false,
+            ),
             (&[ColumnCodec::Delta][..], &ts_raw, false),
             (&[ColumnCodec::Dict][..], &dict_raw, true),
             (&[ColumnCodec::Xor][..], &xor_raw, false),
@@ -600,11 +627,17 @@ mod tests {
 
         let mut bad = 1u16.to_le_bytes().to_vec();
         bad.extend_from_slice(&[99, 0]);
-        assert!(matches!(decode_bytes(&bad).unwrap_err(), CodecError::UnknownCodec(99)));
+        assert!(matches!(
+            decode_bytes(&bad).unwrap_err(),
+            CodecError::UnknownCodec(99)
+        ));
         assert!(decode_bytes(&[]).is_err() && decode_bytes(&[0u8]).is_err());
         assert!(encode_bytes(&[ColumnCodec::Delta], &[1u8, 2, 3]).is_err());
         assert!(encode_bytes(&[ColumnCodec::Xor], &[1u8, 2, 3]).is_err());
-        assert_eq!(ColumnCodec::from_tag(ColumnCodec::Xor.tag()), Some(ColumnCodec::Xor));
+        assert_eq!(
+            ColumnCodec::from_tag(ColumnCodec::Xor.tag()),
+            Some(ColumnCodec::Xor)
+        );
 
         let values: Vec<i64> = (0..10_000).map(|i| 42 + i).collect();
         let (encoded, len) = encode_delta_t64_zstd(&values);
@@ -617,17 +650,37 @@ mod tests {
     fn selected_codecs_mapping_round_trip_typed_decode_and_ratios() {
         let outer = ColumnCodec::Lz4;
         for (sem, expected) in [
-            (ColumnSemantics::Timestamp, vec![ColumnCodec::DoubleDelta, outer.clone()]),
-            (ColumnSemantics::Gauge, vec![ColumnCodec::Xor, outer.clone()]),
-            (ColumnSemantics::Counter, vec![ColumnCodec::Delta, outer.clone()]),
-            (ColumnSemantics::LowCardinality, vec![ColumnCodec::Dict, outer.clone()]),
+            (
+                ColumnSemantics::Timestamp,
+                vec![ColumnCodec::DoubleDelta, outer.clone()],
+            ),
+            (
+                ColumnSemantics::Gauge,
+                vec![ColumnCodec::Xor, outer.clone()],
+            ),
+            (
+                ColumnSemantics::Counter,
+                vec![ColumnCodec::Delta, outer.clone()],
+            ),
+            (
+                ColumnSemantics::LowCardinality,
+                vec![ColumnCodec::Dict, outer.clone()],
+            ),
             (ColumnSemantics::Generic, vec![outer]),
         ] {
             assert_eq!(select_codecs(0, sem), expected);
         }
 
-        let ts = u64_stream(&(0..1000).map(|i| 1_700_000_000_000 + i * 1_000_000).collect::<Vec<_>>());
-        let gauge = f64_stream(&(0..1000).map(|i| 50.0 + (i % 9) as f64 * 0.5).collect::<Vec<_>>());
+        let ts = u64_stream(
+            &(0..1000)
+                .map(|i| 1_700_000_000_000 + i * 1_000_000)
+                .collect::<Vec<_>>(),
+        );
+        let gauge = f64_stream(
+            &(0..1000)
+                .map(|i| 50.0 + (i % 9) as f64 * 0.5)
+                .collect::<Vec<_>>(),
+        );
         let counter = u64_stream(&(0..1000).map(|i| (i * 7) as u64).collect::<Vec<_>>());
         let strings = str_stream(&["a", "a", "b", "c", "a", "b", "b", "a", "c", "a"]);
 
@@ -652,10 +705,20 @@ mod tests {
             }
         }
 
-        let ts4k = u64_stream(&(0..4000).map(|i| 1_700_000_000_000 + i * 1_000_000).collect::<Vec<_>>());
-        let gauge4k = f64_stream(&(0..4000).map(|i| 95.0 + (i % 5) as f64 * 0.1).collect::<Vec<_>>());
+        let ts4k = u64_stream(
+            &(0..4000)
+                .map(|i| 1_700_000_000_000 + i * 1_000_000)
+                .collect::<Vec<_>>(),
+        );
+        let gauge4k = f64_stream(
+            &(0..4000)
+                .map(|i| 95.0 + (i % 5) as f64 * 0.1)
+                .collect::<Vec<_>>(),
+        );
         let cnt4k = u64_stream(&(0..4000).map(|i| (i * 3) as u64).collect::<Vec<_>>());
-        let labels: Vec<&str> = (0..4000).map(|i| ["us-east-1", "eu-west-1", "apac-south-1"][i % 3]).collect();
+        let labels: Vec<&str> = (0..4000)
+            .map(|i| ["us-east-1", "eu-west-1", "apac-south-1"][i % 3])
+            .collect();
         let str4k = str_stream(&labels);
         for (sem, ty, raw, div) in [
             (ColumnSemantics::Timestamp, 2u8, &ts4k, 4),
@@ -664,7 +727,12 @@ mod tests {
             (ColumnSemantics::LowCardinality, 4u8, &str4k, 2),
         ] {
             let enc = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
-            assert!(enc.len() < raw.len() / div, "{sem:?} ratio too weak: {} -> {}", raw.len(), enc.len());
+            assert!(
+                enc.len() < raw.len() / div,
+                "{sem:?} ratio too weak: {} -> {}",
+                raw.len(),
+                enc.len()
+            );
         }
     }
 }

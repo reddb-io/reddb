@@ -103,7 +103,9 @@ pub fn decode_physical_metadata_document_root_json(
     })
 }
 
-pub fn encode_physical_graph_contract_json(contract: &PhysicalGraphContract) -> RdbFileResult<String> {
+pub fn encode_physical_graph_contract_json(
+    contract: &PhysicalGraphContract,
+) -> RdbFileResult<String> {
     serde_json::to_string(contract)
         .map_err(|error| invalid(format!("invalid graph contract: {error}")))
 }
@@ -112,25 +114,177 @@ pub fn decode_physical_graph_contract_json(json: &str) -> RdbFileResult<Physical
     serde_json::from_str(json).map_err(|error| invalid(format!("invalid graph contract: {error}")))
 }
 
-json_codec!(encode_physical_schema_manifest_json, decode_physical_schema_manifest_json, &PhysicalSchemaManifest, PhysicalSchemaManifest, schema_manifest_json_value, schema_manifest_from_json_value, "physical schema manifest");
-json_codec!(encode_physical_catalog_snapshot_json, decode_physical_catalog_snapshot_json, &PhysicalCatalogSnapshot, PhysicalCatalogSnapshot, catalog_snapshot_json_value, catalog_snapshot_from_json_value, "physical catalog snapshot");
-json_codec!(encode_physical_analytical_storage_json, decode_physical_analytical_storage_json, &PhysicalAnalyticalStorageConfig, PhysicalAnalyticalStorageConfig, analytical_storage_json_value, analytical_storage_from_json_value, "physical analytical storage");
-json_codec!(encode_physical_subscription_descriptor_json, decode_physical_subscription_descriptor_json, &PhysicalSubscriptionDescriptor, PhysicalSubscriptionDescriptor, subscription_descriptor_json_value, subscription_descriptor_from_json_value, "physical subscription descriptor");
-json_codec!(encode_physical_analytics_view_descriptor_json, decode_physical_analytics_view_descriptor_json, &PhysicalAnalyticsViewDescriptor, PhysicalAnalyticsViewDescriptor, analytics_view_descriptor_json_value, analytics_view_descriptor_from_json_value, "physical analytics view descriptor");
-json_codec!(encode_physical_declared_column_contract_json, decode_physical_declared_column_contract_json, &PhysicalDeclaredColumnContract, PhysicalDeclaredColumnContract, declared_column_contract_json_value, declared_column_contract_from_json_value, "physical declared column contract");
-json_codec!(encode_physical_collection_contract_json, decode_physical_collection_contract_json, &PhysicalCollectionContract, PhysicalCollectionContract, collection_contract_json_value, collection_contract_from_json_value, "physical collection contract");
-json_codec!(encode_physical_superblock_json, decode_physical_superblock_json, &SuperblockHeader, SuperblockHeader, superblock_json_value, superblock_from_json_value, "physical superblock");
-json_codec!(encode_physical_manifest_event_json, decode_physical_manifest_event_json, &ManifestEvent, ManifestEvent, manifest_event_json_value, manifest_event_from_json_value, "physical manifest event");
-json_codec!(encode_physical_manifest_pointers_json, decode_physical_manifest_pointers_json, &ManifestPointers, ManifestPointers, manifest_pointers_json_value, manifest_pointers_from_json_value, "physical manifest pointers");
-json_codec!(encode_physical_block_reference_json, decode_physical_block_reference_json, BlockReference, BlockReference, block_reference_json_value, block_reference_from_json_value, "physical block reference");
-json_codec!(encode_physical_snapshot_descriptor_json, decode_physical_snapshot_descriptor_json, &SnapshotDescriptor, SnapshotDescriptor, snapshot_descriptor_json_value, snapshot_descriptor_from_json_value, "physical snapshot descriptor");
-json_codec!(encode_physical_export_descriptor_json, decode_physical_export_descriptor_json, &ExportDescriptor, ExportDescriptor, export_descriptor_json_value, export_descriptor_from_json_value, "physical export descriptor");
-json_codec!(encode_physical_graph_projection_json, decode_physical_graph_projection_json, &PhysicalGraphProjection, PhysicalGraphProjection, graph_projection_json_value, graph_projection_from_json_value, "physical graph projection");
-json_codec!(encode_physical_analytics_job_json, decode_physical_analytics_job_json, &PhysicalAnalyticsJob, PhysicalAnalyticsJob, analytics_job_json_value, analytics_job_from_json_value, "physical analytics job");
-json_codec!(encode_physical_tree_definition_json, decode_physical_tree_definition_json, &PhysicalTreeDefinition, PhysicalTreeDefinition, tree_definition_json_value, tree_definition_from_json_value, "physical tree definition");
-json_codec!(encode_persisted_physical_index_state_json, decode_persisted_physical_index_state_json, &PersistedPhysicalIndexState, PersistedPhysicalIndexState, index_state_json_value, index_state_from_json_value, "physical index state");
-json_codec!(encode_persisted_physical_hypertable_json, decode_persisted_physical_hypertable_json, &PersistedPhysicalHypertable, PersistedPhysicalHypertable, hypertable_json_value, hypertable_from_json_value, "physical hypertable");
-json_codec!(encode_persisted_physical_hypertable_chunk_json, decode_persisted_physical_hypertable_chunk_json, &PersistedPhysicalHypertableChunk, PersistedPhysicalHypertableChunk, hypertable_chunk_json_value, hypertable_chunk_from_json_value, "physical hypertable chunk");
+json_codec!(
+    encode_physical_schema_manifest_json,
+    decode_physical_schema_manifest_json,
+    &PhysicalSchemaManifest,
+    PhysicalSchemaManifest,
+    schema_manifest_json_value,
+    schema_manifest_from_json_value,
+    "physical schema manifest"
+);
+json_codec!(
+    encode_physical_catalog_snapshot_json,
+    decode_physical_catalog_snapshot_json,
+    &PhysicalCatalogSnapshot,
+    PhysicalCatalogSnapshot,
+    catalog_snapshot_json_value,
+    catalog_snapshot_from_json_value,
+    "physical catalog snapshot"
+);
+json_codec!(
+    encode_physical_analytical_storage_json,
+    decode_physical_analytical_storage_json,
+    &PhysicalAnalyticalStorageConfig,
+    PhysicalAnalyticalStorageConfig,
+    analytical_storage_json_value,
+    analytical_storage_from_json_value,
+    "physical analytical storage"
+);
+json_codec!(
+    encode_physical_subscription_descriptor_json,
+    decode_physical_subscription_descriptor_json,
+    &PhysicalSubscriptionDescriptor,
+    PhysicalSubscriptionDescriptor,
+    subscription_descriptor_json_value,
+    subscription_descriptor_from_json_value,
+    "physical subscription descriptor"
+);
+json_codec!(
+    encode_physical_analytics_view_descriptor_json,
+    decode_physical_analytics_view_descriptor_json,
+    &PhysicalAnalyticsViewDescriptor,
+    PhysicalAnalyticsViewDescriptor,
+    analytics_view_descriptor_json_value,
+    analytics_view_descriptor_from_json_value,
+    "physical analytics view descriptor"
+);
+json_codec!(
+    encode_physical_declared_column_contract_json,
+    decode_physical_declared_column_contract_json,
+    &PhysicalDeclaredColumnContract,
+    PhysicalDeclaredColumnContract,
+    declared_column_contract_json_value,
+    declared_column_contract_from_json_value,
+    "physical declared column contract"
+);
+json_codec!(
+    encode_physical_collection_contract_json,
+    decode_physical_collection_contract_json,
+    &PhysicalCollectionContract,
+    PhysicalCollectionContract,
+    collection_contract_json_value,
+    collection_contract_from_json_value,
+    "physical collection contract"
+);
+json_codec!(
+    encode_physical_superblock_json,
+    decode_physical_superblock_json,
+    &SuperblockHeader,
+    SuperblockHeader,
+    superblock_json_value,
+    superblock_from_json_value,
+    "physical superblock"
+);
+json_codec!(
+    encode_physical_manifest_event_json,
+    decode_physical_manifest_event_json,
+    &ManifestEvent,
+    ManifestEvent,
+    manifest_event_json_value,
+    manifest_event_from_json_value,
+    "physical manifest event"
+);
+json_codec!(
+    encode_physical_manifest_pointers_json,
+    decode_physical_manifest_pointers_json,
+    &ManifestPointers,
+    ManifestPointers,
+    manifest_pointers_json_value,
+    manifest_pointers_from_json_value,
+    "physical manifest pointers"
+);
+json_codec!(
+    encode_physical_block_reference_json,
+    decode_physical_block_reference_json,
+    BlockReference,
+    BlockReference,
+    block_reference_json_value,
+    block_reference_from_json_value,
+    "physical block reference"
+);
+json_codec!(
+    encode_physical_snapshot_descriptor_json,
+    decode_physical_snapshot_descriptor_json,
+    &SnapshotDescriptor,
+    SnapshotDescriptor,
+    snapshot_descriptor_json_value,
+    snapshot_descriptor_from_json_value,
+    "physical snapshot descriptor"
+);
+json_codec!(
+    encode_physical_export_descriptor_json,
+    decode_physical_export_descriptor_json,
+    &ExportDescriptor,
+    ExportDescriptor,
+    export_descriptor_json_value,
+    export_descriptor_from_json_value,
+    "physical export descriptor"
+);
+json_codec!(
+    encode_physical_graph_projection_json,
+    decode_physical_graph_projection_json,
+    &PhysicalGraphProjection,
+    PhysicalGraphProjection,
+    graph_projection_json_value,
+    graph_projection_from_json_value,
+    "physical graph projection"
+);
+json_codec!(
+    encode_physical_analytics_job_json,
+    decode_physical_analytics_job_json,
+    &PhysicalAnalyticsJob,
+    PhysicalAnalyticsJob,
+    analytics_job_json_value,
+    analytics_job_from_json_value,
+    "physical analytics job"
+);
+json_codec!(
+    encode_physical_tree_definition_json,
+    decode_physical_tree_definition_json,
+    &PhysicalTreeDefinition,
+    PhysicalTreeDefinition,
+    tree_definition_json_value,
+    tree_definition_from_json_value,
+    "physical tree definition"
+);
+json_codec!(
+    encode_persisted_physical_index_state_json,
+    decode_persisted_physical_index_state_json,
+    &PersistedPhysicalIndexState,
+    PersistedPhysicalIndexState,
+    index_state_json_value,
+    index_state_from_json_value,
+    "physical index state"
+);
+json_codec!(
+    encode_persisted_physical_hypertable_json,
+    decode_persisted_physical_hypertable_json,
+    &PersistedPhysicalHypertable,
+    PersistedPhysicalHypertable,
+    hypertable_json_value,
+    hypertable_from_json_value,
+    "physical hypertable"
+);
+json_codec!(
+    encode_persisted_physical_hypertable_chunk_json,
+    decode_persisted_physical_hypertable_chunk_json,
+    &PersistedPhysicalHypertableChunk,
+    PersistedPhysicalHypertableChunk,
+    hypertable_chunk_json_value,
+    hypertable_chunk_from_json_value,
+    "physical hypertable chunk"
+);
 
 pub fn encode_physical_metadata_json_document(pretty_json: &str) -> RdbFileResult<Vec<u8>> {
     validate_json(pretty_json.as_bytes(), "physical metadata JSON")?;
@@ -710,17 +864,27 @@ fn type_modifier_json_value(modifier: &PhysicalTypeModifier) -> Value {
     match modifier {
         PhysicalTypeModifier::Number(v) => json_obj!("kind" => "number", "value" => *v),
         PhysicalTypeModifier::Ident(v) => json_obj!("kind" => "ident", "value" => v.as_str()),
-        PhysicalTypeModifier::StringLiteral(v) => json_obj!("kind" => "string", "value" => v.as_str()),
-        PhysicalTypeModifier::Type(v) => json_obj!("kind" => "type", "value" => sql_type_name_json_value(v)),
+        PhysicalTypeModifier::StringLiteral(v) => {
+            json_obj!("kind" => "string", "value" => v.as_str())
+        }
+        PhysicalTypeModifier::Type(v) => {
+            json_obj!("kind" => "type", "value" => sql_type_name_json_value(v))
+        }
     }
 }
 
 fn type_modifier_from_json_value(value: &Value) -> RdbFileResult<PhysicalTypeModifier> {
     let object = expect_object(value, "physical type modifier")?;
     match json_string_required(object, "kind")?.as_str() {
-        "number" => Ok(PhysicalTypeModifier::Number(json_u32_required(object, "value")?)),
-        "ident" => Ok(PhysicalTypeModifier::Ident(json_string_required(object, "value")?)),
-        "string" => Ok(PhysicalTypeModifier::StringLiteral(json_string_required(object, "value")?)),
+        "number" => Ok(PhysicalTypeModifier::Number(json_u32_required(
+            object, "value",
+        )?)),
+        "ident" => Ok(PhysicalTypeModifier::Ident(json_string_required(
+            object, "value",
+        )?)),
+        "string" => Ok(PhysicalTypeModifier::StringLiteral(json_string_required(
+            object, "value",
+        )?)),
         "type" => Ok(PhysicalTypeModifier::Type(Box::new(
             sql_type_name_from_json_value(required(object, "value")?)?,
         ))),

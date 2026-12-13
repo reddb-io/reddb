@@ -5,8 +5,8 @@
 //! separate flat-map with no vault encryption, so projected values are
 //! returned verbatim (not masked with `***`).
 
-use crate::support::as_user;
 use crate::support;
+use crate::support::as_user;
 
 use std::sync::Arc;
 

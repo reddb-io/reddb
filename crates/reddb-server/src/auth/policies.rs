@@ -368,13 +368,20 @@ impl Policy {
             ("version".into(), Value::Number(self.version as f64)),
             (
                 "tenant".into(),
-                self.tenant.as_ref().map_or(Value::Null, |t| Value::String(t.clone())),
+                self.tenant
+                    .as_ref()
+                    .map_or(Value::Null, |t| Value::String(t.clone())),
             ),
             ("created_at".into(), Value::Number(self.created_at as f64)),
             ("updated_at".into(), Value::Number(self.updated_at as f64)),
             (
                 "statements".into(),
-                Value::Array(self.statements.iter().map(Statement::to_json_value).collect()),
+                Value::Array(
+                    self.statements
+                        .iter()
+                        .map(Statement::to_json_value)
+                        .collect(),
+                ),
             ),
         ]))
     }
@@ -520,14 +527,16 @@ impl Condition {
         let source_ip = match obj.get("source_ip") {
             None | Some(Value::Null) => None,
             Some(arr) => {
-                let xs = arr
-                    .as_array()
-                    .ok_or_else(|| PolicyError::InvalidCondition("source_ip must be array".into()))?;
+                let xs = arr.as_array().ok_or_else(|| {
+                    PolicyError::InvalidCondition("source_ip must be array".into())
+                })?;
                 let out = xs
                     .iter()
                     .map(|v| {
                         v.as_str()
-                            .ok_or_else(|| PolicyError::InvalidCidr("source_ip entry must be string".into()))
+                            .ok_or_else(|| {
+                                PolicyError::InvalidCidr("source_ip entry must be string".into())
+                            })
                             .and_then(parse_cidr)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -590,16 +599,16 @@ impl TimeWindow {
             .as_object()
             .ok_or_else(|| PolicyError::InvalidCondition("time_window must be object".into()))?;
         let req_hhmm = |key: &str| {
-            parse_hhmm(
-                obj.get(key)
-                    .and_then(|s| s.as_str())
-                    .ok_or_else(|| PolicyError::InvalidCondition(format!("time_window.{key} required")))?,
-            )
+            parse_hhmm(obj.get(key).and_then(|s| s.as_str()).ok_or_else(|| {
+                PolicyError::InvalidCondition(format!("time_window.{key} required"))
+            })?)
         };
         Ok(TimeWindow {
             from_minute: req_hhmm("from")?,
             to_minute: req_hhmm("to")?,
-            tz_offset_secs: parse_tz_offset(obj.get("tz").and_then(|s| s.as_str()).unwrap_or("UTC"))?,
+            tz_offset_secs: parse_tz_offset(
+                obj.get("tz").and_then(|s| s.as_str()).unwrap_or("UTC"),
+            )?,
         })
     }
 
@@ -888,7 +897,8 @@ fn parse_cidr(s: &str) -> Result<IpCidr, PolicyError> {
         Some((a, p)) => (a, Some(p)),
         None => (s, None),
     };
-    let addr = IpAddr::from_str(addr_s).map_err(|e| PolicyError::InvalidCidr(format!("{s}: {e}")))?;
+    let addr =
+        IpAddr::from_str(addr_s).map_err(|e| PolicyError::InvalidCidr(format!("{s}: {e}")))?;
     let max = if addr.is_ipv4() { 32 } else { 128 };
     let prefix_len = match prefix_opt {
         Some(p) => p
@@ -1251,13 +1261,19 @@ pub fn simulate(
     }
 
     let format_hit = |verb: &str, pid: &str, idx: usize, sid: &Option<String>| {
-        let sid_part = sid.as_ref().map(|s| format!(" (sid={s})")).unwrap_or_default();
+        let sid_part = sid
+            .as_ref()
+            .map(|s| format!(" (sid={s})"))
+            .unwrap_or_default();
         format!("{verb} at {pid}.statement[{idx}]{sid_part}")
     };
     if let Some((pid, sid, idx)) = deny_hit {
         let reason = format_hit("deny", &pid, idx, &sid);
         return SimulationOutcome {
-            decision: Decision::Deny { matched_policy_id: pid, matched_sid: sid },
+            decision: Decision::Deny {
+                matched_policy_id: pid,
+                matched_sid: sid,
+            },
             reason,
             trail,
         };
@@ -1267,7 +1283,10 @@ pub fn simulate(
     if let Some((pid, sid, idx)) = allow_hit {
         let reason = format_hit("allow", &pid, idx, &sid);
         return SimulationOutcome {
-            decision: Decision::Allow { matched_policy_id: pid, matched_sid: sid },
+            decision: Decision::Allow {
+                matched_policy_id: pid,
+                matched_sid: sid,
+            },
             reason,
             trail,
         };
@@ -1323,7 +1342,10 @@ mod tests {
     }
 
     fn ctx_now(now_ms: u128) -> EvalContext {
-        EvalContext { now_ms, ..Default::default() }
+        EvalContext {
+            now_ms,
+            ..Default::default()
+        }
     }
 
     fn analyst_policy() -> Policy {
@@ -1345,9 +1367,24 @@ mod tests {
         let context = EvalContext::default();
         for (old_action, old_resource, new_action, new_resource) in [
             ("vault:read", "vault:app.token", "vault:reveal", "app.token"),
-            ("vault:unseal_history", "vault:app.token", "vault:reveal_history", "app.token"),
-            ("secret:read", "secret:acme.*", "vault:use", "red.vault/acme.token"),
-            ("secret:write", "secret:acme.*", "vault:write", "red.vault/acme.token"),
+            (
+                "vault:unseal_history",
+                "vault:app.token",
+                "vault:reveal_history",
+                "app.token",
+            ),
+            (
+                "secret:read",
+                "secret:acme.*",
+                "vault:use",
+                "red.vault/acme.token",
+            ),
+            (
+                "secret:write",
+                "secret:acme.*",
+                "vault:write",
+                "red.vault/acme.token",
+            ),
         ] {
             for effect in ["allow", "deny"] {
                 let policy = Policy::from_json_str(&format!(
@@ -1356,9 +1393,18 @@ mod tests {
                 .expect("policy");
                 let resource = ResourceRef::new("vault", new_resource);
                 let decision = evaluate(&[&policy], new_action, &resource, &context);
-                assert_eq!(matches!(decision, Decision::Allow { .. }), effect == "allow");
-                assert!(matches!(decision, Decision::Allow { .. } | Decision::Deny { .. }));
-                assert_eq!(simulate(&[&policy], new_action, &resource, &context).decision, decision);
+                assert_eq!(
+                    matches!(decision, Decision::Allow { .. }),
+                    effect == "allow"
+                );
+                assert!(matches!(
+                    decision,
+                    Decision::Allow { .. } | Decision::Deny { .. }
+                ));
+                assert_eq!(
+                    simulate(&[&policy], new_action, &resource, &context).decision,
+                    decision
+                );
             }
         }
     }
@@ -1378,8 +1424,14 @@ mod tests {
             let mut resource = ResourceRef::new("vault", "app.token");
             resource.tenant = tenant.map(str::to_owned);
             let decision = evaluate(&[&policy], "vault:use", &resource, &context);
-            assert_eq!(matches!(decision, Decision::Allow { .. }), tenant == Some("acme"));
-            assert_eq!(simulate(&[&policy], "vault:use", &resource, &context).decision, decision);
+            assert_eq!(
+                matches!(decision, Decision::Allow { .. }),
+                tenant == Some("acme")
+            );
+            assert_eq!(
+                simulate(&[&policy], "vault:use", &resource, &context).decision,
+                decision
+            );
         }
     }
 
@@ -1403,7 +1455,10 @@ mod tests {
             r#"{"id":"p-attrs","version":1,"statements":[{"effect":"allow","actions":["admin:reload"],"resources":["*"],"condition":{"platform_scoped":false}}]}"#,
         )
         .unwrap();
-        assert_eq!(p.statements[0].condition.as_ref().unwrap().platform_scoped, Some(false));
+        assert_eq!(
+            p.statements[0].condition.as_ref().unwrap().platform_scoped,
+            Some(false)
+        );
         assert_eq!(p, Policy::from_json_str(&p.to_json_string()).unwrap());
     }
 
@@ -1429,23 +1484,39 @@ mod tests {
 
     #[test]
     fn validator_rejects_invalid_json() {
-        assert!(matches!(Policy::from_json_str("{ not json").unwrap_err(), PolicyError::InvalidJson(_)));
+        assert!(matches!(
+            Policy::from_json_str("{ not json").unwrap_err(),
+            PolicyError::InvalidJson(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_invalid_action() {
         let bad = r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["bogus"],"resources":["table:public.x"]}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::InvalidAction(_)));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::InvalidAction(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_per_verb_kv_actions_except_invalidate() {
-        for action in ["kv:get", "kv:put", "kv:delete", "kv:incr", "kv:cas", "kv:watch"] {
+        for action in [
+            "kv:get",
+            "kv:put",
+            "kv:delete",
+            "kv:incr",
+            "kv:cas",
+            "kv:watch",
+        ] {
             let bad = format!(
                 r#"{{"id":"p","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["kv:sessions"]}}]}}"#
             );
             let err = Policy::from_json_str(&bad).unwrap_err();
-            assert!(matches!(err, PolicyError::InvalidAction(ref invalid) if invalid == action), "expected {action} rejected, got {err:?}");
+            assert!(
+                matches!(err, PolicyError::InvalidAction(ref invalid) if invalid == action),
+                "expected {action} rejected, got {err:?}"
+            );
         }
         Policy::from_json_str(
             r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["kv:invalidate"],"resources":["kv:sessions"]}]}"#,
@@ -1456,111 +1527,179 @@ mod tests {
     #[test]
     fn validator_rejects_invalid_resource() {
         let bad = r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["nokind"]}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::InvalidResource(_)));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::InvalidResource(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_invalid_condition() {
         let bad = r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.x"],"condition":{"expires_at":{}}}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::InvalidCondition(_)));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::InvalidCondition(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_invalid_cidr() {
         let bad = r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.x"],"condition":{"source_ip":["10.0.0.0/99"]}}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::InvalidCidr(_)));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::InvalidCidr(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_duplicate_sid() {
         let bad = r#"{"id":"p","version":1,"statements":[{"sid":"x","effect":"allow","actions":["select"],"resources":["table:public.x"]},{"sid":"x","effect":"deny","actions":["delete"],"resources":["table:public.y"]}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::DuplicateSid(_)));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::DuplicateSid(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_empty_statements() {
-        assert!(matches!(Policy::from_json_str(r#"{"id":"p","version":1,"statements":[]}"#).unwrap_err(), PolicyError::EmptyStatements));
+        assert!(matches!(
+            Policy::from_json_str(r#"{"id":"p","version":1,"statements":[]}"#).unwrap_err(),
+            PolicyError::EmptyStatements
+        ));
     }
 
     #[test]
     fn validator_rejects_empty_actions() {
         let bad = r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":[],"resources":["table:public.x"]}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::EmptyActions));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::EmptyActions
+        ));
     }
 
     #[test]
     fn validator_rejects_empty_resources() {
         let bad = r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":[]}]}"#;
-        assert!(matches!(Policy::from_json_str(bad).unwrap_err(), PolicyError::EmptyResources));
+        assert!(matches!(
+            Policy::from_json_str(bad).unwrap_err(),
+            PolicyError::EmptyResources
+        ));
     }
 
     #[test]
     fn validator_rejects_too_many_statements() {
         let mut p = Policy::from_json_str(minimal_policy_json()).unwrap();
         let st = p.statements[0].clone();
-        p.statements.extend(std::iter::repeat(st).take(MAX_STATEMENTS));
-        assert!(matches!(p.validate().unwrap_err(), PolicyError::TooManyStatements(_)));
+        p.statements
+            .extend(std::iter::repeat(st).take(MAX_STATEMENTS));
+        assert!(matches!(
+            p.validate().unwrap_err(),
+            PolicyError::TooManyStatements(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_too_many_actions() {
         let mut p = Policy::from_json_str(minimal_policy_json()).unwrap();
-        p.statements[0].actions.extend(std::iter::repeat(ActionPattern::Wildcard).take(MAX_ACTIONS));
-        assert!(matches!(p.validate().unwrap_err(), PolicyError::TooManyActions(_)));
+        p.statements[0]
+            .actions
+            .extend(std::iter::repeat(ActionPattern::Wildcard).take(MAX_ACTIONS));
+        assert!(matches!(
+            p.validate().unwrap_err(),
+            PolicyError::TooManyActions(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_too_many_resources() {
         let mut p = Policy::from_json_str(minimal_policy_json()).unwrap();
-        p.statements[0].resources.extend(std::iter::repeat(ResourcePattern::Wildcard).take(MAX_RESOURCES));
-        assert!(matches!(p.validate().unwrap_err(), PolicyError::TooManyResources(_)));
+        p.statements[0]
+            .resources
+            .extend(std::iter::repeat(ResourcePattern::Wildcard).take(MAX_RESOURCES));
+        assert!(matches!(
+            p.validate().unwrap_err(),
+            PolicyError::TooManyResources(_)
+        ));
     }
 
     #[test]
     fn validator_rejects_oversize_json() {
-        assert!(matches!(Policy::from_json_str(&"x".repeat(MAX_POLICY_BYTES + 1)).unwrap_err(), PolicyError::PolicyTooLarge(_)));
+        assert!(matches!(
+            Policy::from_json_str(&"x".repeat(MAX_POLICY_BYTES + 1)).unwrap_err(),
+            PolicyError::PolicyTooLarge(_)
+        ));
     }
 
     #[test]
     fn glob_matches_table_public_star() {
         let pat = compile_glob("table:public.*");
-        assert!(glob_matches(&pat, "table:public.orders") && glob_matches(&pat, "table:public.") && !glob_matches(&pat, "table:other.x"));
+        assert!(
+            glob_matches(&pat, "table:public.orders")
+                && glob_matches(&pat, "table:public.")
+                && !glob_matches(&pat, "table:other.x")
+        );
     }
 
     #[test]
     fn glob_matches_tenant_star() {
         let pat = compile_glob("tenant:acme/*");
-        assert!(glob_matches(&pat, "tenant:acme/whatever") && glob_matches(&pat, "tenant:acme/a/b/c") && !glob_matches(&pat, "tenant:other/whatever"));
+        assert!(
+            glob_matches(&pat, "tenant:acme/whatever")
+                && glob_matches(&pat, "tenant:acme/a/b/c")
+                && !glob_matches(&pat, "tenant:other/whatever")
+        );
     }
 
     #[test]
     fn glob_ai_credential_alias_paths_are_separable_per_alias() {
         let prod = compile_glob("vault:red.vault/red.secret.ai.providers.openai.tokens.prod*");
-        assert!(glob_matches(&prod, "vault:red.vault/red.secret.ai.providers.openai.tokens.prod"));
-        assert!(!glob_matches(&prod, "vault:red.vault/red.secret.ai.providers.openai.tokens.default"));
+        assert!(glob_matches(
+            &prod,
+            "vault:red.vault/red.secret.ai.providers.openai.tokens.prod"
+        ));
+        assert!(!glob_matches(
+            &prod,
+            "vault:red.vault/red.secret.ai.providers.openai.tokens.default"
+        ));
     }
 
     #[test]
     fn action_match_exact() {
         let p = compile_action("select");
-        assert!(action_matches(&p, "select") && !action_matches(&p, "selectall") && !action_matches(&p, "insert"));
+        assert!(
+            action_matches(&p, "select")
+                && !action_matches(&p, "selectall")
+                && !action_matches(&p, "insert")
+        );
     }
 
     #[test]
     fn action_match_prefix() {
         let p = compile_action("admin:*");
-        assert!(action_matches(&p, "admin:bootstrap") && action_matches(&p, "admin:reload") && !action_matches(&p, "admin") && !action_matches(&p, "select"));
+        assert!(
+            action_matches(&p, "admin:bootstrap")
+                && action_matches(&p, "admin:reload")
+                && !action_matches(&p, "admin")
+                && !action_matches(&p, "select")
+        );
     }
 
     #[test]
     fn action_match_wildcard() {
         let p = compile_action("*");
-        assert!(action_matches(&p, "select") && action_matches(&p, "admin:bootstrap") && action_matches(&p, "policy:put"));
+        assert!(
+            action_matches(&p, "select")
+                && action_matches(&p, "admin:bootstrap")
+                && action_matches(&p, "policy:put")
+        );
     }
 
     #[test]
     fn condition_expires_at() {
-        let c = Condition { expires_at: Some(2_000), ..empty_cond() };
+        let c = Condition {
+            expires_at: Some(2_000),
+            ..empty_cond()
+        };
         let r = ResourceRef::new("table", "x");
         assert!(condition_holds(Some(&c), &r, &ctx_now(1_000)));
         assert!(!condition_holds(Some(&c), &r, &ctx_now(2_000)));
@@ -1569,7 +1708,10 @@ mod tests {
 
     #[test]
     fn condition_valid_from() {
-        let c = Condition { valid_from: Some(2_000), ..empty_cond() };
+        let c = Condition {
+            valid_from: Some(2_000),
+            ..empty_cond()
+        };
         let r = ResourceRef::new("table", "x");
         assert!(!condition_holds(Some(&c), &r, &ctx_now(1_999)));
         assert!(condition_holds(Some(&c), &r, &ctx_now(2_000)));
@@ -1578,7 +1720,10 @@ mod tests {
 
     #[test]
     fn condition_source_ip_v4() {
-        let c = Condition { source_ip: Some(vec![parse_cidr("10.0.0.0/8").unwrap()]), ..empty_cond() };
+        let c = Condition {
+            source_ip: Some(vec![parse_cidr("10.0.0.0/8").unwrap()]),
+            ..empty_cond()
+        };
         let r = ResourceRef::new("table", "x");
         let mut ctx = ctx_now(1);
         ctx.peer_ip = Some(IpAddr::from_str("10.0.0.1").unwrap());
@@ -1593,7 +1738,10 @@ mod tests {
     fn condition_source_ip_accepts_single_ip() {
         let cidr = parse_cidr("192.168.1.5").unwrap();
         assert_eq!(cidr.prefix_len, 32);
-        let c = Condition { source_ip: Some(vec![cidr]), ..empty_cond() };
+        let c = Condition {
+            source_ip: Some(vec![cidr]),
+            ..empty_cond()
+        };
         let r = ResourceRef::new("table", "public.x");
         let mut ctx = ctx_now(1);
         ctx.peer_ip = Some(IpAddr::from_str("192.168.1.5").unwrap());
@@ -1604,7 +1752,10 @@ mod tests {
 
     #[test]
     fn condition_tenant_match() {
-        let c = Condition { tenant_match: Some(true), ..empty_cond() };
+        let c = Condition {
+            tenant_match: Some(true),
+            ..empty_cond()
+        };
         let r = ResourceRef::new("table", "x").with_tenant("acme");
         let mut ctx = ctx_now(1);
         ctx.current_tenant = Some("acme".into());
@@ -1615,7 +1766,10 @@ mod tests {
 
     #[test]
     fn condition_mfa() {
-        let c = Condition { mfa: Some(true), ..empty_cond() };
+        let c = Condition {
+            mfa: Some(true),
+            ..empty_cond()
+        };
         let r = ResourceRef::new("table", "x");
         let mut ctx = ctx_now(1);
         ctx.mfa_present = true;
@@ -1626,7 +1780,11 @@ mod tests {
 
     #[test]
     fn condition_time_window_normal() {
-        let tw = TimeWindow { from_minute: 9 * 60, to_minute: 17 * 60, tz_offset_secs: 0 };
+        let tw = TimeWindow {
+            from_minute: 9 * 60,
+            to_minute: 17 * 60,
+            tz_offset_secs: 0,
+        };
         for (h, ok) in [(12, true), (9, true), (17, true), (18, false), (6, false)] {
             assert_eq!(time_window_contains(&tw, h * 3_600_000), ok);
         }
@@ -1634,7 +1792,11 @@ mod tests {
 
     #[test]
     fn condition_time_window_wraparound() {
-        let tw = TimeWindow { from_minute: 22 * 60, to_minute: 6 * 60, tz_offset_secs: 0 };
+        let tw = TimeWindow {
+            from_minute: 22 * 60,
+            to_minute: 6 * 60,
+            tz_offset_secs: 0,
+        };
         for (h, ok) in [(23, true), (1, true), (6, true), (12, false), (21, false)] {
             assert_eq!(time_window_contains(&tw, h * 3_600_000), ok);
         }
@@ -1643,36 +1805,85 @@ mod tests {
     #[test]
     fn evaluator_pure_allow() {
         let p = analyst_policy();
-        let d = evaluate(&[&p], "select", &ResourceRef::new("table", "public.orders"), &EvalContext::default());
-        assert_eq!(d, Decision::Allow { matched_policy_id: "analyst".into(), matched_sid: Some("reads".into()) });
+        let d = evaluate(
+            &[&p],
+            "select",
+            &ResourceRef::new("table", "public.orders"),
+            &EvalContext::default(),
+        );
+        assert_eq!(
+            d,
+            Decision::Allow {
+                matched_policy_id: "analyst".into(),
+                matched_sid: Some("reads".into())
+            }
+        );
     }
 
     #[test]
     fn evaluator_deny_overrides_allow() {
         let (allow, deny) = (analyst_policy(), no_deletes_policy());
-        let d = evaluate(&[&allow, &deny], "delete", &ResourceRef::new("table", "public.orders"), &EvalContext::default());
-        assert!(matches!(d, Decision::Deny { ref matched_policy_id, .. } if matched_policy_id == "no-deletes"), "got {d:?}");
+        let d = evaluate(
+            &[&allow, &deny],
+            "delete",
+            &ResourceRef::new("table", "public.orders"),
+            &EvalContext::default(),
+        );
+        assert!(
+            matches!(d, Decision::Deny { ref matched_policy_id, .. } if matched_policy_id == "no-deletes"),
+            "got {d:?}"
+        );
     }
 
     #[test]
     fn evaluator_default_deny() {
         let p = analyst_policy();
-        assert_eq!(evaluate(&[&p], "select", &ResourceRef::new("table", "public.invoices"), &EvalContext::default()), Decision::DefaultDeny);
+        assert_eq!(
+            evaluate(
+                &[&p],
+                "select",
+                &ResourceRef::new("table", "public.invoices"),
+                &EvalContext::default()
+            ),
+            Decision::DefaultDeny
+        );
     }
 
     #[test]
     fn evaluator_admin_gets_default_deny_without_allow_policy() {
         let p = analyst_policy();
-        let ctx = EvalContext { principal_is_admin_role: true, ..Default::default() };
-        assert_eq!(evaluate(&[&p], "delete", &ResourceRef::new("table", "anything"), &ctx), Decision::DefaultDeny);
+        let ctx = EvalContext {
+            principal_is_admin_role: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(
+                &[&p],
+                "delete",
+                &ResourceRef::new("table", "anything"),
+                &ctx
+            ),
+            Decision::DefaultDeny
+        );
     }
 
     #[test]
     fn evaluator_admin_does_not_bypass_explicit_deny() {
         let (allow, deny) = (analyst_policy(), no_deletes_policy());
-        let ctx = EvalContext { principal_is_admin_role: true, ..Default::default() };
-        let d = evaluate(&[&allow, &deny], "delete", &ResourceRef::new("table", "public.orders"), &ctx);
-        assert!(matches!(d, Decision::Deny { ref matched_policy_id, .. } if matched_policy_id == "no-deletes"), "got {d:?}");
+        let ctx = EvalContext {
+            principal_is_admin_role: true,
+            ..Default::default()
+        };
+        let d = evaluate(
+            &[&allow, &deny],
+            "delete",
+            &ResourceRef::new("table", "public.orders"),
+            &ctx,
+        );
+        assert!(
+            matches!(d, Decision::Deny { ref matched_policy_id, .. } if matched_policy_id == "no-deletes"),
+            "got {d:?}"
+        );
     }
 
     #[test]
@@ -1681,28 +1892,62 @@ mod tests {
             r#"{"id":"impl","version":1,"statements":[{"sid":"s","effect":"allow","actions":["select"],"resources":["table:public.x"]}]}"#,
         )
         .unwrap();
-        let ctx = EvalContext { current_tenant: Some("acme".into()), ..Default::default() };
-        assert!(matches!(evaluate(&[&p], "select", &ResourceRef::new("table", "public.x").with_tenant("acme"), &ctx), Decision::Allow { .. }));
-        assert_eq!(evaluate(&[&p], "select", &ResourceRef::new("table", "public.x").with_tenant("globex"), &ctx), Decision::DefaultDeny);
+        let ctx = EvalContext {
+            current_tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate(
+                &[&p],
+                "select",
+                &ResourceRef::new("table", "public.x").with_tenant("acme"),
+                &ctx
+            ),
+            Decision::Allow { .. }
+        ));
+        assert_eq!(
+            evaluate(
+                &[&p],
+                "select",
+                &ResourceRef::new("table", "public.x").with_tenant("globex"),
+                &ctx
+            ),
+            Decision::DefaultDeny
+        );
     }
 
     #[test]
     fn simulator_produces_trail() {
         let (allow, deny) = (analyst_policy(), no_deletes_policy());
-        let out = simulate(&[&allow, &deny], "delete", &ResourceRef::new("table", "public.orders"), &EvalContext::default());
-        assert!(out.trail.len() >= 2 && matches!(out.decision, Decision::Deny { .. }) && out.reason.contains("deny"));
+        let out = simulate(
+            &[&allow, &deny],
+            "delete",
+            &ResourceRef::new("table", "public.orders"),
+            &EvalContext::default(),
+        );
+        assert!(
+            out.trail.len() >= 2
+                && matches!(out.decision, Decision::Deny { .. })
+                && out.reason.contains("deny")
+        );
     }
 
     #[test]
     fn rfc3339_parses_to_ms() {
         assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z").unwrap(), 0);
         assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01.500Z").unwrap(), 1_500);
-        assert_eq!(parse_rfc3339_ms("2024-01-01T00:00:00+00:00").unwrap(), 19_723u128 * 86_400_000);
+        assert_eq!(
+            parse_rfc3339_ms("2024-01-01T00:00:00+00:00").unwrap(),
+            19_723u128 * 86_400_000
+        );
     }
 
     #[test]
     fn rfc3339_handles_negative_offset() {
-        assert_eq!(parse_rfc3339_ms("2024-01-01T01:00:00+01:00").unwrap(), parse_rfc3339_ms("2024-01-01T00:00:00Z").unwrap());
+        assert_eq!(
+            parse_rfc3339_ms("2024-01-01T01:00:00+01:00").unwrap(),
+            parse_rfc3339_ms("2024-01-01T00:00:00Z").unwrap()
+        );
     }
 
     #[test]

@@ -82,10 +82,7 @@ pub enum ZoneMigrationError {
                  conversion is available",
         path.display()
     )]
-    PrePhase3Unsupported {
-        path: PathBuf,
-        version: u32,
-    },
+    PrePhase3Unsupported { path: PathBuf, version: u32 },
     /// A legacy DWB sidecar needs recovery before the layout can be changed.
     #[error(
         "{} is a legacy double-write sidecar; this migration tool cannot verify or \

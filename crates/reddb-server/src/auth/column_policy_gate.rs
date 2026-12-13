@@ -12,7 +12,6 @@
 //!   table-only policies keep working until callers opt into precise
 //!   projection checks.
 
-
 use super::policies::{self as iam_policies, Decision, EvalContext, Policy, ResourceRef};
 
 /// One resolved table column requested by a query path.
@@ -268,7 +267,10 @@ mod tests {
                         g if g.contains('*') => ResourcePattern::Glob(g.to_string()),
                         exact => {
                             let (kind, name) = exact.split_once(':').unwrap();
-                            ResourcePattern::Exact { kind: kind.into(), name: name.into() }
+                            ResourcePattern::Exact {
+                                kind: kind.into(),
+                                name: name.into(),
+                            }
                         }
                     })
                     .collect(),
@@ -283,28 +285,50 @@ mod tests {
     #[test]
     fn default_column_decision_inherits_table_allow() {
         let allow_table = policy("allow_table", Effect::Allow, &["select"], &["table:users"]);
-        let outcome = ColumnPolicyGate::new(&[&allow_table])
-            .evaluate(&ColumnAccessRequest::select("users", ["id", "name"]), &EvalContext::default());
+        let outcome = ColumnPolicyGate::new(&[&allow_table]).evaluate(
+            &ColumnAccessRequest::select("users", ["id", "name"]),
+            &EvalContext::default(),
+        );
         assert!(outcome.allowed());
-        assert_eq!(outcome.columns[0].effective, ColumnDecisionEffect::InheritedTableAllow);
+        assert_eq!(
+            outcome.columns[0].effective,
+            ColumnDecisionEffect::InheritedTableAllow
+        );
     }
 
     #[test]
     fn explicit_column_deny_overrides_table_allow() {
         let allow_table = policy("allow_table", Effect::Allow, &["select"], &["table:users"]);
-        let deny_email = policy("deny_email", Effect::Deny, &["select"], &["column:users.email"]);
-        let outcome = ColumnPolicyGate::new(&[&allow_table, &deny_email])
-            .evaluate(&ColumnAccessRequest::select("users", ["id", "email"]), &EvalContext::default());
+        let deny_email = policy(
+            "deny_email",
+            Effect::Deny,
+            &["select"],
+            &["column:users.email"],
+        );
+        let outcome = ColumnPolicyGate::new(&[&allow_table, &deny_email]).evaluate(
+            &ColumnAccessRequest::select("users", ["id", "email"]),
+            &EvalContext::default(),
+        );
         assert!(!outcome.allowed());
         let denied = outcome.first_denied_column().unwrap();
-        assert_eq!((denied.column.as_str(), denied.effective), ("email", ColumnDecisionEffect::Denied));
+        assert_eq!(
+            (denied.column.as_str(), denied.effective),
+            ("email", ColumnDecisionEffect::Denied)
+        );
     }
 
     #[test]
     fn column_allow_does_not_bypass_missing_table_allow() {
-        let allow_column = policy("allow_email", Effect::Allow, &["select"], &["column:users.email"]);
-        let outcome = ColumnPolicyGate::new(&[&allow_column])
-            .evaluate(&ColumnAccessRequest::select("users", ["email"]), &EvalContext::default());
+        let allow_column = policy(
+            "allow_email",
+            Effect::Allow,
+            &["select"],
+            &["column:users.email"],
+        );
+        let outcome = ColumnPolicyGate::new(&[&allow_column]).evaluate(
+            &ColumnAccessRequest::select("users", ["email"]),
+            &EvalContext::default(),
+        );
         assert!(!outcome.allowed());
         assert!(matches!(outcome.table_decision, Decision::DefaultDeny));
         assert_eq!(outcome.columns[0].effective, ColumnDecisionEffect::Allowed);
@@ -312,9 +336,22 @@ mod tests {
 
     #[test]
     fn tenant_context_uses_existing_policy_resource_matching() {
-        let allow_table = policy("allow_tenant_table", Effect::Allow, &["select"], &["table:orders"]);
-        let deny_email = policy("deny_tenant_email", Effect::Deny, &["select"], &["column:orders.email"]);
-        let ctx = EvalContext { current_tenant: Some("acme".into()), ..EvalContext::default() };
+        let allow_table = policy(
+            "allow_tenant_table",
+            Effect::Allow,
+            &["select"],
+            &["table:orders"],
+        );
+        let deny_email = policy(
+            "deny_tenant_email",
+            Effect::Deny,
+            &["select"],
+            &["column:orders.email"],
+        );
+        let ctx = EvalContext {
+            current_tenant: Some("acme".into()),
+            ..EvalContext::default()
+        };
         let outcome = ColumnPolicyGate::new(&[&allow_table, &deny_email])
             .evaluate(&ColumnAccessRequest::select("orders", ["email"]), &ctx);
         assert!(!outcome.allowed());

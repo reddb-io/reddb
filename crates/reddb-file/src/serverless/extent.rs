@@ -25,7 +25,9 @@ impl ServerlessExtentRef {
     ) -> RdbFileResult<Self> {
         let (range_start, range_end) = (range_start.into(), range_end.into());
         if !range_end.is_empty() && range_start >= range_end {
-            return Err(invalid("serverless extent range_start must be before range_end"));
+            return Err(invalid(
+                "serverless extent range_start must be before range_end",
+            ));
         }
         Ok(Self {
             collection: collection.into(),
@@ -61,19 +63,35 @@ pub struct ServerlessExtentIndex {
 
 impl ServerlessExtentIndex {
     pub fn new(generation: u64) -> Self {
-        Self { generation, extents: Vec::new() }
+        Self {
+            generation,
+            extents: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, extent: ServerlessExtentRef) {
         self.extents.push(extent);
         self.extents.sort_by(|l, r| {
-            (l.collection.as_str(), l.range_start.as_slice(), l.relative_path.to_string_lossy(), l.offset)
-                .cmp(&(r.collection.as_str(), r.range_start.as_slice(), r.relative_path.to_string_lossy(), r.offset))
+            (
+                l.collection.as_str(),
+                l.range_start.as_slice(),
+                l.relative_path.to_string_lossy(),
+                l.offset,
+            )
+                .cmp(&(
+                    r.collection.as_str(),
+                    r.range_start.as_slice(),
+                    r.relative_path.to_string_lossy(),
+                    r.offset,
+                ))
         });
     }
 
     pub fn extents_for_key(&self, collection: &str, key: &[u8]) -> Vec<&ServerlessExtentRef> {
-        self.extents.iter().filter(|e| e.contains_key(collection, key)).collect()
+        self.extents
+            .iter()
+            .filter(|e| e.contains_key(collection, key))
+            .collect()
     }
 
     pub fn extents_for_range(
@@ -83,13 +101,24 @@ impl ServerlessExtentIndex {
         range_end: &[u8],
     ) -> RdbFileResult<Vec<&ServerlessExtentRef>> {
         if !range_end.is_empty() && range_start >= range_end {
-            return Err(invalid("serverless hydration range_start must be before range_end"));
+            return Err(invalid(
+                "serverless hydration range_start must be before range_end",
+            ));
         }
-        Ok(self.extents.iter().filter(|e| e.overlaps_range(collection, range_start, range_end)).collect())
+        Ok(self
+            .extents
+            .iter()
+            .filter(|e| e.overlaps_range(collection, range_start, range_end))
+            .collect())
     }
 
     pub fn hot_prefetch_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = self.extents.iter().filter(|e| e.hot).map(|e| e.relative_path.clone()).collect();
+        let mut paths: Vec<_> = self
+            .extents
+            .iter()
+            .filter(|e| e.hot)
+            .map(|e| e.relative_path.clone())
+            .collect();
         paths.sort();
         paths.dedup();
         paths
@@ -98,7 +127,11 @@ impl ServerlessExtentIndex {
     pub fn hydration_plan_for_key(&self, collection: &str, key: &[u8]) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
-            requests: self.extents_for_key(collection, key).into_iter().map(ServerlessHydrationRequest::from_extent).collect(),
+            requests: self
+                .extents_for_key(collection, key)
+                .into_iter()
+                .map(ServerlessHydrationRequest::from_extent)
+                .collect(),
         }
     }
 
@@ -110,7 +143,8 @@ impl ServerlessExtentIndex {
     ) -> RdbFileResult<ServerlessHydrationPlan> {
         Ok(ServerlessHydrationPlan {
             generation: self.generation,
-            requests: self.extents_for_range(collection, range_start, range_end)?
+            requests: self
+                .extents_for_range(collection, range_start, range_end)?
                 .into_iter()
                 .map(ServerlessHydrationRequest::from_extent)
                 .collect(),
@@ -120,7 +154,12 @@ impl ServerlessExtentIndex {
     pub fn hot_hydration_plan(&self) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
-            requests: self.extents.iter().filter(|e| e.hot).map(ServerlessHydrationRequest::from_extent).collect(),
+            requests: self
+                .extents
+                .iter()
+                .filter(|e| e.hot)
+                .map(ServerlessHydrationRequest::from_extent)
+                .collect(),
         }
     }
 
@@ -143,7 +182,11 @@ impl ServerlessExtentIndex {
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let mut cursor = decode_frame_header(bytes, SERVERLESS_EXTENT_INDEX_MAGIC, "serverless extent index")?;
+        let mut cursor = decode_frame_header(
+            bytes,
+            SERVERLESS_EXTENT_INDEX_MAGIC,
+            "serverless extent index",
+        )?;
         let generation = take_u64(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
         let mut index = Self::new(generation);
@@ -182,7 +225,9 @@ pub(super) fn decode_extent_ref(
     let content_hash = take_content_hash(bytes, cursor)?;
     let hot = take_u8(bytes, cursor)? != 0;
     if !range_end.is_empty() && range_start >= range_end {
-        return Err(invalid(format!("{label} range_start must be before range_end")));
+        return Err(invalid(format!(
+            "{label} range_start must be before range_end"
+        )));
     }
     Ok(ServerlessExtentRef {
         collection,

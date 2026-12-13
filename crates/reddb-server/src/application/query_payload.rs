@@ -154,8 +154,12 @@ pub(crate) fn normalize_search_selection(
     capability_values: &[String],
 ) -> RedDBResult<(Option<Vec<String>>, Option<Vec<String>>)> {
     collect_search_filters(
-        entity_type_values.iter().flat_map(|raw| split_filter_values(raw)),
-        capability_values.iter().flat_map(|raw| split_filter_values(raw)),
+        entity_type_values
+            .iter()
+            .flat_map(|raw| split_filter_values(raw)),
+        capability_values
+            .iter()
+            .flat_map(|raw| split_filter_values(raw)),
     )
 }
 
@@ -440,7 +444,10 @@ fn json_graph_pattern(payload: &JsonValue) -> RedDBResult<Option<RuntimeGraphPat
     };
 
     Ok(Some(RuntimeGraphPattern {
-        node_label: graph.get("label").and_then(JsonValue::as_str).map(str::to_string),
+        node_label: graph
+            .get("label")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string),
         node_type: graph
             .get("node_type")
             .and_then(JsonValue::as_str)
@@ -462,7 +469,10 @@ fn json_graph_pattern(payload: &JsonValue) -> RedDBResult<Option<RuntimeGraphPat
 fn json_weights(payload: &JsonValue) -> Option<RuntimeQueryWeights> {
     let weights = payload.get("weights")?.as_object()?;
     let weight = |key: &str, default: f64| {
-        weights.get(key).and_then(JsonValue::as_f64).unwrap_or(default) as f32
+        weights
+            .get(key)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(default) as f32
     };
     Some(RuntimeQueryWeights {
         vector: weight("vector", 0.5),
@@ -484,11 +494,15 @@ fn json_filters(payload: &JsonValue) -> RedDBResult<Vec<RuntimeFilter>> {
     let mut filters = Vec::with_capacity(values.len());
     for value in values {
         let Some(object) = value.as_object() else {
-            return Err(RedDBError::Query("every filter must be an object".to_string()));
+            return Err(RedDBError::Query(
+                "every filter must be an object".to_string(),
+            ));
         };
         let req_str = |k: &str| {
             object.get(k).and_then(JsonValue::as_str).ok_or_else(|| {
-                RedDBError::Query(format!("every filter must contain a string field named '{k}'"))
+                RedDBError::Query(format!(
+                    "every filter must contain a string field named '{k}'"
+                ))
             })
         };
         filters.push(RuntimeFilter {

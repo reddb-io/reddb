@@ -303,7 +303,10 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
                 ("role".to_string(), Value::text(m.role.as_str())),
                 ("region".to_string(), Value::text(m.region.clone())),
                 ("healthy".to_string(), Value::Boolean(m.healthy)),
-                ("lsn".to_string(), Value::UnsignedInteger(m.last_applied_lsn)),
+                (
+                    "lsn".to_string(),
+                    Value::UnsignedInteger(m.last_applied_lsn),
+                ),
             ]);
             UnifiedEntity::graph_node(EntityId::new(0), m.addr.clone(), m.role.as_str(), props)
         })
@@ -688,8 +691,14 @@ fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerpri
     let store = rt.db().store();
     clear_collection(store.as_ref(), META);
     let named = HashMap::from([
-        ("graph_version".to_string(), Value::UnsignedInteger(graph_version)),
-        ("computed_at".to_string(), Value::UnsignedInteger(computed_at)),
+        (
+            "graph_version".to_string(),
+            Value::UnsignedInteger(graph_version),
+        ),
+        (
+            "computed_at".to_string(),
+            Value::UnsignedInteger(computed_at),
+        ),
         ("fingerprint".to_string(), Value::text(fingerprint)),
     ]);
     let entity = UnifiedEntity::new(

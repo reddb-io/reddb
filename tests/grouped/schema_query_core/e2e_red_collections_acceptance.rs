@@ -370,7 +370,10 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
     let available = body["storage"]["volume_available_bytes"]
         .as_u64()
         .expect("local volume available space");
-    assert!(total > 0 && available <= total, "invalid disk sample: {body}");
+    assert!(
+        total > 0 && available <= total,
+        "invalid disk sample: {body}"
+    );
     assert!(
         collection_bytes > 0,
         "persistent collection should report measured bytes"

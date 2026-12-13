@@ -304,15 +304,38 @@ mod tests {
             );
             assert_eq!(
                 authorize_vault_bootstrap(profile, false, AuthBootstrapInput::Env, false).unwrap(),
-                VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: true }
+                VaultBootstrapPlan::OpenClusterGlobalStore {
+                    consume_secret_inputs: true
+                }
             );
         }
 
         // Dev bypass (`--no-auth`) works on both cluster & non-cluster when not completed,
         // but completion marker wins over dev bypass.
-        assert_eq!(authorize(DeployProfile::Cluster, true, AuthBootstrapInput::None, false).unwrap(), BootstrapDisposition::SkipDevBypass);
-        assert_eq!(authorize(DeployProfile::Embedded, true, AuthBootstrapInput::Env, false).unwrap(), BootstrapDisposition::SkipDevBypass);
-        assert_eq!(authorize(DeployProfile::Cluster, true, AuthBootstrapInput::None, true).unwrap(), BootstrapDisposition::AlreadyComplete);
+        assert_eq!(
+            authorize(
+                DeployProfile::Cluster,
+                true,
+                AuthBootstrapInput::None,
+                false
+            )
+            .unwrap(),
+            BootstrapDisposition::SkipDevBypass
+        );
+        assert_eq!(
+            authorize(
+                DeployProfile::Embedded,
+                true,
+                AuthBootstrapInput::Env,
+                false
+            )
+            .unwrap(),
+            BootstrapDisposition::SkipDevBypass
+        );
+        assert_eq!(
+            authorize(DeployProfile::Cluster, true, AuthBootstrapInput::None, true).unwrap(),
+            BootstrapDisposition::AlreadyComplete
+        );
 
         // Cluster without proof fails closed on every input (both auth & vault),
         // while completion marker short-circuits idempotently for every input.
@@ -322,19 +345,47 @@ mod tests {
             (AuthBootstrapInput::None, "no concrete authority owner"),
         ] {
             let err = authorize(DeployProfile::Cluster, false, input, false).unwrap_err();
-            assert!(err.contains("no concrete authority owner") && err.contains(needle), "got: {err}");
-            let verr = authorize_vault_bootstrap(DeployProfile::Cluster, false, input, false).unwrap_err();
+            assert!(
+                err.contains("no concrete authority owner") && err.contains(needle),
+                "got: {err}"
+            );
+            let verr =
+                authorize_vault_bootstrap(DeployProfile::Cluster, false, input, false).unwrap_err();
             assert!(verr.contains("no concrete authority owner"), "got: {verr}");
-            assert_eq!(authorize(DeployProfile::Cluster, false, input, true).unwrap(), BootstrapDisposition::AlreadyComplete);
+            assert_eq!(
+                authorize(DeployProfile::Cluster, false, input, true).unwrap(),
+                BootstrapDisposition::AlreadyComplete
+            );
         }
 
         // Plan mapping table + completed cluster restart unseal-only plan.
-        assert_eq!(plan_vault_bootstrap(BootstrapDisposition::ProceedLocal), VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: true });
-        assert_eq!(plan_vault_bootstrap(BootstrapDisposition::AlreadyComplete), VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: false });
-        assert_eq!(plan_vault_bootstrap(BootstrapDisposition::SkipDevBypass), VaultBootstrapPlan::SkipNoVault);
         assert_eq!(
-            authorize_vault_bootstrap(DeployProfile::Cluster, false, AuthBootstrapInput::Manifest, true).unwrap(),
-            VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: false }
+            plan_vault_bootstrap(BootstrapDisposition::ProceedLocal),
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: true
+            }
+        );
+        assert_eq!(
+            plan_vault_bootstrap(BootstrapDisposition::AlreadyComplete),
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: false
+            }
+        );
+        assert_eq!(
+            plan_vault_bootstrap(BootstrapDisposition::SkipDevBypass),
+            VaultBootstrapPlan::SkipNoVault
+        );
+        assert_eq!(
+            authorize_vault_bootstrap(
+                DeployProfile::Cluster,
+                false,
+                AuthBootstrapInput::Manifest,
+                true
+            )
+            .unwrap(),
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: false
+            }
         );
     }
 
@@ -348,17 +399,45 @@ mod tests {
             lease_valid: true,
         };
         assert_eq!(
-            authorize_with_owner_proof(DeployProfile::Cluster, false, AuthBootstrapInput::Env, false, Some(&valid)).unwrap(),
+            authorize_with_owner_proof(
+                DeployProfile::Cluster,
+                false,
+                AuthBootstrapInput::Env,
+                false,
+                Some(&valid)
+            )
+            .unwrap(),
             BootstrapDisposition::ProceedLocal
         );
         assert_eq!(
-            authorize_vault_bootstrap_with_owner_proof(DeployProfile::Cluster, false, AuthBootstrapInput::Env, false, Some(&valid)).unwrap(),
-            VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: true }
+            authorize_vault_bootstrap_with_owner_proof(
+                DeployProfile::Cluster,
+                false,
+                AuthBootstrapInput::Env,
+                false,
+                Some(&valid)
+            )
+            .unwrap(),
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: true
+            }
         );
 
         for (term, ownership_epoch, lease_valid) in [(2, 1, false), (0, 1, true), (2, 0, true)] {
-            let bad = SystemRangeOwnerProof { owner_id: owner_id.clone(), term, ownership_epoch, lease_valid };
-            let err = authorize_with_owner_proof(DeployProfile::Cluster, false, AuthBootstrapInput::Env, false, Some(&bad)).unwrap_err();
+            let bad = SystemRangeOwnerProof {
+                owner_id: owner_id.clone(),
+                term,
+                ownership_epoch,
+                lease_valid,
+            };
+            let err = authorize_with_owner_proof(
+                DeployProfile::Cluster,
+                false,
+                AuthBootstrapInput::Env,
+                false,
+                Some(&bad),
+            )
+            .unwrap_err();
             assert!(err.contains("not authoritative"), "got: {err}");
         }
     }
@@ -370,11 +449,23 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-        let plan = authorize_vault_bootstrap(DeployProfile::PrimaryReplica, false, AuthBootstrapInput::Env, false).unwrap();
-        assert_eq!(plan, VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: true });
+        let plan = authorize_vault_bootstrap(
+            DeployProfile::PrimaryReplica,
+            false,
+            AuthBootstrapInput::Env,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: true
+            }
+        );
 
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_dir = std::env::temp_dir().join(format!("reddb_cluster_vault_{}_{id}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("reddb_cluster_vault_{}_{id}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let pager = Pager::open(&tmp_dir.join("cluster.rdb"), PagerConfig::default()).unwrap();
 
@@ -396,7 +487,9 @@ mod tests {
         // Owner cert unseals the real store on restart; a scratch cert cannot.
         assert_eq!(
             plan_vault_bootstrap(BootstrapDisposition::AlreadyComplete),
-            VaultBootstrapPlan::OpenClusterGlobalStore { consume_secret_inputs: false }
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: false
+            }
         );
         let reopened = Vault::with_certificate(&pager, &owner.certificate_hex()).unwrap();
         let loaded = reopened.load(&pager).unwrap().unwrap();

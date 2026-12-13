@@ -118,8 +118,13 @@ pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileRes
         }
         read += count;
     }
-    for (copy, slot) in prefix[..read].chunks(crate::PAGED_SUPERBLOCK_SLOT_SIZE).enumerate() {
-        if crate::database_header_magic_matches(slot) || crate::paged_superblock_slot_generation(slot, copy).is_some() {
+    for (copy, slot) in prefix[..read]
+        .chunks(crate::PAGED_SUPERBLOCK_SLOT_SIZE)
+        .enumerate()
+    {
+        if crate::database_header_magic_matches(slot)
+            || crate::paged_superblock_slot_generation(slot, copy).is_some()
+        {
             return Err(paged_unsupported(operation));
         }
     }
@@ -130,9 +135,16 @@ pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileRes
     if file.metadata()?.len() >= catalog_offset + catalog.len() as u64 {
         file.seek(SeekFrom::Start(catalog_offset))?;
         file.read_exact(&mut catalog)?;
-        let header = crate::decode_paged_page_header(catalog[..crate::PAGED_PAGE_HEADER_SIZE].try_into().expect("fixed page header"));
+        let header = crate::decode_paged_page_header(
+            catalog[..crate::PAGED_PAGE_HEADER_SIZE]
+                .try_into()
+                .expect("fixed page header"),
+        );
         let magic = &catalog[crate::PAGED_PAGE_HEADER_SIZE..];
-        if header.page_type == 6 && header.page_id == 1 && (magic == crate::METADATA_MAGIC || magic == crate::METADATA_OVERFLOW_MAGIC) {
+        if header.page_type == 6
+            && header.page_id == 1
+            && (magic == crate::METADATA_MAGIC || magic == crate::METADATA_OVERFLOW_MAGIC)
+        {
             return Err(paged_unsupported(operation));
         }
     }
@@ -160,14 +172,25 @@ fn load_superblock(file: &mut File, copy_index: u8) -> RdbFileResult<Option<Pars
     Ok(parse_superblock(copy_index, &bytes))
 }
 
-fn verify_superblock(file: &mut File, copy_index: u8, report: &mut StorageScrubReport, superblocks: &mut Vec<ParsedSuperblock>) -> RdbFileResult<()> {
+fn verify_superblock(
+    file: &mut File,
+    copy_index: u8,
+    report: &mut StorageScrubReport,
+    superblocks: &mut Vec<ParsedSuperblock>,
+) -> RdbFileResult<()> {
     let bytes = read_superblock_slot(file, copy_index)?;
     report.bytes_read += bytes.len() as u64;
     report.objects_verified += 1;
     let stored = checksum_trailer(&bytes)?;
     let actual = crc32fast::hash(&bytes[..bytes.len() - CHECKSUM_LEN]);
     if stored != actual {
-        report.findings.push(finding("superblock", format!("superblock:{copy_index}"), Some(hex32(stored)), Some(hex32(actual)), "bit-rot-evidence"));
+        report.findings.push(finding(
+            "superblock",
+            format!("superblock:{copy_index}"),
+            Some(hex32(stored)),
+            Some(hex32(actual)),
+            "bit-rot-evidence",
+        ));
         return Ok(());
     }
     if let Some(parsed) = parse_superblock(copy_index, &bytes) {
@@ -177,14 +200,33 @@ fn verify_superblock(file: &mut File, copy_index: u8, report: &mut StorageScrubR
     Ok(())
 }
 
-fn verify_manifest(file: &mut File, report: &mut StorageScrubReport, superblocks: &[ParsedSuperblock], file_len: u64) -> RdbFileResult<()> {
+fn verify_manifest(
+    file: &mut File,
+    report: &mut StorageScrubReport,
+    superblocks: &[ParsedSuperblock],
+    file_len: u64,
+) -> RdbFileResult<()> {
     report.objects_verified += 1;
     let Some(sb) = newest_superblock(superblocks) else {
-        report.findings.push(finding("manifest", "manifest", None, None, "missing-checksum-authority"));
+        report.findings.push(finding(
+            "manifest",
+            "manifest",
+            None,
+            None,
+            "missing-checksum-authority",
+        ));
         return Ok(());
     };
-    if sb.manifest_len < CHECKSUM_LEN as u64 || sb.manifest_offset.saturating_add(sb.manifest_len) > file_len {
-        report.findings.push(finding("manifest", "manifest", Some(hex32(sb.manifest_checksum)), None, "torn-write-evidence"));
+    if sb.manifest_len < CHECKSUM_LEN as u64
+        || sb.manifest_offset.saturating_add(sb.manifest_len) > file_len
+    {
+        report.findings.push(finding(
+            "manifest",
+            "manifest",
+            Some(hex32(sb.manifest_checksum)),
+            None,
+            "torn-write-evidence",
+        ));
         return Ok(());
     }
     let mut bytes = vec![0u8; sb.manifest_len as usize];
@@ -193,17 +235,34 @@ fn verify_manifest(file: &mut File, report: &mut StorageScrubReport, superblocks
     report.bytes_read += bytes.len() as u64;
     let actual = crc32fast::hash(&bytes[..bytes.len() - CHECKSUM_LEN]);
     if actual != sb.manifest_checksum {
-        report.findings.push(finding("manifest", "manifest", Some(hex32(sb.manifest_checksum)), Some(hex32(actual)), "bit-rot-evidence"));
+        report.findings.push(finding(
+            "manifest",
+            "manifest",
+            Some(hex32(sb.manifest_checksum)),
+            Some(hex32(actual)),
+            "bit-rot-evidence",
+        ));
         return Ok(());
     }
     report.verified.manifest += 1;
     Ok(())
 }
 
-fn verify_snapshot(file: &mut File, report: &mut StorageScrubReport, superblocks: &[ParsedSuperblock], file_len: u64) -> RdbFileResult<()> {
+fn verify_snapshot(
+    file: &mut File,
+    report: &mut StorageScrubReport,
+    superblocks: &[ParsedSuperblock],
+    file_len: u64,
+) -> RdbFileResult<()> {
     report.objects_verified += 1;
     let Some(sb) = newest_superblock(superblocks) else {
-        report.findings.push(finding("page", "snapshot", None, None, "missing-checksum-authority"));
+        report.findings.push(finding(
+            "page",
+            "snapshot",
+            None,
+            None,
+            "missing-checksum-authority",
+        ));
         return Ok(());
     };
     if sb.snapshot_bytes == 0 {
@@ -211,7 +270,13 @@ fn verify_snapshot(file: &mut File, report: &mut StorageScrubReport, superblocks
         return Ok(());
     }
     if sb.snapshot_offset.saturating_add(sb.snapshot_bytes) > file_len {
-        report.findings.push(finding("page", "snapshot", Some(hex32(sb.snapshot_checksum)), None, "torn-write-evidence"));
+        report.findings.push(finding(
+            "page",
+            "snapshot",
+            Some(hex32(sb.snapshot_checksum)),
+            None,
+            "torn-write-evidence",
+        ));
         return Ok(());
     }
     let mut bytes = vec![0u8; sb.snapshot_bytes as usize];
@@ -220,21 +285,44 @@ fn verify_snapshot(file: &mut File, report: &mut StorageScrubReport, superblocks
     report.bytes_read += bytes.len() as u64;
     let actual = crc32fast::hash(&bytes);
     if actual != sb.snapshot_checksum {
-        report.findings.push(finding("page", "snapshot", Some(hex32(sb.snapshot_checksum)), Some(hex32(actual)), "bit-rot-evidence"));
+        report.findings.push(finding(
+            "page",
+            "snapshot",
+            Some(hex32(sb.snapshot_checksum)),
+            Some(hex32(actual)),
+            "bit-rot-evidence",
+        ));
         return Ok(());
     }
     report.verified.page += 1;
     Ok(())
 }
 
-fn verify_wal_boundary(_file: &mut File, report: &mut StorageScrubReport, superblocks: &[ParsedSuperblock], file_len: u64) -> RdbFileResult<()> {
+fn verify_wal_boundary(
+    _file: &mut File,
+    report: &mut StorageScrubReport,
+    superblocks: &[ParsedSuperblock],
+    file_len: u64,
+) -> RdbFileResult<()> {
     report.objects_verified += 1;
     let Some(sb) = newest_superblock(superblocks) else {
-        report.findings.push(finding("wal", "embedded-wal", None, None, "missing-checksum-authority"));
+        report.findings.push(finding(
+            "wal",
+            "embedded-wal",
+            None,
+            None,
+            "missing-checksum-authority",
+        ));
         return Ok(());
     };
     if sb.wal_recovery_boundary > file_len {
-        report.findings.push(finding("wal", "embedded-wal", None, None, "torn-write-evidence"));
+        report.findings.push(finding(
+            "wal",
+            "embedded-wal",
+            None,
+            None,
+            "torn-write-evidence",
+        ));
         return Ok(());
     }
     report.verified.wal += 1;
@@ -242,7 +330,10 @@ fn verify_wal_boundary(_file: &mut File, report: &mut StorageScrubReport, superb
 }
 
 fn parse_superblock(copy_index: u8, bytes: &[u8]) -> Option<ParsedSuperblock> {
-    if bytes.len() != EMBEDDED_RDB_SUPERBLOCK_SIZE as usize || &bytes[..8] != SUPERBLOCK_MAGIC || bytes[12] != copy_index {
+    if bytes.len() != EMBEDDED_RDB_SUPERBLOCK_SIZE as usize
+        || &bytes[..8] != SUPERBLOCK_MAGIC
+        || bytes[12] != copy_index
+    {
         return None;
     }
     Some(ParsedSuperblock {
@@ -262,7 +353,13 @@ fn newest_superblock(superblocks: &[ParsedSuperblock]) -> Option<ParsedSuperbloc
     superblocks.iter().max_by_key(|sb| sb.generation).copied()
 }
 
-fn finding(zone_kind: &str, physical_identity: impl Into<String>, expected_checksum: Option<String>, actual_checksum: Option<String>, fault_class: &str) -> StorageScrubFinding {
+fn finding(
+    zone_kind: &str,
+    physical_identity: impl Into<String>,
+    expected_checksum: Option<String>,
+    actual_checksum: Option<String>,
+    fault_class: &str,
+) -> StorageScrubFinding {
     StorageScrubFinding {
         zone_kind: zone_kind.to_string(),
         physical_identity: physical_identity.into(),
@@ -275,17 +372,25 @@ fn finding(zone_kind: &str, physical_identity: impl Into<String>, expected_check
 
 fn checksum_trailer(bytes: &[u8]) -> RdbFileResult<u32> {
     if bytes.len() < CHECKSUM_LEN {
-        return Err(RdbFileError::InvalidOperation("checksum trailer requires at least four bytes".into()));
+        return Err(RdbFileError::InvalidOperation(
+            "checksum trailer requires at least four bytes".into(),
+        ));
     }
-    Ok(u32::from_le_bytes(bytes[bytes.len() - CHECKSUM_LEN..].try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        bytes[bytes.len() - CHECKSUM_LEN..].try_into().unwrap(),
+    ))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset + 8)?.try_into().ok()?,
+    ))
 }
 
 fn hex32(value: u32) -> String {

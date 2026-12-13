@@ -280,7 +280,11 @@ mod tests {
     #[test]
     fn fault_injection_is_seed_reproducible() {
         let trace_a = delivery_trace(0xD57, 0);
-        assert_eq!(trace_a, delivery_trace(0xD57, 0), "same seed reproduces trace");
+        assert_eq!(
+            trace_a,
+            delivery_trace(0xD57, 0),
+            "same seed reproduces trace"
+        );
         assert_ne!(trace_a, delivery_trace(0xD58, 0), "different seed diverges");
 
         let mut partitioned = InProcessReplicationNetwork::new(1, NetworkFaults::reliable());
@@ -290,7 +294,10 @@ mod tests {
             SendOutcome::Dropped(DropReason::Partition)
         );
         let mut lossy = InProcessReplicationNetwork::new(1, NetworkFaults::lossy(1_000_000));
-        assert_eq!(lossy.send("a", "b", 1u64), SendOutcome::Dropped(DropReason::Loss));
+        assert_eq!(
+            lossy.send("a", "b", 1u64),
+            SendOutcome::Dropped(DropReason::Loss)
+        );
     }
 
     fn delivery_trace(seed: u64, loss_per_million: u32) -> Vec<(u64, u64)> {
@@ -350,7 +357,10 @@ mod tests {
                 run_candidate_election(&mut network, &members, &stores, id, 4, 120, 100)
             {
                 let previous = leaders.insert(term, id.to_string());
-                assert_eq!(previous, None, "two leaders in term {term}: {previous:?} vs {id}");
+                assert_eq!(
+                    previous, None,
+                    "two leaders in term {term}: {previous:?} vs {id}"
+                );
             }
         }
         assert_eq!(leaders.get(&5), Some(&"a".to_string()));
@@ -380,7 +390,10 @@ mod tests {
                     lsn,
                     committed_watermark,
                 ) {
-                    assert!(leaders_by_term.insert(term), "split-brain term {term} seed {seed}");
+                    assert!(
+                        leaders_by_term.insert(term),
+                        "split-brain term {term} seed {seed}"
+                    );
                     assert!(lsn >= committed_watermark, "leader {id} below watermark");
                     assert!(committed_writes.iter().all(|w| *w <= lsn));
                 }
@@ -429,7 +442,13 @@ mod tests {
     #[test]
     fn partition_clock_skew_lease_expiry_preserves_ownership_and_sync_acks() {
         let report = run_partition_clock_skew_lease_expiry_scenario(0x1846);
-        assert_eq!((report.promoted_owner.as_str(), report.self_fenced_owner.as_str()), ("replica-a", "old-primary"));
+        assert_eq!(
+            (
+                report.promoted_owner.as_str(),
+                report.self_fenced_owner.as_str()
+            ),
+            ("replica-a", "old-primary")
+        );
         assert!(report.old_owner_late_write_refused);
         assert!(report.local_policy_losses > 0);
         assert_eq!(report.sync_ack_loss_count, 0);
@@ -464,7 +483,10 @@ mod tests {
         for seed in 1..=128 {
             let report = run_partition_clock_skew_lease_expiry_scenario(seed);
             assert_eq!(report.sync_ack_loss_count, 0, "seed {seed}: sync ack lost");
-            assert!(report.old_owner_late_write_refused, "seed {seed}: stale owner not refused");
+            assert!(
+                report.old_owner_late_write_refused,
+                "seed {seed}: stale owner not refused"
+            );
         }
     }
 
@@ -492,7 +514,13 @@ mod tests {
     }
 
     fn run_partition_clock_skew_lease_expiry_scenario(seed: u64) -> DstLeaseExpiryReport {
-        const MEMBERS: [&str; 5] = ["old-primary", "replica-a", "replica-b", "replica-c", "replica-d"];
+        const MEMBERS: [&str; 5] = [
+            "old-primary",
+            "replica-a",
+            "replica-b",
+            "replica-c",
+            "replica-d",
+        ];
         const OLD_TERM: u64 = 7;
         const LEASE_EXPIRES_LOCAL_MS: i64 = 100;
         const CLOCK_SKEW_MS: i64 = -25;
@@ -504,7 +532,13 @@ mod tests {
             next_write_id: u64,
         }
         impl Sim {
-            fn record_write(&mut self, owner: &'static str, term: u64, epoch: u64, policy: AckPolicy) -> u64 {
+            fn record_write(
+                &mut self,
+                owner: &'static str,
+                term: u64,
+                epoch: u64,
+                policy: AckPolicy,
+            ) -> u64 {
                 let id = self.next_write_id;
                 self.next_write_id += 1;
                 self.logs.get_mut(owner).unwrap().insert(id);
@@ -519,7 +553,13 @@ mod tests {
                 id
             }
 
-            fn replicate(&mut self, owner: &str, term: u64, write_id: u64, peers: &[&'static str]) -> usize {
+            fn replicate(
+                &mut self,
+                owner: &str,
+                term: u64,
+                write_id: u64,
+                peers: &[&'static str],
+            ) -> usize {
                 for peer in peers {
                     let _ = self.network.send(
                         owner,
@@ -535,7 +575,9 @@ mod tests {
                 let mut replicated = BTreeSet::new();
                 for peer in peers {
                     for delivery in self.network.drain_ready_for(peer) {
-                        if let ReplicationControlMessage::LogicalCommit { lsn, .. } = delivery.message {
+                        if let ReplicationControlMessage::LogicalCommit { lsn, .. } =
+                            delivery.message
+                        {
                             self.logs.get_mut(peer).unwrap().insert(lsn);
                             replicated.insert(*peer);
                         }
@@ -548,7 +590,11 @@ mod tests {
         let mut sim = Sim {
             network: InProcessReplicationNetwork::new(
                 seed,
-                NetworkFaults { loss_per_million: 0, max_delay_ms: 25, reorder: true },
+                NetworkFaults {
+                    loss_per_million: 0,
+                    max_delay_ms: 25,
+                    reorder: true,
+                },
             ),
             logs: MEMBERS.into_iter().map(|m| (m, BTreeSet::new())).collect(),
             accepted: Vec::new(),
@@ -557,7 +603,10 @@ mod tests {
 
         // 1. Bootstrap synchronous write replicated to covered quorum.
         let w1 = sim.record_write("old-primary", OLD_TERM, 1, AckPolicy::Synchronous);
-        assert_eq!(sim.replicate("old-primary", OLD_TERM, w1, &["replica-a", "replica-b"]), 2);
+        assert_eq!(
+            sim.replicate("old-primary", OLD_TERM, w1, &["replica-a", "replica-b"]),
+            2
+        );
         let committed_watermark = w1;
 
         // 2. Partition old-primary; under negative clock skew it still accepts a local-only write.
@@ -748,7 +797,11 @@ mod tests {
     fn partitioned_network(seed: u64) -> InProcessReplicationNetwork<ReplicationControlMessage> {
         let mut network = InProcessReplicationNetwork::new(
             seed,
-            NetworkFaults { loss_per_million: 0, max_delay_ms: 20, reorder: true },
+            NetworkFaults {
+                loss_per_million: 0,
+                max_delay_ms: 20,
+                reorder: true,
+            },
         );
         for left in ["a", "b", "c"] {
             for right in ["d", "e"] {

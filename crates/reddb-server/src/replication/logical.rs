@@ -440,15 +440,9 @@ impl std::error::Error for LogicalApplyError {}
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BookmarkWaitError {
     #[error("timed out waiting for causal bookmark lsn {target_lsn}; applied={applied_lsn}")]
-    Timeout {
-        target_lsn: u64,
-        applied_lsn: u64,
-    },
+    Timeout { target_lsn: u64, applied_lsn: u64 },
     #[error("causal bookmark term mismatch: target={target_term} applied={applied_term}")]
-    TermMismatch {
-        target_term: u64,
-        applied_term: u64,
-    },
+    TermMismatch { target_term: u64, applied_term: u64 },
     #[error("causal bookmark LSN {target_lsn} precedes verified WAL replay starting at {first_lsn} in term {term}")]
     BeforeVerifiedReplay {
         target_lsn: u64,
@@ -1810,7 +1804,11 @@ mod tests {
         let replica = in_memory_replica("CREATE TABLE users (id INT, payload BLOB)");
         let applier = LogicalChangeApplier::new(0);
         applier
-            .apply(replica.db().as_ref(), &record(1, b"old"), ApplyMode::Replica)
+            .apply(
+                replica.db().as_ref(),
+                &record(1, b"old"),
+                ApplyMode::Replica,
+            )
             .expect("initial record");
         let mut update = record(2, b"new");
         let mut entity = UnifiedStore::deserialize_entity(
@@ -1891,7 +1889,9 @@ mod tests {
         let t3 = open_db();
         let store = t3.db.store();
         let _ = store.get_or_create_collection("users");
-        let id = store.insert_auto("users", table_row_entity(1)).expect("insert");
+        let id = store
+            .insert_auto("users", table_row_entity(1))
+            .expect("insert");
         let m3 = ReplicaApplyMetrics::default();
         LogicalChangeApplier::apply_record_with_metrics(
             &t3.db,
@@ -1910,7 +1910,10 @@ mod tests {
         applier
             .apply(&t4.db, &delete_record(1, "ghost", 7), ApplyMode::Replica)
             .expect("stateful delete miss");
-        assert_eq!(applier.metrics().apply_miss_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            applier.metrics().apply_miss_total.load(Ordering::Relaxed),
+            1
+        );
         assert_eq!(applier.last_applied_lsn(), 1);
     }
 
@@ -1957,21 +1960,32 @@ mod tests {
         let t = open_db();
         let applier = LogicalChangeApplier::new(0);
         assert_eq!(
-            applier.apply(&t.db, &record(1, b"a"), ApplyMode::Replica).unwrap(),
+            applier
+                .apply(&t.db, &record(1, b"a"), ApplyMode::Replica)
+                .unwrap(),
             ApplyOutcome::Applied
         );
         assert_eq!(
-            applier.apply(&t.db, &record(2, b"b"), ApplyMode::Replica).unwrap(),
+            applier
+                .apply(&t.db, &record(2, b"b"), ApplyMode::Replica)
+                .unwrap(),
             ApplyOutcome::Applied
         );
         assert_eq!(applier.last_applied_lsn(), 2);
         assert_eq!(
-            applier.apply(&t.db, &record(1, b"a"), ApplyMode::Replica).unwrap(),
+            applier
+                .apply(&t.db, &record(1, b"a"), ApplyMode::Replica)
+                .unwrap(),
             ApplyOutcome::Skipped
         );
         assert_eq!(applier.last_applied_lsn(), 2);
-        let gap = applier.apply(&t.db, &record(5, b"e"), ApplyMode::Replica).unwrap_err();
-        assert!(matches!(gap, LogicalApplyError::Gap { last: 2, next: 5 }), "got {gap:?}");
+        let gap = applier
+            .apply(&t.db, &record(5, b"e"), ApplyMode::Replica)
+            .unwrap_err();
+        assert!(
+            matches!(gap, LogicalApplyError::Gap { last: 2, next: 5 }),
+            "got {gap:?}"
+        );
         assert_eq!(applier.last_applied_lsn(), 2);
 
         // Idempotent duplicate LSN with same payload.
@@ -1979,21 +1993,33 @@ mod tests {
         let a2 = LogicalChangeApplier::new(0);
         let r5 = record(5, b"same");
         a2.apply(&t2.db, &r5, ApplyMode::Replica).unwrap();
-        assert_eq!(a2.apply(&t2.db, &r5, ApplyMode::Replica).unwrap(), ApplyOutcome::Idempotent);
+        assert_eq!(
+            a2.apply(&t2.db, &r5, ApplyMode::Replica).unwrap(),
+            ApplyOutcome::Idempotent
+        );
         assert_eq!(a2.last_applied_lsn(), 5);
 
         // Collision on same LSN with different payload -> Divergence.
         let t3 = open_db();
         let a3 = LogicalChangeApplier::new(0);
-        a3.apply(&t3.db, &record(7, b"first"), ApplyMode::Replica).unwrap();
-        let err = a3.apply(&t3.db, &record(7, b"different"), ApplyMode::Replica).unwrap_err();
-        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }), "got {err:?}");
+        a3.apply(&t3.db, &record(7, b"first"), ApplyMode::Replica)
+            .unwrap();
+        let err = a3
+            .apply(&t3.db, &record(7, b"different"), ApplyMode::Replica)
+            .unwrap_err();
+        assert!(
+            matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }),
+            "got {err:?}"
+        );
 
         // Same LSN with different term -> Divergence; term/lsn do not advance.
         let t4 = open_db();
         let a4 = LogicalChangeApplier::new(0);
-        a4.apply(&t4.db, &record(7, b"same").with_term(1), ApplyMode::Replica).unwrap();
-        let err = a4.apply(&t4.db, &record(7, b"same").with_term(2), ApplyMode::Replica).unwrap_err();
+        a4.apply(&t4.db, &record(7, b"same").with_term(1), ApplyMode::Replica)
+            .unwrap();
+        let err = a4
+            .apply(&t4.db, &record(7, b"same").with_term(2), ApplyMode::Replica)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -2090,9 +2116,12 @@ mod tests {
     fn apply_term_fence_blocks_stale_and_adopts_higher_term() {
         let t1 = open_db();
         let a1 = LogicalChangeApplier::new(0);
-        a1.apply(&t1.db, &record(1, b"a").with_term(5), ApplyMode::Replica).unwrap();
+        a1.apply(&t1.db, &record(1, b"a").with_term(5), ApplyMode::Replica)
+            .unwrap();
         assert_eq!((a1.last_applied_term(), a1.last_applied_lsn()), (5, 1));
-        let err = a1.apply(&t1.db, &record(2, b"b").with_term(4), ApplyMode::Replica).unwrap_err();
+        let err = a1
+            .apply(&t1.db, &record(2, b"b").with_term(4), ApplyMode::Replica)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -2106,17 +2135,32 @@ mod tests {
         );
         assert_eq!(err.kind(), ApplyErrorKind::Fenced);
         assert_eq!(a1.metrics().fenced_total.load(Ordering::Relaxed), 1);
-        assert_eq!((a1.last_applied_lsn(), a1.last_applied_term(), a1.received_frontier_lsn()), (1, 5, 1));
+        assert_eq!(
+            (
+                a1.last_applied_lsn(),
+                a1.last_applied_term(),
+                a1.received_frontier_lsn()
+            ),
+            (1, 5, 1)
+        );
 
         let t2 = open_db();
         let a2 = LogicalChangeApplier::new(0);
-        a2.apply(&t2.db, &record(1, b"a").with_term(3), ApplyMode::Replica).unwrap();
-        a2.apply(&t2.db, &record(2, b"b").with_term(3), ApplyMode::Replica).unwrap();
+        a2.apply(&t2.db, &record(1, b"a").with_term(3), ApplyMode::Replica)
+            .unwrap();
+        a2.apply(&t2.db, &record(2, b"b").with_term(3), ApplyMode::Replica)
+            .unwrap();
         assert_eq!(a2.last_applied_term(), 3);
-        a2.apply(&t2.db, &record(3, b"c").with_term(7), ApplyMode::Replica).unwrap();
+        a2.apply(&t2.db, &record(3, b"c").with_term(7), ApplyMode::Replica)
+            .unwrap();
         assert_eq!((a2.last_applied_term(), a2.last_applied_lsn()), (7, 3));
-        let err = a2.apply(&t2.db, &record(4, b"d").with_term(3), ApplyMode::Replica).unwrap_err();
-        assert!(matches!(err, LogicalApplyError::StaleTermFenced { .. }), "got {err:?}");
+        let err = a2
+            .apply(&t2.db, &record(4, b"d").with_term(3), ApplyMode::Replica)
+            .unwrap_err();
+        assert!(
+            matches!(err, LogicalApplyError::StaleTermFenced { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -2124,9 +2168,18 @@ mod tests {
         // Stale ownership epoch rejected on Replica.
         let t1 = open_db();
         let a1 = LogicalChangeApplier::new(0);
-        let f7 = RangeAuthority { range_id: 7, min_term: 1, min_ownership_epoch: 5 };
+        let f7 = RangeAuthority {
+            range_id: 7,
+            min_term: 1,
+            min_ownership_epoch: 5,
+        };
         let err = a1
-            .apply_fenced(&t1.db, &record(1, b"a").with_range_authority(7, 4), ApplyMode::Replica, Some(&f7))
+            .apply_fenced(
+                &t1.db,
+                &record(1, b"a").with_range_authority(7, 4),
+                ApplyMode::Replica,
+                Some(&f7),
+            )
             .unwrap_err();
         assert!(
             matches!(
@@ -2134,7 +2187,10 @@ mod tests {
                 LogicalApplyError::RangeFenced {
                     range_id: 7,
                     lsn: 1,
-                    reason: RangeAdmitError::StaleOwnershipEpoch { record_epoch: 4, accepted_epoch: 5 },
+                    reason: RangeAdmitError::StaleOwnershipEpoch {
+                        record_epoch: 4,
+                        accepted_epoch: 5
+                    },
                 }
             ),
             "got {err:?}"
@@ -2146,16 +2202,28 @@ mod tests {
         // Stale range term rejected on Restore.
         let t2 = open_db();
         let a2 = LogicalChangeApplier::new(0);
-        let f3 = RangeAuthority { range_id: 3, min_term: 6, min_ownership_epoch: 1 };
+        let f3 = RangeAuthority {
+            range_id: 3,
+            min_term: 6,
+            min_ownership_epoch: 1,
+        };
         let err = a2
-            .apply_fenced(&t2.db, &record(1, b"a").with_term(4).with_range_authority(3, 9), ApplyMode::Restore, Some(&f3))
+            .apply_fenced(
+                &t2.db,
+                &record(1, b"a").with_term(4).with_range_authority(3, 9),
+                ApplyMode::Restore,
+                Some(&f3),
+            )
             .unwrap_err();
         assert!(
             matches!(
                 err,
                 LogicalApplyError::RangeFenced {
                     range_id: 3,
-                    reason: RangeAdmitError::StaleTerm { record_term: 4, accepted_term: 6 },
+                    reason: RangeAdmitError::StaleTerm {
+                        record_term: 4,
+                        accepted_term: 6
+                    },
                     ..
                 }
             ),
@@ -2165,10 +2233,20 @@ mod tests {
         // Current epoch applies and different range bypasses fence.
         let t3 = open_db();
         let a3 = LogicalChangeApplier::new(0);
-        a3.apply_fenced(&t3.db, &record(1, b"a").with_range_authority(7, 5), ApplyMode::Replica, Some(&f7))
-            .expect("current applies");
-        a3.apply_fenced(&t3.db, &record(2, b"b").with_range_authority(99, 1), ApplyMode::Replica, Some(&f7))
-            .expect("other range bypasses");
+        a3.apply_fenced(
+            &t3.db,
+            &record(1, b"a").with_range_authority(7, 5),
+            ApplyMode::Replica,
+            Some(&f7),
+        )
+        .expect("current applies");
+        a3.apply_fenced(
+            &t3.db,
+            &record(2, b"b").with_range_authority(99, 1),
+            ApplyMode::Replica,
+            Some(&f7),
+        )
+        .expect("other range bypasses");
         assert_eq!(a3.last_applied_lsn(), 2);
     }
 
@@ -2193,7 +2271,10 @@ mod tests {
             plan.rejected,
             vec![RangeStreamReject {
                 lsn: 6,
-                error: RangeAdmitError::StaleOwnershipEpoch { record_epoch: 4, accepted_epoch: 5 },
+                error: RangeAdmitError::StaleOwnershipEpoch {
+                    record_epoch: 4,
+                    accepted_epoch: 5
+                },
             }]
         );
         assert_eq!(plan.resume.applied_lsn, 3);
@@ -2208,7 +2289,10 @@ mod tests {
         let err = applier
             .apply_fenced(&t.db, &stream[5], ApplyMode::Replica, Some(&fence))
             .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::RangeFenced { range_id: 7, .. }), "got {err:?}");
+        assert!(
+            matches!(err, LogicalApplyError::RangeFenced { range_id: 7, .. }),
+            "got {err:?}"
+        );
         assert_eq!(applier.last_applied_lsn(), 3);
     }
 
@@ -2216,17 +2300,33 @@ mod tests {
     fn apply_fenced_batch_commits_atomically_and_enforces_fencing_and_gaps() {
         let t = open_db();
         let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority { range_id: 4, min_term: 2, min_ownership_epoch: 3 };
+        let fence = RangeAuthority {
+            range_id: 4,
+            min_term: 2,
+            min_ownership_epoch: 3,
+        };
         let stamped = |lsn: u64, term: u64, epoch: u64, payload: &[u8]| {
-            record(lsn, payload).with_term(term).with_range_authority(4, epoch)
+            record(lsn, payload)
+                .with_term(term)
+                .with_range_authority(4, epoch)
         };
 
         let batch: Vec<_> = (1..=5)
             .map(|i| stamped(i, 2, 3, format!("r{i}").as_bytes()))
             .collect();
-        assert_eq!(applier.apply_fenced_batch(&t.db, &batch, ApplyMode::Replica, Some(&fence)).unwrap(), 5);
+        assert_eq!(
+            applier
+                .apply_fenced_batch(&t.db, &batch, ApplyMode::Replica, Some(&fence))
+                .unwrap(),
+            5
+        );
         assert_eq!(applier.last_applied_lsn(), 5);
-        assert_eq!(applier.apply_fenced_batch(&t.db, &batch, ApplyMode::Replica, Some(&fence)).unwrap(), 0);
+        assert_eq!(
+            applier
+                .apply_fenced_batch(&t.db, &batch, ApplyMode::Replica, Some(&fence))
+                .unwrap(),
+            0
+        );
         assert_eq!(applier.last_applied_lsn(), 5);
 
         let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
@@ -2245,13 +2345,17 @@ mod tests {
     }
 
     #[test]
-    fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence()
-    {
+    fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence(
+    ) {
         let replica = in_memory_replica("CREATE TABLE metrics (id INT, val INT)");
         let db = replica.db();
         let format_version = db.store().format_version();
         let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority { range_id: 9, min_term: 1, min_ownership_epoch: 1 };
+        let fence = RangeAuthority {
+            range_id: 9,
+            min_term: 1,
+            min_ownership_epoch: 1,
+        };
 
         let make_row_record =
             |lsn: u64, op: ChangeOperation, entity_id: u64, logical_id: u64, val: i64| {
@@ -2267,16 +2371,27 @@ mod tests {
                     )),
                 );
                 row.set_logical_id(EntityId::new(logical_id));
-                change_record_from_entity(lsn, 100 + lsn, op, "metrics", "row", &row, format_version, None)
-                    .with_term(1)
-                    .with_range_authority(9, 1)
+                change_record_from_entity(
+                    lsn,
+                    100 + lsn,
+                    op,
+                    "metrics",
+                    "row",
+                    &row,
+                    format_version,
+                    None,
+                )
+                .with_term(1)
+                .with_range_authority(9, 1)
             };
 
         let inserts: Vec<_> = (1..=64)
             .map(|i| make_row_record(i, ChangeOperation::Insert, i, i, i as i64 * 10))
             .collect();
         assert_eq!(
-            applier.apply_fenced_batch(db.as_ref(), &inserts, ApplyMode::Replica, Some(&fence)).unwrap(),
+            applier
+                .apply_fenced_batch(db.as_ref(), &inserts, ApplyMode::Replica, Some(&fence))
+                .unwrap(),
             64
         );
         assert_eq!(applier.last_applied_lsn(), 64);
@@ -2285,12 +2400,21 @@ mod tests {
         let err = applier
             .apply_fenced_batch(
                 db.as_ref(),
-                &[make_row_record(64, ChangeOperation::Insert, 64, 64, 999_999)],
+                &[make_row_record(
+                    64,
+                    ChangeOperation::Insert,
+                    64,
+                    64,
+                    999_999,
+                )],
                 ApplyMode::Replica,
                 Some(&fence),
             )
             .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }), "got {err:?}");
+        assert!(
+            matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }),
+            "got {err:?}"
+        );
 
         let err = applier
             .apply_fenced_batch(
@@ -2303,14 +2427,23 @@ mod tests {
                 Some(&fence),
             )
             .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }), "got {err:?}");
+        assert!(
+            matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }),
+            "got {err:?}"
+        );
         assert_eq!(applier.last_applied_lsn(), 64);
 
         assert_eq!(
             applier
                 .apply_fenced_batch(
                     db.as_ref(),
-                    &[make_row_record(65, ChangeOperation::Update, 1001, 1, 42_000)],
+                    &[make_row_record(
+                        65,
+                        ChangeOperation::Update,
+                        1001,
+                        1,
+                        42_000
+                    )],
                     ApplyMode::Replica,
                     Some(&fence),
                 )
@@ -2318,7 +2451,10 @@ mod tests {
             1
         );
         assert_eq!(applier.last_applied_lsn(), 65);
-        assert_eq!(query_len(&replica, "SELECT id, val FROM metrics WHERE id = 1"), 1);
+        assert_eq!(
+            query_len(&replica, "SELECT id, val FROM metrics WHERE id = 1"),
+            1
+        );
         assert_eq!(query_len(&replica, "SELECT id FROM metrics"), 64);
     }
 }

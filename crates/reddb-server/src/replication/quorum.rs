@@ -117,8 +117,10 @@ impl Default for QuorumConfig {
 pub enum QuorumError {
     /// Timed out waiting for enough acks. Includes the set of regions
     /// that had replied (for observability / fallback routing).
-    #[error("quorum timeout after {elapsed_ms}ms waiting for lsn {target_lsn} \
-                 (acked by regions: {acked_regions:?})")]
+    #[error(
+        "quorum timeout after {elapsed_ms}ms waiting for lsn {target_lsn} \
+                 (acked by regions: {acked_regions:?})"
+    )]
     Timeout {
         target_lsn: u64,
         elapsed_ms: u128,
@@ -262,7 +264,10 @@ impl QuorumCoordinator {
     }
 
     fn read_replicas(&self) -> std::sync::RwLockReadGuard<'_, Vec<super::primary::ReplicaState>> {
-        self.primary.replicas.read().unwrap_or_else(|e| e.into_inner())
+        self.primary
+            .replicas
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn acked_regions(&self, target_lsn: u64) -> HashSet<String> {
@@ -313,7 +318,10 @@ impl QuorumCoordinator {
     /// be pruned from the primary's spool without losing any replica's
     /// ability to catch up.
     pub fn safe_replay_lsn(&self) -> Option<u64> {
-        self.read_replicas().iter().map(|r| r.last_durable_lsn).min()
+        self.read_replicas()
+            .iter()
+            .map(|r| r.last_durable_lsn)
+            .min()
     }
 
     /// Config accessor.
@@ -342,12 +350,22 @@ mod tests {
     #[test]
     fn async_sync_and_safe_replay_quorum_behaviors() {
         let p = Arc::new(PrimaryReplication::new(None));
-        assert!(QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit()).wait_for_quorum(42).is_ok());
+        assert!(
+            QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit())
+                .wait_for_quorum(42)
+                .is_ok()
+        );
 
-        let sync = QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::sync(2).with_timeout(Duration::from_millis(500)));
+        let sync = QuorumCoordinator::new(
+            Arc::clone(&p),
+            QuorumConfig::sync(2).with_timeout(Duration::from_millis(500)),
+        );
         assert!(matches!(
             sync.wait_for_quorum(1),
-            Err(QuorumError::InsufficientReplicas { required: 2, connected: 0 })
+            Err(QuorumError::InsufficientReplicas {
+                required: 2,
+                connected: 0
+            })
         ));
 
         p.register_replica("r1".into());
@@ -380,10 +398,15 @@ mod tests {
         // Missing region fails upfront.
         let p = Arc::new(PrimaryReplication::new(None));
         p.register_replica("us_a".into());
-        let q = QuorumCoordinator::new(p, QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_millis(500)));
+        let q = QuorumCoordinator::new(
+            p,
+            QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_millis(500)),
+        );
         q.bind_replica_region("us_a", "us");
         match q.wait_for_quorum(1) {
-            Err(QuorumError::MissingRegions { missing }) => assert_eq!(missing, vec!["eu".to_string()]),
+            Err(QuorumError::MissingRegions { missing }) => {
+                assert_eq!(missing, vec!["eu".to_string()])
+            }
             other => panic!("expected MissingRegions, got {other:?}"),
         }
     }
@@ -397,6 +420,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         p.ack_replica_lsn("us_a", 75, 75);
         p.ack_replica_lsn("eu_a", 75, 75);
-        handle.join().expect("waiter thread").expect("quorum should release");
+        handle
+            .join()
+            .expect("waiter thread")
+            .expect("quorum should release");
     }
 }

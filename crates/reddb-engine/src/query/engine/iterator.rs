@@ -788,7 +788,9 @@ mod tests {
     }
 
     fn base_iter(vals: impl IntoIterator<Item = i64>) -> Box<QueryIterBase> {
-        Box::new(QueryIterBase::new(vals.into_iter().map(make_binding).collect()))
+        Box::new(QueryIterBase::new(
+            vals.into_iter().map(make_binding).collect(),
+        ))
     }
 
     fn collect_x(iter: &mut dyn BindingIterator) -> Vec<i64> {
@@ -923,8 +925,8 @@ mod tests {
     #[test]
     fn shared_token_cancels_filter_within_budget() {
         let token = CancelToken::new();
-        let filter =
-            QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false).with_cancel(token.clone());
+        let filter = QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false)
+            .with_cancel(token.clone());
         assert_cancels_within_budget(filter, token);
     }
 
@@ -935,8 +937,12 @@ mod tests {
             QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false)
                 .with_cancel(token.clone()),
         );
-        let join = QueryIterJoin::new(left, || Box::new(QueryIterBase::empty()), vec![Var::new("y")])
-            .with_cancel(token.clone());
+        let join = QueryIterJoin::new(
+            left,
+            || Box::new(QueryIterBase::empty()),
+            vec![Var::new("y")],
+        )
+        .with_cancel(token.clone());
         assert_cancels_within_budget(join, token);
     }
 

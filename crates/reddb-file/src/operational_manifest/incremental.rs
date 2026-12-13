@@ -158,7 +158,11 @@ impl<V: Vfs> IncrementalManifest<V> {
         columns: &BTreeMap<String, (i64, String)>,
         after: Option<(&str, u64)>,
     ) -> io::Result<Option<AppendOnlySegmentManifestEntry>> {
-        Ok(next_unverified_from_manifest(self.snapshot()?, columns, after))
+        Ok(next_unverified_from_manifest(
+            self.snapshot()?,
+            columns,
+            after,
+        ))
     }
 
     pub fn contains_append_only_segment(

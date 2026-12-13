@@ -128,7 +128,9 @@ mod tests {
         let policy = Policy::from_json_str(json).unwrap();
         let id = policy.id.clone();
         store.put_policy(policy).unwrap();
-        store.attach_policy(PrincipalRef::User(uid.clone()), &id).unwrap();
+        store
+            .attach_policy(PrincipalRef::User(uid.clone()), &id)
+            .unwrap();
     }
 
     fn resources() -> Vec<ResourceRef> {
@@ -140,8 +142,14 @@ mod tests {
         let (store, uid) = store_with_user(Role::Write);
         let deltas = simulate_migration_delta(&store, &resources(), 0);
         assert!(!deltas.is_empty(), "expected losses, got none");
-        assert!(deltas.iter().all(|d| d.principal == uid), "only alice should appear: {deltas:#?}");
-        assert!(deltas.iter().any(|d| d.action == "select"), "select should be among losses: {deltas:#?}");
+        assert!(
+            deltas.iter().all(|d| d.principal == uid),
+            "only alice should appear: {deltas:#?}"
+        );
+        assert!(
+            deltas.iter().any(|d| d.action == "select"),
+            "select should be among losses: {deltas:#?}"
+        );
     }
 
     #[test]
@@ -153,7 +161,10 @@ mod tests {
             r#"{"id":"p-bootstrap","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
         );
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(deltas.is_empty(), "admin with allow-all should have empty delta, got {deltas:#?}");
+        assert!(
+            deltas.is_empty(),
+            "admin with allow-all should have empty delta, got {deltas:#?}"
+        );
     }
 
     #[test]
@@ -172,7 +183,10 @@ mod tests {
             r#"{"id":"p-select-orders","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:orders"]}]}"#,
         );
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(deltas.iter().all(|d| d.action != "select"), "select on table:orders is covered: {deltas:#?}");
+        assert!(
+            deltas.iter().all(|d| d.action != "select"),
+            "select on table:orders is covered: {deltas:#?}"
+        );
     }
 
     #[test]

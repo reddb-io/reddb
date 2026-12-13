@@ -3,7 +3,6 @@
 //! Payload layout v1:
 //! `u32 sql_len` + UTF-8 SQL + `u32 param_count` + encoded values.
 
-
 pub const FEATURE_PARAMS: u32 = 0x0000_0001;
 pub const MAX_PARAM_COUNT: usize = 65_536;
 

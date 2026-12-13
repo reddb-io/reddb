@@ -690,7 +690,11 @@ mod tests {
     }
 
     fn sort_points(mut v: Vec<TimeSeriesPoint>) -> Vec<TimeSeriesPoint> {
-        v.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then_with(|| a.value.to_bits().cmp(&b.value.to_bits())));
+        v.sort_by(|a, b| {
+            a.timestamp_ns
+                .cmp(&b.timestamp_ns)
+                .then_with(|| a.value.to_bits().cmp(&b.value.to_bits()))
+        });
         v
     }
 
@@ -700,7 +704,10 @@ mod tests {
         for (ts, v) in [(1000, 95.2), (2000, 94.8), (3000, 96.1)] {
             assert!(c.append(ts, v));
         }
-        assert_eq!((c.len(), c.min_timestamp(), c.max_timestamp()), (3, Some(1000), Some(3000)));
+        assert_eq!(
+            (c.len(), c.min_timestamp(), c.max_timestamp()),
+            (3, Some(1000), Some(3000))
+        );
         assert!(c.may_contain_timestamp(1000) && c.may_contain_timestamp(3000));
         let _ = c.may_contain_timestamp(9999);
         assert!(c.query_range(9999, 9999).is_empty());
@@ -710,11 +717,17 @@ mod tests {
             c2.append(i * 1000, 90.0 + i as f64);
         }
         let res = c2.query_range(3000, 6000);
-        assert_eq!((res.len(), res[0].timestamp_ns, res[3].timestamp_ns), (4, 3000, 6000));
+        assert_eq!(
+            (res.len(), res[0].timestamp_ns, res[3].timestamp_ns),
+            (4, 3000, 6000)
+        );
 
         let mut c3 = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
         for i in 0..100 {
-            c3.append(1_000_000_000 + i * 1_000_000_000, 95.0 + (i % 3) as f64 * 0.1);
+            c3.append(
+                1_000_000_000 + i * 1_000_000_000,
+                95.0 + (i % 3) as f64 * 0.1,
+            );
         }
         assert!(!c3.is_sealed());
         c3.seal();
@@ -734,7 +747,10 @@ mod tests {
         use crate::storage::engine::{PageLocation, PageType, Pager};
         let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
         let expected: Vec<_> = (0..200)
-            .map(|i| TimeSeriesPoint { timestamp_ns: 1_700_000_000_000 + i * 1_000_000, value: 95.0 + (i % 11) as f64 * 0.125 })
+            .map(|i| TimeSeriesPoint {
+                timestamp_ns: 1_700_000_000_000 + i * 1_000_000,
+                value: 95.0 + (i % 11) as f64 * 0.125,
+            })
             .collect();
         for p in &expected {
             assert!(chunk.append(p.timestamp_ns, p.value));
@@ -743,21 +759,35 @@ mod tests {
         assert!(chunk.is_sealed());
         assert_eq!(points_from_column_block(&block).unwrap(), expected);
 
-        let cfg = |columnar| AnalyticalStorageConfig { columnar, time_key: "ts".into(), order_by_key: None };
+        let cfg = |columnar| AnalyticalStorageConfig {
+            columnar,
+            time_key: "ts".into(),
+            order_by_key: None,
+        };
         let mut col = TimeSeriesChunk::new("m", HashMap::new());
         for i in 0..50 {
             col.append(i * 1000, i as f64);
         }
         match seal_chunk_with_config(&mut col, Some(&cfg(true)), 1, 0).unwrap() {
-            SealedChunkStorage::Columnar(bytes) => assert_eq!(points_from_column_block(&bytes).unwrap().len(), 50),
+            SealedChunkStorage::Columnar(bytes) => {
+                assert_eq!(points_from_column_block(&bytes).unwrap().len(), 50)
+            }
             SealedChunkStorage::Row => panic!("columnar flag must route to ColumnBlock"),
         }
         let mut row = TimeSeriesChunk::new("m", HashMap::new());
         row.append(1, 1.0);
-        assert!(matches!(seal_chunk_with_config(&mut row, None, 1, 0).unwrap(), SealedChunkStorage::Row) && row.is_sealed());
+        assert!(
+            matches!(
+                seal_chunk_with_config(&mut row, None, 1, 0).unwrap(),
+                SealedChunkStorage::Row
+            ) && row.is_sealed()
+        );
         let mut row_off = TimeSeriesChunk::new("m", HashMap::new());
         row_off.append(1, 1.0);
-        assert!(matches!(seal_chunk_with_config(&mut row_off, Some(&cfg(false)), 1, 0).unwrap(), SealedChunkStorage::Row));
+        assert!(matches!(
+            seal_chunk_with_config(&mut row_off, Some(&cfg(false)), 1, 0).unwrap(),
+            SealedChunkStorage::Row
+        ));
 
         let dir = tempfile::tempdir().unwrap();
         let pager = Pager::open_default(&dir.path().join("colblock.rdb")).unwrap();
@@ -769,7 +799,8 @@ mod tests {
         let loc = PageLocation::new(page_id, 0, block.len() as u32);
         let read = pager.read_page(loc.page_id).unwrap();
         assert_eq!(read.page_type().unwrap(), PageType::ColumnBlock);
-        let stored = &read.content()[loc.offset as usize..loc.offset as usize + loc.length as usize];
+        let stored =
+            &read.content()[loc.offset as usize..loc.offset as usize + loc.length as usize];
         let points = points_from_column_block(stored).unwrap();
         assert_eq!(points, chunk.points());
         let mut reconstructed = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
@@ -793,13 +824,32 @@ mod tests {
         let decoded = read_column_block(&block).unwrap();
         for col in &decoded.columns {
             let gi = col.granule_index.as_ref().unwrap();
-            assert_eq!((gi.granule_size, gi.granule_count(), gi.granules.len()), (100, 10, 10));
-            assert!(gi.granules.iter().all(|g| g.min.len() == 8 && g.max.len() == 8));
+            assert_eq!(
+                (gi.granule_size, gi.granule_count(), gi.granules.len()),
+                (100, 10, 10)
+            );
+            assert!(gi
+                .granules
+                .iter()
+                .all(|g| g.min.len() == 8 && g.max.len() == 8));
         }
         let scan = query_column_block_range(&block, 2_050, 2_150).unwrap();
-        assert_eq!((scan.granules_total, scan.granules_scanned, scan.points.len()), (10, 1, 11));
-        assert!(scan.points.iter().all(|p| p.timestamp_ns >= 2_050 && p.timestamp_ns <= 2_150));
-        assert!(scan.points.windows(2).all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
+        assert_eq!(
+            (
+                scan.granules_total,
+                scan.granules_scanned,
+                scan.points.len()
+            ),
+            (10, 1, 11)
+        );
+        assert!(scan
+            .points
+            .iter()
+            .all(|p| p.timestamp_ns >= 2_050 && p.timestamp_ns <= 2_150));
+        assert!(scan
+            .points
+            .windows(2)
+            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
         let empty = query_column_block_range(&block, 100_000, 200_000).unwrap();
         assert!(empty.granules_scanned == 0 && empty.points.is_empty());
 
@@ -831,21 +881,42 @@ mod tests {
                 column_id: col.column_id,
                 logical_type: col.logical_type,
                 codec_tag: col.codec_tag,
-                stream: if col.column_id == COLUMNAR_VALUE_COLUMN_ID { &[0u8][..] } else { col.stream },
+                stream: if col.column_id == COLUMNAR_VALUE_COLUMN_ID {
+                    &[0u8][..]
+                } else {
+                    col.stream
+                },
                 granule_index: col.granule_index.unwrap_or_default(),
                 granule_bloom: col.granule_bloom.unwrap_or_default(),
             })
             .collect();
-        let block = reddb_file::encode_column_block_frame(frame.chunk_id, frame.schema_ref, frame.row_count, frame.min_ts_ns, frame.max_ts_ns, &parts);
+        let block = reddb_file::encode_column_block_frame(
+            frame.chunk_id,
+            frame.schema_ref,
+            frame.row_count,
+            frame.min_ts_ns,
+            frame.max_ts_ns,
+            &parts,
+        );
         assert!(read_column_block(&block).is_err());
         let scan = query_column_block_range(&block, 1_000, 9_000).expect("skip empty range");
         assert!(scan.points.is_empty() && (scan.granules_scanned, scan.granules_total) == (0, 2));
         assert!(query_column_block_range(&block, 0, 10).is_err());
-        let incomplete = reddb_file::encode_column_block_frame(frame.chunk_id, frame.schema_ref, frame.row_count + 1, frame.min_ts_ns, frame.max_ts_ns, &parts);
+        let incomplete = reddb_file::encode_column_block_frame(
+            frame.chunk_id,
+            frame.schema_ref,
+            frame.row_count + 1,
+            frame.min_ts_ns,
+            frame.max_ts_ns,
+            &parts,
+        );
         assert!(query_column_block_range(&incomplete, 1_000, 9_000).is_err());
         let mut corrupted = block;
         corrupted[50] ^= 1;
-        assert!(matches!(query_column_block_range(&corrupted, 1_000, 9_000), Err(ColumnBlockError::ChecksumMismatch { .. })));
+        assert!(matches!(
+            query_column_block_range(&corrupted, 1_000, 9_000),
+            Err(ColumnBlockError::ChecksumMismatch { .. })
+        ));
     }
 
     proptest! {

@@ -88,7 +88,13 @@ fn expr_any(root: &Expr, pred: impl Fn(&Expr) -> bool) -> bool {
 
 fn expression_contains_secret_literal(expression: &Expr) -> bool {
     expr_any(expression, |e| {
-        matches!(e, Expr::Literal { value: Value::Secret(_), .. })
+        matches!(
+            e,
+            Expr::Literal {
+                value: Value::Secret(_),
+                ..
+            }
+        )
     })
 }
 
@@ -370,9 +376,9 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
             "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY" => {
                 self.db.and_then(|db| dispatch_ca_function(db, name, args))
             }
-            "LIST_HYPERTABLES" | "LIST_MODELS" | "SHOW_HYPERTABLES" | "SHOW_MODELS" => {
-                self.db.and_then(|db| dispatch_introspection_function(db, name))
-            }
+            "LIST_HYPERTABLES" | "LIST_MODELS" | "SHOW_HYPERTABLES" | "SHOW_MODELS" => self
+                .db
+                .and_then(|db| dispatch_introspection_function(db, name)),
             "HYPERTABLE_PRUNE_CHUNKS" => self.db.and_then(|db| dispatch_hypertable_prune(db, args)),
             "HYPERTABLE_DROP_CHUNKS_BEFORE"
             | "HYPERTABLE_SWEEP_EXPIRED"
@@ -380,13 +386,12 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
             | "HYPERTABLE_SWEEP_ALL_EXPIRED"
             | "HYPERTABLE_SET_TTL"
             | "HYPERTABLE_GET_TTL"
-            | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN" => {
-                self.db
-                    .and_then(|db| dispatch_hypertable_retention(db, name, args))
-            }
-            "MODEL_REGISTER" | "MODEL_DROP" => {
-                self.db.and_then(|db| dispatch_model_function(db, name, args))
-            }
+            | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN" => self
+                .db
+                .and_then(|db| dispatch_hypertable_retention(db, name, args)),
+            "MODEL_REGISTER" | "MODEL_DROP" => self
+                .db
+                .and_then(|db| dispatch_model_function(db, name, args)),
             "RED.LCA" => self.db.and_then(|db| dispatch_vcs_lca_function(db, args)),
             _ => dispatch_builtin_function(name, args),
         }
@@ -735,15 +740,13 @@ fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Val
             };
             let hyperparams_json = match args.get(3).and_then(text_arg) {
                 Some(s) if s.contains("\"kind\"") => s.to_string(),
-                Some(s) if s.trim() == "{}" || s.trim().is_empty() => format!("{{\"kind\":\"{kind}\"}}"),
+                Some(s) if s.trim() == "{}" || s.trim().is_empty() => {
+                    format!("{{\"kind\":\"{kind}\"}}")
+                }
                 Some(s) => format!("{{\"kind\":\"{kind}\",{}", s.trim_start_matches('{')),
                 None => format!("{{\"kind\":\"{kind}\"}}"),
             };
-            let metrics_json = args
-                .get(4)
-                .and_then(text_arg)
-                .unwrap_or("{}")
-                .to_string();
+            let metrics_json = args.get(4).and_then(text_arg).unwrap_or("{}").to_string();
 
             let version = ModelVersion {
                 model: model_name.clone(),
@@ -817,7 +820,8 @@ fn u64_arg(value: &Value) -> Option<u64> {
 }
 
 fn opt_now_ns(arg: Option<&Value>) -> u64 {
-    arg.and_then(u64_arg).unwrap_or_else(super::impl_queue::now_ns)
+    arg.and_then(u64_arg)
+        .unwrap_or_else(super::impl_queue::now_ns)
 }
 
 fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
@@ -881,7 +885,10 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
         }
         "HYPERTABLE_GET_TTL" => {
             let spec = registry.get(ht_name)?;
-            Some(spec.default_ttl_ns.map_or(Value::Null, |n| Value::Integer(n as i64)))
+            Some(
+                spec.default_ttl_ns
+                    .map_or(Value::Null, |n| Value::Integer(n as i64)),
+            )
         }
         "HYPERTABLE_CHUNKS_EXPIRING_WITHIN" => {
             let (Some(now_ns), Some(horizon_ns)) = (u64_arg(args.get(1)?), u64_arg(args.get(2)?))
@@ -1030,7 +1037,11 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             })
         }
         "CA_LIST" => Some(Value::Array(
-            engine.list().into_iter().map(|s| Value::text(s.name)).collect(),
+            engine
+                .list()
+                .into_iter()
+                .map(|s| Value::text(s.name))
+                .collect(),
         )),
         "CA_REFRESH" => {
             let Some(ca_name) = text_arg(args.first()?) else {
@@ -1078,7 +1089,9 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     }
                     out
                 });
-            Some(Value::Integer(engine.refresh(ca_name, now_ns, &source_cb) as i64))
+            Some(Value::Integer(
+                engine.refresh(ca_name, now_ns, &source_cb) as i64
+            ))
         }
         "CA_QUERY" => {
             let (Some(ca_name), Some(bucket_start), Some(alias)) = (
@@ -1650,8 +1663,11 @@ mod tests {
                     .unwrap(),
             );
             assert_eq!(
-                dispatch_builtin_function("JSON_EXTRACT_TEXT", &[Value::text(text), json_text(path)])
-                    .unwrap(),
+                dispatch_builtin_function(
+                    "JSON_EXTRACT_TEXT",
+                    &[Value::text(text), json_text(path)]
+                )
+                .unwrap(),
                 Value::text(expected)
             );
         }

@@ -850,14 +850,13 @@ fn writer_loop(
     let periodic_interval = Duration::from_millis(250);
     let mut last_flush = Instant::now();
     let mut buffered_since_fsync: u64 = 0;
-    let flush_sync = |writer: &mut BufWriter<std::fs::File>,
-                      last_flush: &mut Instant,
-                      buffered: &mut u64| {
-        let _ = writer.flush();
-        let _ = writer.get_ref().sync_data();
-        *last_flush = Instant::now();
-        *buffered = 0;
-    };
+    let flush_sync =
+        |writer: &mut BufWriter<std::fs::File>, last_flush: &mut Instant, buffered: &mut u64| {
+            let _ = writer.flush();
+            let _ = writer.get_ref().sync_data();
+            *last_flush = Instant::now();
+            *buffered = 0;
+        };
 
     loop {
         let recv_timeout = match fsync_mode {
@@ -1172,7 +1171,13 @@ mod tests {
     #[test]
     fn record_writes_one_line_per_call() {
         let logger = temp_logger("one-line");
-        logger.record("admin/readonly", "operator", "instance", "ok", JsonValue::Null);
+        logger.record(
+            "admin/readonly",
+            "operator",
+            "instance",
+            "ok",
+            JsonValue::Null,
+        );
         let body = drain_body(&logger);
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 1);
@@ -1260,7 +1265,10 @@ mod tests {
 
     #[test]
     fn iso8601_formats_known_epoch() {
-        assert_eq!(format_iso8601(1_709_210_096_789), "2024-02-29T12:34:56.789Z");
+        assert_eq!(
+            format_iso8601(1_709_210_096_789),
+            "2024-02-29T12:34:56.789Z"
+        );
     }
 
     #[test]
@@ -1288,7 +1296,10 @@ mod tests {
                     .is_some_and(|n| n.starts_with(".audit.log.") && n.ends_with(".zst"))
             })
             .collect();
-        assert!(!rotated.is_empty(), "expected at least one rotated .zst file");
+        assert!(
+            !rotated.is_empty(),
+            "expected at least one rotated .zst file"
+        );
     }
 
     #[test]
@@ -1312,7 +1323,10 @@ mod tests {
                 archives += 1;
             }
         }
-        assert!(archives <= DEFAULT_AUDIT_MAX_ARCHIVES, "{archives} archives kept");
+        assert!(
+            archives <= DEFAULT_AUDIT_MAX_ARCHIVES,
+            "{archives} archives kept"
+        );
         let pruned = text
             .lines()
             .filter_map(|line| crate::serde_json::from_str::<crate::serde_json::Value>(line).ok())
@@ -1367,9 +1381,15 @@ mod tests {
     #[test]
     fn audit_field_escaper_bytes_emit_base64() {
         let f = AuditFieldEscaper::field("blob", vec![0xDEu8, 0xAD, 0xBE, 0xEF]);
-        let line = AuditEvent::builder("test/bytes").field(f).build().to_json_line(None);
+        let line = AuditEvent::builder("test/bytes")
+            .field(f)
+            .build()
+            .to_json_line(None);
         // base64 of 0xDEADBEEF is "3q2+7w=="
-        assert!(line.contains("\"blob\":\"3q2+7w==\""), "expected base64 emission: {line}");
+        assert!(
+            line.contains("\"blob\":\"3q2+7w==\""),
+            "expected base64 emission: {line}"
+        );
     }
 
     #[test]
@@ -1406,7 +1426,10 @@ mod tests {
                 .field(AuditFieldEscaper::field("user_input", *payload))
                 .build()
                 .to_json_line(None);
-            assert!(!line.contains('\n'), "{label}: embedded newline in JSONL row: {line:?}");
+            assert!(
+                !line.contains('\n'),
+                "{label}: embedded newline in JSONL row: {line:?}"
+            );
             let parsed: JsonValue = crate::json::from_str(&line)
                 .unwrap_or_else(|err| panic!("{label}: line did not parse: {err} :: {line:?}"));
             let recovered = parsed

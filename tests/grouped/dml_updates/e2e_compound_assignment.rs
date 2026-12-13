@@ -1,5 +1,5 @@
-use crate::support::{exec, only_record};
 use crate::support;
+use crate::support::{exec, only_record};
 
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};

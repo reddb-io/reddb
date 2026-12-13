@@ -250,21 +250,57 @@ pub fn build(inputs: &Inputs<'_>) -> Value {
 mod tests {
     use super::*;
 
-    fn prov(name: &str, model: &str, supports_citations: bool, supports_seed: bool) -> ProviderSelection {
-        ProviderSelection { name: name.into(), model: model.into(), supports_citations, supports_seed }
+    fn prov(
+        name: &str,
+        model: &str,
+        supports_citations: bool,
+        supports_seed: bool,
+    ) -> ProviderSelection {
+        ProviderSelection {
+            name: name.into(),
+            model: model.into(),
+            supports_citations,
+            supports_seed,
+        }
     }
-    fn provider_openai() -> ProviderSelection { prov("openai", "gpt-4o-mini", true, true) }
-    fn provider_anthropic() -> ProviderSelection { prov("anthropic", "claude-opus-4-7", true, false) }
+    fn provider_openai() -> ProviderSelection {
+        prov("openai", "gpt-4o-mini", true, true)
+    }
+    fn provider_anthropic() -> ProviderSelection {
+        prov("anthropic", "claude-opus-4-7", true, false)
+    }
 
     fn default_buckets() -> Vec<BucketPlan> {
-        [("bm25", 0.0), ("vector", 0.7), ("graph", 0.0)].into_iter().map(|(b, min_score)| BucketPlan { bucket: b.into(), top_k: 20, min_score }).collect()
+        [("bm25", 0.0), ("vector", 0.7), ("graph", 0.0)]
+            .into_iter()
+            .map(|(b, min_score)| BucketPlan {
+                bucket: b.into(),
+                top_k: 20,
+                min_score,
+            })
+            .collect()
     }
 
-    fn fixture<'a>(provider: &'a ProviderSelection, retrieval: &'a [BucketPlan], sources: &'a [PlannedSource], determinism: Determinism) -> Inputs<'a> {
+    fn fixture<'a>(
+        provider: &'a ProviderSelection,
+        retrieval: &'a [BucketPlan],
+        sources: &'a [PlannedSource],
+        determinism: Determinism,
+    ) -> Inputs<'a> {
         Inputs {
-            question: "what changed last week?", mode: Mode::Strict, retrieval,
-            fusion_limit: 20, fusion_k_constant: 60, depth: 2, sources, provider, determinism,
-            estimated_cost: EstimatedCost { prompt_tokens: 1500, max_completion_tokens: 1024 },
+            question: "what changed last week?",
+            mode: Mode::Strict,
+            retrieval,
+            fusion_limit: 20,
+            fusion_k_constant: 60,
+            depth: 2,
+            sources,
+            provider,
+            determinism,
+            estimated_cost: EstimatedCost {
+                prompt_tokens: 1500,
+                max_completion_tokens: 1024,
+            },
         }
     }
 
@@ -277,15 +313,37 @@ mod tests {
     fn build_emits_pinned_top_level_keys() {
         let v = build_default();
         let keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["depth", "determinism", "estimated_cost", "fusion", "mode", "provider", "question", "retrieval", "sources"]);
+        assert_eq!(
+            keys,
+            vec![
+                "depth",
+                "determinism",
+                "estimated_cost",
+                "fusion",
+                "mode",
+                "provider",
+                "question",
+                "retrieval",
+                "sources"
+            ]
+        );
     }
 
     #[test]
     fn build_is_deterministic_across_calls() {
         let (p, b) = (provider_openai(), default_buckets());
-        let s = vec![PlannedSource { urn: "urn:reddb:row:1".into(), rrf_score: 0.0327 }];
-        let d = Determinism { temperature: Some(0.0), seed: Some(12345) };
-        assert_eq!(build(&fixture(&p, &b, &s, d)).to_string_compact(), build(&fixture(&p, &b, &s, d)).to_string_compact());
+        let s = vec![PlannedSource {
+            urn: "urn:reddb:row:1".into(),
+            rrf_score: 0.0327,
+        }];
+        let d = Determinism {
+            temperature: Some(0.0),
+            seed: Some(12345),
+        };
+        assert_eq!(
+            build(&fixture(&p, &b, &s, d)).to_string_compact(),
+            build(&fixture(&p, &b, &s, d)).to_string_compact()
+        );
     }
 
     #[test]
@@ -301,7 +359,15 @@ mod tests {
     #[test]
     fn determinism_omits_seed_when_provider_does_not_support_it() {
         let (p, b) = (provider_anthropic(), default_buckets());
-        let v = build(&fixture(&p, &b, &[], Determinism { temperature: Some(0.0), seed: None }));
+        let v = build(&fixture(
+            &p,
+            &b,
+            &[],
+            Determinism {
+                temperature: Some(0.0),
+                seed: None,
+            },
+        ));
         let det = v.get("determinism").and_then(Value::as_object).unwrap();
         assert!(det.contains_key("temperature") && !det.contains_key("seed"));
     }
@@ -309,14 +375,34 @@ mod tests {
     #[test]
     fn determinism_omits_temperature_for_local_class_providers() {
         let (p, b) = (prov("local", "ggml", false, false), default_buckets());
-        let v = build(&fixture(&p, &b, &[], Determinism { temperature: None, seed: None }));
-        assert!(v.get("determinism").and_then(Value::as_object).unwrap().is_empty());
+        let v = build(&fixture(
+            &p,
+            &b,
+            &[],
+            Determinism {
+                temperature: None,
+                seed: None,
+            },
+        ));
+        assert!(v
+            .get("determinism")
+            .and_then(Value::as_object)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn seed_zero_is_preserved_distinct_from_none() {
         let (p, b) = (provider_openai(), default_buckets());
-        let v = build(&fixture(&p, &b, &[], Determinism { temperature: Some(0.0), seed: Some(0) }));
+        let v = build(&fixture(
+            &p,
+            &b,
+            &[],
+            Determinism {
+                temperature: Some(0.0),
+                seed: Some(0),
+            },
+        ));
         let det = v.get("determinism").and_then(Value::as_object).unwrap();
         assert_eq!(det.get("seed").and_then(Value::as_u64), Some(0));
     }
@@ -324,7 +410,13 @@ mod tests {
     #[test]
     fn retrieval_preserves_input_order_per_bucket() {
         let v = build_default();
-        let names: Vec<_> = v.get("retrieval").and_then(Value::as_array).unwrap().iter().map(|b| b.get("bucket").and_then(Value::as_str).unwrap()).collect();
+        let names: Vec<_> = v
+            .get("retrieval")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|b| b.get("bucket").and_then(Value::as_str).unwrap())
+            .collect();
         assert_eq!(names, vec!["bm25", "vector", "graph"]);
     }
 
@@ -334,43 +426,85 @@ mod tests {
         let buckets = v.get("retrieval").and_then(Value::as_array).unwrap();
         let v_score = buckets[1].get("min_score").and_then(Value::as_f64).unwrap();
         assert!((v_score - 0.7).abs() < 1e-6, "got {v_score}");
-        assert_eq!(buckets[0].get("min_score").and_then(Value::as_f64), Some(0.0));
+        assert_eq!(
+            buckets[0].get("min_score").and_then(Value::as_f64),
+            Some(0.0)
+        );
     }
 
     #[test]
     fn sources_emit_one_indexed_rank() {
         let (p, b) = (provider_openai(), default_buckets());
-        let s: Vec<_> = [("urn:a", 0.05), ("urn:b", 0.04), ("urn:c", 0.03)].into_iter().map(|(u, rrf_score)| PlannedSource { urn: u.into(), rrf_score }).collect();
+        let s: Vec<_> = [("urn:a", 0.05), ("urn:b", 0.04), ("urn:c", 0.03)]
+            .into_iter()
+            .map(|(u, rrf_score)| PlannedSource {
+                urn: u.into(),
+                rrf_score,
+            })
+            .collect();
         let v = build(&fixture(&p, &b, &s, Determinism::default()));
-        let ranks: Vec<_> = v.get("sources").and_then(Value::as_array).unwrap().iter().map(|x| x.get("rank").and_then(Value::as_u64).unwrap()).collect();
+        let ranks: Vec<_> = v
+            .get("sources")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|x| x.get("rank").and_then(Value::as_u64).unwrap())
+            .collect();
         assert_eq!(ranks, vec![1, 2, 3]);
     }
 
     #[test]
     fn sources_preserve_input_order() {
         let (p, b) = (provider_openai(), default_buckets());
-        let s: Vec<_> = [("urn:z", 0.05), ("urn:a", 0.04)].into_iter().map(|(u, rrf_score)| PlannedSource { urn: u.into(), rrf_score }).collect();
+        let s: Vec<_> = [("urn:z", 0.05), ("urn:a", 0.04)]
+            .into_iter()
+            .map(|(u, rrf_score)| PlannedSource {
+                urn: u.into(),
+                rrf_score,
+            })
+            .collect();
         let v = build(&fixture(&p, &b, &s, Determinism::default()));
-        let urns: Vec<_> = v.get("sources").and_then(Value::as_array).unwrap().iter().map(|x| x.get("urn").and_then(Value::as_str).unwrap()).collect();
+        let urns: Vec<_> = v
+            .get("sources")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|x| x.get("urn").and_then(Value::as_str).unwrap())
+            .collect();
         assert_eq!(urns, vec!["urn:z", "urn:a"]);
     }
 
     #[test]
     fn empty_sources_is_well_formed() {
-        assert!(build_default().get("sources").and_then(Value::as_array).unwrap().is_empty());
+        assert!(build_default()
+            .get("sources")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn empty_retrieval_is_well_formed() {
         let p = provider_openai();
-        assert!(build(&fixture(&p, &[], &[], Determinism::default())).get("retrieval").and_then(Value::as_array).unwrap().is_empty());
+        assert!(build(&fixture(&p, &[], &[], Determinism::default()))
+            .get("retrieval")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn fusion_section_pins_rrf_and_k_constant() {
         let v = build_default();
         let f = v.get("fusion").and_then(Value::as_object).unwrap();
-        assert_eq!((f.get("algorithm").and_then(Value::as_str), f.get("k_constant").and_then(Value::as_u64), f.get("limit").and_then(Value::as_u64)), (Some("rrf"), Some(60), Some(20)));
+        assert_eq!(
+            (
+                f.get("algorithm").and_then(Value::as_str),
+                f.get("k_constant").and_then(Value::as_u64),
+                f.get("limit").and_then(Value::as_u64)
+            ),
+            (Some("rrf"), Some(60), Some(20))
+        );
     }
 
     #[test]
@@ -378,15 +512,31 @@ mod tests {
         let (p, b) = (provider_anthropic(), default_buckets());
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
         let pr = v.get("provider").and_then(Value::as_object).unwrap();
-        assert_eq!((pr.get("name").and_then(Value::as_str), pr.get("supports_citations").and_then(Value::as_bool), pr.get("supports_seed").and_then(Value::as_bool)), (Some("anthropic"), Some(true), Some(false)));
+        assert_eq!(
+            (
+                pr.get("name").and_then(Value::as_str),
+                pr.get("supports_citations").and_then(Value::as_bool),
+                pr.get("supports_seed").and_then(Value::as_bool)
+            ),
+            (Some("anthropic"), Some(true), Some(false))
+        );
     }
 
     #[test]
     fn estimated_cost_pins_keys_and_values() {
         let v = build_default();
         let c = v.get("estimated_cost").and_then(Value::as_object).unwrap();
-        assert_eq!(c.keys().map(String::as_str).collect::<Vec<_>>(), vec!["max_completion_tokens", "prompt_tokens"]);
-        assert_eq!((c.get("prompt_tokens").and_then(Value::as_u64), c.get("max_completion_tokens").and_then(Value::as_u64)), (Some(1500), Some(1024)));
+        assert_eq!(
+            c.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["max_completion_tokens", "prompt_tokens"]
+        );
+        assert_eq!(
+            (
+                c.get("prompt_tokens").and_then(Value::as_u64),
+                c.get("max_completion_tokens").and_then(Value::as_u64)
+            ),
+            (Some(1500), Some(1024))
+        );
     }
 
     #[test]

@@ -22,8 +22,18 @@ impl ServerlessHydrationRequest {
     }
 
     pub fn validate_payload(&self, payload: &[u8]) -> RdbFileResult<()> {
-        let label = format!("serverless hydration range {}", self.relative_path.display());
-        validate_payload_integrity(&label, payload, self.bytes, self.checksum, self.content_hash, true)
+        let label = format!(
+            "serverless hydration range {}",
+            self.relative_path.display()
+        );
+        validate_payload_integrity(
+            &label,
+            payload,
+            self.bytes,
+            self.checksum,
+            self.content_hash,
+            true,
+        )
     }
 }
 
@@ -104,7 +114,10 @@ impl ServerlessFilePlan {
         let mut payload = vec![0u8; len];
         file.read_exact(&mut payload)?;
         request.validate_payload(&payload)?;
-        Ok(ServerlessHydratedRange { request: request.clone(), payload })
+        Ok(ServerlessHydratedRange {
+            request: request.clone(),
+            payload,
+        })
     }
 
     pub fn hydrate_local_request_cached(

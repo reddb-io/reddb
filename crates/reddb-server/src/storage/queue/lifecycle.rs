@@ -1151,13 +1151,32 @@ mod tests {
     fn pop_delete_move_and_tombstone_recording() {
         let (store, t) = seeded("q", &[10, 20, 30]);
         let popped = store.pop_available(&t, "q", QueueSide::Left, 2).unwrap();
-        assert_eq!(popped.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![10, 20]);
+        assert_eq!(
+            popped.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
         assert_eq!(store.available_messages("q", QueueSide::Left), vec![30]);
-        assert_eq!(t.recorded_tombstones().iter().map(|r| r.message_id).collect::<Vec<_>>(), vec![10, 20]);
+        assert_eq!(
+            t.recorded_tombstones()
+                .iter()
+                .map(|r| r.message_id)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
 
         let (store, t) = seeded("q", &[10, 20]);
-        store.mark_pending(&t, "q", 10, "g", "c", deadline_in(1000)).unwrap();
-        assert_eq!(store.pop_available(&t, "q", QueueSide::Left, 10).unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![20]);
+        store
+            .mark_pending(&t, "q", 10, "g", "c", deadline_in(1000))
+            .unwrap();
+        assert_eq!(
+            store
+                .pop_available(&t, "q", QueueSide::Left, 10)
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![20]
+        );
 
         let (store, t) = seeded("q", &[10, 20]);
         store.delete_with_state(&t, "q", 10).unwrap();
@@ -1172,12 +1191,23 @@ mod tests {
         store.seed_payload("src", 100, Value::Boolean(true));
         store.seed_payload("src", 200, Value::Boolean(false));
         let t = QueueTxn::new();
-        assert_eq!(store.move_to_queue(&t, "src", "dst", QueueSide::Left, 5).unwrap(), 2);
+        assert_eq!(
+            store
+                .move_to_queue(&t, "src", "dst", QueueSide::Left, 5)
+                .unwrap(),
+            2
+        );
         assert!(store.available_messages("src", QueueSide::Left).is_empty());
         let dst_ids = store.available_messages("dst", QueueSide::Left);
         assert_eq!(dst_ids.len(), 2);
-        assert_eq!(store.read_message("dst", dst_ids[0]), Some(Value::Boolean(true)));
-        assert_eq!(store.read_message("dst", dst_ids[1]), Some(Value::Boolean(false)));
+        assert_eq!(
+            store.read_message("dst", dst_ids[0]),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(
+            store.read_message("dst", dst_ids[1]),
+            Some(Value::Boolean(false))
+        );
         assert_eq!(t.recorded_tombstones().len(), 2);
     }
 
@@ -1189,31 +1219,68 @@ mod tests {
         let t = QueueTxn::new();
         store.record_dedup(&t, "q", "retry-1", 10, 2_000).unwrap();
         assert_eq!(store.find_dedup("q", "retry-1", 1_000).unwrap(), Some(10));
-        let delivery = store.mark_pending(&t, "q", 10, "workers", "alice", deadline_in(1000)).unwrap();
+        let delivery = store
+            .mark_pending(&t, "q", 10, "workers", "alice", deadline_in(1000))
+            .unwrap();
         store.ack_pending(&t, &delivery).unwrap();
         assert_eq!(store.find_dedup("q", "retry-1", 1_500).unwrap(), Some(10));
         assert_eq!(store.reclaim_expired_dedup(&t, "q", 2_000).unwrap(), 1);
         assert_eq!(store.find_dedup("q", "retry-1", 2_001).unwrap(), None);
 
-        assert_eq!((store.read_max_attempts("q", 1), DEFAULT_READ_MAX_ATTEMPTS), (3, 3));
+        assert_eq!(
+            (store.read_max_attempts("q", 1), DEFAULT_READ_MAX_ATTEMPTS),
+            (3, 3)
+        );
         store.seed_max_attempts("q", 1, 7);
         store.seed_max_attempts("q", 2, 1);
-        assert_eq!((store.read_max_attempts("q", 1), store.read_max_attempts("q", 2), store.read_max_attempts("other", 1)), (7, 1, 3));
+        assert_eq!(
+            (
+                store.read_max_attempts("q", 1),
+                store.read_max_attempts("q", 2),
+                store.read_max_attempts("other", 1)
+            ),
+            (7, 1, 3)
+        );
 
-        store.enqueue_dlq(&t, "orders.dlq", Value::text("payload-1"), Some("account-7")).unwrap();
-        store.enqueue_dlq(&t, "orders.dlq", Value::Integer(42), None).unwrap();
+        store
+            .enqueue_dlq(
+                &t,
+                "orders.dlq",
+                Value::text("payload-1"),
+                Some("account-7"),
+            )
+            .unwrap();
+        store
+            .enqueue_dlq(&t, "orders.dlq", Value::Integer(42), None)
+            .unwrap();
         let snap = store.dlq_snapshot();
         assert_eq!(snap.len(), 2);
-        assert_eq!((snap[0].target.as_str(), &snap[0].original, snap[0].ordering_key.as_deref()), ("orders.dlq", &Value::text("payload-1"), Some("account-7")));
-        assert_eq!((&snap[1].original, snap[1].ordering_key.as_deref()), (&Value::Integer(42), None));
+        assert_eq!(
+            (
+                snap[0].target.as_str(),
+                &snap[0].original,
+                snap[0].ordering_key.as_deref()
+            ),
+            ("orders.dlq", &Value::text("payload-1"), Some("account-7"))
+        );
+        assert_eq!(
+            (&snap[1].original, snap[1].ordering_key.as_deref()),
+            (&Value::Integer(42), None)
+        );
     }
 
     #[test]
     fn pending_lifecycle_idempotency_attempts_deadlines_and_base32() {
         let (store, t) = seeded("q", &[1, 2, 3]);
         assert!(store.release_pending(&t, "does-not-exist").is_ok());
-        assert!(matches!(store.bump_attempt(&t, "nope"), Err(QueueStoreError::UnknownDelivery(_))));
-        assert!(matches!(store.mark_pending(&t, "missing", 1, "g", "c", deadline_in(1000)), Err(QueueStoreError::UnknownQueue(_))));
+        assert!(matches!(
+            store.bump_attempt(&t, "nope"),
+            Err(QueueStoreError::UnknownDelivery(_))
+        ));
+        assert!(matches!(
+            store.mark_pending(&t, "missing", 1, "g", "c", deadline_in(1000)),
+            Err(QueueStoreError::UnknownQueue(_))
+        ));
 
         let d1 = deadline_in(1000);
         let d2 = deadline_in(5000);
@@ -1232,7 +1299,10 @@ mod tests {
         assert_eq!(store.available_messages("q", QueueSide::Right), vec![3, 1]);
 
         let first = store.bump_attempt(&t, &b).unwrap();
-        assert_eq!((first.attempts, first.queue.as_str(), first.message_id), (1, "q", 2));
+        assert_eq!(
+            (first.attempts, first.queue.as_str(), first.message_id),
+            (1, "q", 2)
+        );
         assert_eq!(store.bump_attempt(&t, &b).unwrap().attempts, 2);
         assert_eq!(store.bump_attempt(&t, &b).unwrap().attempts, 3);
 
@@ -1244,9 +1314,15 @@ mod tests {
     #[test]
     fn ack_and_delete_records_one_pending_tombstone_per_call() {
         let (store, t) = seeded("q", &[1, 2, 3]);
-        let d1 = store.mark_pending(&t, "q", 1, "g", "c", deadline_in(1000)).unwrap();
-        let d2 = store.mark_pending(&t, "q", 2, "g", "c", deadline_in(1000)).unwrap();
-        let d3 = store.mark_pending(&t, "q", 3, "g", "c", deadline_in(1000)).unwrap();
+        let d1 = store
+            .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
+            .unwrap();
+        let d2 = store
+            .mark_pending(&t, "q", 2, "g", "c", deadline_in(1000))
+            .unwrap();
+        let d3 = store
+            .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
+            .unwrap();
         assert!(t.recorded_tombstones().is_empty());
 
         store.ack_pending(&t, &d1).unwrap();
@@ -1254,15 +1330,25 @@ mod tests {
         assert_eq!(
             t.recorded_tombstones(),
             vec![
-                TombstoneRecord { queue: "q".into(), message_id: 1 },
-                TombstoneRecord { queue: "q".into(), message_id: 2 },
+                TombstoneRecord {
+                    queue: "q".into(),
+                    message_id: 1
+                },
+                TombstoneRecord {
+                    queue: "q".into(),
+                    message_id: 2
+                },
             ]
         );
         store.release_pending(&t, &d3).unwrap();
-        let d3 = store.mark_pending(&t, "q", 3, "g", "c", deadline_in(1000)).unwrap();
+        let d3 = store
+            .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
+            .unwrap();
         store.bump_attempt(&t, &d3).unwrap();
         store.retire_for_group(&t, &d3).unwrap();
-        store.reclaim_expired(&t, "q", Instant::now() + Duration::from_secs(60)).unwrap();
+        store
+            .reclaim_expired(&t, "q", Instant::now() + Duration::from_secs(60))
+            .unwrap();
         assert_eq!(t.recorded_tombstones().len(), 2);
     }
 }

@@ -296,11 +296,15 @@ mod tests {
                     500,
                     &lag_default(),
                 );
-                assert_eq!((topo.epoch, topo.primary, topo.replicas.is_empty()), (42, primary_ep(), true));
+                assert_eq!(
+                    (topo.epoch, topo.primary, topo.replicas.is_empty()),
+                    (42, primary_ep(), true)
+                );
             }
         }
 
-        let empty = TopologyAdvertiser::advertise(&[], &admin(), 1, primary_ep(), 0, &lag_default());
+        let empty =
+            TopologyAdvertiser::advertise(&[], &admin(), 1, primary_ep(), 0, &lag_default());
         assert!(empty.replicas.is_empty() && empty.primary == primary_ep());
     }
 
@@ -310,7 +314,14 @@ mod tests {
         for (seen_age, expected_healthy) in [(100, true), (DEFAULT_REPLICA_TIMEOUT_MS + 1, false)] {
             let mut shape = shape_one();
             shape[0].last_seen_at_unix_ms = NOW_MS - seen_age;
-            let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 100, &lag_default());
+            let topo = TopologyAdvertiser::advertise(
+                &shape,
+                &admin(),
+                1,
+                primary_ep(),
+                100,
+                &lag_default(),
+            );
             assert_eq!(topo.replicas[0].healthy, expected_healthy);
         }
 
@@ -323,14 +334,24 @@ mod tests {
         ] {
             let mut shape = shape_one();
             shape[0].last_acked_lsn = acked;
-            let lag = LagConfig { records_per_ms: rate, ..lag_default() };
+            let lag = LagConfig {
+                records_per_ms: rate,
+                ..lag_default()
+            };
             let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag);
             assert_eq!(topo.replicas[0].lag_ms, expected_lag);
         }
 
         // Epoch propagated verbatim.
         for epoch in [0, 1, 42, u64::MAX] {
-            let topo = TopologyAdvertiser::advertise(&shape_one(), &admin(), epoch, primary_ep(), 100, &lag_default());
+            let topo = TopologyAdvertiser::advertise(
+                &shape_one(),
+                &admin(),
+                epoch,
+                primary_ep(),
+                100,
+                &lag_default(),
+            );
             assert_eq!(topo.epoch, epoch);
         }
     }
@@ -341,12 +362,31 @@ mod tests {
             decode_topology, decode_topology_from_hello_ack, encode_topology,
             encode_topology_for_hello_ack,
         };
-        let topo = TopologyAdvertiser::advertise(&shape_multi_region(), &admin(), 13, primary_ep(), 500, &lag_default());
-        assert_eq!(decode_topology(&encode_topology(&topo)).unwrap().unwrap(), topo);
-
-        let topo2 = TopologyAdvertiser::advertise(&shape_multi_region(), &operator(), 21, primary_ep(), 500, &lag_default());
+        let topo = TopologyAdvertiser::advertise(
+            &shape_multi_region(),
+            &admin(),
+            13,
+            primary_ep(),
+            500,
+            &lag_default(),
+        );
         assert_eq!(
-            decode_topology_from_hello_ack(&encode_topology_for_hello_ack(&topo2)).unwrap().unwrap(),
+            decode_topology(&encode_topology(&topo)).unwrap().unwrap(),
+            topo
+        );
+
+        let topo2 = TopologyAdvertiser::advertise(
+            &shape_multi_region(),
+            &operator(),
+            21,
+            primary_ep(),
+            500,
+            &lag_default(),
+        );
+        assert_eq!(
+            decode_topology_from_hello_ack(&encode_topology_for_hello_ack(&topo2))
+                .unwrap()
+                .unwrap(),
             topo2
         );
     }

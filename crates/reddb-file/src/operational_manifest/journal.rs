@@ -306,7 +306,11 @@ fn append_changes(file: &mut impl VfsFile, old: &Manifest, new: &Manifest) -> io
         }
         append(
             file,
-            &Record::Segment(key.0.clone(), key.1, new_segments.get(key).map(|e| (*e).clone())),
+            &Record::Segment(
+                key.0.clone(),
+                key.1,
+                new_segments.get(key).map(|e| (*e).clone()),
+            ),
         )?;
     }
     for name in diff_keys(&old.append_only_retired, &new.append_only_retired) {

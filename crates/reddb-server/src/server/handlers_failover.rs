@@ -356,7 +356,10 @@ mod tests {
     }
     impl FailoverPaths {
         fn new(name: &str, key_prefix: &str) -> Self {
-            let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let suffix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
             let dir = std::env::temp_dir().join(format!(
                 "reddb_failover_{name}_{}_{suffix}",
                 std::process::id()
@@ -418,7 +421,10 @@ mod tests {
 
     fn run_promote(runtime: RedDBRuntime) -> (u16, String) {
         let resp = RedDBServer::new(runtime).handle_admin_failover_promote(promote_request());
-        (resp.status, String::from_utf8(resp.body.to_vec()).expect("response body"))
+        (
+            resp.status,
+            String::from_utf8(resp.body.to_vec()).expect("response body"),
+        )
     }
 
     #[test]
@@ -432,10 +438,16 @@ mod tests {
             assert!(body.contains(needle), "{body}");
         }
         assert!(
-            !runtime.primary_replica_timeline_history_path().expect("path").exists(),
+            !runtime
+                .primary_replica_timeline_history_path()
+                .expect("path")
+                .exists(),
             "timeline metadata stays inside database"
         );
-        let timeline = runtime.primary_replica_timeline_history().expect("read").expect("history");
+        let timeline = runtime
+            .primary_replica_timeline_history()
+            .expect("read")
+            .expect("history");
         assert_eq!(timeline.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(timeline.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         assert_eq!(timeline.entries[1].reason, "promote replica-a");
@@ -474,7 +486,10 @@ mod tests {
         );
         let (status, body) = run_promote(runtime);
         assert_eq!(status, 409, "{body}");
-        assert!(body.contains("applied LSN 41") && body.contains("primary LSN 42"), "{body}");
+        assert!(
+            body.contains("applied LSN 41") && body.contains("primary LSN 42"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -533,7 +548,9 @@ mod tests {
 
         let pager = Arc::clone(runtime.db().store().pager().expect("paged store"));
         let pages_before = pager.page_count().expect("page count before checkpoint");
-        let free_before = pager.free_page_count().expect("free pages before checkpoint");
+        let free_before = pager
+            .free_page_count()
+            .expect("free pages before checkpoint");
         let checkpoint_finished = Arc::new(AtomicBool::new(false));
         let completion_order = Arc::new(AtomicUsize::new(0));
         let checkpoint = {
@@ -559,7 +576,10 @@ mod tests {
                 !checkpoint_finished.load(Ordering::SeqCst),
                 "checkpoint finished before exposing an in-flight publication window"
             );
-            assert!(std::time::Instant::now() < deadline, "checkpoint did not reach page publication");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "checkpoint did not reach page publication"
+            );
             thread::yield_now();
         }
 
@@ -577,7 +597,9 @@ mod tests {
         };
 
         assert!(
-            promotion_rx.recv_timeout(Duration::from_millis(10)).is_err(),
+            promotion_rx
+                .recv_timeout(Duration::from_millis(10))
+                .is_err(),
             "promotion returned while checkpoint publication was still in flight"
         );
         checkpoint.join().expect("checkpoint thread");
@@ -587,9 +609,15 @@ mod tests {
         promotion.join().expect("promotion thread");
         let body = String::from_utf8(body).expect("promotion response body");
         assert_eq!(status, 200, "{body}");
-        assert_eq!(promotion_order, 2, "checkpoint must publish before promotion");
+        assert_eq!(
+            promotion_order, 2,
+            "checkpoint must publish before promotion"
+        );
 
-        let history = runtime.primary_replica_timeline_history().expect("read").expect("timeline");
+        let history = runtime
+            .primary_replica_timeline_history()
+            .expect("read")
+            .expect("timeline");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         drop(pager);
@@ -604,11 +632,16 @@ mod tests {
         .expect("cold open after checkpoint and promotion");
         for table in 0..8 {
             let rows = reopened
-                .execute_query(&format!("SELECT id FROM checkpoint_pad_{table} ORDER BY id"))
+                .execute_query(&format!(
+                    "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
+                ))
                 .expect("cold checkpoint rows");
             assert_eq!(rows.result.records.len(), 16, "checkpoint_pad_{table}");
         }
-        let history = reopened.primary_replica_timeline_history().expect("cold").expect("timeline");
+        let history = reopened
+            .primary_replica_timeline_history()
+            .expect("cold")
+            .expect("timeline");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
     }
 
@@ -617,7 +650,11 @@ mod tests {
         if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
             return;
         }
-        for point in ["timeline_before_wal", "timeline_after_wal", "timeline_after_sync"] {
+        for point in [
+            "timeline_before_wal",
+            "timeline_after_wal",
+            "timeline_after_sync",
+        ] {
             let f = FailoverPaths::new(&format!("timeline_crash_{point}"), "admin-promote-crash");
             let root = crate::replication::primary::PrimaryReplication::primary_replica_root_for(
                 &f.data_path,
@@ -636,10 +673,17 @@ mod tests {
                 .env(CRASH_ENV, point)
                 .status()
                 .expect("run crash child");
-            assert_eq!(child.code(), Some(173), "child should crash at {point}, status={child:?}");
+            assert_eq!(
+                child.code(),
+                Some(173),
+                "child should crash at {point}, status={child:?}"
+            );
 
             let recovered = replica_runtime_for_promote(&f.data_path, &f.database_key);
-            let history = recovered.primary_replica_timeline_history().expect("read").expect("history");
+            let history = recovered
+                .primary_replica_timeline_history()
+                .expect("read")
+                .expect("history");
             if point == "timeline_after_sync" {
                 assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
             }

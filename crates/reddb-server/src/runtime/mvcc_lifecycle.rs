@@ -644,7 +644,8 @@ impl RedDBRuntime {
     pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
         let allowed = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .chunks_checkpoint_by_volume(collection, rows);
         ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))

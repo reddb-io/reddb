@@ -14,8 +14,8 @@
 //! download — proving the contract "normal test commands do not
 //! require live HuggingFace network access" for the `local` provider.
 
-use crate::support::{in_memory_runtime as rt, spawn_http_server_for as spawn_http_server};
 use crate::support;
+use crate::support::{in_memory_runtime as rt, spawn_http_server_for as spawn_http_server};
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

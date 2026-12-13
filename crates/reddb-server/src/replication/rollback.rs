@@ -207,8 +207,10 @@ pub enum RollbackError {
     /// should never happen given the election vote rule (ADR 0030); if it
     /// does, the cluster has a deeper consistency fault that needs an
     /// operator, not a silent data loss.
-    #[error("auto-rollback refused: common point {common_point} is below the commit watermark \
-                 {commit_watermark}; recovering to it would roll back committed data")]
+    #[error(
+        "auto-rollback refused: common point {common_point} is below the commit watermark \
+                 {commit_watermark}; recovering to it would roll back committed data"
+    )]
     WatermarkViolation {
         common_point: u64,
         commit_watermark: u64,
@@ -216,15 +218,19 @@ pub enum RollbackError {
     /// The divergent tail could not be persisted to a rollback file.
     /// Recovery aborted **before** removing anything: rollback is never
     /// silent, so if the tail cannot be preserved it is not discarded.
-    #[error("auto-rollback aborted: could not persist divergent tail to a rollback file \
-                 ({reason}); nothing was rolled back")]
+    #[error(
+        "auto-rollback aborted: could not persist divergent tail to a rollback file \
+                 ({reason}); nothing was rolled back"
+    )]
     TailPersistFailed { reason: String },
     /// The recover-to-LSN over the MVCC history store failed. The tail was
     /// already preserved to a rollback file, but the live timeline was not
     /// rolled back; the node must not rejoin until an operator resolves it.
-    #[error("auto-rollback failed: recover-to-LSN {target_lsn} over the MVCC history store \
+    #[error(
+        "auto-rollback failed: recover-to-LSN {target_lsn} over the MVCC history store \
                  failed ({reason}); the divergent tail was preserved but the timeline was not \
-                 rolled back")]
+                 rolled back"
+    )]
     RecoverFailed { target_lsn: u64, reason: String },
 }
 
@@ -364,12 +370,19 @@ mod tests {
 
     impl FakeTransport {
         fn new(available_tail: Vec<TailRecord>) -> Self {
-            Self { available_tail, ..Self::default() }
+            Self {
+                available_tail,
+                ..Self::default()
+            }
         }
     }
 
     impl RollbackTransport for FakeTransport {
-        fn read_divergent_tail(&mut self, from_exclusive: u64, to_inclusive: u64) -> Vec<TailRecord> {
+        fn read_divergent_tail(
+            &mut self,
+            from_exclusive: u64,
+            to_inclusive: u64,
+        ) -> Vec<TailRecord> {
             self.order.push("read");
             self.available_tail
                 .iter()
@@ -384,7 +397,10 @@ mod tests {
                 return Err("disk full".to_string());
             }
             self.persisted = Some(tail.clone());
-            Ok(format!("/data/rollback/lsn-{}-{}.rbk", tail.common_point_lsn, tail.to_lsn))
+            Ok(format!(
+                "/data/rollback/lsn-{}-{}.rbk",
+                tail.common_point_lsn, tail.to_lsn
+            ))
         }
 
         fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String> {
@@ -418,7 +434,9 @@ mod tests {
     }
 
     fn tail(lsns: &[u64], term: u64) -> Vec<TailRecord> {
-        lsns.iter().map(|lsn| TailRecord::new(*lsn, term, vec![*lsn as u8])).collect()
+        lsns.iter()
+            .map(|lsn| TailRecord::new(*lsn, term, vec![*lsn as u8]))
+            .collect()
     }
 
     #[test]
@@ -429,7 +447,10 @@ mod tests {
             (220, 200, 200, 20),
         ] {
             let plan = RollbackPlan::compute(&request(frontier, common, wm)).expect("valid plan");
-            assert_eq!((plan.recover_to_lsn, plan.tail_lsns), (common, expected_tail));
+            assert_eq!(
+                (plan.recover_to_lsn, plan.tail_lsns),
+                (common, expected_tail)
+            );
             assert!(plan.has_divergent_tail());
         }
         assert_eq!(
@@ -455,7 +476,10 @@ mod tests {
 
         assert_eq!((outcome.recovered_to_lsn, outcome.tail_lsns), (200, 30));
         assert!(outcome.rolled_back_tail() && outcome.event_fired);
-        assert_eq!(outcome.rollback_file.as_deref(), Some("/data/rollback/lsn-200-230.rbk"));
+        assert_eq!(
+            outcome.rollback_file.as_deref(),
+            Some("/data/rollback/lsn-200-230.rbk")
+        );
 
         let persisted = tx.persisted.as_ref().expect("tail persisted");
         assert_eq!((persisted.common_point_lsn, persisted.to_lsn), (200, 230));
@@ -464,7 +488,13 @@ mod tests {
 
         let ev = tx.emitted.as_ref().expect("event emitted");
         assert_eq!(
-            (ev.common_point_lsn, ev.tail_to_lsn, ev.tail_lsns, ev.commit_watermark, ev.new_term),
+            (
+                ev.common_point_lsn,
+                ev.tail_to_lsn,
+                ev.tail_lsns,
+                ev.commit_watermark,
+                ev.new_term
+            ),
             (200, 230, 30, 200, 8)
         );
         assert_eq!(ev.rollback_file, "/data/rollback/lsn-200-230.rbk");
@@ -476,7 +506,10 @@ mod tests {
                 term: 8,
             }
         );
-        assert_eq!(tx.order, vec!["read", "persist", "recover", "emit", "rejoin"]);
+        assert_eq!(
+            tx.order,
+            vec!["read", "persist", "recover", "emit", "rejoin"]
+        );
     }
 
     #[test]
@@ -502,7 +535,13 @@ mod tests {
             RollbackCoordinator::run(&request(300, 150, 200), &mut tx).unwrap_err(),
             RollbackError::WatermarkViolation { .. }
         ));
-        assert!(tx.persisted.is_none() && tx.recovered_to.is_none() && tx.emitted.is_none() && tx.rejoined.is_none() && tx.order.is_empty());
+        assert!(
+            tx.persisted.is_none()
+                && tx.recovered_to.is_none()
+                && tx.emitted.is_none()
+                && tx.rejoined.is_none()
+                && tx.order.is_empty()
+        );
 
         // 2. Tail persist failure aborts before recovering.
         let mut tx = FakeTransport::new(tail(&[210, 230], 7));

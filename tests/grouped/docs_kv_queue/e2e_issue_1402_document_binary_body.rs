@@ -11,10 +11,9 @@ use crate::support::in_memory_runtime as runtime;
 //   4. Existing document RQL behaviour (json_extract, body.field, UPDATE SET,
 //      PATCH, reopen) is unchanged with the flag on.
 
-
+use crate::support::PersistentDbPath;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-use crate::support::PersistentDbPath;
 
 fn enable_binary_body(rt: &RedDBRuntime) {
     rt.execute_query("SET CONFIG storage.binary_document_body = true")

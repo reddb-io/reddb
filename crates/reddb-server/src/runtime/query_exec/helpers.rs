@@ -129,9 +129,7 @@ pub(crate) fn extract_entity_ids_in_from_filter(
                 ids.dedup();
                 Some(ids)
             }
-            Filter::And(left, right) => {
-                collect_in_ids(left).or_else(|| collect_in_ids(right))
-            }
+            Filter::And(left, right) => collect_in_ids(left).or_else(|| collect_in_ids(right)),
             _ => None,
         }
     }
@@ -924,9 +922,8 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
     table_name: &str,
     table_alias: &str,
 ) -> RedDBResult<bool> {
-    let resolve = |field: &FieldRef| {
-        try_resolve_entity_filter_field(entity, field, table_name, table_alias)
-    };
+    let resolve =
+        |field: &FieldRef| try_resolve_entity_filter_field(entity, field, table_name, table_alias);
     let eval = |sub: &Filter| {
         evaluate_entity_filter_result_with_db(db, entity, sub, table_name, table_alias)
     };
@@ -942,8 +939,9 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
         },
         Filter::CompareExpr { .. } => {
             let Some(db) = db else { return Ok(true) };
-            let record = runtime_table_record_from_entity(entity.clone())
-                .or_else(|| super::super::record_search_helpers::any_record_from_entity(entity.clone()));
+            let record = runtime_table_record_from_entity(entity.clone()).or_else(|| {
+                super::super::record_search_helpers::any_record_from_entity(entity.clone())
+            });
             let Some(record) = record else {
                 return Ok(false);
             };
@@ -958,8 +956,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
         Filter::And(left, right) => eval(left)? && eval(right)?,
         Filter::Or(left, right) => eval(left)? || eval(right)?,
         Filter::Not(inner) => !eval(inner)?,
-        Filter::IsNull(field) => resolve(field)?.map(|v| v.as_ref() == &Value::Null).unwrap_or(true),
-        Filter::IsNotNull(field) => resolve(field)?.map(|v| v.as_ref() != &Value::Null).unwrap_or(false),
+        Filter::IsNull(field) => resolve(field)?
+            .map(|v| v.as_ref() == &Value::Null)
+            .unwrap_or(true),
+        Filter::IsNotNull(field) => resolve(field)?
+            .map(|v| v.as_ref() != &Value::Null)
+            .unwrap_or(false),
         Filter::In { field, values } => {
             let Some(candidate) = resolve(field)? else {
                 return Ok(false);

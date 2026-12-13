@@ -156,7 +156,12 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     let providers: Map<String, JsonValue> = inputs
         .ai_providers
         .iter()
-        .map(|provider| (provider.clone(), state_json(CapabilityState::Supported, None)))
+        .map(|provider| {
+            (
+                provider.clone(),
+                state_json(CapabilityState::Supported, None),
+            )
+        })
         .collect();
     let mut contracts = Map::new();
     for transport in &inputs.transports_active {

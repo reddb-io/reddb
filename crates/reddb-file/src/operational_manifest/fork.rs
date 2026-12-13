@@ -357,7 +357,9 @@ impl<V: Vfs> OperationalManifest<V> {
 
     /// Read this manifest's fork origin, if it is a fork.
     pub fn fork_origin(&self) -> io::Result<Option<ForkOrigin>> {
-        Ok(self.load_current()?.and_then(|manifest| manifest.fork_origin))
+        Ok(self
+            .load_current()?
+            .and_then(|manifest| manifest.fork_origin))
     }
 
     fn forks_dir(&self) -> PathBuf {
@@ -432,7 +434,10 @@ impl<V: Vfs> OperationalManifest<V> {
         if self.vfs.exists(&fork.root) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("store fork exists alongside promotion staging: {}", origin.name),
+                format!(
+                    "store fork exists alongside promotion staging: {}",
+                    origin.name
+                ),
             ));
         }
 
@@ -480,7 +485,9 @@ impl<V: Vfs> OperationalManifest<V> {
             return Ok(());
         };
         if origin.parent_store == self.store_identity()
-            && self.vfs.exists(&self.archived_parent_handle(&origin.name).root)
+            && self
+                .vfs
+                .exists(&self.archived_parent_handle(&origin.name).root)
         {
             self.clear_fork_origin()?;
         }

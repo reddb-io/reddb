@@ -134,7 +134,10 @@ fn generate_zsh(
     for (long, short) in global_flags {
         match short {
             Some(ch) => {
-                let _ = writeln!(flags_block, "        '(-{ch} --{long})'{{-{ch},--{long}}}'[{long}]'");
+                let _ = writeln!(
+                    flags_block,
+                    "        '(-{ch} --{long})'{{-{ch},--{long}}}'[{long}]'"
+                );
             }
             None => {
                 let _ = writeln!(flags_block, "        '--{long}[{long}]'");
@@ -238,7 +241,10 @@ mod tests {
 
     fn sample_domain_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
         vec![
-            ("server".into(), vec![("grpc".into(), vec!["start".into(), "stop".into()])]),
+            (
+                "server".into(),
+                vec![("grpc".into(), vec!["start".into(), "stop".into()])],
+            ),
             (
                 "query".into(),
                 vec![
@@ -246,7 +252,10 @@ mod tests {
                     ("graph".into(), vec!["traverse".into()]),
                 ],
             ),
-            ("health".into(), vec![("check".into(), vec!["status".into(), "ping".into()])]),
+            (
+                "health".into(),
+                vec![("check".into(), vec!["status".into(), "ping".into()])],
+            ),
         ]
     }
 
@@ -266,7 +275,10 @@ mod tests {
 
         let verbs = complete_partial(&["server", "grpc", ""], &tree);
         assert!(verbs.contains(&"start".to_string()) && verbs.contains(&"stop".to_string()));
-        assert_eq!(complete_partial(&["server", "grpc", "sta"], &tree), vec!["start"]);
+        assert_eq!(
+            complete_partial(&["server", "grpc", "sta"], &tree),
+            vec!["start"]
+        );
 
         let flags = complete_partial(&["server", "grpc", "start", "--"], &tree);
         for f in ["--help", "--json", "--verbose"] {
@@ -293,15 +305,30 @@ mod tests {
             ),
             (
                 Shell::Zsh,
-                &["#compdef red", "_red()", "_arguments", "server", "query", "health", "--help"],
+                &[
+                    "#compdef red",
+                    "_red()",
+                    "_arguments",
+                    "server",
+                    "query",
+                    "health",
+                    "--help",
+                ],
             ),
             (
                 Shell::Fish,
-                &["complete -c red", "-s h -l help", "__fish_use_subcommand", "server", "query"],
+                &[
+                    "complete -c red",
+                    "-s h -l help",
+                    "__fish_use_subcommand",
+                    "server",
+                    "query",
+                ],
             ),
         ];
         for (shell, expected) in cases {
-            let script = generate_completion_script(*shell, &sample_domains(), &sample_global_flags());
+            let script =
+                generate_completion_script(*shell, &sample_domains(), &sample_global_flags());
             for needle in *expected {
                 assert!(script.contains(needle), "{shell:?} missing {needle:?}");
             }

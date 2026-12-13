@@ -155,27 +155,73 @@ mod tests {
     use super::*;
 
     fn caps(citations: bool, seed: bool, temp0: bool, stream: bool) -> Capabilities {
-        Capabilities { supports_citations: citations, supports_seed: seed, supports_temperature_zero: temp0, supports_streaming: stream }
+        Capabilities {
+            supports_citations: citations,
+            supports_seed: seed,
+            supports_temperature_zero: temp0,
+            supports_streaming: stream,
+        }
     }
-    fn full_caps() -> Capabilities { caps(true, true, true, true) }
-    fn no_seed_caps() -> Capabilities { caps(true, false, true, true) }
-    fn no_temp_caps() -> Capabilities { caps(false, false, false, false) }
-    fn inputs() -> Inputs<'static> { Inputs { question: "what is the meaning of life?", sources_fingerprint: "abc123" } }
-    fn ov(temperature: Option<f32>, seed: Option<u64>) -> Overrides { Overrides { temperature, seed } }
+    fn full_caps() -> Capabilities {
+        caps(true, true, true, true)
+    }
+    fn no_seed_caps() -> Capabilities {
+        caps(true, false, true, true)
+    }
+    fn no_temp_caps() -> Capabilities {
+        caps(false, false, false, false)
+    }
+    fn inputs() -> Inputs<'static> {
+        Inputs {
+            question: "what is the meaning of life?",
+            sources_fingerprint: "abc123",
+        }
+    }
+    fn ov(temperature: Option<f32>, seed: Option<u64>) -> Overrides {
+        Overrides { temperature, seed }
+    }
 
     #[test]
-    fn default_temperature_is_zero() { assert_eq!(decide(inputs(), full_caps(), Overrides::default(), Settings::default()).temperature, Some(0.0)); }
+    fn default_temperature_is_zero() {
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                Overrides::default(),
+                Settings::default()
+            )
+            .temperature,
+            Some(0.0)
+        );
+    }
 
     #[test]
     fn default_seed_is_derived_from_question_and_fingerprint() {
-        assert_eq!(decide(inputs(), full_caps(), Overrides::default(), Settings::default()).seed, Some(derive_seed(inputs().question, inputs().sources_fingerprint)));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                Overrides::default(),
+                Settings::default()
+            )
+            .seed,
+            Some(derive_seed(inputs().question, inputs().sources_fingerprint))
+        );
     }
 
     #[test]
     fn default_seed_fits_provider_signed_32_bit_range() {
         for i in 0..1024 {
             let (q, fp) = (format!("question {i}"), format!("fingerprint {i}"));
-            let out = decide(Inputs { question: &q, sources_fingerprint: &fp }, full_caps(), Overrides::default(), Settings::default());
+            let out = decide(
+                Inputs {
+                    question: &q,
+                    sources_fingerprint: &fp,
+                },
+                full_caps(),
+                Overrides::default(),
+                Settings::default(),
+            );
             assert!(out.seed.unwrap() <= i32::MAX as u64);
         }
     }
@@ -183,83 +229,221 @@ mod tests {
     #[test]
     fn explicit_seed_above_portable_range_is_not_reinterpreted() {
         let seed = i32::MAX as u64 + 1;
-        assert_eq!(decide(inputs(), full_caps(), ov(None, Some(seed)), Settings::default()).seed, Some(seed));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                ov(None, Some(seed)),
+                Settings::default()
+            )
+            .seed,
+            Some(seed)
+        );
     }
 
     #[test]
-    fn temperature_override_wins_over_default() { assert_eq!(decide(inputs(), full_caps(), ov(Some(0.7), None), Settings::default()).temperature, Some(0.7)); }
+    fn temperature_override_wins_over_default() {
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                ov(Some(0.7), None),
+                Settings::default()
+            )
+            .temperature,
+            Some(0.7)
+        );
+    }
 
     #[test]
-    fn seed_override_wins_over_derivation() { assert_eq!(decide(inputs(), full_caps(), ov(None, Some(42)), Settings::default()).seed, Some(42)); }
+    fn seed_override_wins_over_derivation() {
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                ov(None, Some(42)),
+                Settings::default()
+            )
+            .seed,
+            Some(42)
+        );
+    }
 
     #[test]
     fn settings_default_temperature_honored_when_no_override() {
-        assert_eq!(decide(inputs(), full_caps(), Overrides::default(), Settings { default_temperature: 0.3 }).temperature, Some(0.3));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                Overrides::default(),
+                Settings {
+                    default_temperature: 0.3
+                }
+            )
+            .temperature,
+            Some(0.3)
+        );
     }
 
     #[test]
     fn override_temperature_beats_settings_default() {
-        assert_eq!(decide(inputs(), full_caps(), ov(Some(0.9), None), Settings { default_temperature: 0.3 }).temperature, Some(0.9));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                ov(Some(0.9), None),
+                Settings {
+                    default_temperature: 0.3
+                }
+            )
+            .temperature,
+            Some(0.9)
+        );
     }
 
     #[test]
     fn no_seed_capability_drops_derived_seed() {
-        let out = decide(inputs(), no_seed_caps(), Overrides::default(), Settings::default());
+        let out = decide(
+            inputs(),
+            no_seed_caps(),
+            Overrides::default(),
+            Settings::default(),
+        );
         assert_eq!((out.seed, out.temperature), (None, Some(0.0)));
     }
 
     #[test]
     fn no_seed_capability_drops_override_seed_too() {
-        assert_eq!(decide(inputs(), no_seed_caps(), ov(None, Some(42)), Settings::default()).seed, None);
+        assert_eq!(
+            decide(
+                inputs(),
+                no_seed_caps(),
+                ov(None, Some(42)),
+                Settings::default()
+            )
+            .seed,
+            None
+        );
     }
 
     #[test]
     fn no_temperature_capability_drops_temperature() {
-        let out = decide(inputs(), no_temp_caps(), Overrides::default(), Settings::default());
+        let out = decide(
+            inputs(),
+            no_temp_caps(),
+            Overrides::default(),
+            Settings::default(),
+        );
         assert_eq!((out.temperature, out.seed), (None, None));
     }
 
     #[test]
     fn no_temperature_capability_drops_override_temperature() {
-        assert_eq!(decide(inputs(), no_temp_caps(), ov(Some(0.7), None), Settings::default()).temperature, None);
+        assert_eq!(
+            decide(
+                inputs(),
+                no_temp_caps(),
+                ov(Some(0.7), None),
+                Settings::default()
+            )
+            .temperature,
+            None
+        );
     }
 
     #[test]
     fn conservative_capabilities_drop_seed_keep_temperature() {
-        let out = decide(inputs(), Capabilities::conservative(), Overrides::default(), Settings::default());
+        let out = decide(
+            inputs(),
+            Capabilities::conservative(),
+            Overrides::default(),
+            Settings::default(),
+        );
         assert_eq!((out.temperature, out.seed), (Some(0.0), None));
     }
 
     #[test]
-    fn derive_seed_is_deterministic_across_calls() { assert_eq!(derive_seed("question", "fp"), derive_seed("question", "fp")); }
+    fn derive_seed_is_deterministic_across_calls() {
+        assert_eq!(derive_seed("question", "fp"), derive_seed("question", "fp"));
+    }
 
     #[test]
-    fn derive_seed_differs_on_question_change() { assert_ne!(derive_seed("question A", "fp"), derive_seed("question B", "fp")); }
+    fn derive_seed_differs_on_question_change() {
+        assert_ne!(
+            derive_seed("question A", "fp"),
+            derive_seed("question B", "fp")
+        );
+    }
 
     #[test]
-    fn derive_seed_differs_on_fingerprint_change() { assert_ne!(derive_seed("question", "fp1"), derive_seed("question", "fp2")); }
+    fn derive_seed_differs_on_fingerprint_change() {
+        assert_ne!(
+            derive_seed("question", "fp1"),
+            derive_seed("question", "fp2")
+        );
+    }
 
     #[test]
-    fn derive_seed_is_injective_across_field_boundary() { assert_ne!(derive_seed("ab", "c"), derive_seed("a", "bc")); }
+    fn derive_seed_is_injective_across_field_boundary() {
+        assert_ne!(derive_seed("ab", "c"), derive_seed("a", "bc"));
+    }
 
     #[test]
     fn decide_is_deterministic_across_calls() {
-        assert_eq!(decide(inputs(), full_caps(), Overrides::default(), Settings::default()), decide(inputs(), full_caps(), Overrides::default(), Settings::default()));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                Overrides::default(),
+                Settings::default()
+            ),
+            decide(
+                inputs(),
+                full_caps(),
+                Overrides::default(),
+                Settings::default()
+            )
+        );
     }
 
     #[test]
     fn applied_carries_both_knobs_when_provider_supports_both() {
-        let out = decide(inputs(), full_caps(), Overrides::default(), Settings::default());
+        let out = decide(
+            inputs(),
+            full_caps(),
+            Overrides::default(),
+            Settings::default(),
+        );
         assert!(out.temperature.is_some() && out.seed.is_some());
     }
 
     #[test]
     fn override_zero_temperature_is_preserved_not_treated_as_missing() {
-        assert_eq!(decide(inputs(), full_caps(), ov(Some(0.0), None), Settings { default_temperature: 0.5 }).temperature, Some(0.0));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                ov(Some(0.0), None),
+                Settings {
+                    default_temperature: 0.5
+                }
+            )
+            .temperature,
+            Some(0.0)
+        );
     }
 
     #[test]
     fn override_zero_seed_is_preserved() {
-        assert_eq!(decide(inputs(), full_caps(), ov(None, Some(0)), Settings::default()).seed, Some(0));
+        assert_eq!(
+            decide(
+                inputs(),
+                full_caps(),
+                ov(None, Some(0)),
+                Settings::default()
+            )
+            .seed,
+            Some(0)
+        );
     }
 }

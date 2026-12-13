@@ -96,7 +96,10 @@ fn recover_removes_pending_drop_and_quarantines_orphans() {
     write_collection(&manifest, "orphan", b"orphan");
     let _drop = manifest.prepare_collection_drop("gone").unwrap();
 
-    assert_eq!(manifest.recover_or_bootstrap(&[]).unwrap(), vec!["gone".to_string()]);
+    assert_eq!(
+        manifest.recover_or_bootstrap(&[]).unwrap(),
+        vec!["gone".to_string()]
+    );
     assert!(manifest.collection_path_for_test("live").exists());
     assert!(!manifest.collection_path_for_test("gone").exists());
     assert!(!manifest.collection_path_for_test("orphan").exists());
@@ -109,14 +112,28 @@ fn create_and_drop_collection_are_idempotent_and_escape_names() {
     manifest.create_collection("tenant/a b").unwrap();
     let first_generation = manifest.read_generation_for_test().unwrap();
     manifest.create_collection("tenant/a b").unwrap();
-    assert_eq!(manifest.read_generation_for_test().unwrap(), first_generation);
+    assert_eq!(
+        manifest.read_generation_for_test().unwrap(),
+        first_generation
+    );
     let col_path = manifest.collection_path_for_test("tenant/a b");
     assert!(col_path.exists());
-    assert!(col_path.file_name().unwrap().to_string_lossy().contains("%2F"));
+    assert!(col_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .contains("%2F"));
 
     let _drop = manifest.prepare_collection_drop("missing").unwrap();
-    assert_eq!(manifest.read_generation_for_test().unwrap(), first_generation);
-    manifest.prepare_collection_drop("tenant/a b").unwrap().finish().unwrap();
+    assert_eq!(
+        manifest.read_generation_for_test().unwrap(),
+        first_generation
+    );
+    manifest
+        .prepare_collection_drop("tenant/a b")
+        .unwrap()
+        .finish()
+        .unwrap();
     assert!(!col_path.exists());
     assert!(manifest.read_generation_for_test().unwrap() > first_generation);
 }
@@ -129,18 +146,30 @@ fn collection_rename_keeps_files_and_is_idempotent() {
     fs::write(&old_path, b"preserved").unwrap();
     let generation = manifest.read_generation_for_test().unwrap();
 
-    manifest.rename_collections(&[("red_queue_meta", "red.queue.meta")]).unwrap();
+    manifest
+        .rename_collections(&[("red_queue_meta", "red.queue.meta")])
+        .unwrap();
     let published = manifest.load_current().unwrap().unwrap();
     assert!(!published.collections.contains_key("red_queue_meta"));
-    assert_eq!(published.collections["red.queue.meta"].path, "red_queue_meta.rcol");
+    assert_eq!(
+        published.collections["red.queue.meta"].path,
+        "red_queue_meta.rcol"
+    );
     assert_eq!(fs::read(&old_path).unwrap(), b"preserved");
     assert_eq!(published.generation, generation + 1);
     assert_eq!(
-        manifest.create_collection("red_queue_meta").unwrap_err().kind(),
+        manifest
+            .create_collection("red_queue_meta")
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::AlreadyExists
     );
-    manifest.recover_or_bootstrap(&["red.queue.meta".into()]).unwrap();
-    manifest.rename_collections(&[("red_queue_meta", "red.queue.meta")]).unwrap();
+    manifest
+        .recover_or_bootstrap(&["red.queue.meta".into()])
+        .unwrap();
+    manifest
+        .rename_collections(&[("red_queue_meta", "red.queue.meta")])
+        .unwrap();
     assert_eq!(manifest.read_generation_for_test().unwrap(), generation + 1);
     assert_eq!(fs::read(&old_path).unwrap(), b"preserved");
 }
@@ -196,7 +225,9 @@ fn collection_rename_preserves_a_live_shared_fork() {
     let (_dir, manifest) = temp_manifest();
     manifest.create_collection("red_config").unwrap();
     manifest.create_fork("shared", 1).unwrap();
-    manifest.rename_collections(&[("red_config", "red.config")]).unwrap();
+    manifest
+        .rename_collections(&[("red_config", "red.config")])
+        .unwrap();
     let parent = manifest.load_current().unwrap().unwrap();
     assert!(parent.collections.contains_key("red.config"));
     assert!(!parent.collections.contains_key("red_config"));
@@ -205,7 +236,8 @@ fn collection_rename_preserves_a_live_shared_fork() {
     let source = fork.load_current().unwrap().unwrap().collections["red_config"]
         .source
         .clone();
-    fork.rename_collections(&[("red_config", "red.config")]).unwrap();
+    fork.rename_collections(&[("red_config", "red.config")])
+        .unwrap();
     let after = fork.load_current().unwrap().unwrap();
     assert_eq!(after.collections["red.config"].source, source);
     assert!(after.fork_origin.is_some());
@@ -217,19 +249,33 @@ fn renamed_collection_keeps_fork_isolation_and_drop_uses_recorded_path() {
     manifest.create_collection("red_config").unwrap();
     let old_path = manifest.collection_path_for_test("red_config");
     fs::write(&old_path, b"before fork").unwrap();
-    manifest.rename_collections(&[("red_config", "red.config")]).unwrap();
+    manifest
+        .rename_collections(&[("red_config", "red.config")])
+        .unwrap();
     manifest.create_fork("child", 1).unwrap();
-    manifest.materialize_forks_before_write("red.config").unwrap();
+    manifest
+        .materialize_forks_before_write("red.config")
+        .unwrap();
     fs::write(&old_path, b"after fork").unwrap();
 
     let fork = manifest.fork_handle("child");
     let child = fork.load_current().unwrap().unwrap();
     let entry = &child.collections["red.config"];
     assert!(entry.source.is_none());
-    assert_eq!(fs::read(fork.collections_dir().join(&entry.path)).unwrap(), b"before fork");
-    manifest.prepare_collection_drop("red.config").unwrap().finish().unwrap();
+    assert_eq!(
+        fs::read(fork.collections_dir().join(&entry.path)).unwrap(),
+        b"before fork"
+    );
+    manifest
+        .prepare_collection_drop("red.config")
+        .unwrap()
+        .finish()
+        .unwrap();
     assert!(!old_path.exists());
-    assert_eq!(fs::read(fork.collections_dir().join(&entry.path)).unwrap(), b"before fork");
+    assert_eq!(
+        fs::read(fork.collections_dir().join(&entry.path)).unwrap(),
+        b"before fork"
+    );
 }
 
 #[test]
@@ -238,7 +284,12 @@ fn next_manifest_helper_writes_next_file_without_publishing() {
     manifest.recover_or_bootstrap(&[]).unwrap();
     manifest.write_next_manifest_for_test("future").unwrap();
     assert!(manifest.root.join(NEXT_MANIFEST_FILE).exists());
-    assert!(manifest.load_current().unwrap().unwrap().collections.is_empty());
+    assert!(manifest
+        .load_current()
+        .unwrap()
+        .unwrap()
+        .collections
+        .is_empty());
 }
 
 #[test]
@@ -314,7 +365,10 @@ fn fork_recovery_quarantines_partial_hydration_artifact() {
     assert_eq!(read_collection(&parent, "users"), b"complete-parent-copy");
     let forks = parent.list_forks().unwrap();
     assert_eq!(forks.len(), 1);
-    assert_eq!(forks[0].hydration_state, ForkHydrationState::SharedByReference);
+    assert_eq!(
+        forks[0].hydration_state,
+        ForkHydrationState::SharedByReference
+    );
 }
 
 #[test]
@@ -363,7 +417,10 @@ fn parent_recovery_retains_dropped_collection_file_referenced_by_live_fork() {
     parent.create_fork("exp", 12).unwrap();
     let _drop = parent.prepare_collection_drop("users").unwrap();
 
-    assert_eq!(parent.recover_or_bootstrap(&[]).unwrap(), vec!["users".to_string()]);
+    assert_eq!(
+        parent.recover_or_bootstrap(&[]).unwrap(),
+        vec!["users".to_string()]
+    );
     assert!(
         parent.collection_path_for_test("users").exists(),
         "live fork source must keep the parent artifact available"
@@ -393,11 +450,20 @@ fn detach_fork_hydrates_and_survives_parent_removal() {
 
     assert!(parent.list_forks().unwrap().is_empty());
     assert!(detached.fork_origin().unwrap().is_none());
-    assert_eq!(read_collection(&detached, "users"), b"successful-experiment");
+    assert_eq!(
+        read_collection(&detached, "users"),
+        b"successful-experiment"
+    );
 
     fs::remove_dir_all(&parent.root).unwrap();
-    assert_eq!(detached.recover_or_bootstrap(&[]).unwrap(), Vec::<String>::new());
-    assert_eq!(read_collection(&detached, "users"), b"successful-experiment");
+    assert_eq!(
+        detached.recover_or_bootstrap(&[]).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        read_collection(&detached, "users"),
+        b"successful-experiment"
+    );
 }
 
 #[test]
@@ -414,7 +480,10 @@ fn promote_fork_replaces_primary_and_archives_parent() {
     assert_eq!(read_collection(&parent, "users"), b"new-primary");
     assert!(parent.fork_origin().unwrap().is_none());
     assert!(parent.list_forks().unwrap().is_empty());
-    assert_eq!(read_collection(&outcome.archived_parent, "users"), b"old-primary");
+    assert_eq!(
+        read_collection(&outcome.archived_parent, "users"),
+        b"old-primary"
+    );
 }
 
 #[test]
@@ -430,7 +499,10 @@ fn promotion_recovery_resumes_after_fork_moves_to_staging() {
     assert_eq!(read_collection(&parent, "users"), b"new-primary");
     assert!(parent.fork_origin().unwrap().is_none());
     assert!(parent.list_forks().unwrap().is_empty());
-    assert_eq!(read_collection(&parent.archived_parent_handle("exp"), "users"), b"old-primary");
+    assert_eq!(
+        read_collection(&parent.archived_parent_handle("exp"), "users"),
+        b"old-primary"
+    );
 }
 
 #[test]
@@ -466,8 +538,14 @@ fn detach_fork_releases_parent_retention_pin() {
 #[test]
 fn fork_creation_rejects_duplicate_and_missing_parent() {
     let (_dir, parent) = temp_manifest();
-    assert_eq!(parent.create_fork("exp", 0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        parent.create_fork("exp", 0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     parent.recover_or_bootstrap(&[]).unwrap();
     parent.create_fork("exp", 0).unwrap();
-    assert_eq!(parent.create_fork("exp", 0).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        parent.create_fork("exp", 0).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
 }

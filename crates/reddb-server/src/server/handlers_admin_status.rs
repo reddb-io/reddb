@@ -47,8 +47,14 @@ impl RedDBServer {
             unreachable!()
         };
         if let Some(last) = backup.last_backup.as_ref() {
-            backup_obj.insert("last_success_unix_ms".to_string(), JsonValue::Number(last.timestamp as f64));
-            backup_obj.insert("last_duration_ms".to_string(), JsonValue::Number(last.duration_ms as f64));
+            backup_obj.insert(
+                "last_success_unix_ms".to_string(),
+                JsonValue::Number(last.timestamp as f64),
+            );
+            backup_obj.insert(
+                "last_duration_ms".to_string(),
+                JsonValue::Number(last.duration_ms as f64),
+            );
             backup_obj.insert(
                 "age_seconds".to_string(),
                 JsonValue::Number(((now_ms.saturating_sub(last.timestamp)) as f64) / 1000.0),
@@ -111,14 +117,29 @@ impl RedDBServer {
         let limits = self.runtime.resource_limits();
         let mut limits_obj = Map::new();
         for (k, v) in [
-            ("max_db_size_bytes", limits.max_db_size_bytes.map(|v| v as f64)),
+            (
+                "max_db_size_bytes",
+                limits.max_db_size_bytes.map(|v| v as f64),
+            ),
             ("max_connections", limits.max_connections.map(|v| v as f64)),
             ("max_qps", limits.max_qps.map(|v| v as f64)),
             ("max_batch_size", limits.max_batch_size.map(|v| v as f64)),
-            ("max_memory_bytes", limits.max_memory_bytes.map(|v| v as f64)),
-            ("max_query_duration_ms", limits.max_query_duration.map(|d| d.as_millis() as f64)),
-            ("max_result_bytes", limits.max_result_bytes.map(|v| v as f64)),
-            ("max_concurrent_queries", limits.max_concurrent_queries.map(|v| v as f64)),
+            (
+                "max_memory_bytes",
+                limits.max_memory_bytes.map(|v| v as f64),
+            ),
+            (
+                "max_query_duration_ms",
+                limits.max_query_duration.map(|d| d.as_millis() as f64),
+            ),
+            (
+                "max_result_bytes",
+                limits.max_result_bytes.map(|v| v as f64),
+            ),
+            (
+                "max_concurrent_queries",
+                limits.max_concurrent_queries.map(|v| v as f64),
+            ),
         ] {
             if let Some(v) = v {
                 limits_obj.insert(k.to_string(), JsonValue::Number(v));
@@ -143,7 +164,10 @@ impl RedDBServer {
             unreachable!()
         };
         if let Some(ready_at) = lifecycle.ready_at_ms() {
-            object.insert("ready_at_unix_ms".to_string(), JsonValue::Number(ready_at as f64));
+            object.insert(
+                "ready_at_unix_ms".to_string(),
+                JsonValue::Number(ready_at as f64),
+            );
         }
         if let Some(backend) = backend_kind {
             object.insert("remote_backend".to_string(), JsonValue::String(backend));

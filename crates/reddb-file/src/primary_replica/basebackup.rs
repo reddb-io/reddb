@@ -111,7 +111,9 @@ impl PrimaryReplicaBaseBackupManifest {
     pub fn validate(&self) -> RdbFileResult<()> {
         validate_relative_path(&self.snapshot_relative_path, "base backup snapshot")?;
         if self.chunks.is_empty() {
-            return Err(invalid("base backup manifest must contain at least one chunk"));
+            return Err(invalid(
+                "base backup manifest must contain at least one chunk",
+            ));
         }
         let mut expected_offset = 0u64;
         for (index, chunk) in self.chunks.iter().enumerate() {

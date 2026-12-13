@@ -273,13 +273,32 @@ mod tests {
 
     fn sample_result() -> AskResult {
         AskResult {
-            answer: "The capital is Lisbon [^1].".into(), reasoning: crate::json::Value::Null,
-            exploratory_queries: crate::json::Value::Array(Vec::new()), final_query: None, final_query_params: crate::json::Value::Array(Vec::new()),
-            sources_flat: vec![SourceRow { urn: "urn:reddb:row:cities/42".into(), payload: "{\"name\":\"Lisbon\"}".into() }],
-            citations: vec![EnvCitation { marker: 1, urn: "urn:reddb:row:cities/42".into() }],
-            validation: EnvValidation { ok: true, warnings: vec![], errors: vec![] },
-            cache_hit: false, provider: "openai".into(), model: "gpt-4o-mini".into(),
-            prompt_tokens: 123, completion_tokens: 17, cost_usd: 0.0042, effective_mode: Mode::Strict, retry_count: 0,
+            answer: "The capital is Lisbon [^1].".into(),
+            reasoning: crate::json::Value::Null,
+            exploratory_queries: crate::json::Value::Array(Vec::new()),
+            final_query: None,
+            final_query_params: crate::json::Value::Array(Vec::new()),
+            sources_flat: vec![SourceRow {
+                urn: "urn:reddb:row:cities/42".into(),
+                payload: "{\"name\":\"Lisbon\"}".into(),
+            }],
+            citations: vec![EnvCitation {
+                marker: 1,
+                urn: "urn:reddb:row:cities/42".into(),
+            }],
+            validation: EnvValidation {
+                ok: true,
+                warnings: vec![],
+                errors: vec![],
+            },
+            cache_hit: false,
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            prompt_tokens: 123,
+            completion_tokens: 17,
+            cost_usd: 0.0042,
+            effective_mode: Mode::Strict,
+            retry_count: 0,
         }
     }
 
@@ -292,60 +311,161 @@ mod tests {
     #[test]
     fn build_emits_every_top_level_field() {
         let (r, reply) = (sample_result(), build(&sample_result()));
-        assert_eq!((&reply.answer, &reply.provider, &reply.model, reply.prompt_tokens, reply.completion_tokens, reply.cost_usd, reply.cache_hit, reply.retry_count),
-            (&r.answer, &r.provider, &r.model, r.prompt_tokens, r.completion_tokens, r.cost_usd, r.cache_hit, r.retry_count));
-        assert_eq!((reply.mode.as_str(), reply.reasoning_json.as_str(), reply.exploratory_queries_json.as_str(), reply.final_query.as_deref(), reply.final_query_params_json.as_str()),
-            ("strict", "null", "[]", None, "[]"));
-        assert!(reply.validation.ok && reply.citations.len() == 1 && reply.citations[0].marker == 1);
+        assert_eq!(
+            (
+                &reply.answer,
+                &reply.provider,
+                &reply.model,
+                reply.prompt_tokens,
+                reply.completion_tokens,
+                reply.cost_usd,
+                reply.cache_hit,
+                reply.retry_count
+            ),
+            (
+                &r.answer,
+                &r.provider,
+                &r.model,
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.cost_usd,
+                r.cache_hit,
+                r.retry_count
+            )
+        );
+        assert_eq!(
+            (
+                reply.mode.as_str(),
+                reply.reasoning_json.as_str(),
+                reply.exploratory_queries_json.as_str(),
+                reply.final_query.as_deref(),
+                reply.final_query_params_json.as_str()
+            ),
+            ("strict", "null", "[]", None, "[]")
+        );
+        assert!(
+            reply.validation.ok && reply.citations.len() == 1 && reply.citations[0].marker == 1
+        );
         assert!(reply.sources_flat_json.starts_with('[') && reply.sources_flat_json.ends_with(']'));
     }
 
     #[test]
-    fn mode_strict_serialises_as_strict() { assert_eq!(build_with(|r| r.effective_mode = Mode::Strict).mode, "strict"); }
+    fn mode_strict_serialises_as_strict() {
+        assert_eq!(
+            build_with(|r| r.effective_mode = Mode::Strict).mode,
+            "strict"
+        );
+    }
 
     #[test]
-    fn mode_lenient_serialises_as_lenient() { assert_eq!(build_with(|r| r.effective_mode = Mode::Lenient).mode, "lenient"); }
+    fn mode_lenient_serialises_as_lenient() {
+        assert_eq!(
+            build_with(|r| r.effective_mode = Mode::Lenient).mode,
+            "lenient"
+        );
+    }
 
     #[test]
     fn citations_sorted_by_marker_ascending() {
-        let reply = build_with(|r| r.citations = [(3, "urn:c"), (1, "urn:a"), (2, "urn:b")].into_iter().map(|(marker, u)| EnvCitation { marker, urn: u.into() }).collect());
-        assert_eq!(reply.citations.iter().map(|c| c.marker).collect::<Vec<_>>(), vec![1, 2, 3]);
+        let reply = build_with(|r| {
+            r.citations = [(3, "urn:c"), (1, "urn:a"), (2, "urn:b")]
+                .into_iter()
+                .map(|(marker, u)| EnvCitation {
+                    marker,
+                    urn: u.into(),
+                })
+                .collect()
+        });
+        assert_eq!(
+            reply.citations.iter().map(|c| c.marker).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 
     #[test]
     fn citation_same_marker_is_stable() {
-        let reply = build_with(|r| r.citations = ["urn:first", "urn:second"].into_iter().map(|u| EnvCitation { marker: 1, urn: u.into() }).collect());
-        assert_eq!((reply.citations[0].urn.as_str(), reply.citations[1].urn.as_str()), ("urn:first", "urn:second"));
+        let reply = build_with(|r| {
+            r.citations = ["urn:first", "urn:second"]
+                .into_iter()
+                .map(|u| EnvCitation {
+                    marker: 1,
+                    urn: u.into(),
+                })
+                .collect()
+        });
+        assert_eq!(
+            (
+                reply.citations[0].urn.as_str(),
+                reply.citations[1].urn.as_str()
+            ),
+            ("urn:first", "urn:second")
+        );
     }
 
     #[test]
     fn sources_flat_preserves_order_verbatim() {
-        let reply = build_with(|r| r.sources_flat = ["urn:b", "urn:a"].into_iter().map(|u| SourceRow { urn: u.into(), payload: "{}".into() }).collect());
-        assert!(reply.sources_flat_json.find("urn:b").unwrap() < reply.sources_flat_json.find("urn:a").unwrap());
+        let reply = build_with(|r| {
+            r.sources_flat = ["urn:b", "urn:a"]
+                .into_iter()
+                .map(|u| SourceRow {
+                    urn: u.into(),
+                    payload: "{}".into(),
+                })
+                .collect()
+        });
+        assert!(
+            reply.sources_flat_json.find("urn:b").unwrap()
+                < reply.sources_flat_json.find("urn:a").unwrap()
+        );
     }
 
     #[test]
-    fn empty_sources_serialises_as_empty_array() { assert_eq!(build_with(|r| r.sources_flat.clear()).sources_flat_json, "[]"); }
+    fn empty_sources_serialises_as_empty_array() {
+        assert_eq!(
+            build_with(|r| r.sources_flat.clear()).sources_flat_json,
+            "[]"
+        );
+    }
 
     #[test]
-    fn empty_citations_yields_empty_vec_not_panic() { assert!(build_with(|r| r.citations.clear()).citations.is_empty()); }
+    fn empty_citations_yields_empty_vec_not_panic() {
+        assert!(build_with(|r| r.citations.clear()).citations.is_empty());
+    }
 
     #[test]
     fn sources_flat_json_keys_alphabetised() {
-        let json = build_with(|r| r.sources_flat = vec![SourceRow { urn: "urn:x".into(), payload: "p".into() }]).sources_flat_json;
+        let json = build_with(|r| {
+            r.sources_flat = vec![SourceRow {
+                urn: "urn:x".into(),
+                payload: "p".into(),
+            }]
+        })
+        .sources_flat_json;
         assert!(json.find("\"payload\"").unwrap() < json.find("\"urn\"").unwrap());
     }
 
     #[test]
     fn sources_flat_json_escapes_quotes_and_backslashes() {
-        let json = build_with(|r| r.sources_flat = vec![SourceRow { urn: "urn:row".into(), payload: "{\"k\":\"v\\\"\"}".into() }]).sources_flat_json;
+        let json = build_with(|r| {
+            r.sources_flat = vec![SourceRow {
+                urn: "urn:row".into(),
+                payload: "{\"k\":\"v\\\"\"}".into(),
+            }]
+        })
+        .sources_flat_json;
         let parsed: crate::serde_json::Value = crate::serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.as_array().unwrap().len(), 1);
     }
 
     #[test]
     fn sources_flat_json_escapes_control_chars() {
-        let json = build_with(|r| r.sources_flat = vec![SourceRow { urn: "urn:row".into(), payload: "line1\nline2\ttab\u{0001}ctrl".into() }]).sources_flat_json;
+        let json = build_with(|r| {
+            r.sources_flat = vec![SourceRow {
+                urn: "urn:row".into(),
+                payload: "line1\nline2\ttab\u{0001}ctrl".into(),
+            }]
+        })
+        .sources_flat_json;
         let parsed: crate::serde_json::Value = crate::serde_json::from_str(&json).unwrap();
         let payload = parsed.as_array().unwrap()[0]["payload"].as_str().unwrap();
         assert!(payload.contains('\n') && payload.contains('\t') && payload.contains('\u{0001}'));
@@ -353,19 +473,51 @@ mod tests {
 
     #[test]
     fn validation_warnings_and_errors_roundtrip() {
-        let reply = build_with(|r| r.validation = EnvValidation {
-            ok: false,
-            warnings: vec![ValidationWarning { kind: "malformed".into(), detail: "missing marker".into() }],
-            errors: vec![ValidationError { kind: "out_of_range".into(), detail: "marker > sources".into() }],
+        let reply = build_with(|r| {
+            r.validation = EnvValidation {
+                ok: false,
+                warnings: vec![ValidationWarning {
+                    kind: "malformed".into(),
+                    detail: "missing marker".into(),
+                }],
+                errors: vec![ValidationError {
+                    kind: "out_of_range".into(),
+                    detail: "marker > sources".into(),
+                }],
+            }
         });
-        assert!(!reply.validation.ok && reply.validation.warnings.len() == 1 && reply.validation.errors.len() == 1);
-        assert_eq!((reply.validation.warnings[0].kind.as_str(), reply.validation.warnings[0].detail.as_str(), reply.validation.errors[0].kind.as_str()), ("malformed", "missing marker", "out_of_range"));
+        assert!(
+            !reply.validation.ok
+                && reply.validation.warnings.len() == 1
+                && reply.validation.errors.len() == 1
+        );
+        assert_eq!(
+            (
+                reply.validation.warnings[0].kind.as_str(),
+                reply.validation.warnings[0].detail.as_str(),
+                reply.validation.errors[0].kind.as_str()
+            ),
+            ("malformed", "missing marker", "out_of_range")
+        );
     }
 
     #[test]
     fn cache_hit_records_zero_cost_and_tokens_when_zero() {
-        let reply = build_with(|r| { r.cache_hit = true; r.prompt_tokens = 0; r.completion_tokens = 0; r.cost_usd = 0.0; });
-        assert_eq!((reply.cache_hit, reply.prompt_tokens, reply.completion_tokens, reply.cost_usd), (true, 0, 0, 0.0));
+        let reply = build_with(|r| {
+            r.cache_hit = true;
+            r.prompt_tokens = 0;
+            r.completion_tokens = 0;
+            r.cost_usd = 0.0;
+        });
+        assert_eq!(
+            (
+                reply.cache_hit,
+                reply.prompt_tokens,
+                reply.completion_tokens,
+                reply.cost_usd
+            ),
+            (true, 0, 0, 0.0)
+        );
     }
 
     #[test]
@@ -377,9 +529,22 @@ mod tests {
     #[test]
     fn does_not_expose_seed_or_temperature() {
         let GrpcAskReply {
-            answer: _, sources_flat_json: _, citations: _, validation: _, provider: _, model: _,
-            prompt_tokens: _, completion_tokens: _, cost_usd: _, cache_hit: _, mode: _, retry_count: _,
-            reasoning_json: _, exploratory_queries_json: _, final_query: _, final_query_params_json: _,
+            answer: _,
+            sources_flat_json: _,
+            citations: _,
+            validation: _,
+            provider: _,
+            model: _,
+            prompt_tokens: _,
+            completion_tokens: _,
+            cost_usd: _,
+            cache_hit: _,
+            mode: _,
+            retry_count: _,
+            reasoning_json: _,
+            exploratory_queries_json: _,
+            final_query: _,
+            final_query_params_json: _,
         } = build(&sample_result());
     }
 
@@ -387,10 +552,22 @@ mod tests {
     fn ask_reply_proto_tags_pinned() {
         assert_eq!(
             [
-                ask_reply::ANSWER, ask_reply::SOURCES_FLAT_JSON, ask_reply::CITATIONS, ask_reply::VALIDATION,
-                ask_reply::PROVIDER, ask_reply::MODEL, ask_reply::PROMPT_TOKENS, ask_reply::COMPLETION_TOKENS,
-                ask_reply::COST_USD, ask_reply::CACHE_HIT, ask_reply::MODE, ask_reply::RETRY_COUNT,
-                ask_reply::REASONING_JSON, ask_reply::EXPLORATORY_QUERIES_JSON, ask_reply::FINAL_QUERY, ask_reply::FINAL_QUERY_PARAMS_JSON,
+                ask_reply::ANSWER,
+                ask_reply::SOURCES_FLAT_JSON,
+                ask_reply::CITATIONS,
+                ask_reply::VALIDATION,
+                ask_reply::PROVIDER,
+                ask_reply::MODEL,
+                ask_reply::PROMPT_TOKENS,
+                ask_reply::COMPLETION_TOKENS,
+                ask_reply::COST_USD,
+                ask_reply::CACHE_HIT,
+                ask_reply::MODE,
+                ask_reply::RETRY_COUNT,
+                ask_reply::REASONING_JSON,
+                ask_reply::EXPLORATORY_QUERIES_JSON,
+                ask_reply::FINAL_QUERY,
+                ask_reply::FINAL_QUERY_PARAMS_JSON,
             ],
             [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
@@ -399,10 +576,22 @@ mod tests {
     #[test]
     fn ask_reply_proto_tags_are_unique_and_contiguous() {
         let tags = [
-            ask_reply::ANSWER, ask_reply::SOURCES_FLAT_JSON, ask_reply::CITATIONS, ask_reply::VALIDATION,
-            ask_reply::PROVIDER, ask_reply::MODEL, ask_reply::PROMPT_TOKENS, ask_reply::COMPLETION_TOKENS,
-            ask_reply::COST_USD, ask_reply::CACHE_HIT, ask_reply::MODE, ask_reply::RETRY_COUNT,
-            ask_reply::REASONING_JSON, ask_reply::EXPLORATORY_QUERIES_JSON, ask_reply::FINAL_QUERY, ask_reply::FINAL_QUERY_PARAMS_JSON,
+            ask_reply::ANSWER,
+            ask_reply::SOURCES_FLAT_JSON,
+            ask_reply::CITATIONS,
+            ask_reply::VALIDATION,
+            ask_reply::PROVIDER,
+            ask_reply::MODEL,
+            ask_reply::PROMPT_TOKENS,
+            ask_reply::COMPLETION_TOKENS,
+            ask_reply::COST_USD,
+            ask_reply::CACHE_HIT,
+            ask_reply::MODE,
+            ask_reply::RETRY_COUNT,
+            ask_reply::REASONING_JSON,
+            ask_reply::EXPLORATORY_QUERIES_JSON,
+            ask_reply::FINAL_QUERY,
+            ask_reply::FINAL_QUERY_PARAMS_JSON,
         ];
         let mut sorted = tags.to_vec();
         sorted.sort();
@@ -413,19 +602,50 @@ mod tests {
 
     #[test]
     fn nested_message_proto_tags_pinned() {
-        assert_eq!((citation::MARKER, citation::URN, validation::OK, validation::WARNINGS, validation::ERRORS, validation_item::KIND, validation_item::DETAIL), (1, 2, 1, 2, 3, 1, 2));
+        assert_eq!(
+            (
+                citation::MARKER,
+                citation::URN,
+                validation::OK,
+                validation::WARNINGS,
+                validation::ERRORS,
+                validation_item::KIND,
+                validation_item::DETAIL
+            ),
+            (1, 2, 1, 2, 3, 1, 2)
+        );
     }
 
     #[test]
     fn field_set_matches_json_envelope() {
         let envelope = crate::runtime::ai::ask_response_envelope::build(&sample_result());
-        let keys: Vec<_> = envelope.as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<_> = envelope
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         let expected = [
-            "answer", "cache_hit", "citations", "completion_tokens", "cost_usd", "exploratory_queries",
-            "final_query", "final_query_params", "mode", "model", "prompt_tokens", "provider",
-            "reasoning", "retry_count", "sources_flat", "validation",
+            "answer",
+            "cache_hit",
+            "citations",
+            "completion_tokens",
+            "cost_usd",
+            "exploratory_queries",
+            "final_query",
+            "final_query_params",
+            "mode",
+            "model",
+            "prompt_tokens",
+            "provider",
+            "reasoning",
+            "retry_count",
+            "sources_flat",
+            "validation",
         ];
-        for k in &expected { assert!(keys.contains(k), "envelope missing key {k}"); }
+        for k in &expected {
+            assert!(keys.contains(k), "envelope missing key {k}");
+        }
         assert_eq!(keys.len(), expected.len());
     }
 }

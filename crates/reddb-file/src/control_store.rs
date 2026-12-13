@@ -22,7 +22,11 @@ fn lock_unpoisoned(m: &Mutex<()>) -> MutexGuard<'_, ()> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn read_or_default<T>(path: &Path, decode: impl FnOnce(&[u8]) -> RdbFileResult<T>, default: impl FnOnce() -> T) -> RdbFileResult<T> {
+fn read_or_default<T>(
+    path: &Path,
+    decode: impl FnOnce(&[u8]) -> RdbFileResult<T>,
+    default: impl FnOnce() -> T,
+) -> RdbFileResult<T> {
     match fs::read(path) {
         Ok(bytes) => decode(&bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default()),
@@ -39,7 +43,9 @@ fn parse_json(label: &str, bytes: &[u8]) -> RdbFileResult<JsonValue> {
 }
 
 fn req_u64(obj: &serde_json::Map<String, JsonValue>, key: &str, err: &str) -> RdbFileResult<u64> {
-    obj.get(key).and_then(JsonValue::as_u64).ok_or_else(|| invalid(err))
+    obj.get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| invalid(err))
 }
 
 /// Closed tag discriminant for entries stored in [`FileControlPlaneLog`]
@@ -58,7 +64,9 @@ impl DurableControlPlaneKind {
             1 => Ok(Self::MembershipChange),
             2 => Ok(Self::OwnershipTransition),
             3 => Ok(Self::LeaderConfiguration),
-            other => Err(invalid(format!("invalid control-plane entry kind: {other}"))),
+            other => Err(invalid(format!(
+                "invalid control-plane entry kind: {other}"
+            ))),
         }
     }
 
@@ -114,32 +122,50 @@ impl DurableControlPlaneLogState {
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         let value = parse_json("control-plane log", bytes)?;
-        let obj = value.as_object().ok_or_else(|| invalid("control-plane log must be a JSON object"))?;
-        let commit_index = req_u64(obj, "commit_index", "control-plane log missing commit_index")?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| invalid("control-plane log must be a JSON object"))?;
+        let commit_index = req_u64(
+            obj,
+            "commit_index",
+            "control-plane log missing commit_index",
+        )?;
         let raw_entries = obj
             .get("entries")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| invalid("control-plane log missing entries array"))?;
         let mut entries = Vec::with_capacity(raw_entries.len());
         for raw in raw_entries {
-            let e = raw.as_object().ok_or_else(|| invalid("control-plane entry must be a JSON object"))?;
+            let e = raw
+                .as_object()
+                .ok_or_else(|| invalid("control-plane entry must be a JSON object"))?;
             let index = req_u64(e, "index", "control-plane entry missing index")?;
             let term = req_u64(e, "term", "control-plane entry missing term")?;
             let kind_u64 = req_u64(e, "kind", "control-plane entry missing kind")?;
-            let kind = DurableControlPlaneKind::from_u8(
-                u8::try_from(kind_u64).map_err(|_| invalid(format!("control-plane entry kind out of range: {kind_u64}")))?,
-            )?;
+            let kind = DurableControlPlaneKind::from_u8(u8::try_from(kind_u64).map_err(|_| {
+                invalid(format!("control-plane entry kind out of range: {kind_u64}"))
+            })?)?;
             let payload_hex = e
                 .get("payload_hex")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| invalid("control-plane entry missing payload_hex"))?;
             let payload = hex::decode(payload_hex).map_err(|err| match err {
-                hex::FromHexError::OddLength => invalid("control-plane payload_hex must have even length"),
+                hex::FromHexError::OddLength => {
+                    invalid("control-plane payload_hex must have even length")
+                }
                 _ => invalid("invalid hex character in control-plane payload"),
             })?;
-            entries.push(DurableControlPlaneEntry { index, term, kind, payload });
+            entries.push(DurableControlPlaneEntry {
+                index,
+                term,
+                kind,
+                payload,
+            });
         }
-        Ok(Self { commit_index, entries })
+        Ok(Self {
+            commit_index,
+            entries,
+        })
     }
 }
 
@@ -155,7 +181,10 @@ pub struct FileControlPlaneLog {
 
 impl FileControlPlaneLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), lock: Mutex::new(()) }
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -168,18 +197,36 @@ impl FileControlPlaneLog {
     }
 
     fn load_unlocked(&self) -> RdbFileResult<DurableControlPlaneLogState> {
-        read_or_default(&self.path, DurableControlPlaneLogState::decode, DurableControlPlaneLogState::default)
+        read_or_default(
+            &self.path,
+            DurableControlPlaneLogState::decode,
+            DurableControlPlaneLogState::default,
+        )
     }
 
     fn persist_unlocked(&self, state: &DurableControlPlaneLogState) -> RdbFileResult<()> {
-        write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &state.encode()?)
+        write_bytes_atomically(
+            &self.path,
+            CONTROL_PLANE_LOG_TEMP_EXTENSION,
+            &state.encode()?,
+        )
     }
 
     /// Append a new entry with the next monotonic 1-based index and sync to disk.
-    pub fn append(&self, term: u64, kind: DurableControlPlaneKind, payload: Vec<u8>) -> RdbFileResult<DurableControlPlaneEntry> {
+    pub fn append(
+        &self,
+        term: u64,
+        kind: DurableControlPlaneKind,
+        payload: Vec<u8>,
+    ) -> RdbFileResult<DurableControlPlaneEntry> {
         let _guard = lock_unpoisoned(&self.lock);
         let mut state = self.load_unlocked()?;
-        let entry = DurableControlPlaneEntry { index: state.last_index().saturating_add(1), term, kind, payload };
+        let entry = DurableControlPlaneEntry {
+            index: state.last_index().saturating_add(1),
+            term,
+            kind,
+            payload,
+        };
         state.entries.push(entry.clone());
         self.persist_unlocked(&state)?;
         Ok(entry)
@@ -188,7 +235,11 @@ impl FileControlPlaneLog {
     /// Replicate entries from a leader starting after `prev_log_index` (idempotent
     /// on matching `(index, term)`, truncating any conflicting uncommitted suffix)
     /// and advance `commit_index` monotonically.
-    pub fn replicate_entries(&self, incoming: &[DurableControlPlaneEntry], leader_commit: u64) -> RdbFileResult<DurableControlPlaneLogState> {
+    pub fn replicate_entries(
+        &self,
+        incoming: &[DurableControlPlaneEntry],
+        leader_commit: u64,
+    ) -> RdbFileResult<DurableControlPlaneLogState> {
         let _guard = lock_unpoisoned(&self.lock);
         let mut state = self.load_unlocked()?;
         let mut changed = false;
@@ -214,9 +265,15 @@ impl FileControlPlaneLog {
             };
             if let Some(pos) = position {
                 let existing = &state.entries[pos];
-                if existing.term != entry.term || existing.kind != entry.kind || existing.payload != entry.payload {
+                if existing.term != entry.term
+                    || existing.kind != entry.kind
+                    || existing.payload != entry.payload
+                {
                     if entry.index <= state.commit_index {
-                        return Err(invalid(format!("cannot overwrite committed control-plane entry at index {}", entry.index)));
+                        return Err(invalid(format!(
+                            "cannot overwrite committed control-plane entry at index {}",
+                            entry.index
+                        )));
                     }
                     state.entries.truncate(pos);
                     state.entries.push(entry.clone());
@@ -266,12 +323,17 @@ impl DurableLastVote {
     }
 
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
-        encode_json("last-vote", &json!({ "term": self.term, "voted_for": self.voted_for }))
+        encode_json(
+            "last-vote",
+            &json!({ "term": self.term, "voted_for": self.voted_for }),
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         let value = parse_json("last-vote", bytes)?;
-        let obj = value.as_object().ok_or_else(|| invalid("last-vote json is not an object"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| invalid("last-vote json is not an object"))?;
         let term = req_u64(obj, "term", "missing term")?;
         let voted_for = match obj.get("voted_for") {
             None | Some(JsonValue::Null) => None,
@@ -289,7 +351,10 @@ pub struct FileLastVoteStore {
 
 impl FileLastVoteStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), write_lock: Mutex::new(()) }
+        Self {
+            path: path.into(),
+            write_lock: Mutex::new(()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -298,7 +363,11 @@ impl FileLastVoteStore {
 
     pub fn load_file(&self) -> RdbFileResult<DurableLastVote> {
         let _guard = lock_unpoisoned(&self.write_lock);
-        read_or_default(&self.path, DurableLastVote::decode, DurableLastVote::default)
+        read_or_default(
+            &self.path,
+            DurableLastVote::decode,
+            DurableLastVote::default,
+        )
     }
 
     pub fn persist_file(&self, vote: &DurableLastVote) -> RdbFileResult<()> {
@@ -319,7 +388,11 @@ impl FileTermStore {
     }
 
     pub fn with_default_term(path: impl Into<PathBuf>, default_term: u64) -> Self {
-        Self { path: path.into(), default_term, write_lock: Mutex::new(()) }
+        Self {
+            path: path.into(),
+            default_term,
+            write_lock: Mutex::new(()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -328,12 +401,20 @@ impl FileTermStore {
 
     pub fn load_file(&self) -> RdbFileResult<u64> {
         let _guard = lock_unpoisoned(&self.write_lock);
-        read_or_default(&self.path, |b| decode_u64_field("term", "term", b), || self.default_term)
+        read_or_default(
+            &self.path,
+            |b| decode_u64_field("term", "term", b),
+            || self.default_term,
+        )
     }
 
     pub fn persist_file(&self, term: u64) -> RdbFileResult<()> {
         let _guard = lock_unpoisoned(&self.write_lock);
-        write_bytes_atomically(&self.path, TERM_TEMP_EXTENSION, &encode_u64_field("term", "term", term)?)
+        write_bytes_atomically(
+            &self.path,
+            TERM_TEMP_EXTENSION,
+            &encode_u64_field("term", "term", term)?,
+        )
     }
 }
 
@@ -346,7 +427,10 @@ pub struct FileWatermarkStore {
 
 impl FileWatermarkStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), write_lock: Mutex::new(()) }
+        Self {
+            path: path.into(),
+            write_lock: Mutex::new(()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -366,12 +450,20 @@ impl FileWatermarkStore {
         if watermark <= current {
             return Ok(current);
         }
-        write_bytes_atomically(&self.path, WATERMARK_TEMP_EXTENSION, &encode_u64_field("watermark", "commit_watermark", watermark)?)?;
+        write_bytes_atomically(
+            &self.path,
+            WATERMARK_TEMP_EXTENSION,
+            &encode_u64_field("watermark", "commit_watermark", watermark)?,
+        )?;
         Ok(watermark)
     }
 
     fn load_unlocked(&self) -> RdbFileResult<u64> {
-        read_or_default(&self.path, |b| decode_u64_field("watermark", "commit_watermark", b), || 0)
+        read_or_default(
+            &self.path,
+            |b| decode_u64_field("watermark", "commit_watermark", b),
+            || 0,
+        )
     }
 }
 
@@ -395,7 +487,11 @@ fn write_bytes_atomically(path: &Path, temp_extension: &str, bytes: &[u8]) -> Rd
     let unique = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{unique}.{temp_extension}", std::process::id()));
     {
-        let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -422,10 +518,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("lastvote.json");
         let store = FileLastVoteStore::new(&path);
-        assert_eq!(store.load_file().expect("default"), DurableLastVote::default());
+        assert_eq!(
+            store.load_file().expect("default"),
+            DurableLastVote::default()
+        );
         let vote = DurableLastVote::new(9, Some("replica-a".into()));
         store.persist_file(&vote).expect("persist");
-        assert_eq!(FileLastVoteStore::new(&path).load_file().expect("load"), vote);
+        assert_eq!(
+            FileLastVoteStore::new(&path).load_file().expect("load"),
+            vote
+        );
     }
 
     #[test]
@@ -446,7 +548,10 @@ mod tests {
         assert_eq!(store.load_file().expect("default"), 0);
         assert_eq!(store.persist_monotonic(42).expect("advance"), 42);
         assert_eq!(store.persist_monotonic(17).expect("no regress"), 42);
-        assert_eq!(FileWatermarkStore::new(&path).load_file().expect("reopen"), 42);
+        assert_eq!(
+            FileWatermarkStore::new(&path).load_file().expect("reopen"),
+            42
+        );
     }
 
     #[test]
@@ -462,8 +567,11 @@ mod tests {
                         let term = worker * 100 + step;
                         ts.persist_file(term).expect("concurrent term persist");
                         let _ = ts.load_file().expect("concurrent term load");
-                        vs.persist_file(&DurableLastVote::new(term, Some(format!("node-{worker}"))))
-                            .expect("concurrent vote persist");
+                        vs.persist_file(&DurableLastVote::new(
+                            term,
+                            Some(format!("node-{worker}")),
+                        ))
+                        .expect("concurrent vote persist");
                         let _ = vs.load_file().expect("concurrent vote load");
                     }
                 })
@@ -513,11 +621,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cplog.json");
         let log = FileControlPlaneLog::new(&path);
-        assert_eq!(log.load_state().expect("empty state"), DurableControlPlaneLogState::default());
+        assert_eq!(
+            log.load_state().expect("empty state"),
+            DurableControlPlaneLogState::default()
+        );
 
-        let e1 = log.append(1, DurableControlPlaneKind::LeaderConfiguration, b"leader=node-1".to_vec()).expect("e1");
+        let e1 = log
+            .append(
+                1,
+                DurableControlPlaneKind::LeaderConfiguration,
+                b"leader=node-1".to_vec(),
+            )
+            .expect("e1");
         assert_eq!(e1.index, 1);
-        let e2 = log.append(1, DurableControlPlaneKind::OwnershipTransition, b"range=0,owner=node-1".to_vec()).expect("e2");
+        let e2 = log
+            .append(
+                1,
+                DurableControlPlaneKind::OwnershipTransition,
+                b"range=0,owner=node-1".to_vec(),
+            )
+            .expect("e2");
         assert_eq!(e2.index, 2);
         assert_eq!(log.advance_commit_index(1).expect("commit 1"), 1);
 
@@ -528,7 +651,9 @@ mod tests {
             kind: DurableControlPlaneKind::MembershipChange,
             payload: b"admit=node-3".to_vec(),
         };
-        let state = log.replicate_entries(&[e1.clone(), replacement.clone()], 2).expect("replicate");
+        let state = log
+            .replicate_entries(&[e1.clone(), replacement.clone()], 2)
+            .expect("replicate");
         assert_eq!(state.commit_index, 2);
         assert_eq!(state.entries, vec![e1, replacement]);
 
@@ -541,7 +666,9 @@ mod tests {
         };
         assert!(log.replicate_entries(&[conflicting], 2).is_err());
 
-        let reopened = FileControlPlaneLog::new(&path).load_state().expect("reopen");
+        let reopened = FileControlPlaneLog::new(&path)
+            .load_state()
+            .expect("reopen");
         assert_eq!(reopened.commit_index, 2);
         assert_eq!(reopened.entries.len(), 2);
     }

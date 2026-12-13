@@ -937,7 +937,8 @@ impl RedDBRuntime {
             return self.insert_vcs_state_version(collection, entity, previous);
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .insert(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))

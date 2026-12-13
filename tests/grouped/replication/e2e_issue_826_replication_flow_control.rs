@@ -35,11 +35,16 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .execute_query("CREATE TABLE issue_826_flow (id INTEGER, name TEXT)")
         .expect("create table");
     let (_, metrics) = get(runtime.clone(), "/metrics");
-    assert_eq!(metric_value(&metrics, "reddb_replication_flow_control_soft_target_lsn "), 2);
+    assert_eq!(
+        metric_value(&metrics, "reddb_replication_flow_control_soft_target_lsn "),
+        2
+    );
 
     for id in 1..=8 {
         runtime
-            .execute_query(&format!("INSERT INTO issue_826_flow (id, name) VALUES ({id}, 'r{id}')"))
+            .execute_query(&format!(
+                "INSERT INTO issue_826_flow (id, name) VALUES ({id}, 'r{id}')"
+            ))
             .expect("insert row");
     }
 
@@ -51,30 +56,47 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         "in-quorum replica lag should engage throttle:\n{metrics}"
     );
     assert!(
-        metric_value(&metrics, "reddb_replication_flow_control_in_quorum_lag_lsn ") > 2,
+        metric_value(
+            &metrics,
+            "reddb_replication_flow_control_in_quorum_lag_lsn "
+        ) > 2,
         "observed in-quorum lag should exceed soft target:\n{metrics}"
     );
 
     let throttled = runtime.execute_query("INSERT INTO issue_826_flow (id, name) VALUES (99, 'x')");
-    assert!(throttled.is_err(), "write must be throttled while in-quorum replica lags: {throttled:?}");
+    assert!(
+        throttled.is_err(),
+        "write must be throttled while in-quorum replica lags: {throttled:?}"
+    );
 
     let pull = client
         .pull_wal_records(pull_request("replica_a", 0, 100, None, Some(&key)))
         .await
         .expect("replica_a pulls WAL")
         .into_inner();
-    let current_lsn = serde_json::from_str::<serde_json::Value>(&pull.payload)
-        .expect("pull JSON")["current_lsn"]
+    let current_lsn = serde_json::from_str::<serde_json::Value>(&pull.payload).expect("pull JSON")
+        ["current_lsn"]
         .as_u64()
         .expect("current_lsn");
     client
-        .ack_replica_lsn(ack_request("replica_a", current_lsn, current_lsn, Some(&key)))
+        .ack_replica_lsn(ack_request(
+            "replica_a",
+            current_lsn,
+            current_lsn,
+            Some(&key),
+        ))
         .await
         .expect("replica_a acks current LSN");
 
-    assert!(!runtime.write_gate().is_flow_throttled(), "throttle must release after recovery");
+    assert!(
+        !runtime.write_gate().is_flow_throttled(),
+        "throttle must release after recovery"
+    );
     let (_, metrics) = get(runtime.clone(), "/metrics");
-    assert_eq!(metric_value(&metrics, "reddb_replication_flow_control_throttled "), 0);
+    assert_eq!(
+        metric_value(&metrics, "reddb_replication_flow_control_throttled "),
+        0
+    );
 
     runtime
         .execute_query("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')")

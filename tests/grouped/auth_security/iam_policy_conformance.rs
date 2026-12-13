@@ -12,16 +12,38 @@ use reddb::{RedDBError, RedDBRuntime};
 use crate::support::{as_user, exec_ok as exec, in_memory_runtime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Model { Relational, Document, Vector, Graph, Timeseries }
+enum Model {
+    Relational,
+    Document,
+    Vector,
+    Graph,
+    Timeseries,
+}
 
 #[derive(Debug, Clone, Copy)]
-enum Fixture { Users, UsersJoinOrders, Accounts, Orders, TenantEvents, Docs, Embeddings, SocialGraph, Metrics }
+enum Fixture {
+    Users,
+    UsersJoinOrders,
+    Accounts,
+    Orders,
+    TenantEvents,
+    Docs,
+    Embeddings,
+    SocialGraph,
+    Metrics,
+}
 
 #[derive(Debug, Clone, Copy)]
-enum Principal { PlatformAlice, TenantAlice(&'static str) }
+enum Principal {
+    PlatformAlice,
+    TenantAlice(&'static str),
+}
 
 #[derive(Debug, Clone, Copy)]
-enum Expected { Allow, Deny(&'static str) }
+enum Expected {
+    Allow,
+    Deny(&'static str),
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Case {
@@ -46,7 +68,17 @@ const fn case(
     sql: &'static str,
     expected: Expected,
 ) -> Case {
-    Case { name, model, action, path, fixture, principal: Principal::PlatformAlice, statements, sql, expected }
+    Case {
+        name,
+        model,
+        action,
+        path,
+        fixture,
+        principal: Principal::PlatformAlice,
+        statements,
+        sql,
+        expected,
+    }
 }
 
 const fn tenant_case(
@@ -60,7 +92,17 @@ const fn tenant_case(
     sql: &'static str,
     expected: Expected,
 ) -> Case {
-    Case { name, model, action, path, fixture, principal: Principal::TenantAlice(tenant), statements, sql, expected }
+    Case {
+        name,
+        model,
+        action,
+        path,
+        fixture,
+        principal: Principal::TenantAlice(tenant),
+        statements,
+        sql,
+        expected,
+    }
 }
 
 fn setup_fixture(rt: &RedDBRuntime, fixture: Fixture) {
@@ -97,8 +139,14 @@ fn setup_fixture(rt: &RedDBRuntime, fixture: Fixture) {
 fn assert_error_names_resource(case: &Case, resource: &str, err: RedDBError) {
     let msg = err.to_string();
     let ok = msg.contains(resource)
-        || resource.strip_prefix("column:").is_some_and(|col| msg.contains(col));
-    assert!(ok, "case `{}` expected denial for {resource}; got {msg}", case.name);
+        || resource
+            .strip_prefix("column:")
+            .is_some_and(|col| msg.contains(col));
+    assert!(
+        ok,
+        "case `{}` expected denial for {resource}; got {msg}",
+        case.name
+    );
 }
 
 fn assert_case(idx: usize, case: &Case) {
@@ -110,13 +158,20 @@ fn assert_case(idx: usize, case: &Case) {
     setup_fixture(&rt, case.fixture);
 
     let id = format!("conformance-{idx}");
-    let body = format!(r#"{{"id":"{id}","version":1,"statements":{}}}"#, case.statements);
-    store.put_policy(Policy::from_json_str(&body).expect("policy")).expect("put");
+    let body = format!(
+        r#"{{"id":"{id}","version":1,"statements":{}}}"#,
+        case.statements
+    );
+    store
+        .put_policy(Policy::from_json_str(&body).expect("policy"))
+        .expect("put");
     let user = match case.principal {
         Principal::PlatformAlice => UserId::platform("alice"),
         Principal::TenantAlice(t) => UserId::from_parts(Some(t), "alice"),
     };
-    store.attach_policy(PrincipalRef::User(user), &id).expect("attach");
+    store
+        .attach_policy(PrincipalRef::User(user), &id)
+        .expect("attach");
 
     let res = match case.principal {
         Principal::PlatformAlice => as_user("alice", Role::Write, || rt.execute_query(case.sql)),
@@ -129,8 +184,12 @@ fn assert_case(idx: usize, case: &Case) {
     };
     match (case.expected, res) {
         (Expected::Allow, Ok(_)) => {}
-        (Expected::Allow, Err(e)) => panic!("case `{}` should allow `{}`: {e:?}", case.name, case.sql),
-        (Expected::Deny(res), Ok(ok)) => panic!("case `{}` should deny {res}: got {ok:?}", case.name),
+        (Expected::Allow, Err(e)) => {
+            panic!("case `{}` should allow `{}`: {e:?}", case.name, case.sql)
+        }
+        (Expected::Deny(res), Ok(ok)) => {
+            panic!("case `{}` should deny {res}: got {ok:?}", case.name)
+        }
         (Expected::Deny(res), Err(e)) => assert_error_names_resource(case, res, e),
     }
 }
@@ -138,7 +197,8 @@ fn assert_case(idx: usize, case: &Case) {
 const USERS_DENY_EMAIL: &str = r#"[{"effect":"allow","actions":["select"],"resources":["table:users"]},{"effect":"deny","actions":["select"],"resources":["column:users.email"]}]"#;
 const JOIN_DENY_EMAIL: &str = r#"[{"effect":"allow","actions":["select"],"resources":["database:*"]},{"effect":"allow","actions":["select"],"resources":["table:users"]},{"effect":"allow","actions":["select"],"resources":["table:orders"]},{"effect":"deny","actions":["select"],"resources":["column:users.email"]}]"#;
 const DOCS_DENY_SECRETS: &str = r#"[{"effect":"allow","actions":["select"],"resources":["table:docs"]},{"effect":"deny","actions":["select"],"resources":["column:docs.body.secret"]},{"effect":"deny","actions":["select"],"resources":["column:docs.body.nested.secret"]}]"#;
-const ACCOUNTS_UPD_ALLOW: &str = r#"[{"effect":"allow","actions":["select","update"],"resources":["table:accounts"]}]"#;
+const ACCOUNTS_UPD_ALLOW: &str =
+    r#"[{"effect":"allow","actions":["select","update"],"resources":["table:accounts"]}]"#;
 const ACCOUNTS_UPD_DENY: &str = r#"[{"effect":"allow","actions":["select","update"],"resources":["table:accounts"]},{"effect":"deny","actions":["update"],"resources":["column:accounts.secret"]}]"#;
 const ORDERS_INS_DENY: &str = r#"[{"effect":"allow","actions":["insert"],"resources":["table:orders"]},{"effect":"deny","actions":["insert"],"resources":["column:orders.secret"]}]"#;
 const GRAPH_DENY_SECRET: &str = r#"[{"effect":"allow","actions":["select"],"resources":["table:graph"]},{"effect":"deny","actions":["select"],"resources":["column:graph.secret"]}]"#;
@@ -182,11 +242,26 @@ const CORPUS: &[Case] = &[
 
 #[test]
 fn column_policy_conformance_corpus_covers_required_surface() {
-    assert!(CORPUS.len() >= 30, "issue #271 requires at least 30 path x model x action cases");
+    assert!(
+        CORPUS.len() >= 30,
+        "issue #271 requires at least 30 path x model x action cases"
+    );
     let models: BTreeSet<_> = CORPUS.iter().map(|c| c.model).collect();
-    assert_eq!(models, BTreeSet::from([Model::Relational, Model::Document, Model::Vector, Model::Graph, Model::Timeseries]));
+    assert_eq!(
+        models,
+        BTreeSet::from([
+            Model::Relational,
+            Model::Document,
+            Model::Vector,
+            Model::Graph,
+            Model::Timeseries
+        ])
+    );
     for action in ["select", "update", "insert"] {
-        assert!(CORPUS.iter().any(|c| c.action == action), "missing action {action}");
+        assert!(
+            CORPUS.iter().any(|c| c.action == action),
+            "missing action {action}"
+        );
     }
     for (idx, case) in CORPUS.iter().enumerate() {
         assert_case(idx, case);

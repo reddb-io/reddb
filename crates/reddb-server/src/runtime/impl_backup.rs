@@ -24,7 +24,8 @@ impl RedDBRuntime {
     /// archive lag operators alert on (PLAN.md Phase 5.1). Returns
     /// `(0, 0)` when neither replication nor archiving is configured.
     pub fn wal_archive_progress(&self) -> (u64, u64) {
-        let current_lsn = self.primary_replication()
+        let current_lsn = self
+            .primary_replication()
             .map(|repl| {
                 repl.logical_wal_spool
                     .as_ref()
@@ -66,13 +67,15 @@ impl RedDBRuntime {
                 let store = self.inner.db.snapshot().store();
                 let _publication = store.vault_publication_lock.lock();
                 let snapshot = self.create_snapshot()?;
-                let payload =
-                    if self.inner.db.snapshot().remote_backend.is_some() && self.inner.db.snapshot().path().is_some() {
-                        Some(self.capture_serverless_snapshot()?)
-                    } else {
-                        None
-                    };
-                let current_lsn = self.primary_replication()
+                let payload = if self.inner.db.snapshot().remote_backend.is_some()
+                    && self.inner.db.snapshot().path().is_some()
+                {
+                    Some(self.capture_serverless_snapshot()?)
+                } else {
+                    None
+                };
+                let current_lsn = self
+                    .primary_replication()
                     .map(|repl| {
                         repl.logical_wal_spool
                             .as_ref()
@@ -84,15 +87,22 @@ impl RedDBRuntime {
             };
             let mut uploaded = false;
 
-            if let (Some(backend), Some(path)) =
-                (&self.inner.db.snapshot().remote_backend, self.inner.db.snapshot().path())
-            {
+            if let (Some(backend), Some(path)) = (
+                &self.inner.db.snapshot().remote_backend,
+                self.inner.db.snapshot().path(),
+            ) {
                 let snapshot_path = snapshot_payload
                     .as_ref()
                     .map(|payload| payload.path())
                     .unwrap_or(path);
-                let default_snapshot_prefix = self.inner.db.snapshot().options().default_snapshot_prefix();
-                let default_wal_prefix = self.inner.db.snapshot().options().default_wal_archive_prefix();
+                let default_snapshot_prefix =
+                    self.inner.db.snapshot().options().default_snapshot_prefix();
+                let default_wal_prefix = self
+                    .inner
+                    .db
+                    .snapshot()
+                    .options()
+                    .default_wal_archive_prefix();
                 let default_head_key = self.inner.db.snapshot().options().default_backup_head_key();
                 let snapshot_prefix =
                     self.config_string("backup.snapshot_prefix", &default_snapshot_prefix);

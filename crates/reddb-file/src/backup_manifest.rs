@@ -175,7 +175,10 @@ pub fn unified_manifest_key(prefix: &str) -> String {
 }
 
 pub fn backup_head_key(root_prefix: &str) -> String {
-    format!("{}manifests/head.json", normalize_backup_root_prefix(root_prefix))
+    format!(
+        "{}manifests/head.json",
+        normalize_backup_root_prefix(root_prefix)
+    )
 }
 
 pub fn unified_manifest_artifact(
@@ -362,7 +365,8 @@ pub fn decode_archived_logical_wal_records(
         };
         out.push(ArchivedLogicalWalRecord {
             lsn: u64_field(entry, "lsn").unwrap_or(0),
-            data: hex::decode(data_hex).map_err(|err| invalid_data(format!("decode hex: {err}")))?,
+            data: hex::decode(data_hex)
+                .map_err(|err| invalid_data(format!("decode hex: {err}")))?,
         });
     }
     Ok(out)
@@ -429,16 +433,32 @@ fn snapshot_manifest_to_json(manifest: &SnapshotManifest) -> JsonValue {
         "schema_version" => manifest.schema_version,
         "format_version" => manifest.format_version,
     );
-    insert_opt(&mut object, "snapshot_sha256", manifest.snapshot_sha256.clone());
+    insert_opt(
+        &mut object,
+        "snapshot_sha256",
+        manifest.snapshot_sha256.clone(),
+    );
     JsonValue::Object(object)
 }
 
 fn snapshot_manifest_from_json(value: &JsonValue) -> io::Result<SnapshotManifest> {
     Ok(SnapshotManifest {
         timeline_id: string_field(value, "timeline_id").unwrap_or_else(|| "main".to_string()),
-        snapshot_key: required_string(value, "snapshot_key", "snapshot manifest missing snapshot_key")?,
-        snapshot_id: required_u64(value, "snapshot_id", "snapshot manifest missing snapshot_id")?,
-        snapshot_time: required_u64(value, "snapshot_time", "snapshot manifest missing snapshot_time")?,
+        snapshot_key: required_string(
+            value,
+            "snapshot_key",
+            "snapshot manifest missing snapshot_key",
+        )?,
+        snapshot_id: required_u64(
+            value,
+            "snapshot_id",
+            "snapshot manifest missing snapshot_id",
+        )?,
+        snapshot_time: required_u64(
+            value,
+            "snapshot_time",
+            "snapshot manifest missing snapshot_time",
+        )?,
         base_lsn: u64_field(value, "base_lsn").unwrap_or(0),
         schema_version: u64_field(value, "schema_version")
             .unwrap_or(BACKUP_MANIFEST_FORMAT_VERSION as u64) as u32,
@@ -500,12 +520,22 @@ fn unified_manifest_from_json(value: &JsonValue) -> io::Result<UnifiedManifest> 
     let snapshots = object
         .get("snapshots")
         .and_then(JsonValue::as_array)
-        .map(|entries| entries.iter().filter_map(|e| unified_snapshot_from_json(e).ok()).collect())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| unified_snapshot_from_json(e).ok())
+                .collect()
+        })
         .unwrap_or_default();
     let wal_segments = object
         .get("wal_segments")
         .and_then(JsonValue::as_array)
-        .map(|entries| entries.iter().filter_map(|e| unified_wal_from_json(e).ok()).collect())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| unified_wal_from_json(e).ok())
+                .collect()
+        })
         .unwrap_or_default();
     Ok(UnifiedManifest {
         version: string_field(value, "version").unwrap_or_else(|| "1.0".to_string()),
@@ -598,7 +628,10 @@ fn required_u64(value: &JsonValue, field: &str, message: &'static str) -> io::Re
 }
 
 fn string_field(value: &JsonValue, field: &str) -> Option<String> {
-    value.get(field).and_then(JsonValue::as_str).map(ToOwned::to_owned)
+    value
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .map(ToOwned::to_owned)
 }
 
 fn u64_field(value: &JsonValue, field: &str) -> Option<u64> {
@@ -657,10 +690,14 @@ mod tests {
     #[test]
     fn backup_manifest_json_round_trips() {
         let head = sample_head();
-        assert_eq!(decode_backup_head_json(&encode_backup_head_json(&head).unwrap()).unwrap(), head);
+        assert_eq!(
+            decode_backup_head_json(&encode_backup_head_json(&head).unwrap()).unwrap(),
+            head
+        );
         let snapshot = sample_snapshot();
         assert_eq!(
-            decode_snapshot_manifest_json(&encode_snapshot_manifest_json(&snapshot).unwrap()).unwrap(),
+            decode_snapshot_manifest_json(&encode_snapshot_manifest_json(&snapshot).unwrap())
+                .unwrap(),
             snapshot
         );
     }
@@ -680,7 +717,10 @@ mod tests {
         assert_eq!(parse_archived_wal_segment_key(key), Some((10, 20)));
         assert!(is_archived_wal_segment_key(key));
         assert!(is_backup_manifest_sidecar_key(sidecar));
-        assert_eq!(parse_archived_wal_segment_key("wal/not-a-segment.wal"), None);
+        assert_eq!(
+            parse_archived_wal_segment_key("wal/not-a-segment.wal"),
+            None
+        );
     }
 
     #[test]
@@ -688,12 +728,21 @@ mod tests {
         let snapshot = sample_snapshot();
         let artifact = snapshot_manifest_artifact(&snapshot).unwrap();
         assert_eq!(artifact.key, "snapshots/1.snapshot.manifest.json");
-        assert_eq!(decode_snapshot_manifest_json(&artifact.body).unwrap(), snapshot);
+        assert_eq!(
+            decode_snapshot_manifest_json(&artifact.body).unwrap(),
+            snapshot
+        );
 
         let wal = sample_wal();
         let artifact = wal_segment_manifest_artifact(&wal).unwrap();
-        assert_eq!(artifact.key, "wal/000000000010-000000000020.wal.manifest.json");
-        assert_eq!(decode_wal_segment_manifest_json(&artifact.body).unwrap(), wal);
+        assert_eq!(
+            artifact.key,
+            "wal/000000000010-000000000020.wal.manifest.json"
+        );
+        assert_eq!(
+            decode_wal_segment_manifest_json(&artifact.body).unwrap(),
+            wal
+        );
 
         let head = sample_head();
         let artifact = backup_head_artifact("manifests/head.json", &head).unwrap();
@@ -720,7 +769,10 @@ mod tests {
         );
         let artifact = unified_manifest_artifact("tenant/db/", &unified).unwrap();
         assert_eq!(artifact.key, "tenant/db/MANIFEST.json");
-        assert_eq!(decode_unified_manifest_json(&artifact.body).unwrap(), unified);
+        assert_eq!(
+            decode_unified_manifest_json(&artifact.body).unwrap(),
+            unified
+        );
     }
 
     #[test]
@@ -738,8 +790,14 @@ mod tests {
         assert_eq!(backup_snapshot_dir(base), Path::new("/tmp/reddb/snapshots"));
         assert_eq!(backup_wal_dir(base), Path::new("/tmp/reddb/wal"));
         let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(backup_snapshot_dir_prefix(base), format!("{}{sep}", base.join("snapshots").display()));
-        assert_eq!(backup_wal_dir_prefix(base), format!("{}{sep}", base.join("wal").display()));
+        assert_eq!(
+            backup_snapshot_dir_prefix(base),
+            format!("{}{sep}", base.join("snapshots").display())
+        );
+        assert_eq!(
+            backup_wal_dir_prefix(base),
+            format!("{}{sep}", base.join("wal").display())
+        );
         for (input, expected) in [
             ("tenant/db/", "tenant/db/data.rdb"),
             ("/var/lib/reddb", "/var/lib/reddb/data.rdb"),
@@ -748,10 +806,18 @@ mod tests {
             assert_eq!(remote_database_key(input), expected);
         }
         let snap_key = "tenant/db/snapshots/000000000007-1730000000000.snapshot";
-        assert_eq!(archived_snapshot_key("tenant/db/snapshots/", 7, 1730000000000), snap_key);
-        assert_eq!(parse_archived_snapshot_key(snap_key), Some((7, 1730000000000)));
+        assert_eq!(
+            archived_snapshot_key("tenant/db/snapshots/", 7, 1730000000000),
+            snap_key
+        );
+        assert_eq!(
+            parse_archived_snapshot_key(snap_key),
+            Some((7, 1730000000000))
+        );
         assert!(is_archived_snapshot_key(snap_key));
-        assert!(!is_archived_snapshot_key(&format!("{snap_key}.manifest.json")));
+        assert!(!is_archived_snapshot_key(&format!(
+            "{snap_key}.manifest.json"
+        )));
         for (input, expected) in [
             ("tenant/db/snapshots/", "tenant/db/"),
             ("tenant/db/snapshots/hourly/", "tenant/db/"),
@@ -772,8 +838,14 @@ mod tests {
         assert_eq!(
             decode_archived_logical_wal_records(&body).unwrap(),
             vec![
-                ArchivedLogicalWalRecord { lsn: 7, data: vec![0, 1, 2, 250, 255] },
-                ArchivedLogicalWalRecord { lsn: 9, data: b"wal".to_vec() },
+                ArchivedLogicalWalRecord {
+                    lsn: 7,
+                    data: vec![0, 1, 2, 250, 255]
+                },
+                ArchivedLogicalWalRecord {
+                    lsn: 9,
+                    data: b"wal".to_vec()
+                },
             ]
         );
     }
@@ -782,7 +854,10 @@ mod tests {
     fn archived_logical_wal_records_decode_skips_entries_without_data() {
         assert_eq!(
             decode_archived_logical_wal_records(br#"[{"lsn":1},{"lsn":2,"data":"0a"}]"#).unwrap(),
-            vec![ArchivedLogicalWalRecord { lsn: 2, data: vec![10] }]
+            vec![ArchivedLogicalWalRecord {
+                lsn: 2,
+                data: vec![10]
+            }]
         );
     }
 
@@ -810,6 +885,9 @@ mod tests {
         let body = String::from_utf8(encode_unified_manifest_json(&manifest).unwrap()).unwrap();
         assert!(body.contains("\"checksum\":\"sha256:9f8b\""));
         assert!(body.contains("\"prev_hash\":\"sha256:9f8b\""));
-        assert_eq!(decode_unified_manifest_json(body.as_bytes()).unwrap(), manifest);
+        assert_eq!(
+            decode_unified_manifest_json(body.as_bytes()).unwrap(),
+            manifest
+        );
     }
 }

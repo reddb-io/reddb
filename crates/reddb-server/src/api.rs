@@ -873,10 +873,7 @@ pub enum RedDBError {
     #[error("invalid config: {0}")]
     InvalidConfig(String),
     #[error("schema version mismatch: expected {expected}, found {found}")]
-    SchemaVersionMismatch {
-        expected: u32,
-        found: u32,
-    },
+    SchemaVersionMismatch { expected: u32, found: u32 },
     #[error("feature disabled: {0}")]
     FeatureNotEnabled(String),
     #[error("not found: {0}")]
@@ -886,10 +883,7 @@ pub enum RedDBError {
     /// The local commit is durable, but the requested replica durability was
     /// not confirmed. Retrying the mutation may execute it a second time.
     #[error("commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed")]
-    CommitUncertain {
-        lsn: u64,
-        detail: String,
-    },
+    CommitUncertain { lsn: u64, detail: String },
     /// Stale-ownership / non-owner cluster redirect (`MOVED`). Carries the
     /// structured [`reddb_wire::MovedRedirect`] payload so HTTP (421), RedWire
     /// (`MessageKind::MovedRedirect` 0x31), and gRPC (`FAILED_PRECONDITION` +

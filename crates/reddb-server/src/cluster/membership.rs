@@ -432,10 +432,21 @@ mod tests {
         // 3 data members meet baseline.
         let three = MembershipCatalog::new(
             cid.clone(),
-            [data_member("CN=node-a"), data_member("CN=node-b"), data_member("CN=node-c")],
+            [
+                data_member("CN=node-a"),
+                data_member("CN=node-b"),
+                data_member("CN=node-c"),
+            ],
         );
         let b3 = three.assess_baseline();
-        assert_eq!((b3.recommended_data_members, b3.meets_baseline(), b3.shortfall()), (3, true, 0));
+        assert_eq!(
+            (
+                b3.recommended_data_members,
+                b3.meets_baseline(),
+                b3.shortfall()
+            ),
+            (3, true, 0)
+        );
 
         // Idempotent admit preserves range count; autodetect limited to authorized members.
         let mut catalog = MembershipCatalog::new(cid, [data_member("CN=node-a")]);
@@ -443,10 +454,25 @@ mod tests {
         assert!(!catalog.is_autodetect_eligible(&ident("CN=random-peer")));
         assert_eq!(catalog.autodetect_candidates().count(), 1);
 
-        catalog.member_mut(&ident("CN=node-a")).unwrap().assign_ranges(3);
-        assert_eq!(catalog.admit(data_member("CN=node-a")), AdmissionOutcome::AlreadyMember);
-        assert_eq!(catalog.member(&ident("CN=node-a")).unwrap().owned_range_count(), 3);
-        assert_eq!(catalog.admit(data_member("CN=node-b")), AdmissionOutcome::Admitted);
+        catalog
+            .member_mut(&ident("CN=node-a"))
+            .unwrap()
+            .assign_ranges(3);
+        assert_eq!(
+            catalog.admit(data_member("CN=node-a")),
+            AdmissionOutcome::AlreadyMember
+        );
+        assert_eq!(
+            catalog
+                .member(&ident("CN=node-a"))
+                .unwrap()
+                .owned_range_count(),
+            3
+        );
+        assert_eq!(
+            catalog.admit(data_member("CN=node-b")),
+            AdmissionOutcome::Admitted
+        );
         assert_eq!(catalog.len(), 2);
     }
 }

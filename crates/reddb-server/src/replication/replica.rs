@@ -297,7 +297,10 @@ impl<'a> BootstrapHandle<'a> {
     ) -> Result<(), IntentLogError> {
         self.checkpoint_n += 1;
         let progress = progress
-            .insert("last_applied_lsn", JsonValue::Number(last_applied_lsn as f64))
+            .insert(
+                "last_applied_lsn",
+                JsonValue::Number(last_applied_lsn as f64),
+            )
             .insert("batches_applied", JsonValue::Number(batches_applied as f64));
         self.handle.checkpoint(self.checkpoint_n, Some(progress))?;
         self.last_applied_lsn = last_applied_lsn;
@@ -356,7 +359,10 @@ mod tests {
     struct TempLog(PathBuf);
     impl TempLog {
         fn new(label: &str) -> Self {
-            Self(std::env::temp_dir().join(format!("reddb-bootstrap-{label}-{}.log", std::process::id())))
+            Self(std::env::temp_dir().join(format!(
+                "reddb-bootstrap-{label}-{}.log",
+                std::process::id()
+            )))
         }
         fn open(&self) -> AdminIntentLog {
             AdminIntentLog::open(&self.0).expect("open intent log")
@@ -370,7 +376,10 @@ mod tests {
 
     #[test]
     fn rebootstrap_ready_marker_write_is_atomic_and_readable() {
-        let data_path = std::env::temp_dir().join(format!("reddb-rebootstrap-marker-{}.rdb", std::process::id()));
+        let data_path = std::env::temp_dir().join(format!(
+            "reddb-rebootstrap-marker-{}.rdb",
+            std::process::id()
+        ));
         let marker_path = reddb_file::layout::rebootstrap_ready_marker_path(&data_path);
         let tmp_path = reddb_file::layout::atomic_temp_path(&marker_path);
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
@@ -391,11 +400,17 @@ mod tests {
         };
 
         let ready = write_and_read(7, reddb_file::TimelineId::initial());
-        assert_eq!((ready.checkpoint_lsn, ready.pending_path), (7, pending_path.clone()));
+        assert_eq!(
+            (ready.checkpoint_lsn, ready.pending_path),
+            (7, pending_path.clone())
+        );
 
         fs::write(&tmp_path, b"stale tmp").expect("write stale tmp");
         let ready = write_and_read(8, reddb_file::TimelineId(3));
-        assert_eq!((ready.checkpoint_lsn, ready.timeline), (8, reddb_file::TimelineId(3)));
+        assert_eq!(
+            (ready.checkpoint_lsn, ready.timeline),
+            (8, reddb_file::TimelineId(3))
+        );
 
         let _ = fs::remove_file(&marker_path);
         let _ = fs::remove_file(&tmp_path);
@@ -452,7 +467,10 @@ mod tests {
         }
         {
             let log2 = tmp.open();
-            assert_eq!(b.scan_for_resume(&log2).expect("resume").last_applied_lsn, 500);
+            assert_eq!(
+                b.scan_for_resume(&log2).expect("resume").last_applied_lsn,
+                500
+            );
             let mut h = b.begin(&log2, 500, 1000).unwrap();
             h.checkpoint(1000, 20).unwrap();
             h.complete(1000, 250).unwrap();
@@ -474,8 +492,14 @@ mod tests {
         std::mem::forget(h2);
 
         let log2 = tmp.open();
-        assert_eq!(b1.scan_for_resume(&log2).map(|r| r.last_applied_lsn), Some(300));
-        assert_eq!(b2.scan_for_resume(&log2).map(|r| r.last_applied_lsn), Some(700));
+        assert_eq!(
+            b1.scan_for_resume(&log2).map(|r| r.last_applied_lsn),
+            Some(300)
+        );
+        assert_eq!(
+            b2.scan_for_resume(&log2).map(|r| r.last_applied_lsn),
+            Some(700)
+        );
         assert!(b3.scan_for_resume(&log2).is_none());
     }
 
@@ -486,19 +510,26 @@ mod tests {
         {
             let log = tmp.open();
             let mut h = b.begin(&log, 10, 1000).unwrap();
-            h.checkpoint_snapshot_transfer("snapshot-token-10", 4096, 10, 1).unwrap();
+            h.checkpoint_snapshot_transfer("snapshot-token-10", 4096, 10, 1)
+                .unwrap();
             std::mem::forget(h);
         }
         {
             let log = tmp.open();
             let scan = b.scan_for_resume(&log).expect("scan resume");
             assert_eq!(
-                (scan.last_applied_lsn, scan.snapshot_token.as_deref(), scan.snapshot_offset),
+                (
+                    scan.last_applied_lsn,
+                    scan.snapshot_token.as_deref(),
+                    scan.snapshot_offset
+                ),
                 (10, Some("snapshot-token-10"), 4096)
             );
             let (resume, mut handle) = b.resume(&log).expect("resume handle");
             assert_eq!(resume, scan);
-            handle.checkpoint_snapshot_transfer("snapshot-token-10", 8192, 10, 2).unwrap();
+            handle
+                .checkpoint_snapshot_transfer("snapshot-token-10", 8192, 10, 2)
+                .unwrap();
             handle.complete(2, 25).unwrap();
         }
         assert!(tmp.open().list_unfinished().is_empty());

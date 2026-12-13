@@ -25,7 +25,6 @@
 //! fails CI when an unmasked secret slips through (e.g. because a
 //! test author forgot the `install_redactions()` call).
 
-
 use insta::internals::SettingsBindDropGuard;
 use insta::Settings;
 

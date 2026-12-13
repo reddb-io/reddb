@@ -530,19 +530,33 @@ mod tests {
     }
 
     fn cmp(col: &str, op: PruneOp, value: PruneValue) -> PrunePredicate {
-        PrunePredicate::Compare { column: col.into(), op, value }
+        PrunePredicate::Compare {
+            column: col.into(),
+            op,
+            value,
+        }
     }
 
     fn range_child(name: &str, low: Option<i64>, high_exclusive: Option<i64>) -> RangeChild {
-        RangeChild { name: name.into(), low: low.map(pint), high_exclusive: high_exclusive.map(pint) }
+        RangeChild {
+            name: name.into(),
+            low: low.map(pint),
+            high_exclusive: high_exclusive.map(pint),
+        }
     }
 
     fn list_child(name: &str, val: &str) -> ListChild {
-        ListChild { name: name.into(), values: vec![PruneValue::Text(val.into())] }
+        ListChild {
+            name: name.into(),
+            values: vec![PruneValue::Text(val.into())],
+        }
     }
 
     fn spec(kind: PruneKind, column: &str) -> PrunePartitioning {
-        PrunePartitioning { kind, column: column.into() }
+        PrunePartitioning {
+            kind,
+            column: column.into(),
+        }
     }
 
     #[test]
@@ -559,21 +573,51 @@ mod tests {
             range_child("c2", Some(200), Some(300)),
             range_child("c3", Some(300), Some(400)),
         ];
-        assert_eq!(prune_range(&rspec, &c3, &cmp("ts", PruneOp::Eq, pint(150))), vec!["c1"]);
-        assert_eq!(prune_range(&rspec, &c3, &cmp("ts", PruneOp::GtEq, pint(150))), vec!["c1", "c2"]);
         assert_eq!(
-            prune_range(&rspec, &c4, &PrunePredicate::And(vec![cmp("ts", PruneOp::GtEq, pint(150)), cmp("ts", PruneOp::Lt, pint(250))])),
+            prune_range(&rspec, &c3, &cmp("ts", PruneOp::Eq, pint(150))),
+            vec!["c1"]
+        );
+        assert_eq!(
+            prune_range(&rspec, &c3, &cmp("ts", PruneOp::GtEq, pint(150))),
             vec!["c1", "c2"]
         );
-        assert_eq!(prune_range(&rspec, &[range_child("c0", Some(0), Some(100))], &cmp("other", PruneOp::Eq, pint(42))), vec!["c0"]);
+        assert_eq!(
+            prune_range(
+                &rspec,
+                &c4,
+                &PrunePredicate::And(vec![
+                    cmp("ts", PruneOp::GtEq, pint(150)),
+                    cmp("ts", PruneOp::Lt, pint(250))
+                ])
+            ),
+            vec!["c1", "c2"]
+        );
+        assert_eq!(
+            prune_range(
+                &rspec,
+                &[range_child("c0", Some(0), Some(100))],
+                &cmp("other", PruneOp::Eq, pint(42))
+            ),
+            vec!["c0"]
+        );
         let unbounded = vec![
             range_child("past", None, Some(0)),
             range_child("mid", Some(0), Some(100)),
             range_child("future", Some(100), None),
         ];
-        assert_eq!(prune_range(&rspec, &unbounded, &cmp("ts", PruneOp::GtEq, pint(50))), vec!["mid", "future"]);
         assert_eq!(
-            prune_range(&rspec, &c3, &PrunePredicate::In { column: "ts".into(), values: vec![pint(50), pint(250)] }),
+            prune_range(&rspec, &unbounded, &cmp("ts", PruneOp::GtEq, pint(50))),
+            vec!["mid", "future"]
+        );
+        assert_eq!(
+            prune_range(
+                &rspec,
+                &c3,
+                &PrunePredicate::In {
+                    column: "ts".into(),
+                    values: vec![pint(50), pint(250)]
+                }
+            ),
             vec!["c0", "c1", "c2"]
         );
         let small = vec![
@@ -582,28 +626,85 @@ mod tests {
             range_child("c2", Some(100), Some(150)),
         ];
         assert_eq!(
-            prune_range(&rspec, &small, &PrunePredicate::And(vec![cmp("ts", PruneOp::GtEq, pint(60)), cmp("ts", PruneOp::Lt, pint(90))])),
+            prune_range(
+                &rspec,
+                &small,
+                &PrunePredicate::And(vec![
+                    cmp("ts", PruneOp::GtEq, pint(60)),
+                    cmp("ts", PruneOp::Lt, pint(90))
+                ])
+            ),
             vec!["c1"]
         );
         assert_eq!(
-            prune_range(&rspec, &c3, &PrunePredicate::Or(vec![cmp("ts", PruneOp::Eq, pint(50)), cmp("ts", PruneOp::Eq, pint(250))])),
+            prune_range(
+                &rspec,
+                &c3,
+                &PrunePredicate::Or(vec![
+                    cmp("ts", PruneOp::Eq, pint(50)),
+                    cmp("ts", PruneOp::Eq, pint(250))
+                ])
+            ),
             vec!["c0", "c1", "c2"]
         );
 
         let lspec = spec(PruneKind::List, "region");
-        let regions = vec![list_child("us", "us-east"), list_child("eu", "eu-west"), list_child("apac", "ap-south")];
-        assert_eq!(prune_list(&lspec, &regions, &cmp("region", PruneOp::Eq, PruneValue::Text("eu-west".into()))), vec!["eu"]);
-        let abc = vec![list_child("a", "a"), list_child("b", "b"), list_child("c", "c")];
+        let regions = vec![
+            list_child("us", "us-east"),
+            list_child("eu", "eu-west"),
+            list_child("apac", "ap-south"),
+        ];
         assert_eq!(
-            prune_list(&lspec, &abc, &PrunePredicate::In { column: "region".into(), values: vec![PruneValue::Text("a".into()), PruneValue::Text("c".into())] }),
+            prune_list(
+                &lspec,
+                &regions,
+                &cmp("region", PruneOp::Eq, PruneValue::Text("eu-west".into()))
+            ),
+            vec!["eu"]
+        );
+        let abc = vec![
+            list_child("a", "a"),
+            list_child("b", "b"),
+            list_child("c", "c"),
+        ];
+        assert_eq!(
+            prune_list(
+                &lspec,
+                &abc,
+                &PrunePredicate::In {
+                    column: "region".into(),
+                    values: vec![PruneValue::Text("a".into()), PruneValue::Text("c".into())]
+                }
+            ),
             vec!["a", "c"]
         );
-        assert_eq!(prune_list(&lspec, &[list_child("x", "x")], &PrunePredicate::Opaque), vec!["x"]);
+        assert_eq!(
+            prune_list(&lspec, &[list_child("x", "x")], &PrunePredicate::Opaque),
+            vec!["x"]
+        );
 
         let hspec = spec(PruneKind::Hash, "user_id");
-        let h4: Vec<_> = (0..4).map(|r| HashChild { name: format!("h{r}"), modulus: 4, remainder: r }).collect();
-        assert_eq!(prune_hash(&hspec, &h4, &cmp("user_id", PruneOp::Eq, pint(42))).len(), 1);
-        let h2: Vec<_> = (0..2).map(|r| HashChild { name: format!("h{r}"), modulus: 2, remainder: r }).collect();
-        assert_eq!(prune_hash(&hspec, &h2, &cmp("user_id", PruneOp::Gt, pint(0))).len(), 2);
+        let h4: Vec<_> = (0..4)
+            .map(|r| HashChild {
+                name: format!("h{r}"),
+                modulus: 4,
+                remainder: r,
+            })
+            .collect();
+        assert_eq!(
+            prune_hash(&hspec, &h4, &cmp("user_id", PruneOp::Eq, pint(42))).len(),
+            1
+        );
+        let h2: Vec<_> = (0..2)
+            .map(|r| HashChild {
+                name: format!("h{r}"),
+                modulus: 2,
+                remainder: r,
+            })
+            .collect();
+        assert_eq!(
+            prune_hash(&hspec, &h2, &cmp("user_id", PruneOp::Gt, pint(0))).len(),
+            2
+        );
     }
 }

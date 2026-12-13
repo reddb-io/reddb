@@ -9,7 +9,6 @@
 // Everything here is exercised through the high-level RQL seam
 // (`RedDBRuntime::execute_query`), the same surface every client speaks.
 
-
 use std::collections::BTreeSet;
 
 use reddb::application::{Author, CreateCommitInput, VcsUseCases};

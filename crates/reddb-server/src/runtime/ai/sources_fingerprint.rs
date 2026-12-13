@@ -111,53 +111,97 @@ mod tests {
     use super::*;
 
     fn fp(s: &[(&'static str, u64)]) -> String {
-        let v: Vec<_> = s.iter().map(|&(urn, content_version)| Source { urn, content_version }).collect();
+        let v: Vec<_> = s
+            .iter()
+            .map(|&(urn, content_version)| Source {
+                urn,
+                content_version,
+            })
+            .collect();
         fingerprint(&v)
     }
 
     #[test]
     fn empty_input_hashes_to_sha256_of_empty() {
-        assert_eq!(fingerprint(&[]), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            fingerprint(&[]),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     #[test]
     fn output_is_64_lowercase_hex_chars() {
         let out = fp(&[("urn:doc:a", 1)]);
         assert_eq!(out.len(), 64);
-        assert!(out.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(out
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     #[test]
-    fn deterministic_across_calls() { assert_eq!(fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]), fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)])); }
+    fn deterministic_across_calls() {
+        assert_eq!(
+            fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]),
+            fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)])
+        );
+    }
 
     #[test]
-    fn order_independent() { assert_eq!(fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]), fp(&[("urn:doc:b", 2), ("urn:doc:a", 1)])); }
+    fn order_independent() {
+        assert_eq!(
+            fp(&[("urn:doc:a", 1), ("urn:doc:b", 2)]),
+            fp(&[("urn:doc:b", 2), ("urn:doc:a", 1)])
+        );
+    }
 
     #[test]
-    fn duplicates_collapse() { assert_eq!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1), ("urn:doc:a", 1)])); }
+    fn duplicates_collapse() {
+        assert_eq!(
+            fp(&[("urn:doc:a", 1)]),
+            fp(&[("urn:doc:a", 1), ("urn:doc:a", 1)])
+        );
+    }
 
     #[test]
-    fn version_change_flips_fingerprint() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 2)])); }
+    fn version_change_flips_fingerprint() {
+        assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 2)]));
+    }
 
     #[test]
-    fn different_urns_produce_different_fingerprints() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:b", 1)])); }
+    fn different_urns_produce_different_fingerprints() {
+        assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:b", 1)]));
+    }
 
     #[test]
-    fn same_urn_different_versions_both_count() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)])); }
+    fn same_urn_different_versions_both_count() {
+        assert_ne!(
+            fp(&[("urn:doc:a", 1)]),
+            fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)])
+        );
+    }
 
     #[test]
-    fn version_is_big_endian_8_bytes() { assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1u64 << 56)])); }
+    fn version_is_big_endian_8_bytes() {
+        assert_ne!(fp(&[("urn:doc:a", 1)]), fp(&[("urn:doc:a", 1u64 << 56)]));
+    }
 
     #[test]
-    fn urn_boundary_is_injective() { assert_ne!(fp(&[("ab", 1)]), fp(&[("a", 1)])); }
+    fn urn_boundary_is_injective() {
+        assert_ne!(fp(&[("ab", 1)]), fp(&[("a", 1)]));
+    }
 
     #[test]
     fn matches_hand_computed_single_entry() {
         use std::fmt::Write;
         let mut h = Sha256::new();
-        h.update(b"urn:doc:a"); h.update([0x1f]); h.update(1u64.to_be_bytes()); h.update([0x1e]);
+        h.update(b"urn:doc:a");
+        h.update([0x1f]);
+        h.update(1u64.to_be_bytes());
+        h.update([0x1e]);
         let mut expected = String::new();
-        for b in h.finalize() { let _ = write!(&mut expected, "{b:02x}"); }
+        for b in h.finalize() {
+            let _ = write!(&mut expected, "{b:02x}");
+        }
         assert_eq!(fp(&[("urn:doc:a", 1)]), expected);
     }
 
@@ -169,9 +213,14 @@ mod tests {
 
     #[test]
     fn version_secondary_sort_for_same_urn() {
-        assert_eq!(fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)]), fp(&[("urn:doc:a", 2), ("urn:doc:a", 1)]));
+        assert_eq!(
+            fp(&[("urn:doc:a", 1), ("urn:doc:a", 2)]),
+            fp(&[("urn:doc:a", 2), ("urn:doc:a", 1)])
+        );
     }
 
     #[test]
-    fn empty_urn_is_distinct_from_no_entries() { assert_ne!(fingerprint(&[]), fp(&[("", 0)])); }
+    fn empty_urn_is_distinct_from_no_entries() {
+        assert_ne!(fingerprint(&[]), fp(&[("", 0)]));
+    }
 }

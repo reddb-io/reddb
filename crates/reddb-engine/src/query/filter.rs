@@ -561,12 +561,20 @@ mod tests {
 
     #[test]
     fn test_predicate_eq() {
-        assert_pred(&Predicate::eq("name", txt("Alice")), &[txt("Alice")], &[txt("Bob")]);
+        assert_pred(
+            &Predicate::eq("name", txt("Alice")),
+            &[txt("Alice")],
+            &[txt("Bob")],
+        );
     }
 
     #[test]
     fn test_predicate_ne() {
-        assert_pred(&Predicate::ne("name", txt("Bob")), &[txt("Alice")], &[txt("Bob")]);
+        assert_pred(
+            &Predicate::ne("name", txt("Bob")),
+            &[txt("Alice")],
+            &[txt("Bob")],
+        );
     }
 
     #[test]
@@ -649,12 +657,20 @@ mod tests {
 
     #[test]
     fn test_predicate_is_null() {
-        assert_pred(&Predicate::is_null("nullable"), &[Value::Null], &[Value::Integer(0)]);
+        assert_pred(
+            &Predicate::is_null("nullable"),
+            &[Value::Null],
+            &[Value::Integer(0)],
+        );
     }
 
     #[test]
     fn test_predicate_is_not_null() {
-        assert_pred(&Predicate::is_not_null("name"), &[txt("Alice")], &[Value::Null]);
+        assert_pred(
+            &Predicate::is_not_null("name"),
+            &[txt("Alice")],
+            &[Value::Null],
+        );
     }
 
     #[test]
@@ -765,7 +781,11 @@ mod tests {
     #[test]
     fn test_like_edge_cases() {
         assert_pred(&Predicate::like("text", ""), &[txt("")], &[txt("a")]);
-        assert_pred(&Predicate::like("text", "%"), &[txt("anything"), txt("")], &[]);
+        assert_pred(
+            &Predicate::like("text", "%"),
+            &[txt("anything"), txt("")],
+            &[],
+        );
         assert_pred(
             &Predicate::like("text", "a%b%c"),
             &[txt("abc"), txt("aXXbYYc")],

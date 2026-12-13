@@ -597,20 +597,32 @@ impl WindowExecutor {
 
             // Value functions
             WindowFuncType::FirstValue(var) => {
-                let (start, _) =
-                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
+                let (start, _) = Self::get_frame_bounds(
+                    row_idx,
+                    partition_size,
+                    peer_groups,
+                    &func.window.frame,
+                );
                 Self::row_var_or(partition, Some(start), var, None)
             }
 
             WindowFuncType::LastValue(var) => {
-                let (_, end) =
-                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
+                let (_, end) = Self::get_frame_bounds(
+                    row_idx,
+                    partition_size,
+                    peer_groups,
+                    &func.window.frame,
+                );
                 Self::row_var_or(partition, end.checked_sub(1), var, None)
             }
 
             WindowFuncType::NthValue(var, n) => {
-                let (start, end) =
-                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
+                let (start, end) = Self::get_frame_bounds(
+                    row_idx,
+                    partition_size,
+                    peer_groups,
+                    &func.window.frame,
+                );
                 let n = *n as usize;
                 let target = (n > 0).then(|| start + n - 1).filter(|&idx| idx < end);
                 Self::row_var_or(partition, target, var, None)
@@ -635,8 +647,12 @@ impl WindowExecutor {
 
             // Aggregate functions
             WindowFuncType::Aggregate(agg_name, var) => {
-                let (start, end) =
-                    Self::get_frame_bounds(row_idx, partition_size, peer_groups, &func.window.frame);
+                let (start, end) = Self::get_frame_bounds(
+                    row_idx,
+                    partition_size,
+                    peer_groups,
+                    &func.window.frame,
+                );
 
                 if let Some(mut aggregator) = create_aggregator(agg_name) {
                     for binding in partition.get(start..end).into_iter().flatten() {

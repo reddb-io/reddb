@@ -27,8 +27,8 @@
 
 #![cfg(unix)]
 
-use crate::support::pick_port;
 use crate::support;
+use crate::support::pick_port;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

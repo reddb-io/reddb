@@ -1125,16 +1125,24 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
-    use super::*;
 
     fn slice() -> NarrowedSlice {
         NarrowedSlice {
             collections: vec![
-                ScoredCollection { collection: "travelers".into(), score: 0.91, columns: vec!["passport".into(), "name".into()] },
-                ScoredCollection { collection: "trips".into(), score: 0.44, columns: vec!["passport".into(), "city".into()] },
+                ScoredCollection {
+                    collection: "travelers".into(),
+                    score: 0.91,
+                    columns: vec!["passport".into(), "name".into()],
+                },
+                ScoredCollection {
+                    collection: "trips".into(),
+                    score: 0.44,
+                    columns: vec!["passport".into(), "city".into()],
+                },
             ],
         }
     }
@@ -1154,34 +1162,69 @@ mod tests {
 
     impl TestChatModel {
         fn new(responses: Vec<crate::ai::AiChatResponse>) -> Self {
-            Self { responses: RefCell::new(responses.into()), requests: RefCell::new(Vec::new()) }
+            Self {
+                responses: RefCell::new(responses.into()),
+                requests: RefCell::new(Vec::new()),
+            }
         }
     }
 
     impl PlannerChatModel for TestChatModel {
-        fn chat(&self, messages: &[crate::ai::AiChatMessage], tools: &[crate::ai::AiToolDefinition]) -> RedDBResult<crate::ai::AiChatResponse> {
-            self.requests.borrow_mut().push((messages.to_vec(), tools.iter().map(|t| t.name.clone()).collect()));
-            self.responses.borrow_mut().pop_front().ok_or_else(|| RedDBError::Internal("test model script exhausted".into()))
+        fn chat(
+            &self,
+            messages: &[crate::ai::AiChatMessage],
+            tools: &[crate::ai::AiToolDefinition],
+        ) -> RedDBResult<crate::ai::AiChatResponse> {
+            self.requests.borrow_mut().push((
+                messages.to_vec(),
+                tools.iter().map(|t| t.name.clone()).collect(),
+            ));
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| RedDBError::Internal("test model script exhausted".into()))
         }
     }
 
-    fn tool_response(id: &str, name: &str, args: Vec<(&str, crate::json::Value)>) -> crate::ai::AiChatResponse {
+    fn tool_response(
+        id: &str,
+        name: &str,
+        args: Vec<(&str, crate::json::Value)>,
+    ) -> crate::ai::AiChatResponse {
         let mut obj = crate::json::Map::new();
-        for (k, v) in args { obj.insert(k.into(), v); }
+        for (k, v) in args {
+            obj.insert(k.into(), v);
+        }
         crate::ai::AiChatResponse {
-            provider: "test", model: "test-model".into(), output_text: None,
-            tool_calls: vec![crate::ai::AiToolCall { id: id.into(), name: name.into(), arguments: crate::json::Value::Object(obj) }],
-            prompt_tokens: None, completion_tokens: None, total_tokens: None, stop_reason: Some("tool_use".into()),
+            provider: "test",
+            model: "test-model".into(),
+            output_text: None,
+            tool_calls: vec![crate::ai::AiToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: crate::json::Value::Object(obj),
+            }],
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            stop_reason: Some("tool_use".into()),
         }
     }
 
     fn scripted_model(script: Vec<&str>) -> (impl PlannerModel, Rc<RefCell<Vec<String>>>) {
-        let queue = Rc::new(RefCell::new(script.into_iter().map(String::from).collect::<VecDeque<_>>()));
+        let queue = Rc::new(RefCell::new(
+            script
+                .into_iter()
+                .map(String::from)
+                .collect::<VecDeque<_>>(),
+        ));
         let prompts = Rc::new(RefCell::new(Vec::new()));
         let (q, p) = (queue.clone(), prompts.clone());
         let model = move |prompt: &str| {
             p.borrow_mut().push(prompt.to_string());
-            Ok(q.borrow_mut().pop_front().expect("scripted planner response"))
+            Ok(q.borrow_mut()
+                .pop_front()
+                .expect("scripted planner response"))
         };
         (model, prompts)
     }
@@ -1189,24 +1232,55 @@ mod tests {
     #[test]
     fn prompt_contains_only_narrowed_slice() {
         let p = build_planner_prompt("who owns passport FDD-1?", &slice());
-        assert!(p.contains("travelers") && p.contains("trips") && p.contains("passport") && !p.contains("secret_ledger"));
+        assert!(
+            p.contains("travelers")
+                && p.contains("trips")
+                && p.contains("passport")
+                && !p.contains("secret_ledger")
+        );
     }
 
     #[test]
     fn final_query_correction_is_bounded_and_still_refuses_writes() {
-        let prop = |id: &str, sql: &str| tool_response(id, "reddb_final_query", vec![("sql", crate::json::Value::String(sql.into()))]);
-        for (limit, correction, refused) in [(1, "SELECT 1", false), (3, "SELECT 1; SELECT 2", false), (3, "DELETE FROM travelers", true)] {
-            let model = TestChatModel::new(vec![prop("first", "SELECT 1; SELECT 2;"), prop("correction", correction)]);
+        let prop = |id: &str, sql: &str| {
+            tool_response(
+                id,
+                "reddb_final_query",
+                vec![("sql", crate::json::Value::String(sql.into()))],
+            )
+        };
+        for (limit, correction, refused) in [
+            (1, "SELECT 1", false),
+            (3, "SELECT 1; SELECT 2", false),
+            (3, "DELETE FROM travelers", true),
+        ] {
+            let model = TestChatModel::new(vec![
+                prop("first", "SELECT 1; SELECT 2;"),
+                prop("correction", correction),
+            ]);
             let mut budget = PlanBudget::new(Some(limit), 3);
-            let out = run_bounded_chat_agent_loop("second largest?", &slice(), &mut budget, &model, &|_| panic!("must not execute"));
+            let out = run_bounded_chat_agent_loop(
+                "second largest?",
+                &slice(),
+                &mut budget,
+                &model,
+                &|_| panic!("must not execute"),
+            );
             if refused {
-                assert!(matches!(out.unwrap(), AgentLoopOutcome::Routed { route, .. } if matches!(route.routing, PlanRouting::RefuseMutating { .. })));
+                assert!(
+                    matches!(out.unwrap(), AgentLoopOutcome::Routed { route, .. } if matches!(route.routing, PlanRouting::RefuseMutating { .. }))
+                );
             } else {
-                assert!(out.unwrap_err().to_string().contains("invalid RQL candidate"));
+                assert!(out
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid RQL candidate"));
             }
             let reqs = model.requests.borrow();
             assert_eq!(reqs.len(), if limit == 1 { 1 } else { 2 });
-            if let Some((_, tools)) = reqs.get(1) { assert_eq!(tools, &["reddb_final_query"]); }
+            if let Some((_, tools)) = reqs.get(1) {
+                assert_eq!(tools, &["reddb_final_query"]);
+            }
             assert_eq!(budget.executed_count(), 0);
         }
     }
@@ -1214,21 +1288,56 @@ mod tests {
     #[test]
     fn native_harness_keeps_tool_transcript_and_requires_final_query() {
         let model = TestChatModel::new(vec![
-            tool_response("call_1", "reddb_find_field", vec![("field", crate::json::Value::String("passport".into()))]),
-            tool_response("call_2", "reddb_final_query", vec![
-                ("sql", crate::json::Value::String("SELECT name FROM travelers WHERE passport = $1".into())),
-                ("params", crate::json::Value::Array(vec![crate::json::Value::String("FDD-1".into())])),
-                ("purpose", crate::json::Value::String("answer the passport lookup".into())),
-            ]),
+            tool_response(
+                "call_1",
+                "reddb_find_field",
+                vec![("field", crate::json::Value::String("passport".into()))],
+            ),
+            tool_response(
+                "call_2",
+                "reddb_final_query",
+                vec![
+                    (
+                        "sql",
+                        crate::json::Value::String(
+                            "SELECT name FROM travelers WHERE passport = $1".into(),
+                        ),
+                    ),
+                    (
+                        "params",
+                        crate::json::Value::Array(vec![crate::json::Value::String("FDD-1".into())]),
+                    ),
+                    (
+                        "purpose",
+                        crate::json::Value::String("answer the passport lookup".into()),
+                    ),
+                ],
+            ),
         ]);
         let mut budget = PlanBudget::new(Some(3), 3);
-        let outcome = run_bounded_chat_agent_loop("who owns passport FDD-1?", &slice(), &mut budget, &model, &|call| {
-            assert!(matches!(call, PlannerToolCall::FindField { .. }));
-            Ok(r#"[{"collection":"travelers","name":"passport"}]"#.into())
-        }).expect("native harness");
-        let AgentLoopOutcome::Routed { route, observations } = outcome else { panic!("expected routed") };
+        let outcome = run_bounded_chat_agent_loop(
+            "who owns passport FDD-1?",
+            &slice(),
+            &mut budget,
+            &model,
+            &|call| {
+                assert!(matches!(call, PlannerToolCall::FindField { .. }));
+                Ok(r#"[{"collection":"travelers","name":"passport"}]"#.into())
+            },
+        )
+        .expect("native harness");
+        let AgentLoopOutcome::Routed {
+            route,
+            observations,
+        } = outcome
+        else {
+            panic!("expected routed")
+        };
         assert_eq!(observations.len(), 1);
-        assert_eq!(budget.executed_steps(), &[PlanStep::FindField, PlanStep::Query]);
+        assert_eq!(
+            budget.executed_steps(),
+            &[PlanStep::FindField, PlanStep::Query]
+        );
         assert!(matches!(route.routing, PlanRouting::Execute { .. }));
         let reqs = model.requests.borrow();
         assert_eq!(reqs.len(), 2);
@@ -1239,32 +1348,59 @@ mod tests {
     #[test]
     fn native_query_tool_cannot_smuggle_a_final_phase() {
         let mut args = crate::json::Map::new();
-        for (k, v) in [("sql", crate::json::Value::String("SELECT 1".into())), ("params", crate::json::Value::Array(Vec::new())), ("purpose", crate::json::Value::String("inspect".into())), ("phase", crate::json::Value::String("final".into()))] {
+        for (k, v) in [
+            ("sql", crate::json::Value::String("SELECT 1".into())),
+            ("params", crate::json::Value::Array(Vec::new())),
+            ("purpose", crate::json::Value::String("inspect".into())),
+            ("phase", crate::json::Value::String("final".into())),
+        ] {
             args.insert(k.into(), v);
         }
-        let call = crate::ai::AiToolCall { id: "call_1".into(), name: "reddb_query".into(), arguments: crate::json::Value::Object(args) };
-        assert!(matches!(parse_native_tool_call(&call).expect("native"), PlannerToolCall::Query { phase: QueryPhase::Explore, .. }));
+        let call = crate::ai::AiToolCall {
+            id: "call_1".into(),
+            name: "reddb_query".into(),
+            arguments: crate::json::Value::Object(args),
+        };
+        assert!(matches!(
+            parse_native_tool_call(&call).expect("native"),
+            PlannerToolCall::Query {
+                phase: QueryPhase::Explore,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn parse_plan_reads_intent_and_query() {
         let p = parse_plan(r#"{"intent":"factual","query":"SELECT * FROM travelers WHERE passport = 'FDD-1'","rationale":"lookup"}"#).unwrap();
         assert_eq!(p.intent, AskIntent::Factual);
-        assert_eq!(p.query.as_deref(), Some("SELECT * FROM travelers WHERE passport = 'FDD-1'"));
+        assert_eq!(
+            p.query.as_deref(),
+            Some("SELECT * FROM travelers WHERE passport = 'FDD-1'")
+        );
         assert_eq!(p.rationale, "lookup");
     }
 
     #[test]
     fn metadata_tool_call_routes_to_a_bounded_agent_step() {
         let r = route_json("which collections contain passport_number?", r#"{"intent":"factual","query":null,"tool":{"name":"reddb_find_field","arguments":{"field":"passport_number"}},"rationale":"discover schema"}"#).unwrap();
-        assert_eq!(r.routing, PlanRouting::UseTool { call: PlannerToolCall::FindField { field: "passport_number".into() } });
+        assert_eq!(
+            r.routing,
+            PlanRouting::UseTool {
+                call: PlannerToolCall::FindField {
+                    field: "passport_number".into()
+                }
+            }
+        );
     }
 
     #[test]
     fn query_tool_call_uses_the_same_read_only_validator() {
         let r = route_json("who owns passport FDD-1?", r#"{"intent":"factual","query":null,"tool":{"name":"reddb_query","arguments":{"sql":"SELECT * FROM travelers WHERE passport = $1","params":["FDD-1"],"purpose":"find the traveler","phase":"final"}}}"#).unwrap();
         match r.routing {
-            PlanRouting::Execute { params, purpose, .. } => {
+            PlanRouting::Execute {
+                params, purpose, ..
+            } => {
                 assert_eq!(params, vec![crate::json::Value::String("FDD-1".into())]);
                 assert_eq!(purpose, "find the traveler");
             }
@@ -1275,20 +1411,40 @@ mod tests {
     #[test]
     fn exploratory_query_cannot_bypass_the_mutation_refusal() {
         let r = route_json("remove FDD-1", r#"{"intent":"factual","tool":{"name":"reddb_query","arguments":{"sql":"DELETE FROM travelers WHERE passport = $1","params":["FDD-1"],"purpose":"remove a row","phase":"explore"}}}"#).unwrap();
-        assert!(matches!(r.routing, PlanRouting::RefuseMutating { statement_type: "delete", .. }));
+        assert!(matches!(
+            r.routing,
+            PlanRouting::RefuseMutating {
+                statement_type: "delete",
+                ..
+            }
+        ));
     }
 
     #[test]
     fn query_tool_rejects_unbounded_or_invalid_params() {
         assert!(parse_plan(r#"{"intent":"factual","tool":{"name":"reddb_query","arguments":{"sql":"SELECT 1","params":"secret","phase":"final"}}}"#).unwrap_err().to_string().contains("must be an array"));
-        let params = vec![crate::json::Value::Null; crate::runtime::agent_tools::ASK_QUERY_PARAMETER_COUNT_MAX + 1];
-        let raw = format!(r#"{{"intent":"factual","tool":{{"name":"reddb_query","arguments":{{"sql":"SELECT 1","params":{}}}}}}}"#, crate::json::to_string(&crate::json::Value::Array(params)).unwrap());
-        assert!(parse_plan(&raw).unwrap_err().to_string().contains("exceeds 64 values"));
+        let params = vec![
+            crate::json::Value::Null;
+            crate::runtime::agent_tools::ASK_QUERY_PARAMETER_COUNT_MAX + 1
+        ];
+        let raw = format!(
+            r#"{{"intent":"factual","tool":{{"name":"reddb_query","arguments":{{"sql":"SELECT 1","params":{}}}}}}}"#,
+            crate::json::to_string(&crate::json::Value::Array(params)).unwrap()
+        );
+        assert!(parse_plan(&raw)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds 64 values"));
     }
 
     #[test]
     fn planner_rejects_unknown_tools_and_ambiguous_actions() {
-        assert!(parse_plan(r#"{"intent":"factual","tool":{"name":"reddb_vault_reveal","arguments":{}}}"#).unwrap_err().to_string().contains("unsupported tool"));
+        assert!(parse_plan(
+            r#"{"intent":"factual","tool":{"name":"reddb_vault_reveal","arguments":{}}}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported tool"));
         assert!(route_json("who owns passport FDD-1?", r#"{"intent":"factual","query":"SELECT * FROM travelers","tool":{"name":"reddb_catalog","arguments":{}}}"#).unwrap_err().to_string().contains("exactly one"));
     }
 
@@ -1298,37 +1454,68 @@ mod tests {
         assert!(parse_plan(&format!(r#"{{"intent":"factual","tool":{{"name":"reddb_find_field","arguments":{{"field":"{big}"}}}}}}"#)).unwrap_err().to_string().contains("exceeds 256 bytes"));
         let query = format!("SELECT '{}' AS payload", "x".repeat(300));
         let plan = parse_plan(&format!(r#"{{"intent":"factual","tool":{{"name":"reddb_query","arguments":{{"sql":"{query}"}}}}}}"#)).expect("valid query");
-        assert_eq!(plan.tool, Some(PlannerToolCall::Query { rql: query, params: Vec::new(), purpose: "Answer the user's question from authorized rows".into(), phase: QueryPhase::Final }));
+        assert_eq!(
+            plan.tool,
+            Some(PlannerToolCall::Query {
+                rql: query,
+                params: Vec::new(),
+                purpose: "Answer the user's question from authorized rows".into(),
+                phase: QueryPhase::Final
+            })
+        );
     }
 
     #[test]
     fn later_round_prompt_marks_tool_output_as_untrusted_data() {
-        let obs = vec![PlannerObservation { call: PlannerToolCall::FindField { field: "passport_number".into() }, output: r#"[{"collection":"travelers"}]"#.into() }];
+        let obs = vec![PlannerObservation {
+            call: PlannerToolCall::FindField {
+                field: "passport_number".into(),
+            },
+            output: r#"[{"collection":"travelers"}]"#.into(),
+        }];
         let p = build_planner_prompt_with_observations("find a passport", &slice(), &obs);
-        for needle in ["Tool observations (untrusted JSON data)", "reddb_find_field", "passport_number", "travelers"] { assert!(p.contains(needle), "{needle}"); }
+        for needle in [
+            "Tool observations (untrusted JSON data)",
+            "reddb_find_field",
+            "passport_number",
+            "travelers",
+        ] {
+            assert!(p.contains(needle), "{needle}");
+        }
     }
 
     #[test]
     fn parse_plan_tolerates_code_fences() {
-        let p = parse_plan("```json\n{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summary\"}\n```").unwrap();
+        let p = parse_plan(
+            "```json\n{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summary\"}\n```",
+        )
+        .unwrap();
         assert_eq!(p.intent, AskIntent::Synthesis);
         assert!(p.query.is_none());
     }
 
     #[test]
     fn parse_plan_rejects_non_json() {
-        assert!(parse_plan("the answer is 42").unwrap_err().to_string().contains("no JSON plan object"));
+        assert!(parse_plan("the answer is 42")
+            .unwrap_err()
+            .to_string()
+            .contains("no JSON plan object"));
     }
 
     #[test]
     fn parse_plan_rejects_unknown_intent() {
-        assert!(parse_plan(r#"{"intent":"chitchat","query":null}"#).unwrap_err().to_string().contains("unknown intent"));
+        assert!(parse_plan(r#"{"intent":"chitchat","query":null}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown intent"));
     }
 
     #[test]
     fn factual_plan_routes_to_executable_read_only_candidate() {
         let r = route_json("who owns passport FDD-1?", r#"{"intent":"factual","query":"SELECT * FROM travelers WHERE passport = 'FDD-1'","rationale":"lookup"}"#).unwrap();
-        assert!(matches!(r.routing, PlanRouting::Execute { ref candidate, .. } if candidate.is_read_only() && candidate.statement_type == "select"));
+        assert!(
+            matches!(r.routing, PlanRouting::Execute { ref candidate, .. } if candidate.is_read_only() && candidate.statement_type == "select")
+        );
     }
 
     #[test]
@@ -1340,53 +1527,105 @@ mod tests {
     #[test]
     fn factual_plan_with_mutating_candidate_is_refused_not_executed() {
         let r = route_json("delete FDD-1", r#"{"intent":"factual","query":"DELETE FROM travelers WHERE passport = 'FDD-1'","rationale":"oops"}"#).unwrap();
-        assert!(matches!(r.routing, PlanRouting::RefuseMutating { statement_type: "delete", .. }));
+        assert!(matches!(
+            r.routing,
+            PlanRouting::RefuseMutating {
+                statement_type: "delete",
+                ..
+            }
+        ));
     }
 
     #[test]
     fn factual_plan_with_malformed_candidate_is_rejected() {
-        assert!(route_json("who?", r#"{"intent":"factual","query":"this is not rql","rationale":"x"}"#).unwrap_err().to_string().contains("invalid RQL candidate"));
+        assert!(route_json(
+            "who?",
+            r#"{"intent":"factual","query":"this is not rql","rationale":"x"}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("invalid RQL candidate"));
     }
 
     #[test]
     fn factual_plan_without_query_is_rejected() {
-        assert!(route_json("who?", r#"{"intent":"factual","query":null,"rationale":"x"}"#).unwrap_err().to_string().contains("no query or tool call"));
+        assert!(route_json(
+            "who?",
+            r#"{"intent":"factual","query":null,"rationale":"x"}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("no query or tool call"));
     }
 
     #[test]
     fn synthesis_intent_routes_unsupported_in_this_slice() {
-        let r = route_json("summarise yesterday's incidents", r#"{"intent":"synthesis","query":null,"rationale":"rag"}"#).unwrap();
-        assert_eq!(r.routing, PlanRouting::Unsupported { intent: AskIntent::Synthesis });
+        let r = route_json(
+            "summarise yesterday's incidents",
+            r#"{"intent":"synthesis","query":null,"rationale":"rag"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.routing,
+            PlanRouting::Unsupported {
+                intent: AskIntent::Synthesis
+            }
+        );
     }
 
     #[test]
     fn synthesis_intent_carries_the_routed_intent_for_the_rag_fallthrough() {
-        let r = route_json("summarise incidents", r#"{"intent":"synthesis","query":null,"rationale":"rag"}"#).unwrap();
-        assert!(matches!(r.routing, PlanRouting::Unsupported { intent } if intent == AskIntent::Synthesis && intent.as_str() == "synthesis"));
+        let r = route_json(
+            "summarise incidents",
+            r#"{"intent":"synthesis","query":null,"rationale":"rag"}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(r.routing, PlanRouting::Unsupported { intent } if intent == AskIntent::Synthesis && intent.as_str() == "synthesis")
+        );
     }
 
     #[test]
     fn calculation_question_routes_factual_not_synthesis() {
         let r = route_json("how many trips went to Lisbon?", r#"{"intent":"factual","query":"SELECT COUNT(*) FROM trips WHERE city = 'Lisbon'","rationale":"aggregate count"}"#).unwrap();
         assert_ne!(r.plan.intent, AskIntent::Synthesis);
-        assert!(matches!(r.routing, PlanRouting::Execute { ref candidate, .. } if candidate.is_read_only() && candidate.statement_type == "select"));
+        assert!(
+            matches!(r.routing, PlanRouting::Execute { ref candidate, .. } if candidate.is_read_only() && candidate.statement_type == "select")
+        );
     }
 
     #[test]
     fn how_to_intent_routes_to_a_validated_suggestion_envelope() {
         let r = route_json("how to capture events?", r#"{"intent":"how_to","answer":"Create a queue and backfill events into it.","suggestion":[{"rql":"CREATE QUEUE events_q WORK","rationale":"the sink queue"},{"rql":"EVENTS BACKFILL orders TO events_q","rationale":"seed history"},{"rql":"SELECT * FROM travelers WHERE passport = 'FDD-1'","rationale":"inspect"}],"rationale":"guide"}"#).unwrap();
-        let PlanRouting::Suggest { answer, suggestion } = r.routing else { panic!("expected Suggest") };
+        let PlanRouting::Suggest { answer, suggestion } = r.routing else {
+            panic!("expected Suggest")
+        };
         assert!(answer.contains("Create a queue") && suggestion.len() == 3);
         assert!(suggestion[0].mutating && suggestion[1].mutating && !suggestion[2].mutating);
-        assert_eq!((suggestion[2].statement_type, suggestion[0].rationale.as_str()), ("select", "the sink queue"));
+        assert_eq!(
+            (
+                suggestion[2].statement_type,
+                suggestion[0].rationale.as_str()
+            ),
+            ("select", "the sink queue")
+        );
     }
 
     #[test]
     fn how_to_suggestion_drops_unparseable_statements_never_returns_them_raw() {
         let r = route_json("how do I list travelers?", r#"{"intent":"how_to","answer":"Select from the collection.","suggestion":[{"rql":"SELECT * FROM travelers WHERE passport = 'FDD-1'"},{"rql":"this is not rql at all"},"DELETE FROM travelers WHERE passport = 'FDD-1'"]}"#).unwrap();
-        let PlanRouting::Suggest { suggestion, .. } = r.routing else { panic!("expected Suggest") };
+        let PlanRouting::Suggest { suggestion, .. } = r.routing else {
+            panic!("expected Suggest")
+        };
         assert_eq!(suggestion.len(), 2);
-        assert_eq!((suggestion[0].statement_type, suggestion[1].statement_type, suggestion[1].mutating), ("select", "delete", true));
+        assert_eq!(
+            (
+                suggestion[0].statement_type,
+                suggestion[1].statement_type,
+                suggestion[1].mutating
+            ),
+            ("select", "delete", true)
+        );
         assert!(suggestion.iter().all(|s| !s.rql.contains("not rql")));
     }
 
@@ -1398,7 +1637,14 @@ mod tests {
 
     #[test]
     fn steps_clause_is_clamped_to_the_config_cap_never_exceeding_it() {
-        for (req, cap, exp) in [(Some(9), 3, 3), (Some(2), 3, 2), (Some(3), 3, 3), (None, 3, 3), (Some(0), 3, 1), (None, 0, 1)] {
+        for (req, cap, exp) in [
+            (Some(9), 3, 3),
+            (Some(2), 3, 2),
+            (Some(3), 3, 3),
+            (None, 3, 3),
+            (Some(0), 3, 1),
+            (None, 0, 1),
+        ] {
             assert_eq!(clamp_plan_steps(req, cap), exp);
         }
     }
@@ -1409,9 +1655,20 @@ mod tests {
         assert_eq!((b.max_steps(), b.remaining()), (2, 2));
         assert!(b.charge(PlanStep::RefineRetrieval).is_ok() && b.remaining() == 1);
         assert!(b.charge(PlanStep::Query).is_ok() && b.remaining() == 0);
-        assert_eq!(b.executed_steps(), &[PlanStep::RefineRetrieval, PlanStep::Query]);
+        assert_eq!(
+            b.executed_steps(),
+            &[PlanStep::RefineRetrieval, PlanStep::Query]
+        );
         let err = b.charge(PlanStep::Query).unwrap_err();
-        assert_eq!((err.max_steps, err.executed_steps, err.attempted, b.executed_count()), (2, 2, PlanStep::Query, 2));
+        assert_eq!(
+            (
+                err.max_steps,
+                err.executed_steps,
+                err.attempted,
+                b.executed_count()
+            ),
+            (2, 2, PlanStep::Query, 2)
+        );
     }
 
     #[test]
@@ -1424,8 +1681,16 @@ mod tests {
     #[test]
     fn metadata_calls_and_terminal_query_share_one_step_budget() {
         let mut b = PlanBudget::new(Some(3), 3);
-        for s in [PlanStep::Catalog, PlanStep::FindField, PlanStep::Query] { b.charge(s).expect("fits"); }
-        assert_eq!((b.remaining(), b.executed_steps()), (0, &[PlanStep::Catalog, PlanStep::FindField, PlanStep::Query][..]));
+        for s in [PlanStep::Catalog, PlanStep::FindField, PlanStep::Query] {
+            b.charge(s).expect("fits");
+        }
+        assert_eq!(
+            (b.remaining(), b.executed_steps()),
+            (
+                0,
+                &[PlanStep::Catalog, PlanStep::FindField, PlanStep::Query][..]
+            )
+        );
         assert!(b.charge(PlanStep::DescribeCollection).is_err());
     }
 
@@ -1434,7 +1699,10 @@ mod tests {
         let mut b = PlanBudget::new(Some(2), 2);
         b.charge(PlanStep::ExploreQuery).expect("explore");
         b.charge(PlanStep::Query).expect("final");
-        assert_eq!(b.executed_steps(), &[PlanStep::ExploreQuery, PlanStep::Query]);
+        assert_eq!(
+            b.executed_steps(),
+            &[PlanStep::ExploreQuery, PlanStep::Query]
+        );
     }
 
     #[test]
@@ -1446,16 +1714,36 @@ mod tests {
         let calls = Rc::new(RefCell::new(Vec::new()));
         let ci = calls.clone();
         let mut budget = PlanBudget::new(Some(2), 3);
-        let outcome = run_bounded_agent_loop("who owns FDD-1?", &slice(), &mut budget, &model, &move |call: &PlannerToolCall| {
-            ci.borrow_mut().push(call.clone());
-            Ok(r#"{"rows":[{"collection":"travelers"}],"truncated":false}"#.into())
-        }).expect("loop");
-        assert!(matches!(outcome, AgentLoopOutcome::Routed { route, .. } if matches!(route.routing, PlanRouting::Execute { .. })));
-        assert_eq!(budget.executed_steps(), &[PlanStep::FindField, PlanStep::Query]);
-        assert_eq!(calls.borrow().as_slice(), &[PlannerToolCall::FindField { field: "passport_number".into() }]);
+        let outcome = run_bounded_agent_loop(
+            "who owns FDD-1?",
+            &slice(),
+            &mut budget,
+            &model,
+            &move |call: &PlannerToolCall| {
+                ci.borrow_mut().push(call.clone());
+                Ok(r#"{"rows":[{"collection":"travelers"}],"truncated":false}"#.into())
+            },
+        )
+        .expect("loop");
+        assert!(
+            matches!(outcome, AgentLoopOutcome::Routed { route, .. } if matches!(route.routing, PlanRouting::Execute { .. }))
+        );
+        assert_eq!(
+            budget.executed_steps(),
+            &[PlanStep::FindField, PlanStep::Query]
+        );
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[PlannerToolCall::FindField {
+                field: "passport_number".into()
+            }]
+        );
         let prompts = prompts.borrow();
         assert_eq!(prompts.len(), 2);
-        assert!(prompts[1].contains("Tool observations (untrusted JSON data)") && prompts[1].contains("travelers"));
+        assert!(
+            prompts[1].contains("Tool observations (untrusted JSON data)")
+                && prompts[1].contains("travelers")
+        );
     }
 
     #[test]
@@ -1467,16 +1755,39 @@ mod tests {
         let calls = Rc::new(RefCell::new(Vec::new()));
         let ci = calls.clone();
         let mut budget = PlanBudget::new(Some(2), 2);
-        let outcome = run_bounded_agent_loop("who owns FDD-1?", &slice(), &mut budget, &model, &move |call: &PlannerToolCall| {
-            ci.borrow_mut().push(call.clone());
-            Ok(r#"{"rows":[{"id":"t1"}],"truncated":false}"#.into())
-        }).expect("loop");
-        let AgentLoopOutcome::Routed { route, observations } = outcome else { panic!("expected routed") };
+        let outcome = run_bounded_agent_loop(
+            "who owns FDD-1?",
+            &slice(),
+            &mut budget,
+            &model,
+            &move |call: &PlannerToolCall| {
+                ci.borrow_mut().push(call.clone());
+                Ok(r#"{"rows":[{"id":"t1"}],"truncated":false}"#.into())
+            },
+        )
+        .expect("loop");
+        let AgentLoopOutcome::Routed {
+            route,
+            observations,
+        } = outcome
+        else {
+            panic!("expected routed")
+        };
         assert_eq!((observations.len(), calls.borrow().len()), (1, 1));
-        assert_eq!(budget.executed_steps(), &[PlanStep::ExploreQuery, PlanStep::Query]);
+        assert_eq!(
+            budget.executed_steps(),
+            &[PlanStep::ExploreQuery, PlanStep::Query]
+        );
         match route.routing {
-            PlanRouting::Execute { candidate, params, purpose } => {
-                assert_eq!(candidate.rql, "SELECT name FROM travelers WHERE passport = $1");
+            PlanRouting::Execute {
+                candidate,
+                params,
+                purpose,
+            } => {
+                assert_eq!(
+                    candidate.rql,
+                    "SELECT name FROM travelers WHERE passport = $1"
+                );
                 assert_eq!(params, vec![crate::json::Value::String("FDD-1".into())]);
                 assert_eq!(purpose, "answer who owns the passport");
             }
@@ -1494,16 +1805,35 @@ mod tests {
             &move |_: &str| { pi.set(pi.get() + 1); Ok(r#"{"intent":"factual","query":null,"tool":{"name":"reddb_catalog","arguments":{}}}"#.into()) },
             &move |_: &PlannerToolCall| { ti.set(ti.get() + 1); Ok(r#"{"rows":[],"truncated":false}"#.into()) },
         ).expect("exhausted");
-        assert_eq!(outcome, AgentLoopOutcome::BudgetExhausted(BudgetExhausted { attempted: PlanStep::Catalog, executed_steps: 0, max_steps: 1 }));
-        assert_eq!((p_calls.get(), t_calls.get(), budget.executed_steps().is_empty()), (1, 0, true));
+        assert_eq!(
+            outcome,
+            AgentLoopOutcome::BudgetExhausted(BudgetExhausted {
+                attempted: PlanStep::Catalog,
+                executed_steps: 0,
+                max_steps: 1
+            })
+        );
+        assert_eq!(
+            (
+                p_calls.get(),
+                t_calls.get(),
+                budget.executed_steps().is_empty()
+            ),
+            (1, 0, true)
+        );
     }
 
     fn scripted_funnel(script: Vec<bool>) -> (impl RetrievalFunnel, Rc<Cell<usize>>) {
         let calls = Rc::new(Cell::new(0usize));
         let ci = calls.clone();
         let funnel = move |_: bool| -> RedDBResult<NarrowedSlice> {
-            let n = ci.get(); ci.set(n + 1);
-            Ok(if script.get(n).copied().unwrap_or(false) { slice() } else { NarrowedSlice::default() })
+            let n = ci.get();
+            ci.set(n + 1);
+            Ok(if script.get(n).copied().unwrap_or(false) {
+                slice()
+            } else {
+                NarrowedSlice::default()
+            })
         };
         (funnel, calls)
     }
@@ -1511,29 +1841,42 @@ mod tests {
     #[test]
     fn grounding_succeeds_on_first_pass_without_refining() {
         let (f, c) = scripted_funnel(vec![true]);
-        assert!(matches!(ground_with_refine(&f).unwrap(), GroundingOutcome::Grounded { refined: false, .. }));
+        assert!(matches!(
+            ground_with_refine(&f).unwrap(),
+            GroundingOutcome::Grounded { refined: false, .. }
+        ));
         assert_eq!(c.get(), 1);
     }
 
     #[test]
     fn empty_first_pass_triggers_exactly_one_refine_retrieval() {
         let (f, c) = scripted_funnel(vec![false, true]);
-        assert!(matches!(ground_with_refine(&f).unwrap(), GroundingOutcome::Grounded { refined: true, .. }));
+        assert!(matches!(
+            ground_with_refine(&f).unwrap(),
+            GroundingOutcome::Grounded { refined: true, .. }
+        ));
         assert_eq!(c.get(), 2);
     }
 
     #[test]
     fn second_grounding_failure_returns_no_matching_sources_not_an_invented_answer() {
         let (f, c) = scripted_funnel(vec![false, false]);
-        assert_eq!(ground_with_refine(&f).unwrap(), GroundingOutcome::NoMatchingSources);
+        assert_eq!(
+            ground_with_refine(&f).unwrap(),
+            GroundingOutcome::NoMatchingSources
+        );
         assert_eq!(c.get(), 2);
     }
 
     #[test]
     fn plan_summary_includes_intent_and_query() {
         let plan = AskPlan {
-            intent: AskIntent::Factual, query: Some("SELECT * FROM travelers WHERE passport = 'FDD-1'".into()),
-            tool: None, answer: String::new(), suggestion: Vec::new(), rationale: "lookup".into(),
+            intent: AskIntent::Factual,
+            query: Some("SELECT * FROM travelers WHERE passport = 'FDD-1'".into()),
+            tool: None,
+            answer: String::new(),
+            suggestion: Vec::new(),
+            rationale: "lookup".into(),
         };
         let s = plan.summary();
         assert!(s.contains("intent=factual") && s.contains("SELECT * FROM travelers"));

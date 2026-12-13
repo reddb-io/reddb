@@ -104,7 +104,11 @@ pub(super) fn optional_u64_map(
 }
 
 pub(super) fn string_map_json(map: &BTreeMap<String, String>) -> Value {
-    Value::Object(map.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect())
+    Value::Object(
+        map.iter()
+            .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
+            .collect(),
+    )
 }
 
 pub(super) fn u64_map_json(map: &BTreeMap<String, u64>) -> Value {

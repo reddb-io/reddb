@@ -3086,10 +3086,19 @@ mod tenant_scope_tests {
         let req = PromWriteRequest {
             timeseries: vec![PromTimeSeries {
                 labels: vec![
-                    PromLabel { name: "__name__".to_string(), value: metric.to_string() },
-                    PromLabel { name: "job".to_string(), value: "app".to_string() },
+                    PromLabel {
+                        name: "__name__".to_string(),
+                        value: metric.to_string(),
+                    },
+                    PromLabel {
+                        name: "job".to_string(),
+                        value: "app".to_string(),
+                    },
                 ],
-                samples: vec![PromSample { value, timestamp: ts_ms }],
+                samples: vec![PromSample {
+                    value,
+                    timestamp: ts_ms,
+                }],
                 histograms: Vec::new(),
             }],
         };
@@ -3102,8 +3111,14 @@ mod tenant_scope_tests {
         let mut headers = BTreeMap::from([
             ("authorization".to_string(), format!("Bearer {bearer}")),
             ("content-encoding".to_string(), "snappy".to_string()),
-            ("content-type".to_string(), "application/x-protobuf".to_string()),
-            ("x-prometheus-remote-write-version".to_string(), "0.1.0".to_string()),
+            (
+                "content-type".to_string(),
+                "application/x-protobuf".to_string(),
+            ),
+            (
+                "x-prometheus-remote-write-version".to_string(),
+                "0.1.0".to_string(),
+            ),
         ]);
         if let Some(t) = tenant {
             headers.insert("x-reddb-tenant".to_string(), t.to_string());
@@ -3137,7 +3152,9 @@ mod tenant_scope_tests {
         val: f64,
         ts_ms: i64,
     ) {
-        let res = server.route(remote_write_request(collection, bearer, tenant, metric, val, ts_ms));
+        let res = server.route(remote_write_request(
+            collection, bearer, tenant, metric, val, ts_ms,
+        ));
         assert_eq!(res.status, 204, "write failed: {:?}", res.body);
     }
 
@@ -3149,7 +3166,8 @@ mod tenant_scope_tests {
         query: BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpRequest {
-        let mut headers = BTreeMap::from([("authorization".to_string(), format!("Bearer {bearer}"))]);
+        let mut headers =
+            BTreeMap::from([("authorization".to_string(), format!("Bearer {bearer}"))]);
         if let Some(t) = tenant {
             headers.insert("x-reddb-tenant".to_string(), t.to_string());
         }
@@ -3173,7 +3191,14 @@ mod tenant_scope_tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        server.route(promql_request("GET", path, bearer, tenant, query, Vec::new()))
+        server.route(promql_request(
+            "GET",
+            path,
+            bearer,
+            tenant,
+            query,
+            Vec::new(),
+        ))
     }
 
     fn prom_post(
@@ -3215,18 +3240,36 @@ mod tenant_scope_tests {
             r#"{"id":"admin-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
         );
         runtime.set_auth_store(Arc::clone(&store));
-        (RedDBServer::new(runtime).with_auth(store.clone()), store, admin_key)
+        (
+            RedDBServer::new(runtime).with_auth(store.clone()),
+            store,
+            admin_key,
+        )
     }
 
     #[test]
     fn tenant_bearer_is_authoritative_over_metrics_header() {
         let (server, key) = server_with_key(Some("acme"), "collector", Role::Admin);
         let mut headers = BTreeMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
-        assert_eq!(server.metrics_request_scope(&headers, "default").expect("cred").0.tenant, "acme");
+        assert_eq!(
+            server
+                .metrics_request_scope(&headers, "default")
+                .expect("cred")
+                .0
+                .tenant,
+            "acme"
+        );
         headers.insert("x-reddb-tenant".to_string(), "globex".to_string());
         assert!(server.metrics_request_scope(&headers, "default").is_err());
         headers.insert("x-reddb-tenant".to_string(), "acme".to_string());
-        assert_eq!(server.metrics_request_scope(&headers, "default").expect("match").0.tenant, "acme");
+        assert_eq!(
+            server
+                .metrics_request_scope(&headers, "default")
+                .expect("match")
+                .0
+                .tenant,
+            "acme"
+        );
     }
 
     #[test]
@@ -3236,7 +3279,14 @@ mod tenant_scope_tests {
             ("authorization".to_string(), format!("Bearer {key}")),
             ("x-reddb-tenant".to_string(), "acme".to_string()),
         ]);
-        assert_eq!(server.metrics_request_scope(&headers, "default").expect("admin").0.tenant, "acme");
+        assert_eq!(
+            server
+                .metrics_request_scope(&headers, "default")
+                .expect("admin")
+                .0
+                .tenant,
+            "acme"
+        );
     }
 
     #[test]
@@ -3244,7 +3294,15 @@ mod tenant_scope_tests {
         let (server, store, admin_key) =
             server_with_metrics_and_auth(PolicyEnforcementMode::LegacyRbac);
         for (tenant, val) in [(Some("A"), 11.0), (Some("B"), 22.0), (None, 33.0)] {
-            seed_write(&server, "m", &admin_key, tenant, "up", val, 1_700_000_060_000);
+            seed_write(
+                &server,
+                "m",
+                &admin_key,
+                tenant,
+                "up",
+                val,
+                1_700_000_060_000,
+            );
         }
 
         let w_key = add_policy_user(
@@ -3257,7 +3315,15 @@ mod tenant_scope_tests {
         );
 
         // 1. remote_write MUST still succeed (204) for tenant A and default.
-        seed_write(&server, "m", &w_key, Some("A"), "up", 12.0, 1_700_000_120_000);
+        seed_write(
+            &server,
+            "m",
+            &w_key,
+            Some("A"),
+            "up",
+            12.0,
+            1_700_000_120_000,
+        );
         seed_write(&server, "m", &w_key, None, "up", 34.0, 1_700_000_120_000);
 
         // 2. SQL SELECT MUST be denied (403).
@@ -3331,7 +3397,15 @@ mod tenant_scope_tests {
     fn issue_3286_policy_only_mode_denies_promql_without_explicit_deny() {
         let (server, store, admin_key) =
             server_with_metrics_and_auth(PolicyEnforcementMode::PolicyOnly);
-        seed_write(&server, "m", &admin_key, Some("A"), "up", 1.0, 1_700_000_060_000);
+        seed_write(
+            &server,
+            "m",
+            &admin_key,
+            Some("A"),
+            "up",
+            1.0,
+            1_700_000_060_000,
+        );
 
         let key = add_policy_user(
             &store,
@@ -3371,8 +3445,24 @@ mod tenant_scope_tests {
             .runtime
             .execute_query("CREATE METRICS m_secret RETENTION 7 d")
             .expect("create m_secret");
-        seed_write(&server, "m", &admin_key, Some("A"), "pub_metric", 7.0, 1_700_000_060_000);
-        seed_write(&server, "m_secret", &admin_key, Some("A"), "sec_metric", 99.0, 1_700_000_060_000);
+        seed_write(
+            &server,
+            "m",
+            &admin_key,
+            Some("A"),
+            "pub_metric",
+            7.0,
+            1_700_000_060_000,
+        );
+        seed_write(
+            &server,
+            "m_secret",
+            &admin_key,
+            Some("A"),
+            "sec_metric",
+            99.0,
+            1_700_000_060_000,
+        );
 
         // User 1: denies select on table:* (without naming metrics:* in the deny).
         let deny_key = add_policy_user(
@@ -3384,7 +3474,14 @@ mod tenant_scope_tests {
             r#"{"id":"deny-table-select","version":1,"statements":[{"effect":"allow","actions":["metrics:cross-tenant","select"],"resources":["metrics:*"]},{"effect":"deny","actions":["select"],"resources":["table:*"]}]}"#,
         );
         assert_eq!(
-            prom_get(&server, "/api/v1/query", &deny_key, Some("A"), &[("query", "pub_metric")]).status,
+            prom_get(
+                &server,
+                "/api/v1/query",
+                &deny_key,
+                Some("A"),
+                &[("query", "pub_metric")]
+            )
+            .status,
             403,
             "deny select on table:* must block PromQL even when metrics:* is allowed"
         );
@@ -3398,12 +3495,27 @@ mod tenant_scope_tests {
             "partial-metrics-read",
             r#"{"id":"partial-metrics-read","version":1,"statements":[{"effect":"allow","actions":["metrics:cross-tenant","select"],"resources":["metrics:*","table:m"]},{"effect":"deny","actions":["select"],"resources":["table:m_secret"]}]}"#,
         );
-        let pub_res = prom_get(&server, "/api/v1/query", &partial_key, Some("A"), &[("query", "pub_metric")]);
+        let pub_res = prom_get(
+            &server,
+            "/api/v1/query",
+            &partial_key,
+            Some("A"),
+            &[("query", "pub_metric")],
+        );
         assert_eq!(pub_res.status, 200);
         let pub_body = String::from_utf8_lossy(&pub_res.body);
-        assert!(pub_body.contains("\"pub_metric\""), "expected pub_metric: {pub_body}");
+        assert!(
+            pub_body.contains("\"pub_metric\""),
+            "expected pub_metric: {pub_body}"
+        );
 
-        let sec_res = prom_get(&server, "/api/v1/query", &partial_key, Some("A"), &[("query", "sec_metric")]);
+        let sec_res = prom_get(
+            &server,
+            "/api/v1/query",
+            &partial_key,
+            Some("A"),
+            &[("query", "sec_metric")],
+        );
         assert_eq!(sec_res.status, 200);
         let sec_body = String::from_utf8_lossy(&sec_res.body);
         assert!(
@@ -3416,16 +3528,41 @@ mod tenant_scope_tests {
     fn issue_3286_reader_role_and_remote_write_iam_enforcement() {
         let (server, store, admin_key) =
             server_with_metrics_and_auth(PolicyEnforcementMode::LegacyRbac);
-        seed_write(&server, "m", &admin_key, Some("A"), "up", 101.0, 1_700_000_060_000);
-        seed_write(&server, "m", &admin_key, Some("B"), "up", 202.0, 1_700_000_060_000);
+        seed_write(
+            &server,
+            "m",
+            &admin_key,
+            Some("A"),
+            "up",
+            101.0,
+            1_700_000_060_000,
+        );
+        seed_write(
+            &server,
+            "m",
+            &admin_key,
+            Some("B"),
+            "up",
+            202.0,
+            1_700_000_060_000,
+        );
 
         // Tenant-scoped Read user in A: GET & POST PromQL succeed for A only; B denied; write denied.
         let alice_key = add_user_key(&store, Some("A"), "alice", Role::Read, "read");
 
-        let get_a = prom_get(&server, "/api/v1/query", &alice_key, None, &[("query", "up")]);
+        let get_a = prom_get(
+            &server,
+            "/api/v1/query",
+            &alice_key,
+            None,
+            &[("query", "up")],
+        );
         assert_eq!(get_a.status, 200);
         let body_a = String::from_utf8_lossy(&get_a.body);
-        assert!(body_a.contains("\"101\"") && !body_a.contains("\"202\""), "{body_a}");
+        assert!(
+            body_a.contains("\"101\"") && !body_a.contains("\"202\""),
+            "{body_a}"
+        );
 
         assert_eq!(
             prom_post(&server, "/api/v1/query", &alice_key, None, b"query=up").status,
@@ -3445,7 +3582,14 @@ mod tenant_scope_tests {
             "POST /api/v1/query_range must work for Role::Read"
         );
         assert_eq!(
-            prom_get(&server, "/api/v1/query", &alice_key, Some("B"), &[("query", "up")]).status,
+            prom_get(
+                &server,
+                "/api/v1/query",
+                &alice_key,
+                Some("B"),
+                &[("query", "up")]
+            )
+            .status,
             403
         );
 
@@ -3496,8 +3640,17 @@ mod tenant_scope_tests {
             "allow-cross-metrics-read",
             r#"{"id":"allow-cross-metrics-read","version":1,"statements":[{"effect":"allow","actions":["metrics:cross-tenant","select"],"resources":["metrics:*"]}]}"#,
         );
-        for (tenant, want, forbid) in [(Some("A"), "\"101\"", "\"202\""), (Some("B"), "\"202\"", "\"101\"")] {
-            let res = prom_get(&server, "/api/v1/query", &cross_key, tenant, &[("query", "up")]);
+        for (tenant, want, forbid) in [
+            (Some("A"), "\"101\"", "\"202\""),
+            (Some("B"), "\"202\"", "\"101\""),
+        ] {
+            let res = prom_get(
+                &server,
+                "/api/v1/query",
+                &cross_key,
+                tenant,
+                &[("query", "up")],
+            );
             assert_eq!(res.status, 200);
             let body = String::from_utf8_lossy(&res.body);
             assert!(body.contains(want) && !body.contains(forbid));

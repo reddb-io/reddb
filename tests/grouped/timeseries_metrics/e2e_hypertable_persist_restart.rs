@@ -10,7 +10,6 @@
 //! the checkpoint/flush durability boundary — not a parallel durability
 //! mechanism.
 
-
 use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 use reddb::application::ExecuteQueryInput;

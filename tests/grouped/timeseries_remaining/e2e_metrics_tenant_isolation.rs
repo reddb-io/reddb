@@ -1,12 +1,12 @@
 use crate::support::exec_ok as exec;
 
-use reddb::storage::EntityData;
-use reddb::RedDBRuntime;
-use serde_json::Value as JsonValue;
 use crate::support::prometheus::{
     encode_query_value, get, get_with_headers, label, post_remote_write_with_headers, sample,
     TimeSeries, WriteRequest,
 };
+use reddb::storage::EntityData;
+use reddb::RedDBRuntime;
+use serde_json::Value as JsonValue;
 
 fn write_same_label_series(rt: &RedDBRuntime, tenant: &str, namespace: &str, value: f64) {
     let request = WriteRequest {

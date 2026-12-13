@@ -11,8 +11,8 @@
 //! We do not hit real network. Compatible providers reach the HTTP
 //! transport and fail there, which proves the guard was passed.
 
-use crate::support::{in_memory_runtime as rt, spawn_http_server_for as spawn_http_server};
 use crate::support;
+use crate::support::{in_memory_runtime as rt, spawn_http_server_for as spawn_http_server};
 
 use reddb::ai::{grpc_embeddings, parse_provider, AiProvider};
 use reddb::application::{ExecuteQueryInput, SearchSimilarInput};

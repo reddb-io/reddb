@@ -350,7 +350,11 @@ mod tests {
         (catalog, orders)
     }
 
-    fn compressed_archive(orders: &CollectionId, payload: &[u8], wm: CommitWatermark) -> ArchivedRangeReplica {
+    fn compressed_archive(
+        orders: &CollectionId,
+        payload: &[u8],
+        wm: CommitWatermark,
+    ) -> ArchivedRangeReplica {
         ArchivedRangeReplica::new(
             orders.clone(),
             RangeId::new(1),
@@ -361,7 +365,11 @@ mod tests {
         )
     }
 
-    fn request(orders: &CollectionId, latest: CommitWatermark, mode: ArchiveRecoveryMode) -> ArchiveRecoveryRequest {
+    fn request(
+        orders: &CollectionId,
+        latest: CommitWatermark,
+        mode: ArchiveRecoveryMode,
+    ) -> ArchiveRecoveryRequest {
         ArchiveRecoveryRequest::new(
             orders.clone(),
             RangeId::new(1),
@@ -378,9 +386,19 @@ mod tests {
         let (mut catalog, orders) = catalog_with("CN=node-a");
 
         // 1. Missing restored archive fails closed without moving owner.
-        let unattached = request(&orders, CommitWatermark::new(7, 200), ArchiveRecoveryMode::RequireFullWatermark);
-        assert_eq!(recover_archive_replica(&mut catalog, &unattached, 1_000).unwrap_err(), ArchiveRecoveryError::RestoreRequired);
-        assert_eq!(catalog.range(&orders, RangeId::new(1)).unwrap().owner(), &ident("CN=node-a"));
+        let unattached = request(
+            &orders,
+            CommitWatermark::new(7, 200),
+            ArchiveRecoveryMode::RequireFullWatermark,
+        );
+        assert_eq!(
+            recover_archive_replica(&mut catalog, &unattached, 1_000).unwrap_err(),
+            ArchiveRecoveryError::RestoreRequired
+        );
+        assert_eq!(
+            catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-a")
+        );
 
         // 2. Corrupt checksum cannot seed recovery.
         let payload = b"range seed";
@@ -402,9 +420,15 @@ mod tests {
         );
 
         // 3. Behind watermark refused under RequireFullWatermark, accepted with RPO evidence under ForceWithEvidence.
-        let lagging = compressed_archive(&orders, payload, CommitWatermark::new(7, 170)).restore().unwrap();
-        let req_strict = request(&orders, CommitWatermark::new(7, 200), ArchiveRecoveryMode::RequireFullWatermark)
-            .with_restored_archive(lagging.clone());
+        let lagging = compressed_archive(&orders, payload, CommitWatermark::new(7, 170))
+            .restore()
+            .unwrap();
+        let req_strict = request(
+            &orders,
+            CommitWatermark::new(7, 200),
+            ArchiveRecoveryMode::RequireFullWatermark,
+        )
+        .with_restored_archive(lagging.clone());
         assert_eq!(
             recover_archive_replica(&mut catalog, &req_strict, 1_000).unwrap_err(),
             ArchiveRecoveryError::WatermarkGap {
@@ -413,13 +437,27 @@ mod tests {
                 skipped_lsn: 30,
             }
         );
-        assert_eq!(catalog.range(&orders, RangeId::new(1)).unwrap().owner(), &ident("CN=node-a"));
+        assert_eq!(
+            catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-a")
+        );
 
-        let req_force = request(&orders, CommitWatermark::new(7, 200), ArchiveRecoveryMode::ForceWithEvidence)
-            .with_restored_archive(lagging);
+        let req_force = request(
+            &orders,
+            CommitWatermark::new(7, 200),
+            ArchiveRecoveryMode::ForceWithEvidence,
+        )
+        .with_restored_archive(lagging);
         let forced = recover_archive_replica(&mut catalog, &req_force, 2_000).unwrap();
-        assert_eq!(catalog.range(&orders, RangeId::new(1)).unwrap().owner(), &ident("CN=node-z"));
-        assert!(!forced.is_zero_rpo() && forced.rpo_lsn() == 30 && forced.audit.to_string().contains("ALLOWED"));
+        assert_eq!(
+            catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
+            &ident("CN=node-z")
+        );
+        assert!(
+            !forced.is_zero_rpo()
+                && forced.rpo_lsn() == 30
+                && forced.audit.to_string().contains("ALLOWED")
+        );
         assert_eq!(
             forced.evidence.skipped,
             Some(SkippedDataEvidence {
@@ -431,13 +469,25 @@ mod tests {
 
         // 4. Full-watermark archive moves ownership with zero RPO & bumped epoch.
         let (mut cat_full, o_full) = catalog_with("CN=node-a");
-        let full_restored = compressed_archive(&o_full, payload, CommitWatermark::new(7, 200)).restore().unwrap();
-        let req_full = request(&o_full, CommitWatermark::new(7, 200), ArchiveRecoveryMode::RequireFullWatermark)
-            .with_restored_archive(full_restored);
+        let full_restored = compressed_archive(&o_full, payload, CommitWatermark::new(7, 200))
+            .restore()
+            .unwrap();
+        let req_full = request(
+            &o_full,
+            CommitWatermark::new(7, 200),
+            ArchiveRecoveryMode::RequireFullWatermark,
+        )
+        .with_restored_archive(full_restored);
         let ok = recover_archive_replica(&mut cat_full, &req_full, 1_000).unwrap();
         let r = cat_full.range(&o_full, RangeId::new(1)).unwrap();
-        assert_eq!((r.owner(), r.epoch().value()), (&ident("CN=node-z"), OwnershipEpoch::initial().value() + 1));
+        assert_eq!(
+            (r.owner(), r.epoch().value()),
+            (&ident("CN=node-z"), OwnershipEpoch::initial().value() + 1)
+        );
         assert!(ok.audit.is_allowed() && ok.is_zero_rpo() && ok.rpo_lsn() == 0);
-        assert_eq!((ok.seed.seed_bytes(), ok.evidence.restored_watermark), (&payload[..], CommitWatermark::new(7, 200)));
+        assert_eq!(
+            (ok.seed.seed_bytes(), ok.evidence.restored_watermark),
+            (&payload[..], CommitWatermark::new(7, 200))
+        );
     }
 }

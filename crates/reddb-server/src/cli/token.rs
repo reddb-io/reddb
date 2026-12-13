@@ -112,7 +112,10 @@ mod tests {
             (&["--verbose"], vec![lf("verbose", None)]),
             (&["--output=json"], vec![lf("output", Some("json"))]),
             (&["--output="], vec![lf("output", Some(""))]),
-            (&["--config=key=value"], vec![lf("config", Some("key=value"))]),
+            (
+                &["--config=key=value"],
+                vec![lf("config", Some("key=value"))],
+            ),
             (&["--=value"], vec![lf("", Some("value"))]),
             (&["-v"], vec![sf('v', None)]),
             (&["-o=json"], vec![sf('o', Some("json"))]),
@@ -120,10 +123,18 @@ mod tests {
             (&["-vvv"], vec![Token::ShortCluster(vec!['v', 'v', 'v'])]),
             (&["-abc"], vec![Token::ShortCluster(vec!['a', 'b', 'c'])]),
             (&["--"], vec![Token::EndOfOptions]),
-            (&["--", "--verbose"], vec![Token::EndOfOptions, pos("--verbose")]),
+            (
+                &["--", "--verbose"],
+                vec![Token::EndOfOptions, pos("--verbose")],
+            ),
             (
                 &["--", "-v", "--flag=val", "pos"],
-                vec![Token::EndOfOptions, pos("-v"), pos("--flag=val"), pos("pos")],
+                vec![
+                    Token::EndOfOptions,
+                    pos("-v"),
+                    pos("--flag=val"),
+                    pos("pos"),
+                ],
             ),
         ];
         for (input, expected) in cases {
@@ -134,7 +145,14 @@ mod tests {
     #[test]
     fn tokenize_mixed_and_realistic_commands() {
         assert_eq!(
-            tokenize(&args(&["server", "--path", "/data", "--bind", "0.0.0.0:6380", "-v"])),
+            tokenize(&args(&[
+                "server",
+                "--path",
+                "/data",
+                "--bind",
+                "0.0.0.0:6380",
+                "-v"
+            ])),
             vec![
                 pos("server"),
                 lf("path", None),
@@ -145,7 +163,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            tokenize(&args(&["--output=json", "-v", "--", "--not-a-flag", "target"])),
+            tokenize(&args(&[
+                "--output=json",
+                "-v",
+                "--",
+                "--not-a-flag",
+                "target"
+            ])),
             vec![
                 lf("output", Some("json")),
                 sf('v', None),
@@ -155,7 +179,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            tokenize(&args(&["server", "--path", "/data", "--bind=0.0.0.0:6380", "--role", "primary", "-v"])),
+            tokenize(&args(&[
+                "server",
+                "--path",
+                "/data",
+                "--bind=0.0.0.0:6380",
+                "--role",
+                "primary",
+                "-v"
+            ])),
             vec![
                 pos("server"),
                 lf("path", None),

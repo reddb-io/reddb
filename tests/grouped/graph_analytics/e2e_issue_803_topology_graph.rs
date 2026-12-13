@@ -12,11 +12,10 @@
 //!   - a topology mutation advances `graph_version` + `computed_at` and a no-op
 //!     refresh does not, surfacing `cache_status` hit vs cold (AC5/AC6).
 
-
+use crate::support::PersistentDbPath;
 use reddb::application::topology_collections as topo;
 use reddb::catalog::CollectionModel;
 use reddb::RedDBRuntime;
-use crate::support::PersistentDbPath;
 
 fn member(addr: &str, role: topo::MemberRole, healthy: bool, lsn: u64) -> topo::ClusterMember {
     topo::ClusterMember {

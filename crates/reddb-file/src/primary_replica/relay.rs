@@ -189,7 +189,11 @@ impl ReplicaRelayLogManifest {
     }
 
     pub fn push_segment(&mut self, segment: RelayLogSegmentRef) -> RdbFileResult<()> {
-        if self.segments.last().is_some_and(|prev| segment.start_lsn < prev.end_lsn) {
+        if self
+            .segments
+            .last()
+            .is_some_and(|prev| segment.start_lsn < prev.end_lsn)
+        {
             return Err(invalid("relay segment overlaps previous segment"));
         }
         self.received_lsn = self.received_lsn.max(segment.end_lsn);
@@ -284,8 +288,11 @@ impl ReplicaRelayLogManifest {
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let (mut cursor, payload_end) =
-            open_frame_v1(bytes, RELAY_LOG_MANIFEST_MAGIC, "replica relay log manifest")?;
+        let (mut cursor, payload_end) = open_frame_v1(
+            bytes,
+            RELAY_LOG_MANIFEST_MAGIC,
+            "replica relay log manifest",
+        )?;
         let replica_id = take_string(bytes, &mut cursor, payload_end)?;
         let timeline = TimelineId(take_u64(bytes, &mut cursor, payload_end)?);
         let received_lsn = take_u64(bytes, &mut cursor, payload_end)?;

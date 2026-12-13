@@ -1,6 +1,5 @@
 //! Persisted bloom-segment frame shared by storage/index owners.
 
-
 use crate::BLOOM_SEGMENT_V2_MAGIC;
 
 pub const BLOOM_SEGMENT_HEADER_LEN: usize = 1 + 1 + 4;

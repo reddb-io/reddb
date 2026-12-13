@@ -137,7 +137,10 @@ fn reject_smuggling_bytes(field: &str, value: &str) -> Option<HttpResponse> {
 fn require_nonempty_str(parsed: &JsonValue, field: &str) -> Result<String, HttpResponse> {
     match parsed.get(field).and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => Ok(s.to_string()),
-        Some(_) => Err(json_error(400, format!("field `{field}` must not be empty"))),
+        Some(_) => Err(json_error(
+            400,
+            format!("field `{field}` must not be empty"),
+        )),
         None => Err(json_error(
             400,
             format!("field `{field}` is required and must be a string"),
@@ -709,7 +712,8 @@ impl RedDBServer {
     fn health_ready_response(&self, probe: &str) -> HttpResponse {
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
-        let since_secs = ((crate::auth::now_ms() as u64).saturating_sub(lifecycle.started_at_ms()) as f64)
+        let since_secs = ((crate::auth::now_ms() as u64).saturating_sub(lifecycle.started_at_ms())
+            as f64)
             / 1000.0;
         let JsonValue::Object(mut object) = crate::json!({
             "probe": probe,
@@ -978,20 +982,41 @@ mod tests {
         let resp = test_server().handle_capabilities();
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-        assert!(body.get("discovery_version").and_then(JsonValue::as_u64).is_some());
+        assert!(body
+            .get("discovery_version")
+            .and_then(JsonValue::as_u64)
+            .is_some());
         assert!(body.get("version").and_then(JsonValue::as_str).is_some());
 
         let repl = body.get("replication").expect("replication");
-        assert_eq!(repl.get("role").and_then(JsonValue::as_str), Some("standalone"));
-        assert!(repl.get("commit_policy").and_then(JsonValue::as_str).is_some());
+        assert_eq!(
+            repl.get("role").and_then(JsonValue::as_str),
+            Some("standalone")
+        );
+        assert!(repl
+            .get("commit_policy")
+            .and_then(JsonValue::as_str)
+            .is_some());
 
-        let simd = body.get("vector").and_then(|v| v.get("simd")).expect("simd");
-        assert_eq!(simd.get("state").and_then(JsonValue::as_str), Some("supported"));
+        let simd = body
+            .get("vector")
+            .and_then(|v| v.get("simd"))
+            .expect("simd");
+        assert_eq!(
+            simd.get("state").and_then(JsonValue::as_str),
+            Some("supported")
+        );
         assert!(simd.get("level").and_then(JsonValue::as_str).is_some());
 
         let auth = body.get("auth").expect("auth");
-        assert_eq!(auth.get("enabled").and_then(JsonValue::as_bool), Some(false));
-        assert_eq!(cap_state(auth.get("methods").expect("methods"), "bearer"), "disabled");
+        assert_eq!(
+            auth.get("enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            cap_state(auth.get("methods").expect("methods"), "bearer"),
+            "disabled"
+        );
 
         for section in [
             "build",
@@ -1004,7 +1029,10 @@ mod tests {
         ] {
             assert!(body.get(section).is_some(), "missing section `{section}`");
         }
-        let providers = body.get("ai").and_then(|a| a.get("providers")).expect("providers");
+        let providers = body
+            .get("ai")
+            .and_then(|a| a.get("providers"))
+            .expect("providers");
         assert_eq!(cap_state(providers, "anthropic"), "supported");
     }
 
@@ -1046,8 +1074,14 @@ mod tests {
         let contracts = body.get("api_contracts").expect("api_contracts");
         assert_eq!(cap_state(contracts, "http"), "supported");
         let grpc = contracts.get("grpc").expect("grpc contract");
-        assert_eq!(grpc.get("state").and_then(JsonValue::as_str), Some("unavailable"));
-        assert_eq!(grpc.get("reason").and_then(JsonValue::as_str), Some("address in use"));
+        assert_eq!(
+            grpc.get("state").and_then(JsonValue::as_str),
+            Some("unavailable")
+        );
+        assert_eq!(
+            grpc.get("reason").and_then(JsonValue::as_str),
+            Some("address in use")
+        );
     }
 
     #[test]
@@ -1055,8 +1089,14 @@ mod tests {
         let resp = test_server().handle_auth_capabilities(&BTreeMap::new());
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-        assert_eq!(body.get("auth_enabled").and_then(JsonValue::as_bool), Some(false));
-        assert_eq!(body.get("authenticated").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            body.get("auth_enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            body.get("authenticated").and_then(JsonValue::as_bool),
+            Some(false)
+        );
         let eff = body.get("effective").expect("effective");
         assert_eq!(cap_state(eff, "read"), "supported");
         assert_eq!(cap_state(eff, "write"), "supported");
@@ -1067,8 +1107,14 @@ mod tests {
         let resp = auth_enabled_server().handle_auth_capabilities(&BTreeMap::new());
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-        assert_eq!(body.get("auth_enabled").and_then(JsonValue::as_bool), Some(true));
-        assert_eq!(body.get("authenticated").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            body.get("auth_enabled").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            body.get("authenticated").and_then(JsonValue::as_bool),
+            Some(false)
+        );
         let eff = body.get("effective").expect("effective");
         assert_eq!(cap_state(eff, "read"), "supported");
         assert_eq!(cap_state(eff, "write"), "disabled");
@@ -1077,8 +1123,9 @@ mod tests {
 
     #[test]
     fn admin_blob_cache_sweep_happy_path_returns_well_formed_report() {
-        let resp = test_server()
-            .handle_admin_blob_cache_sweep(br#"{"limit_entries": 100, "limit_millis": 50}"#.to_vec());
+        let resp = test_server().handle_admin_blob_cache_sweep(
+            br#"{"limit_entries": 100, "limit_millis": 50}"#.to_vec(),
+        );
         assert_eq!(resp.status, 200);
         let parsed = parse_body(&resp);
         assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
@@ -1109,22 +1156,34 @@ mod tests {
     fn admin_blob_cache_sweep_empty_body_uses_unbounded_default() {
         let resp = test_server().handle_admin_blob_cache_sweep(Vec::new());
         assert_eq!(resp.status, 200);
-        assert_eq!(parse_body(&resp).get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            parse_body(&resp).get("ok").and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 
     #[test]
     fn admin_blob_cache_sweep_invalid_json_returns_400() {
-        assert_eq!(test_server().handle_admin_blob_cache_sweep(b"not json".to_vec()).status, 400);
+        assert_eq!(
+            test_server()
+                .handle_admin_blob_cache_sweep(b"not json".to_vec())
+                .status,
+            400
+        );
     }
 
     #[test]
     fn admin_blob_cache_flush_namespace_happy_path() {
-        let resp = test_server()
-            .handle_admin_blob_cache_flush_namespace(br#"{"namespace": "tenant-42:results"}"#.to_vec());
+        let resp = test_server().handle_admin_blob_cache_flush_namespace(
+            br#"{"namespace": "tenant-42:results"}"#.to_vec(),
+        );
         assert_eq!(resp.status, 200);
         let parsed = parse_body(&resp);
         assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
-        assert_eq!(parsed.get("namespace").and_then(|v| v.as_str()), Some("tenant-42:results"));
+        assert_eq!(
+            parsed.get("namespace").and_then(|v| v.as_str()),
+            Some("tenant-42:results")
+        );
         assert!(parsed.get("elapsed_micros").is_some());
         assert!(parsed.get("generation_before").is_some());
         assert!(parsed.get("generation_after").is_some());
@@ -1142,13 +1201,15 @@ mod tests {
 
     #[test]
     fn admin_blob_cache_flush_namespace_missing_field_returns_400() {
-        let resp = test_server().handle_admin_blob_cache_flush_namespace(br#"{"other": "x"}"#.to_vec());
+        let resp =
+            test_server().handle_admin_blob_cache_flush_namespace(br#"{"other": "x"}"#.to_vec());
         assert_eq!(resp.status, 400);
     }
 
     #[test]
     fn admin_blob_cache_flush_namespace_empty_string_returns_400() {
-        let resp = test_server().handle_admin_blob_cache_flush_namespace(br#"{"namespace": ""}"#.to_vec());
+        let resp =
+            test_server().handle_admin_blob_cache_flush_namespace(br#"{"namespace": ""}"#.to_vec());
         assert_eq!(resp.status, 400);
     }
 
@@ -1184,8 +1245,9 @@ mod tests {
 
     #[test]
     fn admin_blob_cache_flush_namespace_response_round_trips_unicode() {
-        let resp = test_server()
-            .handle_admin_blob_cache_flush_namespace(r#"{"namespace": "日本語-ns-🦀"}"#.as_bytes().to_vec());
+        let resp = test_server().handle_admin_blob_cache_flush_namespace(
+            r#"{"namespace": "日本語-ns-🦀"}"#.as_bytes().to_vec(),
+        );
         assert_eq!(resp.status, 200);
         assert_eq!(
             parse_body(&resp).get("namespace").and_then(|v| v.as_str()),
@@ -1195,11 +1257,18 @@ mod tests {
 
     #[test]
     fn cas_happy_first_write() {
-        let resp = test_server().handle_admin_blob_cache_compare_and_set(cas_body("ns1", "k1", b"hello", 1));
+        let resp = test_server()
+            .handle_admin_blob_cache_compare_and_set(cas_body("ns1", "k1", b"hello", 1));
         assert_eq!(resp.status, 200);
         let parsed = parse_body(&resp);
-        assert_eq!(parsed.get("committed").and_then(|v| v.as_bool()), Some(true));
-        assert_eq!(parsed.get("current_version").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            parsed.get("committed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("current_version").and_then(|v| v.as_u64()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1209,8 +1278,14 @@ mod tests {
         let resp = server.handle_admin_blob_cache_compare_and_set(cas_body("ns2", "k2", b"v2", 2));
         assert_eq!(resp.status, 200);
         let parsed = parse_body(&resp);
-        assert_eq!(parsed.get("committed").and_then(|v| v.as_bool()), Some(true));
-        assert_eq!(parsed.get("current_version").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(
+            parsed.get("committed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("current_version").and_then(|v| v.as_u64()),
+            Some(2)
+        );
     }
 
     #[test]
@@ -1220,8 +1295,14 @@ mod tests {
         let resp = server.handle_admin_blob_cache_compare_and_set(cas_body("ns3", "k3", b"v2", 5));
         assert_eq!(resp.status, 409);
         let parsed = parse_body(&resp);
-        assert_eq!(parsed.get("committed").and_then(|v| v.as_bool()), Some(false));
-        assert_eq!(parsed.get("reason").and_then(|v| v.as_str()), Some("VersionMismatch"));
+        assert_eq!(
+            parsed.get("committed").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            parsed.get("reason").and_then(|v| v.as_str()),
+            Some("VersionMismatch")
+        );
     }
 
     #[test]
@@ -1231,7 +1312,9 @@ mod tests {
         let resp = server.handle_admin_blob_cache_compare_and_set(cas_body("ns4", "k4", b"v2", 9));
         assert_eq!(resp.status, 409);
         assert_eq!(
-            parse_body(&resp).get("current_version").and_then(|v| v.as_u64()),
+            parse_body(&resp)
+                .get("current_version")
+                .and_then(|v| v.as_u64()),
             Some(10)
         );
     }
@@ -1295,11 +1378,17 @@ mod tests {
 
         let handles: Vec<_> = (0..8)
             .map(|_| {
-                let (server, committed, conflicted) =
-                    (Arc::clone(&server), Arc::clone(&committed), Arc::clone(&conflicted));
+                let (server, committed, conflicted) = (
+                    Arc::clone(&server),
+                    Arc::clone(&committed),
+                    Arc::clone(&conflicted),
+                );
                 std::thread::spawn(move || {
                     let body = cas_body("race-ns", "race-key", b"payload", 1);
-                    let resp = server.lock().unwrap().handle_admin_blob_cache_compare_and_set(body);
+                    let resp = server
+                        .lock()
+                        .unwrap()
+                        .handle_admin_blob_cache_compare_and_set(body);
                     match resp.status {
                         200 => *committed.lock().unwrap() += 1,
                         409 => *conflicted.lock().unwrap() += 1,
@@ -1324,14 +1413,24 @@ mod tests {
         with_admin_token("test-token-148", || {
             let server = test_server();
             assert_eq!(
-                post_route(&server, "/admin/blob_cache/sweep", None, br#"{"limit_entries":1}"#.to_vec())
-                    .status,
+                post_route(
+                    &server,
+                    "/admin/blob_cache/sweep",
+                    None,
+                    br#"{"limit_entries":1}"#.to_vec()
+                )
+                .status,
                 401,
                 "sweep without admin token must be 401"
             );
             assert_eq!(
-                post_route(&server, "/admin/blob_cache/flush_namespace", None, br#"{"namespace":"x"}"#.to_vec())
-                    .status,
+                post_route(
+                    &server,
+                    "/admin/blob_cache/flush_namespace",
+                    None,
+                    br#"{"namespace":"x"}"#.to_vec()
+                )
+                .status,
                 401,
                 "flush without admin token must be 401"
             );

@@ -498,7 +498,9 @@ mod tests {
             assert_eq!(OperatorReason::new(blank), Err(EmptyOperatorReason));
         }
         assert_eq!(
-            OperatorReason::new("  recover orders/1  ").unwrap().as_str(),
+            OperatorReason::new("  recover orders/1  ")
+                .unwrap()
+                .as_str(),
             "recover orders/1"
         );
     }
@@ -513,7 +515,8 @@ mod tests {
         ];
         for (has_cap, has_reason, now_ms, expected, has_op) in cases {
             let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-            let mut req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"));
+            let mut req =
+                ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"));
             if has_cap {
                 req = req.with_capability(capability("CN=operator-root"));
             }
@@ -522,10 +525,16 @@ mod tests {
             }
             let audit = force_transition(&mut catalog, &req, now_ms);
             assert!(!audit.is_allowed());
-            assert_eq!(audit.disposition(), &ForcedTransitionDisposition::Denied(expected));
+            assert_eq!(
+                audit.disposition(),
+                &ForcedTransitionDisposition::Denied(expected)
+            );
             assert_eq!(audit.attempted_at_ms(), now_ms);
             assert!(audit.to_string().contains("DENIED"));
-            assert_eq!(audit.operator(), has_op.then(|| ident("CN=operator-root")).as_ref());
+            assert_eq!(
+                audit.operator(),
+                has_op.then(|| ident("CN=operator-root")).as_ref()
+            );
             if !has_reason {
                 assert_eq!(audit.reason(), None);
             }
@@ -539,7 +548,11 @@ mod tests {
     fn authorised_force_bumps_epoch_moves_owner_and_records_audit() {
         // Installing a non-replica target (node-z) succeeds and bumps epoch + version.
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let audit = force_transition(&mut catalog, &authorised_request(&orders, "CN=node-z"), 5_000);
+        let audit = force_transition(
+            &mut catalog,
+            &authorised_request(&orders, "CN=node-z"),
+            5_000,
+        );
         assert!(audit.is_allowed() && audit.fenced_old_owner());
         match audit.disposition() {
             ForcedTransitionDisposition::Allowed {
@@ -565,13 +578,26 @@ mod tests {
 
         // Audit Display records operator, reason, timestamp, and before/after boundary.
         let (mut catalog2, orders2) = catalog_with("CN=node-a", &["CN=node-b"]);
-        let audit2 = force_transition(&mut catalog2, &authorised_request(&orders2, "CN=node-b"), 7_777);
+        let audit2 = force_transition(
+            &mut catalog2,
+            &authorised_request(&orders2, "CN=node-b"),
+            7_777,
+        );
         assert_eq!(audit2.operator(), Some(&ident("CN=operator-root")));
-        assert_eq!(audit2.reason(), Some("primary AZ lost, promoting surviving copy"));
+        assert_eq!(
+            audit2.reason(),
+            Some("primary AZ lost, promoting surviving copy")
+        );
         assert_eq!(audit2.attempted_at_ms(), 7_777);
         assert_eq!(audit2.target(), &ident("CN=node-b"));
         let line = audit2.to_string();
-        for needle in ["ALLOWED", "CN=operator-root", "primary AZ lost", "CN=node-a", "CN=node-b"] {
+        for needle in [
+            "ALLOWED",
+            "CN=operator-root",
+            "primary AZ lost",
+            "CN=node-a",
+            "CN=node-b",
+        ] {
             assert!(line.contains(needle), "missing {needle} in {line}");
         }
     }
@@ -580,14 +606,24 @@ mod tests {
     fn reappearing_old_owner_is_fenced_after_force() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         assert!(catalog
-            .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
+            .admit_public_write(
+                &ident("CN=node-a"),
+                &orders,
+                b"k",
+                OwnershipEpoch::initial()
+            )
             .is_ok());
 
         let req = authorised_request(&orders, "CN=node-b").with_replicas([ident("CN=node-a")]);
         assert!(force_transition(&mut catalog, &req, 1_000).is_allowed());
 
         let err = catalog
-            .admit_public_write(&ident("CN=node-a"), &orders, b"k", OwnershipEpoch::initial())
+            .admit_public_write(
+                &ident("CN=node-a"),
+                &orders,
+                b"k",
+                OwnershipEpoch::initial(),
+            )
             .unwrap_err();
         assert!(matches!(err, RangeWriteReject::NotOwner { .. }));
 
@@ -601,7 +637,11 @@ mod tests {
     fn force_against_unknown_range_fails_and_is_audited() {
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
-        let audit = force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 3_000);
+        let audit = force_transition(
+            &mut catalog,
+            &authorised_request(&orders, "CN=node-b"),
+            3_000,
+        );
         assert!(!audit.is_allowed());
         assert_eq!(
             audit.disposition(),
@@ -619,7 +659,10 @@ mod tests {
             TransitionRejection, TransitionRequest,
         };
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-        assert!(force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 10).is_allowed());
+        assert!(
+            force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 10)
+                .is_allowed()
+        );
 
         let stale = TransitionRequest::new(
             TransitionKind::Promote,

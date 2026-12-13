@@ -1,5 +1,5 @@
-use crate::support::post_query_json as post_query;
 use crate::support;
+use crate::support::post_query_json as post_query;
 
 use std::net::TcpListener;
 

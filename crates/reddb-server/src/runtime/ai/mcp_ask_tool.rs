@@ -101,16 +101,35 @@ impl AskInvocation {
     pub fn to_rql(&self) -> String {
         use std::fmt::Write;
         let mut rql = format!("ASK {}", quote_rql_string(&self.question));
-        if let Some(p) = self.using.as_deref() { let _ = write!(rql, " USING {}", quote_rql_string(p)); }
-        if let Some(m) = self.model.as_deref() { let _ = write!(rql, " MODEL {}", quote_rql_string(m)); }
-        if let Some(n) = self.limit { let _ = write!(rql, " LIMIT {n}"); }
-        if let Some(f) = self.min_score { let _ = write!(rql, " MIN_SCORE {f}"); }
-        if let Some(n) = self.depth { let _ = write!(rql, " DEPTH {n}"); }
-        if let Some(f) = self.temperature { let _ = write!(rql, " TEMPERATURE {f}"); }
-        if let Some(n) = self.seed { let _ = write!(rql, " SEED {n}"); }
-        if let Some(s) = self.strict { rql.push_str(if s { " STRICT ON" } else { " STRICT OFF" }); }
-        if let Some(ttl) = self.cache_ttl.as_deref() { let _ = write!(rql, " CACHE TTL {}", quote_rql_string(ttl)); }
-        else if matches!(self.nocache, Some(true)) { rql.push_str(" NOCACHE"); }
+        if let Some(p) = self.using.as_deref() {
+            let _ = write!(rql, " USING {}", quote_rql_string(p));
+        }
+        if let Some(m) = self.model.as_deref() {
+            let _ = write!(rql, " MODEL {}", quote_rql_string(m));
+        }
+        if let Some(n) = self.limit {
+            let _ = write!(rql, " LIMIT {n}");
+        }
+        if let Some(f) = self.min_score {
+            let _ = write!(rql, " MIN_SCORE {f}");
+        }
+        if let Some(n) = self.depth {
+            let _ = write!(rql, " DEPTH {n}");
+        }
+        if let Some(f) = self.temperature {
+            let _ = write!(rql, " TEMPERATURE {f}");
+        }
+        if let Some(n) = self.seed {
+            let _ = write!(rql, " SEED {n}");
+        }
+        if let Some(s) = self.strict {
+            rql.push_str(if s { " STRICT ON" } else { " STRICT OFF" });
+        }
+        if let Some(ttl) = self.cache_ttl.as_deref() {
+            let _ = write!(rql, " CACHE TTL {}", quote_rql_string(ttl));
+        } else if matches!(self.nocache, Some(true)) {
+            rql.push_str(" NOCACHE");
+        }
         rql
     }
 }
@@ -178,11 +197,20 @@ fn input_schema() -> Value {
         ("$schema", Value::String(SCHEMA_DRAFT.into())),
         ("type", Value::String("object".into())),
         ("additionalProperties", Value::Bool(false)),
-        ("required", Value::Array(vec![Value::String("question".into())])),
-        ("properties", obj([
-            ("question", string_prop("The natural-language question to ground.")),
-            ("options", options_schema()),
-        ])),
+        (
+            "required",
+            Value::Array(vec![Value::String("question".into())]),
+        ),
+        (
+            "properties",
+            obj([
+                (
+                    "question",
+                    string_prop("The natural-language question to ground."),
+                ),
+                ("options", options_schema()),
+            ]),
+        ),
     ])
 }
 
@@ -191,7 +219,13 @@ fn options_schema() -> Value {
         ("type", Value::String("object".into())),
         ("additionalProperties", Value::Bool(false)),
         ("required", Value::Array(vec![Value::String("ttl".into())])),
-        ("properties", obj([("ttl", string_prop("TTL string accepted by the parser, e.g. \"5m\", \"1h\"."))])),
+        (
+            "properties",
+            obj([(
+                "ttl",
+                string_prop("TTL string accepted by the parser, e.g. \"5m\", \"1h\"."),
+            )]),
+        ),
     ]);
     obj([
         ("type", Value::String("object".into())),
@@ -225,11 +259,18 @@ fn obj<const N: usize>(entries: [(&'static str, Value); N]) -> Value {
 }
 
 fn bool_prop(desc: &str) -> Value {
-    obj([("type", Value::String("boolean".into())), ("description", Value::String(desc.into()))])
+    obj([
+        ("type", Value::String("boolean".into())),
+        ("description", Value::String(desc.into())),
+    ])
 }
 
 fn string_prop(desc: &str) -> Value {
-    obj([("type", Value::String("string".into())), ("minLength", Value::Number(1.0)), ("description", Value::String(desc.into()))])
+    obj([
+        ("type", Value::String("string".into())),
+        ("minLength", Value::Number(1.0)),
+        ("description", Value::String(desc.into())),
+    ])
 }
 
 fn ranged_int(min: u32, max: u32, default: u32, desc: &str) -> Value {
@@ -322,26 +363,68 @@ fn parse_options(opts: &Map<String, Value>, inv: &mut AskInvocation) -> Result<(
             "strict" => inv.strict = Some(expect_bool(val, "options.strict")?),
             "using" => inv.using = Some(expect_nonempty_string(val, "options.using")?),
             "model" => inv.model = Some(expect_nonempty_string(val, "options.model")?),
-            "limit" => inv.limit = Some(expect_ranged_u32(val, "options.limit", LIMIT_MIN, LIMIT_MAX)?),
-            "min_score" => inv.min_score = Some(expect_ranged_f64(val, "options.min_score", MIN_SCORE_MIN, MIN_SCORE_MAX)?),
-            "depth" => inv.depth = Some(expect_ranged_u32(val, "options.depth", DEPTH_MIN, DEPTH_MAX)?),
-            "temperature" => inv.temperature = Some(expect_ranged_f64(val, "options.temperature", TEMPERATURE_MIN, TEMPERATURE_MAX)?),
+            "limit" => {
+                inv.limit = Some(expect_ranged_u32(
+                    val,
+                    "options.limit",
+                    LIMIT_MIN,
+                    LIMIT_MAX,
+                )?)
+            }
+            "min_score" => {
+                inv.min_score = Some(expect_ranged_f64(
+                    val,
+                    "options.min_score",
+                    MIN_SCORE_MIN,
+                    MIN_SCORE_MAX,
+                )?)
+            }
+            "depth" => {
+                inv.depth = Some(expect_ranged_u32(
+                    val,
+                    "options.depth",
+                    DEPTH_MIN,
+                    DEPTH_MAX,
+                )?)
+            }
+            "temperature" => {
+                inv.temperature = Some(expect_ranged_f64(
+                    val,
+                    "options.temperature",
+                    TEMPERATURE_MIN,
+                    TEMPERATURE_MAX,
+                )?)
+            }
             "seed" => inv.seed = Some(expect_u64(val, "options.seed")?),
             "cache" => {
                 let Value::Object(m) = val else {
-                    return Err(ParseError::WrongType { path: "options.cache".into(), expected: "object" });
+                    return Err(ParseError::WrongType {
+                        path: "options.cache".into(),
+                        expected: "object",
+                    });
                 };
                 let ttl = match m.get("ttl") {
                     Some(v) => expect_nonempty_string(v, "options.cache.ttl")?,
-                    None => return Err(ParseError::WrongType { path: "options.cache.ttl".into(), expected: "string" }),
+                    None => {
+                        return Err(ParseError::WrongType {
+                            path: "options.cache.ttl".into(),
+                            expected: "string",
+                        })
+                    }
                 };
                 if let Some(k) = m.keys().find(|k| k.as_str() != "ttl") {
-                    return Err(ParseError::UnknownOption { path: format!("options.cache.{k}") });
+                    return Err(ParseError::UnknownOption {
+                        path: format!("options.cache.{k}"),
+                    });
                 }
                 inv.cache_ttl = Some(ttl);
             }
             "nocache" => inv.nocache = Some(expect_bool(val, "options.nocache")?),
-            other => return Err(ParseError::UnknownOption { path: format!("options.{other}") }),
+            other => {
+                return Err(ParseError::UnknownOption {
+                    path: format!("options.{other}"),
+                })
+            }
         }
     }
     Ok(())
@@ -350,7 +433,10 @@ fn parse_options(opts: &Map<String, Value>, inv: &mut AskInvocation) -> Result<(
 fn expect_ranged_u32(v: &Value, path: &str, min: u32, max: u32) -> Result<u32, ParseError> {
     let n = expect_u32(v, path)?;
     if !(min..=max).contains(&n) {
-        return Err(ParseError::OutOfRange { path: path.into(), detail: format!("must be in {min}..={max}") });
+        return Err(ParseError::OutOfRange {
+            path: path.into(),
+            detail: format!("must be in {min}..={max}"),
+        });
     }
     Ok(n)
 }
@@ -358,7 +444,10 @@ fn expect_ranged_u32(v: &Value, path: &str, min: u32, max: u32) -> Result<u32, P
 fn expect_ranged_f64(v: &Value, path: &str, min: f64, max: f64) -> Result<f64, ParseError> {
     let f = expect_f64(v, path)?;
     if !(min..=max).contains(&f) {
-        return Err(ParseError::OutOfRange { path: path.into(), detail: format!("must be in {min}..={max}") });
+        return Err(ParseError::OutOfRange {
+            path: path.into(),
+            detail: format!("must be in {min}..={max}"),
+        });
     }
     Ok(f)
 }
@@ -447,10 +536,23 @@ fn expect_f64(v: &Value, path: &str) -> Result<f64, ParseError> {
 mod tests {
     use super::*;
 
-    fn json(s: &str) -> Value { crate::utils::json::parse_json(s).expect("valid test json").into() }
-    fn parse_str(s: &str) -> Result<AskInvocation, ParseError> { parse(&json(s)) }
+    fn json(s: &str) -> Value {
+        crate::utils::json::parse_json(s)
+            .expect("valid test json")
+            .into()
+    }
+    fn parse_str(s: &str) -> Result<AskInvocation, ParseError> {
+        parse(&json(s))
+    }
     fn schema_opts() -> Value {
-        descriptor().get("inputSchema").unwrap().get("properties").unwrap().get("options").cloned().unwrap()
+        descriptor()
+            .get("inputSchema")
+            .unwrap()
+            .get("properties")
+            .unwrap()
+            .get("options")
+            .cloned()
+            .unwrap()
     }
 
     #[test]
@@ -463,19 +565,34 @@ mod tests {
 
     #[test]
     fn descriptor_name_is_reddb_ask() {
-        assert_eq!(descriptor().get("name").and_then(|v| v.as_str()), Some("reddb.ask"));
+        assert_eq!(
+            descriptor().get("name").and_then(|v| v.as_str()),
+            Some("reddb.ask")
+        );
         assert_eq!(TOOL_NAME, "reddb.ask");
     }
 
     #[test]
     fn description_emphasises_grounding() {
-        let desc = descriptor().get("description").and_then(|v| v.as_str()).unwrap().to_string();
-        assert!(desc.contains("citation") && desc.contains("sources_flat") && desc.contains("URN"), "{desc}");
+        let desc = descriptor()
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        assert!(
+            desc.contains("citation") && desc.contains("sources_flat") && desc.contains("URN"),
+            "{desc}"
+        );
     }
 
     #[test]
     fn input_schema_requires_question_only() {
-        let req = descriptor().get("inputSchema").unwrap().get("required").cloned().unwrap();
+        let req = descriptor()
+            .get("inputSchema")
+            .unwrap()
+            .get("required")
+            .cloned()
+            .unwrap();
         let arr = req.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0].as_str(), Some("question"));
@@ -483,29 +600,77 @@ mod tests {
 
     #[test]
     fn input_schema_rejects_additional_properties() {
-        assert_eq!(descriptor().get("inputSchema").unwrap().get("additionalProperties").and_then(|v| v.as_bool()), Some(false));
-        assert_eq!(schema_opts().get("additionalProperties").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            descriptor()
+                .get("inputSchema")
+                .unwrap()
+                .get("additionalProperties")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            schema_opts()
+                .get("additionalProperties")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
     }
 
     #[test]
     fn input_schema_options_keys_match_parser() {
         let props = schema_opts().get("properties").cloned().unwrap();
-        let mut keys: Vec<_> = props.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<_> = props
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort();
-        assert_eq!(keys, vec!["cache", "depth", "limit", "min_score", "model", "nocache", "seed", "strict", "temperature", "using"]);
+        assert_eq!(
+            keys,
+            vec![
+                "cache",
+                "depth",
+                "limit",
+                "min_score",
+                "model",
+                "nocache",
+                "seed",
+                "strict",
+                "temperature",
+                "using"
+            ]
+        );
     }
 
     #[test]
     fn input_schema_ranges_pinned() {
         let props = schema_opts().get("properties").cloned().unwrap();
         let num = |k: &str, f: &str| props.get(k).unwrap().get(f).and_then(|v| v.as_f64());
-        assert_eq!((num("limit", "minimum"), num("limit", "maximum"), num("limit", "default")), (Some(1.0), Some(200.0), Some(20.0)));
-        assert_eq!((num("depth", "minimum"), num("depth", "maximum"), num("temperature", "maximum")), (Some(0.0), Some(10.0), Some(2.0)));
+        assert_eq!(
+            (
+                num("limit", "minimum"),
+                num("limit", "maximum"),
+                num("limit", "default")
+            ),
+            (Some(1.0), Some(200.0), Some(20.0))
+        );
+        assert_eq!(
+            (
+                num("depth", "minimum"),
+                num("depth", "maximum"),
+                num("temperature", "maximum")
+            ),
+            (Some(0.0), Some(10.0), Some(2.0))
+        );
     }
 
     #[test]
     fn descriptor_is_deterministic() {
-        assert_eq!(descriptor().to_string_compact(), descriptor().to_string_compact());
+        assert_eq!(
+            descriptor().to_string_compact(),
+            descriptor().to_string_compact()
+        );
     }
 
     #[test]
@@ -518,8 +683,32 @@ mod tests {
     #[test]
     fn parse_full_options() {
         let inv = parse_str(r#"{"question":"What is the cap of X?","options":{"strict":false,"using":"openai","model":"gpt-4o-mini","limit":50,"min_score":0.7,"depth":2,"temperature":0,"seed":42,"cache":{"ttl":"5m"}}}"#).unwrap();
-        assert_eq!((inv.strict, inv.using.as_deref(), inv.model.as_deref(), inv.limit, inv.min_score), (Some(false), Some("openai"), Some("gpt-4o-mini"), Some(50), Some(0.7)));
-        assert_eq!((inv.depth, inv.temperature, inv.seed, inv.cache_ttl.as_deref(), inv.nocache), (Some(2), Some(0.0), Some(42), Some("5m"), None));
+        assert_eq!(
+            (
+                inv.strict,
+                inv.using.as_deref(),
+                inv.model.as_deref(),
+                inv.limit,
+                inv.min_score
+            ),
+            (
+                Some(false),
+                Some("openai"),
+                Some("gpt-4o-mini"),
+                Some(50),
+                Some(0.7)
+            )
+        );
+        assert_eq!(
+            (
+                inv.depth,
+                inv.temperature,
+                inv.seed,
+                inv.cache_ttl.as_deref(),
+                inv.nocache
+            ),
+            (Some(2), Some(0.0), Some(42), Some("5m"), None)
+        );
     }
 
     #[test]
@@ -530,101 +719,172 @@ mod tests {
 
     #[test]
     fn parse_preserves_untrimmed_question() {
-        assert_eq!(parse_str(r#"{"question":"  hi  "}"#).unwrap().question, "  hi  ");
+        assert_eq!(
+            parse_str(r#"{"question":"  hi  "}"#).unwrap().question,
+            "  hi  "
+        );
     }
 
     #[test]
     fn parse_seed_zero_preserved() {
-        assert_eq!(parse_str(r#"{"question":"q","options":{"seed":0}}"#).unwrap().seed, Some(0));
+        assert_eq!(
+            parse_str(r#"{"question":"q","options":{"seed":0}}"#)
+                .unwrap()
+                .seed,
+            Some(0)
+        );
     }
 
     #[test]
     fn parse_temperature_zero_preserved() {
-        assert_eq!(parse_str(r#"{"question":"q","options":{"temperature":0}}"#).unwrap().temperature, Some(0.0));
+        assert_eq!(
+            parse_str(r#"{"question":"q","options":{"temperature":0}}"#)
+                .unwrap()
+                .temperature,
+            Some(0.0)
+        );
     }
 
     #[test]
-    fn parse_rejects_non_object_args() { assert_eq!(parse_str("[]").unwrap_err(), ParseError::NotAnObject); }
+    fn parse_rejects_non_object_args() {
+        assert_eq!(parse_str("[]").unwrap_err(), ParseError::NotAnObject);
+    }
 
     #[test]
-    fn parse_rejects_missing_question() { assert_eq!(parse_str("{}").unwrap_err(), ParseError::MissingQuestion); }
+    fn parse_rejects_missing_question() {
+        assert_eq!(parse_str("{}").unwrap_err(), ParseError::MissingQuestion);
+    }
 
     #[test]
-    fn parse_rejects_empty_question() { assert_eq!(parse_str(r#"{"question":"   "}"#).unwrap_err(), ParseError::MissingQuestion); }
+    fn parse_rejects_empty_question() {
+        assert_eq!(
+            parse_str(r#"{"question":"   "}"#).unwrap_err(),
+            ParseError::MissingQuestion
+        );
+    }
 
     #[test]
-    fn parse_rejects_non_string_question() { assert_eq!(parse_str(r#"{"question":42}"#).unwrap_err(), ParseError::QuestionWrongType); }
+    fn parse_rejects_non_string_question() {
+        assert_eq!(
+            parse_str(r#"{"question":42}"#).unwrap_err(),
+            ParseError::QuestionWrongType
+        );
+    }
 
     #[test]
-    fn parse_rejects_unknown_top_level_key() { assert_eq!(parse_str(r#"{"question":"q","extra":1}"#).unwrap_err(), ParseError::UnknownOption { path: "extra".into() }); }
+    fn parse_rejects_unknown_top_level_key() {
+        assert_eq!(
+            parse_str(r#"{"question":"q","extra":1}"#).unwrap_err(),
+            ParseError::UnknownOption {
+                path: "extra".into()
+            }
+        );
+    }
 
     #[test]
-    fn parse_rejects_unknown_option_key() { assert_eq!(parse_str(r#"{"question":"q","options":{"tempurature":0}}"#).unwrap_err(), ParseError::UnknownOption { path: "options.tempurature".into() }); }
+    fn parse_rejects_unknown_option_key() {
+        assert_eq!(
+            parse_str(r#"{"question":"q","options":{"tempurature":0}}"#).unwrap_err(),
+            ParseError::UnknownOption {
+                path: "options.tempurature".into()
+            }
+        );
+    }
 
     #[test]
     fn parse_rejects_options_not_object() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":"strict"}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options" && expected == "object"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":"strict"}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options" && expected == "object")
+        );
     }
 
     #[test]
     fn parse_rejects_limit_out_of_range_high() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"limit":201}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.limit"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"limit":201}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.limit")
+        );
     }
 
     #[test]
     fn parse_rejects_limit_zero() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"limit":0}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.limit"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"limit":0}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.limit")
+        );
     }
 
     #[test]
     fn parse_rejects_min_score_above_one() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"min_score":1.5}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.min_score"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"min_score":1.5}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.min_score")
+        );
     }
 
     #[test]
     fn parse_rejects_temperature_negative() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"temperature":-0.1}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.temperature"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"temperature":-0.1}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.temperature")
+        );
     }
 
     #[test]
     fn parse_rejects_non_integer_seed() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"seed":1.5}}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options.seed" && expected == "integer"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"seed":1.5}}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options.seed" && expected == "integer")
+        );
     }
 
     #[test]
     fn parse_rejects_negative_seed() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"seed":-1}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.seed"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"seed":-1}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.seed")
+        );
     }
 
     #[test]
     fn parse_rejects_cache_without_ttl() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"cache":{}}}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options.cache.ttl" && expected == "string"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"cache":{}}}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options.cache.ttl" && expected == "string")
+        );
     }
 
     #[test]
     fn parse_rejects_cache_extra_key() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"cache":{"ttl":"5m","mode":"sliding"}}}"#).unwrap_err(), ParseError::UnknownOption { path } if path == "options.cache.mode"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"cache":{"ttl":"5m","mode":"sliding"}}}"#).unwrap_err(), ParseError::UnknownOption { path } if path == "options.cache.mode")
+        );
     }
 
     #[test]
     fn parse_rejects_cache_and_nocache_together() {
-        assert_eq!(parse_str(r#"{"question":"q","options":{"cache":{"ttl":"5m"},"nocache":true}}"#).unwrap_err(), ParseError::CacheAndNocache);
+        assert_eq!(
+            parse_str(r#"{"question":"q","options":{"cache":{"ttl":"5m"},"nocache":true}}"#)
+                .unwrap_err(),
+            ParseError::CacheAndNocache
+        );
     }
 
     #[test]
     fn parse_allows_nocache_false_with_cache() {
-        let inv = parse_str(r#"{"question":"q","options":{"cache":{"ttl":"5m"},"nocache":false}}"#).unwrap();
-        assert_eq!((inv.cache_ttl.as_deref(), inv.nocache), (Some("5m"), Some(false)));
+        let inv = parse_str(r#"{"question":"q","options":{"cache":{"ttl":"5m"},"nocache":false}}"#)
+            .unwrap();
+        assert_eq!(
+            (inv.cache_ttl.as_deref(), inv.nocache),
+            (Some("5m"), Some(false))
+        );
     }
 
     #[test]
     fn parse_rejects_empty_using_string() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"using":""}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.using"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"using":""}}"#).unwrap_err(), ParseError::OutOfRange { path, .. } if path == "options.using")
+        );
     }
 
     #[test]
     fn parse_rejects_using_wrong_type() {
-        assert!(matches!(parse_str(r#"{"question":"q","options":{"using":1}}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options.using" && expected == "string"));
+        assert!(
+            matches!(parse_str(r#"{"question":"q","options":{"using":1}}"#).unwrap_err(), ParseError::WrongType { path, expected } if path == "options.using" && expected == "string")
+        );
     }
 
     #[test]
@@ -643,7 +903,10 @@ mod tests {
 
     #[test]
     fn remote_rql_rendering_preserves_nocache_and_lenient_mode() {
-        let inv = parse_str(r#"{"question":"summarize incidents","options":{"strict":false,"nocache":true}}"#).unwrap();
+        let inv = parse_str(
+            r#"{"question":"summarize incidents","options":{"strict":false,"nocache":true}}"#,
+        )
+        .unwrap();
         assert_eq!(inv.to_rql(), "ASK 'summarize incidents' STRICT OFF NOCACHE");
     }
 }

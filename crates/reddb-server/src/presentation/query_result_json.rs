@@ -398,7 +398,11 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
         out.write_str(",")?;
     }
     out.write_str("\"scope\":")?;
-    out.write_str(if has_filter { "\"filtered\"" } else { "\"any\"" })?;
+    out.write_str(if has_filter {
+        "\"filtered\""
+    } else {
+        "\"any\""
+    })?;
     out.write_str("}")
 }
 
@@ -639,13 +643,19 @@ pub(crate) fn query_stats_json(stats: &QueryStats) -> JsonValue {
             "index_used": vector.index_used,
         };
         for (name, value) in [
-            ("approximate_distance_evaluations", vector.approximate_distance_evaluations),
+            (
+                "approximate_distance_evaluations",
+                vector.approximate_distance_evaluations,
+            ),
             ("peak_topk_entries", vector.peak_topk_entries),
             ("candidates_examined", vector.candidates_examined),
             ("metadata_rejected", vector.metadata_rejected),
             ("rls_rejected", vector.rls_rejected),
             ("visibility_rejected", vector.visibility_rejected),
-            ("exact_distance_evaluations", vector.exact_distance_evaluations),
+            (
+                "exact_distance_evaluations",
+                vector.exact_distance_evaluations,
+            ),
             ("rows_returned", vector.rows_returned),
         ] {
             metrics.insert(
@@ -893,7 +903,13 @@ mod descriptor_tests {
         assert_eq!(as_count(&d, "nodes"), 0.0);
         assert_eq!(as_count(&d, "vector_matches"), 0.0);
         assert!(as_bool(&d, "has_table"));
-        for flag in ["has_graph", "has_vector", "has_queue", "has_timeseries", "has_metrics"] {
+        for flag in [
+            "has_graph",
+            "has_vector",
+            "has_queue",
+            "has_timeseries",
+            "has_metrics",
+        ] {
             assert!(!as_bool(&d, flag), "{flag}");
         }
 
@@ -956,14 +972,19 @@ mod descriptor_tests {
         assert!(as_bool(&d, "has_graph"));
         assert!(!as_bool(&d, "has_table"));
         assert!(!as_bool(&d, "has_vector"));
-        assert_eq!(d["renderer_hints"].as_array().unwrap()[0].as_str(), Some("graph"));
+        assert_eq!(
+            d["renderer_hints"].as_array().unwrap()[0].as_str(),
+            Some("graph")
+        );
     }
 
     #[test]
     fn descriptor_vector_only_classifies_vector_and_counts_matches() {
         let mut rec = UnifiedRecord::new();
-        rec.vector_results.push(VectorSearchResult::new(1, "embeddings", 0.1));
-        rec.vector_results.push(VectorSearchResult::new(2, "embeddings", 0.2));
+        rec.vector_results
+            .push(VectorSearchResult::new(1, "embeddings", 0.1));
+        rec.vector_results
+            .push(VectorSearchResult::new(2, "embeddings", 0.2));
         let mut result = UnifiedResult::empty();
         result.push(rec);
 
@@ -1002,9 +1023,11 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_mixed_multimodel_lists_each_present_model() {
-        let mut rec = UnifiedRecord::with_schema(arc_schema(&["id"]), vec![StorageValue::Integer(9)]);
+        let mut rec =
+            UnifiedRecord::with_schema(arc_schema(&["id"]), vec![StorageValue::Integer(9)]);
         rec.set_node("n", matched_node("n1", "n1", "doc"));
-        rec.vector_results.push(VectorSearchResult::new(11, "embeds", 0.05));
+        rec.vector_results
+            .push(VectorSearchResult::new(11, "embeds", 0.05));
 
         let mut result = UnifiedResult::with_columns(vec!["id".into()]);
         result.push(rec);
@@ -1079,8 +1102,10 @@ mod descriptor_tests {
                 StorageValue::UnsignedInteger(99),
             ],
         );
-        rec1.nodes.insert("n1".into(), matched_node("n1", "Alice", "Person"));
-        rec1.vector_results.push(VectorSearchResult::new(7, "docs", 0.25));
+        rec1.nodes
+            .insert("n1".into(), matched_node("n1", "Alice", "Person"));
+        rec1.vector_results
+            .push(VectorSearchResult::new(7, "docs", 0.25));
 
         let rec2 = UnifiedRecord::with_schema(
             schema,

@@ -1655,8 +1655,7 @@ impl UnifiedStore {
         old_version: UnifiedEntity,
         mut new_version: UnifiedEntity,
         metadata: Option<&Metadata>,
-    ) -> StoreResult<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>>
-    {
+    ) -> StoreResult<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>> {
         super::config_keys::validate_config_entity(collection, &new_version)?;
         let manager = self
             .get_collection(collection)

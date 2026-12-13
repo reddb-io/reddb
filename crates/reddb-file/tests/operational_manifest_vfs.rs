@@ -10,7 +10,12 @@ use reddb_file::{
     AppendOnlySegmentState, OpenMode, OperationalManifest, StdVfs, Vfs, VfsDirEntry, VfsFile,
 };
 
-fn test_manifest() -> (tempfile::TempDir, PathBuf, RecordingVfs, OperationalManifest<RecordingVfs>) {
+fn test_manifest() -> (
+    tempfile::TempDir,
+    PathBuf,
+    RecordingVfs,
+    OperationalManifest<RecordingVfs>,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
     let vfs = RecordingVfs::default();
@@ -59,19 +64,33 @@ fn retention_batch_recovers_at_both_manifest_publication_boundaries() {
         let expired_path = manifest.append_only_segment_path_for_test(&expired.path);
         let live_path = manifest.append_only_segment_path_for_test(&live.path);
         let current = vfs.manifest_rename_attempts.load(Ordering::SeqCst);
-        vfs.fail_manifest_rename_at.store(current + failed_phase, Ordering::SeqCst);
+        vfs.fail_manifest_rename_at
+            .store(current + failed_phase, Ordering::SeqCst);
         if incremental {
-            let mut snapshot = manifest.begin_incremental_read().expect("begin").expect("present");
+            let mut snapshot = manifest
+                .begin_incremental_read()
+                .expect("begin")
+                .expect("present");
             while !snapshot.step(17).expect("step").complete {}
-            assert!(snapshot.retire_append_only_retention_batch(&cutoffs, 1).is_err());
+            assert!(snapshot
+                .retire_append_only_retention_batch(&cutoffs, 1)
+                .is_err());
             assert!(!snapshot.is_current().expect("is_current"));
         } else {
-            assert!(manifest.retire_append_only_retention_batch(&cutoffs, 1).is_err());
+            assert!(manifest
+                .retire_append_only_retention_batch(&cutoffs, 1)
+                .is_err());
         }
-        let pending = manifest.append_only_segments_with_pending_for_test().expect("pending");
+        let pending = manifest
+            .append_only_segments_with_pending_for_test()
+            .expect("pending");
         assert_eq!(
             pending[0].state,
-            if failed_phase == 1 { AppendOnlySegmentState::Active } else { AppendOnlySegmentState::PendingDrop }
+            if failed_phase == 1 {
+                AppendOnlySegmentState::Active
+            } else {
+                AppendOnlySegmentState::PendingDrop
+            }
         );
         assert_eq!(expired_path.exists(), failed_phase == 1);
         assert!(live_path.exists());
@@ -82,12 +101,17 @@ fn retention_batch_recovers_at_both_manifest_publication_boundaries() {
         reopened.recover_or_bootstrap(&[]).expect("recover");
         if failed_phase == 1 {
             assert_eq!(reopened.append_only_segments().expect("segments").len(), 2);
-            reopened.retire_append_only_retention_batch(&cutoffs, 1).expect("retire");
+            reopened
+                .retire_append_only_retention_batch(&cutoffs, 1)
+                .expect("retire");
         }
         assert!(!expired_path.exists());
         assert!(live_path.exists());
         assert_eq!(reopened.append_only_segments().expect("segments").len(), 1);
-        assert_eq!(reopened.append_only_published_rows("events").expect("rows"), 2);
+        assert_eq!(
+            reopened.append_only_published_rows("events").expect("rows"),
+            2
+        );
     }
 }
 
@@ -98,12 +122,16 @@ fn interrupted_retention_batch_stays_pending_until_deletions_succeed() {
     let bytes = single_row_bytes();
     let paths: Vec<_> = [(1, 1), (2, 2), (3, 20)]
         .into_iter()
-        .map(|(id, ts)| manifest.append_only_segment_path_for_test(&publish_ts(&manifest, id, ts, &bytes).path))
+        .map(|(id, ts)| {
+            manifest.append_only_segment_path_for_test(&publish_ts(&manifest, id, ts, &bytes).path)
+        })
         .collect();
     let cutoffs = BTreeMap::from([("events".to_string(), (10, "ts".to_string()))]);
     let events_before = vfs.events().len();
     vfs.fail_segment_removal.store(2, Ordering::SeqCst);
-    assert!(manifest.retire_append_only_retention_batch(&cutoffs, 2).is_err());
+    assert!(manifest
+        .retire_append_only_retention_batch(&cutoffs, 2)
+        .is_err());
     let batch_events = vfs.events();
     assert_eq!(
         batch_events[events_before..]
@@ -113,7 +141,9 @@ fn interrupted_retention_batch_stays_pending_until_deletions_succeed() {
         1
     );
     assert!(!paths[0].exists() && paths[1].exists() && paths[2].exists());
-    let entries = manifest.append_only_segments_with_pending_for_test().expect("pending");
+    let entries = manifest
+        .append_only_segments_with_pending_for_test()
+        .expect("pending");
     assert_eq!(
         entries.iter().map(|e| e.state).collect::<Vec<_>>(),
         vec![
@@ -126,12 +156,20 @@ fn interrupted_retention_batch_stays_pending_until_deletions_succeed() {
     vfs.fail_segment_removal.store(4, Ordering::SeqCst);
     assert!(manifest.recover_or_bootstrap(&[]).is_err());
     assert!(paths[1].exists());
-    assert_eq!(manifest.append_only_segments_with_pending_for_test().expect("pending"), entries);
+    assert_eq!(
+        manifest
+            .append_only_segments_with_pending_for_test()
+            .expect("pending"),
+        entries
+    );
     vfs.fail_segment_removal.store(0, Ordering::SeqCst);
     manifest.recover_or_bootstrap(&[]).expect("recover");
     assert!(!paths[1].exists() && paths[2].exists());
     assert_eq!(manifest.append_only_segments().expect("segments").len(), 1);
-    assert_eq!(manifest.append_only_published_rows("events").expect("rows"), 3);
+    assert_eq!(
+        manifest.append_only_published_rows("events").expect("rows"),
+        3
+    );
 }
 
 #[derive(Clone, Default)]
@@ -170,9 +208,11 @@ struct RecordingFile {
 
 impl VfsFile for RecordingFile {
     fn try_clone(&self) -> io::Result<Self> {
-        self.file
-            .try_clone()
-            .map(|file| Self { file, path: self.path.clone(), vfs: self.vfs.clone() })
+        self.file.try_clone().map(|file| Self {
+            file,
+            path: self.path.clone(),
+            vfs: self.vfs.clone(),
+        })
     }
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         self.file.same_file(&other.file)
@@ -232,9 +272,11 @@ impl Vfs for RecordingVfs {
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
         self.record(format!("open:{}", path.display()));
-        StdVfs
-            .open(path, mode)
-            .map(|file| RecordingFile { file, path: path.display().to_string(), vfs: self.clone() })
+        StdVfs.open(path, mode).map(|file| RecordingFile {
+            file,
+            path: path.display().to_string(),
+            vfs: self.clone(),
+        })
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.record(format!("rename:{}->{}", from.display(), to.display()));
@@ -256,7 +298,9 @@ impl Vfs for RecordingVfs {
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.record(format!("sync_dir:{}", dir.display()));
         if self.manifest_renamed.swap(false, Ordering::SeqCst)
-            && self.fail_after_manifest_rename.swap(false, Ordering::SeqCst)
+            && self
+                .fail_after_manifest_rename
+                .swap(false, Ordering::SeqCst)
         {
             return Err(io::Error::other("injected post-rename sync failure"));
         }
@@ -299,8 +343,11 @@ fn journal_and_head_failures_preserve_legacy_and_current_generations() {
             manifest.create_collection("live").expect("create");
             let head = manifest.current_manifest_path_for_test();
             if legacy {
-                std::fs::write(&head, manifest.legacy_manifest_bytes_for_test().expect("fixture"))
-                    .expect("legacy head");
+                std::fs::write(
+                    &head,
+                    manifest.legacy_manifest_bytes_for_test().expect("fixture"),
+                )
+                .expect("legacy head");
             }
             let before = std::fs::read(&head).expect("head");
             vfs.fail_journal_sync.store(fail_sync, Ordering::SeqCst);
@@ -314,7 +361,8 @@ fn journal_and_head_failures_preserve_legacy_and_current_generations() {
             assert!(cold.collection_path_for_test("live").exists());
             cold.create_collection("new").expect("retry");
             let cold = OperationalManifest::for_db_path(&path);
-            cold.recover_or_bootstrap(&[]).expect("second cold recovery");
+            cold.recover_or_bootstrap(&[])
+                .expect("second cold recovery");
             assert!(cold.collection_path_for_test("live").exists());
             assert!(cold.collection_path_for_test("new").exists());
         }
@@ -326,16 +374,27 @@ fn interrupted_streamed_manifest_write_preserves_previous_generation_on_recovery
     let (_dir, db_path, vfs, manifest) = test_manifest();
     manifest.create_collection("existing").expect("existing");
     for id in 0..150 {
-        manifest.create_collection(&format!("collection-{id:04}")).expect("create");
+        manifest
+            .create_collection(&format!("collection-{id:04}"))
+            .expect("create");
     }
     let current_path = manifest.current_manifest_path_for_test();
     let previous = std::fs::read(&current_path).expect("read head");
     assert!(previous.len() < 256);
-    assert!(std::fs::metadata(current_path.with_file_name("manifest.records")).expect("meta").len() > 8192);
+    assert!(
+        std::fs::metadata(current_path.with_file_name("manifest.records"))
+            .expect("meta")
+            .len()
+            > 8192
+    );
     let previous_generation = manifest.read_generation_for_test().expect("gen");
     let current = vfs.manifest_writes.load(Ordering::SeqCst);
-    vfs.fail_manifest_write_at.store(current + 2, Ordering::SeqCst);
-    assert_eq!(manifest.create_collection("new").expect_err("fail").kind(), io::ErrorKind::PermissionDenied);
+    vfs.fail_manifest_write_at
+        .store(current + 2, Ordering::SeqCst);
+    assert_eq!(
+        manifest.create_collection("new").expect_err("fail").kind(),
+        io::ErrorKind::PermissionDenied
+    );
     assert_eq!(std::fs::read(&current_path).expect("head"), previous);
     vfs.fail_manifest_write_at.store(0, Ordering::SeqCst);
     drop(manifest);
@@ -343,12 +402,18 @@ fn interrupted_streamed_manifest_write_preserves_previous_generation_on_recovery
     let reopened = OperationalManifest::with_vfs(&db_path, vfs.clone());
     let reads = vfs.manifest_reads.load(Ordering::SeqCst);
     vfs.fail_manifest_read_at.store(reads + 2, Ordering::SeqCst);
-    assert_eq!(reopened.recover_or_bootstrap(&[]).expect_err("fail").kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        reopened.recover_or_bootstrap(&[]).expect_err("fail").kind(),
+        io::ErrorKind::PermissionDenied
+    );
     assert_eq!(std::fs::read(&current_path).expect("head"), previous);
     assert!(reopened.collection_path_for_test("existing").exists());
     vfs.fail_manifest_read_at.store(0, Ordering::SeqCst);
     reopened.recover_or_bootstrap(&[]).expect("recover");
-    assert_eq!(reopened.read_generation_for_test().expect("gen"), previous_generation);
+    assert_eq!(
+        reopened.read_generation_for_test().expect("gen"),
+        previous_generation
+    );
     assert!(reopened.collection_path_for_test("existing").exists());
     reopened.create_collection("new").expect("create new");
     assert!(reopened.collection_path_for_test("new").exists());
@@ -364,16 +429,28 @@ fn interrupted_collection_rename_keeps_old_manifest_and_can_retry() {
     let before = std::fs::read(&manifest_path).expect("head");
 
     vfs.fail_manifest_rename.store(true, Ordering::SeqCst);
-    assert!(manifest.rename_collections(&[("red_config", "red.config")]).is_err());
+    assert!(manifest
+        .rename_collections(&[("red_config", "red.config")])
+        .is_err());
     assert_eq!(std::fs::read(&manifest_path).expect("head"), before);
     assert_eq!(std::fs::read(&marker).expect("marker"), b"existing data");
-    manifest.recover_or_bootstrap(&["red_config".into()]).expect("recover");
-    manifest.rename_collections(&[("red_config", "red.config")]).expect("rename");
-    manifest.recover_or_bootstrap(&["red.config".into()]).expect("recover");
+    manifest
+        .recover_or_bootstrap(&["red_config".into()])
+        .expect("recover");
+    manifest
+        .rename_collections(&[("red_config", "red.config")])
+        .expect("rename");
+    manifest
+        .recover_or_bootstrap(&["red.config".into()])
+        .expect("recover");
     let published: serde_json::Value =
-        serde_json::from_slice(&manifest.legacy_manifest_bytes_for_test().expect("legacy")).expect("json");
+        serde_json::from_slice(&manifest.legacy_manifest_bytes_for_test().expect("legacy"))
+            .expect("json");
     assert!(published["collections"].get("red_config").is_none());
-    assert_eq!(published["collections"]["red.config"]["path"], "red_config.rcol");
+    assert_eq!(
+        published["collections"]["red.config"]["path"],
+        "red_config.rcol"
+    );
     assert_eq!(std::fs::read(marker).expect("marker"), b"existing data");
 }
 
@@ -384,9 +461,15 @@ fn collection_rename_can_retry_after_publication_sync_error() {
     let marker = manifest.collection_path_for_test("red_config");
     std::fs::write(&marker, b"existing data").expect("write");
     vfs.fail_after_manifest_rename.store(true, Ordering::SeqCst);
-    assert!(manifest.rename_collections(&[("red_config", "red.config")]).is_err());
-    manifest.recover_or_bootstrap(&["red.config".into()]).expect("recover");
-    manifest.rename_collections(&[("red_config", "red.config")]).expect("retry");
+    assert!(manifest
+        .rename_collections(&[("red_config", "red.config")])
+        .is_err());
+    manifest
+        .recover_or_bootstrap(&["red.config".into()])
+        .expect("recover");
+    manifest
+        .rename_collections(&[("red_config", "red.config")])
+        .expect("retry");
     assert_eq!(std::fs::read(marker).expect("marker"), b"existing data");
 }
 
@@ -414,7 +497,11 @@ fn collection_drop_publishes_pending_before_removing_the_physical_file() {
     let (_dir, _db_path, vfs, manifest) = test_manifest();
     manifest.create_collection("users").expect("create");
     let events_before_drop = vfs.events().len();
-    manifest.prepare_collection_drop("users").expect("prepare").finish().expect("finish");
+    manifest
+        .prepare_collection_drop("users")
+        .expect("prepare")
+        .finish()
+        .expect("finish");
 
     let events = &vfs.events()[events_before_drop..];
     let pending_publish = events
@@ -438,7 +525,10 @@ fn collection_drop_publishes_pending_before_removing_the_physical_file() {
 #[test]
 fn manifest_write_path_has_one_file_owned_ordering_site() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for relative in ["src/operational_manifest/mod.rs", "src/operational_manifest/fork.rs"] {
+    for relative in [
+        "src/operational_manifest/mod.rs",
+        "src/operational_manifest/fork.rs",
+    ] {
         let source = std::fs::read_to_string(root.join(relative)).expect("read");
         let production = source.split("#[cfg(test)]").next().expect("non-test");
         for forbidden in ["std::fs", "fs::", "File::", "OpenOptions"] {

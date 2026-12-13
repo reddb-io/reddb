@@ -977,7 +977,10 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             super::queue_storage_index::prepare_queue(self, name)?;
             if let Some(ttl_ms) = ttl_ms {
-                self.inner.db.snapshot().set_collection_default_ttl_ms(name, ttl_ms);
+                self.inner
+                    .db
+                    .snapshot()
+                    .set_collection_default_ttl_ms(name, ttl_ms);
             }
             self.inner
                 .db
@@ -1012,7 +1015,8 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #120 — feed the queue into the schema-vocabulary so
@@ -1164,15 +1168,20 @@ impl RedDBRuntime {
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
+            .clear_collection_default_ttl_ms(&query.name);
+        self.inner
+            .db
+            .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_queue_metadata(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #120 — invalidate the schema-vocabulary entry.
@@ -1403,7 +1412,9 @@ impl RedDBRuntime {
                     "queue_peek",
                     "select",
                     0,
-                    queue_id_payload_result(messages.into_iter().map(|m| (m.message_id, m.payload))),
+                    queue_id_payload_result(
+                        messages.into_iter().map(|m| (m.message_id, m.payload)),
+                    ),
                 ))
             }
             QueueCommand::Len { queue } => {
@@ -1441,7 +1452,11 @@ impl RedDBRuntime {
                     self.invalidate_result_cache();
                     format!("consumer group '{group}' created on queue '{queue}'")
                 };
-                Ok(RuntimeQueryResult::ok_message(raw_query.to_string(), &msg, "create"))
+                Ok(RuntimeQueryResult::ok_message(
+                    raw_query.to_string(),
+                    &msg,
+                    "create",
+                ))
             }
             QueueCommand::GroupRead {
                 queue,
@@ -1483,7 +1498,13 @@ impl RedDBRuntime {
                 if !result.records.is_empty() {
                     self.invalidate_result_cache();
                 }
-                Ok(queue_query_result(raw_query, "queue_group_read", "select", 0, result))
+                Ok(queue_query_result(
+                    raw_query,
+                    "queue_group_read",
+                    "select",
+                    0,
+                    result,
+                ))
             }
             QueueCommand::Pending { queue, group } => {
                 ensure_queue_exists(store.as_ref(), queue)?;
@@ -1492,16 +1513,31 @@ impl RedDBRuntime {
                 pending.sort_by_key(|entry| entry.delivered_at_ns);
                 let current_time_ns = now_ns();
                 let mut result = UnifiedResult::with_columns(
-                    ["message_id", "consumer", "delivered_at_ns", "delivery_count", "idle_ms"]
-                        .map(String::from)
-                        .to_vec(),
+                    [
+                        "message_id",
+                        "consumer",
+                        "delivered_at_ns",
+                        "delivery_count",
+                        "idle_ms",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                 );
                 for entry in pending {
                     result.push(queue_record([
-                        ("message_id", Value::text(message_id_string(entry.message_id))),
+                        (
+                            "message_id",
+                            Value::text(message_id_string(entry.message_id)),
+                        ),
                         ("consumer", Value::text(entry.consumer)),
-                        ("delivered_at_ns", Value::UnsignedInteger(entry.delivered_at_ns)),
-                        ("delivery_count", Value::UnsignedInteger(u64::from(entry.delivery_count))),
+                        (
+                            "delivered_at_ns",
+                            Value::UnsignedInteger(entry.delivered_at_ns),
+                        ),
+                        (
+                            "delivery_count",
+                            Value::UnsignedInteger(u64::from(entry.delivery_count)),
+                        ),
                         (
                             "idle_ms",
                             Value::UnsignedInteger(
@@ -1510,7 +1546,13 @@ impl RedDBRuntime {
                         ),
                     ]));
                 }
-                Ok(queue_query_result(raw_query, "queue_pending", "select", 0, result))
+                Ok(queue_query_result(
+                    raw_query,
+                    "queue_pending",
+                    "select",
+                    0,
+                    result,
+                ))
             }
             QueueCommand::Claim {
                 queue,
@@ -1529,7 +1571,13 @@ impl RedDBRuntime {
                     self.invalidate_result_cache();
                 }
                 let affected_rows = result.records.len() as u64;
-                Ok(queue_query_result(raw_query, "queue_claim", "update", affected_rows, result))
+                Ok(queue_query_result(
+                    raw_query,
+                    "queue_claim",
+                    "update",
+                    affected_rows,
+                    result,
+                ))
             }
             QueueCommand::Ack {
                 queue,
@@ -1914,7 +1962,13 @@ impl RedDBRuntime {
             ("selected", Value::UnsignedInteger(selected_count)),
             ("committed", Value::UnsignedInteger(selected_count)),
         ]);
-        Ok(queue_query_result(raw_query, "queue_move", "update", selected_count, result))
+        Ok(queue_query_result(
+            raw_query,
+            "queue_move",
+            "update",
+            selected_count,
+            result,
+        ))
     }
 
     /// Issue #723: routine retries are observable through metrics
@@ -2094,7 +2148,10 @@ fn queue_id_payload_result(rows: impl IntoIterator<Item = (u64, Value)>) -> Unif
     let mut result = UnifiedResult::with_columns(vec!["message_id".into(), "payload".into()]);
     for (message_id, payload) in rows {
         result.push(queue_record([
-            ("message_id", Value::text(message_id_string(EntityId::new(message_id)))),
+            (
+                "message_id",
+                Value::text(message_id_string(EntityId::new(message_id))),
+            ),
             ("payload", payload),
         ]));
     }
@@ -2119,7 +2176,10 @@ fn delivered_messages_result(
     for message in delivered {
         let count_val = Value::UnsignedInteger(u64::from(message.delivery_count));
         let mut record = queue_record([
-            ("message_id", Value::text(message_id_string(EntityId::new(message.message_id)))),
+            (
+                "message_id",
+                Value::text(message_id_string(EntityId::new(message.message_id))),
+            ),
             ("delivery_id", Value::text(message.delivery_id)),
             ("payload", message.payload),
             ("consumer", Value::text(message.consumer)),
@@ -3108,8 +3168,14 @@ pub(super) fn record_queue_dedup(
             ("kind".into(), Value::text(KIND_QUEUE_PUSH_DEDUP)),
             ("queue".into(), Value::text(queue)),
             ("dedup_key".into(), Value::text(dedup_key)),
-            ("message_id".into(), Value::UnsignedInteger(message_id.raw())),
-            ("expires_at_ns".into(), Value::UnsignedInteger(expires_at_ns)),
+            (
+                "message_id".into(),
+                Value::UnsignedInteger(message_id.raw()),
+            ),
+            (
+                "expires_at_ns".into(),
+                Value::UnsignedInteger(expires_at_ns),
+            ),
         ]),
     )
 }
@@ -3574,18 +3640,29 @@ mod presence_integration_tests {
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
         assert_eq!(snap.len(), 1, "exactly one heartbeat recorded");
         assert_eq!(
-            (&snap[0].queue[..], &snap[0].group[..], &snap[0].consumer[..], snap[0].state),
+            (
+                &snap[0].queue[..],
+                &snap[0].group[..],
+                &snap[0].consumer[..],
+                snap[0].state
+            ),
             ("tasks", "workers", "w1", PresenceState::Active)
         );
         let counts = rt.queue_active_consumer_counts(DEFAULT_PRESENCE_TTL_MS);
-        assert_eq!(counts[&("tasks".into(), "workers".into())], 1, "active count reflects live consumer");
+        assert_eq!(
+            counts[&("tasks".into(), "workers".into())],
+            1,
+            "active count reflects live consumer"
+        );
     }
 
     #[test]
     fn queue_read_returns_opaque_delivery_id() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         exec_all(&rt, &["CREATE QUEUE tasks", "QUEUE PUSH tasks 'job'"]);
-        let read = rt.execute_query("QUEUE READ tasks CONSUMER w1 COUNT 1 WAIT 1ms").unwrap();
+        let read = rt
+            .execute_query("QUEUE READ tasks CONSUMER w1 COUNT 1 WAIT 1ms")
+            .unwrap();
         assert!(matches!(
             read.result.records[0].get("delivery_id"),
             Some(Value::Text(delivery_id)) if !delivery_id.is_empty()
@@ -3602,7 +3679,8 @@ mod presence_integration_tests {
             delivery_count: 1,
         });
         assert_eq!(
-            json.get("delivery_id").and_then(crate::serde_json::Value::as_str),
+            json.get("delivery_id")
+                .and_then(crate::serde_json::Value::as_str),
             Some("opaque-delivery")
         );
     }
@@ -3620,8 +3698,15 @@ mod presence_integration_tests {
             ],
         );
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
-        assert_eq!(snap.len(), 1, "empty read still registers consumer presence");
-        assert_eq!((snap[0].state, snap[0].lease_count), (PresenceState::Active, 0));
+        assert_eq!(
+            snap.len(),
+            1,
+            "empty read still registers consumer presence"
+        );
+        assert_eq!(
+            (snap[0].state, snap[0].lease_count),
+            (PresenceState::Active, 0)
+        );
     }
 }
 

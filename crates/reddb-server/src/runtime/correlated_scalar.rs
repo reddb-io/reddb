@@ -54,8 +54,14 @@ impl RedDBRuntime {
             return Ok(());
         }
         let (Some(outer_contract), Some(inner_contract)) = (
-            self.inner.db.snapshot().collection_contract_arc(outer_table),
-            self.inner.db.snapshot().collection_contract_arc(&inner.table),
+            self.inner
+                .db
+                .snapshot()
+                .collection_contract_arc(outer_table),
+            self.inner
+                .db
+                .snapshot()
+                .collection_contract_arc(&inner.table),
         ) else {
             return Ok(());
         };

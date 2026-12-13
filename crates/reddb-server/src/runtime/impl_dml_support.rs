@@ -442,7 +442,8 @@ pub(super) fn find_timeseries_tags(
     columns: &[String],
     values: &[Value],
 ) -> RedDBResult<HashMap<String, String>> {
-    find_column_ref(columns, values, "tags").map_or_else(|| Ok(HashMap::new()), parse_timeseries_tags)
+    find_column_ref(columns, values, "tags")
+        .map_or_else(|| Ok(HashMap::new()), parse_timeseries_tags)
 }
 
 pub(super) fn parse_timeseries_tags(

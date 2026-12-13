@@ -98,7 +98,11 @@ fn redwire_frame_kinds() -> Vec<&'static str> {
     blocking
         .lines()
         .filter_map(|line| line.strip_prefix("                            "))
-        .chain(session.lines().filter_map(|line| line.strip_prefix("            ")))
+        .chain(
+            session
+                .lines()
+                .filter_map(|line| line.strip_prefix("            ")),
+        )
         .map(|rest| rest.strip_prefix("| ").unwrap_or(rest))
         .filter_map(|rest| rest.strip_prefix("MessageKind::"))
         .filter_map(|rest| rest.split_whitespace().next())

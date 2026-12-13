@@ -764,11 +764,13 @@ mod tests {
             )
             .expect("an unchanged key cannot newly violate its constraint");
         assert_eq!(updated.affected_rows, 2);
-        assert!(
-            values(&runtime, "SELECT payload FROM snapshots WHERE seq = 7", "payload")
-                .iter()
-                .all(|payload| matches!(payload, Value::Null))
-        );
+        assert!(values(
+            &runtime,
+            "SELECT payload FROM snapshots WHERE seq = 7",
+            "payload"
+        )
+        .iter()
+        .all(|payload| matches!(payload, Value::Null)));
 
         // Moving a row onto a key another row holds is still refused,
         assert_pk_err(

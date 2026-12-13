@@ -33,7 +33,9 @@ struct TestCert {
 fn test_ca() -> TestCa {
     let mut params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.distinguished_name.push(DnType::CommonName, "reddb-test-ca");
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "reddb-test-ca");
     params.key_usages.extend([
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyCertSign,
@@ -41,13 +43,22 @@ fn test_ca() -> TestCa {
     ]);
     let key_pair = KeyPair::generate().expect("ca key");
     let cert = params.self_signed(&key_pair).expect("self-sign");
-    TestCa { cert, issuer: Issuer::new(params, key_pair) }
+    TestCa {
+        cert,
+        issuer: Issuer::new(params, key_pair),
+    }
 }
 
 fn signed_cert(ca: &Issuer<'static, KeyPair>, common_name: &str, server: bool) -> TestCert {
-    let sans = if server { vec!["localhost".to_string()] } else { Vec::new() };
+    let sans = if server {
+        vec!["localhost".to_string()]
+    } else {
+        Vec::new()
+    };
     let mut params = CertificateParams::new(sans).expect("cert params");
-    params.distinguished_name.push(DnType::CommonName, common_name);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name);
     params.use_authority_key_identifier_extension = true;
     params.key_usages.push(KeyUsagePurpose::DigitalSignature);
     params.extended_key_usages.push(if server {
@@ -73,7 +84,10 @@ async fn connect_mtls_client(
         .domain_name("localhost")
         .ca_certificate(TonicCertificate::from_pem(ca_pem.as_bytes()));
     if let Some(c) = client {
-        tls = tls.identity(Identity::from_pem(c.cert_pem.as_bytes(), c.key_pem.as_bytes()));
+        tls = tls.identity(Identity::from_pem(
+            c.cert_pem.as_bytes(),
+            c.key_pem.as_bytes(),
+        ));
     }
     let endpoint = Endpoint::from_shared(format!("https://localhost:{port}"))
         .expect("endpoint")
@@ -105,7 +119,9 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
     .expect("runtime");
 
     let store = auth_store(true);
-    store.create_user(peer_identity.as_str(), "unused", Role::Read).expect("user");
+    store
+        .create_user(peer_identity.as_str(), "unused", Role::Read)
+        .expect("user");
     install_policy(
         &store,
         peer_identity.as_str(),

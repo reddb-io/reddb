@@ -78,7 +78,8 @@ pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 // Private imports used by functions still in query_exec.rs.
 use aggregate::has_aggregate_projections;
 use table::{
-    execute_runtime_canonical_table_node, take_last_segment_scan_stats, RuntimeTableExecutionContext,
+    execute_runtime_canonical_table_node, take_last_segment_scan_stats,
+    RuntimeTableExecutionContext,
 };
 
 use reddb_engine::query::runtime::aggregation::aggregate_value_to_f64;

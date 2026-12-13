@@ -66,7 +66,9 @@ pub fn encode_serverless_wal_segment(
         return Err(invalid("archived WAL segment must contain frames"));
     }
     if header.last_lsn - header.first_lsn + 1 != frame_count {
-        return Err(invalid("archived WAL segment LSN range differs from frame count"));
+        return Err(invalid(
+            "archived WAL segment LSN range differs from frame count",
+        ));
     }
     let mut out = Vec::with_capacity(SEGMENT_HEADER_BYTES + payload.len() + SEGMENT_TRAILER_BYTES);
     out.extend_from_slice(SERVERLESS_WAL_SEGMENT_MAGIC);
@@ -106,7 +108,9 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
     }
     let version = u16::from_le_bytes([body[8], body[9]]);
     if version != SERVERLESS_WAL_SEGMENT_VERSION {
-        return Err(invalid(format!("unsupported archived WAL segment version {version}")));
+        return Err(invalid(format!(
+            "unsupported archived WAL segment version {version}"
+        )));
     }
     let flags = u16::from_le_bytes([body[10], body[11]]);
     let wal_format_version =
@@ -283,7 +287,9 @@ pub fn validate_serverless_generation_relative_path(path: &str) -> RdbFileResult
     let bad = path.starts_with('/')
         || path.contains('\\')
         || path.contains('\0')
-        || path.split('/').any(|p| p.is_empty() || p == "." || p == "..");
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..");
     if bad {
         return Err(invalid(format!(
             "generation file path '{path}' is not a safe relative path"
@@ -332,7 +338,9 @@ pub fn decode_serverless_generation_manifest_json(
         .ok_or_else(|| invalid("generation manifest is not an object"))?;
     let version = json_req_u64(object, "format_version")?;
     if version != SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION {
-        return Err(invalid(format!("unsupported generation manifest version {version}")));
+        return Err(invalid(format!(
+            "unsupported generation manifest version {version}"
+        )));
     }
     let wal_prev_sha256 = match object.get("wal_prev_sha256") {
         None | Some(JsonValue::Null) => None,
@@ -369,7 +377,9 @@ pub fn decode_serverless_generation_manifest_json(
         .count()
         != 1
     {
-        return Err(invalid("generation manifest must name exactly one data file"));
+        return Err(invalid(
+            "generation manifest must name exactly one data file",
+        ));
     }
     Ok(ServerlessGenerationManifest {
         database_key: json_req_str(object, "database_key")?,
@@ -402,8 +412,14 @@ pub(super) fn encode_generation_ref(
         .iter()
         .map(|claim| json!({ "epoch": claim.epoch, "start_lsn": claim.start_lsn }))
         .collect();
-    object.insert("generation_manifest_key".into(), JsonValue::from(generation.manifest_key.as_str()));
-    object.insert("generation_wal_lsn".into(), JsonValue::from(generation.wal_lsn));
+    object.insert(
+        "generation_manifest_key".into(),
+        JsonValue::from(generation.manifest_key.as_str()),
+    );
+    object.insert(
+        "generation_wal_lsn".into(),
+        JsonValue::from(generation.wal_lsn),
+    );
     object.insert("wal_epochs".into(), JsonValue::Array(epochs));
 }
 
@@ -473,12 +489,18 @@ mod tests {
         assert_eq!(d1.frames, vec![b"alpha".to_vec(), b"beta".to_vec()]);
         assert_eq!(d1.sha256, first_sha);
         let d2 = decode_serverless_wal_segment(&second).unwrap();
-        assert_eq!((d2.header.prev_sha256, d2.header.first_lsn), (Some(first_sha), 3));
+        assert_eq!(
+            (d2.header.prev_sha256, d2.header.first_lsn),
+            (Some(first_sha), 3)
+        );
 
         let mut bad = first;
         let mid = bad.len() / 2;
         bad[mid] ^= 0x40;
-        assert!(decode_serverless_wal_segment(&bad).unwrap_err().to_string().contains("checksum"));
+        assert!(decode_serverless_wal_segment(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum"));
         let (short, _) = segment(1, &[b"alpha"], None);
         assert!(decode_serverless_wal_segment(&short[..short.len() - 1]).is_err());
     }
@@ -488,7 +510,10 @@ mod tests {
         let key = serverless_wal_segment_key("db/main.rdb", 7, 11, 42);
         assert_eq!(parse_serverless_wal_segment_key(&key), Some((7, 11, 42)));
         assert!(key < serverless_wal_segment_key("db/main.rdb", 7, 43, 50));
-        assert_eq!(parse_serverless_wal_segment_key("db/main.rdb.serverless/wal/x/y.seg"), None);
+        assert_eq!(
+            parse_serverless_wal_segment_key("db/main.rdb.serverless/wal/x/y.seg"),
+            None
+        );
 
         let manifest = ServerlessGenerationManifest {
             database_key: "db/main.rdb".into(),
@@ -515,7 +540,10 @@ mod tests {
             ],
         };
         let encoded = encode_serverless_generation_manifest_json(&manifest).unwrap();
-        assert_eq!(decode_serverless_generation_manifest_json(&encoded).unwrap(), manifest);
+        assert_eq!(
+            decode_serverless_generation_manifest_json(&encoded).unwrap(),
+            manifest
+        );
         for bad_path in ["../x", "/etc/passwd", "a//b"] {
             assert!(validate_serverless_generation_relative_path(bad_path).is_err());
         }
@@ -524,11 +552,23 @@ mod tests {
             manifest_key: "m".into(),
             wal_lsn: 0,
             wal_epochs: vec![
-                ServerlessWalEpoch { epoch: 1, start_lsn: 1 },
-                ServerlessWalEpoch { epoch: 4, start_lsn: 501 },
+                ServerlessWalEpoch {
+                    epoch: 1,
+                    start_lsn: 1,
+                },
+                ServerlessWalEpoch {
+                    epoch: 4,
+                    start_lsn: 501,
+                },
             ],
         };
-        assert_eq!((generation.owner_of(500), generation.owner_of(501)), (Some(1), Some(4)));
-        assert_eq!((generation.owned_end(1), generation.owned_end(4)), (Some(501), None));
+        assert_eq!(
+            (generation.owner_of(500), generation.owner_of(501)),
+            (Some(1), Some(4))
+        );
+        assert_eq!(
+            (generation.owned_end(1), generation.owned_end(4)),
+            (Some(501), None)
+        );
     }
 }

@@ -704,7 +704,11 @@ mod tests {
             .expect("non-owner carries a hint");
         assert_eq!(
             (hint_c.owner(), hint_c.range_id(), hint_c.epoch()),
-            (&ident("CN=node-a"), RangeId::new(1), OwnershipEpoch::initial())
+            (
+                &ident("CN=node-a"),
+                RangeId::new(1),
+                OwnershipEpoch::initial()
+            )
         );
 
         // Replica node-b forwards safe point op, and forwarded write still passes owner's gate.
@@ -712,7 +716,10 @@ mod tests {
             RouteDecision::Forward { hint } => hint,
             other => panic!("expected Forward, got {other:?}"),
         };
-        assert_eq!((hint_b.owner(), hint_b.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
+        assert_eq!(
+            (hint_b.owner(), hint_b.epoch()),
+            (&ident("CN=node-a"), OwnershipEpoch::initial())
+        );
         let admitted = catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", hint_b.epoch())
             .expect("owner admits forwarded write at current epoch");
@@ -733,21 +740,40 @@ mod tests {
         let redir_only = RoutingPolicy::redirect_only();
 
         let cases = [
-            (req(&orders, RequestOperation::Transaction), fwd, RedirectReason::Transaction),
-            (req(&orders, RequestOperation::Streaming), fwd, RedirectReason::Streaming),
-            (req(&orders, RequestOperation::ExplicitlyUnsafe), fwd, RedirectReason::ExplicitlyUnsafe),
+            (
+                req(&orders, RequestOperation::Transaction),
+                fwd,
+                RedirectReason::Transaction,
+            ),
+            (
+                req(&orders, RequestOperation::Streaming),
+                fwd,
+                RedirectReason::Streaming,
+            ),
+            (
+                req(&orders, RequestOperation::ExplicitlyUnsafe),
+                fwd,
+                RedirectReason::ExplicitlyUnsafe,
+            ),
             (
                 req(&orders, RequestOperation::SafePointOp).with_payload_len(65),
                 capped,
                 RedirectReason::LargePayload { len: 65, limit: 64 },
             ),
-            (req(&orders, RequestOperation::SafePointOp), redir_only, RedirectReason::ForwardingDisabled),
+            (
+                req(&orders, RequestOperation::SafePointOp),
+                redir_only,
+                RedirectReason::ForwardingDisabled,
+            ),
         ];
         for (request, policy, expected_reason) in cases {
             match catalog.plan_route(&ident("CN=node-b"), &request, &policy) {
                 RouteDecision::Redirect { hint, reason } => {
                     assert_eq!(reason, expected_reason);
-                    assert_eq!((hint.owner(), hint.epoch()), (&ident("CN=node-a"), OwnershipEpoch::initial()));
+                    assert_eq!(
+                        (hint.owner(), hint.epoch()),
+                        (&ident("CN=node-a"), OwnershipEpoch::initial())
+                    );
                 }
                 other => panic!("expected Redirect({expected_reason:?}), got {other:?}"),
             }
@@ -762,9 +788,14 @@ mod tests {
 
         // Display names owner and epoch.
         let mut c4 = ShardOwnershipCatalog::new();
-        c4.apply_update(range_with(&orders, 4, "CN=node-a", &["CN=node-b"])).unwrap();
+        c4.apply_update(range_with(&orders, 4, "CN=node-a", &["CN=node-b"]))
+            .unwrap();
         let rendered = c4
-            .plan_route(&ident("CN=node-b"), &req(&orders, RequestOperation::Transaction), &fwd)
+            .plan_route(
+                &ident("CN=node-b"),
+                &req(&orders, RequestOperation::Transaction),
+                &fwd,
+            )
             .hint()
             .expect("redirect carries a hint")
             .to_string();
@@ -776,7 +807,9 @@ mod tests {
         let (orders, mut catalog) = default_catalog();
         let fwd = RoutingPolicy::forwarding();
         let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        catalog.apply_update(v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")])).unwrap();
+        catalog
+            .apply_update(v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
+            .unwrap();
 
         // Stale client hitting old owner gets redirect with bumped epoch, then retries locally.
         let tx = req(&orders, RequestOperation::Transaction);
@@ -787,26 +820,43 @@ mod tests {
             }
             other => panic!("expected Redirect, got {other:?}"),
         };
-        assert_eq!((hint.owner(), hint.epoch().value()), (&ident("CN=node-b"), 2));
+        assert_eq!(
+            (hint.owner(), hint.epoch().value()),
+            (&ident("CN=node-b"), 2)
+        );
         assert!(hint.epoch() > OwnershipEpoch::initial());
         assert_eq!(
             catalog.plan_route(hint.owner(), &tx, &fwd),
-            RouteDecision::Local { range_id: RangeId::new(1), epoch: hint.epoch() }
+            RouteDecision::Local {
+                range_id: RangeId::new(1),
+                epoch: hint.epoch()
+            }
         );
 
         // Safe op hitting old owner forwards to the new owner.
-        match catalog.plan_route(&ident("CN=node-a"), &req(&orders, RequestOperation::SafePointOp), &fwd) {
+        match catalog.plan_route(
+            &ident("CN=node-a"),
+            &req(&orders, RequestOperation::SafePointOp),
+            &fwd,
+        ) {
             RouteDecision::Forward { hint } => {
-                assert_eq!((hint.owner(), hint.epoch().value()), (&ident("CN=node-b"), 2));
+                assert_eq!(
+                    (hint.owner(), hint.epoch().value()),
+                    (&ident("CN=node-b"), 2)
+                );
             }
             other => panic!("expected Forward to new owner, got {other:?}"),
         }
 
         // Redirect converts to MovedRedirect payload with owner/epoch/version/reason.
         let mut addr_cat = ShardOwnershipCatalog::new();
-        addr_cat.apply_update(range_with(&orders, 1, "node-a:5050", &["node-b:5050"])).unwrap();
+        addr_cat
+            .apply_update(range_with(&orders, 1, "node-a:5050", &["node-b:5050"]))
+            .unwrap();
         let v1 = addr_cat.range(&orders, RangeId::new(1)).unwrap().clone();
-        addr_cat.apply_update(v1.transfer_to(ident("node-b:5050"), [ident("node-a:5050")])).unwrap();
+        addr_cat
+            .apply_update(v1.transfer_to(ident("node-b:5050"), [ident("node-a:5050")]))
+            .unwrap();
         let (hint, reason) = match addr_cat.plan_route(&ident("node-a:5050"), &tx, &fwd) {
             RouteDecision::Redirect { hint, reason } => (hint, reason),
             other => panic!("expected Redirect, got {other:?}"),
@@ -844,11 +894,20 @@ mod tests {
         assert_eq!(outcome.response(), &"owner response");
         let md = outcome.metadata();
         assert_eq!(
-            (md.hop(), md.target_owner(), md.range_id(), md.budget_ms(), md.payload_len()),
+            (
+                md.hop(),
+                md.target_owner(),
+                md.range_id(),
+                md.budget_ms(),
+                md.payload_len()
+            ),
             (1, &ident("CN=node-a"), RangeId::new(1), 25, 32)
         );
         let m = outcome.metrics();
-        assert_eq!((m.attempted(), m.succeeded(), m.shed_overloaded()), (1, 1, 0));
+        assert_eq!(
+            (m.attempted(), m.succeeded(), m.shed_overloaded()),
+            (1, 1, 0)
+        );
 
         // Refuses Redirect without calling owner.
         let tx_req = req(&orders, RequestOperation::Transaction);
@@ -856,27 +915,46 @@ mod tests {
         assert!(matches!(redir, RouteDecision::Redirect { .. }));
         assert_eq!(
             ForwardCoordinator::new(fwd)
-                .execute(&redir, &tx_req, 0, 50, |_| panic!("owner must not be called"))
+                .execute(&redir, &tx_req, 0, 50, |_| panic!(
+                    "owner must not be called"
+                ))
                 .unwrap_err(),
             ForwardError::NotForwarded
         );
 
         // Hop guard & budget exhaustion shedding.
-        let guarded = ForwardCoordinator::new(fwd.with_max_forward_hops(1).with_forward_per_hop_budget_ms(20));
+        let guarded = ForwardCoordinator::new(
+            fwd.with_max_forward_hops(1)
+                .with_forward_per_hop_budget_ms(20),
+        );
         assert_eq!(
             guarded
                 .execute(&fwd_decision, &safe_req, 1, 50, |_| panic!("must not call"))
                 .unwrap_err(),
-            ForwardError::HopLimitExceeded { attempted_hop: 2, max_hops: 1 }
+            ForwardError::HopLimitExceeded {
+                attempted_hop: 2,
+                max_hops: 1
+            }
         );
         assert_eq!(
             guarded
                 .execute(&fwd_decision, &safe_req, 0, 19, |_| panic!("must not call"))
                 .unwrap_err(),
-            ForwardError::BudgetExhausted { required_ms: 20, remaining_ms: 19 }
+            ForwardError::BudgetExhausted {
+                required_ms: 20,
+                remaining_ms: 19
+            }
         );
         let gm = guarded.metrics();
-        assert_eq!((gm.attempted(), gm.shed_hop_limit(), gm.shed_budget(), gm.succeeded()), (2, 1, 1, 0));
+        assert_eq!(
+            (
+                gm.attempted(),
+                gm.shed_hop_limit(),
+                gm.shed_budget(),
+                gm.succeeded()
+            ),
+            (2, 1, 1, 0)
+        );
 
         // Overload shedding instead of cascading.
         let bounded = ForwardCoordinator::new(fwd.with_forward_in_flight_limit(1));
@@ -888,9 +966,15 @@ mod tests {
             .expect("outer holds sole forward slot");
         assert_eq!(
             outer.response().as_ref().unwrap_err(),
-            &ForwardError::Overloaded { in_flight: 1, limit: 1 }
+            &ForwardError::Overloaded {
+                in_flight: 1,
+                limit: 1
+            }
         );
         let bm = bounded.metrics();
-        assert_eq!((bm.attempted(), bm.succeeded(), bm.shed_overloaded()), (2, 1, 1));
+        assert_eq!(
+            (bm.attempted(), bm.succeeded(), bm.shed_overloaded()),
+            (2, 1, 1)
+        );
     }
 }

@@ -10,9 +10,8 @@
 //!     no node carries a hint and the JSON `hint` field is omitted entirely
 //!     (AC5 — clients may ignore it).
 
-
-use reddb::application::topology_collections as topo;
 use crate::support::PersistentDbPath;
+use reddb::application::topology_collections as topo;
 
 fn member(addr: &str, role: topo::MemberRole, healthy: bool, lsn: u64) -> topo::ClusterMember {
     topo::ClusterMember {

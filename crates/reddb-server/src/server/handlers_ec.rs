@@ -40,7 +40,10 @@ pub(crate) fn handle_ec_mutate(
     };
 
     match result {
-        Ok(tx_id) => json_response(200, crate::json!({ "ok": true, "transaction_id": tx_id as f64 })),
+        Ok(tx_id) => json_response(
+            200,
+            crate::json!({ "ok": true, "transaction_id": tx_id as f64 }),
+        ),
         Err(e) => json_response(400, crate::json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -69,7 +72,10 @@ pub(crate) fn handle_ec_status(
     field: &str,
     query: &std::collections::BTreeMap<String, String>,
 ) -> HttpResponse {
-    let id = query.get("id").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     let status = runtime.ec_status(collection, field, id);
     json_response(
         200,

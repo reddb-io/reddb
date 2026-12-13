@@ -5,8 +5,8 @@
 //! simulator) over plain HTTP. The admin token gate is left unset so
 //! the assertions exercise pure routing + handler behaviour.
 
-use crate::support::http_request_str as http_request;
 use crate::support;
+use crate::support::http_request_str as http_request;
 
 use std::net::TcpListener;
 use std::sync::Arc;

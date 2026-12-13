@@ -12,7 +12,10 @@ fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
-    let result = exec(rt, &format!("QUEUE READ {queue} GROUP evt_readers CONSUMER c1 COUNT 1"));
+    let result = exec(
+        rt,
+        &format!("QUEUE READ {queue} GROUP evt_readers CONSUMER c1 COUNT 1"),
+    );
     let record = result
         .result
         .records
@@ -20,7 +23,9 @@ fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
         .next()
         .unwrap_or_else(|| panic!("no event in queue {queue}"));
     match record.get("payload") {
-        Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect("valid JSON event payload"),
+        Some(Value::Json(bytes)) => {
+            serde_json::from_slice(bytes).expect("valid JSON event payload")
+        }
         other => panic!("expected Json payload, got {other:?}"),
     }
 }
@@ -77,19 +82,31 @@ fn red_subscriptions_lists_event_subscription_status() {
 #[test]
 fn events_status_filters_subscriptions_by_collection() {
     let rt = rt();
-    exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS TO users_audit");
-    exec(&rt, "CREATE TABLE orders (id INT) WITH EVENTS TO orders_audit");
+    exec(
+        &rt,
+        "CREATE TABLE users (id INT) WITH EVENTS TO users_audit",
+    );
+    exec(
+        &rt,
+        "CREATE TABLE orders (id INT) WITH EVENTS TO orders_audit",
+    );
     let result = exec(&rt, "EVENTS STATUS users");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "collection"), "users");
-    assert_eq!(text(&result.result.records[0], "target_queue"), "users_audit");
+    assert_eq!(
+        text(&result.result.records[0], "target_queue"),
+        "users_audit"
+    );
 }
 
 #[test]
 fn events_status_reports_outbox_dlq_count() {
     let rt = rt();
     exec(&rt, "CREATE QUEUE audit_events FANOUT MAX_SIZE 1");
-    exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS TO audit_events");
+    exec(
+        &rt,
+        "CREATE TABLE users (id INT) WITH EVENTS TO audit_events",
+    );
     exec(&rt, "INSERT INTO users (id) VALUES (1)");
     exec(&rt, "INSERT INTO users (id) VALUES (2)");
     let result = exec(&rt, "EVENTS STATUS users");
@@ -104,18 +121,30 @@ fn create_table_with_events_persists_subscription_and_auto_queue() {
         &rt,
         "CREATE TABLE users (id INT, email TEXT, phone TEXT, status TEXT) WITH EVENTS (INSERT, UPDATE) REDACT (email, phone) WHERE status = 'active'",
     );
-    let users = rt.db().collection_contract("users").expect("users contract");
+    let users = rt
+        .db()
+        .collection_contract("users")
+        .expect("users contract");
     assert_eq!(users.subscriptions.len(), 1);
     let sub = &users.subscriptions[0];
     assert_eq!(sub.source, "users");
     assert_eq!(sub.target_queue, "users_events");
-    assert_eq!(sub.ops_filter, vec![SubscriptionOperation::Insert, SubscriptionOperation::Update]);
+    assert_eq!(
+        sub.ops_filter,
+        vec![SubscriptionOperation::Insert, SubscriptionOperation::Update]
+    );
     assert_eq!(sub.redact_fields, vec!["email", "phone"]);
     assert_eq!(sub.where_filter.as_deref(), Some("status = 'active'"));
 
-    let queue = rt.db().collection_contract("users_events").expect("auto-created event queue");
+    let queue = rt
+        .db()
+        .collection_contract("users_events")
+        .expect("auto-created event queue");
     assert_eq!(queue.declared_model, CollectionModel::Queue);
-    assert!(is_fanout_queue(&rt, "users_events"), "auto-created queue should be marked fanout");
+    assert!(
+        is_fanout_queue(&rt, "users_events"),
+        "auto-created queue should be marked fanout"
+    );
 }
 
 #[test]
@@ -124,7 +153,13 @@ fn explicit_event_queue_is_created_and_alter_can_disable_events() {
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS TO audit_log");
     assert!(rt.db().collection_contract("audit_log").is_some());
     exec(&rt, "ALTER TABLE users DISABLE EVENTS");
-    assert!(!rt.db().collection_contract("users").expect("users").subscriptions[0].enabled);
+    assert!(
+        !rt.db()
+            .collection_contract("users")
+            .expect("users")
+            .subscriptions[0]
+            .enabled
+    );
 }
 
 #[test]
@@ -133,7 +168,10 @@ fn event_subscription_cycle_is_rejected() {
     exec(&rt, "CREATE TABLE users (id INT)");
     exec(&rt, "CREATE TABLE audit (id INT) WITH EVENTS TO users");
     let err = exec_err(&rt, "ALTER TABLE users ENABLE EVENTS TO audit");
-    assert!(err.contains("subscription would create cycle"), "unexpected error: {err}");
+    assert!(
+        err.contains("subscription would create cycle"),
+        "unexpected error: {err}"
+    );
 }
 
 // ── REDACT conformance ─────────────────────────────────────────────────────
@@ -141,9 +179,15 @@ fn event_subscription_cycle_is_rejected() {
 #[test]
 fn redact_flat_field_removed_from_insert_event() {
     let rt = rt();
-    exec(&rt, "CREATE TABLE users (id INT, email TEXT, name TEXT) WITH EVENTS (INSERT) REDACT (email)");
+    exec(
+        &rt,
+        "CREATE TABLE users (id INT, email TEXT, name TEXT) WITH EVENTS (INSERT) REDACT (email)",
+    );
     setup_event_queue_group(&rt, "users_events");
-    exec(&rt, "INSERT INTO users (id, email, name) VALUES (1, 'alice@example.com', 'Alice')");
+    exec(
+        &rt,
+        "INSERT INTO users (id, email, name) VALUES (1, 'alice@example.com', 'Alice')",
+    );
     let after = &read_event_payload(&rt, "users_events")["after"];
     assert_eq!(after["email"].as_str(), Some("[REDACTED]"));
     assert_eq!(after["name"].as_str(), Some("Alice"));
@@ -165,9 +209,15 @@ fn redact_multiple_fields_all_removed() {
 #[test]
 fn redact_nested_dotted_path() {
     let rt = rt();
-    exec(&rt, "CREATE TABLE docs (id INT, body JSON) WITH EVENTS (INSERT) REDACT (body.user.email)");
+    exec(
+        &rt,
+        "CREATE TABLE docs (id INT, body JSON) WITH EVENTS (INSERT) REDACT (body.user.email)",
+    );
     setup_event_queue_group(&rt, "docs_events");
-    exec(&rt, r#"INSERT INTO docs (id, body) VALUES (1, {"user":{"email":"secret@example.com","name":"Bob"},"title":"hello"})"#);
+    exec(
+        &rt,
+        r#"INSERT INTO docs (id, body) VALUES (1, {"user":{"email":"secret@example.com","name":"Bob"},"title":"hello"})"#,
+    );
     let user = &read_event_payload(&rt, "docs_events")["after"]["body"]["user"];
     assert_eq!(user["email"].as_str(), Some("[REDACTED]"));
     assert_eq!(user["name"].as_str(), Some("Bob"));
@@ -176,9 +226,15 @@ fn redact_nested_dotted_path() {
 #[test]
 fn redact_wildcard_nested_path() {
     let rt = rt();
-    exec(&rt, "CREATE TABLE events_log (id INT, body JSON) WITH EVENTS (INSERT) REDACT (body.*.email)");
+    exec(
+        &rt,
+        "CREATE TABLE events_log (id INT, body JSON) WITH EVENTS (INSERT) REDACT (body.*.email)",
+    );
     setup_event_queue_group(&rt, "events_log_events");
-    exec(&rt, r#"INSERT INTO events_log (id, body) VALUES (1, {"sender":{"email":"a@x.com","name":"A"},"recipient":{"email":"b@x.com","name":"B"}})"#);
+    exec(
+        &rt,
+        r#"INSERT INTO events_log (id, body) VALUES (1, {"sender":{"email":"a@x.com","name":"A"},"recipient":{"email":"b@x.com","name":"B"}})"#,
+    );
     let body = &read_event_payload(&rt, "events_log_events")["after"]["body"];
     assert_eq!(body["sender"]["email"].as_str(), Some("[REDACTED]"));
     assert_eq!(body["recipient"]["email"].as_str(), Some("[REDACTED]"));
@@ -190,7 +246,10 @@ fn redact_applied_to_before_in_delete_event() {
     let rt = rt();
     exec(&rt, "CREATE TABLE profiles (id INT, email TEXT, role TEXT) WITH EVENTS (INSERT, DELETE) REDACT (email)");
     setup_event_queue_group(&rt, "profiles_events");
-    exec(&rt, "INSERT INTO profiles (id, email, role) VALUES (42, 'del@example.com', 'admin')");
+    exec(
+        &rt,
+        "INSERT INTO profiles (id, email, role) VALUES (42, 'del@example.com', 'admin')",
+    );
     read_event_payload(&rt, "profiles_events");
 
     exec(&rt, "DELETE FROM profiles WHERE id = 42");
@@ -214,7 +273,10 @@ fn tenant_insert_routes_to_tenant_scoped_queue() {
     let payload = read_event_payload(&rt, "acme__users_events");
     assert_eq!(payload["tenant"].as_str(), Some("acme"));
     assert_eq!(payload["op"].as_str(), Some("insert"));
-    assert!(rt.db().collection_contract("globex__users_events").is_none());
+    assert!(rt
+        .db()
+        .collection_contract("globex__users_events")
+        .is_none());
 }
 
 #[test]
@@ -222,17 +284,29 @@ fn cross_tenant_subscription_rejected_without_capability() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS");
     set_current_tenant("acme".to_string());
-    let err = exec_err(&rt, "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS");
+    let err = exec_err(
+        &rt,
+        "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS",
+    );
     clear_current_tenant();
-    assert!(err.contains("cross-tenant") || err.contains("cluster-admin"), "unexpected error: {err}");
+    assert!(
+        err.contains("cross-tenant") || err.contains("cluster-admin"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
 fn cross_tenant_subscription_allowed_for_cluster_admin() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS");
-    exec(&rt, "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS");
-    let contract = rt.db().collection_contract("users").expect("users contract");
+    exec(
+        &rt,
+        "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS",
+    );
+    let contract = rt
+        .db()
+        .collection_contract("users")
+        .expect("users contract");
     let sub = contract
         .subscriptions
         .iter()
@@ -246,19 +320,34 @@ fn cross_tenant_subscription_allowed_for_cluster_admin() {
 #[test]
 fn add_two_subscriptions_both_receive_insert_event() {
     let rt = rt();
-    exec(&rt, "CREATE TABLE orders (id INT, customer TEXT, amount INT)");
+    exec(
+        &rt,
+        "CREATE TABLE orders (id INT, customer TEXT, amount INT)",
+    );
     exec(&rt, "ALTER TABLE orders ADD SUBSCRIPTION s1 TO q1");
     exec(&rt, "ALTER TABLE orders ADD SUBSCRIPTION s2 TO q2");
 
-    let contract = rt.db().collection_contract("orders").expect("orders contract");
+    let contract = rt
+        .db()
+        .collection_contract("orders")
+        .expect("orders contract");
     assert_eq!(contract.subscriptions.len(), 2);
     for (name, q) in [("s1", "q1"), ("s2", "q2")] {
-        assert!(contract.subscriptions.iter().any(|s| s.name == name && s.target_queue == q));
-        assert!(is_fanout_queue(&rt, q), "{q} should be a fanout event queue");
+        assert!(contract
+            .subscriptions
+            .iter()
+            .any(|s| s.name == name && s.target_queue == q));
+        assert!(
+            is_fanout_queue(&rt, q),
+            "{q} should be a fanout event queue"
+        );
         setup_event_queue_group(&rt, q);
     }
 
-    exec(&rt, "INSERT INTO orders (id, customer, amount) VALUES (1, 'alice', 100)");
+    exec(
+        &rt,
+        "INSERT INTO orders (id, customer, amount) VALUES (1, 'alice', 100)",
+    );
     for q in ["q1", "q2"] {
         let ev = read_event_payload(&rt, q);
         assert_eq!(ev["op"], "insert");
@@ -270,14 +359,29 @@ fn add_two_subscriptions_both_receive_insert_event() {
 fn redact_applied_per_subscription_independently() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users2 (id INT, email TEXT, phone TEXT)");
-    exec(&rt, "ALTER TABLE users2 ADD SUBSCRIPTION masked TO q_masked REDACT (email)");
-    exec(&rt, "ALTER TABLE users2 ADD SUBSCRIPTION unredacted TO q_unredacted");
+    exec(
+        &rt,
+        "ALTER TABLE users2 ADD SUBSCRIPTION masked TO q_masked REDACT (email)",
+    );
+    exec(
+        &rt,
+        "ALTER TABLE users2 ADD SUBSCRIPTION unredacted TO q_unredacted",
+    );
     setup_event_queue_group(&rt, "q_masked");
     setup_event_queue_group(&rt, "q_unredacted");
-    exec(&rt, "INSERT INTO users2 (id, email, phone) VALUES (1, 'a@b.com', '555')");
+    exec(
+        &rt,
+        "INSERT INTO users2 (id, email, phone) VALUES (1, 'a@b.com', '555')",
+    );
 
-    assert_eq!(read_event_payload(&rt, "q_masked")["after"]["email"], "[REDACTED]");
-    assert_eq!(read_event_payload(&rt, "q_unredacted")["after"]["email"], "a@b.com");
+    assert_eq!(
+        read_event_payload(&rt, "q_masked")["after"]["email"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        read_event_payload(&rt, "q_unredacted")["after"]["email"],
+        "a@b.com"
+    );
 }
 
 #[test]
@@ -288,7 +392,10 @@ fn drop_subscription_stops_events_to_that_queue() {
     exec(&rt, "ALTER TABLE events3 ADD SUBSCRIPTION s2 TO e3_q2");
     exec(&rt, "ALTER TABLE events3 DROP SUBSCRIPTION s1");
 
-    let contract = rt.db().collection_contract("events3").expect("events3 contract");
+    let contract = rt
+        .db()
+        .collection_contract("events3")
+        .expect("events3 contract");
     assert_eq!(contract.subscriptions.len(), 1);
     assert_eq!(contract.subscriptions[0].name, "s2");
 
@@ -297,6 +404,12 @@ fn drop_subscription_stops_events_to_that_queue() {
     assert_eq!(read_event_payload(&rt, "e3_q2")["op"], "insert");
 
     setup_event_queue_group(&rt, "e3_q1");
-    let result = exec(&rt, "QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1");
-    assert!(result.result.records.is_empty(), "e3_q1 should be empty after s1 was dropped");
+    let result = exec(
+        &rt,
+        "QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1",
+    );
+    assert!(
+        result.result.records.is_empty(),
+        "e3_q1 should be empty after s1 was dropped"
+    );
 }

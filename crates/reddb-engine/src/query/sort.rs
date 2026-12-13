@@ -455,41 +455,73 @@ mod tests {
     #[test]
     fn test_sort_key_asc() {
         let key = SortKey::asc("age");
-        assert_eq!(key.compare(&Value::Integer(25), &Value::Integer(30)), Ordering::Less);
-        assert_eq!(key.compare(&Value::Integer(30), &Value::Integer(25)), Ordering::Greater);
-        assert_eq!(key.compare(&Value::Integer(25), &Value::Integer(25)), Ordering::Equal);
+        assert_eq!(
+            key.compare(&Value::Integer(25), &Value::Integer(30)),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare(&Value::Integer(30), &Value::Integer(25)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            key.compare(&Value::Integer(25), &Value::Integer(25)),
+            Ordering::Equal
+        );
     }
 
     #[test]
     fn test_sort_key_desc() {
         let key = SortKey::desc("age");
-        assert_eq!(key.compare(&Value::Integer(25), &Value::Integer(30)), Ordering::Greater);
-        assert_eq!(key.compare(&Value::Integer(30), &Value::Integer(25)), Ordering::Less);
+        assert_eq!(
+            key.compare(&Value::Integer(25), &Value::Integer(30)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            key.compare(&Value::Integer(30), &Value::Integer(25)),
+            Ordering::Less
+        );
     }
 
     #[test]
     fn test_sort_key_nulls_first() {
         let key = SortKey::asc("age").nulls_first();
-        assert_eq!(key.compare(&Value::Null, &Value::Integer(30)), Ordering::Less);
-        assert_eq!(key.compare(&Value::Integer(30), &Value::Null), Ordering::Greater);
+        assert_eq!(
+            key.compare(&Value::Null, &Value::Integer(30)),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare(&Value::Integer(30), &Value::Null),
+            Ordering::Greater
+        );
     }
 
     #[test]
     fn test_sort_key_nulls_last() {
         let key = SortKey::asc("age").nulls_last();
-        assert_eq!(key.compare(&Value::Null, &Value::Integer(30)), Ordering::Greater);
-        assert_eq!(key.compare(&Value::Integer(30), &Value::Null), Ordering::Less);
+        assert_eq!(
+            key.compare(&Value::Null, &Value::Integer(30)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            key.compare(&Value::Integer(30), &Value::Null),
+            Ordering::Less
+        );
     }
 
     #[test]
     fn test_order_by_single() {
         let mut rows = vec![("Charlie", 30), ("Alice", 25), ("Bob", 35)];
-        OrderBy::new().asc("age").sort_rows(&mut rows, |row, col| match col {
-            "name" => Value::text(row.0.to_string()),
-            "age" => Value::Integer(row.1),
-            _ => Value::Null,
-        });
-        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["Alice", "Charlie", "Bob"]);
+        OrderBy::new()
+            .asc("age")
+            .sort_rows(&mut rows, |row, col| match col {
+                "name" => Value::text(row.0.to_string()),
+                "age" => Value::Integer(row.1),
+                _ => Value::Null,
+            });
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["Alice", "Charlie", "Bob"]
+        );
     }
 
     #[test]
@@ -500,12 +532,15 @@ mod tests {
             ("Charlie", "Sales", 90000),
             ("Diana", "Engineering", 110000),
         ];
-        OrderBy::new().asc("department").desc("salary").sort_rows(&mut rows, |row, col| match col {
-            "name" => Value::text(row.0.to_string()),
-            "department" => Value::text(row.1.to_string()),
-            "salary" => Value::Integer(row.2),
-            _ => Value::Null,
-        });
+        OrderBy::new().asc("department").desc("salary").sort_rows(
+            &mut rows,
+            |row, col| match col {
+                "name" => Value::text(row.0.to_string()),
+                "department" => Value::text(row.1.to_string()),
+                "salary" => Value::Integer(row.2),
+                _ => Value::Null,
+            },
+        );
         assert_eq!(
             rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             ["Bob", "Diana", "Alice", "Charlie"]
@@ -515,7 +550,10 @@ mod tests {
     #[test]
     fn test_query_limits_apply() {
         let items: Vec<i32> = (0..10).collect();
-        assert_eq!(QueryLimits::none().limit(3).apply(items.clone()), vec![0, 1, 2]);
+        assert_eq!(
+            QueryLimits::none().limit(3).apply(items.clone()),
+            vec![0, 1, 2]
+        );
         assert_eq!(
             QueryLimits::none().offset(3).apply(items.clone()),
             vec![3, 4, 5, 6, 7, 8, 9]

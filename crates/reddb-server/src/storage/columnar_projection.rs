@@ -726,11 +726,20 @@ mod tests {
 
     fn schema() -> ProjectionSchema {
         ProjectionSchema::new(
-            [DataType::Timestamp, DataType::Integer, DataType::Float, DataType::Boolean, DataType::Text]
-                .into_iter()
-                .enumerate()
-                .map(|(i, data_type)| ProjectionColumn { column_id: i as u32, data_type })
-                .collect(),
+            [
+                DataType::Timestamp,
+                DataType::Integer,
+                DataType::Float,
+                DataType::Boolean,
+                DataType::Text,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, data_type)| ProjectionColumn {
+                column_id: i as u32,
+                data_type,
+            })
+            .collect(),
         )
     }
 
@@ -748,25 +757,64 @@ mod tests {
         let pairs = vec![
             (DataType::Nullable, Value::Null),
             (DataType::Integer, Value::Integer(i64::MIN + seed as i64)),
-            (DataType::UnsignedInteger, Value::UnsignedInteger(u64::MAX - seed as u64)),
-            (DataType::Float, Value::Float(f64::from_bits(0x4009_21fb_5444_2d18))),
+            (
+                DataType::UnsignedInteger,
+                Value::UnsignedInteger(u64::MAX - seed as u64),
+            ),
+            (
+                DataType::Float,
+                Value::Float(f64::from_bits(0x4009_21fb_5444_2d18)),
+            ),
             (DataType::Text, Value::Text(format!("text-{seed}").into())),
             (DataType::Blob, Value::Blob(vec![0, seed, 255])),
             (DataType::Boolean, Value::Boolean(seed % 2 == 0)),
-            (DataType::Timestamp, Value::Timestamp(-1_700_000_000 + seed as i64)),
+            (
+                DataType::Timestamp,
+                Value::Timestamp(-1_700_000_000 + seed as i64),
+            ),
             (DataType::Duration, Value::Duration(-42 + seed as i64)),
-            (DataType::IpAddr, Value::IpAddr(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, seed as u16)))),
+            (
+                DataType::IpAddr,
+                Value::IpAddr(IpAddr::V6(Ipv6Addr::new(
+                    0x2606,
+                    0x4700,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    seed as u16,
+                ))),
+            ),
             (DataType::MacAddr, Value::MacAddr([0, 1, 2, 3, 4, seed])),
-            (DataType::Vector, Value::Vector(vec![1.25, -2.5, seed as f32])),
-            (DataType::Json, Value::Json(format!(r#"{{"seed":{seed}}}"#).into_bytes())),
+            (
+                DataType::Vector,
+                Value::Vector(vec![1.25, -2.5, seed as f32]),
+            ),
+            (
+                DataType::Json,
+                Value::Json(format!(r#"{{"seed":{seed}}}"#).into_bytes()),
+            ),
             (DataType::Uuid, Value::Uuid([seed; 16])),
             (DataType::NodeRef, Value::NodeRef(format!("node-{seed}"))),
             (DataType::EdgeRef, Value::EdgeRef(format!("edge-{seed}"))),
-            (DataType::VectorRef, Value::VectorRef(format!("vectors-{seed}").into(), 99)),
-            (DataType::RowRef, Value::RowRef(format!("table-{seed}").into(), 100)),
+            (
+                DataType::VectorRef,
+                Value::VectorRef(format!("vectors-{seed}").into(), 99),
+            ),
+            (
+                DataType::RowRef,
+                Value::RowRef(format!("table-{seed}").into(), 100),
+            ),
             (DataType::Color, Value::Color([seed, 2, 3])),
-            (DataType::Email, Value::Email(format!("u{seed}@example.com"))),
-            (DataType::Url, Value::Url(format!("https://example.com/{seed}"))),
+            (
+                DataType::Email,
+                Value::Email(format!("u{seed}@example.com")),
+            ),
+            (
+                DataType::Url,
+                Value::Url(format!("https://example.com/{seed}")),
+            ),
             (DataType::Phone, Value::Phone(55_119_000_0000 + seed as u64)),
             (DataType::Semver, Value::Semver(1_002_003 + seed as u32)),
             (DataType::Cidr, Value::Cidr(0x0a00_0000 + seed as u32, 24)),
@@ -774,35 +822,87 @@ mod tests {
             (DataType::Time, Value::Time(86_399_000 - seed as u32)),
             (DataType::Decimal, Value::Decimal(-123_456 + seed as i64)),
             (DataType::Enum, Value::EnumValue(seed)),
-            (DataType::Array, Value::Array(vec![Value::Integer(seed as i64), Value::Text("nested".into())])),
-            (DataType::TimestampMs, Value::TimestampMs(1_700_000_000_000 + seed as i64)),
-            (DataType::Ipv4, Value::Ipv4(u32::from(Ipv4Addr::new(192, 0, 2, seed)))),
+            (
+                DataType::Array,
+                Value::Array(vec![
+                    Value::Integer(seed as i64),
+                    Value::Text("nested".into()),
+                ]),
+            ),
+            (
+                DataType::TimestampMs,
+                Value::TimestampMs(1_700_000_000_000 + seed as i64),
+            ),
+            (
+                DataType::Ipv4,
+                Value::Ipv4(u32::from(Ipv4Addr::new(192, 0, 2, seed))),
+            ),
             (DataType::Ipv6, Value::Ipv6(Ipv6Addr::LOCALHOST.octets())),
-            (DataType::Subnet, Value::Subnet(0xc000_0200 + seed as u32, 0xffff_ff00)),
+            (
+                DataType::Subnet,
+                Value::Subnet(0xc000_0200 + seed as u32, 0xffff_ff00),
+            ),
             (DataType::Port, Value::Port(8000 + seed as u16)),
-            (DataType::Latitude, Value::Latitude(-23_550_000 + seed as i32)),
-            (DataType::Longitude, Value::Longitude(-46_633_000 + seed as i32)),
-            (DataType::GeoPoint, Value::GeoPoint(-23_550_000, -46_633_000 + seed as i32)),
+            (
+                DataType::Latitude,
+                Value::Latitude(-23_550_000 + seed as i32),
+            ),
+            (
+                DataType::Longitude,
+                Value::Longitude(-46_633_000 + seed as i32),
+            ),
+            (
+                DataType::GeoPoint,
+                Value::GeoPoint(-23_550_000, -46_633_000 + seed as i32),
+            ),
             (DataType::Country2, Value::Country2(*b"BR")),
             (DataType::Country3, Value::Country3(*b"BRA")),
             (DataType::Lang2, Value::Lang2(*b"pt")),
             (DataType::Lang5, Value::Lang5(*b"pt-BR")),
             (DataType::Currency, Value::Currency(*b"BRL")),
-            (DataType::AssetCode, Value::AssetCode(format!("ASSET{seed}"))),
-            (DataType::Money, Value::money("BRL", -1_234_567 + seed as i64, 2)),
+            (
+                DataType::AssetCode,
+                Value::AssetCode(format!("ASSET{seed}")),
+            ),
+            (
+                DataType::Money,
+                Value::money("BRL", -1_234_567 + seed as i64, 2),
+            ),
             (DataType::ColorAlpha, Value::ColorAlpha([seed, 2, 3, 4])),
             (DataType::BigInt, Value::BigInt(i64::MAX - seed as i64)),
-            (DataType::KeyRef, Value::key_ref(format!("kv-{seed}"), format!("key-{seed}"))),
-            (DataType::DocRef, Value::DocRef(format!("docs-{seed}").into(), 321)),
+            (
+                DataType::KeyRef,
+                Value::key_ref(format!("kv-{seed}"), format!("key-{seed}")),
+            ),
+            (
+                DataType::DocRef,
+                Value::DocRef(format!("docs-{seed}").into(), 321),
+            ),
             (DataType::TableRef, Value::TableRef(format!("table-{seed}"))),
             (DataType::PageRef, Value::PageRef(42 + seed as u32)),
             (DataType::Secret, Value::Secret(vec![seed, 7, 8, 9])),
-            (DataType::Password, Value::Password(format!("argon2id-hash-{seed}"))),
-            (DataType::TextZstd, Value::Text(format!("toast-text-{seed}").into())),
+            (
+                DataType::Password,
+                Value::Password(format!("argon2id-hash-{seed}")),
+            ),
+            (
+                DataType::TextZstd,
+                Value::Text(format!("toast-text-{seed}").into()),
+            ),
             (DataType::BlobZstd, Value::Blob(vec![9, 8, 7, seed])),
         ];
-        let cols = pairs.iter().enumerate().map(|(i, (dt, _))| ProjectionColumn { column_id: i as u32, data_type: *dt }).collect();
-        (ProjectionSchema::new(cols), pairs.into_iter().map(|(_, v)| v).collect())
+        let cols = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (dt, _))| ProjectionColumn {
+                column_id: i as u32,
+                data_type: *dt,
+            })
+            .collect();
+        (
+            ProjectionSchema::new(cols),
+            pairs.into_iter().map(|(_, v)| v).collect(),
+        )
     }
 
     fn filled(n: i64) -> AppendOnlyCollection {
@@ -816,7 +916,9 @@ mod tests {
     fn emit(n: i64, upto: u64) -> (AppendOnlyCollection, ColumnarProjection, EmitOutcome) {
         let c = filled(n);
         let mut p = ColumnarProjection::new(schema(), KEY);
-        let out = p.emit_at_checkpoint(&c, upto, TranscodeBudget::default()).expect("emit");
+        let out = p
+            .emit_at_checkpoint(&c, upto, TranscodeBudget::default())
+            .expect("emit");
         (c, p, out)
     }
 
@@ -824,7 +926,13 @@ mod tests {
     fn write_path_equivalence_freshness_and_as_of() {
         let c0 = filled(10);
         let p0 = ColumnarProjection::new(schema(), KEY);
-        assert_eq!((p0.manifest().segments().len(), p0.manifest().last_materialized_lsn()), (0, 0));
+        assert_eq!(
+            (
+                p0.manifest().segments().len(),
+                p0.manifest().last_materialized_lsn()
+            ),
+            (0, 0)
+        );
         assert_eq!(c0.row_scan(c0.latest_lsn()).len(), 10);
 
         let (c1, p1, out) = emit(500, 300);
@@ -851,7 +959,16 @@ mod tests {
 
         let c4 = filled(300);
         let mut p4 = ColumnarProjection::new(schema(), KEY);
-        p4.emit_at_checkpoint(&c4, 300, TranscodeBudget { max_rows: u64::MAX, segment_rows: 100, size_floor_rows: 1 }).unwrap();
+        p4.emit_at_checkpoint(
+            &c4,
+            300,
+            TranscodeBudget {
+                max_rows: u64::MAX,
+                segment_rows: 100,
+                size_floor_rows: 1,
+            },
+        )
+        .unwrap();
         p4.segments.remove(0);
         p4.manifest.segments.remove(0);
         assert_eq!(p4.analytical_scan(&c4, 250).unwrap(), c4.row_scan(250));
@@ -865,7 +982,9 @@ mod tests {
         c.append(1, first).unwrap();
         c.append(2, second).unwrap();
         let mut p = ColumnarProjection::new(schema, KEY);
-        let out = p.emit_at_checkpoint(&c, 2, TranscodeBudget::default()).unwrap();
+        let out = p
+            .emit_at_checkpoint(&c, 2, TranscodeBudget::default())
+            .unwrap();
         assert_eq!((out.rows_materialized, out.rows_deferred), (2, 0));
         assert_eq!(p.analytical_scan(&c, 2).unwrap(), c.row_scan(2));
     }
@@ -875,30 +994,49 @@ mod tests {
         let (_c, p, _) = emit(50, 50);
         let m = p.manifest();
         assert!(m.all_derived() && m.durable_entries().count() == 0);
-        assert!(m.segments().iter().all(|e| e.derived && e.sealed_crc32 != 0));
+        assert!(m
+            .segments()
+            .iter()
+            .all(|e| e.derived && e.sealed_crc32 != 0));
         let wrong = ColumnarProjection::new(schema(), [9u8; 32]);
-        assert!(matches!(wrong.verify_and_decode_segment(&p.segments[0], &mut Vec::new()), Err(ProjectionError::Envelope(_))));
+        assert!(matches!(
+            wrong.verify_and_decode_segment(&p.segments[0], &mut Vec::new()),
+            Err(ProjectionError::Envelope(_))
+        ));
 
         let mut tampered = p.segments[0].clone();
         tampered.sealed[0] ^= 0xFF;
-        assert_eq!(p.verify_and_decode_segment(&tampered, &mut Vec::new()).unwrap_err(), ProjectionError::CorruptSegment("sealed checksum mismatch"));
+        assert_eq!(
+            p.verify_and_decode_segment(&tampered, &mut Vec::new())
+                .unwrap_err(),
+            ProjectionError::CorruptSegment("sealed checksum mismatch")
+        );
 
         let (c, mut p, _) = emit(300, 300);
         let before = p.analytical_scan(&c, 300).unwrap();
         p.drop_projection();
         assert!(p.manifest().segments().is_empty());
         assert_eq!(p.analytical_scan(&c, 300).unwrap(), c.row_scan(300));
-        p.emit_at_checkpoint(&c, 300, TranscodeBudget::default()).unwrap();
+        p.emit_at_checkpoint(&c, 300, TranscodeBudget::default())
+            .unwrap();
         assert_eq!(p.analytical_scan(&c, 300).unwrap(), before);
 
         p.segments.clear();
-        assert_eq!(p.repairing_analytical_scan(&c, 300, TranscodeBudget::default()).unwrap(), c.row_scan(300));
+        assert_eq!(
+            p.repairing_analytical_scan(&c, 300, TranscodeBudget::default())
+                .unwrap(),
+            c.row_scan(300)
+        );
         assert!(!p.manifest().segments().is_empty() && !p.segments.is_empty());
 
         let (c2, mut p2, _) = emit(20, 20);
         let orig_id = p2.manifest().segments()[0].segment_id;
         p2.segments[0].sealed[0] ^= 0xFF;
-        assert_eq!(p2.repairing_analytical_scan(&c2, 20, TranscodeBudget::default()).unwrap(), c2.row_scan(20));
+        assert_eq!(
+            p2.repairing_analytical_scan(&c2, 20, TranscodeBudget::default())
+                .unwrap(),
+            c2.row_scan(20)
+        );
         assert_ne!(p2.manifest().segments()[0].segment_id, orig_id);
     }
 
@@ -906,9 +1044,15 @@ mod tests {
     fn budget_deferral_size_floor_and_input_validation() {
         let c = filled(1000);
         let mut p = ColumnarProjection::new(schema(), KEY);
-        let budget = TranscodeBudget { max_rows: 400, segment_rows: 128, size_floor_rows: 1 };
+        let budget = TranscodeBudget {
+            max_rows: 400,
+            segment_rows: 128,
+            size_floor_rows: 1,
+        };
         let first = p.emit_at_checkpoint(&c, 1000, budget).unwrap();
-        assert!(first.budget_exhausted && first.rows_materialized == 400 && first.rows_deferred == 600);
+        assert!(
+            first.budget_exhausted && first.rows_materialized == 400 && first.rows_deferred == 600
+        );
         assert_eq!(p.manifest().last_materialized_lsn(), 400);
         assert_eq!(p.analytical_scan(&c, 1000).unwrap(), c.row_scan(1000));
         let mut rounds = 1;
@@ -925,16 +1069,42 @@ mod tests {
 
         let tiny = filled(3);
         let mut pt = ColumnarProjection::new(schema(), KEY);
-        let out = pt.emit_at_checkpoint(&tiny, 3, TranscodeBudget { max_rows: u64::MAX, segment_rows: 128, size_floor_rows: 10 }).unwrap();
-        assert!(out.floor_skipped && out.segments_emitted == 0 && pt.manifest().last_materialized_lsn() == 0);
+        let out = pt
+            .emit_at_checkpoint(
+                &tiny,
+                3,
+                TranscodeBudget {
+                    max_rows: u64::MAX,
+                    segment_rows: 128,
+                    size_floor_rows: 10,
+                },
+            )
+            .unwrap();
+        assert!(
+            out.floor_skipped
+                && out.segments_emitted == 0
+                && pt.manifest().last_materialized_lsn() == 0
+        );
         assert_eq!(pt.analytical_scan(&tiny, 3).unwrap(), tiny.row_scan(3));
 
         let mut c = AppendOnlyCollection::new(schema());
         c.append(5, row(1)).unwrap();
-        assert!(matches!(c.append(5, row(2)), Err(ProjectionError::NonMonotonicLsn { .. })));
-        assert!(matches!(c.append(6, vec![Value::Integer(1)]), Err(ProjectionError::RowWidth { .. })));
+        assert!(matches!(
+            c.append(5, row(2)),
+            Err(ProjectionError::NonMonotonicLsn { .. })
+        ));
+        assert!(matches!(
+            c.append(6, vec![Value::Integer(1)]),
+            Err(ProjectionError::RowWidth { .. })
+        ));
 
-        let mut typed = AppendOnlyCollection::new(ProjectionSchema::new(vec![ProjectionColumn { column_id: 0, data_type: DataType::Integer }]));
-        assert!(matches!(typed.append(1, vec![Value::Text("x".into())]), Err(ProjectionError::TypeMismatch { .. })));
+        let mut typed = AppendOnlyCollection::new(ProjectionSchema::new(vec![ProjectionColumn {
+            column_id: 0,
+            data_type: DataType::Integer,
+        }]));
+        assert!(matches!(
+            typed.append(1, vec![Value::Text("x".into())]),
+            Err(ProjectionError::TypeMismatch { .. })
+        ));
     }
 }

@@ -29,7 +29,12 @@ impl PageStore for PublishingPages {
         // root at the final hop so the retry must descend through that root.
         if self.reads.fetch_add(1, AtomicOrdering::Relaxed) == 32 {
             if let Some((tree, root)) = self.publication.lock().expect("publication").take() {
-                *tree.upgrade().expect("live tree").root_page_id.write().expect("root") = root;
+                *tree
+                    .upgrade()
+                    .expect("live tree")
+                    .root_page_id
+                    .write()
+                    .expect("root") = root;
             }
         }
         let page = self.pages.lock().expect("pages")[&id].clone();
@@ -77,7 +82,9 @@ fn xorshift32(state: &mut u32) -> u32 {
 
 fn noise(length: usize) -> Vec<u8> {
     let mut state = 0x1234_5678_u32;
-    (0..length).map(|_| xorshift32(&mut state).to_le_bytes()[0]).collect()
+    (0..length)
+        .map(|_| xorshift32(&mut state).to_le_bytes()[0])
+        .collect()
 }
 
 fn entries(tree: &BTree<PublishingPages>) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -101,7 +108,10 @@ fn contents(tree: &BTree<PublishingPages>) -> Vec<Vec<u8>> {
 }
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
 }
 
 #[test]
@@ -155,7 +165,10 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
             .values()
             .filter(|page| page.page_type().expect("page type") == PageType::BTreeLeaf)
             .count();
-        assert!(leaf_count > 33, "target must be beyond the right-link hop cap");
+        assert!(
+            leaf_count > 33,
+            "target must be beyond the right-link hop cap"
+        );
 
         let arm_retry = || {
             *tree.root_page_id.write().expect("root") = first_leaf;
@@ -169,13 +182,23 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
         assert!(pages.publication.lock().expect("publication").is_none());
         assert_eq!(tree.root_page_id(), current_root);
         assert!(
-            matches!(result, Err(BTreeError::ReadLimitExceeded { limit_bytes: 512, .. })),
+            matches!(
+                result,
+                Err(BTreeError::ReadLimitExceeded {
+                    limit_bytes: 512,
+                    ..
+                })
+            ),
             "root retry must reject a 32 KiB value under a 512-byte allowance"
         );
         assert_eq!(pages.overflow_reads.load(AtomicOrdering::Relaxed), 0);
 
         arm_retry();
-        assert_eq!(tree.get_with_budget(&target, 64 * 1024).expect("admitted retry"), Some(payload));
+        assert_eq!(
+            tree.get_with_budget(&target, 64 * 1024)
+                .expect("admitted retry"),
+            Some(payload)
+        );
         assert!(pages.publication.lock().expect("publication").is_none());
     }
 }
@@ -183,18 +206,27 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
 #[test]
 fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
     let (pages, tree) = new_tree();
-    let entries: Vec<_> = (0..8000_u64).map(|k| (k.to_be_bytes().to_vec(), Vec::new())).collect();
+    let entries: Vec<_> = (0..8000_u64)
+        .map(|k| (k.to_be_bytes().to_vec(), Vec::new()))
+        .collect();
     tree.bulk_insert_sorted(&entries).expect("seed postings");
     let doomed: Vec<&[u8]> = entries[..4000].iter().map(|e| e.0.as_slice()).collect();
     let before = pages.writes();
-    assert!(tree.delete_sorted_postings(&doomed).expect("remove postings"));
+    assert!(tree
+        .delete_sorted_postings(&doomed)
+        .expect("remove postings"));
     let writes = pages.writes() - before;
     assert!(writes < 1000, "{writes} page writes for 4000 postings");
     assert_eq!(ordered_keys(&tree), (4000..8000).collect::<Vec<_>>());
-    assert_eq!(tree.get(&4000_u64.to_be_bytes()).expect("point lookup"), Some(Vec::new()));
+    assert_eq!(
+        tree.get(&4000_u64.to_be_bytes()).expect("point lookup"),
+        Some(Vec::new())
+    );
 
     let (repeated, next) = (entries[4000].0.as_slice(), entries[4001].0.as_slice());
-    assert!(!tree.delete_sorted_postings(&[repeated, repeated, next]).expect("missing posting"));
+    assert!(!tree
+        .delete_sorted_postings(&[repeated, repeated, next])
+        .expect("missing posting"));
     let rest: Vec<&[u8]> = entries[4001..].iter().map(|e| e.0.as_slice()).collect();
     assert!(tree.delete_sorted_postings(&rest).expect("drain tree"));
     assert!(tree.is_empty());
@@ -221,8 +253,15 @@ fn deleting_rows_in_key_order_does_not_rewrite_a_neighbour_for_each_row() {
         // used to top its leaf up from the next one a row at a time, and
         // rewrote both leaves and their parent for three rows in four.
         let writes = pages.writes() - before;
-        assert!(writes < 3000, "{writes} page writes for 2000 deletes (descending={descending})");
-        let kept: Vec<u64> = if descending { (0..2000).collect() } else { (2000..4000).collect() };
+        assert!(
+            writes < 3000,
+            "{writes} page writes for 2000 deletes (descending={descending})"
+        );
+        let kept: Vec<u64> = if descending {
+            (0..2000).collect()
+        } else {
+            (2000..4000).collect()
+        };
         assert_eq!(ordered_keys(&tree), kept);
     }
 }
@@ -251,7 +290,10 @@ fn deletes_in_any_order_leave_exactly_the_other_rows() {
                 "key {key}"
             );
         }
-        assert_eq!(ordered_keys(&tree), model.keys().copied().collect::<Vec<_>>());
+        assert_eq!(
+            ordered_keys(&tree),
+            model.keys().copied().collect::<Vec<_>>()
+        );
         for (key, row) in &model {
             assert_eq!(
                 tree.get(&key.to_be_bytes()).expect("get").as_deref(),
@@ -275,7 +317,10 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
     let mut state = 0x2545_f491_u32;
     let key = |n: u32| u64::from(n % 30_000).to_be_bytes().to_vec();
     for _ in 0..3_000 {
-        let (k, v) = (key(xorshift32(&mut state)), vec![(xorshift32(&mut state) % 251) as u8; 150]);
+        let (k, v) = (
+            key(xorshift32(&mut state)),
+            vec![(xorshift32(&mut state) % 251) as u8; 150],
+        );
         if let std::collections::btree_map::Entry::Vacant(entry) = model.entry(k) {
             tree.insert(entry.key(), &v).expect("seed");
             entry.insert(v);
@@ -286,7 +331,11 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
         asked.sort();
         let mut probe = tree.sorted_probe();
         for k in &asked {
-            assert_eq!(probe.get(k, usize::MAX).expect("probe"), model.get(k).cloned(), "round {round}");
+            assert_eq!(
+                probe.get(k, usize::MAX).expect("probe"),
+                model.get(k).cloned(),
+                "round {round}"
+            );
         }
         // Keys out of order are answered too, from the root.
         for k in asked.iter().rev().step_by(7) {
@@ -308,7 +357,10 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
         // Existing keys keep their length; new ones join the batch.
         let mut mixed = BTreeMap::new();
         for _ in 0..700 {
-            mixed.insert(key(xorshift32(&mut state)), vec![(xorshift32(&mut state) % 251) as u8; 150]);
+            mixed.insert(
+                key(xorshift32(&mut state)),
+                vec![(xorshift32(&mut state) % 251) as u8; 150],
+            );
         }
         let mixed: Vec<_> = mixed.into_iter().collect();
         tree.upsert_batch_sorted(&mixed).expect("batch upsert");
@@ -334,24 +386,41 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     let before = pages.reads();
     let mut probe = tree.sorted_probe();
     for key in 0..8_000_u64 {
-        assert_eq!(probe.contains(&key.to_be_bytes()).expect("probe"), key % 2 == 0);
+        assert_eq!(
+            probe.contains(&key.to_be_bytes()).expect("probe"),
+            key % 2 == 0
+        );
     }
     drop(probe);
     let reads = pages.reads() - before;
-    assert!(reads < 8 * leaves, "{reads} page reads to ask about 8000 keys");
+    assert!(
+        reads < 8 * leaves,
+        "{reads} page reads to ask about 8000 keys"
+    );
 
-    let odd: Vec<_> = (1..8_000_u64).step_by(2).map(|k| (k.to_be_bytes().to_vec(), row.clone())).collect();
+    let odd: Vec<_> = (1..8_000_u64)
+        .step_by(2)
+        .map(|k| (k.to_be_bytes().to_vec(), row.clone()))
+        .collect();
     let before = pages.writes();
     tree.insert_sorted(&odd).expect("sorted insert");
     let writes = pages.writes() - before;
     // Every leaf fills and splits once on the way to twice the rows.
-    assert!(writes < 12 * leaves, "{writes} page writes for 4000 inserts");
+    assert!(
+        writes < 12 * leaves,
+        "{writes} page writes for 4000 inserts"
+    );
 
-    let grown: Vec<_> = (8_000..12_000_u64).map(|k| (k.to_be_bytes().to_vec(), row.clone())).collect();
+    let grown: Vec<_> = (8_000..12_000_u64)
+        .map(|k| (k.to_be_bytes().to_vec(), row.clone()))
+        .collect();
     let before = pages.writes();
     tree.upsert_batch_sorted(&grown).expect("batch upsert");
     let writes = pages.writes() - before;
-    assert!(writes < 12 * leaves, "{writes} page writes for 4000 appended rows");
+    assert!(
+        writes < 12 * leaves,
+        "{writes} page writes for 4000 appended rows"
+    );
 
     assert_eq!(ordered_keys(&tree), (0..12_000).collect::<Vec<u64>>());
 }
@@ -396,7 +465,10 @@ fn assert_interior_pages_fit(pages: &PublishingPages) {
         }
         let (keys, _) = read_interior_keys_children(page).expect("interior decodes");
         let used: usize = keys.iter().map(|key| 2 + 2 + key.len() + 4).sum();
-        assert!(INTERIOR_DATA_OFFSET + used <= PAGE_SIZE, "interior page overfull");
+        assert!(
+            INTERIOR_DATA_OFFSET + used <= PAGE_SIZE,
+            "interior page overfull"
+        );
     }
 }
 
@@ -460,7 +532,8 @@ fn random_deletes_keep_interior_pages_within_a_page() {
         }
         for key in &keys.split_off(keys.len() / 5) {
             assert!(
-                tree.delete(key).unwrap_or_else(|err| panic!("seed {seed}: {err}")),
+                tree.delete(key)
+                    .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
                 "seed {seed}: key exists"
             );
         }
@@ -550,8 +623,13 @@ fn build_shape(pages: &PublishingPages, shape: &Shape, leaves: &mut Vec<u32>) ->
             id
         }
         Shape::Interior(keys, children) => {
-            let ids: Vec<u32> = children.iter().map(|c| build_shape(pages, c, leaves)).collect();
-            let page = pages.allocate_page(PageType::BTreeInterior).expect("interior");
+            let ids: Vec<u32> = children
+                .iter()
+                .map(|c| build_shape(pages, c, leaves))
+                .collect();
+            let page = pages
+                .allocate_page(PageType::BTreeInterior)
+                .expect("interior");
             let id = page.page_id();
             save_interior(pages, id, page, keys, &ids);
             id
@@ -579,7 +657,10 @@ fn tree_under_full_root(
     }
     let tree = BTree::with_root(Arc::clone(&pages), root);
     let all = contents(&tree);
-    assert!(all.windows(2).all(|pair| pair[0] < pair[1]), "fixture is ordered");
+    assert!(
+        all.windows(2).all(|pair| pair[0] < pair[1]),
+        "fixture is ordered"
+    );
     (pages, tree, all)
 }
 
@@ -596,13 +677,20 @@ fn delete_and_verify(
     mut all: Vec<Vec<u8>>,
     key: &[u8],
 ) {
-    assert!(tree.delete(key).unwrap_or_else(|err| panic!("delete: {err}")), "key exists");
+    assert!(
+        tree.delete(key)
+            .unwrap_or_else(|err| panic!("delete: {err}")),
+        "key exists"
+    );
     all.retain(|other| other.as_slice() != key);
     assert_interior_pages_fit(pages);
     assert_tree_shape(pages, tree);
     assert_eq!(contents(tree), all);
     for other in &all {
-        assert!(tree.get(other).expect("get").is_some(), "every remaining key is reachable");
+        assert!(
+            tree.get(other).expect("get").is_some(),
+            "every remaining key is reachable"
+        );
     }
 }
 
@@ -610,7 +698,9 @@ fn long_keys(group: u32, count: u8) -> Vec<Vec<u8>> {
     (1..=count).map(|tag| sized_key(group, tag, 1000)).collect()
 }
 
-fn leaf_case(extra: impl Fn(u32) -> u8) -> (Arc<PublishingPages>, BTree<PublishingPages>, Vec<Vec<u8>>) {
+fn leaf_case(
+    extra: impl Fn(u32) -> u8,
+) -> (Arc<PublishingPages>, BTree<PublishingPages>, Vec<Vec<u8>>) {
     tree_under_full_root(|group| {
         let mut keys = vec![root_separator(group)];
         let count = extra(group);
@@ -639,7 +729,11 @@ fn leaf_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
     let target = 75;
     let (pages, tree, all) = leaf_case(|g| if g == target - 1 { 10 } else { 0 });
     delete_and_verify(&pages, &tree, all, &root_separator(target));
-    assert_eq!(root_keys(&pages, &tree).len(), FULL_ROOT_SEPARATORS as usize - 1, "merged into the left leaf");
+    assert_eq!(
+        root_keys(&pages, &tree).len(),
+        FULL_ROOT_SEPARATORS as usize - 1,
+        "merged into the left leaf"
+    );
 }
 
 #[test]
@@ -648,7 +742,11 @@ fn leaf_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
     // make a 1000-byte key the separator.
     let (pages, tree, all) = leaf_case(|g| if g == 1 { 10 } else { 0 });
     delete_and_verify(&pages, &tree, all, &root_separator(0));
-    assert_eq!(root_keys(&pages, &tree).len(), FULL_ROOT_SEPARATORS as usize - 1, "merged the right leaf");
+    assert_eq!(
+        root_keys(&pages, &tree).len(),
+        FULL_ROOT_SEPARATORS as usize - 1,
+        "merged the right leaf"
+    );
 }
 
 #[test]
@@ -682,14 +780,22 @@ fn interior_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
     let (pages, tree, all) =
         interior_case(|g| (g == target - 1).then(|| interior_of(g, 1..=6, 1000)));
     delete_and_verify(&pages, &tree, all, &sized_key(target, 1, 100));
-    assert_eq!(root_keys(&pages, &tree).len(), FULL_ROOT_SEPARATORS as usize - 1, "merged into the left interior page");
+    assert_eq!(
+        root_keys(&pages, &tree).len(),
+        FULL_ROOT_SEPARATORS as usize - 1,
+        "merged into the left interior page"
+    );
 }
 
 #[test]
 fn interior_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
     let (pages, tree, all) = interior_case(|g| (g == 1).then(|| interior_of(g, 1..=6, 1000)));
     delete_and_verify(&pages, &tree, all, &sized_key(0, 1, 100));
-    assert_eq!(root_keys(&pages, &tree).len(), FULL_ROOT_SEPARATORS as usize - 1, "merged the right interior page");
+    assert_eq!(
+        root_keys(&pages, &tree).len(),
+        FULL_ROOT_SEPARATORS as usize - 1,
+        "merged the right interior page"
+    );
 }
 
 #[test]
@@ -725,7 +831,9 @@ fn keyless_target_tree(
     target: u32,
     target_leaf: Vec<Vec<u8>>,
 ) -> (Arc<PublishingPages>, BTree<PublishingPages>, Vec<Vec<u8>>) {
-    interior_case(|g| (g == target).then(|| Shape::Interior(Vec::new(), vec![leaf_of(target_leaf.clone())])))
+    interior_case(|g| {
+        (g == target).then(|| Shape::Interior(Vec::new(), vec![leaf_of(target_leaf.clone())]))
+    })
 }
 
 #[test]
@@ -735,7 +843,11 @@ fn leaf_emptied_under_a_keyless_interior_from_an_older_build_is_removed() {
     // the page and its separator from the root, and leave a valid tree.
     let target = 75;
     let (pages, tree, all) = keyless_target_tree(target, vec![root_separator(target)]);
-    assert_eq!(shape_defects(&pages, &tree, true), (0, 1), "fixture has the keyless page");
+    assert_eq!(
+        shape_defects(&pages, &tree, true),
+        (0, 1),
+        "fixture has the keyless page"
+    );
     delete_and_verify(&pages, &tree, all, &root_separator(target));
     assert_eq!(
         root_keys(&pages, &tree).len(),
@@ -750,8 +862,16 @@ fn empty_leaf_from_an_older_build_does_not_end_scans_or_fail_sorted_inserts() {
     // cursor must step over it, and a sorted insert beside it must succeed.
     let target = 75;
     let (pages, tree, mut all) = keyless_target_tree(target, Vec::new());
-    assert_eq!(shape_defects(&pages, &tree, true), (1, 1), "fixture has the empty leaf");
-    assert_eq!(all.len(), 2 * FULL_ROOT_SEPARATORS as usize, "scan crosses the empty leaf");
+    assert_eq!(
+        shape_defects(&pages, &tree, true),
+        (1, 1),
+        "fixture has the empty leaf"
+    );
+    assert_eq!(
+        all.len(),
+        2 * FULL_ROOT_SEPARATORS as usize,
+        "scan crosses the empty leaf"
+    );
 
     let mut frozen = tree.cursor_first_frozen().expect("frozen cursor");
     let mut frozen_keys = Vec::new();
@@ -833,8 +953,16 @@ fn shape_defects(
                     assert!(w[0] < w[1], "separators ascending");
                 }
                 for (i, child) in children.iter().enumerate() {
-                    let clo = if i == 0 { lo } else { Some(keys[i - 1].as_slice()) };
-                    let chi = if i == keys.len() { hi } else { Some(keys[i].as_slice()) };
+                    let clo = if i == 0 {
+                        lo
+                    } else {
+                        Some(keys[i - 1].as_slice())
+                    };
+                    let chi = if i == keys.len() {
+                        hi
+                    } else {
+                        Some(keys[i].as_slice())
+                    };
                     if let (Some(a), Some(b)) = (lo, clo) {
                         assert!(b >= a, "separator below ancestor bound");
                     }
@@ -861,7 +989,11 @@ fn shape_defects(
             "leaf chain next pointer"
         );
         if check_prev && i > 0 {
-            assert_eq!(read_prev_leaf(&page), state.leaves[i - 1], "leaf chain prev pointer");
+            assert_eq!(
+                read_prev_leaf(&page),
+                state.leaves[i - 1],
+                "leaf chain prev pointer"
+            );
         }
     }
     (state.empty, state.keyless)
@@ -955,7 +1087,11 @@ fn assert_fuzz_invariants(
     assert_interior_pages_fit(pages);
     let (empty, keyless) = shape_defects(pages, tree, check_prev);
     if require_clean {
-        assert_eq!((empty, keyless), (0, 0), "seed {seed} op {op}: empty leaves, keyless interiors");
+        assert_eq!(
+            (empty, keyless),
+            (0, 0),
+            "seed {seed} op {op}: empty leaves, keyless interiors"
+        );
     }
     let reach = reachable_tree_pages(pages, tree);
     let leaked = pages
@@ -963,13 +1099,25 @@ fn assert_fuzz_invariants(
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, p)| matches!(p.page_type().unwrap(), PageType::BTreeLeaf | PageType::BTreeInterior))
+        .filter(|(_, p)| {
+            matches!(
+                p.page_type().unwrap(),
+                PageType::BTreeLeaf | PageType::BTreeInterior
+            )
+        })
         .filter(|(id, _)| !reach.contains(id))
         .count();
     assert_eq!(leaked, 0, "seed {seed} op {op}: leaked pages");
     let scanned = contents(tree);
-    assert_eq!(scanned.len(), model.len(), "seed {seed} op {op}: scan length (empty leaves={empty})");
-    assert!(scanned.iter().eq(model.keys()), "seed {seed} op {op}: scan equality");
+    assert_eq!(
+        scanned.len(),
+        model.len(),
+        "seed {seed} op {op}: scan length (empty leaves={empty})"
+    );
+    assert!(
+        scanned.iter().eq(model.keys()),
+        "seed {seed} op {op}: scan equality"
+    );
 }
 
 fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phase: usize) {
@@ -979,16 +1127,22 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
     let mut max_keys = 0;
     for op in 0..ops {
         let r = rng.below(100);
-        let (ins, del) = if (op / phase) % 2 == 0 { (85, 100) } else { (25, 85) };
+        let (ins, del) = if (op / phase) % 2 == 0 {
+            (85, 100)
+        } else {
+            (25, 85)
+        };
         if r < ins {
             let key = fuzz_key(&mut rng, long_percent);
             if model.contains_key(&key) {
                 continue;
             }
             if rng.below(2) == 0 {
-                tree.insert(&key, &[]).unwrap_or_else(|e| panic!("seed {seed} op {op} insert: {e}"));
+                tree.insert(&key, &[])
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} insert: {e}"));
             } else {
-                tree.upsert(&key, &[]).unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}"));
+                tree.upsert(&key, &[])
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}"));
             }
             model.insert(key, Vec::new());
             max_keys = max_keys.max(model.len());
@@ -996,8 +1150,14 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
             if model.is_empty() {
                 continue;
             }
-            let key = model.keys().nth(rng.below(model.len() as u64) as usize).unwrap().clone();
-            assert!(tree.delete(&key).unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")));
+            let key = model
+                .keys()
+                .nth(rng.below(model.len() as u64) as usize)
+                .unwrap()
+                .clone();
+            assert!(tree
+                .delete(&key)
+                .unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")));
             model.remove(&key);
         } else {
             delete_random_postings(&tree, &mut model, &mut rng, 100, seed, op);
@@ -1007,9 +1167,16 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
         }
     }
     for k in model.keys() {
-        assert!(tree.get(k).expect("get").is_some(), "seed {seed}: key reachable");
+        assert!(
+            tree.get(k).expect("get").is_some(),
+            "seed {seed}: key reachable"
+        );
     }
-    eprintln!("seed {seed}: final keys={} max_keys={max_keys} depth={}", model.len(), tree_depth(&pages, &tree));
+    eprintln!(
+        "seed {seed}: final keys={} max_keys={max_keys} depth={}",
+        model.len(),
+        tree_depth(&pages, &tree)
+    );
 }
 
 /// Random inserts, upserts, single deletes and sorted posting batches over
@@ -1023,7 +1190,13 @@ fn variable_key_model_fuzz_keeps_every_key_reachable() {
     let phase: usize = env_or("BTREE_FUZZ_PHASE", 20_000);
     let every: usize = env_or("BTREE_FUZZ_EVERY", 1000);
     for seed in 1..=seeds {
-        model_fuzz(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ops, 20 + (seed % 3) * 15, every, phase);
+        model_fuzz(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            ops,
+            20 + (seed % 3) * 15,
+            every,
+            phase,
+        );
     }
 }
 
@@ -1047,7 +1220,10 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
         .iter()
         .position(|id| {
             let p = pages.read_page(*id).unwrap();
-            read_leaf_entries(&p).unwrap().first().map(|e| e.0.as_slice())
+            read_leaf_entries(&p)
+                .unwrap()
+                .first()
+                .map(|e| e.0.as_slice())
                 == Some(root_separator(target).as_slice())
         })
         .unwrap();
@@ -1062,10 +1238,24 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
     remaining.retain(|k| *k != root_separator(target));
     let scanned = contents(&tree);
     let pred = pages.read_page(chain[pos - 1]).unwrap();
-    assert_eq!(shape_defects(&pages, &tree, false), (0, 0), "cleanup left no defect");
-    assert!(!pages.pages.lock().unwrap().contains_key(&victim), "emptied leaf freed");
-    assert_eq!(read_next_leaf(&pred), chain[pos + 1], "real predecessor relinked");
-    assert_eq!(scanned, remaining, "scan after cleanup with a stale prev pointer");
+    assert_eq!(
+        shape_defects(&pages, &tree, false),
+        (0, 0),
+        "cleanup left no defect"
+    );
+    assert!(
+        !pages.pages.lock().unwrap().contains_key(&victim),
+        "emptied leaf freed"
+    );
+    assert_eq!(
+        read_next_leaf(&pred),
+        chain[pos + 1],
+        "real predecessor relinked"
+    );
+    assert_eq!(
+        scanned, remaining,
+        "scan after cleanup with a stale prev pointer"
+    );
 }
 
 /// Inject old-build state into a live tree: split a level-1 interior page
@@ -1161,18 +1351,29 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             }
             let (e, k) = shape_defects(&pages, &tree, !stale_prev);
             eprintln!("seed {seed}: injected {injected} keyless (empty leaves {e}, keyless {k}), stale prevs {stale_set}");
-            assert!(contents(&tree).iter().eq(model.keys()), "seed {seed}: scan right after injection");
+            assert!(
+                contents(&tree).iter().eq(model.keys()),
+                "seed {seed}: scan right after injection"
+            );
         }
         let r = rng.below(100);
-        let (ins, del) = if (op / phase) % 2 == 0 { (85, 100) } else { (20, 85) };
+        let (ins, del) = if (op / phase) % 2 == 0 {
+            (85, 100)
+        } else {
+            (20, 85)
+        };
         if r < ins {
             let key = fuzz_key(&mut rng, 35);
             if model.contains_key(&key) {
                 continue;
             }
             match rng.below(3) {
-                0 => tree.insert(&key, &[]).unwrap_or_else(|e| panic!("seed {seed} op {op} insert: {e}")),
-                1 => tree.upsert(&key, &[]).unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}")),
+                0 => tree
+                    .insert(&key, &[])
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} insert: {e}")),
+                1 => tree
+                    .upsert(&key, &[])
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}")),
                 _ => tree
                     .insert_sorted(&[(key.clone(), Vec::new())])
                     .unwrap_or_else(|e| panic!("seed {seed} op {op} insert_sorted: {e}")),
@@ -1182,10 +1383,19 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             if model.is_empty() {
                 continue;
             }
-            let key = model.keys().nth(rng.below(model.len() as u64) as usize).unwrap().clone();
-            let before_empty = if op > phase { shape_defects(&pages, &tree, false).0 } else { 0 };
+            let key = model
+                .keys()
+                .nth(rng.below(model.len() as u64) as usize)
+                .unwrap()
+                .clone();
+            let before_empty = if op > phase {
+                shape_defects(&pages, &tree, false).0
+            } else {
+                0
+            };
             assert!(
-                tree.delete(&key).unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")),
+                tree.delete(&key)
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")),
                 "seed {seed} op {op}: key present"
             );
             model.remove(&key);

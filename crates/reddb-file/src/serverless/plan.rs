@@ -51,7 +51,8 @@ impl ServerlessFilePlan {
     }
 
     pub fn artifact_path(&self, kind: ServerlessPackKind) -> PathBuf {
-        self.generation_dir().join(format!("{}.redpack", kind.as_str()))
+        self.generation_dir()
+            .join(format!("{}.redpack", kind.as_str()))
     }
 
     pub fn manifest_path(&self) -> PathBuf {
@@ -148,7 +149,10 @@ impl ServerlessFilePlan {
             )));
         }
         let generation_plan = self.for_generation(pointer.generation);
-        let manifest_path = self.root.join(&self.namespace).join(&pointer.manifest_relative_path);
+        let manifest_path = self
+            .root
+            .join(&self.namespace)
+            .join(&pointer.manifest_relative_path);
         let manifest_bytes = fs::read(&manifest_path)?;
         validate_payload_integrity(
             "current pointer manifest",
@@ -202,7 +206,11 @@ impl ServerlessFilePlan {
         for (kind, payload) in packs {
             let relative_path = relative_to_generation_dir(&self.artifact_path(kind));
             write_bytes(self.generation_dir().join(&relative_path), payload)?;
-            manifest.push(ServerlessManifestEntry::from_bytes(kind, relative_path, payload));
+            manifest.push(ServerlessManifestEntry::from_bytes(
+                kind,
+                relative_path,
+                payload,
+            ));
         }
         manifest.write_to_path(self.manifest_path())?;
         self.publish_generation_pointer(&manifest)
@@ -217,7 +225,11 @@ impl ServerlessFilePlan {
             ServerlessPackKind::CollectionData,
             ServerlessPackKind::SecondaryIndex,
         ] {
-            if !manifest.entries.iter().any(|entry| entry.kind == required_kind) {
+            if !manifest
+                .entries
+                .iter()
+                .any(|entry| entry.kind == required_kind)
+            {
                 return Err(invalid(format!(
                     "serverless generation {} is missing required {} pack",
                     self.generation,
@@ -229,16 +241,29 @@ impl ServerlessFilePlan {
             validate_relative_path(&entry.relative_path, "serverless pack path")?;
             let payload = fs::read(self.generation_dir().join(&entry.relative_path))?;
             let label = format!("serverless pack {}", entry.relative_path.display());
-            validate_payload_integrity(&label, &payload, entry.bytes, entry.checksum, entry.content_hash, true)?;
+            validate_payload_integrity(
+                &label,
+                &payload,
+                entry.bytes,
+                entry.checksum,
+                entry.content_hash,
+                true,
+            )?;
         }
         if fs::read(self.manifest_path())? != manifest.encode() {
-            return Err(invalid("serverless manifest on disk does not match publish manifest"));
+            return Err(invalid(
+                "serverless manifest on disk does not match publish manifest",
+            ));
         }
         Ok(())
     }
 
     pub fn cold_start_order(&self) -> Vec<PathBuf> {
-        let mut order = vec![self.manifest_path(), self.boot_index_path(), self.extent_index_path()];
+        let mut order = vec![
+            self.manifest_path(),
+            self.boot_index_path(),
+            self.extent_index_path(),
+        ];
         if self.cache_policy.keep_hot_snapshot_local {
             order.push(self.hot_snapshot_path());
         }

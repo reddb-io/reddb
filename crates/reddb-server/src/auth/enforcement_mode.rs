@@ -153,26 +153,51 @@ mod tests {
 
     #[test]
     fn parse_accepts_both_modes() {
-        assert_eq!(PolicyEnforcementMode::parse("legacy_rbac"), Some(PolicyEnforcementMode::LegacyRbac));
-        assert_eq!(PolicyEnforcementMode::parse("policy_only"), Some(PolicyEnforcementMode::PolicyOnly));
+        assert_eq!(
+            PolicyEnforcementMode::parse("legacy_rbac"),
+            Some(PolicyEnforcementMode::LegacyRbac)
+        );
+        assert_eq!(
+            PolicyEnforcementMode::parse("policy_only"),
+            Some(PolicyEnforcementMode::PolicyOnly)
+        );
     }
 
     #[test]
     fn parse_rejects_invalid_values() {
-        for bad in ["", "rbac", "LEGACY_RBAC", "policy-only", "off", " policy_only"] {
-            assert!(PolicyEnforcementMode::parse(bad).is_none(), "parse should reject {bad:?}");
+        for bad in [
+            "",
+            "rbac",
+            "LEGACY_RBAC",
+            "policy-only",
+            "off",
+            " policy_only",
+        ] {
+            assert!(
+                PolicyEnforcementMode::parse(bad).is_none(),
+                "parse should reject {bad:?}"
+            );
         }
     }
 
     #[test]
     fn defaults_documented_for_fresh_vs_existing() {
-        assert_eq!(PolicyEnforcementMode::default_fresh_bootstrap(), PolicyEnforcementMode::PolicyOnly);
-        assert_eq!(PolicyEnforcementMode::default_existing_install(), PolicyEnforcementMode::LegacyRbac);
+        assert_eq!(
+            PolicyEnforcementMode::default_fresh_bootstrap(),
+            PolicyEnforcementMode::PolicyOnly
+        );
+        assert_eq!(
+            PolicyEnforcementMode::default_existing_install(),
+            PolicyEnforcementMode::LegacyRbac
+        );
     }
 
     #[test]
     fn display_round_trip() {
-        for m in [PolicyEnforcementMode::LegacyRbac, PolicyEnforcementMode::PolicyOnly] {
+        for m in [
+            PolicyEnforcementMode::LegacyRbac,
+            PolicyEnforcementMode::PolicyOnly,
+        ] {
             assert_eq!(PolicyEnforcementMode::parse(&m.to_string()), Some(m));
         }
     }
@@ -187,9 +212,18 @@ mod tests {
     #[test]
     fn legacy_rbac_dml_write_requires_write() {
         for action in ["insert", "update", "delete", "truncate", "write"] {
-            assert!(!legacy_rbac_decision(Role::Read, action), "Read must not satisfy {action}");
-            assert!(legacy_rbac_decision(Role::Write, action), "Write must satisfy {action}");
-            assert!(legacy_rbac_decision(Role::Admin, action), "Admin must satisfy {action}");
+            assert!(
+                !legacy_rbac_decision(Role::Read, action),
+                "Read must not satisfy {action}"
+            );
+            assert!(
+                legacy_rbac_decision(Role::Write, action),
+                "Write must satisfy {action}"
+            );
+            assert!(
+                legacy_rbac_decision(Role::Admin, action),
+                "Admin must satisfy {action}"
+            );
         }
     }
 
@@ -207,9 +241,18 @@ mod tests {
             "vault:read",
             "*",
         ] {
-            assert!(!legacy_rbac_decision(Role::Read, action), "Read must not satisfy {action}");
-            assert!(!legacy_rbac_decision(Role::Write, action), "Write must not satisfy {action}");
-            assert!(legacy_rbac_decision(Role::Admin, action), "Admin must satisfy {action}");
+            assert!(
+                !legacy_rbac_decision(Role::Read, action),
+                "Read must not satisfy {action}"
+            );
+            assert!(
+                !legacy_rbac_decision(Role::Write, action),
+                "Write must not satisfy {action}"
+            );
+            assert!(
+                legacy_rbac_decision(Role::Admin, action),
+                "Admin must satisfy {action}"
+            );
         }
     }
 

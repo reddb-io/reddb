@@ -25,8 +25,8 @@
 //! 4. Regression tests for parity + limit behavior — the above five
 //!    tests collectively satisfy this bullet.
 
-use crate::support::{exec, in_memory_runtime as runtime, post_query_json as post_query, text};
 use crate::support;
+use crate::support::{exec, in_memory_runtime as runtime, post_query_json as post_query, text};
 
 use std::net::TcpListener;
 use std::path::PathBuf;

@@ -129,7 +129,9 @@ impl RedDBRuntime {
             .load(Ordering::Relaxed)
             == 0
         {
-            let ranges = crate::runtime::integrity_tombstone::load_ranges(&self.inner.db.snapshot().store())?;
+            let ranges = crate::runtime::integrity_tombstone::load_ranges(
+                &self.inner.db.snapshot().store(),
+            )?;
             let present = !ranges.is_empty();
             *guard = ranges;
             self.inner
@@ -175,7 +177,10 @@ impl RedDBRuntime {
         self.inner
             .integrity_tombstones_state
             .store(2, Ordering::Relaxed);
-        crate::runtime::integrity_tombstone::persist_ranges(&self.inner.db.snapshot().store(), &guard)?;
+        crate::runtime::integrity_tombstone::persist_ranges(
+            &self.inner.db.snapshot().store(),
+            &guard,
+        )?;
         Ok(())
     }
 

@@ -122,7 +122,10 @@ fn native_entity_record_frame_round_trips_and_validates() {
     let decoded = decode_native_entity_record_frame(&encoded)
         .expect("decode frame")
         .expect("entity record frame");
-    assert_eq!((decoded.entity, decoded.metadata), (&b"entity"[..], &b"metadata"[..]));
+    assert_eq!(
+        (decoded.entity, decoded.metadata),
+        (&b"entity"[..], &b"metadata"[..])
+    );
 
     let mut truncated = encoded;
     truncated.pop();
@@ -132,7 +135,10 @@ fn native_entity_record_frame_round_trips_and_validates() {
     let decoded = decode_native_entity_record_frame(&no_meta)
         .expect("decode frame")
         .expect("entity record frame");
-    assert_eq!((decoded.entity, decoded.metadata), (&b"entity"[..], &b""[..]));
+    assert_eq!(
+        (decoded.entity, decoded.metadata),
+        (&b"entity"[..], &b""[..])
+    );
     assert!(decode_native_entity_record_frame(b"legacy-entity")
         .expect("decode legacy")
         .is_none());
@@ -181,7 +187,9 @@ fn native_metadata_overflow_headers_round_trip_and_reject_short() {
     )
     .is_err());
     assert!(decode_native_metadata_overflow_header(b"RDM3short").is_err());
-    assert!(decode_native_metadata_overflow_header(b"NOPE").unwrap().is_none());
+    assert!(decode_native_metadata_overflow_header(b"NOPE")
+        .unwrap()
+        .is_none());
 
     let mut short_cont = [0u8; METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES - 1];
     assert!(encode_native_metadata_overflow_continuation_header(
@@ -260,8 +268,14 @@ fn native_paged_primitives_round_trip_and_reject_truncation() {
     encode_native_len_prefixed_str(&mut bytes, "collection");
     encode_native_len_prefixed_bytes(&mut bytes, b"\0payload");
     let mut pos = 0;
-    assert_eq!(decode_native_len_prefixed_string(&bytes, &mut pos).unwrap(), "collection");
-    assert_eq!(decode_native_len_prefixed_bytes(&bytes, &mut pos).unwrap(), b"\0payload");
+    assert_eq!(
+        decode_native_len_prefixed_string(&bytes, &mut pos).unwrap(),
+        "collection"
+    );
+    assert_eq!(
+        decode_native_len_prefixed_bytes(&bytes, &mut pos).unwrap(),
+        b"\0payload"
+    );
     assert_eq!(pos, bytes.len());
     bytes.pop();
     let mut pos = 0;
@@ -273,7 +287,10 @@ fn native_paged_primitives_round_trip_and_reject_truncation() {
     let mut pos = 0;
     assert_eq!(
         decode_native_paged_collection_root(&root_bytes, &mut pos).unwrap(),
-        NativePagedCollectionRoot { collection: s("events"), root_page: 42 }
+        NativePagedCollectionRoot {
+            collection: s("events"),
+            root_page: 42
+        }
     );
     assert_eq!(pos, root_bytes.len());
     root_bytes.pop();
@@ -310,10 +327,19 @@ fn native_dump_envelope_round_trips() {
     assert_eq!(decode_native_dump_count(&bytes, &mut pos).unwrap(), 1);
     assert_eq!(
         decode_native_dump_collection_header(&bytes, &mut pos).unwrap(),
-        NativeDumpCollectionHeader { name: s("users"), entity_count: 2 }
+        NativeDumpCollectionHeader {
+            name: s("users"),
+            entity_count: 2
+        }
     );
-    assert_eq!(decode_native_dump_entity_record(&bytes, &mut pos).unwrap(), b"entity-a");
-    assert_eq!(decode_native_dump_entity_record(&bytes, &mut pos).unwrap(), b"entity-b");
+    assert_eq!(
+        decode_native_dump_entity_record(&bytes, &mut pos).unwrap(),
+        b"entity-a"
+    );
+    assert_eq!(
+        decode_native_dump_entity_record(&bytes, &mut pos).unwrap(),
+        b"entity-b"
+    );
     assert_eq!(decode_native_dump_count(&bytes, &mut pos).unwrap(), 1);
     assert_eq!(
         decode_native_dump_cross_ref(&bytes, &mut pos).unwrap(),
@@ -345,7 +371,10 @@ fn native_collection_roots_page_round_trips_and_validates() {
         decode_native_collection_roots_page,
     );
     bytes.truncate(bytes.len() - 3);
-    assert_eq!(decode_native_collection_roots_page(&bytes).unwrap().len(), 1);
+    assert_eq!(
+        decode_native_collection_roots_page(&bytes).unwrap().len(),
+        1
+    );
 
     let mut invalid = Vec::new();
     invalid.extend_from_slice(NATIVE_COLLECTION_ROOTS_MAGIC);
@@ -371,8 +400,9 @@ fn native_manifest_summary_page_round_trips_sample() {
             )
         })
         .collect();
-    let decoded = decode_native_manifest_summary_page(&encode_native_manifest_summary_page(7, &events))
-        .unwrap();
+    let decoded =
+        decode_native_manifest_summary_page(&encode_native_manifest_summary_page(7, &events))
+            .unwrap();
     assert_eq!(decoded.sequence, 7);
     assert_eq!(decoded.event_count, 20);
     assert!(!decoded.events_complete);
@@ -387,7 +417,10 @@ fn native_store_header_and_crc_reject_bad_inputs() {
     let mut bad_magic = encode_native_store_header(STORE_VERSION_CURRENT);
     bad_magic[0] = b'X';
     assert!(decode_native_store_header(&bad_magic).is_err());
-    assert!(decode_native_store_header(&encode_native_store_header(FOREIGN_KEY_SNAPSHOT_VERSION + 1)).is_err());
+    assert!(decode_native_store_header(&encode_native_store_header(
+        FOREIGN_KEY_SNAPSHOT_VERSION + 1
+    ))
+    .is_err());
     assert!(is_supported_store_version(STORE_VERSION_V1));
     assert!(is_supported_store_version(STORE_VERSION_V9));
     assert!(!is_supported_store_version(STORE_VERSION_CURRENT + 1));
@@ -410,12 +443,18 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     }
     let expected = raw.clone();
     let mut framed = compress_native_store_snapshot_if_smaller(raw, COMPACT_SNAPSHOT_VERSION);
-    assert!(framed.len() < expected.len() / 4, "repetitive compact snapshot must compress dramatically");
+    assert!(
+        framed.len() < expected.len() / 4,
+        "repetitive compact snapshot must compress dramatically"
+    );
     append_native_store_crc32_footer(&mut framed);
 
     let ver = decode_native_store_header(&framed).unwrap();
     assert_eq!(ver, COMPACT_SNAPSHOT_VERSION);
-    assert_eq!(native_store_payload_decoded(&framed, ver).unwrap().as_ref(), expected.as_slice());
+    assert_eq!(
+        native_store_payload_decoded(&framed, ver).unwrap().as_ref(),
+        expected.as_slice()
+    );
 
     let mut bad = framed[..framed.len() - 4].to_vec();
     bad[16..20].copy_from_slice(&999_999u32.to_le_bytes());
@@ -425,24 +464,41 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     let mut small = encode_native_store_header(COMPACT_SNAPSHOT_VERSION);
     small.extend_from_slice(b"tiny payload");
     let small_expected = small.clone();
-    let mut small_framed = compress_native_store_snapshot_if_smaller(small, COMPACT_SNAPSHOT_VERSION);
+    let mut small_framed =
+        compress_native_store_snapshot_if_smaller(small, COMPACT_SNAPSHOT_VERSION);
     assert_eq!(small_framed, small_expected);
     append_native_store_crc32_footer(&mut small_framed);
-    let small_decoded = native_store_payload_decoded(&small_framed, COMPACT_SNAPSHOT_VERSION).unwrap();
+    let small_decoded =
+        native_store_payload_decoded(&small_framed, COMPACT_SNAPSHOT_VERSION).unwrap();
     assert!(matches!(small_decoded, std::borrow::Cow::Borrowed(_)));
     assert_eq!(small_decoded.as_ref(), small_expected.as_slice());
 
-    let samples = [0i64, 1, -1, 127, -128, 4242, -4242, 1_700_000_000, i64::MIN, i64::MAX];
+    let samples = [
+        0i64,
+        1,
+        -1,
+        127,
+        -128,
+        4242,
+        -4242,
+        1_700_000_000,
+        i64::MIN,
+        i64::MAX,
+    ];
     let mut writer = crate::native_value::StorageValueWriter::default();
     let mut encoded = Vec::new();
     for &n in &samples {
         writer.write(&mut encoded, &reddb_types::Value::BigInt(n));
     }
-    assert!(encoded.len() < samples.len() * 9, "small BigInts must use compact varint encoding");
+    assert!(
+        encoded.len() < samples.len() * 9,
+        "small BigInts must use compact varint encoding"
+    );
     let mut pos = 0;
     let mut budget = crate::native_value::DecodeBudget::new(4096);
-    let mut reader = crate::native_value::NativeReader::with_budget(&encoded, &mut pos, &mut budget)
-        .with_reference_names(writer.names());
+    let mut reader =
+        crate::native_value::NativeReader::with_budget(&encoded, &mut pos, &mut budget)
+            .with_reference_names(writer.names());
     for &n in &samples {
         assert_eq!(reader.value().unwrap(), reddb_types::Value::BigInt(n));
     }
@@ -478,19 +534,41 @@ fn native_manifest_summary_covers_all_kinds_none_and_unknown_snapshot_flags() {
     let decoded = decode_native_manifest_summary_page(&bytes).unwrap();
     assert_eq!(decoded.sequence, 9);
     assert!(decoded.events_complete);
-    let kinds: Vec<_> = decoded.recent_events.iter().map(|e| e.kind.as_str()).collect();
+    let kinds: Vec<_> = decoded
+        .recent_events
+        .iter()
+        .map(|e| e.kind.as_str())
+        .collect();
     assert_eq!(kinds, vec!["insert", "update", "remove", "checkpoint"]);
-    assert_eq!((decoded.recent_events[0].snapshot_max, decoded.recent_events[1].snapshot_max), (None, Some(12)));
+    assert_eq!(
+        (
+            decoded.recent_events[0].snapshot_max,
+            decoded.recent_events[1].snapshot_max
+        ),
+        (None, Some(12))
+    );
     assert!(decode_native_manifest_summary_page(b"NOPE").is_err());
 
     let mut unknown_kind = bytes.clone();
     unknown_kind[25] = 99;
-    assert_eq!(decode_native_manifest_summary_page(&unknown_kind).unwrap().recent_events[0].kind, "unknown");
+    assert_eq!(
+        decode_native_manifest_summary_page(&unknown_kind)
+            .unwrap()
+            .recent_events[0]
+            .kind,
+        "unknown"
+    );
 
     let flag_pos = 25 + 1 + 2 + 1 + 2 + 1 + 8 + 16 + 8;
     let mut unknown_snapshot_flag = bytes.clone();
     unknown_snapshot_flag[flag_pos] = 7;
-    assert_eq!(decode_native_manifest_summary_page(&unknown_snapshot_flag).unwrap().recent_events[0].snapshot_max, None);
+    assert_eq!(
+        decode_native_manifest_summary_page(&unknown_snapshot_flag)
+            .unwrap()
+            .recent_events[0]
+            .snapshot_max,
+        None
+    );
 
     let second_flag = flag_pos + 1 + (1 + 2 + 1 + 2 + 1 + 8 + 16 + 8);
     let mut truncated_snapshot_max = bytes;
@@ -520,29 +598,54 @@ fn native_registry_summary_round_trips_full_samples() {
         collection_names: vec![s("users"), s("events")],
         indexes: vec![
             NativeRegistryIndexSummary {
-                name: s("idx_users_email"), kind: s("btree"), collection: Some(s("users")),
-                enabled: true, entries: 10, estimated_memory_bytes: 2048,
-                last_refresh_ms: Some(123), backend: s("native"),
+                name: s("idx_users_email"),
+                kind: s("btree"),
+                collection: Some(s("users")),
+                enabled: true,
+                entries: 10,
+                estimated_memory_bytes: 2048,
+                last_refresh_ms: Some(123),
+                backend: s("native"),
             },
             NativeRegistryIndexSummary {
-                name: s("idx_global"), kind: s("vector"), collection: None,
-                enabled: false, entries: 0, estimated_memory_bytes: 0,
-                last_refresh_ms: None, backend: s("cold"),
+                name: s("idx_global"),
+                kind: s("vector"),
+                collection: None,
+                enabled: false,
+                entries: 0,
+                estimated_memory_bytes: 0,
+                last_refresh_ms: None,
+                backend: s("cold"),
             },
         ],
         graph_projections: vec![NativeRegistryProjectionSummary {
-            name: s("social"), source: s("users"), created_at_unix_ms: 1, updated_at_unix_ms: 2,
-            node_labels: vec![s("User")], node_types: vec![s("person")],
-            edge_labels: vec![s("FOLLOWS")], last_materialized_sequence: Some(77),
+            name: s("social"),
+            source: s("users"),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            node_labels: vec![s("User")],
+            node_types: vec![s("person")],
+            edge_labels: vec![s("FOLLOWS")],
+            last_materialized_sequence: Some(77),
         }],
         analytics_jobs: vec![NativeRegistryJobSummary {
-            id: s("job-1"), kind: s("rollup"), projection: Some(s("social")), state: s("ready"),
-            created_at_unix_ms: 3, updated_at_unix_ms: 4, last_run_sequence: Some(88),
+            id: s("job-1"),
+            kind: s("rollup"),
+            projection: Some(s("social")),
+            state: s("ready"),
+            created_at_unix_ms: 3,
+            updated_at_unix_ms: 4,
+            last_run_sequence: Some(88),
             metadata: BTreeMap::from([(s("window"), s("daily"))]),
         }],
         vector_artifacts: vec![NativeVectorArtifactSummary {
-            collection: s("vectors"), artifact_kind: s("hnsw"), vector_count: 100,
-            dimension: 384, max_layer: 4, serialized_bytes: 4096, checksum: 55,
+            collection: s("vectors"),
+            artifact_kind: s("hnsw"),
+            vector_count: 100,
+            dimension: 384,
+            max_layer: 4,
+            serialized_bytes: 4096,
+            checksum: 55,
         }],
     };
     let mut bytes = assert_page_roundtrip(
@@ -557,32 +660,61 @@ fn native_registry_summary_round_trips_full_samples() {
 #[test]
 fn native_recovery_catalog_metadata_blob_and_vector_pages_round_trip() {
     let recovery = NativeRecoverySummary {
-        snapshot_count: 2, export_count: 2, snapshots_complete: true, exports_complete: false,
-        omitted_snapshot_count: 0, omitted_export_count: 1,
+        snapshot_count: 2,
+        export_count: 2,
+        snapshots_complete: true,
+        exports_complete: false,
+        omitted_snapshot_count: 0,
+        omitted_export_count: 1,
         snapshots: vec![NativeSnapshotSummary {
-            snapshot_id: 1, created_at_unix_ms: 2, superblock_sequence: 3,
-            collection_count: 4, total_entities: 5,
+            snapshot_id: 1,
+            created_at_unix_ms: 2,
+            superblock_sequence: 3,
+            collection_count: 4,
+            total_entities: 5,
         }],
         exports: vec![
             NativeExportSummary {
-                name: s("exp-a"), created_at_unix_ms: 6, snapshot_id: Some(7),
-                superblock_sequence: 8, collection_count: 9, total_entities: 10,
+                name: s("exp-a"),
+                created_at_unix_ms: 6,
+                snapshot_id: Some(7),
+                superblock_sequence: 8,
+                collection_count: 9,
+                total_entities: 10,
             },
             NativeExportSummary {
-                name: s("exp-b"), created_at_unix_ms: 11, snapshot_id: None,
-                superblock_sequence: 12, collection_count: 13, total_entities: 14,
+                name: s("exp-b"),
+                created_at_unix_ms: 11,
+                snapshot_id: None,
+                superblock_sequence: 12,
+                collection_count: 13,
+                total_entities: 14,
             },
         ],
     };
-    assert_page_roundtrip(&recovery, encode_native_recovery_summary_page, decode_native_recovery_summary_page);
+    assert_page_roundtrip(
+        &recovery,
+        encode_native_recovery_summary_page,
+        decode_native_recovery_summary_page,
+    );
 
     let catalog = NativeCatalogSummary {
-        collection_count: 1, total_entities: 10, collections_complete: true, omitted_collection_count: 0,
+        collection_count: 1,
+        total_entities: 10,
+        collections_complete: true,
+        omitted_collection_count: 0,
         collections: vec![NativeCatalogCollectionSummary {
-            name: s("users"), entities: 10, cross_refs: 2, segments: 3,
+            name: s("users"),
+            entities: 10,
+            cross_refs: 2,
+            segments: 3,
         }],
     };
-    assert_page_roundtrip(&catalog, encode_native_catalog_summary_page, decode_native_catalog_summary_page);
+    assert_page_roundtrip(
+        &catalog,
+        encode_native_catalog_summary_page,
+        decode_native_catalog_summary_page,
+    );
 
     for (loaded, healed) in [(Some(s("disk")), Some(2)), (None, None)] {
         let metadata = NativeMetadataStateSummary {
@@ -591,92 +723,168 @@ fn native_recovery_catalog_metadata_blob_and_vector_pages_round_trip() {
             last_loaded_from: loaded,
             last_healed_at_unix_ms: healed,
         };
-        assert_page_roundtrip(&metadata, encode_native_metadata_state_summary_page, decode_native_metadata_state_summary_page);
+        assert_page_roundtrip(
+            &metadata,
+            encode_native_metadata_state_summary_page,
+            decode_native_metadata_state_summary_page,
+        );
     }
 
     assert_eq!(native_blob_chunk_capacity(128, 16), 100);
     let mut blob = encode_native_blob_page(42, b"chunk");
-    assert_eq!(decode_native_blob_page(&blob).unwrap(), (42, b"chunk".to_vec()));
+    assert_eq!(
+        decode_native_blob_page(&blob).unwrap(),
+        (42, b"chunk".to_vec())
+    );
     assert!(decode_native_blob_page(b"NOPE").is_err());
     blob.pop();
     assert!(decode_native_blob_page(&blob).is_err());
 
     let artifacts = vec![NativeVectorArtifactPageSummary {
-        collection: s("vectors"), artifact_kind: s("ivf"), root_page: 4,
-        page_count: 5, byte_len: 6, checksum: 7,
+        collection: s("vectors"),
+        artifact_kind: s("ivf"),
+        root_page: 4,
+        page_count: 5,
+        byte_len: 6,
+        checksum: 7,
     }];
     let bytes = encode_native_vector_artifact_store_page(&artifacts);
-    assert_eq!(decode_native_vector_artifact_store_page(&bytes).unwrap(), artifacts);
+    assert_eq!(
+        decode_native_vector_artifact_store_page(&bytes).unwrap(),
+        artifacts
+    );
     assert!(decode_native_vector_artifact_store_page(b"NOPE").is_err());
 }
 
 #[test]
 fn native_summary_decoders_tolerate_partial_samples_without_panics() {
     let mut reg = encode_native_registry_summary_page(&NativeRegistrySummary {
-        collection_count: 1, index_count: 1, graph_projection_count: 1,
-        analytics_job_count: 1, vector_artifact_count: 1,
-        collections_complete: false, indexes_complete: false, graph_projections_complete: false,
-        analytics_jobs_complete: false, vector_artifacts_complete: false,
-        omitted_collection_count: 0, omitted_index_count: 0, omitted_graph_projection_count: 0,
-        omitted_analytics_job_count: 0, omitted_vector_artifact_count: 0,
+        collection_count: 1,
+        index_count: 1,
+        graph_projection_count: 1,
+        analytics_job_count: 1,
+        vector_artifact_count: 1,
+        collections_complete: false,
+        indexes_complete: false,
+        graph_projections_complete: false,
+        analytics_jobs_complete: false,
+        vector_artifacts_complete: false,
+        omitted_collection_count: 0,
+        omitted_index_count: 0,
+        omitted_graph_projection_count: 0,
+        omitted_analytics_job_count: 0,
+        omitted_vector_artifact_count: 0,
         collection_names: vec![s("users")],
         indexes: vec![NativeRegistryIndexSummary {
-            name: s("idx"), kind: s("btree"), collection: Some(s("users")), enabled: true,
-            entries: 1, estimated_memory_bytes: 2, last_refresh_ms: None, backend: s("native"),
+            name: s("idx"),
+            kind: s("btree"),
+            collection: Some(s("users")),
+            enabled: true,
+            entries: 1,
+            estimated_memory_bytes: 2,
+            last_refresh_ms: None,
+            backend: s("native"),
         }],
         graph_projections: vec![NativeRegistryProjectionSummary {
-            name: s("p"), source: s("users"), created_at_unix_ms: 1, updated_at_unix_ms: 2,
-            node_labels: vec![], node_types: vec![], edge_labels: vec![],
+            name: s("p"),
+            source: s("users"),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            node_labels: vec![],
+            node_types: vec![],
+            edge_labels: vec![],
             last_materialized_sequence: None,
         }],
         analytics_jobs: vec![NativeRegistryJobSummary {
-            id: s("j"), kind: s("rollup"), projection: None, state: s("new"),
-            created_at_unix_ms: 1, updated_at_unix_ms: 2, last_run_sequence: None,
+            id: s("j"),
+            kind: s("rollup"),
+            projection: None,
+            state: s("new"),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            last_run_sequence: None,
             metadata: BTreeMap::new(),
         }],
         vector_artifacts: vec![NativeVectorArtifactSummary {
-            collection: s("vectors"), artifact_kind: s("hnsw"), vector_count: 1,
-            dimension: 2, max_layer: 3, serialized_bytes: 4, checksum: 5,
+            collection: s("vectors"),
+            artifact_kind: s("hnsw"),
+            vector_count: 1,
+            dimension: 2,
+            max_layer: 3,
+            serialized_bytes: 4,
+            checksum: 5,
         }],
     });
     reg.truncate(90);
     assert!(decode_native_registry_summary_page(&reg).is_err());
 
     let mut rec = encode_native_recovery_summary_page(&NativeRecoverySummary {
-        snapshot_count: 1, export_count: 1, snapshots_complete: false, exports_complete: false,
-        omitted_snapshot_count: 0, omitted_export_count: 0,
+        snapshot_count: 1,
+        export_count: 1,
+        snapshots_complete: false,
+        exports_complete: false,
+        omitted_snapshot_count: 0,
+        omitted_export_count: 0,
         snapshots: vec![NativeSnapshotSummary {
-            snapshot_id: 1, created_at_unix_ms: 2, superblock_sequence: 3,
-            collection_count: 4, total_entities: 5,
+            snapshot_id: 1,
+            created_at_unix_ms: 2,
+            superblock_sequence: 3,
+            collection_count: 4,
+            total_entities: 5,
         }],
         exports: vec![NativeExportSummary {
-            name: s("exp"), created_at_unix_ms: 6, snapshot_id: Some(7),
-            superblock_sequence: 8, collection_count: 9, total_entities: 10,
+            name: s("exp"),
+            created_at_unix_ms: 6,
+            snapshot_id: Some(7),
+            superblock_sequence: 8,
+            collection_count: 9,
+            total_entities: 10,
         }],
     });
     rec.truncate(40);
-    assert!(decode_native_recovery_summary_page(&rec).unwrap().snapshots.is_empty());
+    assert!(decode_native_recovery_summary_page(&rec)
+        .unwrap()
+        .snapshots
+        .is_empty());
 
     let mut cat = encode_native_catalog_summary_page(&NativeCatalogSummary {
-        collection_count: 1, total_entities: 1, collections_complete: false, omitted_collection_count: 0,
+        collection_count: 1,
+        total_entities: 1,
+        collections_complete: false,
+        omitted_collection_count: 0,
         collections: vec![NativeCatalogCollectionSummary {
-            name: s("users"), entities: 1, cross_refs: 2, segments: 3,
+            name: s("users"),
+            entities: 1,
+            cross_refs: 2,
+            segments: 3,
         }],
     });
     cat.truncate(cat.len() - 2);
-    assert!(decode_native_catalog_summary_page(&cat).unwrap().collections.is_empty());
+    assert!(decode_native_catalog_summary_page(&cat)
+        .unwrap()
+        .collections
+        .is_empty());
 
     let mut meta = encode_native_metadata_state_summary_page(&NativeMetadataStateSummary {
-        protocol_version: s("v1"), generated_at_unix_ms: 1,
-        last_loaded_from: None, last_healed_at_unix_ms: Some(2),
+        protocol_version: s("v1"),
+        generated_at_unix_ms: 1,
+        last_loaded_from: None,
+        last_healed_at_unix_ms: Some(2),
     });
     meta.pop();
     assert!(decode_native_metadata_state_summary_page(&meta).is_err());
 
-    let mut vec_page = encode_native_vector_artifact_store_page(&[NativeVectorArtifactPageSummary {
-        collection: s("vectors"), artifact_kind: s("hnsw"),
-        root_page: 1, page_count: 2, byte_len: 3, checksum: 4,
-    }]);
+    let mut vec_page =
+        encode_native_vector_artifact_store_page(&[NativeVectorArtifactPageSummary {
+            collection: s("vectors"),
+            artifact_kind: s("hnsw"),
+            root_page: 1,
+            page_count: 2,
+            byte_len: 3,
+            checksum: 4,
+        }]);
     vec_page.pop();
-    assert!(decode_native_vector_artifact_store_page(&vec_page).unwrap().is_empty());
+    assert!(decode_native_vector_artifact_store_page(&vec_page)
+        .unwrap()
+        .is_empty());
 }

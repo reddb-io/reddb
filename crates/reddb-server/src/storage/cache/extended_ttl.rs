@@ -204,17 +204,32 @@ impl EffectiveExpiry {
 mod tests {
     use super::*;
 
-    fn pol(idle_ttl_ms: Option<u64>, stale_serve_ms: Option<u64>, jitter_pct: u8) -> ExtendedTtlPolicy {
-        ExtendedTtlPolicy { idle_ttl_ms, stale_serve_ms, jitter_pct }
+    fn pol(
+        idle_ttl_ms: Option<u64>,
+        stale_serve_ms: Option<u64>,
+        jitter_pct: u8,
+    ) -> ExtendedTtlPolicy {
+        ExtendedTtlPolicy {
+            idle_ttl_ms,
+            stale_serve_ms,
+            jitter_pct,
+        }
     }
 
-    fn reference_decision(hard: Option<u64>, now: u64, last_access: u64, ext: &ExtendedTtlPolicy) -> ExpiryDecision {
+    fn reference_decision(
+        hard: Option<u64>,
+        now: u64,
+        last_access: u64,
+        ext: &ExtendedTtlPolicy,
+    ) -> ExpiryDecision {
         if let Some(idle) = ext.idle_ttl_ms {
             if now.saturating_sub(last_access) > idle {
                 return ExpiryDecision::Expired;
             }
         }
-        let Some(h) = hard else { return ExpiryDecision::Fresh };
+        let Some(h) = hard else {
+            return ExpiryDecision::Fresh;
+        };
         if now <= h {
             return ExpiryDecision::Fresh;
         }
@@ -224,7 +239,9 @@ mod tests {
         }
         let deadline = h.saturating_add(stale);
         if now <= deadline {
-            ExpiryDecision::Stale { window_remaining_ms: deadline - now }
+            ExpiryDecision::Stale {
+                window_remaining_ms: deadline - now,
+            }
         } else {
             ExpiryDecision::Expired
         }
@@ -234,14 +251,24 @@ mod tests {
     fn policy_off_default_and_active_flags() {
         let off = ExtendedTtlPolicy::off();
         assert_eq!(off, ExtendedTtlPolicy::default());
-        assert_eq!((off.idle_ttl_ms, off.stale_serve_ms, off.jitter_pct), (None, None, 0));
+        assert_eq!(
+            (off.idle_ttl_ms, off.stale_serve_ms, off.jitter_pct),
+            (None, None, 0)
+        );
         assert!(!off.is_active());
-        for p in [pol(Some(1), None, 0), pol(None, Some(1), 0), pol(None, None, 1)] {
+        for p in [
+            pol(Some(1), None, 0),
+            pol(None, Some(1), 0),
+            pol(None, None, 1),
+        ] {
             assert!(p.is_active());
         }
         for &hard in &[0u64, 1, 100, 10_000, u64::MAX] {
             for &now in &[0u64, 1, 99, 100, 101, 10_001, u64::MAX] {
-                assert!(matches!(EffectiveExpiry::compute(Some(hard), now, now, &off), ExpiryDecision::Fresh | ExpiryDecision::Expired));
+                assert!(matches!(
+                    EffectiveExpiry::compute(Some(hard), now, now, &off),
+                    ExpiryDecision::Fresh | ExpiryDecision::Expired
+                ));
             }
         }
     }
@@ -255,15 +282,67 @@ mod tests {
             (Some(10_000), 1_000, 950, idle, ExpiryDecision::Fresh),
             (Some(10_000), 100, 0, idle, ExpiryDecision::Fresh),
             (Some(10_000), 500, 510, idle, ExpiryDecision::Fresh),
-            (Some(100), 120, 120, stale, ExpiryDecision::Stale { window_remaining_ms: 30 }),
-            (Some(100), 150, 150, stale, ExpiryDecision::Stale { window_remaining_ms: 0 }),
+            (
+                Some(100),
+                120,
+                120,
+                stale,
+                ExpiryDecision::Stale {
+                    window_remaining_ms: 30,
+                },
+            ),
+            (
+                Some(100),
+                150,
+                150,
+                stale,
+                ExpiryDecision::Stale {
+                    window_remaining_ms: 0,
+                },
+            ),
             (Some(100), 151, 151, stale, ExpiryDecision::Expired),
-            (Some(100), 101, 101, pol(None, None, 0), ExpiryDecision::Expired),
-            (Some(100), 101, 101, pol(None, Some(0), 0), ExpiryDecision::Expired),
-            (Some(100), 50, 50, pol(None, Some(1_000), 0), ExpiryDecision::Fresh),
-            (Some(100), 100, 100, ExtendedTtlPolicy::off(), ExpiryDecision::Fresh),
-            (None, u64::MAX, 0, ExtendedTtlPolicy::off(), ExpiryDecision::Fresh),
-            (None, 100, 0, pol(Some(50), None, 0), ExpiryDecision::Expired),
+            (
+                Some(100),
+                101,
+                101,
+                pol(None, None, 0),
+                ExpiryDecision::Expired,
+            ),
+            (
+                Some(100),
+                101,
+                101,
+                pol(None, Some(0), 0),
+                ExpiryDecision::Expired,
+            ),
+            (
+                Some(100),
+                50,
+                50,
+                pol(None, Some(1_000), 0),
+                ExpiryDecision::Fresh,
+            ),
+            (
+                Some(100),
+                100,
+                100,
+                ExtendedTtlPolicy::off(),
+                ExpiryDecision::Fresh,
+            ),
+            (
+                None,
+                u64::MAX,
+                0,
+                ExtendedTtlPolicy::off(),
+                ExpiryDecision::Fresh,
+            ),
+            (
+                None,
+                100,
+                0,
+                pol(Some(50), None, 0),
+                ExpiryDecision::Expired,
+            ),
         ];
         for (hard, now, last, ext, expected) in cases {
             assert_eq!(EffectiveExpiry::compute(*hard, *now, *last, ext), *expected);
@@ -275,7 +354,10 @@ mod tests {
                     for jitter in [0u8, 25, 50, 100, 250] {
                         let ext = pol(idl, Some(st), jitter);
                         let now = hard.saturating_add(st).saturating_add(1);
-                        assert_eq!(EffectiveExpiry::compute(Some(hard), now, now, &ext), ExpiryDecision::Expired);
+                        assert_eq!(
+                            EffectiveExpiry::compute(Some(hard), now, now, &ext),
+                            ExpiryDecision::Expired
+                        );
                     }
                 }
             }
@@ -296,7 +378,10 @@ mod tests {
             assert!((1_000..=1_200).contains(&EffectiveExpiry::jittered_ttl_ms(1_000, 20, seed)));
         }
         for seed in [0u64, 1, 42, 999, u64::MAX, 0xDEAD_BEEF] {
-            assert_eq!(EffectiveExpiry::jittered_ttl_ms(5_000, 50, seed), EffectiveExpiry::jittered_ttl_ms(5_000, 50, seed));
+            assert_eq!(
+                EffectiveExpiry::jittered_ttl_ms(5_000, 50, seed),
+                EffectiveExpiry::jittered_ttl_ms(5_000, 50, seed)
+            );
         }
         for seed in 0u64..200 {
             assert!((1_000..=2_000).contains(&EffectiveExpiry::jittered_ttl_ms(1_000, 250, seed)));
@@ -315,14 +400,19 @@ mod tests {
     fn combinatorial_matches_reference() {
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         let mut next = || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             state
         };
         let opt = |s: u64, m: u64| if s & 1 == 0 { None } else { Some((s >> 1) % m) };
         for _ in 0..5_000 {
             let (hard, now, last) = (opt(next(), 10_000), next() % 12_000, next() % 12_000);
             let ext = pol(opt(next(), 5_000), opt(next(), 5_000), (next() % 256) as u8);
-            assert_eq!(EffectiveExpiry::compute(hard, now, last, &ext), reference_decision(hard, now, last, &ext));
+            assert_eq!(
+                EffectiveExpiry::compute(hard, now, last, &ext),
+                reference_decision(hard, now, last, &ext)
+            );
         }
     }
 }

@@ -154,7 +154,13 @@ impl RemoteBackend for HttpBackend {
         let (code, _) = self.run_checked(
             "http GET",
             &url,
-            vec!["-o".into(), local_path_str, "-X".into(), "GET".into(), url.clone()],
+            vec![
+                "-o".into(),
+                local_path_str,
+                "-X".into(),
+                "GET".into(),
+                url.clone(),
+            ],
             &[],
         )?;
         match code {

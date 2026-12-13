@@ -493,19 +493,36 @@ mod tests {
         let wal_prefix = reddb_file::backup_wal_prefix(&root);
         let archiver = WalArchiver::new(Arc::new(LocalBackend), &wal_prefix);
 
-        let wal_path = reddb_file::layout::wal_component_temp_path(&temp_dir, "archiver", "source", std::process::id());
-        std::fs::File::create(&wal_path).unwrap().write_all(b"fake wal data").unwrap();
+        let wal_path = reddb_file::layout::wal_component_temp_path(
+            &temp_dir,
+            "archiver",
+            "source",
+            std::process::id(),
+        );
+        std::fs::File::create(&wal_path)
+            .unwrap()
+            .write_all(b"fake wal data")
+            .unwrap();
         let meta = archiver.archive_segment(&wal_path, 8, 500, None).unwrap();
         assert_eq!((meta.lsn_start, meta.lsn_end), (8, 500));
         assert!(meta.key.starts_with(&wal_prefix) && is_archived_wal_segment_key(&meta.key));
-        let dest = reddb_file::layout::wal_component_temp_path(&temp_dir, "archiver", "downloaded", std::process::id());
+        let dest = reddb_file::layout::wal_component_temp_path(
+            &temp_dir,
+            "archiver",
+            "downloaded",
+            std::process::id(),
+        );
         assert!(archiver.download_segment(&meta.key, &dest).unwrap() && dest.exists());
 
         let backend = LocalBackend;
         let head_key = reddb_file::backup_head_key(&root);
         let head = BackupHead {
             timeline_id: "main".into(),
-            snapshot_key: reddb_file::archived_snapshot_key(&reddb_file::backup_snapshot_prefix(""), 1, 123),
+            snapshot_key: reddb_file::archived_snapshot_key(
+                &reddb_file::backup_snapshot_prefix(""),
+                1,
+                123,
+            ),
             snapshot_id: 1,
             snapshot_time: 123,
             current_lsn: 456,
@@ -517,7 +534,11 @@ mod tests {
 
         let snap = SnapshotManifest {
             timeline_id: "main".into(),
-            snapshot_key: reddb_file::archived_snapshot_key(&reddb_file::backup_snapshot_prefix(&root), 1, 123),
+            snapshot_key: reddb_file::archived_snapshot_key(
+                &reddb_file::backup_snapshot_prefix(&root),
+                1,
+                123,
+            ),
             snapshot_id: 1,
             snapshot_time: 123,
             base_lsn: 456,
@@ -526,11 +547,21 @@ mod tests {
             snapshot_sha256: None,
         };
         publish_snapshot_manifest(&backend, &snap).unwrap();
-        assert_eq!(load_snapshot_manifest(&backend, &snap.snapshot_key).unwrap(), Some(snap));
+        assert_eq!(
+            load_snapshot_manifest(&backend, &snap.snapshot_key).unwrap(),
+            Some(snap)
+        );
 
         let empty_prefix = dir.path().to_string_lossy().to_string();
-        publish_unified_manifest(&backend, &empty_prefix, &UnifiedManifest::new(vec![], vec![])).unwrap();
-        let loaded = load_unified_manifest(&backend, &empty_prefix).unwrap().unwrap();
+        publish_unified_manifest(
+            &backend,
+            &empty_prefix,
+            &UnifiedManifest::new(vec![], vec![]),
+        )
+        .unwrap();
+        let loaded = load_unified_manifest(&backend, &empty_prefix)
+            .unwrap()
+            .unwrap();
         assert_eq!((loaded.version.as_str(), loaded.latest_lsn), ("1.0", 0));
     }
 
@@ -541,24 +572,68 @@ mod tests {
         let prefix = reddb_file::backup_wal_prefix(&root);
 
         let r0 = make_change(7, 42, vec![1, 2, 3]);
-        let m0 = archive_change_records(&backend, &prefix, &[(r0.lsn, r0.encode())], None).unwrap().unwrap();
+        let m0 = archive_change_records(&backend, &prefix, &[(r0.lsn, r0.encode())], None)
+            .unwrap()
+            .unwrap();
         let loaded = load_archived_change_records(&backend, &m0.key).unwrap();
         assert_eq!((loaded.len(), loaded[0].lsn), (1, 7));
         assert!(m0.sha256.is_some());
-        let sidecar = load_wal_segment_manifest(&backend, &m0.key).unwrap().unwrap();
-        assert_eq!((&sidecar.key, sidecar.lsn_start, sidecar.lsn_end, &sidecar.sha256), (&m0.key, m0.lsn_start, m0.lsn_end, &m0.sha256));
+        let sidecar = load_wal_segment_manifest(&backend, &m0.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                &sidecar.key,
+                sidecar.lsn_start,
+                sidecar.lsn_end,
+                &sidecar.sha256
+            ),
+            (&m0.key, m0.lsn_start, m0.lsn_end, &m0.sha256)
+        );
         let (_, computed) = load_archived_change_records_with_sha256(&backend, &m0.key).unwrap();
         assert_eq!(computed, m0.sha256);
 
         let r1 = make_change(10, 10, b"payload-10".to_vec());
-        let m1 = archive_change_records(&backend, &prefix, &[(r1.lsn, r1.encode())], None).unwrap().unwrap();
+        let m1 = archive_change_records(&backend, &prefix, &[(r1.lsn, r1.encode())], None)
+            .unwrap()
+            .unwrap();
         let r2 = make_change(11, 11, b"payload-11".to_vec());
-        let m2 = archive_change_records(&backend, &prefix, &[(r2.lsn, r2.encode())], m1.sha256.clone()).unwrap().unwrap();
+        let m2 = archive_change_records(
+            &backend,
+            &prefix,
+            &[(r2.lsn, r2.encode())],
+            m1.sha256.clone(),
+        )
+        .unwrap()
+        .unwrap();
         let r3 = make_change(12, 12, b"payload-12".to_vec());
-        let m3 = archive_change_records(&backend, &prefix, &[(r3.lsn, r3.encode())], m2.sha256.clone()).unwrap().unwrap();
-        assert!(load_wal_segment_manifest(&backend, &m1.key).unwrap().unwrap().prev_hash.is_none());
-        assert_eq!(load_wal_segment_manifest(&backend, &m2.key).unwrap().unwrap().prev_hash, m1.sha256);
-        assert_eq!(load_wal_segment_manifest(&backend, &m3.key).unwrap().unwrap().prev_hash, m2.sha256);
+        let m3 = archive_change_records(
+            &backend,
+            &prefix,
+            &[(r3.lsn, r3.encode())],
+            m2.sha256.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(load_wal_segment_manifest(&backend, &m1.key)
+            .unwrap()
+            .unwrap()
+            .prev_hash
+            .is_none());
+        assert_eq!(
+            load_wal_segment_manifest(&backend, &m2.key)
+                .unwrap()
+                .unwrap()
+                .prev_hash,
+            m1.sha256
+        );
+        assert_eq!(
+            load_wal_segment_manifest(&backend, &m3.key)
+                .unwrap()
+                .unwrap()
+                .prev_hash,
+            m2.sha256
+        );
     }
 
     #[test]
@@ -569,13 +644,21 @@ mod tests {
                 lsn: 100,
                 ts: 1730000000000,
                 bytes: 4096,
-                key: reddb_file::archived_snapshot_key(&reddb_file::backup_snapshot_prefix(""), 7, 1730000000000),
+                key: reddb_file::archived_snapshot_key(
+                    &reddb_file::backup_snapshot_prefix(""),
+                    7,
+                    1730000000000,
+                ),
                 checksum: Some("9f8b".into()),
             }],
             vec![UnifiedWalEntry {
                 lsn_start: 100,
                 lsn_end: 250,
-                key: reddb_file::archived_wal_segment_key(&reddb_file::backup_wal_prefix(""), 100, 250),
+                key: reddb_file::archived_wal_segment_key(
+                    &reddb_file::backup_wal_prefix(""),
+                    100,
+                    250,
+                ),
                 bytes: 1024,
                 checksum: Some("c1d2".into()),
                 prev_hash: Some("9f8b".into()),
@@ -598,7 +681,13 @@ mod tests {
             sha256: Some("abc".into()),
             prev_hash: Some("def".into()),
         };
-        assert_eq!(reddb_file::decode_wal_segment_manifest_json(&reddb_file::encode_wal_segment_manifest_json(&seg).unwrap()).unwrap(), seg);
+        assert_eq!(
+            reddb_file::decode_wal_segment_manifest_json(
+                &reddb_file::encode_wal_segment_manifest_json(&seg).unwrap()
+            )
+            .unwrap(),
+            seg
+        );
 
         for (input, expected) in [
             ("", ""),
@@ -608,7 +697,10 @@ mod tests {
             ("clusters/dev/snapshots", "clusters/dev/"),
             ("clusters/dev/", "clusters/dev/"),
         ] {
-            assert_eq!(reddb_file::backup_root_from_snapshot_prefix(input), expected);
+            assert_eq!(
+                reddb_file::backup_root_from_snapshot_prefix(input),
+                expected
+            );
         }
     }
 }

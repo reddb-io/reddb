@@ -9,9 +9,9 @@
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Bound::{Excluded, Included};
 #[cfg(test)]
 use std::ops::Bound::Unbounded;
+use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::storage::unified::bitmap_index::BitmapIndexManager;
@@ -3067,9 +3067,8 @@ impl IndexStore {
                         // Use O(total_postings) sweep when deleting a large batch
                         // over low-cardinality keys to avoid O(N^2 / K) retains.
                         if entity_count >= 256 && comp.distinct_keys() * 4 < entity_count {
-                            let set = removed_id_set.get_or_insert_with(|| {
-                                iter_entities().map(|(id, _)| id).collect()
-                            });
+                            let set = removed_id_set
+                                .get_or_insert_with(|| iter_entities().map(|(id, _)| id).collect());
                             comp.remove_entity_ids_bulk(set);
                         } else {
                             let mut cached0 = None;
@@ -3088,18 +3087,21 @@ impl IndexStore {
             }
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
             let mut cached_schema = None;
-            let remove_hash = |hash_name: &str, cached: &mut Option<(*const Vec<String>, Option<usize>)>| {
-                let _ = self.hash.with_index_mut(collection, hash_name, |hash_index| {
-                    let mut stack = [0u8; 16];
-                    for (id, entity) in iter_entities() {
-                        if let Some(value) = entity_col_value(entity, col, cached) {
-                            let key = value_to_bytes_cow(value, &mut stack);
-                            hash_index.remove(&key, id);
-                        }
-                    }
-                    Ok(())
-                });
-            };
+            let remove_hash =
+                |hash_name: &str, cached: &mut Option<(*const Vec<String>, Option<usize>)>| {
+                    let _ = self
+                        .hash
+                        .with_index_mut(collection, hash_name, |hash_index| {
+                            let mut stack = [0u8; 16];
+                            for (id, entity) in iter_entities() {
+                                if let Some(value) = entity_col_value(entity, col, cached) {
+                                    let key = value_to_bytes_cow(value, &mut stack);
+                                    hash_index.remove(&key, id);
+                                }
+                            }
+                            Ok(())
+                        });
+                };
             match idx.method {
                 IndexMethodKind::Hash => remove_hash(&idx.name, &mut cached_schema),
                 IndexMethodKind::BTree => {
@@ -4032,7 +4034,10 @@ mod tests {
     use super::*;
 
     fn row(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
-        pairs.iter().map(|(n, v)| ((*n).to_string(), v.clone())).collect()
+        pairs
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), v.clone()))
+            .collect()
     }
 
     fn cols(names: &[&str]) -> Vec<String> {
@@ -4047,32 +4052,75 @@ mod tests {
         values.iter().map(|id| id.raw()).collect()
     }
 
-    fn register_only(store: &IndexStore, name: &str, coll: &str, columns: &[&str], method: IndexMethodKind, unique: bool) {
-        store.register(RegisteredIndex { name: name.into(), collection: coll.into(), columns: cols(columns), method, unique });
+    fn register_only(
+        store: &IndexStore,
+        name: &str,
+        coll: &str,
+        columns: &[&str],
+        method: IndexMethodKind,
+        unique: bool,
+    ) {
+        store.register(RegisteredIndex {
+            name: name.into(),
+            collection: coll.into(),
+            columns: cols(columns),
+            method,
+            unique,
+        });
     }
 
-    fn add_index(store: &IndexStore, name: &str, coll: &str, columns: &[&str], method: IndexMethodKind, unique: bool) {
+    fn add_index(
+        store: &IndexStore,
+        name: &str,
+        coll: &str,
+        columns: &[&str],
+        method: IndexMethodKind,
+        unique: bool,
+    ) {
         let c = cols(columns);
-        store.create_index(name, coll, &c, method, unique, &[]).expect("create index");
-        store.register(RegisteredIndex { name: name.into(), collection: coll.into(), columns: c, method, unique });
+        store
+            .create_index(name, coll, &c, method, unique, &[])
+            .expect("create index");
+        store.register(RegisteredIndex {
+            name: name.into(),
+            collection: coll.into(),
+            columns: c,
+            method,
+            unique,
+        });
     }
 
     fn provision_hash_index(store: &IndexStore) {
-        add_index(store, "idx_email", "users", &["email"], IndexMethodKind::Hash, false);
+        add_index(
+            store,
+            "idx_email",
+            "users",
+            &["email"],
+            IndexMethodKind::Hash,
+            false,
+        );
     }
 
     #[test]
     fn hash_index_key_single_column_keeps_the_historical_encoding() {
         let c = cols(&["id"]);
-        assert_eq!(hash_index_key(&c, &row(&[("id", Value::Integer(7))])), Some(7i64.to_le_bytes().to_vec()));
-        assert_eq!(hash_index_key(&c, &row(&[("name", Value::text("x"))])), None);
+        assert_eq!(
+            hash_index_key(&c, &row(&[("id", Value::Integer(7))])),
+            Some(7i64.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            hash_index_key(&c, &row(&[("name", Value::text("x"))])),
+            None
+        );
         assert!(hash_index_key(&c, &row(&[("id", Value::Null)])).is_some());
     }
 
     #[test]
     fn hash_index_key_composite_covers_every_column_and_cannot_collide() {
         let c = cols(&["a", "b"]);
-        let key = |a: &str, b: &str| hash_index_key(&c, &row(&[("a", Value::text(a)), ("b", Value::text(b))])).expect("key");
+        let key = |a: &str, b: &str| {
+            hash_index_key(&c, &row(&[("a", Value::text(a)), ("b", Value::text(b))])).expect("key")
+        };
         assert_ne!(key("x", "1"), key("x", "2"));
         assert_ne!(key("ab", "c"), key("a", "bc"));
         assert_eq!(key("x", "1"), key("x", "1"));
@@ -4081,14 +4129,20 @@ mod tests {
     #[test]
     fn hash_index_key_composite_has_no_key_for_null_or_absent_columns() {
         let c = cols(&["a", "b"]);
-        assert_eq!(hash_index_key(&c, &row(&[("a", Value::text("x")), ("b", Value::Null)])), None);
+        assert_eq!(
+            hash_index_key(&c, &row(&[("a", Value::text("x")), ("b", Value::Null)])),
+            None
+        );
         assert_eq!(hash_index_key(&c, &row(&[("a", Value::text("x"))])), None);
     }
 
     #[test]
     fn unique_index_key_never_reserves_a_null_column() {
         let single = cols(&["id"]);
-        assert_eq!(unique_index_key(&single, &row(&[("id", Value::Null)])), None);
+        assert_eq!(
+            unique_index_key(&single, &row(&[("id", Value::Null)])),
+            None
+        );
         let r7 = row(&[("id", Value::Integer(7))]);
         assert_eq!(unique_index_key(&single, &r7), hash_index_key(&single, &r7));
         let comp = cols(&["a", "b"]);
@@ -4106,13 +4160,25 @@ mod tests {
             (EntityId::new(4), row(&[("id", Value::Integer(6))])),
             (EntityId::new(5), row(&[("id", Value::Integer(5))])),
         ];
-        assert_eq!(first_duplicate_unique_key(&single, &rows), Some((EntityId::new(3), EntityId::new(5))));
+        assert_eq!(
+            first_duplicate_unique_key(&single, &rows),
+            Some((EntityId::new(3), EntityId::new(5)))
+        );
         assert_eq!(first_duplicate_unique_key(&single, &rows[..2]), None);
         let tuples = vec![
-            (EntityId::new(1), row(&[("a", Value::text("x")), ("b", Value::text("1"))])),
-            (EntityId::new(2), row(&[("a", Value::text("x")), ("b", Value::text("2"))])),
+            (
+                EntityId::new(1),
+                row(&[("a", Value::text("x")), ("b", Value::text("1"))]),
+            ),
+            (
+                EntityId::new(2),
+                row(&[("a", Value::text("x")), ("b", Value::text("2"))]),
+            ),
         ];
-        assert_eq!(first_duplicate_unique_key(&cols(&["a", "b"]), &tuples), None);
+        assert_eq!(
+            first_duplicate_unique_key(&cols(&["a", "b"]), &tuples),
+            None
+        );
     }
 
     #[test]
@@ -4120,12 +4186,26 @@ mod tests {
         for columns in [cols(&["id"]), cols(&["id", "grp"])] {
             let store = IndexStore::new();
             let rows = vec![
-                (EntityId::new(1), row(&[("id", Value::Integer(1)), ("grp", Value::text("g"))])),
-                (EntityId::new(2), row(&[("id", Value::Integer(1)), ("grp", Value::text("g"))])),
+                (
+                    EntityId::new(1),
+                    row(&[("id", Value::Integer(1)), ("grp", Value::text("g"))]),
+                ),
+                (
+                    EntityId::new(2),
+                    row(&[("id", Value::Integer(1)), ("grp", Value::text("g"))]),
+                ),
             ];
-            store.create_index("dup", "rows", &columns, IndexMethodKind::BTree, true, &rows).expect("rebuild");
+            store
+                .create_index("dup", "rows", &columns, IndexMethodKind::BTree, true, &rows)
+                .expect("rebuild");
             let key = hash_index_key(&columns, &rows[0].1).expect("key");
-            assert_eq!(store.hash_lookup("rows", "dup_hash", &key).expect("pocket").len(), 2);
+            assert_eq!(
+                store
+                    .hash_lookup("rows", "dup_hash", &key)
+                    .expect("pocket")
+                    .len(),
+                2
+            );
         }
     }
 
@@ -4133,15 +4213,27 @@ mod tests {
     fn composite_unique_btree_pocket_follows_insert_update_delete_and_drop() {
         let store = IndexStore::new();
         let c = cols(&["a", "b"]);
-        add_index(&store, "ab", "rows", &["a", "b"], IndexMethodKind::BTree, true);
+        add_index(
+            &store,
+            "ab",
+            "rows",
+            &["a", "b"],
+            IndexMethodKind::BTree,
+            true,
+        );
         let old = row(&[("a", Value::text("x")), ("b", Value::text("1"))]);
         let new = row(&[("a", Value::text("x")), ("b", Value::text("2"))]);
-        let (ok, nk) = (hash_index_key(&c, &old).unwrap(), hash_index_key(&c, &new).unwrap());
+        let (ok, nk) = (
+            hash_index_key(&c, &old).unwrap(),
+            hash_index_key(&c, &new).unwrap(),
+        );
         let id = EntityId::new(7);
         let lookup = |k: &[u8]| store.hash_lookup("rows", "ab_hash", k).expect("pocket");
         store.index_entity_insert("rows", id, &old).expect("insert");
         assert_eq!(lookup(&ok), vec![id]);
-        store.index_entity_update("rows", id, &old, &new).expect("update");
+        store
+            .index_entity_update("rows", id, &old, &new)
+            .expect("update");
         assert!(lookup(&ok).is_empty());
         assert_eq!(lookup(&nk), vec![id]);
         store.index_entity_delete("rows", id, &new).expect("delete");
@@ -4154,27 +4246,70 @@ mod tests {
     fn composite_hash_index_is_rekeyed_from_the_full_rows_on_update_and_delete() {
         let store = IndexStore::new();
         let c = cols(&["a", "b"]);
-        add_index(&store, "ab", "rows", &["a", "b"], IndexMethodKind::Hash, false);
+        add_index(
+            &store,
+            "ab",
+            "rows",
+            &["a", "b"],
+            IndexMethodKind::Hash,
+            false,
+        );
         let old = row(&[("a", Value::text("x")), ("b", Value::text("1"))]);
         let new = row(&[("a", Value::text("x")), ("b", Value::text("2"))]);
         let key = |f: &[(String, Value)]| hash_index_key(&c, f).unwrap();
         let id = EntityId::new(1);
         store.index_entity_insert("rows", id, &old).expect("insert");
-        assert_eq!(store.hash_lookup("rows", "ab", &key(&old)).unwrap(), vec![id]);
-        store.index_entity_update("rows", id, &old, &new).expect("update");
-        assert!(store.hash_lookup("rows", "ab", &key(&old)).unwrap().is_empty());
-        assert_eq!(store.hash_lookup("rows", "ab", &key(&new)).unwrap(), vec![id]);
+        assert_eq!(
+            store.hash_lookup("rows", "ab", &key(&old)).unwrap(),
+            vec![id]
+        );
+        store
+            .index_entity_update("rows", id, &old, &new)
+            .expect("update");
+        assert!(store
+            .hash_lookup("rows", "ab", &key(&old))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.hash_lookup("rows", "ab", &key(&new)).unwrap(),
+            vec![id]
+        );
         store.index_entity_delete("rows", id, &new).expect("delete");
-        assert!(store.hash_lookup("rows", "ab", &key(&new)).unwrap().is_empty());
+        assert!(store
+            .hash_lookup("rows", "ab", &key(&new))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn row_index_single_insert_updates_each_composite_once() {
         let store = IndexStore::new();
-        add_index(&store, "first", "rows", &["a", "b"], IndexMethodKind::BTree, false);
-        add_index(&store, "second", "rows", &["b", "a"], IndexMethodKind::BTree, false);
-        store.index_entity_insert("rows", EntityId::new(1), &row(&[("a", Value::Integer(10)), ("b", Value::Integer(20))])).expect("insert");
-        for index in store.list_indices("rows") { assert_eq!(store.entries_indexed(&index), Some(1)); }
+        add_index(
+            &store,
+            "first",
+            "rows",
+            &["a", "b"],
+            IndexMethodKind::BTree,
+            false,
+        );
+        add_index(
+            &store,
+            "second",
+            "rows",
+            &["b", "a"],
+            IndexMethodKind::BTree,
+            false,
+        );
+        store
+            .index_entity_insert(
+                "rows",
+                EntityId::new(1),
+                &row(&[("a", Value::Integer(10)), ("b", Value::Integer(20))]),
+            )
+            .expect("insert");
+        for index in store.list_indices("rows") {
+            assert_eq!(store.entries_indexed(&index), Some(1));
+        }
     }
 
     #[test]
@@ -4188,18 +4323,41 @@ mod tests {
                 (IndexMethodKind::H3 { resolution: 9 }, &["geo"][..]),
             ] {
                 let store = IndexStore::new();
-                for name in ["first", "second"] { add_index(&store, name, "rows", c, method, false); }
-                let rows: Vec<_> = (1..=batch_size).map(|id| (EntityId::new(id), row(&[
-                    ("a", Value::text(format!("{id}-{}", "x".repeat(1024)))),
-                    ("b", Value::Integer(id as i64)),
-                    ("geo", Value::GeoPoint(23_000_000, -46_000_000)),
-                ]))).collect();
-                let est = store.estimate_insert_growth("rows", rows.iter().map(|(_, f)| f.as_slice()), false);
+                for name in ["first", "second"] {
+                    add_index(&store, name, "rows", c, method, false);
+                }
+                let rows: Vec<_> = (1..=batch_size)
+                    .map(|id| {
+                        (
+                            EntityId::new(id),
+                            row(&[
+                                ("a", Value::text(format!("{id}-{}", "x".repeat(1024)))),
+                                ("b", Value::Integer(id as i64)),
+                                ("geo", Value::GeoPoint(23_000_000, -46_000_000)),
+                            ]),
+                        )
+                    })
+                    .collect();
+                let est = store.estimate_insert_growth(
+                    "rows",
+                    rows.iter().map(|(_, f)| f.as_slice()),
+                    false,
+                );
                 let before = store.memory_bytes();
-                if batch_size == 1 { store.index_entity_insert("rows", rows[0].0, &rows[0].1).expect("single"); }
-                else { store.index_entity_insert_batch("rows", &rows).expect("batch"); }
+                if batch_size == 1 {
+                    store
+                        .index_entity_insert("rows", rows[0].0, &rows[0].1)
+                        .expect("single");
+                } else {
+                    store
+                        .index_entity_insert_batch("rows", &rows)
+                        .expect("batch");
+                }
                 let growth = store.memory_bytes() - before;
-                assert!(growth > 0 && est >= growth, "{method:?}: est={est} growth={growth}");
+                assert!(
+                    growth > 0 && est >= growth,
+                    "{method:?}: est={est} growth={growth}"
+                );
             }
         }
     }
@@ -4214,21 +4372,55 @@ mod tests {
             ("h3", IndexMethodKind::H3 { resolution: 9 }),
         ] {
             add_index(&store, "lookup", coll, &["value"], method, false);
-            assert_eq!(store.find_index_for_column(coll, "value").expect("general").method, method);
-            assert_eq!(store.find_hash_index_for_column(coll, "value").is_some(), matches!(method, IndexMethodKind::Hash | IndexMethodKind::BTree));
+            assert_eq!(
+                store
+                    .find_index_for_column(coll, "value")
+                    .expect("general")
+                    .method,
+                method
+            );
+            assert_eq!(
+                store.find_hash_index_for_column(coll, "value").is_some(),
+                matches!(method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+            );
         }
-        add_index(&store, "other_hash", "bitmap", &["value"], IndexMethodKind::Hash, false);
-        assert_eq!(store.find_hash_index_for_column("bitmap", "value").expect("hash").name, "other_hash");
+        add_index(
+            &store,
+            "other_hash",
+            "bitmap",
+            &["value"],
+            IndexMethodKind::Hash,
+            false,
+        );
+        assert_eq!(
+            store
+                .find_hash_index_for_column("bitmap", "value")
+                .expect("hash")
+                .name,
+            "other_hash"
+        );
     }
 
     #[test]
     fn composite_unique_backfill_estimate_covers_sorted_and_hash_backing() {
         let store = IndexStore::new();
-        add_index(&store, "unique_tuple", "rows", &["a", "b"], IndexMethodKind::BTree, true);
-        let fields = row(&[("a", Value::text("a".repeat(2048))), ("b", Value::text("b".repeat(2048)))]);
+        add_index(
+            &store,
+            "unique_tuple",
+            "rows",
+            &["a", "b"],
+            IndexMethodKind::BTree,
+            true,
+        );
+        let fields = row(&[
+            ("a", Value::text("a".repeat(2048))),
+            ("b", Value::text("b".repeat(2048))),
+        ]);
         let before = store.memory_bytes();
         let est = store.estimate_insert_growth("rows", std::iter::once(fields.as_slice()), false);
-        store.index_entity_insert("rows", EntityId::new(1), &fields).expect("backfill");
+        store
+            .index_entity_insert("rows", EntityId::new(1), &fields)
+            .expect("backfill");
         let actual = store.memory_bytes() - before;
         assert!(est >= actual, "estimated {est}, resident growth {actual}");
     }
@@ -4240,11 +4432,26 @@ mod tests {
         let rows = std::iter::once(fields.as_slice());
         assert_eq!(store.estimate_insert_growth("rows", rows.clone(), false), 0);
         let est = store.estimate_insert_growth("rows", rows.clone(), true);
-        add_index(&store, "idx_id", "rows", &["id"], IndexMethodKind::Hash, false);
-        store.index_entity_insert("rows", EntityId::new(1), &fields).expect("single");
+        add_index(
+            &store,
+            "idx_id",
+            "rows",
+            &["id"],
+            IndexMethodKind::Hash,
+            false,
+        );
+        store
+            .index_entity_insert("rows", EntityId::new(1), &fields)
+            .expect("single");
         assert!(est >= store.memory_bytes());
-        assert_eq!(store.estimate_insert_growth("rows", rows.clone(), true), store.estimate_insert_growth("rows", rows, false));
-        assert_eq!(store.estimate_insert_growth("rows", std::iter::once([].as_slice()), true), 0);
+        assert_eq!(
+            store.estimate_insert_growth("rows", rows.clone(), true),
+            store.estimate_insert_growth("rows", rows, false)
+        );
+        assert_eq!(
+            store.estimate_insert_growth("rows", std::iter::once([].as_slice()), true),
+            0
+        );
     }
 
     #[test]
@@ -4252,40 +4459,75 @@ mod tests {
         let uuid = Value::Uuid([0xaa; 16]);
         assert_eq!(value_to_bytes(&uuid), [0xaa; 16]);
         for v in [
-            uuid, Value::Null, Value::Integer(-7), Value::UnsignedInteger(u64::MAX), Value::Float(1.25),
-            Value::Boolean(true), Value::text("ação\n\""), Value::Blob(vec![0, 127, 255]),
-            Value::RowRef("rows".into(), 42), Value::Array(vec![Value::text("nested"), Value::Integer(3)]),
+            uuid,
+            Value::Null,
+            Value::Integer(-7),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Float(1.25),
+            Value::Boolean(true),
+            Value::text("ação\n\""),
+            Value::Blob(vec![0, 127, 255]),
+            Value::RowRef("rows".into(), 42),
+            Value::Array(vec![Value::text("nested"), Value::Integer(3)]),
         ] {
             assert_eq!(value_to_bytes_len(&v), value_to_bytes(&v).len() as u64);
         }
     }
 
     fn assert_memory_accounting(mgr: &SortedIndexManager) {
-        let single: usize = mgr.indices.read().values().map(|idx| {
-            std::mem::size_of::<SortedColumnIndex>() + idx.entries.iter().map(|(k, ids)| btree_entry_bytes(std::iter::once(k), ids.len())).sum::<usize>()
-        }).sum();
-        let composite: usize = mgr.composite.read().values().map(|idx| {
-            let eb = match &idx.entries {
-                CompositeEntries::Empty => 0,
-                CompositeEntries::PairScalar { map, .. } => map.values().map(|ids| PAIR_SCALAR_ENTRY_BYTES + ids.len() * std::mem::size_of::<EntityId>()).sum(),
-                CompositeEntries::Generic(map) => map.iter().map(|(k, ids)| btree_entry_bytes(k.iter(), ids.len())).sum(),
-            };
-            std::mem::size_of::<SortedCompositeIndex>() + eb
-        }).sum();
+        let single: usize = mgr
+            .indices
+            .read()
+            .values()
+            .map(|idx| {
+                std::mem::size_of::<SortedColumnIndex>()
+                    + idx
+                        .entries
+                        .iter()
+                        .map(|(k, ids)| btree_entry_bytes(std::iter::once(k), ids.len()))
+                        .sum::<usize>()
+            })
+            .sum();
+        let composite: usize = mgr
+            .composite
+            .read()
+            .values()
+            .map(|idx| {
+                let eb = match &idx.entries {
+                    CompositeEntries::Empty => 0,
+                    CompositeEntries::PairScalar { map, .. } => map
+                        .values()
+                        .map(|ids| {
+                            PAIR_SCALAR_ENTRY_BYTES + ids.len() * std::mem::size_of::<EntityId>()
+                        })
+                        .sum(),
+                    CompositeEntries::Generic(map) => map
+                        .iter()
+                        .map(|(k, ids)| btree_entry_bytes(k.iter(), ids.len()))
+                        .sum(),
+                };
+                std::mem::size_of::<SortedCompositeIndex>() + eb
+            })
+            .sum();
         assert_eq!(mgr.memory_bytes(), (single + composite) as u64);
     }
 
     #[test]
     fn memory_accounting_tracks_sorted_updates_deletes_and_rebuilds() {
         let mgr = SortedIndexManager::new();
-        mgr.indices.write().insert(("items".into(), "key".into()), SortedColumnIndex::new());
+        mgr.indices
+            .write()
+            .insert(("items".into(), "key".into()), SortedColumnIndex::new());
         let c = cols(&["key", "group"]);
         let mut entities = Vec::new();
         for id in 0..128 {
             let v = Value::text(format!("key-{}", id % 13));
             mgr.insert_one("items", "key", &v, EntityId::new(id));
             mgr.insert_one("items", "key", &v, EntityId::new(id));
-            entities.push((EntityId::new(id), vec![("key".into(), v), ("group".into(), Value::Integer(1))]));
+            entities.push((
+                EntityId::new(id),
+                vec![("key".into(), v), ("group".into(), Value::Integer(1))],
+            ));
             assert_memory_accounting(&mgr);
         }
         mgr.build_composite("items", &c, &entities);
@@ -4293,7 +4535,10 @@ mod tests {
         for (id, fields) in &entities {
             mgr.delete_one("items", "key", &fields[0].1, *id);
             mgr.delete_one("items", "key", &fields[0].1, *id);
-            let upd = row(&[("key", Value::text("updated")), ("group", Value::Integer(2))]);
+            let upd = row(&[
+                ("key", Value::text("updated")),
+                ("group", Value::Integer(2)),
+            ]);
             mgr.composite_entity_update("items", &c, *id, fields, &upd);
             assert_memory_accounting(&mgr);
             mgr.composite_entity_update("items", &c, *id, &upd, &[]);
@@ -4310,7 +4555,10 @@ mod tests {
     fn h3_cell_value_encodes_geopoint_to_unsigned_cell() {
         let paris = Value::GeoPoint(48_856_600, 2_352_200);
         let cell = h3_cell_value(&paris, 9).expect("geopoint");
-        assert_eq!(cell, Value::UnsignedInteger(crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9)));
+        assert_eq!(
+            cell,
+            Value::UnsignedInteger(crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9))
+        );
         assert_ne!(cell, Value::UnsignedInteger(0));
         assert_ne!(h3_cell_value(&paris, 12).unwrap(), cell);
     }
@@ -4324,8 +4572,14 @@ mod tests {
     #[test]
     fn h3_cell_value_uses_shared_geo_recognition_for_json_objects() {
         let expected = Value::UnsignedInteger(crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9));
-        for raw in [br#"{"latitude":48.8566,"longitude":2.3522}"#.as_slice(), br#"{"type":"Point","coordinates":[2.3522,48.8566]}"#.as_slice()] {
-            assert_eq!(h3_cell_value(&Value::Json(raw.to_vec()), 9), Some(expected.clone()));
+        for raw in [
+            br#"{"latitude":48.8566,"longitude":2.3522}"#.as_slice(),
+            br#"{"type":"Point","coordinates":[2.3522,48.8566]}"#.as_slice(),
+        ] {
+            assert_eq!(
+                h3_cell_value(&Value::Json(raw.to_vec()), 9),
+                Some(expected.clone())
+            );
         }
     }
 
@@ -4347,7 +4601,10 @@ mod tests {
     #[test]
     fn derive_h3_cell_entities_skips_missing_and_non_geo_rows() {
         let entities = vec![
-            (EntityId::new(1), row(&[("loc", Value::GeoPoint(48_856_600, 2_352_200))])),
+            (
+                EntityId::new(1),
+                row(&[("loc", Value::GeoPoint(48_856_600, 2_352_200))]),
+            ),
             (EntityId::new(2), row(&[("id", Value::Integer(2))])),
             (EntityId::new(3), row(&[("loc", Value::Integer(0))])),
         ];
@@ -4360,53 +4617,124 @@ mod tests {
     #[test]
     fn test_sorted_key_supports_text_ranges() {
         let mut idx = SortedColumnIndex::new();
-        for (id, t) in [(1, "alpha"), (2, "bravo"), (3, "charlie")] { idx.insert(skey(&Value::text(t)), EntityId::new(id)); }
-        assert_eq!(ids(&idx.greater_than(skey(&Value::text("alpha"))).unwrap()), vec![2, 3]);
-        assert_eq!(ids(&idx.less_equal(skey(&Value::text("alpha"))).unwrap()), vec![1]);
-        assert_eq!(ids(&idx.range(skey(&Value::text("bravo")), skey(&Value::text("charlie"))).unwrap()), vec![2, 3]);
+        for (id, t) in [(1, "alpha"), (2, "bravo"), (3, "charlie")] {
+            idx.insert(skey(&Value::text(t)), EntityId::new(id));
+        }
+        assert_eq!(
+            ids(&idx.greater_than(skey(&Value::text("alpha"))).unwrap()),
+            vec![2, 3]
+        );
+        assert_eq!(
+            ids(&idx.less_equal(skey(&Value::text("alpha"))).unwrap()),
+            vec![1]
+        );
+        assert_eq!(
+            ids(&idx
+                .range(skey(&Value::text("bravo")), skey(&Value::text("charlie")))
+                .unwrap()),
+            vec![2, 3]
+        );
     }
 
     #[test]
     fn test_sorted_index_disables_range_lookup_when_mixed_families_are_present() {
         let mgr = SortedIndexManager::new();
-        mgr.build_index("numbers", "score", &[
-            (EntityId::new(1), row(&[("score", Value::Integer(10))])),
-            (EntityId::new(2), row(&[("score", Value::Float(10.5))])),
-        ]);
-        assert_eq!(mgr.range_lookup("numbers", "score", skey(&Value::Integer(0)), skey(&Value::Integer(20))), None);
+        mgr.build_index(
+            "numbers",
+            "score",
+            &[
+                (EntityId::new(1), row(&[("score", Value::Integer(10))])),
+                (EntityId::new(2), row(&[("score", Value::Float(10.5))])),
+            ],
+        );
+        assert_eq!(
+            mgr.range_lookup(
+                "numbers",
+                "score",
+                skey(&Value::Integer(0)),
+                skey(&Value::Integer(20))
+            ),
+            None
+        );
     }
 
     #[test]
     fn test_sorted_index_keeps_exact_in_lookup_when_mixed_families_are_present() {
         let mgr = SortedIndexManager::new();
-        mgr.build_index("mixed_table", "mixed", &[
-            (EntityId::new(1), row(&[("mixed", Value::Integer(10))])),
-            (EntityId::new(2), row(&[("mixed", Value::text("ten"))])),
-        ]);
-        assert_eq!(ids(&mgr.in_lookup_limited("mixed_table", "mixed", &[skey(&Value::Integer(10))], 10).unwrap()), vec![1]);
+        mgr.build_index(
+            "mixed_table",
+            "mixed",
+            &[
+                (EntityId::new(1), row(&[("mixed", Value::Integer(10))])),
+                (EntityId::new(2), row(&[("mixed", Value::text("ten"))])),
+            ],
+        );
+        assert_eq!(
+            ids(&mgr
+                .in_lookup_limited("mixed_table", "mixed", &[skey(&Value::Integer(10))], 10)
+                .unwrap()),
+            vec![1]
+        );
     }
 
     #[test]
     fn test_index_entity_insert_errors_when_registered_hash_index_is_missing() {
         let store = IndexStore::new();
-        register_only(&store, "idx_email", "users", &["email"], IndexMethodKind::Hash, false);
-        let err = store.index_entity_insert("users", EntityId::new(1), &row(&[("email", Value::text("a@b.com"))])).expect_err("missing");
+        register_only(
+            &store,
+            "idx_email",
+            "users",
+            &["email"],
+            IndexMethodKind::Hash,
+            false,
+        );
+        let err = store
+            .index_entity_insert(
+                "users",
+                EntityId::new(1),
+                &row(&[("email", Value::text("a@b.com"))]),
+            )
+            .expect_err("missing");
         assert!(err.contains("idx_email") && err.contains("users"));
     }
 
     #[test]
     fn test_index_entity_insert_batch_maintains_composite_btree() {
         let store = IndexStore::new();
-        add_index(&store, "idx_city_age", "users", &["city", "age"], IndexMethodKind::BTree, false);
+        add_index(
+            &store,
+            "idx_city_age",
+            "users",
+            &["city", "age"],
+            IndexMethodKind::BTree,
+            false,
+        );
         let rows = vec![
-            (EntityId::new(1), row(&[("city", Value::text("NYC")), ("age", Value::Integer(30))])),
-            (EntityId::new(2), row(&[("city", Value::text("LA")), ("age", Value::Integer(30))])),
-            (EntityId::new(3), row(&[("city", Value::text("NYC")), ("age", Value::Integer(40))])),
+            (
+                EntityId::new(1),
+                row(&[("city", Value::text("NYC")), ("age", Value::Integer(30))]),
+            ),
+            (
+                EntityId::new(2),
+                row(&[("city", Value::text("LA")), ("age", Value::Integer(30))]),
+            ),
+            (
+                EntityId::new(3),
+                row(&[("city", Value::text("NYC")), ("age", Value::Integer(40))]),
+            ),
         ];
         store.index_entity_insert_batch("users", &rows).unwrap();
-        let found = store.sorted.composite_prefix_range_lookup(
-            "users", &cols(&["city", "age"]), &[skey(&Value::text("NYC"))], skey(&Value::Integer(20)), skey(&Value::Integer(45)), 10,
-        ).unwrap();
+        let found = store
+            .sorted
+            .composite_prefix_range_lookup(
+                "users",
+                &cols(&["city", "age"]),
+                &[skey(&Value::text("NYC"))],
+                skey(&Value::Integer(20)),
+                skey(&Value::Integer(45)),
+                10,
+            )
+            .unwrap();
         assert_eq!(ids(&found), vec![1, 3]);
     }
 
@@ -4416,27 +4744,58 @@ mod tests {
         provision_hash_index(&store);
         let (id, f) = (EntityId::new(7), row(&[("email", Value::text("a@b.com"))]));
         store.index_entity_insert("users", id, &f).unwrap();
-        assert_eq!(ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()), vec![7]);
+        assert_eq!(
+            ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
+            vec![7]
+        );
         store.index_entity_delete("users", id, &f).unwrap();
-        assert!(store.hash_lookup("users", "idx_email", b"a@b.com").unwrap().is_empty());
+        assert!(store
+            .hash_lookup("users", "idx_email", b"a@b.com")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn test_index_entity_delete_tolerates_missing_index() {
         let store = IndexStore::new();
-        register_only(&store, "idx_email", "users", &["email"], IndexMethodKind::Hash, false);
-        store.index_entity_delete("users", EntityId::new(1), &row(&[("email", Value::text("a@b.com"))])).expect("tolerate");
+        register_only(
+            &store,
+            "idx_email",
+            "users",
+            &["email"],
+            IndexMethodKind::Hash,
+            false,
+        );
+        store
+            .index_entity_delete(
+                "users",
+                EntityId::new(1),
+                &row(&[("email", Value::text("a@b.com"))]),
+            )
+            .expect("tolerate");
     }
 
     #[test]
     fn test_index_entity_update_moves_row_to_new_key() {
         let store = IndexStore::new();
         provision_hash_index(&store);
-        let (id, old, new) = (EntityId::new(11), row(&[("email", Value::text("old@x.com"))]), row(&[("email", Value::text("new@x.com"))]));
+        let (id, old, new) = (
+            EntityId::new(11),
+            row(&[("email", Value::text("old@x.com"))]),
+            row(&[("email", Value::text("new@x.com"))]),
+        );
         store.index_entity_insert("users", id, &old).unwrap();
         store.index_entity_update("users", id, &old, &new).unwrap();
-        assert!(store.hash_lookup("users", "idx_email", b"old@x.com").unwrap().is_empty());
-        assert_eq!(ids(&store.hash_lookup("users", "idx_email", b"new@x.com").unwrap()), vec![11]);
+        assert!(store
+            .hash_lookup("users", "idx_email", b"old@x.com")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ids(&store
+                .hash_lookup("users", "idx_email", b"new@x.com")
+                .unwrap()),
+            vec![11]
+        );
     }
 
     #[test]
@@ -4445,27 +4804,55 @@ mod tests {
         provision_hash_index(&store);
         let (id, same) = (EntityId::new(13), row(&[("email", Value::text("a@b.com"))]));
         store.index_entity_insert("users", id, &same).unwrap();
-        store.index_entity_update("users", id, &same, &same).unwrap();
-        assert_eq!(ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()), vec![13]);
+        store
+            .index_entity_update("users", id, &same, &same)
+            .unwrap();
+        assert_eq!(
+            ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
+            vec![13]
+        );
     }
 
     #[test]
     fn test_index_entity_update_indexes_newly_added_column() {
         let store = IndexStore::new();
         provision_hash_index(&store);
-        store.index_entity_update("users", EntityId::new(17), &[], &row(&[("email", Value::text("fresh@x.com"))])).unwrap();
-        assert_eq!(ids(&store.hash_lookup("users", "idx_email", b"fresh@x.com").unwrap()), vec![17]);
+        store
+            .index_entity_update(
+                "users",
+                EntityId::new(17),
+                &[],
+                &row(&[("email", Value::text("fresh@x.com"))]),
+            )
+            .unwrap();
+        assert_eq!(
+            ids(&store
+                .hash_lookup("users", "idx_email", b"fresh@x.com")
+                .unwrap()),
+            vec![17]
+        );
     }
 
     #[test]
     fn test_index_entity_update_removes_dropped_column() {
         let store = IndexStore::new();
         provision_hash_index(&store);
-        let (id, old) = (EntityId::new(19), row(&[("email", Value::text("bye@x.com"))]));
+        let (id, old) = (
+            EntityId::new(19),
+            row(&[("email", Value::text("bye@x.com"))]),
+        );
         store.index_entity_insert("users", id, &old).unwrap();
-        assert_eq!(ids(&store.hash_lookup("users", "idx_email", b"bye@x.com").unwrap()), vec![19]);
+        assert_eq!(
+            ids(&store
+                .hash_lookup("users", "idx_email", b"bye@x.com")
+                .unwrap()),
+            vec![19]
+        );
         store.index_entity_update("users", id, &old, &[]).unwrap();
-        assert!(store.hash_lookup("users", "idx_email", b"bye@x.com").unwrap().is_empty());
+        assert!(store
+            .hash_lookup("users", "idx_email", b"bye@x.com")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -4473,9 +4860,27 @@ mod tests {
         let store = IndexStore::new();
         provision_hash_index(&store);
         let id = EntityId::new(23);
-        store.index_entity_insert("users", id, &row(&[("email", Value::text("a@b.com"))])).unwrap();
-        store.index_entity_update("users", id, &row(&[("email", Value::text("a@b.com")), ("age", Value::Integer(30))]), &row(&[("email", Value::text("a@b.com")), ("age", Value::Integer(31))])).unwrap();
-        assert_eq!(ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()), vec![23]);
+        store
+            .index_entity_insert("users", id, &row(&[("email", Value::text("a@b.com"))]))
+            .unwrap();
+        store
+            .index_entity_update(
+                "users",
+                id,
+                &row(&[
+                    ("email", Value::text("a@b.com")),
+                    ("age", Value::Integer(30)),
+                ]),
+                &row(&[
+                    ("email", Value::text("a@b.com")),
+                    ("age", Value::Integer(31)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
+            vec![23]
+        );
     }
 }
 
@@ -4499,7 +4904,9 @@ mod checkpoint_gate_tests {
         let writer = thread::spawn(move || {
             started_tx.send(()).unwrap();
             let _guard = idx.begin_indexed_mutation("t");
-            marked_tx.send(idx.indexed_mutation_active_for("t")).unwrap();
+            marked_tx
+                .send(idx.indexed_mutation_active_for("t"))
+                .unwrap();
         });
         started_rx.recv().unwrap();
         assert!(marked_rx.recv_timeout(Duration::from_millis(150)).is_err());
@@ -4535,10 +4942,18 @@ mod checkpoint_gate_tests {
         let (admitted, waited) = thread::spawn(move || {
             let b = Instant::now();
             (other.admit_checkpoint(SHORT).is_some(), b.elapsed())
-        }).join().unwrap();
+        })
+        .join()
+        .unwrap();
         assert!(!admitted && waited >= SHORT);
         let other = Arc::clone(&gate);
-        let waited = thread::spawn(move || { let b = Instant::now(); drop(other.admit_mutation(LONG)); b.elapsed() }).join().unwrap();
+        let waited = thread::spawn(move || {
+            let b = Instant::now();
+            drop(other.admit_mutation(LONG));
+            b.elapsed()
+        })
+        .join()
+        .unwrap();
         assert!(waited < Duration::from_secs(1), "{waited:?}");
         let other = Arc::clone(&gate);
         let cp = thread::spawn(move || other.admit_checkpoint(LONG).is_some());
@@ -4587,7 +5002,10 @@ mod checkpoint_gate_tests {
         let b = Instant::now();
         let adm = gate.admit_mutation(SHORT);
         let waited = b.elapsed();
-        assert!(waited >= SHORT && waited < Duration::from_secs(2), "{waited:?}");
+        assert!(
+            waited >= SHORT && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
         drop(adm);
         rel_tx.send(()).unwrap();
         cp.join().unwrap();

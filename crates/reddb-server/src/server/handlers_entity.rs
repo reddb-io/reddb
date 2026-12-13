@@ -814,24 +814,22 @@ impl RedDBServer {
         tree_name: &str,
         node_id: u64,
     ) -> HttpResponse {
-        tree_result_response(
-            self.tree_use_cases()
-                .delete_node(crate::application::DeleteTreeNodeInput {
-                    collection: collection.to_string(),
-                    tree_name: tree_name.to_string(),
-                    node_id,
-                }),
-        )
+        tree_result_response(self.tree_use_cases().delete_node(
+            crate::application::DeleteTreeNodeInput {
+                collection: collection.to_string(),
+                tree_name: tree_name.to_string(),
+                node_id,
+            },
+        ))
     }
 
     pub(crate) fn handle_tree_validate(&self, collection: &str, tree_name: &str) -> HttpResponse {
-        tree_result_response(
-            self.tree_use_cases()
-                .validate(crate::application::ValidateTreeInput {
-                    collection: collection.to_string(),
-                    tree_name: tree_name.to_string(),
-                }),
-        )
+        tree_result_response(self.tree_use_cases().validate(
+            crate::application::ValidateTreeInput {
+                collection: collection.to_string(),
+                tree_name: tree_name.to_string(),
+            },
+        ))
     }
 
     pub(crate) fn handle_tree_rebalance(
@@ -1547,7 +1545,12 @@ mod tests {
 
     fn create_table(server: &RedDBServer, ddl: &str) {
         let r = server.handle_query(format!(r#"{{"query": "{ddl}"}}"#).into_bytes());
-        assert_eq!(r.status, 200, "ddl failed: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            200,
+            "ddl failed: {}",
+            String::from_utf8_lossy(&r.body)
+        );
     }
 
     fn assert_bulk_embed_400(body: &str, expected_needle: Option<&str>) {
@@ -1557,7 +1560,10 @@ mod tests {
         assert_eq!(r.status, 400);
         if let Some(needle) = expected_needle {
             let text = String::from_utf8_lossy(&r.body);
-            assert!(text.contains(needle), "expected {needle} error, got: {text}");
+            assert!(
+                text.contains(needle),
+                "expected {needle} error, got: {text}"
+            );
         }
     }
 
@@ -1612,12 +1618,18 @@ mod tests {
 
     #[test]
     fn bulk_rows_empty_items_returns_400() {
-        assert_eq!(post_bulk_rows(&make_server(), "any", r#"{"items": []}"#).status, 400);
+        assert_eq!(
+            post_bulk_rows(&make_server(), "any", r#"{"items": []}"#).status,
+            400
+        );
     }
 
     #[test]
     fn bulk_rows_missing_items_returns_400() {
-        assert_eq!(post_bulk_rows(&make_server(), "any", r#"{"rows": []}"#).status, 400);
+        assert_eq!(
+            post_bulk_rows(&make_server(), "any", r#"{"rows": []}"#).status,
+            400
+        );
     }
 
     #[test]
@@ -1646,9 +1658,15 @@ mod tests {
         let r = post_batch(&server, "events", &body, None);
         assert_eq!(r.status, 413, "{}", String::from_utf8_lossy(&r.body));
         let text = String::from_utf8_lossy(&r.body);
-        assert!(text.contains("BatchTooLarge") && text.contains("\"code\":\"BatchTooLarge\""), "{text}");
+        assert!(
+            text.contains("BatchTooLarge") && text.contains("\"code\":\"BatchTooLarge\""),
+            "{text}"
+        );
         let scan_text = scan_body(&server, "events");
-        assert!(!scan_text.contains("\"id\":1"), "oversize batch leaked rows: {scan_text}");
+        assert!(
+            !scan_text.contains("\"id\":1"),
+            "oversize batch leaked rows: {scan_text}"
+        );
     }
 
     #[test]
@@ -1659,32 +1677,58 @@ mod tests {
         let r = post_batch(&server, "events", body, None);
         assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
         let text = String::from_utf8_lossy(&r.body);
-        assert!(text.contains("\"row_index\":1") && text.contains("RowParseFailure"), "{text}");
+        assert!(
+            text.contains("\"row_index\":1") && text.contains("RowParseFailure"),
+            "{text}"
+        );
         let scan_text = scan_body(&server, "events");
-        assert!(!scan_text.contains("\"id\":1"), "row 0 leaked despite row 1 rejection: {scan_text}");
+        assert!(
+            !scan_text.contains("\"id\":1"),
+            "row 0 leaked despite row 1 rejection: {scan_text}"
+        );
     }
 
     #[test]
     fn batch_insert_idempotency_key_replays_committed_result() {
         let server = make_server();
         create_table(&server, "CREATE TABLE events (id INTEGER, name TEXT)");
-        let r1 = post_batch(&server, "events", r#"[{"fields": {"id": 1, "name": "first"}}]"#, Some("replay-token-1"));
+        let r1 = post_batch(
+            &server,
+            "events",
+            r#"[{"fields": {"id": 1, "name": "first"}}]"#,
+            Some("replay-token-1"),
+        );
         assert_eq!(r1.status, 200);
         let body1 = String::from_utf8_lossy(&r1.body).to_string();
 
-        let r2 = post_batch(&server, "events", r#"[{"fields": {"id": 2, "name": "second"}}]"#, Some("replay-token-1"));
+        let r2 = post_batch(
+            &server,
+            "events",
+            r#"[{"fields": {"id": 2, "name": "second"}}]"#,
+            Some("replay-token-1"),
+        );
         assert_eq!(r2.status, 200);
-        assert_eq!(String::from_utf8_lossy(&r2.body), body1, "replay must return the committed body byte-for-byte");
+        assert_eq!(
+            String::from_utf8_lossy(&r2.body),
+            body1,
+            "replay must return the committed body byte-for-byte"
+        );
 
         let scan_text = scan_body(&server, "events");
-        assert!(scan_text.contains("\"name\":\"first\"") && !scan_text.contains("\"name\":\"second\""), "{scan_text}");
+        assert!(
+            scan_text.contains("\"name\":\"first\"") && !scan_text.contains("\"name\":\"second\""),
+            "{scan_text}"
+        );
     }
 
     #[test]
     fn failed_atomic_receipt_commit_leaves_no_rows_or_false_replay() {
         use std::sync::atomic::Ordering;
         let server = make_server();
-        create_table(&server, "CREATE TABLE receipt_failure (id INTEGER, name TEXT)");
+        create_table(
+            &server,
+            "CREATE TABLE receipt_failure (id INTEGER, name TEXT)",
+        );
         server
             .runtime()
             .db()
@@ -1693,33 +1737,67 @@ mod tests {
             .store(true, Ordering::Release);
 
         let body = r#"[{"fields": {"id": 1, "name": "first-attempt"}}]"#;
-        let failed = post_batch(&server, "receipt_failure", body, Some("atomic-failure-token"));
-        assert_eq!(failed.status, 400, "{}", String::from_utf8_lossy(&failed.body));
+        let failed = post_batch(
+            &server,
+            "receipt_failure",
+            body,
+            Some("atomic-failure-token"),
+        );
+        assert_eq!(
+            failed.status,
+            400,
+            "{}",
+            String::from_utf8_lossy(&failed.body)
+        );
         assert!(
             !scan_body(&server, "receipt_failure").contains("first-attempt"),
             "a failed WAL batch exposed its data rows"
         );
 
-        let retry = post_batch(&server, "receipt_failure", body, Some("atomic-failure-token"));
-        assert_eq!(retry.status, 200, "{}", String::from_utf8_lossy(&retry.body));
+        let retry = post_batch(
+            &server,
+            "receipt_failure",
+            body,
+            Some("atomic-failure-token"),
+        );
+        assert_eq!(
+            retry.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&retry.body)
+        );
         let after_retry = scan_body(&server, "receipt_failure");
-        assert!(after_retry.contains("first-attempt") && after_retry.contains("\"total\":1"), "{after_retry}");
+        assert!(
+            after_retry.contains("first-attempt") && after_retry.contains("\"total\":1"),
+            "{after_retry}"
+        );
     }
 
     #[test]
     fn batch_insert_schema_validation_rejects_unknown_field() {
         use crate::runtime::analytics_schema_registry as reg;
         let server = make_server();
-        create_table(&server, "CREATE TABLE events (event_name TEXT, payload TEXT)");
-        let schema = r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
-        reg::register(server.runtime().db().store().as_ref(), "click", schema).expect("register schema");
+        create_table(
+            &server,
+            "CREATE TABLE events (event_name TEXT, payload TEXT)",
+        );
+        let schema =
+            r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
+        reg::register(server.runtime().db().store().as_ref(), "click", schema)
+            .expect("register schema");
 
         let body = r#"[{"fields": {"event_name": "click", "payload": "{\"url\":\"/a\"}"}},{"fields": {"event_name": "click", "payload": "{\"url\":\"/b\",\"extra\":1}"}}]"#;
         let r = post_batch(&server, "events", body, None);
         assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
         let text = String::from_utf8_lossy(&r.body);
-        assert!(text.contains("RowSchemaRejected") && text.contains("\"row_index\":1"), "{text}");
+        assert!(
+            text.contains("RowSchemaRejected") && text.contains("\"row_index\":1"),
+            "{text}"
+        );
         let scan_text = scan_body(&server, "events");
-        assert!(!scan_text.contains("\"url\":\"/a\""), "row 0 leaked despite row 1 schema rejection: {scan_text}");
+        assert!(
+            !scan_text.contains("\"url\":\"/a\""),
+            "row 0 leaked despite row 1 schema rejection: {scan_text}"
+        );
     }
 }

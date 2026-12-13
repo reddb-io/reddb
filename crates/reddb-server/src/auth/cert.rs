@@ -252,8 +252,15 @@ mod tests {
         }
     }
 
-    fn auth_with(mode: CertIdentityMode, mutate: impl FnOnce(&mut CertAuthConfig)) -> CertAuthenticator {
-        let mut config = CertAuthConfig { enabled: true, identity_mode: mode, ..CertAuthConfig::default() };
+    fn auth_with(
+        mode: CertIdentityMode,
+        mutate: impl FnOnce(&mut CertAuthConfig),
+    ) -> CertAuthenticator {
+        let mut config = CertAuthConfig {
+            enabled: true,
+            identity_mode: mode,
+            ..CertAuthConfig::default()
+        };
         mutate(&mut config);
         CertAuthenticator::new(config)
     }
@@ -297,12 +304,16 @@ mod tests {
     #[test]
     fn role_extension_overrides_default_role() {
         let mut cert = base_cert();
-        cert.extensions.insert("1.3.6.1.4.1.99999.1".into(), b"admin".to_vec());
+        cert.extensions
+            .insert("1.3.6.1.4.1.99999.1".into(), b"admin".to_vec());
         let auth = auth_with(CertIdentityMode::CommonName, |c| {
             c.role_oid = Some("1.3.6.1.4.1.99999.1".into());
             c.map_to_existing_users = false;
         });
-        assert_eq!(auth.validate(&cert, NOW, |_| None).unwrap().role, Role::Admin);
+        assert_eq!(
+            auth.validate(&cert, NOW, |_| None).unwrap().role,
+            Role::Admin
+        );
     }
 
     #[test]

@@ -28,9 +28,9 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use super::context_index::ContextIndex;
+use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, RowData, UnifiedEntity};
 #[cfg(test)]
 use super::entity::{EmbeddingSlot, TimeSeriesPointKind};
-use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, RowData, UnifiedEntity};
 use super::manager::{ManagerConfig, ManagerStats, SegmentManager};
 #[cfg(test)]
 use super::metadata::MetadataValue;
@@ -536,8 +536,8 @@ mod native_helpers;
 mod recovery_xid;
 pub mod secondary_index;
 
-pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
 use self::commit::StoreCommitCoordinator;
+pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
 
 #[cfg(test)]
 mod shared_state_tests {

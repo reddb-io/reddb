@@ -92,7 +92,11 @@ fn write_constraint(buf: &mut Vec<u8>, constraint: &Constraint) {
     if let Some(ref table) = constraint.ref_table {
         buf.push(1);
         write_string(buf, table);
-        write_list(buf, constraint.ref_columns.as_deref().unwrap_or(&[]), |b, s| write_string(b, s));
+        write_list(
+            buf,
+            constraint.ref_columns.as_deref().unwrap_or(&[]),
+            |b, s| write_string(b, s),
+        );
     } else {
         buf.push(0);
     }
@@ -109,8 +113,14 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], TableDefError> {
-        let end = self.pos.checked_add(n).ok_or(TableDefError::TruncatedData)?;
-        let slice = self.data.get(self.pos..end).ok_or(TableDefError::TruncatedData)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(TableDefError::TruncatedData)?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(TableDefError::TruncatedData)?;
         self.pos = end;
         Ok(slice)
     }
@@ -124,11 +134,15 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, TableDefError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("u32 checked")))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("u32 checked"),
+        ))
     }
 
     fn u64(&mut self) -> Result<u64, TableDefError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("u64 checked")))
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("u64 checked"),
+        ))
     }
 
     fn varint(&mut self) -> Result<u64, TableDefError> {
@@ -155,7 +169,10 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.bytes()?).map_err(|_| TableDefError::TruncatedData)
     }
 
-    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T, TableDefError>) -> Result<Vec<T>, TableDefError> {
+    fn list<T>(
+        &mut self,
+        mut f: impl FnMut(&mut Self) -> Result<T, TableDefError>,
+    ) -> Result<Vec<T>, TableDefError> {
         let count = self.varint()?;
         let mut out = Vec::new();
         for _ in 0..count {
@@ -179,7 +196,16 @@ pub fn decode_table_def(data: &[u8]) -> Result<TableDef, TableDefError> {
     let primary_key = r.list(Reader::string)?;
     let indexes = r.list(read_index)?;
     let constraints = r.list(read_constraint)?;
-    Ok(TableDef { name, version, created_at, updated_at, columns, primary_key, indexes, constraints })
+    Ok(TableDef {
+        name,
+        version,
+        created_at,
+        updated_at,
+        columns,
+        primary_key,
+        indexes,
+        constraints,
+    })
 }
 
 fn read_column(r: &mut Reader<'_>) -> Result<ColumnDef, TableDefError> {
@@ -227,14 +253,21 @@ fn read_index(r: &mut Reader<'_>) -> Result<IndexDef, TableDefError> {
 
 fn read_constraint(r: &mut Reader<'_>) -> Result<Constraint, TableDefError> {
     let name = r.string()?;
-    let constraint_type = ConstraintType::from_byte(r.u8()?).ok_or(TableDefError::InvalidConstraintType)?;
+    let constraint_type =
+        ConstraintType::from_byte(r.u8()?).ok_or(TableDefError::InvalidConstraintType)?;
     let columns = r.list(Reader::string)?;
     let (ref_table, ref_columns) = if r.bool()? {
         (Some(r.string()?), Some(r.list(Reader::string)?))
     } else {
         (None, None)
     };
-    Ok(Constraint { name, constraint_type, columns, ref_table, ref_columns })
+    Ok(Constraint {
+        name,
+        constraint_type,
+        columns,
+        ref_table,
+        ref_columns,
+    })
 }
 
 // ============================================================================
@@ -267,12 +300,18 @@ mod tests {
 
     #[test]
     fn table_def_rejects_bad_input() {
-        assert_eq!(decode_table_def(&[0u8; 2]), Err(TableDefError::TruncatedData));
+        assert_eq!(
+            decode_table_def(&[0u8; 2]),
+            Err(TableDefError::TruncatedData)
+        );
         let encoded = encode_table_def(&TableDef::new("t"));
         let mut bad = encoded.clone();
         bad[0] = b'X';
         assert_eq!(decode_table_def(&bad), Err(TableDefError::InvalidMagic));
-        assert_eq!(decode_table_def(&encoded[..encoded.len() - 1]), Err(TableDefError::TruncatedData));
+        assert_eq!(
+            decode_table_def(&encoded[..encoded.len() - 1]),
+            Err(TableDefError::TruncatedData)
+        );
     }
 
     #[test]
@@ -282,6 +321,9 @@ mod tests {
         write_string(&mut encoded, "t");
         encoded.extend_from_slice(&[0u8; 16]);
         write_varint(&mut encoded, u64::MAX);
-        assert_eq!(decode_table_def(&encoded), Err(TableDefError::TruncatedData));
+        assert_eq!(
+            decode_table_def(&encoded),
+            Err(TableDefError::TruncatedData)
+        );
     }
 }

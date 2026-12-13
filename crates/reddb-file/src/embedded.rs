@@ -83,10 +83,7 @@ pub enum RdbFileError {
                  into the damaged file (ADR 0074 §2/§4).",
         path.display()
     )]
-    ZoneUnrecoverable {
-        zone: &'static str,
-        path: PathBuf,
-    },
+    ZoneUnrecoverable { zone: &'static str, path: PathBuf },
 }
 
 impl From<std::io::Error> for RdbFileError {
@@ -104,7 +101,11 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 fn other_copy_index(copy_index: u8) -> u8 {
-    if copy_index == 0 { 1 } else { 0 }
+    if copy_index == 0 {
+        1
+    } else {
+        0
+    }
 }
 
 pub const EMBEDDED_RDB_SUPERBLOCK_SIZE: u64 = 4096;
@@ -389,7 +390,9 @@ fn next_snapshot_offset(
     }
 
     let mut live = vec![(open.manifest.snapshot_offset, open.manifest.snapshot_bytes)];
-    if let Some(other) = read_superblock_copy(file, other_copy_index(open.selected_superblock.copy_index))? {
+    if let Some(other) =
+        read_superblock_copy(file, other_copy_index(open.selected_superblock.copy_index))?
+    {
         live.push((other.snapshot_offset, other.snapshot_bytes));
     }
     let mut live_ranges = Vec::with_capacity(live.len());
@@ -412,7 +415,10 @@ fn next_snapshot_offset(
         let end = candidate
             .checked_add(len)
             .ok_or_else(|| invalid("embedded snapshot end overflow"))?;
-        if live_ranges.iter().all(|&(start, live_end)| end <= start || candidate >= live_end) {
+        if live_ranges
+            .iter()
+            .all(|&(start, live_end)| end <= start || candidate >= live_end)
+        {
             return Ok(candidate);
         }
     }
@@ -439,7 +445,9 @@ fn wal_region_start_checked(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<u64>
         .ok_or_else(|| invalid("embedded wal end overflow"))?;
     let append_boundary = open.manifest.wal_recovery_boundary;
     if append_boundary < wal_start || append_boundary > wal_end {
-        return Err(invalid(format!("invalid embedded wal boundary {append_boundary}")));
+        return Err(invalid(format!(
+            "invalid embedded wal boundary {append_boundary}"
+        )));
     }
     if open.manifest.wal_live_bytes > open.manifest.wal_region_bytes {
         return Err(invalid(format!(
@@ -564,7 +572,8 @@ fn scan_wal_bytes_mode(bytes: &[u8], collect_payloads: bool) -> WalScan {
             break;
         };
         if collect_payloads {
-            scan.payloads.push(bytes[frame.payload_start..frame.end].to_vec());
+            scan.payloads
+                .push(bytes[frame.payload_start..frame.end].to_vec());
         }
         scan.next_sequence = scan.next_sequence.saturating_add(1);
         scan.previous_frame_crc = frame.frame_crc;
@@ -581,15 +590,21 @@ struct DecodedWalFrame {
 }
 
 fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
 }
 
 fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 fn read_le_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset + 8)?.try_into().ok()?,
+    ))
 }
 
 fn decode_next_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<DecodedWalFrame> {
@@ -720,7 +735,9 @@ fn decode_superblock(copy_index: u8, bytes: &[u8]) -> RdbFileResult<EmbeddedRdbS
     }
     let version = take_u32(bytes, &mut cursor)?;
     if version != SUPERBLOCK_VERSION && version != LEGACY_SUPERBLOCK_VERSION {
-        return Err(invalid(format!("unsupported embedded superblock version {version}")));
+        return Err(invalid(format!(
+            "unsupported embedded superblock version {version}"
+        )));
     }
     let stored_copy_index = take_u8(bytes, &mut cursor)?;
     if stored_copy_index != copy_index {
@@ -782,7 +799,9 @@ fn decode_manifest(bytes: &[u8]) -> RdbFileResult<EmbeddedRdbManifest> {
     }
     let version = take_u32(bytes, &mut cursor)?;
     if version != MANIFEST_VERSION && version != LEGACY_MANIFEST_VERSION {
-        return Err(invalid(format!("unsupported embedded manifest version {version}")));
+        return Err(invalid(format!(
+            "unsupported embedded manifest version {version}"
+        )));
     }
     let wal_region_offset = take_u64(bytes, &mut cursor)?;
     let wal_region_bytes = take_u64(bytes, &mut cursor)?;
@@ -814,7 +833,9 @@ fn superblock_offset(copy_index: u8) -> RdbFileResult<u64> {
     match copy_index {
         0 => Ok(EMBEDDED_RDB_SUPERBLOCK_0_OFFSET),
         1 => Ok(EMBEDDED_RDB_SUPERBLOCK_1_OFFSET),
-        _ => Err(invalid(format!("invalid embedded superblock copy index {copy_index}"))),
+        _ => Err(invalid(format!(
+            "invalid embedded superblock copy index {copy_index}"
+        ))),
     }
 }
 
@@ -831,8 +852,8 @@ fn crash_inject(point: &str) {
     {
         // Cache the opt-in, not the point: a crash drill may arm it after warming the WAL.
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = cfg!(test)
-            || *ENABLED.get_or_init(|| std::env::var_os(CRASH_INJECT_ENV).is_some());
+        let enabled =
+            cfg!(test) || *ENABLED.get_or_init(|| std::env::var_os(CRASH_INJECT_ENV).is_some());
         if (enabled && std::env::var(CRASH_INJECT_ENV).as_deref() == Ok(point))
             || crate::buggify!(CRASH_INJECT_ENV, point)
         {
@@ -880,15 +901,21 @@ fn take_u8(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u8> {
 }
 
 fn take_u32(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u32> {
-    Ok(u32::from_le_bytes(take_bytes(bytes, cursor, 4)?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        take_bytes(bytes, cursor, 4)?.try_into().unwrap(),
+    ))
 }
 
 fn take_u64(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u64> {
-    Ok(u64::from_le_bytes(take_bytes(bytes, cursor, 8)?.try_into().unwrap()))
+    Ok(u64::from_le_bytes(
+        take_bytes(bytes, cursor, 8)?.try_into().unwrap(),
+    ))
 }
 
 fn take_u128(bytes: &[u8], cursor: &mut usize) -> RdbFileResult<u128> {
-    Ok(u128::from_le_bytes(take_bytes(bytes, cursor, 16)?.try_into().unwrap()))
+    Ok(u128::from_le_bytes(
+        take_bytes(bytes, cursor, 16)?.try_into().unwrap(),
+    ))
 }
 
 fn create_file(
@@ -938,7 +965,14 @@ fn create_file(
         checksum: 0,
     };
     write_superblock_copy(file, &base)?;
-    write_superblock_copy(file, &EmbeddedRdbSuperblock { copy_index: 1, generation: 2, ..base })?;
+    write_superblock_copy(
+        file,
+        &EmbeddedRdbSuperblock {
+            copy_index: 1,
+            generation: 2,
+            ..base
+        },
+    )?;
     file.sync_all()?;
     EmbeddedRdbArtifact::open_inner_with_file(file, path, true)
 }
@@ -1039,14 +1073,18 @@ fn compact_snapshot_file(
 ) -> RdbFileResult<EmbeddedRdbOpen> {
     let mut open = checkpoint_file_with_options(file, path, snapshot, 0, true, None)?;
     if read_superblock_copy(file, other_copy_index(open.selected_superblock.copy_index))?
-        .is_some_and(|sb| sb.wal_live_bytes > 0 || sb.snapshot_offset != open.manifest.snapshot_offset)
+        .is_some_and(|sb| {
+            sb.wal_live_bytes > 0 || sb.snapshot_offset != open.manifest.snapshot_offset
+        })
     {
         open = mirror_superblock_to_existing_snapshot(file, path, &open, None)?;
     }
 
     let aligned_snap = align_up(snapshot.len() as u64, SNAPSHOT_ALIGNMENT)?;
     let front_start = align_up(
-        open.manifest.wal_region_offset.saturating_add(WAL_REGION_BYTES),
+        open.manifest
+            .wal_region_offset
+            .saturating_add(WAL_REGION_BYTES),
         SNAPSHOT_ALIGNMENT,
     )?;
     let target_end = front_start
@@ -1060,12 +1098,14 @@ fn compact_snapshot_file(
         if open.manifest.snapshot_offset == front_start
             && open.manifest.wal_region_bytes > WAL_REGION_BYTES
         {
-            open = mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
+            open =
+                mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
             continue;
         }
         open = checkpoint_file_with_options(file, path, snapshot, 0, true, Some(WAL_REGION_BYTES))?;
         if file.file_len()? > target_end {
-            open = mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
+            open =
+                mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
         }
     }
     Ok(open)
@@ -1215,10 +1255,18 @@ fn append_file(
         }
     } else {
         let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
-        let selected = EmbeddedRdbSuperblock { checksum: 0, ..next_open.selected_superblock };
-        let expected = EmbeddedRdbSuperblock { checksum: 0, ..next_superblock };
+        let selected = EmbeddedRdbSuperblock {
+            checksum: 0,
+            ..next_open.selected_superblock
+        };
+        let expected = EmbeddedRdbSuperblock {
+            checksum: 0,
+            ..next_superblock
+        };
         if snapshot_validated && selected != expected {
-            return Err(invalid("published embedded WAL root did not survive read-back"));
+            return Err(invalid(
+                "published embedded WAL root did not survive read-back",
+            ));
         }
         next_open
     };

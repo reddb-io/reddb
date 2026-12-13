@@ -23,15 +23,24 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
 }
 
 fn ids_with_status(rt: &RedDBRuntime, table: &str, status: &str) -> Vec<i64> {
-    let mut found = ids(&exec(rt, &format!("SELECT id FROM {table} WHERE status = '{status}' ORDER BY id ASC")));
+    let mut found = ids(&exec(
+        rt,
+        &format!("SELECT id FROM {table} WHERE status = '{status}' ORDER BY id ASC"),
+    ));
     found.sort_unstable();
     found
 }
 
 fn seed_ready_pool(rt: &RedDBRuntime, table: &str, count: i64) {
     exec(rt, &format!("CREATE TABLE {table} (id INT, status TEXT)"));
-    let rows = (1..=count).map(|id| format!("({id}, 'ready')")).collect::<Vec<_>>().join(", ");
-    exec(rt, &format!("INSERT INTO {table} (id, status) VALUES {rows}"));
+    let rows = (1..=count)
+        .map(|id| format!("({id}, 'ready')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    exec(
+        rt,
+        &format!("INSERT INTO {table} (id, status) VALUES {rows}"),
+    );
 }
 
 fn claim_ready(rt: &RedDBRuntime, table: &str, claim_clause: &str) -> RuntimeQueryResult {
@@ -52,7 +61,10 @@ fn partial_claim_takes_up_to_n_and_returns_claimed_ids() {
     let claimed = claim_ready(&rt, "partial_pool", "CLAIM LIMIT 3");
     assert_eq!(claimed.affected_rows, 3);
     assert_eq!(ids(&claimed), vec![1, 2, 3]);
-    assert_eq!(ids_with_status(&rt, "partial_pool", "claimed"), vec![1, 2, 3]);
+    assert_eq!(
+        ids_with_status(&rt, "partial_pool", "claimed"),
+        vec![1, 2, 3]
+    );
     assert_eq!(ids_with_status(&rt, "partial_pool", "ready"), vec![4, 5]);
 }
 
@@ -107,7 +119,10 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
     seed_ready_pool(&rt, "exact_txn", 4);
     set_current_connection_id(160_802);
     exec(&rt, "BEGIN");
-    assert_eq!(claim_ready(&rt, "exact_txn", "CLAIM EXACT 2").affected_rows, 2);
+    assert_eq!(
+        claim_ready(&rt, "exact_txn", "CLAIM EXACT 2").affected_rows,
+        2
+    );
     exec(&rt, "COMMIT");
     assert_eq!(ids_with_status(&rt, "exact_txn", "claimed"), vec![1, 2]);
 
@@ -148,7 +163,10 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     set_current_connection_id(9001);
     exec(&rt, "COMMIT");
     clear_current_connection_id();
-    assert_eq!(ids_with_status(&rt, "claim_pool", "claimed"), vec![1, 2, 3, 4]);
+    assert_eq!(
+        ids_with_status(&rt, "claim_pool", "claimed"),
+        vec![1, 2, 3, 4]
+    );
 }
 
 #[test]
@@ -165,8 +183,14 @@ fn claim_obeys_both_read_and_update_policy() {
     }
     let claimed = as_tenant("acme", || claim_ready(&rt, "claim_rls", "CLAIM LIMIT 10"));
     assert_eq!((claimed.affected_rows, ids(&claimed)), (2, vec![1, 2]));
-    assert_eq!(as_tenant("globex", || ids_with_status(&rt, "claim_rls", "ready")), vec![3]);
-    assert_eq!(as_tenant("acme", || ids_with_status(&rt, "claim_rls", "done")), vec![4]);
+    assert_eq!(
+        as_tenant("globex", || ids_with_status(&rt, "claim_rls", "ready")),
+        vec![3]
+    );
+    assert_eq!(
+        as_tenant("acme", || ids_with_status(&rt, "claim_rls", "done")),
+        vec![4]
+    );
 }
 
 #[test]
@@ -187,6 +211,8 @@ fn cross_tenant_claim_is_denied() {
     assert_eq!(cross.affected_rows, 0);
     assert!(cross.result.records.is_empty());
 
-    let owned = as_tenant("globex", || claim_ready(&rt, "claim_tenants", "CLAIM LIMIT 10"));
+    let owned = as_tenant("globex", || {
+        claim_ready(&rt, "claim_tenants", "CLAIM LIMIT 10")
+    });
     assert_eq!(ids(&owned), vec![2, 3]);
 }

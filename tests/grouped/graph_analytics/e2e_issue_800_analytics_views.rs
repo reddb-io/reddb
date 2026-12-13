@@ -20,10 +20,10 @@
 
 use crate::support::{graph_node_id, text};
 
+use crate::support::PersistentDbPath;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use crate::support::PersistentDbPath;
 
 const CREATE_FULL: &str = "CREATE GRAPH g WITH ANALYTICS (communities, components, centrality)";
 

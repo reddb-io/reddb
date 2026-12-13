@@ -201,7 +201,9 @@ impl TimelineHistory {
             let created_at_unix_ms = take_u64(bytes, &mut cursor, payload_end)?;
             let reason = take_string(bytes, &mut cursor, payload_end)?;
             if index == 0 && parent_timeline.is_some() {
-                return Err(invalid("initial timeline history entry cannot have a parent"));
+                return Err(invalid(
+                    "initial timeline history entry cannot have a parent",
+                ));
             }
             if index == 0 && timeline != TimelineId::initial() {
                 return Err(invalid("timeline history must start at initial timeline"));

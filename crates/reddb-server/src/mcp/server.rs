@@ -181,11 +181,7 @@ impl McpServer {
     // MCP lifecycle
     // ------------------------------------------------------------------
 
-    fn handle_initialize(
-        &mut self,
-        id: Option<&JsonValue>,
-        params: Option<&JsonValue>,
-    ) -> String {
+    fn handle_initialize(&mut self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         self.initialized = true;
 
         let negotiated_version = match params
@@ -227,16 +223,16 @@ impl McpServer {
                     ("name", JsonValue::String(def.name.to_string())),
                     ("description", JsonValue::String(desc)),
                     ("inputSchema", def.input_schema),
-                    ("annotations", tools::tool_annotations(def.name, self.capability)),
+                    (
+                        "annotations",
+                        tools::tool_annotations(def.name, self.capability),
+                    ),
                 ])
             })
             .collect();
-        if self
-            .capability
-            .permits(super::capability::tool_capability(
-                crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
-            ))
-        {
+        if self.capability.permits(super::capability::tool_capability(
+            crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
+        )) {
             tools_json.push(tools::ask_descriptor());
         }
 
@@ -272,10 +268,16 @@ impl McpServer {
         };
         let contents = json_obj([
             ("uri", JsonValue::String(resource.uri.to_string())),
-            ("mimeType", JsonValue::String(resource.mime_type.to_string())),
+            (
+                "mimeType",
+                JsonValue::String(resource.mime_type.to_string()),
+            ),
             ("text", JsonValue::String((resource.body)())),
         ]);
-        protocol::build_result_message(id, json_obj([("contents", JsonValue::Array(vec![contents]))]))
+        protocol::build_result_message(
+            id,
+            json_obj([("contents", JsonValue::Array(vec![contents]))]),
+        )
     }
 
     // ------------------------------------------------------------------
@@ -467,7 +469,10 @@ impl McpServer {
     fn tool_insert_node(&self, args: &JsonValue) -> Result<String, String> {
         let collection = req_str(args, "collection")?;
         let label = req_str(args, "label")?;
-        let node_type = args.get("node_type").and_then(|v| v.as_str()).map(String::from);
+        let node_type = args
+            .get("node_type")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let output = EntityUseCases::new(&self.runtime)
             .create_node(CreateNodeInput {
                 collection: collection.to_string(),
@@ -486,9 +491,18 @@ impl McpServer {
     fn tool_insert_edge(&self, args: &JsonValue) -> Result<String, String> {
         let collection = req_str(args, "collection")?;
         let label = req_str(args, "label")?;
-        let from_id = args.get("from").and_then(|v| v.as_u64()).ok_or("missing required field 'from' (integer)")?;
-        let to_id = args.get("to").and_then(|v| v.as_u64()).ok_or("missing required field 'to' (integer)")?;
-        let weight = args.get("weight").and_then(|v| v.as_f64()).map(|w| w as f32);
+        let from_id = args
+            .get("from")
+            .and_then(|v| v.as_u64())
+            .ok_or("missing required field 'from' (integer)")?;
+        let to_id = args
+            .get("to")
+            .and_then(|v| v.as_u64())
+            .ok_or("missing required field 'to' (integer)")?;
+        let weight = args
+            .get("weight")
+            .and_then(|v| v.as_f64())
+            .map(|w| w as f32);
         let output = EntityUseCases::new(&self.runtime)
             .create_edge(CreateEdgeInput {
                 collection: collection.to_string(),
@@ -509,7 +523,10 @@ impl McpServer {
         if dense.is_empty() {
             return Err("'dense' vector cannot be empty".to_string());
         }
-        let content = args.get("content").and_then(|v| v.as_str()).map(String::from);
+        let content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let output = EntityUseCases::new(&self.runtime)
             .create_vector(CreateVectorInput {
                 collection: collection.to_string(),
@@ -572,7 +589,10 @@ impl McpServer {
             ("ok", JsonValue::Bool(true)),
             ("rid", JsonValue::Number(id.raw() as f64)),
             ("kind", JsonValue::String("kv".to_string())),
-            ("tags", JsonValue::Array(tags.into_iter().map(JsonValue::String).collect())),
+            (
+                "tags",
+                JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
+            ),
         ]))
     }
 
@@ -588,7 +608,10 @@ impl McpServer {
         encode_json(&json_obj([
             ("ok", JsonValue::Bool(true)),
             ("invalidated", JsonValue::Number(count as f64)),
-            ("tags", JsonValue::Array(tags.into_iter().map(JsonValue::String).collect())),
+            (
+                "tags",
+                JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
+            ),
         ]))
     }
 
@@ -650,13 +673,19 @@ impl McpServer {
     }
 
     fn tool_keyed_query(&self, sql: String) -> Result<String, String> {
-        let result = self.runtime.execute_query(&sql).map_err(|e| e.to_string())?;
+        let result = self
+            .runtime
+            .execute_query(&sql)
+            .map_err(|e| e.to_string())?;
         encode_json(&runtime_query_json(&result, &None, &None))
     }
 
     fn tool_delete(&self, args: &JsonValue) -> Result<String, String> {
         let collection = req_str(args, "collection")?;
-        let id = args.get("id").and_then(|v| v.as_u64()).ok_or("missing required field 'id' (integer)")?;
+        let id = args
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .ok_or("missing required field 'id' (integer)")?;
         let output = EntityUseCases::new(&self.runtime)
             .delete(DeleteEntityInput {
                 collection: collection.to_string(),
@@ -669,8 +698,16 @@ impl McpServer {
     fn tool_search_vector(&self, args: &JsonValue) -> Result<String, String> {
         let collection = req_str(args, "collection")?;
         let vector = parse_f32_array(args, "vector")?;
-        let k = args.get("k").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(10);
-        let min_score = args.get("min_score").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(0.0);
+        let k = args
+            .get("k")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(10);
+        let min_score = args
+            .get("min_score")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(0.0);
         let results = self
             .runtime
             .search_similar_input(SearchSimilarInput {
@@ -684,12 +721,14 @@ impl McpServer {
             .map_err(|e| e.to_string())?;
         let items: Vec<JsonValue> = results
             .iter()
-            .map(|r| crate::json!({
-                "rid": r.entity_id.raw(),
-                "kind": "vector",
-                "score": r.score,
-                "distance": r.distance,
-            }))
+            .map(|r| {
+                crate::json!({
+                    "rid": r.entity_id.raw(),
+                    "kind": "vector",
+                    "score": r.score,
+                    "distance": r.distance,
+                })
+            })
             .collect();
         encode_json(&json_obj([
             ("count", JsonValue::Number(items.len() as f64)),
@@ -699,12 +738,18 @@ impl McpServer {
 
     fn tool_search_text(&self, args: &JsonValue) -> Result<String, String> {
         let query = req_str(args, "query")?;
-        let collections = args.get("collections").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        });
-        let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let collections = args
+            .get("collections")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            });
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
         let fuzzy = args.get("fuzzy").and_then(|v| v.as_bool()).unwrap_or(false);
         let result = self
             .runtime
@@ -721,11 +766,13 @@ impl McpServer {
         let items: Vec<JsonValue> = result
             .matches
             .iter()
-            .map(|m| crate::json!({
-                "rid": m.entity.id.raw(),
-                "kind": m.entity.kind.storage_type(),
-                "score": m.score,
-            }))
+            .map(|m| {
+                crate::json!({
+                    "rid": m.entity.id.raw(),
+                    "kind": m.entity.kind.storage_type(),
+                    "score": m.score,
+                })
+            })
             .collect();
         encode_json(&json_obj([
             ("count", JsonValue::Number(items.len() as f64)),
@@ -740,7 +787,11 @@ impl McpServer {
     fn tool_graph_traverse(&self, args: &JsonValue) -> Result<String, String> {
         let source = req_str(args, "source")?;
         let direction = parse_direction(args.get("direction").and_then(|v| v.as_str()));
-        let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(3);
+        let max_depth = args
+            .get("max_depth")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(3);
         let strategy = match args.get("strategy").and_then(|v| v.as_str()) {
             Some("dfs") => RuntimeGraphTraversalStrategy::Dfs,
             _ => RuntimeGraphTraversalStrategy::Bfs,
@@ -758,22 +809,26 @@ impl McpServer {
         let visits: Vec<JsonValue> = result
             .visits
             .iter()
-            .map(|v| crate::json!({
-                "depth": v.depth,
-                "node_id": v.node.id.as_str(),
-                "label": v.node.label.as_str(),
-                "node_type": v.node.node_type.as_str(),
-            }))
+            .map(|v| {
+                crate::json!({
+                    "depth": v.depth,
+                    "node_id": v.node.id.as_str(),
+                    "label": v.node.label.as_str(),
+                    "node_type": v.node.node_type.as_str(),
+                })
+            })
             .collect();
         let edges: Vec<JsonValue> = result
             .edges
             .iter()
-            .map(|e| crate::json!({
-                "source": e.source.as_str(),
-                "target": e.target.as_str(),
-                "edge_type": e.edge_type.as_str(),
-                "weight": e.weight,
-            }))
+            .map(|e| {
+                crate::json!({
+                    "source": e.source.as_str(),
+                    "target": e.target.as_str(),
+                    "edge_type": e.edge_type.as_str(),
+                    "weight": e.weight,
+                })
+            })
             .collect();
         encode_json(&json_obj([
             ("source", JsonValue::String(result.source)),
@@ -810,13 +865,22 @@ impl McpServer {
         let mut obj = Map::from([
             ("source".to_string(), JsonValue::String(result.source)),
             ("target".to_string(), JsonValue::String(result.target)),
-            ("nodes_visited".to_string(), JsonValue::Number(result.nodes_visited as f64)),
+            (
+                "nodes_visited".to_string(),
+                JsonValue::Number(result.nodes_visited as f64),
+            ),
         ]);
         match &result.path {
             Some(path) => {
                 obj.insert("found".to_string(), JsonValue::Bool(true));
-                obj.insert("hop_count".to_string(), JsonValue::Number(path.hop_count as f64));
-                obj.insert("total_weight".to_string(), JsonValue::Number(path.total_weight));
+                obj.insert(
+                    "hop_count".to_string(),
+                    JsonValue::Number(path.hop_count as f64),
+                );
+                obj.insert(
+                    "total_weight".to_string(),
+                    JsonValue::Number(path.total_weight),
+                );
                 let nodes_json = path
                     .nodes
                     .iter()
@@ -834,7 +898,10 @@ impl McpServer {
     fn tool_update(&self, args: &JsonValue) -> Result<String, String> {
         let collection = get_str_field(args, "collection")?;
         let set_obj = args.get("set").ok_or("missing 'set'")?;
-        let where_clause = args.get("where_filter").and_then(|v| v.as_str()).unwrap_or("");
+        let where_clause = args
+            .get("where_filter")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         use crate::server::handlers_query::is_safe_sql_identifier;
         if !is_safe_sql_identifier(collection) {
             return Err(format!(
@@ -852,12 +919,18 @@ impl McpServer {
                         "invalid column name '{k}': expected [A-Za-z_][A-Za-z0-9_]*"
                     ));
                 }
-                Ok(format!("{k} = {}", crate::rpc_stdio::value_to_sql_literal(v)))
+                Ok(format!(
+                    "{k} = {}",
+                    crate::rpc_stdio::value_to_sql_literal(v)
+                ))
             })
             .collect::<Result<_, String>>()?;
         let mut sql = format!("UPDATE {collection} SET {}", assignments.join(", "));
         let where_trimmed = where_clause.trim();
-        let allow_all = args.get("allow_all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let allow_all = args
+            .get("allow_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if where_trimmed.is_empty() && !allow_all {
             return Err(
                 "refusing full-collection update without 'where_filter'; provide 'where_filter' or set 'allow_all': true"
@@ -867,14 +940,25 @@ impl McpServer {
         if !where_trimmed.is_empty() {
             sql.push_str(&format!(" WHERE {where_trimmed}"));
         }
-        let result = self.runtime.execute_query(&sql).map_err(|e| e.to_string())?;
+        let result = self
+            .runtime
+            .execute_query(&sql)
+            .map_err(|e| e.to_string())?;
         encode_json(&crate::json!({ "ok": true, "affected_rows": result.affected_rows }))
     }
 
     fn tool_scan(&self, args: &JsonValue) -> Result<String, String> {
         let collection = get_str_field(args, "collection")?;
-        let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(10);
-        let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(0);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(10);
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(0);
         let page = self
             .runtime
             .scan(ScanCollectionInput {
@@ -907,7 +991,9 @@ impl McpServer {
                 projection: None,
             })
             .map_err(|e| e.to_string())?;
-        encode_json(&crate::presentation::graph_json::graph_centrality_json(&result))
+        encode_json(&crate::presentation::graph_json::graph_centrality_json(
+            &result,
+        ))
     }
 
     fn tool_graph_community(&self, args: &JsonValue) -> Result<String, String> {
@@ -917,7 +1003,10 @@ impl McpServer {
             "louvain" => RuntimeGraphCommunityAlgorithm::Louvain,
             _ => return Err(format!("unknown algorithm: {algorithm_str}")),
         };
-        let max_iterations = args.get("max_iterations").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let max_iterations = args
+            .get("max_iterations")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
         let result = GraphUseCases::new(&self.runtime)
             .communities(GraphCommunitiesInput {
                 algorithm,
@@ -927,7 +1016,9 @@ impl McpServer {
                 projection: None,
             })
             .map_err(|e| e.to_string())?;
-        encode_json(&crate::presentation::graph_json::graph_community_json(&result))
+        encode_json(&crate::presentation::graph_json::graph_community_json(
+            &result,
+        ))
     }
 
     fn tool_graph_components(&self, args: &JsonValue) -> Result<String, String> {
@@ -936,52 +1027,95 @@ impl McpServer {
             _ => RuntimeGraphComponentsMode::Weak,
         };
         let result = GraphUseCases::new(&self.runtime)
-            .components(GraphComponentsInput { mode, min_size: 1, projection: None })
+            .components(GraphComponentsInput {
+                mode,
+                min_size: 1,
+                projection: None,
+            })
             .map_err(|e| e.to_string())?;
-        encode_json(&crate::presentation::graph_json::graph_components_json(&result))
+        encode_json(&crate::presentation::graph_json::graph_components_json(
+            &result,
+        ))
     }
 
     fn tool_graph_cycles(&self, args: &JsonValue) -> Result<String, String> {
-        let max_length = args.get("max_length").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(10);
-        let max_cycles = args.get("max_cycles").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(100);
+        let max_length = args
+            .get("max_length")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(10);
+        let max_cycles = args
+            .get("max_cycles")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(100);
         let result = GraphUseCases::new(&self.runtime)
-            .cycles(GraphCyclesInput { max_length, max_cycles, projection: None })
+            .cycles(GraphCyclesInput {
+                max_length,
+                max_cycles,
+                projection: None,
+            })
             .map_err(|e| e.to_string())?;
         encode_json(&crate::presentation::graph_json::graph_cycles_json(&result))
     }
 
     fn tool_graph_clustering(&self, _args: &JsonValue) -> Result<String, String> {
         let result = GraphUseCases::new(&self.runtime)
-            .clustering(GraphClusteringInput { top_k: 100, include_triangles: true, projection: None })
+            .clustering(GraphClusteringInput {
+                top_k: 100,
+                include_triangles: true,
+                projection: None,
+            })
             .map_err(|e| e.to_string())?;
-        encode_json(&crate::presentation::graph_json::graph_clustering_json(&result))
+        encode_json(&crate::presentation::graph_json::graph_clustering_json(
+            &result,
+        ))
     }
 
     fn tool_create_collection(&self, args: &JsonValue) -> Result<String, String> {
         let name = get_str_field(args, "name")?;
-        self.runtime.db().store().create_collection(name).map_err(|e| format!("{e:?}"))?;
+        self.runtime
+            .db()
+            .store()
+            .create_collection(name)
+            .map_err(|e| format!("{e:?}"))?;
         encode_json(&crate::json!({ "ok": true, "collection": name }))
     }
 
     fn tool_drop_collection(&self, args: &JsonValue) -> Result<String, String> {
         let name = get_str_field(args, "name")?;
-        self.runtime.db().store().drop_collection(name).map_err(|e| format!("{e:?}"))?;
+        self.runtime
+            .db()
+            .store()
+            .drop_collection(name)
+            .map_err(|e| format!("{e:?}"))?;
         encode_json(&crate::json!({ "ok": true, "dropped": name }))
     }
 
     fn tool_rql_validate(&self, args: &JsonValue) -> Result<String, String> {
         let rql = get_str_field(args, "rql")?;
-        encode_json(&rql_validation_json(&reddb_rql::knowledge::validate_rql(rql)))
+        encode_json(&rql_validation_json(&reddb_rql::knowledge::validate_rql(
+            rql,
+        )))
     }
 
     fn tool_rql_explain(&self, args: &JsonValue) -> Result<String, String> {
         let rql = get_str_field(args, "rql")?;
         let explanation = reddb_rql::knowledge::explain_rql(rql);
         let mut obj = Map::from([
-            ("validation".to_string(), rql_validation_json(&explanation.validation)),
+            (
+                "validation".to_string(),
+                rql_validation_json(&explanation.validation),
+            ),
             (
                 "applied_passes".to_string(),
-                JsonValue::Array(explanation.applied_passes.into_iter().map(JsonValue::String).collect()),
+                JsonValue::Array(
+                    explanation
+                        .applied_passes
+                        .into_iter()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
             ),
         ]);
         if let Some(ast) = explanation.ast {
@@ -999,14 +1133,17 @@ impl McpServer {
         let type_name = args.get("type").and_then(|v| v.as_str());
         let value = args.get("value");
         if type_name.is_none() && value.is_none() {
-            return Err("provide one of 'type' (a type name) or 'value' (a JSON literal)".to_string());
+            return Err(
+                "provide one of 'type' (a type name) or 'value' (a JSON literal)".to_string(),
+            );
         }
-        let facts = reddb_types::knowledge::type_of_json(type_name, value).ok_or_else(|| {
-            match type_name {
-                Some(name) => format!("unknown type name '{name}'"),
-                None => "could not resolve a type from the request".to_string(),
-            }
-        })?;
+        let facts =
+            reddb_types::knowledge::type_of_json(type_name, value).ok_or_else(
+                || match type_name {
+                    Some(name) => format!("unknown type name '{name}'"),
+                    None => "could not resolve a type from the request".to_string(),
+                },
+            )?;
         encode_json(&facts)
     }
 
@@ -1022,7 +1159,12 @@ impl McpServer {
 // ------------------------------------------------------------------
 
 fn json_obj<const N: usize>(entries: [(&str, JsonValue); N]) -> JsonValue {
-    JsonValue::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    JsonValue::Object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
 }
 
 fn encode_json(value: &JsonValue) -> Result<String, String> {
@@ -1120,7 +1262,11 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
         }
         reddb_wire::ConnectionTarget::Grpc { endpoint } => (
             "remote",
-            if scheme == "grpcs" { "grpc_tls" } else { "grpc" },
+            if scheme == "grpcs" {
+                "grpc_tls"
+            } else {
+                "grpc"
+            },
             "single",
             crate::json!({ "kind": "grpc", "endpoint": endpoint.as_str() }),
         ),
@@ -1135,7 +1281,10 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
             json_obj([
                 ("kind", JsonValue::String("primary_replica".to_string())),
                 ("primary", JsonValue::String(primary.clone())),
-                ("replicas", JsonValue::Array(replicas.iter().cloned().map(JsonValue::String).collect())),
+                (
+                    "replicas",
+                    JsonValue::Array(replicas.iter().cloned().map(JsonValue::String).collect()),
+                ),
                 ("force_primary", JsonValue::Bool(*force_primary)),
             ]),
         ),
@@ -1188,10 +1337,16 @@ fn cluster_transport_label(scheme: &str) -> &'static str {
 fn rql_validation_json(verdict: &reddb_rql::knowledge::RqlValidation) -> JsonValue {
     let mut obj = Map::from([
         ("valid".to_string(), JsonValue::Bool(verdict.valid)),
-        ("has_with_clause".to_string(), JsonValue::Bool(verdict.has_with_clause)),
+        (
+            "has_with_clause".to_string(),
+            JsonValue::Bool(verdict.has_with_clause),
+        ),
     ]);
     if let Some(statement) = &verdict.statement {
-        obj.insert("statement".to_string(), JsonValue::String(statement.clone()));
+        obj.insert(
+            "statement".to_string(),
+            JsonValue::String(statement.clone()),
+        );
     }
     if let Some(error) = &verdict.error {
         obj.insert("error".to_string(), rql_diagnostic_json(error));
@@ -1209,7 +1364,13 @@ fn rql_diagnostic_json(diag: &reddb_rql::knowledge::RqlDiagnostic) -> JsonValue 
         ("kind", JsonValue::String(diag.kind.clone())),
         (
             "expected",
-            JsonValue::Array(diag.expected.iter().cloned().map(JsonValue::String).collect()),
+            JsonValue::Array(
+                diag.expected
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
         ),
     ])
 }
@@ -1324,13 +1485,22 @@ impl McpServer {
     fn tool_auth_bootstrap(&self, args: &JsonValue) -> Result<String, String> {
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
-        let br = self.auth_store.bootstrap(username, password).map_err(|e| e.to_string())?;
+        let br = self
+            .auth_store
+            .bootstrap(username, password)
+            .map_err(|e| e.to_string())?;
         let mut result = Map::from([
             ("ok".to_string(), JsonValue::Bool(true)),
             ("username".to_string(), JsonValue::String(br.user.username)),
-            ("role".to_string(), JsonValue::String(br.user.role.as_str().into())),
+            (
+                "role".to_string(),
+                JsonValue::String(br.user.role.as_str().into()),
+            ),
             ("api_key".to_string(), JsonValue::String(br.api_key.key)),
-            ("api_key_name".to_string(), JsonValue::String(br.api_key.name)),
+            (
+                "api_key_name".to_string(),
+                JsonValue::String(br.api_key.name),
+            ),
         ]);
         let msg = if let Some(cert) = br.certificate {
             result.insert("certificate".into(), JsonValue::String(cert));
@@ -1347,7 +1517,9 @@ impl McpServer {
         let password = get_str_field(args, "password")?;
         let role_str = get_str_field(args, "role")?;
         let role = Role::from_str(role_str).ok_or_else(|| format!("invalid role: {role_str}"))?;
-        self.auth_store.create_user(username, password, role).map_err(|e| e.to_string())?;
+        self.auth_store
+            .create_user(username, password, role)
+            .map_err(|e| e.to_string())?;
         json_to_string(&crate::json!({ "ok": true, "username": username, "role": role.as_str() }))
     }
 
@@ -1374,7 +1546,10 @@ impl McpServer {
         let name = get_str_field(args, "name")?;
         let role_str = get_str_field(args, "role")?;
         let role = Role::from_str(role_str).ok_or_else(|| format!("invalid role: {role_str}"))?;
-        let key = self.auth_store.create_api_key(username, name, role).map_err(|e| e.to_string())?;
+        let key = self
+            .auth_store
+            .create_api_key(username, name, role)
+            .map_err(|e| e.to_string())?;
         json_to_string(&json_obj([
             ("ok", JsonValue::Bool(true)),
             ("key", JsonValue::String(key.key)),
@@ -1388,12 +1563,14 @@ impl McpServer {
             .auth_store
             .list_users()
             .into_iter()
-            .map(|u| json_obj([
-                ("username", JsonValue::String(u.username)),
-                ("role", JsonValue::String(u.role.as_str().into())),
-                ("enabled", JsonValue::Bool(u.enabled)),
-                ("api_key_count", JsonValue::Number(u.api_keys.len() as f64)),
-            ]))
+            .map(|u| {
+                json_obj([
+                    ("username", JsonValue::String(u.username)),
+                    ("role", JsonValue::String(u.role.as_str().into())),
+                    ("enabled", JsonValue::Bool(u.enabled)),
+                    ("api_key_count", JsonValue::Number(u.api_keys.len() as f64)),
+                ])
+            })
             .collect();
         json_to_string(&JsonValue::Array(arr))
     }
@@ -1410,32 +1587,62 @@ impl McpServer {
             })
             .map_err(|e| e.to_string())?;
         encode_json(&json_obj([
-            ("head_ref", status.head_ref.map_or(JsonValue::Null, JsonValue::String)),
-            ("head_commit", status.head_commit.map_or(JsonValue::Null, JsonValue::String)),
+            (
+                "head_ref",
+                status.head_ref.map_or(JsonValue::Null, JsonValue::String),
+            ),
+            (
+                "head_commit",
+                status
+                    .head_commit
+                    .map_or(JsonValue::Null, JsonValue::String),
+            ),
             ("detached", JsonValue::Bool(status.detached)),
-            ("staged_changes", JsonValue::Number(status.staged_changes as f64)),
-            ("working_changes", JsonValue::Number(status.working_changes as f64)),
-            ("unresolved_conflicts", JsonValue::Number(status.unresolved_conflicts as f64)),
-            ("merge_state_id", status.merge_state_id.map_or(JsonValue::Null, JsonValue::String)),
+            (
+                "staged_changes",
+                JsonValue::Number(status.staged_changes as f64),
+            ),
+            (
+                "working_changes",
+                JsonValue::Number(status.working_changes as f64),
+            ),
+            (
+                "unresolved_conflicts",
+                JsonValue::Number(status.unresolved_conflicts as f64),
+            ),
+            (
+                "merge_state_id",
+                status
+                    .merge_state_id
+                    .map_or(JsonValue::Null, JsonValue::String),
+            ),
         ]))
     }
 
     fn tool_vcs_branches(&self) -> Result<String, String> {
-        let refs = self.runtime.vcs_list_refs(Some("refs/heads/")).map_err(|e| e.to_string())?;
+        let refs = self
+            .runtime
+            .vcs_list_refs(Some("refs/heads/"))
+            .map_err(|e| e.to_string())?;
         let arr: Vec<JsonValue> = refs
             .into_iter()
-            .map(|r| json_obj([
-                ("name", JsonValue::String(r.name)),
-                ("target", JsonValue::String(r.target)),
-                ("protected", JsonValue::Bool(r.protected)),
-            ]))
+            .map(|r| {
+                json_obj([
+                    ("name", JsonValue::String(r.name)),
+                    ("target", JsonValue::String(r.target)),
+                    ("protected", JsonValue::Bool(r.protected)),
+                ])
+            })
             .collect();
         encode_json(&JsonValue::Array(arr))
     }
 
     fn tool_vcs_branch_create(&self, args: &JsonValue) -> Result<String, String> {
         let name = get_str_field(args, "name")?;
-        let from = args.get("from").and_then(JsonValue::as_str).map(str::to_string);
+        let from = args
+            .get("from")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
         let created = self
             .runtime
             .vcs_branch_create(crate::application::vcs::CreateBranchInput {
@@ -1454,7 +1661,10 @@ impl McpServer {
     fn tool_vcs_checkout(&self, args: &JsonValue) -> Result<String, String> {
         use crate::application::vcs::{CheckoutInput, CheckoutTarget};
         let target_str = get_str_field(args, "target")?;
-        let force = args.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
+        let force = args
+            .get("force")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let target = if target_str.starts_with("refs/tags/") {
             CheckoutTarget::Tag(target_str.to_string())
         } else if target_str.len() == 64 && target_str.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1480,8 +1690,14 @@ impl McpServer {
     fn tool_vcs_checkpoint(&self, args: &JsonValue) -> Result<String, String> {
         use crate::application::vcs::{Author, CreateCommitInput};
         let message = get_str_field(args, "message")?;
-        let author_name = args.get("author").and_then(JsonValue::as_str).unwrap_or("reddb-mcp");
-        let allow_empty = args.get("allow_empty").and_then(JsonValue::as_bool).unwrap_or(false);
+        let author_name = args
+            .get("author")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("reddb-mcp");
+        let allow_empty = args
+            .get("allow_empty")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let commit = self
             .runtime
             .vcs_commit(CreateCommitInput {
@@ -1507,14 +1723,24 @@ impl McpServer {
     fn tool_vcs_merge(&self, args: &JsonValue) -> Result<String, String> {
         use crate::application::vcs::{Author, MergeInput, MergeOpts};
         let branch = get_str_field(args, "branch")?;
-        let message = args.get("message").and_then(JsonValue::as_str).map(str::to_string);
-        let abort_on_conflict = args.get("abort_on_conflict").and_then(JsonValue::as_bool).unwrap_or(true);
+        let message = args
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let abort_on_conflict = args
+            .get("abort_on_conflict")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
         let outcome = self
             .runtime
             .vcs_merge(MergeInput {
                 connection_id: crate::runtime::impl_core::current_connection_id(),
                 from: branch.to_string(),
-                opts: MergeOpts { message, abort_on_conflict, ..MergeOpts::default() },
+                opts: MergeOpts {
+                    message,
+                    abort_on_conflict,
+                    ..MergeOpts::default()
+                },
                 author: Author {
                     name: "reddb-mcp".to_string(),
                     email: "reddb-mcp@reddb.local".to_string(),
@@ -1524,8 +1750,16 @@ impl McpServer {
         encode_json(&json_obj([
             ("ok", JsonValue::Bool(outcome.is_clean())),
             ("fast_forward", JsonValue::Bool(outcome.fast_forward)),
-            ("merge_commit", outcome.merge_commit.map_or(JsonValue::Null, |c| JsonValue::String(c.hash))),
-            ("conflicts", JsonValue::Number(outcome.conflicts.len() as f64)),
+            (
+                "merge_commit",
+                outcome
+                    .merge_commit
+                    .map_or(JsonValue::Null, |c| JsonValue::String(c.hash)),
+            ),
+            (
+                "conflicts",
+                JsonValue::Number(outcome.conflicts.len() as f64),
+            ),
         ]))
     }
 }
@@ -1613,8 +1847,10 @@ mod tests {
         let srv = make_server();
         run_sql(&srv, "CREATE TABLE mcp_upd (id INTEGER, name TEXT)").expect("create");
         run_sql(&srv, "INSERT INTO mcp_upd (id, name) VALUES (1, 'a')").expect("seed");
-        srv.tool_update(&parse_json(r#"{"collection":"mcp_upd","set":{"name":"o'brien"},"where_filter":"id = 1"}"#))
-            .expect("escaped value");
+        srv.tool_update(&parse_json(
+            r#"{"collection":"mcp_upd","set":{"name":"o'brien"},"where_filter":"id = 1"}"#,
+        ))
+        .expect("escaped value");
         let rows = run_sql(&srv, "SELECT name FROM mcp_upd WHERE id = 1").expect("read back");
         assert!(rows.contains("o'brien"), "{rows}");
 
@@ -1622,49 +1858,89 @@ mod tests {
             r#"{"collection":"mcp_upd; DROP TABLE mcp_upd","set":{"name":"x"}}"#,
             r#"{"collection":"mcp_upd","set":{"name = 'x' WHERE 1=1 --":"x"}}"#,
         ] {
-            let err = srv.tool_update(&parse_json(args)).expect_err("crafted identifier must be refused");
+            let err = srv
+                .tool_update(&parse_json(args))
+                .expect_err("crafted identifier must be refused");
             assert!(err.contains("invalid"), "{err}");
         }
         let err = srv
-            .tool_update(&parse_json(r#"{"collection":"mcp_upd","set":{"name":"oops"}}"#))
+            .tool_update(&parse_json(
+                r#"{"collection":"mcp_upd","set":{"name":"oops"}}"#,
+            ))
             .expect_err("unfiltered update without allow_all must be refused");
         assert!(err.contains("allow_all"), "{err}");
-        srv.tool_update(&parse_json(r#"{"collection":"mcp_upd","set":{"name":"all_updated"},"allow_all":true}"#))
-            .expect("explicit allow_all update succeeds");
+        srv.tool_update(&parse_json(
+            r#"{"collection":"mcp_upd","set":{"name":"all_updated"},"allow_all":true}"#,
+        ))
+        .expect("explicit allow_all update succeeds");
     }
 
     #[test]
     fn read_only_tools_list_filters_mutating_tools_and_exposes_annotations() {
         let srv = make_read_only_server();
         let tools = list_tools(&srv);
-        let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(JsonValue::as_str)).collect();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
+            .collect();
         for present in ["reddb_query", "reddb_collections", "reddb.ask"] {
             assert!(names.contains(&present));
         }
-        for absent in ["reddb_drop_collection", "reddb_vault_unseal", "reddb_config_resolve"] {
+        for absent in [
+            "reddb_drop_collection",
+            "reddb_vault_unseal",
+            "reddb_config_resolve",
+        ] {
             assert!(!names.contains(&absent));
         }
         for tool in &tools {
-            let ann = tool.get("annotations").and_then(JsonValue::as_object).expect("every advertised tool carries MCP annotations");
-            assert_eq!(ann.get("readOnlyHint").and_then(JsonValue::as_bool), Some(true), "read-only session tool must advertise readOnlyHint=true: {tool:?}");
+            let ann = tool
+                .get("annotations")
+                .and_then(JsonValue::as_object)
+                .expect("every advertised tool carries MCP annotations");
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(JsonValue::as_bool),
+                Some(true),
+                "read-only session tool must advertise readOnlyHint=true: {tool:?}"
+            );
         }
     }
 
     #[test]
     fn vcs_sandbox_tools_lifecycle_checkpoint_branch_checkout_and_status() {
         let srv = make_server();
-        assert!(parse_json(&srv.tool_vcs_status().expect("vcs status")).get("detached").is_some());
-        let cp = parse_json(&srv.tool_vcs_checkpoint(&parse_json(r#"{"message":"initial snapshot","allow_empty":true}"#)).expect("checkpoint"));
+        assert!(parse_json(&srv.tool_vcs_status().expect("vcs status"))
+            .get("detached")
+            .is_some());
+        let cp = parse_json(
+            &srv.tool_vcs_checkpoint(&parse_json(
+                r#"{"message":"initial snapshot","allow_empty":true}"#,
+            ))
+            .expect("checkpoint"),
+        );
         assert_eq!(cp.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert!(cp.get("hash").and_then(JsonValue::as_str).is_some());
-        let created = parse_json(&srv.tool_vcs_branch_create(&parse_json(r#"{"name":"agent-sandbox"}"#)).expect("create branch"));
+        let created = parse_json(
+            &srv.tool_vcs_branch_create(&parse_json(r#"{"name":"agent-sandbox"}"#))
+                .expect("create branch"),
+        );
         assert_eq!(created.get("ok").and_then(JsonValue::as_bool), Some(true));
         let branches = parse_json(&srv.tool_vcs_branches().expect("list branches"));
         assert!(
-            branches.as_array().expect("branches array").iter().any(|b| b.get("name").and_then(JsonValue::as_str).is_some_and(|n| n.ends_with("agent-sandbox"))),
+            branches
+                .as_array()
+                .expect("branches array")
+                .iter()
+                .any(|b| b
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|n| n.ends_with("agent-sandbox"))),
             "agent-sandbox missing from {branches:?}"
         );
-        let checked = parse_json(&srv.tool_vcs_checkout(&parse_json(r#"{"target":"agent-sandbox"}"#)).expect("checkout"));
+        let checked = parse_json(
+            &srv.tool_vcs_checkout(&parse_json(r#"{"target":"agent-sandbox"}"#))
+                .expect("checkout"),
+        );
         assert_eq!(checked.get("ok").and_then(JsonValue::as_bool), Some(true));
     }
 
@@ -1672,44 +1948,89 @@ mod tests {
     fn read_only_session_refuses_mutating_tools() {
         let srv = make_read_only_server();
         assert_eq!(srv.capability(), McpCapability::ReadOnly);
-        for tool in ["reddb_drop_collection", "reddb_delete", "reddb_insert_row", "reddb_vault_unseal", "reddb_auth_create_api_key"] {
-            let err = srv.check_tool_capability(tool).expect_err("mutating tool must be refused by default");
+        for tool in [
+            "reddb_drop_collection",
+            "reddb_delete",
+            "reddb_insert_row",
+            "reddb_vault_unseal",
+            "reddb_auth_create_api_key",
+        ] {
+            let err = srv
+                .check_tool_capability(tool)
+                .expect_err("mutating tool must be refused by default");
             assert!(err.contains("read-only"), "{tool}: {err}");
         }
         for tool in [
-            "reddb_query", "reddb_collections", "reddb_catalog",
-            "reddb_describe_collection", "reddb_find_field",
+            "reddb_query",
+            "reddb_collections",
+            "reddb_catalog",
+            "reddb_describe_collection",
+            "reddb_find_field",
             crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
         ] {
-            srv.check_tool_capability(tool).unwrap_or_else(|e| panic!("{tool} stays available: {e}"));
+            srv.check_tool_capability(tool)
+                .unwrap_or_else(|e| panic!("{tool} stays available: {e}"));
         }
     }
 
     #[test]
     fn metadata_tools_use_parameterized_catalog_queries() {
         let srv = make_server();
-        run_sql(&srv, "CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT)").expect("create people table");
-        run_sql(&srv, "CREATE TABLE visits (id INTEGER PRIMARY KEY, arrived_at TIMESTAMP)").expect("create visits table");
+        run_sql(
+            &srv,
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT)",
+        )
+        .expect("create people table");
+        run_sql(
+            &srv,
+            "CREATE TABLE visits (id INTEGER PRIMARY KEY, arrived_at TIMESTAMP)",
+        )
+        .expect("create visits table");
 
         let collections = srv.tool_collections().expect("list collection names");
-        assert!(collections.contains("people") && !collections.contains("table"), "{collections}");
+        assert!(
+            collections.contains("people") && !collections.contains("table"),
+            "{collections}"
+        );
         let catalog = srv.tool_catalog().expect("list collection metadata");
-        assert!(catalog.contains("people") && catalog.contains("table"), "{catalog}");
-        let description = srv.tool_describe_collection(&parse_json(r#"{"collection":"people"}"#)).expect("describe people");
-        assert!(description.contains("passport_number") && description.contains("is_primary_key"), "{description}");
-        let matches = srv.tool_find_field(&parse_json(r#"{"field":"passport_number"}"#)).expect("find passport field");
-        assert!(matches.contains("people") && !matches.contains("visits"), "{matches}");
+        assert!(
+            catalog.contains("people") && catalog.contains("table"),
+            "{catalog}"
+        );
+        let description = srv
+            .tool_describe_collection(&parse_json(r#"{"collection":"people"}"#))
+            .expect("describe people");
+        assert!(
+            description.contains("passport_number") && description.contains("is_primary_key"),
+            "{description}"
+        );
+        let matches = srv
+            .tool_find_field(&parse_json(r#"{"field":"passport_number"}"#))
+            .expect("find passport field");
+        assert!(
+            matches.contains("people") && !matches.contains("visits"),
+            "{matches}"
+        );
         let injected = srv
-            .tool_describe_collection(&parse_json(r#"{"collection":"people' OR collection = 'visits"}"#))
+            .tool_describe_collection(&parse_json(
+                r#"{"collection":"people' OR collection = 'visits"}"#,
+            ))
             .expect("crafted collection remains a bind value");
-        assert!(!injected.contains("passport_number") && !injected.contains("arrived_at"), "{injected}");
+        assert!(
+            !injected.contains("passport_number") && !injected.contains("arrived_at"),
+            "{injected}"
+        );
     }
 
     #[test]
     fn read_only_session_refuses_mutating_sql_through_the_query_tool() {
         let srv = make_read_only_server();
-        assert!(run_sql(&srv, "DROP TABLE users").expect_err("DDL must be refused").contains("write"));
-        assert!(run_sql(&srv, "SHOW SECRETS").expect_err("secret reads require admin").contains("admin"));
+        assert!(run_sql(&srv, "DROP TABLE users")
+            .expect_err("DDL must be refused")
+            .contains("write"));
+        assert!(run_sql(&srv, "SHOW SECRETS")
+            .expect_err("secret reads require admin")
+            .contains("admin"));
         run_sql(&srv, "SELECT 1 AS one").expect("plain reads still work");
     }
 
@@ -1717,24 +2038,39 @@ mod tests {
     fn allow_write_does_not_unlock_vault_or_auth_tools() {
         let srv = McpServer::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
             .with_capability(McpCapability::Write);
-        srv.check_tool_capability("reddb_insert_row").expect("writes are enabled");
-        assert!(srv.check_tool_capability("reddb_vault_get").expect_err("vault stays behind --allow-admin").contains("admin"));
+        srv.check_tool_capability("reddb_insert_row")
+            .expect("writes are enabled");
+        assert!(srv
+            .check_tool_capability("reddb_vault_get")
+            .expect_err("vault stays behind --allow-admin")
+            .contains("admin"));
     }
 
     #[test]
     fn initialize_advertises_resources_capability() {
         let mut srv = make_server();
         let parsed = parse_json(&srv.handle_initialize(Some(&JsonValue::Number(1.0)), None));
-        assert_eq!(parsed["result"]["capabilities"]["resources"]["subscribe"].as_bool(), Some(false));
+        assert_eq!(
+            parsed["result"]["capabilities"]["resources"]["subscribe"].as_bool(),
+            Some(false)
+        );
     }
 
     fn assert_resource_listed(uri: &str) {
         let mut srv = make_server();
         let req = parse_json(r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#);
         let parsed = parse_json(&srv.handle_message(&req).expect("response"));
-        let resources = parsed["result"]["resources"].as_array().expect("resources array");
-        let found = resources.iter().find(|r| r.get("uri").and_then(JsonValue::as_str) == Some(uri)).expect("resource listed");
-        assert_eq!(found.get("mimeType").and_then(JsonValue::as_str), Some("text/markdown"));
+        let resources = parsed["result"]["resources"]
+            .as_array()
+            .expect("resources array");
+        let found = resources
+            .iter()
+            .find(|r| r.get("uri").and_then(JsonValue::as_str) == Some(uri))
+            .expect("resource listed");
+        assert_eq!(
+            found.get("mimeType").and_then(JsonValue::as_str),
+            Some("text/markdown")
+        );
         assert!(found.get("name").and_then(JsonValue::as_str).is_some());
     }
 
@@ -1769,7 +2105,15 @@ mod tests {
         let mut srv = make_server();
         let text = read_resource_text(&mut srv, "reddb://knowledge/connections");
         assert_eq!(text, reddb_wire::knowledge::connection_reference_markdown());
-        for needle in ["`red://`", "`reds://`", "principal transport", "Embedded / standalone", "Serverless", "Primary-replica", "Cluster"] {
+        for needle in [
+            "`red://`",
+            "`reds://`",
+            "principal transport",
+            "Embedded / standalone",
+            "Serverless",
+            "Primary-replica",
+            "Cluster",
+        ] {
             assert!(text.contains(needle), "missing {needle}");
         }
     }
@@ -1778,19 +2122,47 @@ mod tests {
     fn resources_read_unknown_uri_errors() {
         let mut srv = make_server();
         let parsed = read_resource(&mut srv, "reddb://knowledge/nope");
-        assert!(parsed.get("error").is_some(), "unknown resource must error: {parsed}");
+        assert!(
+            parsed.get("error").is_some(),
+            "unknown resource must error: {parsed}"
+        );
     }
 
     #[test]
     fn tools_list_registers_reddb_ask_descriptor() {
         let srv = make_server();
         let tools = list_tools(&srv);
-        let ask = tools.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some("reddb.ask")).expect("reddb.ask registered");
-        let desc = ask.get("description").and_then(JsonValue::as_str).expect("description");
-        assert!(desc.contains("citations") && desc.contains("sources_flat") && desc.contains("URN"), "description: {desc}");
-        let options = ask["inputSchema"]["properties"]["options"]["properties"].as_object().expect("options properties");
-        for key in ["strict", "using", "model", "limit", "min_score", "depth", "temperature", "seed", "cache", "nocache"] {
-            assert!(options.contains_key(key), "missing option {key} in {options:?}");
+        let ask = tools
+            .iter()
+            .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("reddb.ask"))
+            .expect("reddb.ask registered");
+        let desc = ask
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .expect("description");
+        assert!(
+            desc.contains("citations") && desc.contains("sources_flat") && desc.contains("URN"),
+            "description: {desc}"
+        );
+        let options = ask["inputSchema"]["properties"]["options"]["properties"]
+            .as_object()
+            .expect("options properties");
+        for key in [
+            "strict",
+            "using",
+            "model",
+            "limit",
+            "min_score",
+            "depth",
+            "temperature",
+            "seed",
+            "cache",
+            "nocache",
+        ] {
+            assert!(
+                options.contains_key(key),
+                "missing option {key} in {options:?}"
+            );
         }
     }
 
@@ -1830,41 +2202,71 @@ mod tests {
     }
 
     fn type_of_result_json(result: &JsonValue) -> JsonValue {
-        assert_ne!(result.get("isError").and_then(JsonValue::as_bool), Some(true), "tool returned an error: {result:?}");
-        let text = result["content"].as_array().and_then(|c| c.first()).and_then(|i| i.get("text")).and_then(JsonValue::as_str).expect("result text");
+        assert_ne!(
+            result.get("isError").and_then(JsonValue::as_bool),
+            Some(true),
+            "tool returned an error: {result:?}"
+        );
+        let text = result["content"]
+            .as_array()
+            .and_then(|c| c.first())
+            .and_then(|i| i.get("text"))
+            .and_then(JsonValue::as_str)
+            .expect("result text");
         parse_json(text)
     }
 
     #[test]
     fn tools_list_includes_reddb_type_of() {
-        assert!(list_tool_names(&make_server()).iter().any(|n| n == "reddb_type_of"));
+        assert!(list_tool_names(&make_server())
+            .iter()
+            .any(|n| n == "reddb_type_of"));
     }
 
     #[test]
     fn tools_call_type_of_resolves_type_name_from_catalog() {
         let mut srv = make_server();
         let facts = type_of_result_json(&call_type_of(&mut srv, r#"{"type":"int"}"#));
-        assert_eq!(facts.get("canonical_type").and_then(JsonValue::as_str), Some("INTEGER"));
-        assert_eq!(facts.get("category").and_then(JsonValue::as_str), Some("Numeric"));
+        assert_eq!(
+            facts.get("canonical_type").and_then(JsonValue::as_str),
+            Some("INTEGER")
+        );
+        assert_eq!(
+            facts.get("category").and_then(JsonValue::as_str),
+            Some("Numeric")
+        );
         let casts = facts["casts"].as_array().unwrap();
-        assert!(casts.iter().any(|c| c.get("target").and_then(JsonValue::as_str) == Some("FLOAT") && c.get("context").and_then(JsonValue::as_str) == Some("implicit")));
+        assert!(casts.iter().any(
+            |c| c.get("target").and_then(JsonValue::as_str) == Some("FLOAT")
+                && c.get("context").and_then(JsonValue::as_str) == Some("implicit")
+        ));
         let operators = facts["operators"].as_array().unwrap();
-        assert!(operators.iter().any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")));
+        assert!(operators
+            .iter()
+            .any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")));
     }
 
     #[test]
     fn tools_call_type_of_infers_type_from_literal_value() {
         let mut srv = make_server();
         let facts = type_of_result_json(&call_type_of(&mut srv, r#"{"value":true}"#));
-        assert_eq!(facts.get("canonical_type").and_then(JsonValue::as_str), Some("BOOLEAN"));
+        assert_eq!(
+            facts.get("canonical_type").and_then(JsonValue::as_str),
+            Some("BOOLEAN")
+        );
     }
 
     #[test]
     fn tools_call_type_of_unknown_name_is_error() {
         let mut srv = make_server();
         let result = call_type_of(&mut srv, r#"{"type":"frobnicate"}"#);
-        assert_eq!(result.get("isError").and_then(JsonValue::as_bool), Some(true));
-        let text = result["content"].as_array().unwrap()[0]["text"].as_str().expect("error text");
+        assert_eq!(
+            result.get("isError").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let text = result["content"].as_array().unwrap()[0]["text"]
+            .as_str()
+            .expect("error text");
         assert!(text.contains("frobnicate"), "text: {text}");
     }
 
@@ -1872,35 +2274,79 @@ mod tests {
     fn tools_call_type_of_requires_an_argument() {
         let mut srv = make_server();
         let result = call_type_of(&mut srv, r#"{}"#);
-        assert_eq!(result.get("isError").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            result.get("isError").and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 
     #[test]
     fn tools_call_reddb_ask_returns_canonical_citation_envelope() {
         let _guard = ASK_ENV_LOCK.lock().expect("env lock");
         let stub = AskStub::start();
-        let _api_base = EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}/v1", stub.addr()));
+        let _api_base = EnvVarGuard::set(
+            "REDDB_OLLAMA_API_BASE",
+            &format!("http://{}/v1", stub.addr()),
+        );
         let srv = make_server();
-        run_sql(&srv, "CREATE TABLE travel (id INTEGER, passport TEXT, notes TEXT)").expect("ddl ok");
+        run_sql(
+            &srv,
+            "CREATE TABLE travel (id INTEGER, passport TEXT, notes TEXT)",
+        )
+        .expect("ddl ok");
         run_sql(&srv, "INSERT INTO travel (id, passport, notes) VALUES (1, 'PT-002', 'incident FDD-12313 escalated')").expect("insert ok");
 
         let parsed = call_tool_args(
             &srv,
             "reddb.ask",
-            parse_json(r#"{"question":"passport FDD-12313","options":{"strict":false,"using":"ollama","model":"mock-ask","limit":1,"min_score":0,"depth":0,"temperature":0,"seed":0,"cache":{"ttl":"5m"}}}"#),
+            parse_json(
+                r#"{"question":"passport FDD-12313","options":{"strict":false,"using":"ollama","model":"mock-ask","limit":1,"min_score":0,"depth":0,"temperature":0,"seed":0,"cache":{"ttl":"5m"}}}"#,
+            ),
         );
-        assert_ne!(parsed["result"]["isError"].as_bool(), Some(true), "response: {parsed}");
+        assert_ne!(
+            parsed["result"]["isError"].as_bool(),
+            Some(true),
+            "response: {parsed}"
+        );
         let text = tool_result_text(&parsed);
         let envelope = parse_json(&text);
-        assert_eq!(envelope.get("answer").and_then(JsonValue::as_str), Some("FDD-12313 escalated [^1]."));
-        assert_eq!(envelope.get("provider").and_then(JsonValue::as_str), Some("ollama"));
-        assert_eq!(envelope.get("model").and_then(JsonValue::as_str), Some("mock-ask"));
-        assert_eq!(envelope.get("cache_hit").and_then(JsonValue::as_bool), Some(false));
-        let source = parse_json(envelope["sources_flat"].as_array().unwrap()[0]["payload"].as_str().unwrap());
-        assert_eq!(source["payload"]["notes"].as_str(), Some("incident FDD-12313 escalated"));
-        assert!(envelope.get("citations").and_then(JsonValue::as_array).is_some());
-        assert!(envelope.get("validation").and_then(JsonValue::as_object).is_some());
-        assert!(envelope.get("rows").is_none(), "ASK must not be row-wrapped: {text}");
+        assert_eq!(
+            envelope.get("answer").and_then(JsonValue::as_str),
+            Some("FDD-12313 escalated [^1].")
+        );
+        assert_eq!(
+            envelope.get("provider").and_then(JsonValue::as_str),
+            Some("ollama")
+        );
+        assert_eq!(
+            envelope.get("model").and_then(JsonValue::as_str),
+            Some("mock-ask")
+        );
+        assert_eq!(
+            envelope.get("cache_hit").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let source = parse_json(
+            envelope["sources_flat"].as_array().unwrap()[0]["payload"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            source["payload"]["notes"].as_str(),
+            Some("incident FDD-12313 escalated")
+        );
+        assert!(envelope
+            .get("citations")
+            .and_then(JsonValue::as_array)
+            .is_some());
+        assert!(envelope
+            .get("validation")
+            .and_then(JsonValue::as_object)
+            .is_some());
+        assert!(
+            envelope.get("rows").is_none(),
+            "ASK must not be row-wrapped: {text}"
+        );
     }
 
     #[test]
@@ -1916,7 +2362,9 @@ mod tests {
         run_sql(&srv, "INSERT INTO mcpp (id, name) VALUES (1, 'Alice')").expect("insert 1");
         run_sql(&srv, "INSERT INTO mcpp (id, name) VALUES (2, 'Bob')").expect("insert 2");
         let out = srv
-            .tool_query(&parse_json(r#"{"sql":"SELECT * FROM mcpp WHERE id = $1 AND name = $2","params":[1,"Alice"]}"#))
+            .tool_query(&parse_json(
+                r#"{"sql":"SELECT * FROM mcpp WHERE id = $1 AND name = $2","params":[1,"Alice"]}"#,
+            ))
             .expect("query with params ok");
         assert!(out.contains("Alice") && !out.contains("Bob"), "{out}");
     }
@@ -1924,7 +2372,9 @@ mod tests {
     #[test]
     fn tool_query_params_must_be_array() {
         let err = make_server()
-            .tool_query(&parse_json(r#"{"sql":"SELECT 1","params":{"not":"array"}}"#))
+            .tool_query(&parse_json(
+                r#"{"sql":"SELECT 1","params":{"not":"array"}}"#,
+            ))
             .expect_err("must reject non-array params");
         assert!(err.contains("array"), "got {err}");
     }
@@ -1934,9 +2384,14 @@ mod tests {
         let srv = make_server();
         run_sql(&srv, "CREATE TABLE mcpa (id INTEGER)").expect("ddl ok");
         let err = srv
-            .tool_query(&parse_json(r#"{"sql":"SELECT * FROM mcpa WHERE id = $1","params":[1,2]}"#))
+            .tool_query(&parse_json(
+                r#"{"sql":"SELECT * FROM mcpa WHERE id = $1","params":[1,2]}"#,
+            ))
             .expect_err("arity mismatch");
-        assert!(err.contains("number of parameters") || err.contains("expects"), "got {err}");
+        assert!(
+            err.contains("number of parameters") || err.contains("expects"),
+            "got {err}"
+        );
     }
 
     #[test]
@@ -1945,7 +2400,10 @@ mod tests {
             r#"{"sql":"SEARCH SIMILAR $1 COLLECTION mcpv LIMIT 5","params":[[0.1,0.2,0.3]]}"#,
         ));
         if let Err(e) = out {
-            assert!(!e.contains("placeholder") && !e.contains("Parameter"), "param did not bind: {e}");
+            assert!(
+                !e.contains("placeholder") && !e.contains("Parameter"),
+                "param did not bind: {e}"
+            );
         }
     }
 
@@ -1958,37 +2416,74 @@ mod tests {
 
     #[test]
     fn tools_call_rql_validate_accepts_valid_query() {
-        let parsed = call_tool_args(&make_server(), "reddb_rql_validate", crate::json!({ "rql": "SELECT * FROM users" }));
+        let parsed = call_tool_args(
+            &make_server(),
+            "reddb_rql_validate",
+            crate::json!({ "rql": "SELECT * FROM users" }),
+        );
         assert_ne!(parsed["result"]["isError"].as_bool(), Some(true));
         let envelope = parse_json(&tool_result_text(&parsed));
-        assert_eq!(envelope.get("valid").and_then(JsonValue::as_bool), Some(true));
-        assert_eq!(envelope.get("statement").and_then(JsonValue::as_str), Some("Table"));
+        assert_eq!(
+            envelope.get("valid").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            envelope.get("statement").and_then(JsonValue::as_str),
+            Some("Table")
+        );
     }
 
     #[test]
     fn tools_call_rql_validate_reports_structured_error() {
-        let parsed = call_tool_args(&make_server(), "reddb_rql_validate", crate::json!({ "rql": "SELECT * FROM" }));
+        let parsed = call_tool_args(
+            &make_server(),
+            "reddb_rql_validate",
+            crate::json!({ "rql": "SELECT * FROM" }),
+        );
         let envelope = parse_json(&tool_result_text(&parsed));
-        assert_eq!(envelope.get("valid").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            envelope.get("valid").and_then(JsonValue::as_bool),
+            Some(false)
+        );
         let error = envelope.get("error").expect("structured error");
-        assert!(error.get("message").and_then(JsonValue::as_str).is_some_and(|m| !m.is_empty()));
+        assert!(error
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| !m.is_empty()));
         assert!(error.get("line").and_then(JsonValue::as_f64).is_some());
-        assert!(error.get("kind").and_then(JsonValue::as_str).is_some_and(|k| !k.is_empty()));
+        assert!(error
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|k| !k.is_empty()));
     }
 
     #[test]
     fn tools_call_rql_explain_returns_ast_and_plan() {
-        let parsed = call_tool_args(&make_server(), "reddb_rql_explain", crate::json!({ "rql": "SELECT * FROM users WHERE id = 1" }));
+        let parsed = call_tool_args(
+            &make_server(),
+            "reddb_rql_explain",
+            crate::json!({ "rql": "SELECT * FROM users WHERE id = 1" }),
+        );
         let envelope = parse_json(&tool_result_text(&parsed));
         assert_eq!(envelope["validation"]["valid"].as_bool(), Some(true));
         assert!(envelope.get("ast").and_then(JsonValue::as_str).is_some());
-        assert!(envelope.get("optimized_ast").and_then(JsonValue::as_str).is_some());
-        assert!(envelope.get("applied_passes").and_then(JsonValue::as_array).is_some());
+        assert!(envelope
+            .get("optimized_ast")
+            .and_then(JsonValue::as_str)
+            .is_some());
+        assert!(envelope
+            .get("applied_passes")
+            .and_then(JsonValue::as_array)
+            .is_some());
     }
 
     #[test]
     fn tools_call_rql_validate_missing_field_errors() {
-        let parsed = call_tool_args(&make_server(), "reddb_rql_validate", JsonValue::Object(Map::new()));
+        let parsed = call_tool_args(
+            &make_server(),
+            "reddb_rql_validate",
+            JsonValue::Object(Map::new()),
+        );
         assert_eq!(parsed["result"]["isError"].as_bool(), Some(true));
     }
 
@@ -2003,7 +2498,11 @@ mod tests {
             }),
         });
         let parsed = parse_json(&srv.handle_message(&request).expect("response"));
-        assert_ne!(parsed["result"]["isError"].as_bool(), Some(true), "tool returned error: {parsed:?}");
+        assert_ne!(
+            parsed["result"]["isError"].as_bool(),
+            Some(true),
+            "tool returned error: {parsed:?}"
+        );
         parse_json(&tool_result_text(&parsed))
     }
 
@@ -2012,7 +2511,12 @@ mod tests {
         let mut srv = make_server();
         for (uri, mode, transport, topology) in [
             ("memory://", "embedded", "memory", "ephemeral"),
-            ("file:///tmp/reddb/data.rdb", "embedded", "filesystem", "persisted"),
+            (
+                "file:///tmp/reddb/data.rdb",
+                "embedded",
+                "filesystem",
+                "persisted",
+            ),
             ("red://db.example:5050", "remote", "redwire", "single"),
             ("reds://db.example", "remote", "redwire_tls", "single"),
             ("grpc://db.example", "remote", "grpc", "single"),
@@ -2021,13 +2525,31 @@ mod tests {
         ] {
             let envelope = call_explain_connection(&mut srv, uri);
             assert_eq!(envelope.get("uri").and_then(JsonValue::as_str), Some(uri));
-            assert_eq!(envelope.get("mode").and_then(JsonValue::as_str), Some(mode), "{uri}: {envelope:?}");
-            assert_eq!(envelope.get("transport").and_then(JsonValue::as_str), Some(transport), "{uri}: {envelope:?}");
-            assert_eq!(envelope.get("topology").and_then(JsonValue::as_str), Some(topology), "{uri}: {envelope:?}");
+            assert_eq!(
+                envelope.get("mode").and_then(JsonValue::as_str),
+                Some(mode),
+                "{uri}: {envelope:?}"
+            );
+            assert_eq!(
+                envelope.get("transport").and_then(JsonValue::as_str),
+                Some(transport),
+                "{uri}: {envelope:?}"
+            );
+            assert_eq!(
+                envelope.get("topology").and_then(JsonValue::as_str),
+                Some(topology),
+                "{uri}: {envelope:?}"
+            );
         }
         let cluster = call_explain_connection(&mut srv, "grpc://primary,replica?route=primary");
-        assert_eq!(cluster.get("topology").and_then(JsonValue::as_str), Some("primary_replica"));
-        assert_eq!(cluster.get("transport").and_then(JsonValue::as_str), Some("grpc"));
+        assert_eq!(
+            cluster.get("topology").and_then(JsonValue::as_str),
+            Some("primary_replica")
+        );
+        assert_eq!(
+            cluster.get("transport").and_then(JsonValue::as_str),
+            Some("grpc")
+        );
         assert_eq!(cluster["target"]["force_primary"].as_bool(), Some(true));
     }
 
@@ -2078,12 +2600,23 @@ mod tests {
                 ([("content-type", "application/json")], body)
             }
 
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-            let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
             let addr = listener.local_addr().unwrap();
-            let app = Router::new().fallback(post(reply)).with_state(Arc::new(AtomicBool::new(false)));
+            let app = Router::new()
+                .fallback(post(reply))
+                .with_state(Arc::new(AtomicBool::new(false)));
             runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
-            Self { addr, _runtime: runtime }
+            Self {
+                addr,
+                _runtime: runtime,
+            }
         }
 
         fn addr(&self) -> SocketAddr {

@@ -22,17 +22,25 @@ pub(super) fn commits_snapshot(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let schema = schema_arc(VirtualTableKind::Commits.columns());
     let hash = hash_filter(query);
-    let range = hash.clone().map_or_else(
-        crate::application::vcs::LogRange::default,
-        |to| crate::application::vcs::LogRange {
-            to: Some(to),
-            limit: Some(1),
-            ..Default::default()
-        },
-    );
-    let connection_id = if hash.is_some() { 0 } else { current_connection_id() };
+    let range = hash
+        .clone()
+        .map_or_else(crate::application::vcs::LogRange::default, |to| {
+            crate::application::vcs::LogRange {
+                to: Some(to),
+                limit: Some(1),
+                ..Default::default()
+            }
+        });
+    let connection_id = if hash.is_some() {
+        0
+    } else {
+        current_connection_id()
+    };
     Ok(runtime
-        .vcs_log(crate::application::vcs::LogInput { connection_id, range })?
+        .vcs_log(crate::application::vcs::LogInput {
+            connection_id,
+            range,
+        })?
         .into_iter()
         .map(|commit| {
             record(

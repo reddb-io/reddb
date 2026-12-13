@@ -33,7 +33,12 @@ impl ServerlessCacheEntry {
         hot: bool,
         last_access_unix_ms: u64,
     ) -> Self {
-        Self { relative_path: relative_path.into(), bytes, hot, last_access_unix_ms }
+        Self {
+            relative_path: relative_path.into(),
+            bytes,
+            hot,
+            last_access_unix_ms,
+        }
     }
 }
 
@@ -56,7 +61,10 @@ impl ServerlessCacheEvictionPlan {
             evict.push(entry.relative_path.clone());
             total = total.saturating_sub(entry.bytes);
         }
-        Self { evict, bytes_after_eviction: total }
+        Self {
+            evict,
+            bytes_after_eviction: total,
+        }
     }
 }
 
@@ -68,7 +76,10 @@ pub struct ServerlessLocalCache {
 
 impl ServerlessLocalCache {
     pub fn new(root: impl Into<PathBuf>, generation: u64) -> Self {
-        Self { root: root.into(), generation }
+        Self {
+            root: root.into(),
+            generation,
+        }
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -95,7 +106,10 @@ impl ServerlessLocalCache {
         let payload = fs::read(&path)?;
         request.validate_payload(&payload)?;
         write_bytes(&path, &payload)?;
-        Ok(ServerlessHydratedRange { request: request.clone(), payload })
+        Ok(ServerlessHydratedRange {
+            request: request.clone(),
+            payload,
+        })
     }
 
     pub fn remove_hydrated_range(&self, request: &ServerlessHydrationRequest) -> RdbFileResult<()> {
@@ -112,7 +126,8 @@ impl ServerlessLocalCache {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("redcache") {
+            if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("redcache")
+            {
                 continue;
             }
             let Some(file_name) = path.file_name() else {
@@ -124,7 +139,12 @@ impl ServerlessLocalCache {
                 .ok()
                 .and_then(|t| u64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok())
                 .unwrap_or(0);
-            cached.push(ServerlessCacheEntry::new(PathBuf::from(file_name), metadata.len(), true, modified_ms));
+            cached.push(ServerlessCacheEntry::new(
+                PathBuf::from(file_name),
+                metadata.len(),
+                true,
+                modified_ms,
+            ));
         }
         Ok(cached)
     }

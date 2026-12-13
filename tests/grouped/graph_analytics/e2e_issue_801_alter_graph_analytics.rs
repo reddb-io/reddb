@@ -17,9 +17,9 @@
 
 use crate::support::graph_node_id;
 
+use crate::support::PersistentDbPath;
 use reddb::catalog::AnalyticsOutput;
 use reddb::RedDBRuntime;
-use crate::support::PersistentDbPath;
 
 #[test]
 fn add_then_drop_analytics_round_trips_the_view() {

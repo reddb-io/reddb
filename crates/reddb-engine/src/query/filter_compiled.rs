@@ -341,7 +341,12 @@ mod tests {
         assert!(!c.evaluate(&ints(&[99, 99, 3])));
     }
 
-    fn assert_matches_legacy(cols: &[&str], filter: &Filter, compiled: &CompiledFilter, vals: &[Value]) -> bool {
+    fn assert_matches_legacy(
+        cols: &[&str],
+        filter: &Filter,
+        compiled: &CompiledFilter,
+        vals: &[Value],
+    ) -> bool {
         let got_compiled = compiled.evaluate(vals);
         let row: HashMap<String, Value> = cols
             .iter()

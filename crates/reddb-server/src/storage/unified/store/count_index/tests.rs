@@ -11,7 +11,8 @@ fn config() -> UnifiedStoreConfig {
 
 fn fixture() -> (tempfile::TempDir, UnifiedStore) {
     let dir = tempfile::tempdir().expect("visibility fixture");
-    let store = UnifiedStore::open_with_config(dir.path().join("count.rdb"), config()).expect("open");
+    let store =
+        UnifiedStore::open_with_config(dir.path().join("count.rdb"), config()).expect("open");
     store.create_collection("rows").expect("collection");
     (dir, store)
 }
@@ -29,7 +30,11 @@ fn insert_empty(store: &UnifiedStore, id: u64) {
 }
 
 fn bulk_rows(store: &UnifiedStore, count: u64, make: impl Fn(u64) -> UnifiedEntity) {
-    store.get_collection("rows").unwrap().bulk_insert((1..=count).map(make).collect()).unwrap();
+    store
+        .get_collection("rows")
+        .unwrap()
+        .bulk_insert((1..=count).map(make).collect())
+        .unwrap();
 }
 
 fn start_deferred(store: &UnifiedStore) -> CountBuild {
@@ -68,7 +73,12 @@ fn compare(store: &UnifiedStore, context: Option<&SnapshotContext>, expected: u6
         })
         .expect("reference scan");
     assert_eq!(scanned, expected, "reference");
-    assert_eq!(store.try_count_from_index("rows", context).expect("indexed"), Some(expected));
+    assert_eq!(
+        store
+            .try_count_from_index("rows", context)
+            .expect("indexed"),
+        Some(expected)
+    );
 }
 
 #[test]
@@ -88,18 +98,24 @@ fn legacy_identity_scan_seeds_count_projection_for_its_resume_checkpoint() {
             }
             store.insert("rows", entity).expect("legacy row");
         }
-        store.persist().expect("legacy catalog without resume state");
+        store
+            .persist()
+            .expect("legacy catalog without resume state");
     }
 
     let store = UnifiedStore::open_with_config(&path, config()).expect("bounded migration");
-    store.register_count_index_deferred("rows").expect("register migrated projection");
+    store
+        .register_count_index_deferred("rows")
+        .expect("register migrated projection");
     assert_eq!(idx_count(&store), Some(1));
     assert!(store.start_count_build("rows").unwrap().is_none());
     assert!(store.count_projection_seeds.lock().is_empty());
     drop(store);
 
     let reopened = UnifiedStore::open_with_config(&path, config()).expect("prepared reopen");
-    reopened.register_count_index_deferred("rows").expect("register persisted projection");
+    reopened
+        .register_count_index_deferred("rows")
+        .expect("register persisted projection");
     assert_eq!(idx_count(&reopened), Some(1));
 }
 
@@ -111,7 +127,9 @@ fn legacy_count_seed_over_budget_falls_back_without_partial_publication() {
         let store = UnifiedStore::open(&path).expect("resident store");
         store.create_collection("rows").expect("collection");
         bulk_rows(&store, 100, |id| row(id, vec![]));
-        store.persist().expect("legacy catalog without resume state");
+        store
+            .persist()
+            .expect("legacy catalog without resume state");
     }
     let tiny = UnifiedStoreConfig {
         page_cache_slots: Some(8),
@@ -119,9 +137,14 @@ fn legacy_count_seed_over_budget_falls_back_without_partial_publication() {
         ..UnifiedStoreConfig::default()
     };
     let store = UnifiedStore::open_with_config(&path, tiny).expect("bounded migration");
-    store.register_count_index_deferred("rows").expect("register fallback projection");
+    store
+        .register_count_index_deferred("rows")
+        .expect("register fallback projection");
     assert_eq!(idx_count(&store), None);
-    let mut build = store.start_count_build("rows").unwrap().expect("complete seed was discarded");
+    let mut build = store
+        .start_count_build("rows")
+        .unwrap()
+        .expect("complete seed was discarded");
     finish_build(&mut build, &store);
     assert_eq!(idx_count(&store), Some(100));
 }
@@ -133,25 +156,44 @@ fn first_count_publication_is_available_and_reused_after_cold_boot() {
         if empty_checkpoint {
             store.persist().expect("empty base");
         }
-        store.register_count_index_deferred("rows").expect("prepare");
+        store
+            .register_count_index_deferred("rows")
+            .expect("prepare");
         for id in 1..=32 {
             insert_empty(&store, id);
         }
         store.persist().expect("first publication");
         compare(&store, None, 32);
-        assert!(store.start_count_build("rows").expect("prepared index").is_none());
+        assert!(store
+            .start_count_build("rows")
+            .expect("prepared index")
+            .is_none());
         drop(store);
         for boot in 0..3 {
             let store = reopen(&dir);
-            store.register_count_index_deferred("rows").expect("prepare existing base");
-            let root = store.secondary_index("rows", NAME, &identity(None)).expect("persisted index").root_page_id();
+            store
+                .register_count_index_deferred("rows")
+                .expect("prepare existing base");
+            let root = store
+                .secondary_index("rows", NAME, &identity(None))
+                .expect("persisted index")
+                .root_page_id();
             store.persist().expect("unchanged checkpoint");
-            assert_eq!(store.secondary_index("rows", NAME, &identity(None)).expect("reused index").root_page_id(), root);
+            assert_eq!(
+                store
+                    .secondary_index("rows", NAME, &identity(None))
+                    .expect("reused index")
+                    .root_page_id(),
+                root
+            );
             let id = 33 + boot;
             insert_empty(&store, id);
             store.persist().expect("append checkpoint");
             compare(&store, None, id);
-            assert!(store.start_count_build("rows").expect("updated index").is_none());
+            assert!(store
+                .start_count_build("rows")
+                .expect("updated index")
+                .is_none());
         }
     }
 }
@@ -161,13 +203,21 @@ fn count_batch_limits_mixed_keys_and_groups_uniform_keys() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountVisits(Arc<AtomicUsize>);
     impl SecondaryIndexProjector for CountVisits {
-        fn project(&self, entity: &UnifiedEntity, key: &mut [u8; SECONDARY_KEY_BYTES_MAX]) -> Result<Option<usize>, StoreError> {
+        fn project(
+            &self,
+            entity: &UnifiedEntity,
+            key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
+        ) -> Result<Option<usize>, StoreError> {
             self.0.fetch_add(1, Ordering::Relaxed);
             VisibilityProjection { schema: None }.project(entity, key)
         }
     }
     let rows = UNIFORM_BATCH_ROWS as u64 + 1;
-    for (mode, expected_visits) in [("uniform", UNIFORM_BATCH_ROWS), ("mixed", MIXED_BATCH_ROWS), ("boundary", MIXED_BATCH_ROWS + 1)] {
+    for (mode, expected_visits) in [
+        ("uniform", UNIFORM_BATCH_ROWS),
+        ("mixed", MIXED_BATCH_ROWS),
+        ("boundary", MIXED_BATCH_ROWS + 1),
+    ] {
         let (_dir, store) = fixture();
         bulk_rows(&store, rows, |id| {
             let mut entity = row(id, vec![]);
@@ -199,7 +249,12 @@ fn count_batch_limits_mixed_keys_and_groups_uniform_keys() {
 fn count_parallel_decode_falls_back_for_large_records() {
     let (_dir, store) = fixture();
     let large = "x".repeat(512 * 1024);
-    bulk_rows(&store, 70, |id| row(id, vec![Value::text(if id == 32 { large.as_str() } else { "small" })]));
+    bulk_rows(&store, 70, |id| {
+        row(
+            id,
+            vec![Value::text(if id == 32 { large.as_str() } else { "small" })],
+        )
+    });
     store.persist().unwrap();
     let mut build = start_deferred(&store);
     let mut probe = build.cursor.fork();
@@ -208,10 +263,15 @@ fn count_parallel_decode_falls_back_for_large_records() {
     }
     let record = probe.next_record(2 * 1024 * 1024).unwrap().unwrap();
     assert!(matches!(
-        record.decode_with_budget(store.format_version(), 2 * 1024 * 1024 / (DECODE_WORKERS * 2)),
+        record.decode_with_budget(
+            store.format_version(),
+            2 * 1024 * 1024 / (DECODE_WORKERS * 2)
+        ),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
-    record.decode_with_budget(store.format_version(), 2 * 1024 * 1024).unwrap();
+    record
+        .decode_with_budget(store.format_version(), 2 * 1024 * 1024)
+        .unwrap();
     finish_build(&mut build, &store);
     compare(&store, None, 70);
 }
@@ -220,9 +280,15 @@ fn count_parallel_decode_falls_back_for_large_records() {
 fn count_parallel_decode_does_not_publish_failed_records() {
     struct FailingProjection;
     impl SecondaryIndexProjector for FailingProjection {
-        fn project(&self, entity: &UnifiedEntity, key: &mut [u8; SECONDARY_KEY_BYTES_MAX]) -> Result<Option<usize>, StoreError> {
+        fn project(
+            &self,
+            entity: &UnifiedEntity,
+            key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
+        ) -> Result<Option<usize>, StoreError> {
             if entity.id.raw() == 32 {
-                return Err(StoreError::Serialization("injected projection failure".into()));
+                return Err(StoreError::Serialization(
+                    "injected projection failure".into(),
+                ));
             }
             VisibilityProjection { schema: None }.project(entity, key)
         }
@@ -242,7 +308,10 @@ fn count_parallel_decode_does_not_publish_failed_records() {
 
 #[test]
 fn count_batch_does_not_hold_publication_lock_while_decoding() {
-    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Mutex};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex,
+    };
     use std::time::Duration;
     struct PausedProjection {
         entered: mpsc::Sender<()>,
@@ -250,7 +319,11 @@ fn count_batch_does_not_hold_publication_lock_while_decoding() {
         first: AtomicBool,
     }
     impl SecondaryIndexProjector for PausedProjection {
-        fn project(&self, entity: &UnifiedEntity, key: &mut [u8; SECONDARY_KEY_BYTES_MAX]) -> Result<Option<usize>, StoreError> {
+        fn project(
+            &self,
+            entity: &UnifiedEntity,
+            key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
+        ) -> Result<Option<usize>, StoreError> {
             if self.first.swap(false, Ordering::SeqCst) {
                 self.entered.send(()).unwrap();
                 self.release.lock().unwrap().recv().unwrap();
@@ -266,17 +339,26 @@ fn count_batch_does_not_hold_publication_lock_while_decoding() {
     let mut build = start_deferred(&store);
     let (entered, entered_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
-    build.projector = Arc::new(PausedProjection { entered, release: Mutex::new(release_rx), first: AtomicBool::new(true) });
+    build.projector = Arc::new(PausedProjection {
+        entered,
+        release: Mutex::new(release_rx),
+        first: AtomicBool::new(true),
+    });
     let builder_store = Arc::clone(&store);
     let builder = std::thread::spawn(move || {
         let result = build.step(&builder_store);
         (build, result)
     });
-    entered_rx.recv_timeout(Duration::from_secs(5)).expect("builder reached source scan");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("builder reached source scan");
     let writer_store = Arc::clone(&store);
     let (written, written_rx) = mpsc::channel();
     let writer = std::thread::spawn(move || {
-        let read = writer_store.try_get("rows", EntityId::new(1), 1024 * 1024).unwrap().is_some();
+        let read = writer_store
+            .try_get("rows", EntityId::new(1), 1024 * 1024)
+            .unwrap()
+            .is_some();
         let write = writer_store.insert("rows", row(rows + 1, vec![]));
         written.send((read, write.is_ok())).unwrap();
     });
@@ -284,7 +366,10 @@ fn count_batch_does_not_hold_publication_lock_while_decoding() {
     release.send(()).unwrap();
     writer.join().unwrap();
     let (mut build, result) = builder.join().unwrap();
-    assert_eq!(progress.expect("reads and writes must not wait for the source scan"), (true, true));
+    assert_eq!(
+        progress.expect("reads and writes must not wait for the source scan"),
+        (true, true)
+    );
     assert!(!result.unwrap());
     finish_build(&mut build, &store);
     compare(&store, None, rows + 1);
@@ -300,7 +385,10 @@ fn incremental_count_build_allows_writes_and_survives_a_restart() {
     assert!(!build.step(&store).unwrap());
     assert_eq!(idx_count(&store), None);
     insert_empty(&store, rows + 1);
-    assert!(store.try_get("rows", EntityId::new(rows + 1), 1024 * 1024).unwrap().is_some());
+    assert!(store
+        .try_get("rows", EntityId::new(rows + 1), 1024 * 1024)
+        .unwrap()
+        .is_some());
     finish_build(&mut build, &store);
     compare(&store, None, rows + 1);
     drop(build);
@@ -330,7 +418,10 @@ fn a_checkpoint_during_a_count_build_cancels_it_and_publishes_the_projection() {
     assert_eq!(idx_count(&store), None);
     insert_empty(&store, rows + 1);
     store.persist().unwrap();
-    assert!(build.step(&store).unwrap(), "replaced generation must cancel the old build");
+    assert!(
+        build.step(&store).unwrap(),
+        "replaced generation must cancel the old build"
+    );
     drop(build);
     assert!(store.start_count_build("rows").unwrap().is_none());
     compare(&store, None, rows + 1);
@@ -342,11 +433,28 @@ fn incremental_count_replacement_retires_the_old_definition() {
     insert_empty(&store, 1);
     store.register_count_index("rows").unwrap();
     store.persist().unwrap();
-    let old = Arc::clone(&store.key_indices.read().get("rows").unwrap().secondary.get(NAME).unwrap().tree);
-    store.get_collection("rows").unwrap().set_column_schema_if_empty(vec!["value".into()]);
+    let old = Arc::clone(
+        &store
+            .key_indices
+            .read()
+            .get("rows")
+            .unwrap()
+            .secondary
+            .get(NAME)
+            .unwrap()
+            .tree,
+    );
+    store
+        .get_collection("rows")
+        .unwrap()
+        .set_column_schema_if_empty(vec!["value".into()]);
     let mut build = start_deferred(&store);
     finish_build(&mut build, &store);
-    assert!(store.retired_btrees.lock().iter().any(|entry| Arc::ptr_eq(&entry.tree, &old)));
+    assert!(store
+        .retired_btrees
+        .lock()
+        .iter()
+        .any(|entry| Arc::ptr_eq(&entry.tree, &old)));
     compare(&store, None, 1);
 }
 
@@ -377,14 +485,20 @@ fn incremental_count_handles_out_of_order_visibility_keys_across_leaves() {
     compare(&store, None, expected);
     drop((build, manager, store));
     let reopened = reopen(&dir);
-    reopened.get_collection("rows").unwrap().set_column_schema_if_empty(schema.as_ref().clone());
+    reopened
+        .get_collection("rows")
+        .unwrap()
+        .set_column_schema_if_empty(schema.as_ref().clone());
     compare(&reopened, None, expected);
 }
 
 #[test]
 fn count_build_does_not_create_another_database_file() {
     let names = |path: &std::path::Path| -> std::collections::BTreeSet<std::ffi::OsString> {
-        std::fs::read_dir(path).unwrap().map(|e| e.unwrap().file_name()).collect()
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
     };
     let (dir, store) = fixture();
     let rows = UNIFORM_BATCH_ROWS as u64 + 1;
@@ -417,8 +531,18 @@ fn count_probe_does_not_wait_for_its_build_publication() {
     locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let (observed, observed_rx) = mpsc::channel();
     let probe_store = Arc::clone(&store);
-    let probe = std::thread::spawn(move || observed.send(probe_store.try_count_from_index("rows", None)).unwrap());
-    assert_eq!(observed_rx.recv_timeout(Duration::from_secs(1)).expect("COUNT probe waited for publication").unwrap(), None);
+    let probe = std::thread::spawn(move || {
+        observed
+            .send(probe_store.try_count_from_index("rows", None))
+            .unwrap()
+    });
+    assert_eq!(
+        observed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("COUNT probe waited for publication")
+            .unwrap(),
+        None
+    );
     release.send(()).unwrap();
     probe.join().unwrap();
     holder.join().unwrap();
@@ -431,9 +555,15 @@ fn interrupted_count_batch_preserves_rows_and_can_rebuild() {
     if let Some(path) = std::env::var_os(CHILD) {
         let store = UnifiedStore::open_with_config(path, config()).unwrap();
         let mut build = start_deferred(&store);
-        assert!(!build.step(&store).unwrap(), "publish one recoverable partial batch");
+        assert!(
+            !build.step(&store).unwrap(),
+            "publish one recoverable partial batch"
+        );
         let stage = std::env::var("REDDB_TEST_COUNT_BATCH_STAGE").unwrap();
-        let rows: u64 = std::env::var("REDDB_TEST_COUNT_BATCH_ROWS").unwrap().parse().unwrap();
+        let rows: u64 = std::env::var("REDDB_TEST_COUNT_BATCH_ROWS")
+            .unwrap()
+            .parse()
+            .unwrap();
         if stage == "finished" {
             finish_build(&mut build, &store);
             insert_empty(&store, rows + 1);
@@ -451,7 +581,13 @@ fn interrupted_count_batch_preserves_rows_and_can_rebuild() {
         let _ = build.step(&store);
         panic!("crash injection did not fire");
     }
-    for (stage, exit_code) in [("before", 183), ("after", 184), ("final", 184), ("finished", 185), ("multipage", 183)] {
+    for (stage, exit_code) in [
+        ("before", 183),
+        ("after", 184),
+        ("final", 184),
+        ("finished", 185),
+        ("multipage", 183),
+    ] {
         let (dir, store) = fixture();
         let rows = UNIFORM_BATCH_ROWS as u64 * 2 + u64::from(stage == "multipage");
         bulk_rows(&store, rows, |id| row(id, vec![]));
@@ -465,7 +601,13 @@ fn interrupted_count_batch_preserves_rows_and_can_rebuild() {
             .env("REDDB_TEST_COUNT_BATCH_STAGE", stage)
             .output()
             .unwrap();
-        assert_eq!(result.status.code(), Some(exit_code), "crash stage {stage}: {} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert_eq!(
+            result.status.code(),
+            Some(exit_code),
+            "crash stage {stage}: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         let store = UnifiedStore::open_with_config(&path, config()).unwrap();
         let expected = (rows + u64::from(stage == "finished")) as usize;
         assert_eq!(store.get_collection("rows").unwrap().count(), expected);
@@ -491,9 +633,20 @@ fn paged_count_snapshot_active_aborted_and_own_versions_match_scan() {
     let aborted = transactions.begin();
     transactions.rollback(aborted);
     let active = transactions.begin();
-    let states = [(0, 0), (committed, 0), (committed, 0), (aborted, 0), (active, 0), (0, committed), (0, aborted), (0, active), (0, active)];
+    let states = [
+        (0, 0),
+        (committed, 0),
+        (committed, 0),
+        (aborted, 0),
+        (active, 0),
+        (0, committed),
+        (0, aborted),
+        (0, active),
+        (0, active),
+    ];
     for (offset, (xmin, xmax)) in states.into_iter().enumerate() {
-        let mut entity = UnifiedEntity::table_row(EntityId::new(offset as u64 + 1), "rows", 0, vec![]);
+        let mut entity =
+            UnifiedEntity::table_row(EntityId::new(offset as u64 + 1), "rows", 0, vec![]);
         entity.xmin = xmin;
         entity.xmax = xmax;
         store.insert("rows", entity).expect("row");
@@ -512,7 +665,10 @@ fn paged_count_snapshot_active_aborted_and_own_versions_match_scan() {
     transactions.record_contested_predecessor(EntityId::new(8), None, contender);
     compare(&store, Some(&contested), 5);
     let manager = store.get_collection("rows").expect("rows");
-    let ninth = manager.try_get(EntityId::new(9), usize::MAX).expect("read ninth").expect("ninth");
+    let ninth = manager
+        .try_get(EntityId::new(9), usize::MAX)
+        .expect("read ninth")
+        .expect("ninth");
     manager.update(ninth).expect("shadow the ninth disk row");
     transactions.record_contested_predecessor(EntityId::new(9), None, contender);
     compare(&store, Some(&contested), 4);
@@ -523,7 +679,12 @@ fn paged_count_snapshot_active_aborted_and_own_versions_match_scan() {
     compare(&store, None, 5);
     let mut serializable = reader;
     serializable.serializable_reader = Some(transactions.begin());
-    assert_eq!(store.try_count_from_index("rows", Some(&serializable)).expect("fallback"), None);
+    assert_eq!(
+        store
+            .try_count_from_index("rows", Some(&serializable))
+            .expect("fallback"),
+        None
+    );
 }
 
 #[test]
@@ -547,7 +708,10 @@ fn paged_count_moderation_positional_schema_overlay_delete_and_reopen() {
     store.register_count_index("rows").expect("projection");
     store.persist().expect("prepare");
     compare(&store, None, 1);
-    let mut cleared = manager.try_get(EntityId::new(2), usize::MAX).expect("read").expect("row");
+    let mut cleared = manager
+        .try_get(EntityId::new(2), usize::MAX)
+        .expect("read")
+        .expect("row");
     if let EntityData::Row(r) = &mut cleared.data {
         if let Some(named) = &mut r.named {
             named.insert("__moderation_status".into(), Value::text(""));
@@ -555,16 +719,25 @@ fn paged_count_moderation_positional_schema_overlay_delete_and_reopen() {
             r.columns[1] = Value::text("");
         }
     }
-    manager.update(cleared).expect("clear moderation in overlay");
+    manager
+        .update(cleared)
+        .expect("clear moderation in overlay");
     compare(&store, None, 2);
-    store.delete("rows", EntityId::new(1)).expect("physical delete");
+    store
+        .delete("rows", EntityId::new(1))
+        .expect("physical delete");
     compare(&store, None, 1);
     store.persist().expect("publish changes");
     compare(&store, None, 1);
     drop((manager, store));
     let store = reopen(&dir);
-    store.get_collection("rows").expect("rows").set_column_schema_if_empty(schema);
-    store.register_count_index("rows").expect("compatible projector");
+    store
+        .get_collection("rows")
+        .expect("rows")
+        .set_column_schema_if_empty(schema);
+    store
+        .register_count_index("rows")
+        .expect("compatible projector");
     compare(&store, None, 1);
 }
 
@@ -579,11 +752,19 @@ fn paged_count_multiple_leaves_faults_and_missing_generation() {
     store.register_count_index("rows").expect("projection");
     store.persist().expect("prepare");
     compare(&store, None, 1301);
-    let root = store.secondary_index("rows", NAME, &identity(None)).expect("projection").root_page_id();
+    let root = store
+        .secondary_index("rows", NAME, &identity(None))
+        .expect("projection")
+        .root_page_id();
     let pager = store.pager().expect("pager");
     let original = pager.read_page(root).expect("original");
-    pager.write_page(root, Page::new(PageType::Overflow, root)).expect("inject corrupt index");
-    assert!(store.try_count_from_index("rows", None).is_err(), "unreadable index must not return a partial/zero count");
+    pager
+        .write_page(root, Page::new(PageType::Overflow, root))
+        .expect("inject corrupt index");
+    assert!(
+        store.try_count_from_index("rows", None).is_err(),
+        "unreadable index must not return a partial/zero count"
+    );
     pager.write_page(root, original).expect("repair fixture");
     compare(&store, None, 1301);
     store.unregister_secondary_index("rows", NAME);
@@ -612,13 +793,22 @@ fn paged_count_commit_changes_new_snapshots_without_rebuilding_index() {
 #[test]
 fn paged_count_legacy_positional_moderation_uses_bound_schema() {
     let projection = VisibilityProjection {
-        schema: Some(Arc::new(vec!["payload".into(), "__moderation_status".into()])),
+        schema: Some(Arc::new(vec![
+            "payload".into(),
+            "__moderation_status".into(),
+        ])),
     };
     for (marker, hidden) in [("pending", 1), ("rejected", 1), ("", 0)] {
         let entity = row(1, vec![Value::text("payload"), Value::text(marker)]);
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-        assert_eq!(projection.project(&entity, &mut key).expect("project"), Some(17));
+        assert_eq!(
+            projection.project(&entity, &mut key).expect("project"),
+            Some(17)
+        );
         assert_eq!(key[16], hidden);
     }
-    assert_ne!(identity(projection.schema.as_deref().map(Vec::as_slice)), identity(None));
+    assert_ne!(
+        identity(projection.schema.as_deref().map(Vec::as_slice)),
+        identity(None)
+    );
 }

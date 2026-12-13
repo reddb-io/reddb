@@ -16,9 +16,9 @@
 
 use crate::support::graph_node_id;
 
+use crate::support::PersistentDbPath;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-use crate::support::PersistentDbPath;
 
 /// One projected path row: (hop, node_id, cumulative_weight).
 #[derive(Debug, PartialEq)]

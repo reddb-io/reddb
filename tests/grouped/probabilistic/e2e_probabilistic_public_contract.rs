@@ -35,11 +35,15 @@ fn state_key(prefix: &str, name: &str) -> String {
 }
 
 fn config_rows(rt: &RedDBRuntime, key: &str) -> Vec<(EntityId, Value)> {
-    let Some(mgr) = rt.db().store().get_collection("red.config") else { return Vec::new() };
+    let Some(mgr) = rt.db().store().get_collection("red.config") else {
+        return Vec::new();
+    };
     mgr.query_all(|_| true)
         .into_iter()
         .filter_map(|e| {
-            let EntityData::Row(row) = e.data else { return None };
+            let EntityData::Row(row) = e.data else {
+                return None;
+            };
             let named = row.named?;
             matches!(named.get("key"), Some(Value::Text(k)) if k.as_ref() == key)
                 .then(|| Some((e.id, named.get("value")?.clone())))
@@ -55,7 +59,9 @@ fn config_values(rt: &RedDBRuntime, key: &str) -> Vec<Value> {
 fn delete_config_key(rt: &RedDBRuntime, key: &str) {
     let store = rt.db().store();
     for (id, _) in config_rows(rt, key) {
-        store.delete("red.config", id).expect("delete seeded config row");
+        store
+            .delete("red.config", id)
+            .expect("delete seeded config row");
     }
 }
 
@@ -64,14 +70,23 @@ fn insert_config_value(rt: &RedDBRuntime, key: &str, value: Value) {
     let _ = store.get_or_create_collection("red.config");
     let entity = UnifiedEntity::new(
         EntityId::new(0),
-        EntityKind::TableRow { table: std::sync::Arc::from("red.config"), row_id: 0 },
+        EntityKind::TableRow {
+            table: std::sync::Arc::from("red.config"),
+            row_id: 0,
+        },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(Box::new([("key".into(), Value::text(key)), ("value".into(), value)].into_iter().collect())),
+            named: Some(Box::new(
+                [("key".into(), Value::text(key)), ("value".into(), value)]
+                    .into_iter()
+                    .collect(),
+            )),
             schema: None,
         }),
     );
-    store.insert_auto("red.config", entity).expect("insert seeded config row");
+    store
+        .insert_auto("red.config", entity)
+        .expect("insert seeded config row");
 }
 
 fn open_persistent_runtime(path: &Path) -> Result<RedDBRuntime, String> {
@@ -89,17 +104,23 @@ fn open_wal_durable_runtime(path: &Path) -> RedDBRuntime {
 }
 
 fn wal_file_len(path: &Path) -> u64 {
-    std::fs::metadata(reddb_file::unified_wal_path(path)).expect("WAL metadata").len()
+    std::fs::metadata(reddb_file::unified_wal_path(path))
+        .expect("WAL metadata")
+        .len()
 }
 
 fn assert_err_contains(rt: &RedDBRuntime, sql: &str, needle: &str) {
-    let err = rt.execute_query(sql).expect_err(&format!("expected failure for {sql}"));
+    let err = rt
+        .execute_query(sql)
+        .expect_err(&format!("expected failure for {sql}"));
     let msg = format!("{err:?}");
     assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
 }
 
 fn http_val<'a>(response: &'a JsonValue, column: &str) -> &'a JsonValue {
-    let records = response["result"]["records"].as_array().expect("result.records array");
+    let records = response["result"]["records"]
+        .as_array()
+        .expect("result.records array");
     assert_eq!(records.len(), 1, "expected one record in {response}");
     &records[0]["values"][column]
 }
@@ -157,20 +178,47 @@ fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
     }
 
     let reopened = checkpoint_and_reopen(&path, rt);
-    assert_eq!(uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"), 2);
-    let hll_sql = exec(&reopened, "SELECT CARDINALITY AS unique_count FROM visitors");
+    assert_eq!(
+        uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"),
+        2
+    );
+    let hll_sql = exec(
+        &reopened,
+        "SELECT CARDINALITY AS unique_count FROM visitors",
+    );
     assert_eq!(hll_sql.result.columns, vec!["unique_count"]);
     assert_eq!(uint_value(only_record(&hll_sql), "unique_count"), 2);
 
-    assert_eq!(uint_value(only_record(&exec(&reopened, "SKETCH COUNT clicks 'signup'")), "estimate"), 5);
-    assert_eq!(uint_value(only_record(&exec(&reopened, "SKETCH INFO clicks")), "total"), 7);
+    assert_eq!(
+        uint_value(
+            only_record(&exec(&reopened, "SKETCH COUNT clicks 'signup'")),
+            "estimate"
+        ),
+        5
+    );
+    assert_eq!(
+        uint_value(only_record(&exec(&reopened, "SKETCH INFO clicks")), "total"),
+        7
+    );
     let sketch_sql = exec(&reopened, "SELECT FREQ('signup') AS freq FROM clicks");
     assert_eq!(sketch_sql.result.columns, vec!["freq"]);
     assert_eq!(uint_value(only_record(&sketch_sql), "freq"), 5);
 
-    assert!(bool_value(only_record(&exec(&reopened, "FILTER CHECK sessions 'sess:abc'")), "exists"));
-    assert_eq!(uint_value(only_record(&exec(&reopened, "FILTER INFO sessions")), "count"), 2);
-    let filter_sql = exec(&reopened, "SELECT CONTAINS('sess:abc') AS hit FROM sessions");
+    assert!(bool_value(
+        only_record(&exec(&reopened, "FILTER CHECK sessions 'sess:abc'")),
+        "exists"
+    ));
+    assert_eq!(
+        uint_value(
+            only_record(&exec(&reopened, "FILTER INFO sessions")),
+            "count"
+        ),
+        2
+    );
+    let filter_sql = exec(
+        &reopened,
+        "SELECT CONTAINS('sess:abc') AS hit FROM sessions",
+    );
     assert_eq!(filter_sql.result.columns, vec!["hit"]);
     assert!(bool_value(only_record(&filter_sql), "hit"));
 }
@@ -193,8 +241,15 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         state_key(PROB_FILTER_STATE_PREFIX, "sessions"),
     ] {
         let values = config_values(&rt, &key);
-        assert_eq!(values.len(), 1, "expected compacted single state row for {key}");
-        assert!(matches!(values.first(), Some(Value::Blob(_))), "expected raw Blob for {key}, got {values:?}");
+        assert_eq!(
+            values.len(),
+            1,
+            "expected compacted single state row for {key}"
+        );
+        assert!(
+            matches!(values.first(), Some(Value::Blob(_))),
+            "expected raw Blob for {key}, got {values:?}"
+        );
     }
 }
 
@@ -210,14 +265,19 @@ fn hll_add_persists_delta_bytes_and_recovers_from_wal_tail() {
 
     drop(rt);
     let reopened = open_wal_durable_runtime(db.path());
-    assert_eq!(uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"), 1);
+    assert_eq!(
+        uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"),
+        1
+    );
 
     let records: Vec<_> = WalReader::open(reddb_file::unified_wal_path(db.path()))
         .expect("open WAL")
         .iter()
         .map(|r| r.expect("valid WAL record").1)
         .collect();
-    assert!(records.iter().any(|r| matches!(r, WalRecord::ProbabilisticDelta { .. })));
+    assert!(records
+        .iter()
+        .any(|r| matches!(r, WalRecord::ProbabilisticDelta { .. })));
 }
 
 #[test]
@@ -235,7 +295,10 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
 
     drop(rt);
     let reopened = path.open_runtime();
-    assert_eq!(uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"), 2);
+    assert_eq!(
+        uint_value(only_record(&exec(&reopened, "HLL COUNT visitors")), "count"),
+        2
+    );
     let values = config_values(&reopened, &key);
     assert_eq!(values.len(), 1);
     assert!(matches!(values.first(), Some(Value::Blob(bytes)) if bytes == &raw));
@@ -264,7 +327,10 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
     let msg = open_persistent_runtime(&path)
         .err()
         .expect("raw-marked legacy state should fail");
-    assert!(msg.contains("legacy hex-encoded HLL state for 'visitors' is rejected"), "{msg}");
+    assert!(
+        msg.contains("legacy hex-encoded HLL state for 'visitors' is rejected"),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -278,7 +344,13 @@ fn hll_union_preserves_non_default_precision() {
     ] {
         exec(&rt, sql);
     }
-    assert_eq!(uint_value(only_record(&exec(&rt, "HLL COUNT visitors_a visitors_b")), "count"), 4);
+    assert_eq!(
+        uint_value(
+            only_record(&exec(&rt, "HLL COUNT visitors_a visitors_b")),
+            "count"
+        ),
+        4
+    );
     exec(&rt, "HLL MERGE visitors_all visitors_a visitors_b");
     let info = exec(&rt, "HLL INFO visitors_all");
     let row = only_record(&info);
@@ -291,15 +363,27 @@ fn hll_union_rejects_precision_mismatch() {
     let rt = runtime();
     exec(&rt, "CREATE HLL visitors_a PRECISION 12");
     exec(&rt, "CREATE HLL visitors_b PRECISION 14");
-    assert_err_contains(&rt, "HLL COUNT visitors_a visitors_b", "HLL COUNT requires matching precision");
-    assert_err_contains(&rt, "HLL MERGE visitors_all visitors_a visitors_b", "HLL MERGE requires matching precision");
+    assert_err_contains(
+        &rt,
+        "HLL COUNT visitors_a visitors_b",
+        "HLL COUNT requires matching precision",
+    );
+    assert_err_contains(
+        &rt,
+        "HLL MERGE visitors_all visitors_a visitors_b",
+        "HLL MERGE requires matching precision",
+    );
 }
 
 #[test]
 fn hll_count_and_merge_require_operands() {
     let rt = runtime();
     assert_err_contains(&rt, "HLL COUNT", "HLL COUNT requires at least one HLL name");
-    assert_err_contains(&rt, "HLL MERGE visitors_all", "HLL MERGE requires at least one source HLL");
+    assert_err_contains(
+        &rt,
+        "HLL MERGE visitors_all",
+        "HLL MERGE requires at least one source HLL",
+    );
 }
 
 #[test]
@@ -317,11 +401,23 @@ fn http_query_covers_probabilistic_commands_and_sql_read_forms() {
     }
     for (sql, col, expected) in [
         ("HLL COUNT visitors", "count", json!(2)),
-        ("SELECT CARDINALITY AS unique_count FROM visitors", "unique_count", json!(2)),
+        (
+            "SELECT CARDINALITY AS unique_count FROM visitors",
+            "unique_count",
+            json!(2),
+        ),
         ("SKETCH COUNT clicks 'signup'", "estimate", json!(5)),
-        ("SELECT FREQ('signup') AS freq FROM clicks", "freq", json!(5)),
+        (
+            "SELECT FREQ('signup') AS freq FROM clicks",
+            "freq",
+            json!(5),
+        ),
         ("FILTER CHECK sessions 'sess:abc'", "exists", json!(true)),
-        ("SELECT CONTAINS('sess:abc') AS hit FROM sessions", "hit", json!(true)),
+        (
+            "SELECT CONTAINS('sess:abc') AS hit FROM sessions",
+            "hit",
+            json!(true),
+        ),
     ] {
         assert_eq!(http_val(&post_query(&addr, sql), col), &expected, "{sql}");
     }

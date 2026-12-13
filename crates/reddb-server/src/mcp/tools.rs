@@ -240,9 +240,15 @@ pub fn knowledge_resources() -> Vec<ResourceDef> {
 
 fn typed_field(field_type: &str, description: &str) -> JsonValue {
     let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String(field_type.to_string()));
+    f.insert(
+        "type".to_string(),
+        JsonValue::String(field_type.to_string()),
+    );
     if !description.is_empty() {
-        f.insert("description".to_string(), JsonValue::String(description.to_string()));
+        f.insert(
+            "description".to_string(),
+            JsonValue::String(description.to_string()),
+        );
     }
     JsonValue::Object(f)
 }
@@ -255,14 +261,30 @@ fn array_field(item_type: &str, description: &str) -> JsonValue {
     })
 }
 
-fn s(desc: &str) -> JsonValue { typed_field("string", desc) }
-fn n(desc: &str) -> JsonValue { typed_field("number", desc) }
-fn i(desc: &str) -> JsonValue { typed_field("integer", desc) }
-fn b(desc: &str) -> JsonValue { typed_field("boolean", desc) }
-fn o(desc: &str) -> JsonValue { typed_field("object", desc) }
-fn num_arr(desc: &str) -> JsonValue { array_field("number", desc) }
-fn str_arr(desc: &str) -> JsonValue { array_field("string", desc) }
-fn any_val(desc: &str) -> JsonValue { crate::json!({ "description": desc }) }
+fn s(desc: &str) -> JsonValue {
+    typed_field("string", desc)
+}
+fn n(desc: &str) -> JsonValue {
+    typed_field("number", desc)
+}
+fn i(desc: &str) -> JsonValue {
+    typed_field("integer", desc)
+}
+fn b(desc: &str) -> JsonValue {
+    typed_field("boolean", desc)
+}
+fn o(desc: &str) -> JsonValue {
+    typed_field("object", desc)
+}
+fn num_arr(desc: &str) -> JsonValue {
+    array_field("number", desc)
+}
+fn str_arr(desc: &str) -> JsonValue {
+    array_field("string", desc)
+}
+fn any_val(desc: &str) -> JsonValue {
+    crate::json!({ "description": desc })
+}
 
 fn tool<const N: usize>(
     name: &'static str,
@@ -275,14 +297,22 @@ fn tool<const N: usize>(
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let req: Vec<JsonValue> = required.iter().map(|r| JsonValue::String((*r).to_string())).collect();
+    let req: Vec<JsonValue> = required
+        .iter()
+        .map(|r| JsonValue::String((*r).to_string()))
+        .collect();
     let input_schema = JsonValue::Object(Map::from([
         ("type".to_string(), JsonValue::String("object".to_string())),
         ("properties".to_string(), JsonValue::Object(props)),
         ("required".to_string(), JsonValue::Array(req)),
         ("additionalProperties".to_string(), JsonValue::Bool(false)),
     ]));
-    ToolDef { name, description, command_id, input_schema }
+    ToolDef {
+        name,
+        description,
+        command_id,
+        input_schema,
+    }
 }
 
 /// Return all tool definitions exposed by the RedDB MCP server.
@@ -574,7 +604,11 @@ mod tests {
         for req in required {
             assert!(req_strs.contains(req), "{name} missing required {req}");
         }
-        assert_eq!(req_strs.len(), required.len(), "{name} required count mismatch");
+        assert_eq!(
+            req_strs.len(),
+            required.len(),
+            "{name} required count mismatch"
+        );
         for opt in optional {
             assert!(!req_strs.contains(opt), "{name} should not require {opt}");
         }
@@ -601,12 +635,30 @@ mod tests {
     fn tool_descriptors_document_catalog_authorization_posture() {
         for tool in all_tools() {
             let description = tool.descriptor_description();
-            assert!(description.contains("Embedded/local mode runs as implicit admin"), "embedded posture missing from {}: {}", tool.name, description);
-            assert!(description.contains("Remote mode requires credentials"), "remote posture missing from {}: {}", tool.name, description);
-            assert!(description.contains(tool.command_id), "canonical command id {} missing from {} descriptor", tool.command_id, tool.name);
+            assert!(
+                description.contains("Embedded/local mode runs as implicit admin"),
+                "embedded posture missing from {}: {}",
+                tool.name,
+                description
+            );
+            assert!(
+                description.contains("Remote mode requires credentials"),
+                "remote posture missing from {}: {}",
+                tool.name,
+                description
+            );
+            assert!(
+                description.contains(tool.command_id),
+                "canonical command id {} missing from {} descriptor",
+                tool.command_id,
+                tool.name
+            );
         }
         let ask = ask_descriptor();
-        let ask_description = ask.get("description").and_then(JsonValue::as_str).expect("reddb.ask description");
+        let ask_description = ask
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .expect("reddb.ask description");
         assert!(ask_description.contains("Embedded/local mode runs as implicit admin"));
         assert!(ask_description.contains("Remote mode requires credentials"));
         assert!(ask_description.contains("ai.ask"));
@@ -618,16 +670,41 @@ mod tests {
         assert!(tools.len() >= 24);
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         for expected in [
-            "reddb_query", "reddb_collections", "reddb_insert_row", "reddb_insert_node",
-            "reddb_insert_edge", "reddb_insert_vector", "reddb_insert_document",
-            "reddb_kv_get", "reddb_kv_set", "reddb_config_get", "reddb_config_put",
-            "reddb_config_resolve", "reddb_vault_get", "reddb_vault_put", "reddb_vault_reveal",
-            "reddb_vault_unseal", "reddb_delete", "reddb_search_vector", "reddb_search_text",
-            "reddb_health", "reddb_graph_traverse", "reddb_graph_shortest_path",
-            "reddb_update", "reddb_scan", "reddb_graph_centrality", "reddb_graph_community",
-            "reddb_graph_components", "reddb_graph_cycles", "reddb_graph_clustering",
-            "reddb_create_collection", "reddb_drop_collection", "reddb_rql_validate",
-            "reddb_rql_explain", "reddb_type_of", "reddb_explain_connection",
+            "reddb_query",
+            "reddb_collections",
+            "reddb_insert_row",
+            "reddb_insert_node",
+            "reddb_insert_edge",
+            "reddb_insert_vector",
+            "reddb_insert_document",
+            "reddb_kv_get",
+            "reddb_kv_set",
+            "reddb_config_get",
+            "reddb_config_put",
+            "reddb_config_resolve",
+            "reddb_vault_get",
+            "reddb_vault_put",
+            "reddb_vault_reveal",
+            "reddb_vault_unseal",
+            "reddb_delete",
+            "reddb_search_vector",
+            "reddb_search_text",
+            "reddb_health",
+            "reddb_graph_traverse",
+            "reddb_graph_shortest_path",
+            "reddb_update",
+            "reddb_scan",
+            "reddb_graph_centrality",
+            "reddb_graph_community",
+            "reddb_graph_components",
+            "reddb_graph_cycles",
+            "reddb_graph_clustering",
+            "reddb_create_collection",
+            "reddb_drop_collection",
+            "reddb_rql_validate",
+            "reddb_rql_explain",
+            "reddb_type_of",
+            "reddb_explain_connection",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -670,22 +747,42 @@ mod tests {
 
     #[test]
     fn test_update_tool_schema() {
-        assert_tool_schema("reddb_update", &["collection", "set", "where_filter"], &["collection", "set"], &["where_filter"]);
+        assert_tool_schema(
+            "reddb_update",
+            &["collection", "set", "where_filter"],
+            &["collection", "set"],
+            &["where_filter"],
+        );
     }
 
     #[test]
     fn test_scan_tool_schema() {
-        assert_tool_schema("reddb_scan", &["collection", "limit", "offset"], &["collection"], &["limit", "offset"]);
+        assert_tool_schema(
+            "reddb_scan",
+            &["collection", "limit", "offset"],
+            &["collection"],
+            &["limit", "offset"],
+        );
     }
 
     #[test]
     fn test_graph_centrality_tool_schema() {
-        assert_tool_schema("reddb_graph_centrality", &["algorithm"], &["algorithm"], &[]);
+        assert_tool_schema(
+            "reddb_graph_centrality",
+            &["algorithm"],
+            &["algorithm"],
+            &[],
+        );
     }
 
     #[test]
     fn test_graph_community_tool_schema() {
-        assert_tool_schema("reddb_graph_community", &["algorithm", "max_iterations"], &["algorithm"], &["max_iterations"]);
+        assert_tool_schema(
+            "reddb_graph_community",
+            &["algorithm", "max_iterations"],
+            &["algorithm"],
+            &["max_iterations"],
+        );
     }
 
     #[test]
@@ -695,7 +792,12 @@ mod tests {
 
     #[test]
     fn test_graph_cycles_tool_schema() {
-        assert_tool_schema("reddb_graph_cycles", &["max_length", "max_cycles"], &[], &["max_length", "max_cycles"]);
+        assert_tool_schema(
+            "reddb_graph_cycles",
+            &["max_length", "max_cycles"],
+            &[],
+            &["max_length", "max_cycles"],
+        );
     }
 
     #[test]
@@ -706,7 +808,13 @@ mod tests {
     #[test]
     fn test_create_collection_tool_schema() {
         let props = assert_tool_schema("reddb_create_collection", &["name"], &["name"], &[]);
-        assert_eq!(props.get("name").and_then(|v| v.get("type")).and_then(|v| v.as_str()), Some("string"));
+        assert_eq!(
+            props
+                .get("name")
+                .and_then(|v| v.get("type"))
+                .and_then(|v| v.as_str()),
+            Some("string")
+        );
     }
 
     #[test]

@@ -295,10 +295,7 @@ pub enum AuthError {
     #[error("api key not found: {0}")]
     KeyNotFound(String),
     #[error("requested role '{requested}' exceeds ceiling '{ceiling}'")]
-    RoleExceeded {
-        requested: Role,
-        ceiling: Role,
-    },
+    RoleExceeded { requested: Role, ceiling: Role },
     #[error("authentication is disabled")]
     Disabled,
     #[error("forbidden: {0}")]

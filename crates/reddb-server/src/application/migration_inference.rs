@@ -116,13 +116,70 @@ pub fn infer_dependencies(
 
 fn is_sql_keyword(name: &str) -> bool {
     const KEYWORDS: &[&str] = &[
-        "select", "insert", "update", "delete", "create", "drop", "alter", "table", "from",
-        "where", "set", "into", "values", "join", "inner", "outer", "left", "right", "on", "as",
-        "and", "or", "not", "null", "true", "false", "if", "exists", "column", "index", "unique",
-        "primary", "key", "foreign", "references", "cascade", "restrict", "default", "constraint",
-        "add", "rename", "to", "all", "distinct", "order", "by", "group", "having", "limit",
-        "offset", "union", "intersect", "except", "with", "returning", "in", "like", "between",
-        "is", "case", "when", "then", "else", "end",
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "create",
+        "drop",
+        "alter",
+        "table",
+        "from",
+        "where",
+        "set",
+        "into",
+        "values",
+        "join",
+        "inner",
+        "outer",
+        "left",
+        "right",
+        "on",
+        "as",
+        "and",
+        "or",
+        "not",
+        "null",
+        "true",
+        "false",
+        "if",
+        "exists",
+        "column",
+        "index",
+        "unique",
+        "primary",
+        "key",
+        "foreign",
+        "references",
+        "cascade",
+        "restrict",
+        "default",
+        "constraint",
+        "add",
+        "rename",
+        "to",
+        "all",
+        "distinct",
+        "order",
+        "by",
+        "group",
+        "having",
+        "limit",
+        "offset",
+        "union",
+        "intersect",
+        "except",
+        "with",
+        "returning",
+        "in",
+        "like",
+        "between",
+        "is",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
     ];
     KEYWORDS.contains(&name)
 }
@@ -136,8 +193,16 @@ mod tests {
         for (sql, expected, absent) in [
             ("SELECT * FROM users WHERE id = 1", Some("users"), None),
             ("UPDATE users SET email = lower(email)", Some("users"), None),
-            ("INSERT INTO profiles (user_id) VALUES (1)", Some("profiles"), None),
-            ("SELECT * FROM red.migration.definitions", None, Some("red.migration.definitions")),
+            (
+                "INSERT INTO profiles (user_id) VALUES (1)",
+                Some("profiles"),
+                None,
+            ),
+            (
+                "SELECT * FROM red.migration.definitions",
+                None,
+                Some("red.migration.definitions"),
+            ),
             ("CREATE TABLE users (id INT)", Some("users"), Some("create")),
         ] {
             let cols = referenced_collections(sql);
@@ -164,8 +229,14 @@ mod tests {
         assert!(edges.contains(&("add_email_index".to_string(), "add_email".to_string())));
 
         let ambiguous = vec![
-            ("mig_a".to_string(), "ALTER TABLE users ADD COLUMN a INT".to_string()),
-            ("mig_b".to_string(), "ALTER TABLE users ADD COLUMN b INT".to_string()),
+            (
+                "mig_a".to_string(),
+                "ALTER TABLE users ADD COLUMN a INT".to_string(),
+            ),
+            (
+                "mig_b".to_string(),
+                "ALTER TABLE users ADD COLUMN b INT".to_string(),
+            ),
         ];
         assert!(infer_dependencies("mig_c", "UPDATE users SET a = 1", &ambiguous).is_empty());
     }

@@ -17,7 +17,12 @@ use support::{b64url, now_secs};
 const HEADER_K1: &str = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
 
 fn make_jwt(header: &str, payload: &str) -> String {
-    format!("{}.{}.{}", b64url(header.as_bytes()), b64url(payload.as_bytes()), b64url(b"sig"))
+    format!(
+        "{}.{}.{}",
+        b64url(header.as_bytes()),
+        b64url(payload.as_bytes()),
+        b64url(b"sig")
+    )
 }
 
 fn build_oauth_validator() -> Arc<OAuthValidator> {
@@ -33,7 +38,11 @@ fn build_oauth_validator() -> Arc<OAuthValidator> {
         ..OAuthConfig::default()
     };
     let v = OAuthValidator::with_verifier(cfg, Box::new(|_, _, _| Ok(())));
-    v.set_jwks(vec![Jwk { kid: "k1".into(), alg: "RS256".into(), key_bytes: Vec::new() }]);
+    v.set_jwks(vec![Jwk {
+        kid: "k1".into(),
+        alg: "RS256".into(),
+        key_bytes: Vec::new(),
+    }]);
     Arc::new(v)
 }
 
@@ -51,7 +60,9 @@ fn build_runtime_with_oauth(
         oauth: Default::default(),
     };
     let auth_store = Arc::new(AuthStore::new(cfg));
-    auth_store.create_user("alice", "password123", Role::Write).expect("create user");
+    auth_store
+        .create_user("alice", "password123", Role::Write)
+        .expect("create user");
     rt.set_auth_store(Arc::clone(&auth_store));
     if let Some(v) = oauth {
         rt.set_oauth_validator(Some(v));
@@ -62,23 +73,34 @@ fn build_runtime_with_oauth(
 fn spawn_server(server: RedDBServer) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    thread::spawn(move || { let _ = server.serve_on(listener); });
+    thread::spawn(move || {
+        let _ = server.serve_on(listener);
+    });
     thread::sleep(Duration::from_millis(80));
     addr.to_string()
 }
 
 fn http_get(addr: &str, path: &str, bearer: Option<&str>) -> (u16, String) {
     let mut tcp = TcpStream::connect(addr).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
-    tcp.set_write_timeout(Some(Duration::from_secs(5))).expect("write timeout");
-    let auth_header = bearer.map(|b| format!("Authorization: Bearer {b}\r\n")).unwrap_or_default();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Connection: close\r\n\r\n");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("write timeout");
+    let auth_header = bearer
+        .map(|b| format!("Authorization: Bearer {b}\r\n"))
+        .unwrap_or_default();
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Connection: close\r\n\r\n");
     tcp.write_all(req.as_bytes()).expect("write");
     tcp.flush().expect("flush");
     let mut buf = Vec::new();
     let _ = tcp.read_to_end(&mut buf);
     let resp = String::from_utf8_lossy(&buf).to_string();
-    let status = resp.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let status = resp
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     (status, resp)
 }
 
@@ -112,7 +134,10 @@ fn oauth_only_server_fails_closed_and_preserves_tenant_identity() {
     let addr = spawn_server(RedDBServer::new(rt));
 
     assert_eq!(http_get(&addr, "/collections", None).0, 401);
-    assert_eq!(http_get(&addr, "/collections", Some("invalid-token")).0, 401);
+    assert_eq!(
+        http_get(&addr, "/collections", Some("invalid-token")).0,
+        401
+    );
 
     let payload = format!(
         r#"{{"iss":"https://id.example.com","sub":"alice","aud":"reddb","exp":{},"role":"write","tenant":"acme"}}"#,
@@ -120,9 +145,15 @@ fn oauth_only_server_fails_closed_and_preserves_tenant_identity() {
     );
     let token = make_jwt(HEADER_K1, &payload);
     let (collections_status, body) = http_get(&addr, "/collections", Some(&token));
-    assert_eq!(collections_status, 200, "valid OAuth identity must pass; body={body}");
+    assert_eq!(
+        collections_status, 200,
+        "valid OAuth identity must pass; body={body}"
+    );
     let (whoami_status, body) = http_get(&addr, "/auth/whoami", Some(&token));
-    assert_eq!(whoami_status, 200, "OAuth-only whoami must work; body={body}");
+    assert_eq!(
+        whoami_status, 200,
+        "OAuth-only whoami must work; body={body}"
+    );
     assert!(body.contains("\"username\":\"alice\""), "body = {body}");
     assert!(body.contains("\"tenant_id\":\"acme\""), "body = {body}");
 }
@@ -173,10 +204,15 @@ fn unknown_kid_jwt_rejected() {
 fn opaque_api_key_still_works_with_oauth_configured() {
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(build_oauth_validator()));
     let addr = spawn_server(RedDBServer::new(rt.clone()).with_auth(auth_store.clone()));
-    let api_key = auth_store.create_api_key("alice", "ci-token", Role::Write).expect("create api key");
+    let api_key = auth_store
+        .create_api_key("alice", "ci-token", Role::Write)
+        .expect("create api key");
     assert!(api_key.key.starts_with("rk_"));
     let (status, body) = http_get(&addr, "/auth/whoami", Some(&api_key.key));
-    assert_eq!(status, 200, "fallback bearer path must succeed; body={body}");
+    assert_eq!(
+        status, 200,
+        "fallback bearer path must succeed; body={body}"
+    );
     assert!(body.contains("\"username\":\"alice\""));
 }
 

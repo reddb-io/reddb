@@ -1,8 +1,8 @@
 use crate::support::{exec, text_ref as text};
 
+use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 fn null_or_text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> Option<&'a str> {
     match row.get(field) {

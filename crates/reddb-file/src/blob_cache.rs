@@ -266,7 +266,12 @@ mod tests {
     fn control_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.ctl");
-        L2Control { metadata_root: 42, bytes_in_use: 8192 }.write(&path).unwrap();
+        L2Control {
+            metadata_root: 42,
+            bytes_in_use: 8192,
+        }
+        .write(&path)
+        .unwrap();
         let read = L2Control::read(&path).unwrap();
         assert_eq!((read.metadata_root, read.bytes_in_use), (42, 8192));
     }
@@ -288,26 +293,60 @@ mod tests {
         };
         let encoded = record.encode();
         let d = L2Record::decode(&encoded).unwrap();
-        assert_eq!((d.namespace.as_str(), d.key.as_str(), d.expires_at_unix_ms, d.namespace_generation, d.priority), ("ns", "key", Some(123), 7, 9));
-        assert_eq!((d.version, d.root_page, d.page_count, d.byte_len, d.checksum, d.format_version), (Some(11), 13, 17, 19, 23, L2_FORMAT_V2_FRAMED));
+        assert_eq!(
+            (
+                d.namespace.as_str(),
+                d.key.as_str(),
+                d.expires_at_unix_ms,
+                d.namespace_generation,
+                d.priority
+            ),
+            ("ns", "key", Some(123), 7, 9)
+        );
+        assert_eq!(
+            (
+                d.version,
+                d.root_page,
+                d.page_count,
+                d.byte_len,
+                d.checksum,
+                d.format_version
+            ),
+            (Some(11), 13, 17, 19, 23, L2_FORMAT_V2_FRAMED)
+        );
         let mut legacy = encoded;
         legacy.pop();
-        assert_eq!(L2Record::decode(&legacy).unwrap().format_version, L2_FORMAT_V1_RAW);
+        assert_eq!(
+            L2Record::decode(&legacy).unwrap().format_version,
+            L2_FORMAT_V1_RAW
+        );
     }
 
     #[test]
     fn v2_frame_round_trips_raw_and_zstd_payloads() {
         for frame in [
             L2BlobFrame::Raw(b"payload".to_vec()),
-            L2BlobFrame::Zstd { bytes: b"compressed".to_vec(), original_len: 1024 },
+            L2BlobFrame::Zstd {
+                bytes: b"compressed".to_vec(),
+                original_len: 1024,
+            },
         ] {
-            assert_eq!(decode_l2_v2_frame(&encode_l2_v2_frame(&frame)).unwrap(), frame);
+            assert_eq!(
+                decode_l2_v2_frame(&encode_l2_v2_frame(&frame)).unwrap(),
+                frame
+            );
         }
     }
 
     #[test]
     fn blob_cache_control_path_uses_stable_sidecar_extension() {
-        assert_eq!(blob_cache_control_path(Path::new("/tmp/cache.rdb")), PathBuf::from("/tmp/cache.blob-cache.ctl"));
-        assert_eq!(blob_cache_double_write_path(Path::new("/tmp/cache.rdb")), PathBuf::from("/tmp/cache.dwb"));
+        assert_eq!(
+            blob_cache_control_path(Path::new("/tmp/cache.rdb")),
+            PathBuf::from("/tmp/cache.blob-cache.ctl")
+        );
+        assert_eq!(
+            blob_cache_double_write_path(Path::new("/tmp/cache.rdb")),
+            PathBuf::from("/tmp/cache.dwb")
+        );
     }
 }

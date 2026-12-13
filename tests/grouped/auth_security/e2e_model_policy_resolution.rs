@@ -12,7 +12,10 @@ fn capture(rt: &RedDBRuntime, name: &str, sql: &str, field: &str, expected: &[&s
     let mut row = Map::new();
     row.insert("name".into(), Json::String(name.into()));
     row.insert("sql".into(), Json::String(sql.into()));
-    row.insert("expected".into(), Json::Array(expected.iter().map(|s| Json::String((*s).into())).collect()));
+    row.insert(
+        "expected".into(),
+        Json::Array(expected.iter().map(|s| Json::String((*s).into())).collect()),
+    );
     match rt.execute_query(sql) {
         Ok(res) => {
             let mut actual: Vec<String> = res
@@ -28,7 +31,10 @@ fn capture(rt: &RedDBRuntime, name: &str, sql: &str, field: &str, expected: &[&s
             let mut wanted: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
             wanted.sort();
             row.insert("valid".into(), Json::Bool(actual == wanted));
-            row.insert("actual".into(), Json::Array(actual.into_iter().map(Json::String).collect()));
+            row.insert(
+                "actual".into(),
+                Json::Array(actual.into_iter().map(Json::String).collect()),
+            );
         }
         Err(err) => {
             row.insert("valid".into(), Json::Bool(false));
@@ -48,7 +54,8 @@ fn node_rid(rt: &RedDBRuntime, name: &str) -> Result<u64, Box<dyn std::error::Er
 }
 
 #[test]
-fn restart_restores_owner_policy_and_preserves_revocation() -> Result<(), Box<dyn std::error::Error>> {
+fn restart_restores_owner_policy_and_preserves_revocation() -> Result<(), Box<dyn std::error::Error>>
+{
     use reddb::storage::backend::LocalBackend;
     use std::sync::Arc;
     let dir = tempfile::tempdir()?;
@@ -70,9 +77,17 @@ fn restart_restores_owner_policy_and_preserves_revocation() -> Result<(), Box<dy
     }
     let ids = |rt: &RedDBRuntime, user: &str| {
         set_current_tenant("a".into());
-        let res = as_user(user, Role::Write, || rt.execute_query("SELECT id FROM notes ORDER BY id"));
+        let res = as_user(user, Role::Write, || {
+            rt.execute_query("SELECT id FROM notes ORDER BY id")
+        });
         clear_current_tenant();
-        res.map(|r| r.result.records.into_iter().filter_map(|row| row.get("id").cloned()).collect::<Vec<_>>())
+        res.map(|r| {
+            r.result
+                .records
+                .into_iter()
+                .filter_map(|row| row.get("id").cloned())
+                .collect::<Vec<_>>()
+        })
     };
     {
         let rt = open("replacement")?;
@@ -82,7 +97,9 @@ fn restart_restores_owner_policy_and_preserves_revocation() -> Result<(), Box<dy
         assert!(rt.execute_query("DROP POLICY own ON notes").is_err());
         rt.execute_query("ROLLBACK")?;
         assert_eq!(ids(&rt, "writer")?, [Value::Integer(1)]);
-        rt.execute_query("CREATE POLICY own ON notes FOR SELECT TO write USING (owner=CURRENT_USER() AND id=2)")?;
+        rt.execute_query(
+            "CREATE POLICY own ON notes FOR SELECT TO write USING (owner=CURRENT_USER() AND id=2)",
+        )?;
         rt.checkpoint()?;
     }
     {
@@ -100,7 +117,8 @@ fn restart_restores_owner_policy_and_preserves_revocation() -> Result<(), Box<dy
 }
 
 #[test]
-fn cold_catalog_validates_policy_kind_and_keeps_legacy_gates_closed() -> Result<(), Box<dyn std::error::Error>> {
+fn cold_catalog_validates_policy_kind_and_keeps_legacy_gates_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
     use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("models.rdb");
@@ -120,17 +138,39 @@ fn cold_catalog_validates_policy_kind_and_keeps_legacy_gates_closed() -> Result<
     }
     {
         let rt = open()?;
-        assert_eq!(rt.matching_rls_policies_for_kind("links", Some("read"), PolicyAction::Select, PolicyTargetKind::Nodes).len(), 1);
-        assert!(rt.matching_rls_policies_for_kind("links", Some("read"), PolicyAction::Select, PolicyTargetKind::Edges).is_empty());
+        assert_eq!(
+            rt.matching_rls_policies_for_kind(
+                "links",
+                Some("read"),
+                PolicyAction::Select,
+                PolicyTargetKind::Nodes
+            )
+            .len(),
+            1
+        );
+        assert!(rt
+            .matching_rls_policies_for_kind(
+                "links",
+                Some("read"),
+                PolicyAction::Select,
+                PolicyTargetKind::Edges
+            )
+            .is_empty());
         assert!(rt.is_rls_enabled("legacy"));
-        assert!(rt.matching_rls_policies("legacy", Some("read"), PolicyAction::Select).is_empty());
+        assert!(rt
+            .matching_rls_policies("legacy", Some("read"), PolicyAction::Select)
+            .is_empty());
         rt.db().store().try_set_storage_metadata(
             "rls.policies.v1.links",
-            &Json::String(r#"{"visible":"CREATE POLICY visible ON wrong_table USING (id=1)"}"#.into()),
+            &Json::String(
+                r#"{"visible":"CREATE POLICY visible ON wrong_table USING (id=1)"}"#.into(),
+            ),
         )?;
         rt.checkpoint()?;
     }
-    assert!(open().err().is_some_and(|e| e.to_string().contains("invalid stored row policy")));
+    assert!(open()
+        .err()
+        .is_some_and(|e| e.to_string().contains("invalid stored row policy")));
     Ok(())
 }
 
@@ -186,34 +226,72 @@ fn document_graph_vector_policy_corpus() -> Result<(), Box<dyn std::error::Error
         rt.execute_query(sql).map_err(|e| format!("{sql}: {e}"))?;
     }
     let (alice_rid, bob_rid) = (node_rid(&rt, "alice")?, node_rid(&rt, "bob")?);
-    for (from, to) in [(alice_rid, alice_rid), (bob_rid, bob_rid), (alice_rid, bob_rid)] {
+    for (from, to) in [
+        (alice_rid, alice_rid),
+        (bob_rid, bob_rid),
+        (alice_rid, bob_rid),
+    ] {
         rt.execute_query(&format!("INSERT INTO links EDGE (label,from,to,visible) VALUES ('provided_by',{from},{to},true)"))?;
     }
     let traversal = "MATCH (p:Paper)-[:provided_by]->(n:Paper) RETURN n.label";
     let mut cases = vec![
-        capture(&rt, "document_fixture_without_rls", "SELECT name FROM papers", "name", &["alice", "bob"]),
-        capture(&rt, "graph_fixture_without_rls", "MATCH (n:Paper) RETURN n.label", "n.label", &["alice", "bob"]),
-        capture(&rt, "vector_fixture_without_rls", "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 10", "content", &["alice", "bob"]),
-        capture(&rt, "graph_traversal_without_rls", traversal, "n.label", &["alice", "bob", "bob"]),
+        capture(
+            &rt,
+            "document_fixture_without_rls",
+            "SELECT name FROM papers",
+            "name",
+            &["alice", "bob"],
+        ),
+        capture(
+            &rt,
+            "graph_fixture_without_rls",
+            "MATCH (n:Paper) RETURN n.label",
+            "n.label",
+            &["alice", "bob"],
+        ),
+        capture(
+            &rt,
+            "vector_fixture_without_rls",
+            "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 10",
+            "content",
+            &["alice", "bob"],
+        ),
+        capture(
+            &rt,
+            "graph_traversal_without_rls",
+            traversal,
+            "n.label",
+            &["alice", "bob", "bob"],
+        ),
     ];
     rt.execute_query("ALTER TABLE papers ENABLE ROW LEVEL SECURITY")?;
     rt.execute_query("ALTER TABLE links ENABLE ROW LEVEL SECURITY")?;
-    let syntax = "CREATE POLICY own_vectors ON VECTORS OF embeddings USING (metadata.owner=CURRENT_USER())";
+    let syntax =
+        "CREATE POLICY own_vectors ON VECTORS OF embeddings USING (metadata.owner=CURRENT_USER())";
     let res = rt.execute_query(syntax);
     let mut rec = Map::new();
-    rec.insert("name".into(), Json::String("vector_policy_documented_syntax".into()));
+    rec.insert(
+        "name".into(),
+        Json::String("vector_policy_documented_syntax".into()),
+    );
     rec.insert("sql".into(), Json::String(syntax.into()));
     rec.insert("valid".into(), Json::Bool(res.is_ok()));
     if let Err(err) = res {
         rec.insert("error".into(), Json::String(err.to_string()));
-        rt.execute_query("CREATE POLICY own_vectors ON embeddings USING (metadata.owner=CURRENT_USER())")?;
+        rt.execute_query(
+            "CREATE POLICY own_vectors ON embeddings USING (metadata.owner=CURRENT_USER())",
+        )?;
     }
     rt.execute_query("ALTER TABLE embeddings ENABLE ROW LEVEL SECURITY")?;
     cases.push(Json::Object(rec));
 
     let search = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
     for (i, user) in ["alice", "bob", "alice", "nobody"].into_iter().enumerate() {
-        let expected: &[&str] = if user == "nobody" { &[] } else { std::slice::from_ref(&user) };
+        let expected: &[&str] = if user == "nobody" {
+            &[]
+        } else {
+            std::slice::from_ref(&user)
+        };
         as_user(user, Role::Read, || {
             for (name, sql, field, exp) in [
                 (format!("identity_{user}_{i}"), "SELECT CURRENT_USER() AS principal", "principal", std::slice::from_ref(&user)),
@@ -229,15 +307,36 @@ fn document_graph_vector_policy_corpus() -> Result<(), Box<dyn std::error::Error
         });
     }
     rt.execute_query("DROP POLICY own_vectors ON embeddings")?;
-    cases.push(as_user("alice", Role::Read, || capture(&rt, "vector_no_matching_policy", search, "content", &[])));
+    cases.push(as_user("alice", Role::Read, || {
+        capture(&rt, "vector_no_matching_policy", search, "content", &[])
+    }));
     rt.execute_query("DROP POLICY own_docs ON papers")?;
     rt.execute_query("CREATE POLICY legacy_docs ON papers USING (owner=CURRENT_USER())")?;
-    cases.push(as_user("alice", Role::Read, || capture(&rt, "document_legacy_policy_alice", "SELECT name FROM papers", "name", &["alice"])));
+    cases.push(as_user("alice", Role::Read, || {
+        capture(
+            &rt,
+            "document_legacy_policy_alice",
+            "SELECT name FROM papers",
+            "name",
+            &["alice"],
+        )
+    }));
     rt.execute_query("DROP POLICY visible_edges ON links")?;
     rt.execute_query("CREATE POLICY all_edges ON EDGES OF links USING (true)")?;
-    cases.push(as_user("alice", Role::Read, || capture(&rt, "graph_traversal_unconditional_edge_policy_alice", traversal, "n.label", &["alice"])));
+    cases.push(as_user("alice", Role::Read, || {
+        capture(
+            &rt,
+            "graph_traversal_unconditional_edge_policy_alice",
+            traversal,
+            "n.label",
+            &["alice"],
+        )
+    }));
 
-    let failures: Vec<_> = cases.iter().filter(|c| c.get("valid") != Some(&Json::Bool(true))).collect();
+    let failures: Vec<_> = cases
+        .iter()
+        .filter(|c| c.get("valid") != Some(&Json::Bool(true)))
+        .collect();
     assert!(failures.is_empty(), "policy corpus failures: {failures:?}");
     Ok(())
 }
@@ -245,10 +344,16 @@ fn document_graph_vector_policy_corpus() -> Result<(), Box<dyn std::error::Error
 #[test]
 fn graph_policy_changes_invalidate_cached_paths() {
     let dir = tempfile::tempdir().expect("tempdir");
-    for options in [RedDBOptions::in_memory(), RedDBOptions::persistent(dir.path().join("policy.rdb"))] {
+    for options in [
+        RedDBOptions::in_memory(),
+        RedDBOptions::persistent(dir.path().join("policy.rdb")),
+    ] {
         let rt = RedDBRuntime::with_options(options).expect("runtime");
         exec(&rt, "CREATE GRAPH links");
-        exec(&rt, "INSERT INTO links NODE (label,node_type) VALUES ('alice','Paper')");
+        exec(
+            &rt,
+            "INSERT INTO links NODE (label,node_type) VALUES ('alice','Paper')",
+        );
         let id = node_rid(&rt, "alice").expect("node rid");
         exec(&rt, &format!("INSERT INTO links EDGE (label,from,to,visible) VALUES ('provided_by',{id},{id},true)"));
         for sql in [
@@ -275,8 +380,18 @@ fn graph_policy_changes_invalidate_cached_paths() {
 #[test]
 fn typed_policy_targets_preserve_kind_and_role_boundaries() {
     let rt = in_memory_runtime();
-    for target in ["NODES", "EDGES", "VECTORS", "MESSAGES", "POINTS", "DOCUMENTS"] {
-        exec(&rt, &format!("CREATE POLICY typed ON {target} OF fixture FOR SELECT TO read USING (true)"));
+    for target in [
+        "NODES",
+        "EDGES",
+        "VECTORS",
+        "MESSAGES",
+        "POINTS",
+        "DOCUMENTS",
+    ] {
+        exec(
+            &rt,
+            &format!("CREATE POLICY typed ON {target} OF fixture FOR SELECT TO read USING (true)"),
+        );
         exec(&rt, "DROP POLICY typed ON fixture");
     }
     for sql in [
@@ -292,7 +407,10 @@ fn typed_policy_targets_preserve_kind_and_role_boundaries() {
         exec(&rt, sql);
     }
     let (table, docs) = as_user("alice", Role::Read, || {
-        (rt.execute_query("SELECT name FROM private_rows"), rt.execute_query("SELECT name FROM docs"))
+        (
+            rt.execute_query("SELECT name FROM private_rows"),
+            rt.execute_query("SELECT name FROM docs"),
+        )
     });
     assert!(table.expect("wrong model denied").result.records.is_empty());
     assert!(docs.expect("wrong role denied").result.records.is_empty());
@@ -314,16 +432,33 @@ fn graph_property_namespace_matches_static_and_dynamic_predicates() {
     for visible in [true, false] {
         exec(&rt, &format!("INSERT INTO links EDGE (label,from,to,visible) VALUES ('provided_by',{id},{id},{visible})"));
     }
-    exec(&rt, "CREATE POLICY edges ON EDGES OF links USING (properties.visible=true)");
+    exec(
+        &rt,
+        "CREATE POLICY edges ON EDGES OF links USING (properties.visible=true)",
+    );
     for (name, sql) in [
-        ("hidden edge", "MATCH (p:Paper)-[:provided_by]->(n:Paper) RETURN n.label"),
+        (
+            "hidden edge",
+            "MATCH (p:Paper)-[:provided_by]->(n:Paper) RETURN n.label",
+        ),
         ("static node namespace", "MATCH (n:Paper) RETURN n.label"),
     ] {
         let res = capture(&rt, name, sql, "n.label", &["alice"]);
         assert_eq!(res.get("valid"), Some(&Json::Bool(true)), "{res:?}");
     }
     exec(&rt, "DROP POLICY nodes ON links");
-    exec(&rt, "CREATE POLICY nodes ON NODES OF links USING (properties.owner=CURRENT_USER())");
-    let res = as_user("bob", Role::Read, || capture(&rt, "dynamic node namespace", "MATCH (n:Paper) RETURN n.label", "n.label", &["bob"]));
+    exec(
+        &rt,
+        "CREATE POLICY nodes ON NODES OF links USING (properties.owner=CURRENT_USER())",
+    );
+    let res = as_user("bob", Role::Read, || {
+        capture(
+            &rt,
+            "dynamic node namespace",
+            "MATCH (n:Paper) RETURN n.label",
+            "n.label",
+            &["bob"],
+        )
+    });
     assert_eq!(res.get("valid"), Some(&Json::Bool(true)), "{res:?}");
 }

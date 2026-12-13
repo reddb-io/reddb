@@ -154,7 +154,11 @@ mod tests {
     }
 
     impl CollectionRead for CountBackingReads {
-        fn get_record(&self, id: EntityId, bytes: usize) -> Result<Option<EncodedRecord>, StoreError> {
+        fn get_record(
+            &self,
+            id: EntityId,
+            bytes: usize,
+        ) -> Result<Option<EncodedRecord>, StoreError> {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get_record(id, bytes)
         }
@@ -191,7 +195,10 @@ mod tests {
     }
 
     fn count_n(rt: &RedDBRuntime, sql: &str) -> String {
-        exec(rt, sql).result.records[0].get("n").unwrap().display_string()
+        exec(rt, sql).result.records[0]
+            .get("n")
+            .unwrap()
+            .display_string()
     }
 
     fn insert_batched(
@@ -225,11 +232,18 @@ mod tests {
     }
 
     fn checkpoints_done(rt: &RedDBRuntime) -> u64 {
-        rt.inner.checkpoint_projection_stats.snapshot(0).checkpoints_completed
+        rt.inner
+            .checkpoint_projection_stats
+            .snapshot(0)
+            .checkpoints_completed
     }
 
     fn physical_count(rt: &RedDBRuntime, table: &str) -> usize {
-        rt.db().store().get_collection(table).expect("manager").count()
+        rt.db()
+            .store()
+            .get_collection(table)
+            .expect("manager")
+            .count()
     }
 
     fn collect_ticks(rt: &RedDBRuntime, ticks: usize) {
@@ -238,7 +252,13 @@ mod tests {
         }
     }
 
-    fn sweep_mvcc(rt: &RedDBRuntime, table: &str, max_iters: usize, scan: usize, reclaim: usize) -> usize {
+    fn sweep_mvcc(
+        rt: &RedDBRuntime,
+        table: &str,
+        max_iters: usize,
+        scan: usize,
+        reclaim: usize,
+    ) -> usize {
         let store = rt.db().store();
         let mut cursor = store.mvcc_reclaim_cursor(table.into()).unwrap();
         let mut reclaimed = 0;
@@ -266,7 +286,10 @@ mod tests {
     #[test]
     fn reclaim_takes_a_share_of_each_checkpoint_and_the_checkpoint_stays_a_delta() {
         let (_dir, rt) = temp_bounded("paced.rdb", 64);
-        exec(&rt, "CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2 * MAINTENANCE_ROWS_PER_CHECKPOINT + 500;
         insert_payloads(&rt, "paced_rows", 0..rows, 512);
         rt.checkpoint().unwrap();
@@ -291,7 +314,10 @@ mod tests {
                     "rows reclaimed from the large table before one checkpoint"
                 );
                 let copied = copied_for("paced_rows:");
-                assert!(copied.is_empty(), "after {reclaimed} reclaimed rows the checkpoint copied {copied:?}");
+                assert!(
+                    copied.is_empty(),
+                    "after {reclaimed} reclaimed rows the checkpoint copied {copied:?}"
+                );
             }
             if total == rows {
                 break;
@@ -307,7 +333,10 @@ mod tests {
     #[test]
     fn a_load_into_a_large_table_checkpoints_by_volume_and_never_copies_it() {
         let (_dir, rt) = temp_bounded("loaded.rdb", 64);
-        exec(&rt, "CREATE TABLE loaded (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE loaded (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         let step = DELTA_CHECKPOINT_ROWS / 8;
         insert_payloads(&rt, "loaded", 0..large, step);
@@ -319,7 +348,10 @@ mod tests {
         rt.checkpoint().unwrap();
         let copied = copied_for("loaded:");
         assert!(copied.is_empty(), "the load copied the table: {copied:?}");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM loaded"), total.to_string());
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM loaded"),
+            total.to_string()
+        );
     }
 
     /// ALTER TABLE ADD COLUMN moves the identity of every index of the
@@ -334,7 +366,10 @@ mod tests {
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         {
             let rt = open_bounded(&path, 64);
-            exec(&rt, "CREATE TABLE altered (id INTEGER PRIMARY KEY, org TEXT, payload TEXT)");
+            exec(
+                &rt,
+                "CREATE TABLE altered (id INTEGER PRIMARY KEY, org TEXT, payload TEXT)",
+            );
             exec(&rt, "CREATE INDEX altered_org ON altered (org) USING BTREE");
             insert_batched(&rt, "altered", "id, org, payload", 0..rows, 500, |id| {
                 format!("({id}, 'org-{}', 'payload-{id}')", id % 50)
@@ -346,14 +381,26 @@ mod tests {
         }
         let rt = open_bounded(&path, 64);
         take_republished_collections();
-        exec(&rt, "UPDATE altered SET payload = 'after', extra = 'x', org = 'moved' WHERE id < 20");
+        exec(
+            &rt,
+            "UPDATE altered SET payload = 'after', extra = 'x', org = 'moved' WHERE id < 20",
+        );
         rt.checkpoint().unwrap();
         let copied = copied_for("altered:");
-        assert!(copied.is_empty(), "the checkpoint copied the table: {copied:?}");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'moved'"), "20");
+        assert!(
+            copied.is_empty(),
+            "the checkpoint copied the table: {copied:?}"
+        );
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'moved'"),
+            "20"
+        );
         assert_eq!(
             count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'org-7'"),
-            (0..rows).filter(|id| id % 50 == 7 && *id >= 20).count().to_string()
+            (0..rows)
+                .filter(|id| id % 50 == 7 && *id >= 20)
+                .count()
+                .to_string()
         );
         // The trees are published under the current identity: another
         // checkpoint and another restart keep them, still as deltas.
@@ -366,14 +413,23 @@ mod tests {
         rt.checkpoint().unwrap();
         let copied = copied_for("altered:");
         assert!(copied.is_empty(), "after another restart: {copied:?}");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'again'"), "5");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'moved'"), "15");
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'again'"),
+            "5"
+        );
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM altered WHERE org = 'moved'"),
+            "15"
+        );
     }
 
     #[test]
     fn a_statement_of_a_few_thousand_rows_still_leaves_a_delta() {
         let (_dir, rt) = temp_bounded("trailing.rdb", 64);
-        exec(&rt, "CREATE TABLE trailing (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE trailing (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         insert_payloads(&rt, "trailing", 0..large, 500);
         rt.checkpoint().unwrap();
@@ -382,12 +438,21 @@ mod tests {
         // One statement, so no checkpoint by volume comes before its rows.
         // An update journals the version it replaces and the one it writes.
         let statement = CHECKPOINT_MUTATIONS_MAX * 3 / 8;
-        exec(&rt, &format!("UPDATE trailing SET payload = 'changed' WHERE id < {statement}"));
+        exec(
+            &rt,
+            &format!("UPDATE trailing SET payload = 'changed' WHERE id < {statement}"),
+        );
         rt.checkpoint().unwrap();
         let copied = copied_for("trailing:");
-        assert!(copied.is_empty(), "the statement copied the table: {copied:?}");
+        assert!(
+            copied.is_empty(),
+            "the statement copied the table: {copied:?}"
+        );
         assert_eq!(
-            count_n(&rt, "SELECT COUNT(*) AS n FROM trailing WHERE payload = 'changed'"),
+            count_n(
+                &rt,
+                "SELECT COUNT(*) AS n FROM trailing WHERE payload = 'changed'"
+            ),
             statement.to_string()
         );
     }
@@ -398,13 +463,24 @@ mod tests {
     #[test]
     fn a_checkpoint_under_the_publication_lock_does_not_stage_a_copy() {
         let (_dir, rt) = temp_bounded("held.rdb", 256);
-        exec(&rt, "CREATE TABLE held (id INTEGER PRIMARY KEY, payload TEXT)");
-        insert_payloads(&rt, "held", 0..(MAINTENANCE_PACED_FROM_ROWS as usize + 1_000), 500);
+        exec(
+            &rt,
+            "CREATE TABLE held (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
+        insert_payloads(
+            &rt,
+            "held",
+            0..(MAINTENANCE_PACED_FROM_ROWS as usize + 1_000),
+            500,
+        );
         rt.checkpoint().unwrap();
         let rows = CHECKPOINT_MUTATIONS_MAX / 2 + 256;
         let outgrow = |payload: &str| {
             take_republished_collections();
-            exec(&rt, &format!("UPDATE held SET payload = '{payload}' WHERE id < {rows}"));
+            exec(
+                &rt,
+                &format!("UPDATE held SET payload = '{payload}' WHERE id < {rows}"),
+            );
         };
 
         outgrow("first");
@@ -422,7 +498,10 @@ mod tests {
             ["held: the mutation journal no longer reaches the previous checkpoint"]
         );
         assert_eq!(
-            count_n(&rt, "SELECT COUNT(*) AS n FROM held WHERE payload = 'second'"),
+            count_n(
+                &rt,
+                "SELECT COUNT(*) AS n FROM held WHERE payload = 'second'"
+            ),
             rows.to_string()
         );
     }
@@ -432,31 +511,51 @@ mod tests {
     #[test]
     fn a_new_table_is_first_published_by_volume_once_it_is_large() {
         let (_dir, rt) = temp_bounded("fresh.rdb", 256);
-        exec(&rt, "CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let on_disk = || {
-            rt.db().store().get_collection("fresh").unwrap().backing_root_page().unwrap_or(0) != 0
+            rt.db()
+                .store()
+                .get_collection("fresh")
+                .unwrap()
+                .backing_root_page()
+                .unwrap_or(0)
+                != 0
         };
         let large = MAINTENANCE_PACED_FROM_ROWS as usize;
         insert_payloads(&rt, "fresh", 0..(large - 1_000), 500);
         assert!(!on_disk(), "a small table waits for the schedule");
         insert_payloads(&rt, "fresh", (large - 1_000)..(large + 2_000), 500);
-        assert!(on_disk(), "no checkpoint published the table once it was large");
+        assert!(
+            on_disk(),
+            "no checkpoint published the table once it was large"
+        );
 
         take_republished_collections();
         insert_payloads(&rt, "fresh", (large + 2_000)..(2 * large), 500);
         rt.checkpoint().unwrap();
         let copied = copied_for("fresh:");
         assert!(copied.is_empty(), "the load copied the table: {copied:?}");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM fresh"), (2 * large).to_string());
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM fresh"),
+            (2 * large).to_string()
+        );
     }
 
     /// A checkpoint is due by volume before a statement, not between its chunks.
     #[test]
     fn a_statement_does_not_checkpoint_by_volume_between_its_own_chunks() {
         let (_dir, rt) = temp_bounded("swept.rdb", 256);
-        exec(&rt, "CREATE TABLE swept (id INTEGER PRIMARY KEY, grp INTEGER)");
+        exec(
+            &rt,
+            "CREATE TABLE swept (id INTEGER PRIMARY KEY, grp INTEGER)",
+        );
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2_000;
-        insert_batched(&rt, "swept", "id, grp", 0..rows, 500, |id| format!("({id}, 0)"));
+        insert_batched(&rt, "swept", "id, grp", 0..rows, 500, |id| {
+            format!("({id}, 0)")
+        });
         rt.checkpoint().unwrap();
         let before = checkpoints_done(&rt);
         let changed = exec(&rt, "UPDATE swept SET grp = 1 WHERE id < 12000").affected_rows;
@@ -466,7 +565,10 @@ mod tests {
             0,
             "the statement took checkpoints between its own chunks"
         );
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM swept WHERE grp = 1"), "12000");
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM swept WHERE grp = 1"),
+            "12000"
+        );
     }
 
     /// A checkpoint by volume is deferred while a scan holds the table so it
@@ -474,7 +576,10 @@ mod tests {
     #[test]
     fn a_checkpoint_by_volume_is_not_taken_while_a_reader_holds_the_table() {
         let (_dir, rt) = temp_bounded("scanned.rdb", 256);
-        exec(&rt, "CREATE TABLE scanned (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE scanned (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         insert_payloads(&rt, "scanned", 0..large, 500);
         rt.checkpoint().unwrap();
@@ -492,14 +597,24 @@ mod tests {
         let before = checkpoints_done(&rt);
         let more = large + DELTA_CHECKPOINT_ROWS + 1_000;
         insert_payloads(&rt, "scanned", large..more, 500);
-        assert_eq!(checkpoints_done(&rt) - before, 0, "a checkpoint was taken under the scan");
+        assert_eq!(
+            checkpoints_done(&rt) - before,
+            0,
+            "a checkpoint was taken under the scan"
+        );
         assert_eq!(copied_for("scanned:"), Vec::<String>::new());
 
         drop(reader);
         insert_payloads(&rt, "scanned", more..(more + 500), 500);
-        assert!(checkpoints_done(&rt) - before >= 1, "no checkpoint once the scan ended");
+        assert!(
+            checkpoints_done(&rt) - before >= 1,
+            "no checkpoint once the scan ended"
+        );
         assert_eq!(copied_for("scanned:"), Vec::<String>::new());
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM scanned"), (more + 500).to_string());
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM scanned"),
+            (more + 500).to_string()
+        );
     }
 
     /// On a table too large to copy in a delta's time, a large statement takes
@@ -507,9 +622,14 @@ mod tests {
     #[test]
     fn a_statement_on_a_table_too_large_to_copy_checkpoints_between_its_chunks() {
         let (_dir, rt) = temp_bounded("wide.rdb", 256);
-        exec(&rt, "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)");
+        exec(
+            &rt,
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)",
+        );
         let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
-        insert_batched(&rt, "wide", "id, grp", 0..rows, 500, |id| format!("({id}, 0)"));
+        insert_batched(&rt, "wide", "id, grp", 0..rows, 500, |id| {
+            format!("({id}, 0)")
+        });
         rt.checkpoint().unwrap();
         take_republished_collections();
         let before = checkpoints_done(&rt);
@@ -521,8 +641,14 @@ mod tests {
         );
         rt.checkpoint().unwrap();
         let copied = copied_for("wide:");
-        assert!(copied.is_empty(), "the statement copied the table: {copied:?}");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"), "7000");
+        assert!(
+            copied.is_empty(),
+            "the statement copied the table: {copied:?}"
+        );
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+            "7000"
+        );
     }
 
     #[test]
@@ -530,8 +656,13 @@ mod tests {
         use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         for table in ["ledger", "audit"] {
-            exec(&rt, &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"));
-            insert_batched(&rt, table, "id, grp", 0..600, 600, |id| format!("({id}, 0)"));
+            exec(
+                &rt,
+                &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"),
+            );
+            insert_batched(&rt, table, "id, grp", 0..600, 600, |id| {
+                format!("({id}, 0)")
+            });
         }
         let walks = || COMMIT_CONFLICT_WALKS.with(|w| w.get());
 
@@ -544,9 +675,15 @@ mod tests {
         exec(&rt, "COMMIT");
         assert_eq!(walks() - before, 2, "one walk for each written table");
         set_current_connection_id(42);
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM ledger WHERE grp = 1"), "300");
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM ledger WHERE grp = 1"),
+            "300"
+        );
         assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM ledger"), "500");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM audit WHERE grp = 1"), "100");
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM audit WHERE grp = 1"),
+            "100"
+        );
 
         // Concurrent write conflict still fails commit whichever wrote first.
         set_current_connection_id(43);
@@ -568,8 +705,14 @@ mod tests {
             "the second writer of a row was not refused: {lost:?}"
         );
         set_current_connection_id(42);
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM ledger WHERE grp = 7"), "1");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"), "0");
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM ledger WHERE grp = 7"),
+            "1"
+        );
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"),
+            "0"
+        );
     }
 
     #[test]
@@ -577,7 +720,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.rdb");
         let rt = open_bounded(&path, 256);
-        exec(&rt, "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER, tag TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER, tag TEXT)",
+        );
         exec(&rt, "CREATE INDEX wide_grp ON wide (grp)");
         let rows = 4_000;
         insert_batched(&rt, "wide", "id, grp, tag", 0..rows, 500, |id| {
@@ -607,9 +753,15 @@ mod tests {
                     .map(|r| integer(r.get("id")))
                     .collect::<Vec<_>>();
                 indexed.sort_unstable();
-                let expected: Vec<_> =
-                    model.iter().filter(|(_, g)| **g == grp).map(|(id, _)| *id).collect();
-                assert_eq!(indexed, expected, "{phase}: the rows of group {grp} by index");
+                let expected: Vec<_> = model
+                    .iter()
+                    .filter(|(_, g)| **g == grp)
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(
+                    indexed, expected,
+                    "{phase}: the rows of group {grp} by index"
+                );
             }
             for id in [5, 105, 205, 305, 405] {
                 let found = exec(rt, &format!("SELECT grp FROM wide WHERE id = {id}"))
@@ -631,12 +783,20 @@ mod tests {
             model.insert(id, 3);
         }
         rt.checkpoint().unwrap();
-        assert_eq!(copied_for("wide:"), Vec::<String>::new(), "first checkpoint beside the transaction");
+        assert_eq!(
+            copied_for("wide:"),
+            Vec::<String>::new(),
+            "first checkpoint beside the transaction"
+        );
         check(&rt, &model, "transaction open");
         exec(&rt, "UPDATE wide SET grp = 4 WHERE id = 300");
         model.insert(300, 4);
         rt.checkpoint().unwrap();
-        assert_eq!(copied_for("wide:"), Vec::<String>::new(), "second checkpoint beside the transaction");
+        assert_eq!(
+            copied_for("wide:"),
+            Vec::<String>::new(),
+            "second checkpoint beside the transaction"
+        );
         check(&rt, &model, "transaction still open");
 
         set_current_connection_id(51);
@@ -650,7 +810,11 @@ mod tests {
         set_current_connection_id(52);
         check(&rt, &model, "committed, before the checkpoint");
         rt.checkpoint().unwrap();
-        assert_eq!(copied_for("wide:"), Vec::<String>::new(), "checkpoint after the commit");
+        assert_eq!(
+            copied_for("wide:"),
+            Vec::<String>::new(),
+            "checkpoint after the commit"
+        );
         check(&rt, &model, "committed");
 
         set_current_connection_id(53);
@@ -659,12 +823,20 @@ mod tests {
         exec(&rt, "DELETE FROM wide WHERE id >= 500 AND id < 505");
         set_current_connection_id(52);
         rt.checkpoint().unwrap();
-        assert_eq!(copied_for("wide:"), Vec::<String>::new(), "checkpoint beside the second transaction");
+        assert_eq!(
+            copied_for("wide:"),
+            Vec::<String>::new(),
+            "checkpoint beside the second transaction"
+        );
         set_current_connection_id(53);
         exec(&rt, "ROLLBACK");
         set_current_connection_id(52);
         rt.checkpoint().unwrap();
-        assert_eq!(copied_for("wide:"), Vec::<String>::new(), "checkpoint after the rollback");
+        assert_eq!(
+            copied_for("wide:"),
+            Vec::<String>::new(),
+            "checkpoint after the rollback"
+        );
         check(&rt, &model, "rolled back");
 
         drop(rt);
@@ -674,22 +846,34 @@ mod tests {
 
     fn deferral_runtime(dir: &tempfile::TempDir) -> RedDBRuntime {
         let rt = open_bounded(&dir.path().join("deferral.rdb"), 256);
-        exec(&rt, "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)");
+        exec(
+            &rt,
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)",
+        );
         exec(&rt, "CREATE INDEX wide_grp ON wide (grp)");
-        insert_batched(&rt, "wide", "id, grp", 0..6_000, 500, |id| format!("({id}, {})", id % 5));
+        insert_batched(&rt, "wide", "id, grp", 0..6_000, 500, |id| {
+            format!("({id}, {})", id % 5)
+        });
         rt
     }
 
     /// The rows of group `grp` by a walk of the table, by its index, and the
     /// group of row `id` by its key.
-    fn groups_by_walk_index_and_key(rt: &RedDBRuntime, grp: i64, id: i64) -> (usize, usize, Option<String>) {
+    fn groups_by_walk_index_and_key(
+        rt: &RedDBRuntime,
+        grp: i64,
+        id: i64,
+    ) -> (usize, usize, Option<String>) {
         let walked = exec(rt, "SELECT id, grp FROM wide")
             .result
             .records
             .iter()
             .filter(|r| r.get("grp").map(|v| v.display_string()) == Some(grp.to_string()))
             .count();
-        let indexed = exec(rt, &format!("SELECT id FROM wide WHERE grp = {grp}")).result.records.len();
+        let indexed = exec(rt, &format!("SELECT id FROM wide WHERE grp = {grp}"))
+            .result
+            .records
+            .len();
         let by_key = exec(rt, &format!("SELECT grp FROM wide WHERE id = {id}"))
             .result
             .records
@@ -742,10 +926,14 @@ mod tests {
             let rt = open_bounded(Path::new(&path), 256);
             exec(&rt, "CREATE TABLE torn (id INTEGER PRIMARY KEY, v TEXT)");
             exec(&rt, "CREATE INDEX torn_v ON torn (v) USING BTREE");
-            insert_batched(&rt, "torn", "id, v", 0..2_000, 500, |id| format!("({id}, 'row-{id}-{pad}')"));
+            insert_batched(&rt, "torn", "id, v", 0..2_000, 500, |id| {
+                format!("({id}, 'row-{id}-{pad}')")
+            });
             rt.checkpoint().unwrap();
             exec(&rt, "UPDATE torn SET v = 'changed' WHERE id % 7 = 0");
-            insert_batched(&rt, "torn", "id, v", 2_000..2_050, 50, |id| format!("({id}, 'row-{id}-{pad}')"));
+            insert_batched(&rt, "torn", "id, v", 2_000..2_050, 50, |id| {
+                format!("({id}, 'row-{id}-{pad}')")
+            });
             let bytes = std::env::var(CHILD_BYTES).unwrap().parse().unwrap();
             rt.db().store().test_fail_wal_flush_after(bytes);
             let outcome = rt.checkpoint();
@@ -753,7 +941,9 @@ mod tests {
             std::process::exit(73);
         }
         let mut torn_kinds = std::collections::BTreeSet::new();
-        for bytes in [0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000] {
+        for bytes in [
+            0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("torn.rdb");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -766,7 +956,12 @@ mod tests {
                 .env(CHILD_BYTES, bytes.to_string())
                 .output()
                 .unwrap();
-            assert_eq!(child.status.code(), Some(73), "{}", String::from_utf8_lossy(&child.stderr));
+            assert_eq!(
+                child.status.code(),
+                Some(73),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
             let wal = reddb_file::layout::unified_wal_path(&path);
             let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
             for record in records.by_ref() {
@@ -779,27 +974,39 @@ mod tests {
             if at < file.len() {
                 torn_kinds.insert(file[at]);
             }
-            let recovered = RedDBRuntime::with_options(bounded_opts(&path, 256)).unwrap_or_else(|error| {
-                panic!(
-                    "a WAL torn after {bytes} bytes (frame type {:?}): {error}; child: {}",
-                    file.get(at),
-                    String::from_utf8_lossy(&child.stderr)
-                        .lines()
-                        .filter(|line| line.contains("TORN"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-            });
-            assert_eq!(count_n(&recovered, "SELECT COUNT(*) AS n FROM torn"), "2050", "torn after {bytes} bytes");
+            let recovered =
+                RedDBRuntime::with_options(bounded_opts(&path, 256)).unwrap_or_else(|error| {
+                    panic!(
+                        "a WAL torn after {bytes} bytes (frame type {:?}): {error}; child: {}",
+                        file.get(at),
+                        String::from_utf8_lossy(&child.stderr)
+                            .lines()
+                            .filter(|line| line.contains("TORN"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                });
             assert_eq!(
-                count_n(&recovered, "SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'"),
+                count_n(&recovered, "SELECT COUNT(*) AS n FROM torn"),
+                "2050",
+                "torn after {bytes} bytes"
+            );
+            assert_eq!(
+                count_n(
+                    &recovered,
+                    "SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'"
+                ),
                 "286",
                 "torn after {bytes} bytes"
             );
             recovered.checkpoint().unwrap();
             drop(recovered);
             let reopened = open_bounded(&path, 256);
-            assert_eq!(count_n(&reopened, "SELECT COUNT(*) AS n FROM torn"), "2050", "reopened after {bytes} bytes");
+            assert_eq!(
+                count_n(&reopened, "SELECT COUNT(*) AS n FROM torn"),
+                "2050",
+                "reopened after {bytes} bytes"
+            );
         }
         assert!(
             torn_kinds.contains(&(reddb_file::MainWalRecordType::FullPageImage as u8)),
@@ -810,7 +1017,10 @@ mod tests {
     #[test]
     fn a_checkpoint_waits_for_a_scan_before_it_holds_writers() {
         let (_dir, rt) = temp_bounded("awaited.rdb", 256);
-        exec(&rt, "CREATE TABLE awaited (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE awaited (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         insert_payloads(&rt, "awaited", 0..large, 500);
         rt.checkpoint().unwrap();
@@ -835,10 +1045,19 @@ mod tests {
         rt.checkpoint().unwrap();
         let waited = started.elapsed();
         scanning.join().unwrap();
-        assert!(waited >= scan, "the checkpoint did not wait for the scan: {waited:?}");
+        assert!(
+            waited >= scan,
+            "the checkpoint did not wait for the scan: {waited:?}"
+        );
         let copied = copied_for("awaited:");
-        assert!(copied.is_empty(), "the checkpoint copied the table: {copied:?}");
-        assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM awaited"), (large + 500).to_string());
+        assert!(
+            copied.is_empty(),
+            "the checkpoint copied the table: {copied:?}"
+        );
+        assert_eq!(
+            count_n(&rt, "SELECT COUNT(*) AS n FROM awaited"),
+            (large + 500).to_string()
+        );
     }
 
     /// Recovery retains WAL images for replayed rows so the first checkpoint
@@ -855,7 +1074,10 @@ mod tests {
             let path = dir.path().join("crashed.rdb");
             {
                 let rt = open_bounded(&path, 256);
-                exec(&rt, "CREATE TABLE crashed (id INTEGER PRIMARY KEY, payload TEXT)");
+                exec(
+                    &rt,
+                    "CREATE TABLE crashed (id INTEGER PRIMARY KEY, payload TEXT)",
+                );
                 insert_payloads(&rt, "crashed", 0..6_000, 500);
                 rt.checkpoint().unwrap();
             }
@@ -869,7 +1091,10 @@ mod tests {
                 let wal = std::fs::read_dir(dir.path())
                     .unwrap()
                     .map(|e| e.unwrap().path())
-                    .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().contains("wal")))
+                    .filter(|f| {
+                        f.file_name()
+                            .is_some_and(|n| n.to_string_lossy().contains("wal"))
+                    })
                     .max_by_key(|f| std::fs::metadata(f).unwrap().len())
                     .expect("the store's WAL");
                 let file = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
@@ -889,7 +1114,13 @@ mod tests {
                 assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM crashed"), rows);
                 rows
             };
-            assert_eq!(count_n(&open_bounded(&path, 256), "SELECT COUNT(*) AS n FROM crashed"), rows);
+            assert_eq!(
+                count_n(
+                    &open_bounded(&path, 256),
+                    "SELECT COUNT(*) AS n FROM crashed"
+                ),
+                rows
+            );
         }
     }
 
@@ -900,7 +1131,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("churn.rdb");
         let rt = open_bounded(&path, 32);
-        exec(&rt, "CREATE TABLE churn_rows (id INTEGER PRIMARY KEY, payload TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE churn_rows (id INTEGER PRIMARY KEY, payload TEXT)",
+        );
         let payload = |generation: usize, id: usize| {
             let mut state = (generation * 32 + id) as u64 + 1;
             let bytes = [180, 4 * 1024, 64 * 1024][id % 3];
@@ -922,7 +1156,13 @@ mod tests {
         let (mut warmup_allocated, mut peak_after_warmup) = (0, 0);
         for generation in 0..120 {
             for start in (0..32).step_by(8) {
-                exec(&rt, &format!("DELETE FROM churn_rows WHERE id >= {start} AND id < {}", start + 8));
+                exec(
+                    &rt,
+                    &format!(
+                        "DELETE FROM churn_rows WHERE id >= {start} AND id < {}",
+                        start + 8
+                    ),
+                );
             }
             insert_batched(&rt, "churn_rows", "id, payload", 0..32, 8, |id| {
                 format!("({id}, '{}')", payload(generation, id))
@@ -947,8 +1187,15 @@ mod tests {
                     break;
                 }
             }
-            assert!(cursor.finished(), "bounded sweep must converge at cycle {generation}");
-            assert_eq!(reclaimed, if generation == 0 { 0 } else { 32 }, "cycle {generation}");
+            assert!(
+                cursor.finished(),
+                "bounded sweep must converge at cycle {generation}"
+            );
+            assert_eq!(
+                reclaimed,
+                if generation == 0 { 0 } else { 32 },
+                "cycle {generation}"
+            );
             drop(cursor);
             rt.checkpoint().unwrap();
             assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM churn_rows"), "32");
@@ -968,11 +1215,17 @@ mod tests {
         }
         let growth = peak_after_warmup.saturating_sub(warmup_allocated);
         eprintln!("churn_cycles=120 warmup_allocated={warmup_allocated} peak_after_warmup={peak_after_warmup} growth_bytes={growth}");
-        assert!(growth <= 64 * 1024 * 1024, "storage grew {growth} bytes with constant live data");
+        assert!(
+            growth <= 64 * 1024 * 1024,
+            "storage grew {growth} bytes with constant live data"
+        );
         drop(rt);
         let rt = RedDBRuntime::with_options(bounded_opts(&path, 32)).unwrap();
         for id in 0..32 {
-            let result = exec(&rt, &format!("SELECT payload FROM churn_rows WHERE id = {id}"));
+            let result = exec(
+                &rt,
+                &format!("SELECT payload FROM churn_rows WHERE id = {id}"),
+            );
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
@@ -994,7 +1247,10 @@ mod tests {
              (id TEXT PRIMARY KEY, observed_at INTEGER, owner TEXT)",
         );
         exec(&rt, "APPLY MIGRATION heartbeats_v1");
-        exec(&rt, "INSERT INTO heartbeats (id, observed_at, owner) VALUES ('node-a', 0, 'w0')");
+        exec(
+            &rt,
+            "INSERT INTO heartbeats (id, observed_at, owner) VALUES ('node-a', 0, 'w0')",
+        );
 
         const UPDATES: usize = 2000;
         let mut peak = 0;
@@ -1027,9 +1283,12 @@ mod tests {
         rt.checkpoint().unwrap();
         collect_ticks(&rt, 16);
         assert_eq!(count_n(&rt, "SELECT COUNT(*) AS n FROM heartbeats"), "1");
-        let retained: usize = exec(&rt, "SELECT entities FROM red.collections WHERE name = 'heartbeats'")
-            .result
-            .records[0]
+        let retained: usize = exec(
+            &rt,
+            "SELECT entities FROM red.collections WHERE name = 'heartbeats'",
+        )
+        .result
+        .records[0]
             .get("entities")
             .unwrap()
             .display_string()
@@ -1039,7 +1298,10 @@ mod tests {
             "updates={UPDATES} peak_physical={peak} retained_physical={} reported_entities={retained}",
             physical_count(&rt, "heartbeats")
         );
-        assert!(retained <= 4, "SHOW COLLECTIONS reports {retained} entities for one live row");
+        assert!(
+            retained <= 4,
+            "SHOW COLLECTIONS reports {retained} entities for one live row"
+        );
         let point = rt
             .execute_query_with_params(
                 "SELECT id, observed_at FROM heartbeats WHERE id = $1",
@@ -1047,17 +1309,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(point.result.records.len(), 1, "PK lookup");
-        assert_eq!(point.result.records[0].get("observed_at"), Some(&Value::Integer(UPDATES as i64)));
-        assert_eq!(exec(&rt, "SELECT id, observed_at FROM heartbeats").result.records.len(), 1, "full scan");
+        assert_eq!(
+            point.result.records[0].get("observed_at"),
+            Some(&Value::Integer(UPDATES as i64))
+        );
+        assert_eq!(
+            exec(&rt, "SELECT id, observed_at FROM heartbeats")
+                .result
+                .records
+                .len(),
+            1,
+            "full scan"
+        );
         drop(rt);
         let rt = open_bounded(&path, 32);
         assert_eq!(
-            exec(&rt, "SELECT id, observed_at FROM heartbeats WHERE id = 'node-a'").result.records.len(),
+            exec(
+                &rt,
+                "SELECT id, observed_at FROM heartbeats WHERE id = 'node-a'"
+            )
+            .result
+            .records
+            .len(),
             1,
             "PK lookup after reopen"
         );
         assert_eq!(
-            exec(&rt, "SELECT id, observed_at FROM heartbeats").result.records.len(),
+            exec(&rt, "SELECT id, observed_at FROM heartbeats")
+                .result
+                .records
+                .len(),
             1,
             "full scan after reopen"
         );
@@ -1076,9 +1357,14 @@ mod tests {
              (id TEXT PRIMARY KEY, observed_at INTEGER)",
         );
         exec(&rt, "APPLY MIGRATION windows_v1");
-        insert_batched(&rt, "windows", "id, observed_at", 0..LIVE_ROWS, LIVE_ROWS, |key| {
-            format!("('k{key}', 0)")
-        });
+        insert_batched(
+            &rt,
+            "windows",
+            "id, observed_at",
+            0..LIVE_ROWS,
+            LIVE_ROWS,
+            |key| format!("('k{key}', 0)"),
+        );
         rt.checkpoint().unwrap();
         for generation in 1..=UPDATES {
             rt.execute_query_with_params(
@@ -1102,7 +1388,10 @@ mod tests {
             resident += 1;
             true
         });
-        assert!(resident <= 4, "{resident} resident versions after reclamation");
+        assert!(
+            resident <= 4,
+            "{resident} resident versions after reclamation"
+        );
         let root = manager.backing_root_page().unwrap();
         let count = manager.count() as u64;
         let (source, _) = manager.current_backing_overlay().unwrap();
@@ -1126,15 +1415,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(point.result.records.len(), 1);
-        assert_eq!(point.result.records[0].get("observed_at"), Some(&Value::Integer(UPDATES)));
-        assert_eq!(scans.load(Ordering::Relaxed), 0, "an indexed point lookup must not scan the collection");
+        assert_eq!(
+            point.result.records[0].get("observed_at"),
+            Some(&Value::Integer(UPDATES))
+        );
+        assert_eq!(
+            scans.load(Ordering::Relaxed),
+            0,
+            "an indexed point lookup must not scan the collection"
+        );
         assert!(
             gets.load(Ordering::Relaxed) <= 4,
             "point lookup read {} stored records",
             gets.load(Ordering::Relaxed)
         );
         manager.install_backing(source, root, store.format_version(), 1024 * 1024, count);
-        let explain = exec(&rt, "EXPLAIN SELECT observed_at FROM windows WHERE id = 'k0'");
+        let explain = exec(
+            &rt,
+            "EXPLAIN SELECT observed_at FROM windows WHERE id = 'k0'",
+        );
         let seek = explain
             .result
             .records
@@ -1156,7 +1455,10 @@ mod tests {
         use crate::application::vcs::{Author, CreateCommitInput};
         let (_dir, rt) = temp_bounded("pins.rdb", 32);
         for table in ["plain", "tracked"] {
-            exec(&rt, &format!("CREATE TABLE {table} (id TEXT PRIMARY KEY, v INTEGER)"));
+            exec(
+                &rt,
+                &format!("CREATE TABLE {table} (id TEXT PRIMARY KEY, v INTEGER)"),
+            );
         }
         rt.vcs_set_versioned("tracked", true).unwrap();
         for table in ["plain", "tracked"] {
@@ -1180,18 +1482,36 @@ mod tests {
             exec(&rt, &format!("UPDATE {table} SET v = 2 WHERE id = 'a'"));
         }
         collect_ticks(&rt, 256);
-        assert_eq!(physical_count(&rt, "plain"), 2, "an open reader keeps the preimage");
+        assert_eq!(
+            physical_count(&rt, "plain"),
+            2,
+            "an open reader keeps the preimage"
+        );
         assert_eq!(physical_count(&rt, "tracked"), 2);
         drop(reader);
         collect_ticks(&rt, 256);
-        assert_eq!(physical_count(&rt, "plain"), 1, "no AS OF read can address this history");
-        assert_eq!(physical_count(&rt, "tracked"), 2, "the commit still reads its version");
+        assert_eq!(
+            physical_count(&rt, "plain"),
+            1,
+            "no AS OF read can address this history"
+        );
+        assert_eq!(
+            physical_count(&rt, "tracked"),
+            2,
+            "the commit still reads its version"
+        );
         let historical = exec(
             &rt,
-            &format!("SELECT v FROM tracked AS OF COMMIT '{}' WHERE id = 'a'", commit.hash),
+            &format!(
+                "SELECT v FROM tracked AS OF COMMIT '{}' WHERE id = 'a'",
+                commit.hash
+            ),
         );
         assert_eq!(historical.result.records.len(), 1);
-        assert_eq!(historical.result.records[0].get("v"), Some(&Value::Integer(1)));
+        assert_eq!(
+            historical.result.records[0].get("v"),
+            Some(&Value::Integer(1))
+        );
         let current = exec(&rt, "SELECT v FROM plain WHERE id = 'a'");
         assert_eq!(current.result.records.len(), 1);
         assert_eq!(current.result.records[0].get("v"), Some(&Value::Integer(2)));
@@ -1208,7 +1528,11 @@ mod tests {
         let manager = rt.db().store().get_collection("cold_history").unwrap();
         assert!(manager.has_backing());
         assert_eq!(sweep_mvcc(&rt, "cold_history", 8, 1, 1), 0);
-        assert_eq!(manager.count(), 1, "old reader still needs the cold preimage");
+        assert_eq!(
+            manager.count(),
+            1,
+            "old reader still needs the cold preimage"
+        );
         drop(retention);
         assert_eq!(sweep_mvcc(&rt, "cold_history", 8, 1, 1), 1);
         assert_eq!(manager.count(), 0);
@@ -1218,27 +1542,47 @@ mod tests {
     fn cold_gc_skips_live_payloads_using_the_visibility_projection() {
         struct RefusePayload;
         impl CollectionRead for RefusePayload {
-            fn get_record(&self, _: EntityId, _: usize) -> Result<Option<EncodedRecord>, StoreError> {
-                Err(StoreError::Serialization("GC read an unneeded live payload".into()))
+            fn get_record(
+                &self,
+                _: EntityId,
+                _: usize,
+            ) -> Result<Option<EncodedRecord>, StoreError> {
+                Err(StoreError::Serialization(
+                    "GC read an unneeded live payload".into(),
+                ))
             }
             fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
                 Err(StoreError::Serialization("GC scanned live payloads".into()))
             }
             fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-                Err(StoreError::Serialization("GC retained live payloads".into()))
+                Err(StoreError::Serialization(
+                    "GC retained live payloads".into(),
+                ))
             }
         }
         let (_dir, rt) = temp_bounded("inventory.rdb", 32);
         exec(&rt, "CREATE TABLE live_rows (id INTEGER, payload TEXT)");
-        exec(&rt, "INSERT INTO live_rows (id, payload) VALUES (1, 'retained')");
+        exec(
+            &rt,
+            "INSERT INTO live_rows (id, payload) VALUES (1, 'retained')",
+        );
         rt.checkpoint().unwrap();
         let store = rt.db().store();
-        assert_eq!(store.try_count_from_index("live_rows", None).unwrap(), Some(1));
+        assert_eq!(
+            store.try_count_from_index("live_rows", None).unwrap(),
+            Some(1)
+        );
         let manager = store.get_collection("live_rows").unwrap();
         let root = manager.backing_root_page().unwrap();
         let count = manager.count() as u64;
         let (source, _) = manager.current_backing_overlay().unwrap();
-        manager.install_backing(Arc::new(RefusePayload), root, store.format_version(), 1024, count);
+        manager.install_backing(
+            Arc::new(RefusePayload),
+            root,
+            store.format_version(),
+            1024,
+            count,
+        );
         assert_eq!(sweep_mvcc(&rt, "live_rows", 8, 1, 1), 0);
         assert_eq!(manager.count(), 1);
         manager.install_backing(source, root, store.format_version(), 1024, count);
@@ -1248,7 +1592,10 @@ mod tests {
     fn paused_cold_gc_does_not_force_a_checkpoint_to_copy_live_history() {
         let (_dir, rt) = temp_bounded("pins.rdb", 32);
         exec(&rt, "CREATE TABLE append_rows (id INTEGER, payload TEXT)");
-        exec(&rt, "INSERT INTO append_rows (id, payload) VALUES (1, 'old one'), (2, 'old two')");
+        exec(
+            &rt,
+            "INSERT INTO append_rows (id, payload) VALUES (1, 'old one'), (2, 'old two')",
+        );
         rt.checkpoint().unwrap();
         let store = rt.db().store();
         let manager = store.get_collection("append_rows").unwrap();
@@ -1270,12 +1617,24 @@ mod tests {
         let mut cursor = store.mvcc_reclaim_cursor("append_rows".into()).unwrap();
         assert_eq!(
             store
-                .reclaim_mvcc_tick(&mut cursor, &rt.snapshot_manager(), rt.mvcc_vacuum_cutoff_xid(), 1, 1)
+                .reclaim_mvcc_tick(
+                    &mut cursor,
+                    &rt.snapshot_manager(),
+                    rt.mvcc_vacuum_cutoff_xid(),
+                    1,
+                    1
+                )
                 .unwrap(),
             0
         );
-        assert!(!cursor.finished(), "maintenance is deliberately paused mid-inventory");
-        exec(&rt, "INSERT INTO append_rows (id, payload) VALUES (3, 'new')");
+        assert!(
+            !cursor.finished(),
+            "maintenance is deliberately paused mid-inventory"
+        );
+        exec(
+            &rt,
+            "INSERT INTO append_rows (id, payload) VALUES (3, 'new')",
+        );
         rt.checkpoint().unwrap();
         assert_eq!(
             scans.load(Ordering::Relaxed),
@@ -1285,7 +1644,13 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(
                 store
-                    .reclaim_mvcc_tick(&mut cursor, &rt.snapshot_manager(), rt.mvcc_vacuum_cutoff_xid(), 1, 1)
+                    .reclaim_mvcc_tick(
+                        &mut cursor,
+                        &rt.snapshot_manager(),
+                        rt.mvcc_vacuum_cutoff_xid(),
+                        1,
+                        1
+                    )
                     .unwrap(),
                 0
             );
@@ -1293,7 +1658,10 @@ mod tests {
                 break;
             }
         }
-        assert!(cursor.finished(), "resume from the current generation after checkpoint");
+        assert!(
+            cursor.finished(),
+            "resume from the current generation after checkpoint"
+        );
         assert_eq!(manager.count(), 3);
     }
 
@@ -1304,7 +1672,8 @@ mod tests {
         .expect("bounded runtime");
         drop(rt.background_tasks.take());
         exec(&rt, "CREATE TABLE pressure_history (id INTEGER)");
-        rt.vcs_set_versioned("pressure_history", false).expect("no VCS history");
+        rt.vcs_set_versioned("pressure_history", false)
+            .expect("no VCS history");
         exec(&rt, "INSERT INTO pressure_history (id) VALUES (1)");
         rt
     }
@@ -1315,10 +1684,18 @@ mod tests {
         let (_snapshot, retention) = rt.snapshot_manager().fresh_retained_snapshot();
         exec(&rt, "DELETE FROM pressure_history WHERE id = 1");
         collect_ticks(&rt, 64);
-        assert_eq!(physical_count(&rt, "pressure_history"), 1, "old reader still needs the preimage");
+        assert_eq!(
+            physical_count(&rt, "pressure_history"),
+            1,
+            "old reader still needs the preimage"
+        );
         drop(retention);
         collect_ticks(&rt, 64);
-        assert_eq!(physical_count(&rt, "pressure_history"), 0, "released reader permits reclamation");
+        assert_eq!(
+            physical_count(&rt, "pressure_history"),
+            0,
+            "released reader permits reclamation"
+        );
     }
 
     #[test]
@@ -1341,7 +1718,10 @@ mod tests {
         }
         assert_eq!(physical_count(&rt, "pressure_history"), 1);
         let actions = UnifiedStore::take_deferred_store_wal_capture();
-        assert!(actions.is_empty(), "physical GC cannot join a caller's rollback journal");
+        assert!(
+            actions.is_empty(),
+            "physical GC cannot join a caller's rollback journal"
+        );
         drop(guard);
         collect_ticks(&rt, 64);
         assert_eq!(physical_count(&rt, "pressure_history"), 0);

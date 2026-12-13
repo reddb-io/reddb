@@ -454,7 +454,8 @@ fn apply_metadata_patch_ops(
         return Ok(());
     }
     ensure_non_tree_reserved_metadata_patch_paths(metadata_ops)?;
-    let metadata = patch_metadata.get_or_insert_with(|| store.get_metadata(collection, id).unwrap_or_default());
+    let metadata = patch_metadata
+        .get_or_insert_with(|| store.get_metadata(collection, id).unwrap_or_default());
     let mut metadata_json = metadata_to_json(metadata);
     apply_patch_operations_to_json(&mut metadata_json, metadata_ops)
         .map_err(crate::RedDBError::Query)?;
@@ -865,7 +866,11 @@ impl RedDBRuntime {
                     context_index_dirty = true;
                     apply_patch_operations_to_storage_map(&mut node.properties, &field_ops)?;
                 }
-                apply_payload_storage_fields(&mut node.properties, &payload, &mut context_index_dirty)?;
+                apply_payload_storage_fields(
+                    &mut node.properties,
+                    &payload,
+                    &mut context_index_dirty,
+                )?;
                 apply_metadata_patch_ops(
                     store.as_ref(),
                     &collection,
@@ -930,7 +935,11 @@ impl RedDBRuntime {
                     }
                 }
 
-                apply_payload_storage_fields(&mut edge.properties, &payload, &mut context_index_dirty)?;
+                apply_payload_storage_fields(
+                    &mut edge.properties,
+                    &payload,
+                    &mut context_index_dirty,
+                )?;
                 apply_metadata_patch_ops(
                     store.as_ref(),
                     &collection,
@@ -1371,7 +1380,10 @@ impl RedDBRuntime {
                         "missing autocommit update WAL scope".into(),
                     ));
                 }
-                let item_meta = item.persist_metadata.then_some(item.metadata.as_ref()).flatten();
+                let item_meta = item
+                    .persist_metadata
+                    .then_some(item.metadata.as_ref())
+                    .flatten();
                 let persist_outcome = if can_defer_embedded_wait {
                     match store.install_versioned_table_row_update_enqueued(
                         collection,
@@ -1384,7 +1396,8 @@ impl RedDBRuntime {
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
                             drop(publication);
-                            if let Err(error) = store.complete_grouped_actions(&mut pending, &actions)
+                            if let Err(error) =
+                                store.complete_grouped_actions(&mut pending, &actions)
                             {
                                 self.undo_incomplete_autocommit_update(
                                     &manager,
@@ -2884,9 +2897,11 @@ impl RedDBRuntime {
             let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
             contract.ensure_model(crate::catalog::CollectionModel::Table)?;
             if contract.normalize_and_check_columnar_batch(&column_names, &mut rows)? {
-                let result = self
-                    .mutation_engine_for(suppress_events)
-                    .apply_columnar(collection, column_names, rows)?;
+                let result = self.mutation_engine_for(suppress_events).apply_columnar(
+                    collection,
+                    column_names,
+                    rows,
+                )?;
                 return Ok(result.ids.len());
             }
         }

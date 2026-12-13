@@ -419,7 +419,9 @@ impl VaultState {
                 let updated_at: u128 = parts[5]
                     .parse()
                     .map_err(|_| VaultError::Corrupt("invalid updated_at".into()))?;
-                let scram_verifier = trim_nonempty(&parts, 6).map(parse_scram_field).transpose()?;
+                let scram_verifier = trim_nonempty(&parts, 6)
+                    .map(parse_scram_field)
+                    .transpose()?;
                 let tenant_id = trim_nonempty(&parts, 7).map(str::to_string);
 
                 users.push(User {
@@ -1184,7 +1186,8 @@ impl Vault {
 
 fn fill_random<const N: usize>() -> Result<[u8; N], VaultError> {
     let mut buf = [0u8; N];
-    os_random::fill_bytes(&mut buf).map_err(|e| VaultError::Corrupt(format!("CSPRNG failed: {e}")))?;
+    os_random::fill_bytes(&mut buf)
+        .map_err(|e| VaultError::Corrupt(format!("CSPRNG failed: {e}")))?;
     Ok(buf)
 }
 
@@ -1243,7 +1246,12 @@ fn parse_scram_field(field: &str) -> Result<crate::auth::scram::ScramVerifier, V
         "invalid SCRAM server_key hex",
         "SCRAM server_key must be 32 bytes",
     )?;
-    Ok(crate::auth::scram::ScramVerifier { salt, iter, stored_key, server_key })
+    Ok(crate::auth::scram::ScramVerifier {
+        salt,
+        iter,
+        stored_key,
+        server_key,
+    })
 }
 
 /// Read the 16-byte salt from an existing vault page in the pager.
@@ -1281,7 +1289,13 @@ mod tests {
     use crate::storage::engine::pager::PagerConfig;
 
     fn make_key(key: &str, name: &str, role: Role, now: u128) -> ApiKey {
-        ApiKey { key: key.into(), name: name.into(), role, created_at: now, expires_at: None }
+        ApiKey {
+            key: key.into(),
+            name: name.into(),
+            role,
+            created_at: now,
+            expires_at: None,
+        }
     }
 
     fn make_user(
@@ -1308,9 +1322,23 @@ mod tests {
     fn sample_state() -> VaultState {
         let now = now_ms();
         let ci_key = make_key("rk_abc123", "ci-token", Role::Write, now);
-        let mut alice = make_user("alice", None, "argon2id$aabbccdd$eeff0011", Role::Admin, true, now);
+        let mut alice = make_user(
+            "alice",
+            None,
+            "argon2id$aabbccdd$eeff0011",
+            Role::Admin,
+            true,
+            now,
+        );
         alice.api_keys.push(ci_key.clone());
-        let bob = make_user("bob", None, "argon2id$11223344$55667788", Role::Read, false, now);
+        let bob = make_user(
+            "bob",
+            None,
+            "argon2id$11223344$55667788",
+            Role::Read,
+            false,
+            now,
+        );
         VaultState {
             users: vec![alice, bob],
             api_keys: vec![(UserId::platform("alice"), ci_key)],
@@ -1329,10 +1357,17 @@ mod tests {
             use std::sync::atomic::{AtomicU64, Ordering};
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("reddb_vault_test_{}_{}", std::process::id(), id));
+            let dir = std::env::temp_dir().join(format!(
+                "reddb_vault_test_{}_{}",
+                std::process::id(),
+                id
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             let pager = Pager::open(&dir.join("test.rdb"), PagerConfig::default()).unwrap();
-            Self { pager: Some(pager), dir: Some(dir) }
+            Self {
+                pager: Some(pager),
+                dir: Some(dir),
+            }
         }
 
         fn pager(&self) -> &Pager {
@@ -1368,7 +1403,10 @@ mod tests {
     impl EnvGuard {
         fn set(vars: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
             static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-            let lock = LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+            let lock = LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap();
             let mut saved = Vec::with_capacity(vars.len());
             for &(name, value) in vars {
                 saved.push((name, std::env::var_os(name)));
@@ -1425,7 +1463,9 @@ mod tests {
         mode.read = true;
         let file = StdVfs.open(&path, mode).expect("private file");
         let mut database = LocalDatabase::create(file, &path, 0).expect("portable database");
-        database.vault_unlock(password, true).expect("initialize portable collection");
+        database
+            .vault_unlock(password, true)
+            .expect("initialize portable collection");
         let mut store = EmbeddedResidentStore::open(
             database.into_inner(),
             &path,
@@ -1434,9 +1474,12 @@ mod tests {
             0,
         )
         .expect("physical store");
-        let mut entity = UnifiedEntity::table_row(EntityId::new(1), "red.local.vault", 1, Vec::new());
+        let mut entity =
+            UnifiedEntity::table_row(EntityId::new(1), "red.local.vault", 1, Vec::new());
         entity.data = reddb_engine::storage::entity::EntityData::Row(RowData::with_names(
-            vec![reddb_types::Value::Secret(hex::decode(native_envelope).expect("hex"))],
+            vec![reddb_types::Value::Secret(
+                hex::decode(native_envelope).expect("hex"),
+            )],
             vec!["value".into()],
         ));
         store
@@ -1447,9 +1490,14 @@ mod tests {
                 reddb_file::STORE_VERSION_CURRENT,
             )])
             .expect("import native envelope");
-        let mut database = LocalDatabase::open(store.into_inner(), &path).expect("open imported file");
-        let key = database.vault_unlock(password, false).expect("native passphrase in portable runtime");
-        database.vault_put(&key, "connection:admin", Some("new credential")).expect("portable mutation");
+        let mut database =
+            LocalDatabase::open(store.into_inner(), &path).expect("open imported file");
+        let key = database
+            .vault_unlock(password, false)
+            .expect("native passphrase in portable runtime");
+        database
+            .vault_put(&key, "connection:admin", Some("new credential"))
+            .expect("portable mutation");
         let store = EmbeddedResidentStore::open(
             database.into_inner(),
             &path,
@@ -1458,22 +1506,39 @@ mod tests {
             0,
         )
         .expect("read back");
-        let (entity, _) = store.get("red.local.vault", EntityId::new(1)).expect("record").expect("Vault exists");
-        let Some(reddb_types::Value::Secret(blob)) = entity.data.as_row().and_then(|row| row.get_by_name("value")) else {
+        let (entity, _) = store
+            .get("red.local.vault", EntityId::new(1))
+            .expect("record")
+            .expect("Vault exists");
+        let Some(reddb_types::Value::Secret(blob)) = entity
+            .data
+            .as_row()
+            .and_then(|row| row.get_by_name("value"))
+        else {
             panic!("sealed Vault")
         };
         let restored = Vault::unseal_logical_export_with_passphrase(&hex::encode(blob), password)
             .expect("portable envelope in native runtime");
-        assert_eq!((restored.master_secret, restored.bootstrapped), (state.master_secret, state.bootstrapped));
+        assert_eq!(
+            (restored.master_secret, restored.bootstrapped),
+            (state.master_secret, state.bootstrapped)
+        );
         assert_eq!(restored.users.len(), state.users.len());
         for (actual, expected) in restored.users.iter().zip(&state.users) {
             assert_eq!(
                 (&actual.username, &actual.password_hash, &actual.tenant_id),
-                (&expected.username, &expected.password_hash, &expected.tenant_id),
+                (
+                    &expected.username,
+                    &expected.password_hash,
+                    &expected.tenant_id
+                ),
             );
         }
         assert_eq!(restored.api_keys.len(), state.api_keys.len());
-        assert_eq!(restored.kv.get("connection:admin").map(String::as_str), Some("new credential"));
+        assert_eq!(
+            restored.kv.get("connection:admin").map(String::as_str),
+            Some("new credential")
+        );
         drop(store);
         drop(native);
         tp.remove_strict();
@@ -1483,7 +1548,12 @@ mod tests {
     fn test_vault_state_serialize_deserialize_roundtrip() {
         let serialized = sample_state().serialize();
         let text = std::str::from_utf8(&serialized).unwrap();
-        for marker in ["SEALED:true", "USER:alice\t", "USER:bob\t", "KEY:alice\trk_abc123\t"] {
+        for marker in [
+            "SEALED:true",
+            "USER:alice\t",
+            "USER:bob\t",
+            "KEY:alice\trk_abc123\t",
+        ] {
             assert!(text.contains(marker), "missing {marker}");
         }
 
@@ -1491,25 +1561,47 @@ mod tests {
         assert!(restored.bootstrapped);
         assert_eq!(restored.users.len(), 2);
 
-        let alice = restored.users.iter().find(|u| u.username == "alice").unwrap();
-        assert_eq!((alice.role, alice.enabled, alice.password_hash.as_str()), (Role::Admin, true, "argon2id$aabbccdd$eeff0011"));
+        let alice = restored
+            .users
+            .iter()
+            .find(|u| u.username == "alice")
+            .unwrap();
+        assert_eq!(
+            (alice.role, alice.enabled, alice.password_hash.as_str()),
+            (Role::Admin, true, "argon2id$aabbccdd$eeff0011")
+        );
         assert_eq!(alice.api_keys.len(), 1);
         assert_eq!(
-            (alice.api_keys[0].key.as_str(), alice.api_keys[0].name.as_str(), alice.api_keys[0].role),
+            (
+                alice.api_keys[0].key.as_str(),
+                alice.api_keys[0].name.as_str(),
+                alice.api_keys[0].role
+            ),
             ("rk_abc123", "ci-token", Role::Write),
         );
 
         let bob = restored.users.iter().find(|u| u.username == "bob").unwrap();
-        assert_eq!((bob.role, bob.enabled, bob.api_keys.is_empty()), (Role::Read, false, true));
+        assert_eq!(
+            (bob.role, bob.enabled, bob.api_keys.is_empty()),
+            (Role::Read, false, true)
+        );
 
         assert_eq!(restored.api_keys.len(), 1);
-        assert_eq!((restored.api_keys[0].0.username.as_str(), restored.api_keys[0].0.tenant.is_none()), ("alice", true));
+        assert_eq!(
+            (
+                restored.api_keys[0].0.username.as_str(),
+                restored.api_keys[0].0.tenant.is_none()
+            ),
+            ("alice", true)
+        );
     }
 
     #[test]
     fn test_vault_state_empty() {
         let restored = VaultState::deserialize(&VaultState::default().serialize()).unwrap();
-        assert!(!restored.bootstrapped && restored.users.is_empty() && restored.api_keys.is_empty());
+        assert!(
+            !restored.bootstrapped && restored.users.is_empty() && restored.api_keys.is_empty()
+        );
     }
 
     #[test]
@@ -1529,7 +1621,11 @@ mod tests {
 
     #[test]
     fn test_vault_state_deserialize_unknown_line_skipped() {
-        assert!(!VaultState::deserialize(b"SEALED:false\nFUTURE:some_data\n").unwrap().bootstrapped);
+        assert!(
+            !VaultState::deserialize(b"SEALED:false\nFUTURE:some_data\n")
+                .unwrap()
+                .bootstrapped
+        );
     }
 
     #[test]
@@ -1544,11 +1640,19 @@ mod tests {
         let restored = vault.load(tp.pager()).unwrap().unwrap();
         assert!(restored.bootstrapped);
         assert_eq!((restored.users.len(), restored.api_keys.len()), (2, 1));
-        let alice = restored.users.iter().find(|u| u.username == "alice").unwrap();
+        let alice = restored
+            .users
+            .iter()
+            .find(|u| u.username == "alice")
+            .unwrap();
         assert_eq!((alice.role, alice.api_keys.len()), (Role::Admin, 1));
 
         // Re-open vault with same certificate and load again (salt read from page).
-        let restored2 = Vault::with_certificate(tp.pager(), &certificate).unwrap().load(tp.pager()).unwrap().unwrap();
+        let restored2 = Vault::with_certificate(tp.pager(), &certificate)
+            .unwrap()
+            .load(tp.pager())
+            .unwrap()
+            .unwrap();
         assert!(restored2.bootstrapped);
         assert_eq!(restored2.users.len(), 2);
     }
@@ -1562,10 +1666,16 @@ mod tests {
 
         let mut header = tp.pager().read_page_no_checksum(VAULT_HEADER_PAGE).unwrap();
         let chain_count_offset = HEADER_SIZE + VAULT_HEADER_PREAMBLE_SIZE + NONCE_SIZE;
-        header.as_bytes_mut()[chain_count_offset..chain_count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        tp.pager().write_page_no_checksum(VAULT_HEADER_PAGE, header).unwrap();
+        header.as_bytes_mut()[chain_count_offset..chain_count_offset + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        tp.pager()
+            .write_page_no_checksum(VAULT_HEADER_PAGE, header)
+            .unwrap();
 
-        assert!(matches!(vault.load(tp.pager()), Err(VaultError::Corrupt(_))));
+        assert!(matches!(
+            vault.load(tp.pager()),
+            Err(VaultError::Corrupt(_))
+        ));
         assert!(vault.save(tp.pager(), &sample_state()).is_ok());
     }
 
@@ -1574,7 +1684,15 @@ mod tests {
         let tp = TestPager::new();
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(tp.pager(), &kp.certificate).unwrap();
-        vault.save(tp.pager(), &VaultState { bootstrapped: true, ..VaultState::default() }).unwrap();
+        vault
+            .save(
+                tp.pager(),
+                &VaultState {
+                    bootstrapped: true,
+                    ..VaultState::default()
+                },
+            )
+            .unwrap();
 
         let wrong = KeyPair::generate();
         let vault2 = Vault::with_certificate_bytes(tp.pager(), &wrong.certificate).unwrap();
@@ -1584,7 +1702,10 @@ mod tests {
     #[test]
     fn test_vault_no_key_error() {
         let tp = TestPager::new();
-        let _env = EnvGuard::set(&[("REDDB_CERTIFICATE", None), ("REDDB_CERTIFICATE_FILE", None)]);
+        let _env = EnvGuard::set(&[
+            ("REDDB_CERTIFICATE", None),
+            ("REDDB_CERTIFICATE_FILE", None),
+        ]);
         assert!(matches!(Vault::open(tp.pager()), Err(VaultError::NoKey)));
     }
 
@@ -1603,7 +1724,11 @@ mod tests {
     fn test_vault_open_uses_certificate_file_env() {
         let tp = TestPager::new();
         let cert_path = tp.dir().join("certificate");
-        std::fs::write(&cert_path, format!("{}\n", KeyPair::generate().certificate_hex())).unwrap();
+        std::fs::write(
+            &cert_path,
+            format!("{}\n", KeyPair::generate().certificate_hex()),
+        )
+        .unwrap();
         let _env = EnvGuard::set(&[
             ("REDDB_CERTIFICATE", None),
             ("REDDB_CERTIFICATE_FILE", Some(cert_path.as_os_str())),
@@ -1619,7 +1744,10 @@ mod tests {
     fn test_keypair_generate_deterministic_certificate() {
         let kp = KeyPair::generate();
         assert_eq!((kp.master_secret.len(), kp.certificate.len()), (32, 32));
-        assert_eq!(kp.certificate, KeyPair::from_master_secret(kp.master_secret.clone()).certificate);
+        assert_eq!(
+            kp.certificate,
+            KeyPair::from_master_secret(kp.master_secret.clone()).certificate
+        );
     }
 
     #[test]
@@ -1661,7 +1789,10 @@ mod tests {
             .unwrap();
         assert!(loaded.bootstrapped);
         assert_eq!(loaded.master_secret, Some(kp.master_secret.clone()));
-        assert_eq!(kp.certificate, KeyPair::from_master_secret(loaded.master_secret.unwrap()).certificate);
+        assert_eq!(
+            kp.certificate,
+            KeyPair::from_master_secret(loaded.master_secret.unwrap()).certificate
+        );
     }
 
     #[test]
@@ -1694,7 +1825,10 @@ mod tests {
         assert!(text.contains("MASTER_SECRET:") && text.contains(&hex::encode(&secret)));
 
         let restored = VaultState::deserialize(&serialized).unwrap();
-        assert_eq!((restored.master_secret, restored.bootstrapped), (Some(secret), true));
+        assert_eq!(
+            (restored.master_secret, restored.bootstrapped),
+            (Some(secret), true)
+        );
     }
 
     #[test]
@@ -1711,14 +1845,37 @@ mod tests {
             b"reddb-vault-test-salt".to_vec(),
             crate::auth::scram::DEFAULT_ITER,
         );
-        let mut carol = make_user("carol", None, "argon2id$abc$def", Role::Admin, true, now_ms());
+        let mut carol = make_user(
+            "carol",
+            None,
+            "argon2id$abc$def",
+            Role::Admin,
+            true,
+            now_ms(),
+        );
         carol.scram_verifier = Some(verifier.clone());
-        let state = VaultState { users: vec![carol], bootstrapped: true, ..VaultState::default() };
+        let state = VaultState {
+            users: vec![carol],
+            bootstrapped: true,
+            ..VaultState::default()
+        };
 
         let restored = VaultState::deserialize(&state.serialize()).unwrap();
-        let carol = restored.users.iter().find(|u| u.username == "carol").unwrap();
+        let carol = restored
+            .users
+            .iter()
+            .find(|u| u.username == "carol")
+            .unwrap();
         let v = carol.scram_verifier.as_ref().expect("verifier round-trips");
-        assert_eq!((&v.salt, v.iter, v.stored_key, v.server_key), (&verifier.salt, verifier.iter, verifier.stored_key, verifier.server_key));
+        assert_eq!(
+            (&v.salt, v.iter, v.stored_key, v.server_key),
+            (
+                &verifier.salt,
+                verifier.iter,
+                verifier.stored_key,
+                verifier.server_key
+            )
+        );
     }
 
     #[test]
@@ -1727,32 +1884,54 @@ mod tests {
         let now = now_ms();
         let line = format!("USER:dave\targon2id$x$y\tread\ttrue\t{now}\t{now}\t\nSEALED:false\n");
         let restored = VaultState::deserialize(line.as_bytes()).unwrap();
-        let dave = restored.users.iter().find(|u| u.username == "dave").unwrap();
+        let dave = restored
+            .users
+            .iter()
+            .find(|u| u.username == "dave")
+            .unwrap();
         assert!(dave.scram_verifier.is_none() && dave.tenant_id.is_none());
     }
 
     #[test]
     fn test_vault_state_tenant_user_line_still_parses() {
         let now = now_ms();
-        let line = format!("USER:erin\targon2id$x$y\twrite\ttrue\t{now}\t{now}\t\tacme\nSEALED:false\n");
+        let line =
+            format!("USER:erin\targon2id$x$y\twrite\ttrue\t{now}\t{now}\t\tacme\nSEALED:false\n");
         let restored = VaultState::deserialize(line.as_bytes()).unwrap();
-        let erin = restored.users.iter().find(|u| u.username == "erin").unwrap();
+        let erin = restored
+            .users
+            .iter()
+            .find(|u| u.username == "erin")
+            .unwrap();
         assert_eq!(erin.tenant_id.as_deref(), Some("acme"));
     }
 
     #[test]
     fn test_vault_state_legacy_user_line_with_extra_ownership_field_is_ignored() {
         let now = now_ms();
-        let line = format!("USER:erin\targon2id$x$y\twrite\ttrue\t{now}\t{now}\t\tacme\ttrue\nSEALED:false\n");
+        let line = format!(
+            "USER:erin\targon2id$x$y\twrite\ttrue\t{now}\t{now}\t\tacme\ttrue\nSEALED:false\n"
+        );
         let restored = VaultState::deserialize(line.as_bytes()).unwrap();
-        let erin = restored.users.iter().find(|u| u.username == "erin").unwrap();
+        let erin = restored
+            .users
+            .iter()
+            .find(|u| u.username == "erin")
+            .unwrap();
         assert_eq!(erin.tenant_id.as_deref(), Some("acme"));
     }
 
     #[test]
     fn test_vault_state_user_line_with_tenant_roundtrip() {
         let state = VaultState {
-            users: vec![make_user("alice", Some("acme"), "argon2id$x$y", Role::Write, true, now_ms())],
+            users: vec![make_user(
+                "alice",
+                Some("acme"),
+                "argon2id$x$y",
+                Role::Write,
+                true,
+                now_ms(),
+            )],
             bootstrapped: true,
             ..VaultState::default()
         };
@@ -1760,7 +1939,16 @@ mod tests {
         // New vault payloads stop writing the legacy ownership field.
         assert!(std::str::from_utf8(&bytes).unwrap().contains("\tacme\n"));
         let restored = VaultState::deserialize(&bytes).unwrap();
-        assert_eq!(restored.users.iter().find(|u| u.username == "alice").unwrap().tenant_id.as_deref(), Some("acme"));
+        assert_eq!(
+            restored
+                .users
+                .iter()
+                .find(|u| u.username == "alice")
+                .unwrap()
+                .tenant_id
+                .as_deref(),
+            Some("acme")
+        );
     }
 
     #[test]
@@ -1769,12 +1957,32 @@ mod tests {
         let now = now_ms();
         let state = VaultState {
             users: vec![
-                make_user("alice", Some("acme"), "argon2id$x$y", Role::Write, true, now),
-                make_user("alice", Some("globex"), "argon2id$a$b", Role::Read, true, now),
+                make_user(
+                    "alice",
+                    Some("acme"),
+                    "argon2id$x$y",
+                    Role::Write,
+                    true,
+                    now,
+                ),
+                make_user(
+                    "alice",
+                    Some("globex"),
+                    "argon2id$a$b",
+                    Role::Read,
+                    true,
+                    now,
+                ),
             ],
             api_keys: vec![
-                (UserId::scoped("acme", "alice"), make_key("rk_acme_key", "deploy", Role::Write, now)),
-                (UserId::scoped("globex", "alice"), make_key("rk_globex_key", "ci", Role::Read, now)),
+                (
+                    UserId::scoped("acme", "alice"),
+                    make_key("rk_acme_key", "deploy", Role::Write, now),
+                ),
+                (
+                    UserId::scoped("globex", "alice"),
+                    make_key("rk_globex_key", "ci", Role::Read, now),
+                ),
             ],
             bootstrapped: true,
             ..VaultState::default()
@@ -1782,11 +1990,23 @@ mod tests {
         let restored = VaultState::deserialize(&state.serialize()).unwrap();
         assert_eq!(restored.api_keys.len(), 2);
         assert_eq!(
-            restored.api_keys.iter().find(|(o, _)| o.tenant.as_deref() == Some("acme")).unwrap().1.key,
+            restored
+                .api_keys
+                .iter()
+                .find(|(o, _)| o.tenant.as_deref() == Some("acme"))
+                .unwrap()
+                .1
+                .key,
             "rk_acme_key"
         );
         assert_eq!(
-            restored.api_keys.iter().find(|(o, _)| o.tenant.as_deref() == Some("globex")).unwrap().1.key,
+            restored
+                .api_keys
+                .iter()
+                .find(|(o, _)| o.tenant.as_deref() == Some("globex"))
+                .unwrap()
+                .1
+                .key,
             "rk_globex_key"
         );
     }

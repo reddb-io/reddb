@@ -2026,9 +2026,7 @@ fn embeddings_to_json(embeddings: &[Vec<f32>]) -> JsonValue {
     JsonValue::Array(
         embeddings
             .iter()
-            .map(|emb| {
-                JsonValue::Array(emb.iter().map(|v| JsonValue::Number(*v as f64)).collect())
-            })
+            .map(|emb| JsonValue::Array(emb.iter().map(|v| JsonValue::Number(*v as f64)).collect()))
             .collect(),
     )
 }
@@ -2531,13 +2529,12 @@ mod tests {
 
     #[test]
     fn render_prompt_template_replaces_tokens() {
-        let rendered = render_prompt_template("Summarize host {{ip}} seen on port {{port}}", |t| {
-            match t {
+        let rendered =
+            render_prompt_template("Summarize host {{ip}} seen on port {{port}}", |t| match t {
                 "ip" => Some("10.0.0.4".to_string()),
                 "port" => Some("443".to_string()),
                 _ => None,
-            }
-        });
+            });
         assert_eq!(rendered, "Summarize host 10.0.0.4 seen on port 443");
     }
 
@@ -2551,7 +2548,10 @@ mod tests {
                 .status,
             400
         );
-        assert_eq!(server.handle_config_delete_key("red.auth.enabled").status, 400);
+        assert_eq!(
+            server.handle_config_delete_key("red.auth.enabled").status,
+            400
+        );
         assert_eq!(
             server
                 .handle_config_import(br#"{"red":{"auth":{"enabled":true}}}"#.to_vec())
@@ -2623,7 +2623,10 @@ mod tests {
                 );
                 assert_eq!(resp.status, 400);
                 let body = String::from_utf8(resp.body.to_vec()).expect("body");
-                assert!(body.contains("api_key") && body.contains("endpoint"), "{body}");
+                assert!(
+                    body.contains("api_key") && body.contains("endpoint"),
+                    "{body}"
+                );
                 assert!(server
                     .red_config_kv(&format!("ai.providers.{provider}.base_url"))
                     .expect("read config")
@@ -2668,21 +2671,37 @@ mod tests {
         );
         assert_eq!(resp.status, 200);
         let body = String::from_utf8(resp.body.to_vec()).expect("json body");
-        assert!(!body.contains("sk_test_vault"), "must not echo plaintext: {body}");
+        assert!(
+            !body.contains("sk_test_vault"),
+            "must not echo plaintext: {body}"
+        );
 
         let secret_path = crate::ai::ai_api_secret_path(&AiProvider::OpenAi, &alias);
-        assert_eq!(auth.vault_kv_get(&secret_path).as_deref(), Some("sk_test_vault"));
+        assert_eq!(
+            auth.vault_kv_get(&secret_path).as_deref(),
+            Some("sk_test_vault")
+        );
 
         let ref_key = crate::ai::ai_api_secret_ref_config_key(&AiProvider::OpenAi, &alias);
-        let ref_value = server.red_config_kv(&ref_key).expect("read ref").expect("ref").0;
+        let ref_value = server
+            .red_config_kv(&ref_key)
+            .expect("read ref")
+            .expect("ref")
+            .0;
         assert_eq!(ref_value, Value::Text(secret_path.into()));
         assert!(
-            server.red_config_kv(&format!("ai.openai.{alias}.key")).expect("read").is_none(),
+            server
+                .red_config_kv(&format!("ai.openai.{alias}.key"))
+                .expect("read")
+                .is_none(),
             "legacy plaintext config key must not be written"
         );
-        let resolved =
-            crate::ai::resolve_api_key_from_runtime(&AiProvider::OpenAi, Some(&alias), server.runtime())
-                .expect("resolve from vault");
+        let resolved = crate::ai::resolve_api_key_from_runtime(
+            &AiProvider::OpenAi,
+            Some(&alias),
+            server.runtime(),
+        )
+        .expect("resolve from vault");
         assert_eq!(resolved, "sk_test_vault");
         let _ = std::fs::remove_file(path);
     }
@@ -2697,13 +2716,30 @@ mod tests {
         let resp = server.handle_ai_embeddings(
             br#"{"provider":"local","model":"mini","inputs":["hello","world"]}"#.to_vec(),
         );
-        assert_eq!(resp.status, 200, "body={}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            200,
+            "body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
         let payload = parse_json_body(&resp.body);
-        assert_eq!(payload.get("provider").and_then(JsonValue::as_str), Some("local"));
-        assert_eq!(payload.get("model").and_then(JsonValue::as_str), Some("mini"));
-        assert_eq!(payload.get("dimensions").and_then(JsonValue::as_u64), Some(8));
+        assert_eq!(
+            payload.get("provider").and_then(JsonValue::as_str),
+            Some("local")
+        );
+        assert_eq!(
+            payload.get("model").and_then(JsonValue::as_str),
+            Some("mini")
+        );
+        assert_eq!(
+            payload.get("dimensions").and_then(JsonValue::as_u64),
+            Some(8)
+        );
         assert_eq!(payload.get("count").and_then(JsonValue::as_u64), Some(2));
-        let embeddings = payload.get("embeddings").and_then(JsonValue::as_array).unwrap();
+        let embeddings = payload
+            .get("embeddings")
+            .and_then(JsonValue::as_array)
+            .unwrap();
         assert_eq!(embeddings.len(), 2);
         for row in embeddings {
             assert_eq!(row.as_array().unwrap().len(), 8);
@@ -2712,7 +2748,10 @@ mod tests {
             br#"{"provider":"local","model":"mini","inputs":["hello"]}"#.to_vec(),
         );
         let payload2 = parse_json_body(&resp2.body);
-        let replay = payload2.get("embeddings").and_then(JsonValue::as_array).unwrap()[0]
+        let replay = payload2
+            .get("embeddings")
+            .and_then(JsonValue::as_array)
+            .unwrap()[0]
             .as_array()
             .unwrap();
         assert_eq!(embeddings[0].as_array().unwrap(), replay);
@@ -2723,9 +2762,17 @@ mod tests {
         let _g = install_fake_backend();
         let server = make_server("http_missing");
         let resp = local_embed_x(&server, "ghost");
-        assert_eq!(resp.status, 404, "body={}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            404,
+            "body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
         let err = response_error(&resp);
-        assert!(err.contains("'ghost' is not registered"), "unexpected error: {err}");
+        assert!(
+            err.contains("'ghost' is not registered"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2736,7 +2783,10 @@ mod tests {
         let resp = local_embed_x(&server, "mini");
         assert_eq!(resp.status, 404);
         let err = response_error(&resp);
-        assert!(err.contains("not installed") && err.contains("pull"), "unexpected error: {err}");
+        assert!(
+            err.contains("not installed") && err.contains("pull"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2757,7 +2807,12 @@ mod tests {
         register_local_model(&server, "mini", 4);
         stamp_model_field(&server, "mini", "status", "installed");
         let resp = local_embed_x(&server, "mini");
-        assert_eq!(resp.status, 501, "body={}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            501,
+            "body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
     }
 
     #[test]
@@ -2790,15 +2845,24 @@ mod tests {
                 .expect("parse")
                 .into();
         let resp = crate::ai::grpc_embeddings(server.runtime(), &payload).expect("grpc succeeds");
-        assert_eq!(resp.get("provider").and_then(JsonValue::as_str), Some("local"));
+        assert_eq!(
+            resp.get("provider").and_then(JsonValue::as_str),
+            Some("local")
+        );
         assert_eq!(resp.get("model").and_then(JsonValue::as_str), Some("mini"));
         assert_eq!(
             resp.get("model_source").and_then(JsonValue::as_str),
             Some("sentence-transformers/all-MiniLM-L6-v2")
         );
-        assert_eq!(resp.get("model_revision").and_then(JsonValue::as_str), Some("main"));
+        assert_eq!(
+            resp.get("model_revision").and_then(JsonValue::as_str),
+            Some("main")
+        );
         assert_eq!(resp.get("dimensions").and_then(JsonValue::as_u64), Some(6));
-        let embeddings = resp.get("embeddings").and_then(JsonValue::as_array).unwrap();
+        let embeddings = resp
+            .get("embeddings")
+            .and_then(JsonValue::as_array)
+            .unwrap();
         assert_eq!(embeddings.len(), 2);
         for row in embeddings {
             assert_eq!(row.as_array().unwrap().len(), 6);
@@ -2810,7 +2874,10 @@ mod tests {
         let _g = install_fake_backend();
         let server = make_server("grpc_missing");
         let err = grpc_local_embed(&server, "ghost").expect_err("should not succeed");
-        assert!(err.to_string().contains("'ghost' is not registered"), "got: {err}");
+        assert!(
+            err.to_string().contains("'ghost' is not registered"),
+            "got: {err}"
+        );
         assert!(matches!(err, crate::RedDBError::NotFound(_)));
     }
 
@@ -2821,7 +2888,10 @@ mod tests {
         register_local_model(&server, "mini", 4);
         let err = grpc_local_embed(&server, "mini").expect_err("should not succeed");
         let msg = err.to_string();
-        assert!(msg.contains("not installed") && msg.contains("pull"), "got: {msg}");
+        assert!(
+            msg.contains("not installed") && msg.contains("pull"),
+            "got: {msg}"
+        );
         assert!(matches!(err, crate::RedDBError::NotFound(_)));
     }
 
@@ -2844,7 +2914,10 @@ mod tests {
         let resp = register_local_model_with(&server, "mini", 4, r#", "api_key":"sk-leak""#);
         assert_eq!(resp.status, 400, "must reject api_key in body");
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("api_key") && body.contains("plaintext"), "unhelpful error: {body}");
+        assert!(
+            body.contains("api_key") && body.contains("plaintext"),
+            "unhelpful error: {body}"
+        );
     }
 
     #[test]
@@ -2859,11 +2932,26 @@ mod tests {
     #[test]
     fn registration_persists_credential_alias_not_secret() {
         let server = make_server("reg_with_alias");
-        let resp = register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
-        assert_eq!(resp.status, 201, "register failed: {}", String::from_utf8_lossy(&resp.body));
+        let resp =
+            register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
+        assert_eq!(
+            resp.status,
+            201,
+            "register failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
         let raw = read_model_entry_raw(&server, "mini");
-        assert!(raw.contains("\"credential_alias\":\"hf_prod\""), "alias not stored: {raw}");
-        for forbidden in ["api_key", "hf_token", "huggingface_token", "secret", "password"] {
+        assert!(
+            raw.contains("\"credential_alias\":\"hf_prod\""),
+            "alias not stored: {raw}"
+        );
+        for forbidden in [
+            "api_key",
+            "hf_token",
+            "huggingface_token",
+            "secret",
+            "password",
+        ] {
             assert!(
                 !raw.contains(&format!("\"{forbidden}\":")),
                 "plaintext credential leaked as '{forbidden}': {raw}"
@@ -2898,7 +2986,10 @@ mod tests {
                 .and_then(|m| m.get("pull_policy"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            assert_eq!(stored, expected, "policy '{input}' must normalise to '{expected}'");
+            assert_eq!(
+                stored, expected,
+                "policy '{input}' must normalise to '{expected}'"
+            );
         }
     }
 
@@ -2920,11 +3011,19 @@ mod tests {
         let resp = local_embed_x(&server, "mini");
         assert_eq!(resp.status, 404, "expected 404 missing-artifact");
         let err = response_error(&resp);
-        assert!(err.contains("pull_policy='never'") && err.contains("forbids"), "{err}");
-        assert!(err.contains("POST /ai/models/mini/pull"), "no remediation: {err}");
+        assert!(
+            err.contains("pull_policy='never'") && err.contains("forbids"),
+            "{err}"
+        );
+        assert!(
+            err.contains("POST /ai/models/mini/pull"),
+            "no remediation: {err}"
+        );
         let lower = err.to_ascii_lowercase();
         assert!(
-            !lower.contains("falling back") && !lower.contains("openai") && !lower.contains("huggingface"),
+            !lower.contains("falling back")
+                && !lower.contains("openai")
+                && !lower.contains("huggingface"),
             "silent remote fallback hinted in error: {err}"
         );
     }
@@ -2953,7 +3052,10 @@ mod tests {
         let resp = local_embed_x(&server, "mini");
         assert_eq!(resp.status, 404);
         let err = response_error(&resp);
-        assert!(err.contains("pull_policy='always'") && err.contains("refresh"), "{err}");
+        assert!(
+            err.contains("pull_policy='always'") && err.contains("refresh"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2965,7 +3067,11 @@ mod tests {
         std::env::set_var("REDDB_HUGGINGFACE_API_KEY", "hf_test_key");
         let resp = local_embed_x(&server, "mini");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
-        assert!((400..500).contains(&resp.status), "unexpected status: {}", resp.status);
+        assert!(
+            (400..500).contains(&resp.status),
+            "unexpected status: {}",
+            resp.status
+        );
         let err = response_error(&resp).to_ascii_lowercase();
         assert!(
             !err.contains("openai") && !err.contains("huggingface api"),
@@ -2980,14 +3086,18 @@ mod tests {
         let resp = server.handle_ai_model_pull("mini", br#"{"api_key":"sk-leak"}"#.to_vec());
         assert_eq!(resp.status, 400, "pull must reject plaintext api_key");
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("api_key") && body.contains("plaintext"), "unhelpful error: {body}");
+        assert!(
+            body.contains("api_key") && body.contains("plaintext"),
+            "unhelpful error: {body}"
+        );
     }
 
     #[test]
     fn pull_with_unset_credential_alias_errors_with_vault_remediation() {
         let _env = hf_env_lock();
         let server = make_server("pull_alias_unset");
-        let resp = register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
+        let resp =
+            register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
         assert_eq!(resp.status, 201);
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
@@ -3005,7 +3115,8 @@ mod tests {
     fn pull_resolves_credential_from_vault_via_alias() {
         let _env = hf_env_lock();
         let server = make_server("pull_alias_ok");
-        let resp = register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
+        let resp =
+            register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
         assert_eq!(resp.status, 201);
         std::env::set_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD", "hf_real_token");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");

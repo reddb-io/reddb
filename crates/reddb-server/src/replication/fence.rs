@@ -377,7 +377,10 @@ mod tests {
         );
         assert!(verdict.is_fenced() && f.current_term().unwrap() == 5);
         assert_eq!(f.admit_record(5).unwrap(), FenceVerdict::Admit { term: 5 });
-        assert_eq!(f.admit_record(8).unwrap(), FenceVerdict::Adopt { new_term: 8 });
+        assert_eq!(
+            f.admit_record(8).unwrap(),
+            FenceVerdict::Adopt { new_term: 8 }
+        );
         assert_eq!(f.current_term().unwrap(), 8);
         assert!(f.admit_record(5).unwrap().is_fenced());
 
@@ -392,15 +395,24 @@ mod tests {
             })
         );
         assert!(verdict.is_fenced());
-        assert_eq!(f.admit_handshake(7).unwrap(), FenceVerdict::Admit { term: 7 });
-        assert_eq!(f.admit_handshake(9).unwrap(), FenceVerdict::Adopt { new_term: 9 });
+        assert_eq!(
+            f.admit_handshake(7).unwrap(),
+            FenceVerdict::Admit { term: 7 }
+        );
+        assert_eq!(
+            f.admit_handshake(9).unwrap(),
+            FenceVerdict::Adopt { new_term: 9 }
+        );
         assert_eq!(f.current_term().unwrap(), 9);
     }
 
     #[test]
     fn returning_ex_primary_classify_purity_and_monotonic_adopt() {
         let f = fence(5);
-        assert_eq!(f.admit_handshake(6).unwrap(), FenceVerdict::Adopt { new_term: 6 });
+        assert_eq!(
+            f.admit_handshake(6).unwrap(),
+            FenceVerdict::Adopt { new_term: 6 }
+        );
         assert!(f.admit_handshake(5).unwrap().is_fenced());
         assert!(f.admit_record(5).unwrap().is_fenced());
         f.adopt(6).unwrap();
@@ -408,7 +420,10 @@ mod tests {
 
         // classify is pure and does not persist adoption.
         let f = fence(3);
-        assert_eq!(f.classify(FenceBoundary::Apply, 9).unwrap(), FenceVerdict::Adopt { new_term: 9 });
+        assert_eq!(
+            f.classify(FenceBoundary::Apply, 9).unwrap(),
+            FenceVerdict::Adopt { new_term: 9 }
+        );
         assert_eq!(f.current_term().unwrap(), 3);
 
         // adopt never moves backwards.
@@ -427,10 +442,15 @@ mod tests {
             crate::utils::now_unix_nanos()
         ));
         let _ = std::fs::remove_file(&path);
-        assert_eq!(FileTermStore::new(&path).load().unwrap(), crate::replication::DEFAULT_REPLICATION_TERM);
+        assert_eq!(
+            FileTermStore::new(&path).load().unwrap(),
+            crate::replication::DEFAULT_REPLICATION_TERM
+        );
 
         assert_eq!(
-            TermFence::new(FileTermStore::new(&path)).admit_handshake(6).unwrap(),
+            TermFence::new(FileTermStore::new(&path))
+                .admit_handshake(6)
+                .unwrap(),
             FenceVerdict::Adopt { new_term: 6 }
         );
         let reopened = TermFence::new(FileTermStore::new(&path));

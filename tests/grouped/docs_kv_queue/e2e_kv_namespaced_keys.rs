@@ -1,14 +1,14 @@
-use crate::support::{exec, in_memory_runtime as runtime, only_record, text};
 use crate::support;
+use crate::support::{exec, in_memory_runtime as runtime, only_record, text};
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
+use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 use reddb::server::RedDBServer;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-use crate::support::{checkpoint_and_reopen, PersistentDbPath};
 
 #[test]
 fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {

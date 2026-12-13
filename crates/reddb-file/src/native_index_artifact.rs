@@ -21,13 +21,9 @@
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NativeArtifactFrameError {
     #[error("invalid {artifact} artifact")]
-    TooShort {
-        artifact: &'static str,
-    },
+    TooShort { artifact: &'static str },
     #[error("invalid {artifact} artifact")]
-    InvalidMagic {
-        artifact: &'static str,
-    },
+    InvalidMagic { artifact: &'static str },
     #[error("truncated {artifact} artifact at offset {offset}: {reason}")]
     Truncated {
         artifact: &'static str,
@@ -35,14 +31,9 @@ pub enum NativeArtifactFrameError {
         reason: &'static str,
     },
     #[error("invalid utf-8 in native artifact at offset {offset}")]
-    InvalidUtf8 {
-        offset: usize,
-    },
+    InvalidUtf8 { offset: usize },
     #[error("document path/value artifact entry count mismatch: expected {expected}, saw {seen}")]
-    EntryCountMismatch {
-        expected: u64,
-        seen: u64,
-    },
+    EntryCountMismatch { expected: u64, seen: u64 },
 }
 
 fn push_string(buf: &mut Vec<u8>, value: &str) {
@@ -59,23 +50,47 @@ fn read_fixed<const N: usize>(
 ) -> Result<[u8; N], NativeArtifactFrameError> {
     let end = (*pos)
         .checked_add(N)
-        .ok_or(NativeArtifactFrameError::Truncated { artifact, offset: *pos, reason })?;
+        .ok_or(NativeArtifactFrameError::Truncated {
+            artifact,
+            offset: *pos,
+            reason,
+        })?;
     let slice = bytes
         .get(*pos..end)
-        .ok_or(NativeArtifactFrameError::Truncated { artifact, offset: *pos, reason })?;
+        .ok_or(NativeArtifactFrameError::Truncated {
+            artifact,
+            offset: *pos,
+            reason,
+        })?;
     *pos = end;
     Ok(slice.try_into().expect("checked length"))
 }
 
-fn read_string(bytes: &[u8], pos: &mut usize, artifact: &'static str) -> Result<String, NativeArtifactFrameError> {
+fn read_string(
+    bytes: &[u8],
+    pos: &mut usize,
+    artifact: &'static str,
+) -> Result<String, NativeArtifactFrameError> {
     let len = read_u32(bytes, pos, artifact, "string length")?;
-    let len = usize::try_from(len).map_err(|_| NativeArtifactFrameError::Truncated { artifact, offset: *pos, reason: "string length" })?;
+    let len = usize::try_from(len).map_err(|_| NativeArtifactFrameError::Truncated {
+        artifact,
+        offset: *pos,
+        reason: "string length",
+    })?;
     let end = (*pos)
         .checked_add(len)
-        .ok_or(NativeArtifactFrameError::Truncated { artifact, offset: *pos, reason: "string content" })?;
+        .ok_or(NativeArtifactFrameError::Truncated {
+            artifact,
+            offset: *pos,
+            reason: "string content",
+        })?;
     let slice = bytes
         .get(*pos..end)
-        .ok_or(NativeArtifactFrameError::Truncated { artifact, offset: *pos, reason: "string content" })?;
+        .ok_or(NativeArtifactFrameError::Truncated {
+            artifact,
+            offset: *pos,
+            reason: "string content",
+        })?;
     let value = std::str::from_utf8(slice)
         .map_err(|_| NativeArtifactFrameError::InvalidUtf8 { offset: *pos })?
         .to_string();
@@ -83,16 +98,37 @@ fn read_string(bytes: &[u8], pos: &mut usize, artifact: &'static str) -> Result<
     Ok(value)
 }
 
-fn read_u32(bytes: &[u8], pos: &mut usize, artifact: &'static str, reason: &'static str) -> Result<u32, NativeArtifactFrameError> {
-    Ok(u32::from_le_bytes(read_fixed(bytes, pos, artifact, reason)?))
+fn read_u32(
+    bytes: &[u8],
+    pos: &mut usize,
+    artifact: &'static str,
+    reason: &'static str,
+) -> Result<u32, NativeArtifactFrameError> {
+    Ok(u32::from_le_bytes(read_fixed(
+        bytes, pos, artifact, reason,
+    )?))
 }
 
-fn read_u64(bytes: &[u8], pos: &mut usize, artifact: &'static str, reason: &'static str) -> Result<u64, NativeArtifactFrameError> {
-    Ok(u64::from_le_bytes(read_fixed(bytes, pos, artifact, reason)?))
+fn read_u64(
+    bytes: &[u8],
+    pos: &mut usize,
+    artifact: &'static str,
+    reason: &'static str,
+) -> Result<u64, NativeArtifactFrameError> {
+    Ok(u64::from_le_bytes(read_fixed(
+        bytes, pos, artifact, reason,
+    )?))
 }
 
-fn read_f32(bytes: &[u8], pos: &mut usize, artifact: &'static str, reason: &'static str) -> Result<f32, NativeArtifactFrameError> {
-    Ok(f32::from_le_bytes(read_fixed(bytes, pos, artifact, reason)?))
+fn read_f32(
+    bytes: &[u8],
+    pos: &mut usize,
+    artifact: &'static str,
+    reason: &'static str,
+) -> Result<f32, NativeArtifactFrameError> {
+    Ok(f32::from_le_bytes(read_fixed(
+        bytes, pos, artifact, reason,
+    )?))
 }
 
 // ============================================================================
@@ -345,8 +381,20 @@ mod tests {
     fn rdga_round_trips_and_pins_layout() {
         let frame = NativeGraphAdjacencyFrame {
             edges: vec![
-                NativeGraphEdge { edge_id: 42, from_node: "a".into(), to_node: "b".into(), label: "knows".into(), weight: 1.5 },
-                NativeGraphEdge { edge_id: 7, from_node: "b".into(), to_node: "c".into(), label: "likes".into(), weight: -0.25 },
+                NativeGraphEdge {
+                    edge_id: 42,
+                    from_node: "a".into(),
+                    to_node: "b".into(),
+                    label: "knows".into(),
+                    weight: 1.5,
+                },
+                NativeGraphEdge {
+                    edge_id: 7,
+                    from_node: "b".into(),
+                    to_node: "c".into(),
+                    label: "likes".into(),
+                    weight: -0.25,
+                },
             ],
         };
         let encoded = encode_native_graph_adjacency_frame(&frame);
@@ -367,13 +415,22 @@ mod tests {
                 NativeFulltextTerm {
                     term: "alpha".into(),
                     postings: vec![
-                        NativeFulltextPosting { entity_id: 100, term_count: 2 },
-                        NativeFulltextPosting { entity_id: 101, term_count: 1 },
+                        NativeFulltextPosting {
+                            entity_id: 100,
+                            term_count: 2,
+                        },
+                        NativeFulltextPosting {
+                            entity_id: 101,
+                            term_count: 1,
+                        },
                     ],
                 },
                 NativeFulltextTerm {
                     term: "beta".into(),
-                    postings: vec![NativeFulltextPosting { entity_id: 100, term_count: 5 }],
+                    postings: vec![NativeFulltextPosting {
+                        entity_id: 100,
+                        term_count: 5,
+                    }],
                 },
             ],
         };
@@ -392,13 +449,22 @@ mod tests {
                 NativeDocPathValue {
                     entity_id: 9,
                     entries: vec![
-                        NativeDocPathValueEntry { path: "a.b".into(), value: "1".into() },
-                        NativeDocPathValueEntry { path: "a.c".into(), value: "2".into() },
+                        NativeDocPathValueEntry {
+                            path: "a.b".into(),
+                            value: "1".into(),
+                        },
+                        NativeDocPathValueEntry {
+                            path: "a.c".into(),
+                            value: "2".into(),
+                        },
                     ],
                 },
                 NativeDocPathValue {
                     entity_id: 10,
-                    entries: vec![NativeDocPathValueEntry { path: "x".into(), value: "y".into() }],
+                    entries: vec![NativeDocPathValueEntry {
+                        path: "x".into(),
+                        value: "y".into(),
+                    }],
                 },
             ],
         };
@@ -413,26 +479,44 @@ mod tests {
     fn rddp_entity_id_is_fixed_u64() {
         let frame = NativeDocPathValueFrame {
             collection: String::new(),
-            docs: vec![NativeDocPathValue { entity_id: 0xDEAD_BEEF_CAFE_F00D, entries: vec![] }],
+            docs: vec![NativeDocPathValue {
+                entity_id: 0xDEAD_BEEF_CAFE_F00D,
+                entries: vec![],
+            }],
         };
         let encoded = encode_native_doc_pathvalue_frame(&frame);
         // 4 magic + 4 collection-len(0) + 4 doc_count + 4 total_entries = 16
         assert_eq!(&encoded[16..24], &0xDEAD_BEEF_CAFE_F00Du64.to_le_bytes());
-        assert_eq!(decode_native_doc_pathvalue_frame(&encoded).unwrap().docs[0].entity_id, 0xDEAD_BEEF_CAFE_F00D);
+        assert_eq!(
+            decode_native_doc_pathvalue_frame(&encoded).unwrap().docs[0].entity_id,
+            0xDEAD_BEEF_CAFE_F00D
+        );
     }
 
     #[test]
     fn native_artifacts_reject_bad_magic() {
-        assert!(matches!(decode_native_graph_adjacency_frame(&[0u8; 8]), Err(NativeArtifactFrameError::InvalidMagic { .. })));
-        assert!(matches!(decode_native_fulltext_frame(&[0u8; 12]), Err(NativeArtifactFrameError::InvalidMagic { .. })));
-        assert!(matches!(decode_native_doc_pathvalue_frame(&[0u8; 12]), Err(NativeArtifactFrameError::InvalidMagic { .. })));
+        assert!(matches!(
+            decode_native_graph_adjacency_frame(&[0u8; 8]),
+            Err(NativeArtifactFrameError::InvalidMagic { .. })
+        ));
+        assert!(matches!(
+            decode_native_fulltext_frame(&[0u8; 12]),
+            Err(NativeArtifactFrameError::InvalidMagic { .. })
+        ));
+        assert!(matches!(
+            decode_native_doc_pathvalue_frame(&[0u8; 12]),
+            Err(NativeArtifactFrameError::InvalidMagic { .. })
+        ));
     }
 
     #[test]
     fn native_artifacts_do_not_preallocate_untrusted_counts() {
         let mut encoded = NATIVE_GRAPH_ADJACENCY_MAGIC.to_vec();
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(decode_native_graph_adjacency_frame(&encoded), Err(NativeArtifactFrameError::Truncated { .. })));
+        assert!(matches!(
+            decode_native_graph_adjacency_frame(&encoded),
+            Err(NativeArtifactFrameError::Truncated { .. })
+        ));
     }
 
     #[test]
@@ -441,12 +525,18 @@ mod tests {
             collection: "c".into(),
             docs: vec![NativeDocPathValue {
                 entity_id: 1,
-                entries: vec![NativeDocPathValueEntry { path: "p".into(), value: "v".into() }],
+                entries: vec![NativeDocPathValueEntry {
+                    path: "p".into(),
+                    value: "v".into(),
+                }],
             }],
         };
         let mut encoded = encode_native_doc_pathvalue_frame(&frame);
         let total_off = 4 + 4 + frame.collection.len() + 4;
         encoded[total_off..total_off + 4].copy_from_slice(&9u32.to_le_bytes());
-        assert!(matches!(decode_native_doc_pathvalue_frame(&encoded), Err(NativeArtifactFrameError::EntryCountMismatch { .. })));
+        assert!(matches!(
+            decode_native_doc_pathvalue_frame(&encoded),
+            Err(NativeArtifactFrameError::EntryCountMismatch { .. })
+        ));
     }
 }

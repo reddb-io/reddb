@@ -6,8 +6,8 @@
 //! and the audit log (`operator/queue_dlq_promoted`) reflect the
 //! promotion.
 
-use crate::support::exec;
 use crate::support;
+use crate::support::exec;
 
 use std::time::Duration;
 

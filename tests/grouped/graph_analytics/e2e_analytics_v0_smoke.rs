@@ -31,8 +31,8 @@
 
 use crate::support::{exec, text_ref as text};
 
-use reddb_types::Value;
 use crate::support::{checkpoint_and_reopen, PersistentDbPath};
+use reddb_types::Value;
 
 fn float(row: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 {
     match row.get(field) {

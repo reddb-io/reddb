@@ -365,7 +365,10 @@ fn commit_fields(
     pending.sort_unstable();
     let mut fields = HashMap::from([
         ("branch_lineage".into(), branches::encode_epochs(view)),
-        ("writer_epoch".into(), Value::UnsignedInteger(view.writer_epoch)),
+        (
+            "writer_epoch".into(),
+            Value::UnsignedInteger(view.writer_epoch),
+        ),
         ("id".into(), Value::text(commit.hash.as_str())),
         ("root_xid".into(), Value::UnsignedInteger(commit.root_xid)),
         (
@@ -374,15 +377,36 @@ fn commit_fields(
         ),
         (
             "parents".into(),
-            Value::Array(commit.parents.iter().map(|p| Value::text(p.as_str())).collect()),
+            Value::Array(
+                commit
+                    .parents
+                    .iter()
+                    .map(|p| Value::text(p.as_str()))
+                    .collect(),
+            ),
         ),
         ("height".into(), Value::UnsignedInteger(commit.height)),
-        ("author_name".into(), Value::text(commit.author.name.as_str())),
-        ("author_email".into(), Value::text(commit.author.email.as_str())),
-        ("committer_name".into(), Value::text(commit.committer.name.as_str())),
-        ("committer_email".into(), Value::text(commit.committer.email.as_str())),
+        (
+            "author_name".into(),
+            Value::text(commit.author.name.as_str()),
+        ),
+        (
+            "author_email".into(),
+            Value::text(commit.author.email.as_str()),
+        ),
+        (
+            "committer_name".into(),
+            Value::text(commit.committer.name.as_str()),
+        ),
+        (
+            "committer_email".into(),
+            Value::text(commit.committer.email.as_str()),
+        ),
         ("message".into(), Value::text(commit.message.as_str())),
-        ("timestamp_ms".into(), Value::TimestampMs(commit.timestamp_ms)),
+        (
+            "timestamp_ms".into(),
+            Value::TimestampMs(commit.timestamp_ms),
+        ),
     ]);
     if let Some(sig) = &commit.signature {
         fields.insert("signature".into(), Value::text(sig.as_str()));
@@ -1827,7 +1851,10 @@ fn stage_merge_conflicts(
     for conflict in conflicts {
         let fields = HashMap::from([
             ("id".into(), Value::text(conflict.id.as_str())),
-            ("collection".into(), Value::text(conflict.collection.as_str())),
+            (
+                "collection".into(),
+                Value::text(conflict.collection.as_str()),
+            ),
             ("entity_id".into(), Value::text(conflict.entity_id.as_str())),
             (
                 "merge_state_id".into(),

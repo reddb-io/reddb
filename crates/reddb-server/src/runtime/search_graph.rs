@@ -629,38 +629,85 @@ mod tests {
         rt.memory_budget().resolved_bytes - rt.memory_accounting().total_used_bytes()
     }
 
-    fn reserve<'a>(rt: &'a RedDBRuntime, bytes: u64, label: &str) -> crate::runtime::memory_admission::MemoryReservation<'a> {
-        rt.admit_non_evictable_growth(MemoryPool::IndexMemory, label, bytes).expect(label)
+    fn reserve<'a>(
+        rt: &'a RedDBRuntime,
+        bytes: u64,
+        label: &str,
+    ) -> crate::runtime::memory_admission::MemoryReservation<'a> {
+        rt.admit_non_evictable_growth(MemoryPool::IndexMemory, label, bytes)
+            .expect(label)
     }
 
     fn seal_links(store: &crate::storage::unified::UnifiedStore, sealed: bool) {
         if sealed {
-            store.get_collection("links").expect("collection").force_seal().expect("seal");
+            store
+                .get_collection("links")
+                .expect("collection")
+                .force_seal()
+                .expect("seal");
         }
     }
 
-    fn single_scored(seed: UnifiedEntity) -> HashMap<u64, (UnifiedEntity, f32, DiscoveryMethod, String)> {
-        HashMap::from([(seed.id.raw(), (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()))])
+    fn single_scored(
+        seed: UnifiedEntity,
+    ) -> HashMap<u64, (UnifiedEntity, f32, DiscoveryMethod, String)> {
+        HashMap::from([(
+            seed.id.raw(),
+            (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
+        )])
     }
 
     fn node(id: EntityId, label: &str, props: HashMap<String, Value>) -> UnifiedEntity {
         UnifiedEntity::graph_node(id, label, "Node", props)
     }
 
-    fn edge(id: EntityId, label: &str, from: impl Into<String>, to: impl Into<String>, props: HashMap<String, Value>) -> UnifiedEntity {
+    fn edge(
+        id: EntityId,
+        label: &str,
+        from: impl Into<String>,
+        to: impl Into<String>,
+        props: HashMap<String, Value>,
+    ) -> UnifiedEntity {
         UnifiedEntity::graph_edge(id, label, from, to, 1.0, props)
     }
 
-    fn memory_fixture(degree: usize, payload_bytes: usize, sealed: bool) -> (RedDBRuntime, UnifiedEntity) {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024)).expect("runtime");
+    fn memory_fixture(
+        degree: usize,
+        payload_bytes: usize,
+        sealed: bool,
+    ) -> (RedDBRuntime, UnifiedEntity) {
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
+        )
+        .expect("runtime");
         let store = rt.db().store();
         store.get_or_create_collection("links");
         let seed = node(store.next_entity_id(), "seed", HashMap::new());
         store.insert("links", seed.clone()).expect("seed");
         for _ in 0..degree {
             let id = store.next_entity_id();
-            store.insert("links", node(id, "neighbor", HashMap::from([("body".into(), Value::text("x".repeat(payload_bytes)))]))).expect("node");
-            store.insert("links", edge(store.next_entity_id(), "step", seed.id.raw().to_string(), id.raw().to_string(), HashMap::new())).expect("edge");
+            store
+                .insert(
+                    "links",
+                    node(
+                        id,
+                        "neighbor",
+                        HashMap::from([("body".into(), Value::text("x".repeat(payload_bytes)))]),
+                    ),
+                )
+                .expect("node");
+            store
+                .insert(
+                    "links",
+                    edge(
+                        store.next_entity_id(),
+                        "step",
+                        seed.id.raw().to_string(),
+                        id.raw().to_string(),
+                        HashMap::new(),
+                    ),
+                )
+                .expect("edge");
         }
         seal_links(&store, sealed);
         (rt, seed)
@@ -674,16 +721,40 @@ mod tests {
                 let hr = headroom(&rt);
                 let held = reserve(&rt, hr - allowance, "competing writer");
                 let mut scored = single_scored(seed.clone());
-                let err = rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect_err("graph must fit");
+                let err = rt
+                    .search_context_expand_graph(
+                        &mut scored,
+                        None,
+                        1,
+                        1,
+                        0.0,
+                        &mut GraphMemory::new(&rt),
+                        &mut HashMap::new(),
+                    )
+                    .expect_err("graph must fit");
                 assert!(err.to_string().contains("over budget"), "{err}");
                 assert_eq!(scored.len(), 1);
                 let reclaimed = reserve(&rt, allowance, "failed query released all credits");
                 drop((reclaimed, held));
                 let mut mem = GraphMemory::new(&rt);
                 let mut scored = single_scored(seed);
-                assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("retry"), 1);
+                assert_eq!(
+                    rt.search_context_expand_graph(
+                        &mut scored,
+                        None,
+                        1,
+                        1,
+                        0.0,
+                        &mut mem,
+                        &mut HashMap::new()
+                    )
+                    .expect("retry"),
+                    1
+                );
                 assert_eq!(scored.len(), 2);
-                assert!(rt.admit_non_evictable_growth(MemoryPool::IndexMemory, "results still owned", hr).is_err());
+                assert!(rt
+                    .admit_non_evictable_growth(MemoryPool::IndexMemory, "results still owned", hr)
+                    .is_err());
                 drop((scored, mem));
                 let _returned = reserve(&rt, hr, "finished query");
             }
@@ -696,16 +767,40 @@ mod tests {
             let (rt, seed) = memory_fixture(0, 0, false);
             let store = rt.db().store();
             let neighbor_id = store.next_entity_id();
-            store.insert("links", node(neighbor_id, "neighbor", HashMap::new())).expect("neighbor");
+            store
+                .insert("links", node(neighbor_id, "neighbor", HashMap::new()))
+                .expect("neighbor");
             let payload = Value::text("x".repeat(4096));
-            let edges = (0..2048).map(|_| edge(store.next_entity_id(), "step", seed.id.raw().to_string(), neighbor_id.raw().to_string(), HashMap::from([("body".into(), payload.clone())]))).collect();
+            let edges = (0..2048)
+                .map(|_| {
+                    edge(
+                        store.next_entity_id(),
+                        "step",
+                        seed.id.raw().to_string(),
+                        neighbor_id.raw().to_string(),
+                        HashMap::from([("body".into(), payload.clone())]),
+                    )
+                })
+                .collect();
             store.bulk_insert("links", edges).expect("parallel edges");
             seal_links(&store, sealed);
             let hr = headroom(&rt);
             let held = reserve(&rt, hr - 4 * 1024 * 1024, "competing query");
             let mut scored = single_scored(seed);
             let mut mem = GraphMemory::new(&rt);
-            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("reuse"), 1);
+            assert_eq!(
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    1,
+                    1,
+                    0.0,
+                    &mut mem,
+                    &mut HashMap::new()
+                )
+                .expect("reuse"),
+                1
+            );
             assert_eq!(scored.len(), 2);
             assert!(scored.contains_key(&neighbor_id.raw()));
             drop((scored, mem, held));
@@ -718,32 +813,70 @@ mod tests {
         for mode in ["hidden", "denied", "visible"] {
             let (rt, _) = memory_fixture(0, 0, false);
             let store = rt.db().store();
-            for c in ["earlier_edges", "later_edges", "nodes"] { store.get_or_create_collection(c); }
-            for id in [100, 200, 300] { store.insert("nodes", node(EntityId::new(id), "node", HashMap::new())).expect("node"); }
+            for c in ["earlier_edges", "later_edges", "nodes"] {
+                store.get_or_create_collection(c);
+            }
+            for id in [100, 200, 300] {
+                store
+                    .insert("nodes", node(EntityId::new(id), "node", HashMap::new()))
+                    .expect("node");
+            }
             for id in 1..=255 {
                 let mut e = edge(EntityId::new(id), "hidden", "100", "200", HashMap::new());
                 e.xmax = 1;
                 store.insert("earlier_edges", e).expect("hidden prefix");
             }
-            let mut first = edge(EntityId::new(1000), "earlier_edges", "100", "200", HashMap::new());
-            if mode == "hidden" { first.xmax = 1; }
+            let mut first = edge(
+                EntityId::new(1000),
+                "earlier_edges",
+                "100",
+                "200",
+                HashMap::new(),
+            );
+            if mode == "hidden" {
+                first.xmax = 1;
+            }
             store.insert("earlier_edges", first).expect("first");
-            store.insert("later_edges", edge(EntityId::new(1000), "later_edges", "100", "300", HashMap::new())).expect("later");
+            store
+                .insert(
+                    "later_edges",
+                    edge(
+                        EntityId::new(1000),
+                        "later_edges",
+                        "100",
+                        "300",
+                        HashMap::new(),
+                    ),
+                )
+                .expect("later");
             if mode == "denied" {
-                for q in ["CREATE POLICY edges ON EDGES OF earlier_edges USING (false)", "ALTER TABLE earlier_edges ENABLE ROW LEVEL SECURITY"] {
+                for q in [
+                    "CREATE POLICY edges ON EDGES OF earlier_edges USING (false)",
+                    "ALTER TABLE earlier_edges ENABLE ROW LEVEL SECURITY",
+                ] {
                     rt.execute_query(q).expect("policy");
                 }
             }
             let mut mem = GraphMemory::new(&rt);
             let (mut hydrated, mut policies) = (HashMap::new(), HashMap::new());
             let mut graph = SearchGraphRead {
-                runtime: &rt, store: store.as_ref(), snapshot: None,
+                runtime: &rt,
+                store: store.as_ref(),
+                snapshot: None,
                 collections: vec!["earlier_edges".into(), "later_edges".into(), "nodes".into()],
-                nodes: HashMap::new(), endpoints: HashMap::new(), adjacency: HashMap::new(),
+                nodes: HashMap::new(),
+                endpoints: HashMap::new(),
+                adjacency: HashMap::new(),
             };
-            let neighbors = graph.neighbors("100", 1, &mut hydrated, &mut mem, &mut policies).expect("ordered read");
+            let neighbors = graph
+                .neighbors("100", 1, &mut hydrated, &mut mem, &mut policies)
+                .expect("ordered read");
             let actual: Vec<_> = neighbors.iter().map(|n| n.logical_id.as_str()).collect();
-            let expected = match mode { "hidden" => vec!["300"], "denied" => vec![], _ => vec!["200"] };
+            let expected = match mode {
+                "hidden" => vec!["300"],
+                "denied" => vec![],
+                _ => vec!["200"],
+            };
             assert_eq!(actual, expected, "first copy is {mode}");
         }
     }
@@ -759,14 +892,36 @@ mod tests {
             alias.set_logical_id(EntityId::new(100));
             alias.xmax = 1;
             store.insert("links", alias).expect("alias");
-            for id in [200, 300] { store.insert("links", node(EntityId::new(id), "neighbor", HashMap::new())).expect("dest"); }
+            for id in [200, 300] {
+                store
+                    .insert("links", node(EntityId::new(id), "neighbor", HashMap::new()))
+                    .expect("dest");
+            }
             for (id, to) in [(2000, "101"), (2001, "200"), (2002, "200"), (2003, "300")] {
-                store.insert("links", edge(EntityId::new(id), "step", "100", to, HashMap::new())).expect("edge");
+                store
+                    .insert(
+                        "links",
+                        edge(EntityId::new(id), "step", "100", to, HashMap::new()),
+                    )
+                    .expect("edge");
             }
             seal_links(&store, sealed);
-            for (max_edges, expected) in [(2, vec![100, 200]), (3, vec![100, 200]), (4, vec![100, 200, 300])] {
+            for (max_edges, expected) in [
+                (2, vec![100, 200]),
+                (3, vec![100, 200]),
+                (4, vec![100, 200, 300]),
+            ] {
                 let mut scored = single_scored(seed.clone());
-                rt.search_context_expand_graph(&mut scored, None, 1, max_edges, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("expand");
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    1,
+                    max_edges,
+                    0.0,
+                    &mut GraphMemory::new(&rt),
+                    &mut HashMap::new(),
+                )
+                .expect("expand");
                 let mut actual: Vec<_> = scored.keys().copied().collect();
                 actual.sort_unstable();
                 assert_eq!(actual, expected, "allowance {max_edges}, sealed {sealed}");
@@ -781,15 +936,36 @@ mod tests {
             let store = rt.db().store();
             let seed = node(EntityId::new(100), "source", HashMap::new());
             store.insert("links", seed.clone()).expect("source");
-            store.insert("links", node(EntityId::new(200), "destination", HashMap::new())).expect("dest");
-            let edges = (1000..33768).map(|id| edge(EntityId::new(id), "step", "100", "200", HashMap::new())).collect();
-            store.bulk_insert("links", edges).expect("32768 parallel edges");
+            store
+                .insert(
+                    "links",
+                    node(EntityId::new(200), "destination", HashMap::new()),
+                )
+                .expect("dest");
+            let edges = (1000..33768)
+                .map(|id| edge(EntityId::new(id), "step", "100", "200", HashMap::new()))
+                .collect();
+            store
+                .bulk_insert("links", edges)
+                .expect("32768 parallel edges");
             seal_links(&store, sealed);
             let hr = headroom(&rt);
             let held = reserve(&rt, hr - 512 * 1024, "competing query");
             let mut scored = single_scored(seed);
             let mut mem = GraphMemory::new(&rt);
-            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("dedup"), 1);
+            assert_eq!(
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    1,
+                    1,
+                    0.0,
+                    &mut mem,
+                    &mut HashMap::new()
+                )
+                .expect("dedup"),
+                1
+            );
             assert_eq!(scored.len(), 2);
             assert!(scored.contains_key(&200));
             drop((scored, mem, held));
@@ -805,16 +981,47 @@ mod tests {
             let seed = node(EntityId::new(100), "seed", HashMap::new());
             store.insert("links", seed.clone()).expect("source");
             for (id, payload) in [(9, 2 * 1024 * 1024), (10, 0)] {
-                store.insert("links", node(EntityId::new(id), "neighbor", HashMap::from([("body".into(), Value::text("x".repeat(payload)))]))).expect("node");
+                store
+                    .insert(
+                        "links",
+                        node(
+                            EntityId::new(id),
+                            "neighbor",
+                            HashMap::from([("body".into(), Value::text("x".repeat(payload)))]),
+                        ),
+                    )
+                    .expect("node");
             }
-            let edges = (0..8192).map(|i| edge(EntityId::new(1000 + i), "step", seed.id.raw().to_string(), if i == 8191 { "10" } else { "9" }, HashMap::new())).collect();
+            let edges = (0..8192)
+                .map(|i| {
+                    edge(
+                        EntityId::new(1000 + i),
+                        "step",
+                        seed.id.raw().to_string(),
+                        if i == 8191 { "10" } else { "9" },
+                        HashMap::new(),
+                    )
+                })
+                .collect();
             store.bulk_insert("links", edges).expect("parallel edges");
             seal_links(&store, sealed);
             let hr = headroom(&rt);
             let held = reserve(&rt, hr - 1024 * 1024, "competing query");
             let mut scored = single_scored(seed);
             let mut mem = GraphMemory::new(&rt);
-            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("select"), 1);
+            assert_eq!(
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    1,
+                    1,
+                    0.0,
+                    &mut mem,
+                    &mut HashMap::new()
+                )
+                .expect("select"),
+                1
+            );
             assert_eq!(scored.len(), 2);
             assert!(scored.contains_key(&10) && !scored.contains_key(&9));
             drop((scored, mem, held));
@@ -832,11 +1039,31 @@ mod tests {
                 store.insert("links", seed.clone()).expect("source");
                 for i in 0..degree {
                     let id = 10000 + degree - 1 - i;
-                    store.insert("links", node(EntityId::new(id), "neighbor", HashMap::from([
-                        ("body".into(), Value::text("x".repeat(payload))),
-                        ("allowed".into(), Value::Boolean(id % 3 != 0)),
-                    ]))).expect("node");
-                    store.insert("links", edge(EntityId::new(20000 + i), "step", seed.id.raw().to_string(), id.to_string(), HashMap::new())).expect("edge");
+                    store
+                        .insert(
+                            "links",
+                            node(
+                                EntityId::new(id),
+                                "neighbor",
+                                HashMap::from([
+                                    ("body".into(), Value::text("x".repeat(payload))),
+                                    ("allowed".into(), Value::Boolean(id % 3 != 0)),
+                                ]),
+                            ),
+                        )
+                        .expect("node");
+                    store
+                        .insert(
+                            "links",
+                            edge(
+                                EntityId::new(20000 + i),
+                                "step",
+                                seed.id.raw().to_string(),
+                                id.to_string(),
+                                HashMap::new(),
+                            ),
+                        )
+                        .expect("edge");
                 }
                 for q in [
                     "CREATE POLICY nodes ON NODES OF links USING (label = 'seed' OR properties.allowed = true)",
@@ -848,7 +1075,19 @@ mod tests {
                 let held = reserve(&rt, hr - 512 * 1024, "competing query");
                 let mut scored = single_scored(seed);
                 let mut mem = GraphMemory::new(&rt);
-                assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("evict"), 1);
+                assert_eq!(
+                    rt.search_context_expand_graph(
+                        &mut scored,
+                        None,
+                        1,
+                        1,
+                        0.0,
+                        &mut mem,
+                        &mut HashMap::new()
+                    )
+                    .expect("evict"),
+                    1
+                );
                 assert_eq!(scored.len(), 2);
                 assert!(scored.contains_key(&10000));
                 drop((scored, mem, held));
@@ -861,10 +1100,20 @@ mod tests {
     fn graph_candidate_policy_change_cannot_return_a_truncated_success() {
         let (rt, _) = memory_fixture(0, 0, false);
         let store = rt.db().store();
-        store.insert("links", node(EntityId::new(11), "destination", HashMap::new())).expect("dest");
+        store
+            .insert(
+                "links",
+                node(EntityId::new(11), "destination", HashMap::new()),
+            )
+            .expect("dest");
         let graph = SearchGraphRead {
-            runtime: &rt, store: store.as_ref(), snapshot: None, collections: vec!["links".into()],
-            nodes: HashMap::new(), endpoints: HashMap::new(), adjacency: HashMap::new(),
+            runtime: &rt,
+            store: store.as_ref(),
+            snapshot: None,
+            collections: vec!["links".into()],
+            nodes: HashMap::new(),
+            endpoints: HashMap::new(),
+            adjacency: HashMap::new(),
         };
         let mut mem = GraphMemory::new(&rt);
         let mut sel = SearchGraphSelection::new(1, &mem);
@@ -872,14 +1121,33 @@ mod tests {
         let mut cm = mem.scratch();
         cm.entry::<()>(45).expect("strings");
         let (mut hydrated, mut policies) = (HashMap::new(), HashMap::new());
-        sel.consider(&graph, SearchGraphCandidate {
-            neighbor: SearchGraphNeighbor { logical_id: "11".into(), edge_id: 1000, collection: "links".into(), physical_id: EntityId::new(11) },
-            _memory: cm,
-        }, EntityId::new(1000), &mut hydrated, &mut mem, &mut policies).expect("unrestricted");
-        for q in ["CREATE POLICY nodes ON NODES OF links USING (false)", "ALTER TABLE links ENABLE ROW LEVEL SECURITY"] {
+        sel.consider(
+            &graph,
+            SearchGraphCandidate {
+                neighbor: SearchGraphNeighbor {
+                    logical_id: "11".into(),
+                    edge_id: 1000,
+                    collection: "links".into(),
+                    physical_id: EntityId::new(11),
+                },
+                _memory: cm,
+            },
+            EntityId::new(1000),
+            &mut hydrated,
+            &mut mem,
+            &mut policies,
+        )
+        .expect("unrestricted");
+        for q in [
+            "CREATE POLICY nodes ON NODES OF links USING (false)",
+            "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
+        ] {
             rt.execute_query(q).expect("policy");
         }
-        let err = sel.finish(&graph, &mut hydrated, &mut mem, &mut policies).err().expect("invalidated prefix");
+        let err = sel
+            .finish(&graph, &mut hydrated, &mut mem, &mut policies)
+            .err()
+            .expect("invalidated prefix");
         assert!(err.to_string().contains("graph candidate changed"));
         assert!(hydrated.is_empty());
     }
@@ -891,27 +1159,77 @@ mod tests {
             let store = rt.db().store();
             let mut seeds = HashMap::new();
             for (id, allowed) in [(2, true), (10, false), (11, true), (100, true), (200, true)] {
-                let entity = node(EntityId::new(id), "node", HashMap::from([("allowed".into(), Value::Boolean(allowed))]));
+                let entity = node(
+                    EntityId::new(id),
+                    "node",
+                    HashMap::from([("allowed".into(), Value::Boolean(allowed))]),
+                );
                 store.insert("links", entity.clone()).expect("node");
-                if id >= 100 { seeds.insert(id, (entity, 1.0, DiscoveryMethod::GlobalScan, "links".into())); }
+                if id >= 100 {
+                    seeds.insert(
+                        id,
+                        (entity, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
+                    );
+                }
             }
-            for (i, (from, to)) in [(100, 2), (100, 11), (100, 10), (100, 11), (100, 100), (200, 100)].into_iter().enumerate() {
-                store.insert("links", edge(EntityId::new(1000 + i as u64), "step", from.to_string(), to.to_string(), HashMap::new())).expect("edge");
+            for (i, (from, to)) in [
+                (100, 2),
+                (100, 11),
+                (100, 10),
+                (100, 11),
+                (100, 100),
+                (200, 100),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                store
+                    .insert(
+                        "links",
+                        edge(
+                            EntityId::new(1000 + i as u64),
+                            "step",
+                            from.to_string(),
+                            to.to_string(),
+                            HashMap::new(),
+                        ),
+                    )
+                    .expect("edge");
             }
             for q in [
                 "CREATE POLICY nodes ON NODES OF links USING (properties.allowed = true)",
                 "CREATE POLICY edges ON EDGES OF links USING (true)",
                 "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
-            ] { rt.execute_query(q).expect("policy"); }
+            ] {
+                rt.execute_query(q).expect("policy");
+            }
             seal_links(&store, sealed);
-            for (max_edges, expected) in [(1, vec![100, 200]), (2, vec![11, 100, 200]), (3, vec![11, 100, 200]), (4, vec![2, 11, 100, 200])] {
+            for (max_edges, expected) in [
+                (1, vec![100, 200]),
+                (2, vec![11, 100, 200]),
+                (3, vec![11, 100, 200]),
+                (4, vec![2, 11, 100, 200]),
+            ] {
                 let mut scored = seeds.clone();
-                rt.search_context_expand_graph(&mut scored, None, 2, max_edges, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("expand");
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    2,
+                    max_edges,
+                    0.0,
+                    &mut GraphMemory::new(&rt),
+                    &mut HashMap::new(),
+                )
+                .expect("expand");
                 let mut actual: Vec<_> = scored.keys().copied().collect();
                 actual.sort_unstable();
                 assert_eq!(actual, expected, "allowance {max_edges}, sealed {sealed}");
-                for id in [100, 200] { assert!(matches!(scored[&id].2, DiscoveryMethod::GlobalScan)); }
-                if max_edges >= 2 { assert_eq!(scored[&11].1, 0.7); }
+                for id in [100, 200] {
+                    assert!(matches!(scored[&id].2, DiscoveryMethod::GlobalScan));
+                }
+                if max_edges >= 2 {
+                    assert_eq!(scored[&11].1, 0.7);
+                }
             }
         }
     }
@@ -927,16 +1245,41 @@ mod tests {
                 let neighbor = node(store.next_entity_id(), "destination", HashMap::new());
                 store.insert("links", seed.clone()).expect("source");
                 store.insert("links", neighbor.clone()).expect("dest");
-                let edges = (0..2048).map(|_| edge(store.next_entity_id(), "step", seed.id.raw().to_string(), neighbor.id.raw().to_string(), HashMap::new())).collect();
+                let edges = (0..2048)
+                    .map(|_| {
+                        edge(
+                            store.next_entity_id(),
+                            "step",
+                            seed.id.raw().to_string(),
+                            neighbor.id.raw().to_string(),
+                            HashMap::new(),
+                        )
+                    })
+                    .collect();
                 store.bulk_insert("links", edges).expect("edges");
                 expected.push(neighbor.id.raw());
-                scored.insert(seed.id.raw(), (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()));
+                scored.insert(
+                    seed.id.raw(),
+                    (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
+                );
             }
             seal_links(&store, sealed);
             let hr = headroom(&rt);
             let held = reserve(&rt, hr - 2 * 1024 * 1024, "competing query");
             let mut mem = GraphMemory::new(&rt);
-            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut mem, &mut HashMap::new()).expect("reuse"), 8);
+            assert_eq!(
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    1,
+                    1,
+                    0.0,
+                    &mut mem,
+                    &mut HashMap::new()
+                )
+                .expect("reuse"),
+                8
+            );
             assert_eq!(scored.len(), 16);
             assert!(expected.iter().all(|id| scored.contains_key(id)));
             drop((scored, mem, held));
@@ -950,7 +1293,19 @@ mod tests {
             let (rt, seed) = memory_fixture(1, 0, false);
             let held = reserve(&rt, headroom(&rt) - allowance, "other query");
             let mut scored = single_scored(seed);
-            assert_eq!(rt.search_context_expand_graph(&mut scored, None, 1, 1, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("nested"), 1);
+            assert_eq!(
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    1,
+                    1,
+                    0.0,
+                    &mut GraphMemory::new(&rt),
+                    &mut HashMap::new()
+                )
+                .expect("nested"),
+                1
+            );
             drop((scored, held));
         }
     }
@@ -983,13 +1338,26 @@ mod tests {
     fn graph_memory_error_reaches_public_context_search() {
         let (rt, _) = memory_fixture(128, 0, false);
         let req = SearchContextInput {
-            query: "seed".into(), field: None, vector: None, collections: Some(vec!["links".into()]),
-            limit: Some(2), graph_depth: Some(1), graph_max_edges: Some(1), max_cross_refs: None,
-            follow_cross_refs: Some(false), expand_graph: Some(true), global_scan: Some(true),
-            reindex: Some(false), min_score: None,
+            query: "seed".into(),
+            field: None,
+            vector: None,
+            collections: Some(vec!["links".into()]),
+            limit: Some(2),
+            graph_depth: Some(1),
+            graph_max_edges: Some(1),
+            max_cross_refs: None,
+            follow_cross_refs: Some(false),
+            expand_graph: Some(true),
+            global_scan: Some(true),
+            reindex: Some(false),
+            min_score: None,
         };
         let held = reserve(&rt, headroom(&rt) - 4096, "competing operation");
-        assert!(rt.search_context(req.clone()).expect_err("denied").to_string().contains("over budget"));
+        assert!(rt
+            .search_context(req.clone())
+            .expect_err("denied")
+            .to_string()
+            .contains("over budget"));
         drop(held);
         let res = rt.search_context(req).expect("retry");
         assert_eq!(res.graph.nodes.len(), 2);
@@ -1003,14 +1371,30 @@ mod tests {
             let (rt, _) = memory_fixture(0, 0, false);
             let store = rt.db().store();
             let id = store.next_entity_id();
-            let label = if reference { "neighbor".into() } else { "n".repeat(256 * 1024) };
+            let label = if reference {
+                "neighbor".into()
+            } else {
+                "n".repeat(256 * 1024)
+            };
             let mut n = node(id, &label, HashMap::new());
-            if reference { n.add_cross_ref(CrossRef::new(id, id, "c".repeat(256 * 1024), RefType::RelatedTo)); }
+            if reference {
+                n.add_cross_ref(CrossRef::new(
+                    id,
+                    id,
+                    "c".repeat(256 * 1024),
+                    RefType::RelatedTo,
+                ));
+            }
             store.insert("links", n).expect("payload");
             let held = reserve(&rt, headroom(&rt) - 64 * 1024, "other query");
-            assert!(GraphMemory::new(&rt).entity(store.as_ref(), "links", id).is_err());
+            assert!(GraphMemory::new(&rt)
+                .entity(store.as_ref(), "links", id)
+                .is_err());
             drop(held);
-            assert!(GraphMemory::new(&rt).entity(store.as_ref(), "links", id).expect("fits").is_some());
+            assert!(GraphMemory::new(&rt)
+                .entity(store.as_ref(), "links", id)
+                .expect("fits")
+                .is_some());
         }
     }
 
@@ -1026,7 +1410,9 @@ mod tests {
                 scope.spawn(move || {
                     let mut mem = GraphMemory::new(&rt);
                     barrier.wait();
-                    if mem.admit(hr).is_ok() { admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                    if mem.admit(hr).is_ok() {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     barrier.wait();
                 });
             }
@@ -1038,7 +1424,9 @@ mod tests {
             panic!("query unwind");
         }));
         assert!(unwound.is_err());
-        GraphMemory::new(&rt).admit(hr).expect("unwind releases all credits");
+        GraphMemory::new(&rt)
+            .admit(hr)
+            .expect("unwind releases all credits");
     }
 
     #[test]
@@ -1052,10 +1440,35 @@ mod tests {
         let mut policies = HashMap::new();
         {
             let _budget = function_budget::Scope::enter(1, 10_000).expect("budget");
-            let err = rt.search_context_expand_graph(&mut scored, None, 3, 20, 0.0, &mut GraphMemory::new(&rt), &mut policies).expect_err("exceeds");
-            assert!(err.to_string().contains("execution work_max exceeded"), "{err}");
+            let err = rt
+                .search_context_expand_graph(
+                    &mut scored,
+                    None,
+                    3,
+                    20,
+                    0.0,
+                    &mut GraphMemory::new(&rt),
+                    &mut policies,
+                )
+                .expect_err("exceeds");
+            assert!(
+                err.to_string().contains("execution work_max exceeded"),
+                "{err}"
+            );
         }
-        assert_eq!(rt.search_context_expand_graph(&mut scored, None, 3, 20, 0.0, &mut GraphMemory::new(&rt), &mut policies).expect("restored"), 0);
+        assert_eq!(
+            rt.search_context_expand_graph(
+                &mut scored,
+                None,
+                3,
+                20,
+                0.0,
+                &mut GraphMemory::new(&rt),
+                &mut policies
+            )
+            .expect("restored"),
+            0
+        );
     }
 
     #[test]
@@ -1067,20 +1480,51 @@ mod tests {
             let (seed_id, neighbor_id) = (store.next_entity_id(), store.next_entity_id());
             let seed = node(seed_id, "seed", HashMap::new());
             store.insert("links", seed.clone()).expect("seed");
-            store.insert("links", node(neighbor_id, "neighbor", HashMap::new())).expect("neighbor");
-            store.insert("links", edge(store.next_entity_id(), "step", seed_id.raw().to_string(), neighbor_id.raw().to_string(), HashMap::new())).expect("edge");
+            store
+                .insert("links", node(neighbor_id, "neighbor", HashMap::new()))
+                .expect("neighbor");
+            store
+                .insert(
+                    "links",
+                    edge(
+                        store.next_entity_id(),
+                        "step",
+                        seed_id.raw().to_string(),
+                        neighbor_id.raw().to_string(),
+                        HashMap::new(),
+                    ),
+                )
+                .expect("edge");
             let mut unrelated = Vec::with_capacity(8192);
             for _ in 0..4096 {
                 let id = store.next_entity_id();
                 unrelated.push(node(id, "orphan", HashMap::new()));
-                unrelated.push(edge(store.next_entity_id(), "isolated", id.raw().to_string(), id.raw().to_string(), HashMap::new()));
+                unrelated.push(edge(
+                    store.next_entity_id(),
+                    "isolated",
+                    id.raw().to_string(),
+                    id.raw().to_string(),
+                    HashMap::new(),
+                ));
             }
             store.bulk_insert("links", unrelated).expect("unreachable");
             seal_links(&store, sealed);
             let mut scored = single_scored(seed);
             let scope = BTreeSet::from(["links".into()]);
             let _budget = function_budget::Scope::enter(128, 10_000).expect("budget");
-            assert_eq!(rt.search_context_expand_graph(&mut scored, Some(&scope), 1, 2, 0.0, &mut GraphMemory::new(&rt), &mut HashMap::new()).expect("budget"), 1);
+            assert_eq!(
+                rt.search_context_expand_graph(
+                    &mut scored,
+                    Some(&scope),
+                    1,
+                    2,
+                    0.0,
+                    &mut GraphMemory::new(&rt),
+                    &mut HashMap::new()
+                )
+                .expect("budget"),
+                1
+            );
             assert!(scored.contains_key(&neighbor_id.raw()));
         }
     }

@@ -1208,12 +1208,16 @@ mod tests {
             hook.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     hit_tx.send(()).expect("notify hook");
-                    resume_rx.recv_timeout(Duration::from_secs(5)).expect("resume worker");
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume worker");
                 }));
             });
             action(worker_cache)
         });
-        hit_rx.recv_timeout(Duration::from_secs(5)).expect("worker reached hook");
+        hit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker reached hook");
         (handle, resume_tx)
     }
 
@@ -1237,7 +1241,10 @@ mod tests {
             page.as_bytes_mut()[100] = 0x42;
             c.insert_dirty(2, page)
         });
-        let evicted = [cache.insert_if_absent(3, make_page(3)), cache.insert_if_absent(4, make_page(4))];
+        let evicted = [
+            cache.insert_if_absent(3, make_page(3)),
+            cache.insert_if_absent(4, make_page(4)),
+        ];
         resume.send(()).expect("resume after read pressure");
         assert!(writer.join().expect("writer finishes").is_none());
         let image = evicted
@@ -1275,15 +1282,32 @@ mod tests {
     #[test]
     fn cache_slot_reuse_preserves_replacement_pins_and_dirty_state() {
         #[derive(Clone, Copy, Debug)]
-        enum Action { Pin, Unpin, MarkDirty, MarkClean }
-        for action in [Action::Pin, Action::Unpin, Action::MarkDirty, Action::MarkClean] {
+        enum Action {
+            Pin,
+            Unpin,
+            MarkDirty,
+            MarkClean,
+        }
+        for action in [
+            Action::Pin,
+            Action::Unpin,
+            Action::MarkDirty,
+            Action::MarkClean,
+        ] {
             let cache = seeded_shard(2);
-            let (worker, resume) = spawn_paused_at(&SLOT_LOOKUP_HOOK, &cache, move |c| match action {
-                Action::Pin => c.pin(0),
-                Action::Unpin => c.unpin(0),
-                Action::MarkDirty => { c.mark_dirty(0); false }
-                Action::MarkClean => { c.mark_clean(0); false }
-            });
+            let (worker, resume) =
+                spawn_paused_at(&SLOT_LOOKUP_HOOK, &cache, move |c| match action {
+                    Action::Pin => c.pin(0),
+                    Action::Unpin => c.unpin(0),
+                    Action::MarkDirty => {
+                        c.mark_dirty(0);
+                        false
+                    }
+                    Action::MarkClean => {
+                        c.mark_clean(0);
+                        false
+                    }
+                });
             cache.insert(2, make_page(2));
             if matches!(action, Action::Unpin) {
                 assert!(cache.pin(2));
@@ -1292,12 +1316,23 @@ mod tests {
                 cache.mark_dirty(2);
             }
             resume.send(()).expect("resume worker");
-            assert!(!worker.join().expect("worker finishes"), "{action:?} targeted a replacement page");
+            assert!(
+                !worker.join().expect("worker finishes"),
+                "{action:?} targeted a replacement page"
+            );
             let index = cache_read(&cache.index);
             let entries = cache_read(&cache.entries);
             let entry = entries[index[&2]].as_ref().expect("replacement");
-            assert_eq!(entry.pin_count, usize::from(matches!(action, Action::Unpin)), "{action:?}");
-            assert_eq!(entry.dirty, matches!(action, Action::MarkClean), "{action:?}");
+            assert_eq!(
+                entry.pin_count,
+                usize::from(matches!(action, Action::Unpin)),
+                "{action:?}"
+            );
+            assert_eq!(
+                entry.dirty,
+                matches!(action, Action::MarkClean),
+                "{action:?}"
+            );
         }
     }
 
@@ -1305,19 +1340,27 @@ mod tests {
     fn cache_eviction_rechecks_pins_and_dirty_writes_before_removing_a_candidate() {
         for pin in [false, true] {
             let cache = seeded_shard(2);
-            let (writer, resume) = spawn_paused_at(&EVICT_TAKE_HOOK, &cache, |c| c.insert(2, make_page(2)));
+            let (writer, resume) =
+                spawn_paused_at(&EVICT_TAKE_HOOK, &cache, |c| c.insert(2, make_page(2)));
             if pin {
                 assert!(cache.pin(0));
             } else {
                 cache.mark_dirty(0);
             }
             resume.send(()).expect("resume selected eviction");
-            let writeback = writer.join().expect("eviction must respect a concurrent pin");
+            let writeback = writer
+                .join()
+                .expect("eviction must respect a concurrent pin");
             if pin {
                 assert!(cache.contains(0), "pinned candidate was evicted");
                 assert!(writeback.is_none());
             } else {
-                assert_eq!(writeback.expect("new dirty image must be written back").page_id(), 0);
+                assert_eq!(
+                    writeback
+                        .expect("new dirty image must be written back")
+                        .page_id(),
+                    0
+                );
                 assert_eq!(cache.stats().writebacks, 1);
             }
         }
@@ -1346,10 +1389,25 @@ mod tests {
             let index = cache_read(&cache.index);
             let entries = cache_read(&cache.entries);
             assert!(index.len() <= cache.capacity());
-            assert!(entries.len() <= cache.capacity(), "retained slot metadata grew past capacity");
-            assert_eq!(entries.iter().filter(|e| e.is_some()).count(), index.len(), "unindexed pages retained");
-            assert_eq!(cache_lock(&cache.fifo).len(), index.len(), "duplicate FIFO identities retained");
-            assert_eq!(cache_lock(&cache.free_slots).len(), entries.len() - index.len(), "unused slots lost at cycle {cycle}");
+            assert!(
+                entries.len() <= cache.capacity(),
+                "retained slot metadata grew past capacity"
+            );
+            assert_eq!(
+                entries.iter().filter(|e| e.is_some()).count(),
+                index.len(),
+                "unindexed pages retained"
+            );
+            assert_eq!(
+                cache_lock(&cache.fifo).len(),
+                index.len(),
+                "duplicate FIFO identities retained"
+            );
+            assert_eq!(
+                cache_lock(&cache.free_slots).len(),
+                entries.len() - index.len(),
+                "unused slots lost at cycle {cycle}"
+            );
         }
     }
 
@@ -1483,10 +1541,25 @@ mod tests {
 
     #[test]
     fn test_metadata_layout_is_cache_line_packed() {
-        assert_eq!((std::mem::align_of::<VisitedLine>(), std::mem::size_of::<VisitedLine>()), (CACHE_LINE, CACHE_LINE));
-        assert_eq!((std::mem::align_of::<TagLine>(), std::mem::size_of::<TagLine>()), (CACHE_LINE, CACHE_LINE));
+        assert_eq!(
+            (
+                std::mem::align_of::<VisitedLine>(),
+                std::mem::size_of::<VisitedLine>()
+            ),
+            (CACHE_LINE, CACHE_LINE)
+        );
+        assert_eq!(
+            (
+                std::mem::align_of::<TagLine>(),
+                std::mem::size_of::<TagLine>()
+            ),
+            (CACHE_LINE, CACHE_LINE)
+        );
         let meta = ShardMeta::new(200);
-        assert_eq!((meta.visited.len(), meta.tag.len()), (200usize.div_ceil(64), 200usize.div_ceil(16)));
+        assert_eq!(
+            (meta.visited.len(), meta.tag.len()),
+            (200usize.div_ceil(64), 200usize.div_ceil(16))
+        );
         meta.occupy(5, 42);
         assert_eq!(meta.tag(5), 42);
         assert!(!meta.is_visited(5));
@@ -1541,7 +1614,8 @@ mod tests {
             .collect();
         let inserters: Vec<_> = (0..INSERTERS)
             .map(|w| {
-                let (cache, dirty_written_back) = (Arc::clone(&cache), Arc::clone(&dirty_written_back));
+                let (cache, dirty_written_back) =
+                    (Arc::clone(&cache), Arc::clone(&dirty_written_back));
                 std::thread::spawn(move || {
                     let base = 1_000 + (w as u32) * 1_000_000;
                     for i in 0..ROUNDS {
@@ -1550,7 +1624,10 @@ mod tests {
                             dirty_written_back.fetch_add(1, Ordering::Relaxed);
                         }
                         for p in 0..PINNED {
-                            assert!(cache.contains(p), "pinned page {p} was evicted under concurrency");
+                            assert!(
+                                cache.contains(p),
+                                "pinned page {p} was evicted under concurrency"
+                            );
                         }
                     }
                 })
@@ -1567,9 +1644,14 @@ mod tests {
         for p in 0..PINNED {
             assert!(cache.contains(p), "pinned page {p} missing after storm");
         }
-        let dirty_resident = (PINNED..PINNED + DIRTY).filter(|&p| cache.contains(p)).count();
+        let dirty_resident = (PINNED..PINNED + DIRTY)
+            .filter(|&p| cache.contains(p))
+            .count();
         let written_back = dirty_written_back.load(Ordering::Relaxed);
-        assert!(dirty_resident + written_back >= DIRTY as usize, "dirty pages lost: resident={dirty_resident} written_back={written_back}");
+        assert!(
+            dirty_resident + written_back >= DIRTY as usize,
+            "dirty pages lost: resident={dirty_resident} written_back={written_back}"
+        );
     }
 
     mod legacy_baseline {
@@ -1583,7 +1665,9 @@ mod tests {
 
         impl LegacyPageCache {
             pub fn new(_capacity: usize) -> Self {
-                Self { entries: RwLock::new(HashMap::new()) }
+                Self {
+                    entries: RwLock::new(HashMap::new()),
+                }
             }
             pub fn insert(&self, page_id: u32, page: Page) {
                 self.entries.write().unwrap().insert(page_id, page);

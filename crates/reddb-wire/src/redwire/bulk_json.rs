@@ -4,7 +4,6 @@
 //! `[collection_len u16][collection bytes][row_count u32]`
 //! followed by `row_count` JSON strings as `[json_len u32][json bytes]`.
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkJsonPayload {
     pub collection: String,

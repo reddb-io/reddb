@@ -5,6 +5,5 @@
 //! and any future agent-A / agent-B HTTP/gRPC OAuth smokes)
 //! can `mod common;` and pull only what they need.
 
-
 pub mod jwks_server;
 pub mod jwt_mint;

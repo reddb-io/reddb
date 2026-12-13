@@ -122,9 +122,13 @@ impl Diagnostic {
 
     /// JSON encoding shared by the SQL and HTTP surfaces.
     pub fn to_json_value(&self) -> Value {
-        let opt_str = |v: &Option<String>| v.as_ref().map_or(Value::Null, |s| Value::String(s.clone()));
+        let opt_str =
+            |v: &Option<String>| v.as_ref().map_or(Value::Null, |s| Value::String(s.clone()));
         Value::Object(crate::serde_json::Map::from([
-            ("severity".into(), Value::String(self.severity.as_str().into())),
+            (
+                "severity".into(),
+                Value::String(self.severity.as_str().into()),
+            ),
             ("code".into(), Value::String(self.code.as_str().into())),
             ("message".into(), Value::String(self.message.clone())),
             ("suggested_fix".into(), opt_str(&self.suggested_fix)),
@@ -157,11 +161,23 @@ pub fn lint(policy_json: &str) -> Vec<Diagnostic> {
 pub fn lint_value(policy: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let Some(obj) = policy.as_object() else {
-        out.push(Diagnostic::new(Severity::Error, DiagnosticCode::UnknownAction, "policy json must be an object", None, None));
+        out.push(Diagnostic::new(
+            Severity::Error,
+            DiagnosticCode::UnknownAction,
+            "policy json must be an object",
+            None,
+            None,
+        ));
         return finalize(out);
     };
     let Some(statements) = obj.get("statements").and_then(|s| s.as_array()) else {
-        out.push(Diagnostic::new(Severity::Error, DiagnosticCode::UnknownAction, "policy.statements must be an array", None, None));
+        out.push(Diagnostic::new(
+            Severity::Error,
+            DiagnosticCode::UnknownAction,
+            "policy.statements must be an array",
+            None,
+            None,
+        ));
         return finalize(out);
     };
     let parsed_statements: Vec<ParsedStatement> = statements
@@ -256,9 +272,15 @@ fn check_action(s_idx: usize, a_idx: usize, name: &str, out: &mut Vec<Diagnostic
             loc,
         )),
         Some(entry) => {
-            if let LifecycleState::Deprecated { replacement, since_version } = &entry.lifecycle_state {
+            if let LifecycleState::Deprecated {
+                replacement,
+                since_version,
+            } = &entry.lifecycle_state
+            {
                 let message = match replacement {
-                    Some(r) => format!("action `{name}` was deprecated in {since_version}; use `{r}` instead"),
+                    Some(r) => format!(
+                        "action `{name}` was deprecated in {since_version}; use `{r}` instead"
+                    ),
                     None => format!("action `{name}` was deprecated in {since_version}"),
                 };
                 out.push(Diagnostic::new(
@@ -444,31 +466,65 @@ mod tests {
 
     #[test]
     fn unknown_action_is_flagged_as_error() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["definitely-not-an-action"],"resources":["table:foo"]}]}"#);
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["definitely-not-an-action"],"resources":["table:foo"]}]}"#,
+        );
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!((diags[0].code, diags[0].severity, diags[0].location.as_deref()), (DiagnosticCode::UnknownAction, Severity::Error, Some("statements[0].actions[0]")));
+        assert_eq!(
+            (
+                diags[0].code,
+                diags[0].severity,
+                diags[0].location.as_deref()
+            ),
+            (
+                DiagnosticCode::UnknownAction,
+                Severity::Error,
+                Some("statements[0].actions[0]")
+            )
+        );
     }
 
     #[test]
     fn deprecated_action_carries_replacement_hint() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["vault:unseal_history"],"resources":["vault:secret/foo"]}]}"#);
-        let d = diags.iter().find(|d| d.code == DiagnosticCode::DeprecatedAction).expect("deprecated diagnostic");
-        assert_eq!((d.severity, d.suggested_fix.as_deref()), (Severity::Warning, Some("vault:reveal_history")));
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["vault:unseal_history"],"resources":["vault:secret/foo"]}]}"#,
+        );
+        let d = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::DeprecatedAction)
+            .expect("deprecated diagnostic");
+        assert_eq!(
+            (d.severity, d.suggested_fix.as_deref()),
+            (Severity::Warning, Some("vault:reveal_history"))
+        );
         assert!(d.message.contains("vault:reveal_history") && d.message.contains("0.5.0"));
     }
 
     #[test]
     fn suspect_resource_triggers_on_bare_star() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["*"]}]}"#);
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["*"]}]}"#,
+        );
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!((diags[0].code, diags[0].severity), (DiagnosticCode::SuspectResource, Severity::Warning));
+        assert_eq!(
+            (diags[0].code, diags[0].severity),
+            (DiagnosticCode::SuspectResource, Severity::Warning)
+        );
     }
 
     #[test]
     fn suspect_resource_triggers_on_missing_kind_prefix() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["public.orders"]}]}"#);
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["public.orders"]}]}"#,
+        );
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!((diags[0].code, diags[0].suggested_fix.as_deref()), (DiagnosticCode::SuspectResource, Some("<kind>:public.orders")));
+        assert_eq!(
+            (diags[0].code, diags[0].suggested_fix.as_deref()),
+            (
+                DiagnosticCode::SuspectResource,
+                Some("<kind>:public.orders")
+            )
+        );
         assert!(diags[0].message.contains("public.orders"));
     }
 
@@ -479,26 +535,50 @@ mod tests {
 
     #[test]
     fn no_effect_triggers_for_overlapping_allow_and_deny() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["select"],"resources":["table:foo"]}]}"#);
-        let d = diags.iter().find(|d| d.code == DiagnosticCode::NoEffectStatements).expect("no-effect diagnostic");
-        assert_eq!((d.severity, d.location.as_deref()), (Severity::Warning, Some("statements[0]")));
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["select"],"resources":["table:foo"]}]}"#,
+        );
+        let d = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::NoEffectStatements)
+            .expect("no-effect diagnostic");
+        assert_eq!(
+            (d.severity, d.location.as_deref()),
+            (Severity::Warning, Some("statements[0]"))
+        );
     }
 
     #[test]
     fn no_effect_is_suppressed_when_deny_has_a_condition() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["select"],"resources":["table:foo"],"condition":{"mfa":true}}]}"#);
-        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::NoEffectStatements), "{diags:?}");
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["select"],"resources":["table:foo"],"condition":{"mfa":true}}]}"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == DiagnosticCode::NoEffectStatements),
+            "{diags:?}"
+        );
     }
 
     #[test]
     fn no_effect_requires_action_overlap() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["insert"],"resources":["table:foo"]}]}"#);
-        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::NoEffectStatements), "{diags:?}");
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:foo"]},{"effect":"deny","actions":["insert"],"resources":["table:foo"]}]}"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == DiagnosticCode::NoEffectStatements),
+            "{diags:?}"
+        );
     }
 
     #[test]
     fn diagnostics_sort_errors_before_warnings() {
-        let diags = lint(r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["definitely-not-an-action","vault:unseal_history"],"resources":["table:foo","*"]}]}"#);
+        let diags = lint(
+            r#"{"id":"p","version":1,"statements":[{"effect":"allow","actions":["definitely-not-an-action","vault:unseal_history"],"resources":["table:foo","*"]}]}"#,
+        );
         assert!(diags.len() >= 3, "{diags:?}");
         assert_eq!(diags[0].severity, Severity::Error);
         assert!(diags[1..].iter().all(|d| d.severity == Severity::Warning));
@@ -513,9 +593,21 @@ mod tests {
     #[test]
     fn self_lock_risk_flags_deny_detach_on_wildcard() {
         let diags = lint(SELF_LOCK_RAW);
-        let d = diags.iter().find(|d| d.code == DiagnosticCode::SelfLockRisk).expect("self-lock diagnostic");
-        assert_eq!((d.severity, d.location.as_deref()), (Severity::Error, Some("statements[0]")));
-        assert!(d.message.contains("self-lock invariant") && d.message.contains("p-brick") && d.message.contains("lock"), "{}", d.message);
+        let d = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::SelfLockRisk)
+            .expect("self-lock diagnostic");
+        assert_eq!(
+            (d.severity, d.location.as_deref()),
+            (Severity::Error, Some("statements[0]"))
+        );
+        assert!(
+            d.message.contains("self-lock invariant")
+                && d.message.contains("p-brick")
+                && d.message.contains("lock"),
+            "{}",
+            d.message
+        );
     }
 
     #[test]
@@ -523,21 +615,32 @@ mod tests {
         use crate::auth::policies::Policy;
         use crate::auth::self_lock_guard::{check_self_lock_invariant, format_block_error};
         use std::sync::Arc;
-        let d = lint(SELF_LOCK_RAW).into_iter().find(|d| d.code == DiagnosticCode::SelfLockRisk).expect("self-lock diagnostic");
+        let d = lint(SELF_LOCK_RAW)
+            .into_iter()
+            .find(|d| d.code == DiagnosticCode::SelfLockRisk)
+            .expect("self-lock diagnostic");
         let policy = Arc::new(Policy::from_json_str(SELF_LOCK_RAW).expect("parses"));
-        let attach_msg = format_block_error(&check_self_lock_invariant(&[policy])).expect("blocked carries a message");
+        let attach_msg = format_block_error(&check_self_lock_invariant(&[policy]))
+            .expect("blocked carries a message");
         assert_eq!(d.message, attach_msg, "linter must mirror attach error");
     }
 
     #[test]
     fn self_lock_risk_silent_for_narrower_deny() {
-        let diags = lint(r#"{"id":"p-narrow","version":1,"statements":[{"effect":"deny","actions":["policy:detach"],"resources":["*"],"condition":{"platform_scoped":false}}]}"#);
-        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::SelfLockRisk), "{diags:?}");
+        let diags = lint(
+            r#"{"id":"p-narrow","version":1,"statements":[{"effect":"deny","actions":["policy:detach"],"resources":["*"],"condition":{"platform_scoped":false}}]}"#,
+        );
+        assert!(
+            !diags.iter().any(|d| d.code == DiagnosticCode::SelfLockRisk),
+            "{diags:?}"
+        );
     }
 
     #[test]
     fn self_lock_risk_silent_for_clean_policy() {
-        assert!(!lint(CLEAN_POLICY).iter().any(|d| d.code == DiagnosticCode::SelfLockRisk));
+        assert!(!lint(CLEAN_POLICY)
+            .iter()
+            .any(|d| d.code == DiagnosticCode::SelfLockRisk));
     }
 
     #[test]

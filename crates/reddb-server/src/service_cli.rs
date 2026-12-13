@@ -358,7 +358,10 @@ impl ServerCommandConfig {
             Ok(None) => configure_remote_backend_from_env(&mut options),
         }
 
-        if options.metadata.contains_key(BACKUP_INTERVAL_META_CHECKPOINT) {
+        if options
+            .metadata
+            .contains_key(BACKUP_INTERVAL_META_CHECKPOINT)
+        {
             let mut selection = options.storage_profile;
             selection.managed_backup = true;
             options.storage_profile = selection.validate()?;
@@ -372,9 +375,18 @@ impl ServerCommandConfig {
         let mut transports = Vec::with_capacity(3);
         let has_router = self.router_bind_addr.is_some();
         for (enabled, transport) in [
-            (has_router || self.grpc_bind_addr.is_some(), ServerTransport::Grpc),
-            (has_router || self.http_bind_addr.is_some(), ServerTransport::Http),
-            (has_router || self.wire_bind_addr.is_some(), ServerTransport::Wire),
+            (
+                has_router || self.grpc_bind_addr.is_some(),
+                ServerTransport::Grpc,
+            ),
+            (
+                has_router || self.http_bind_addr.is_some(),
+                ServerTransport::Http,
+            ),
+            (
+                has_router || self.wire_bind_addr.is_some(),
+                ServerTransport::Wire,
+            ),
         ] {
             if enabled {
                 transports.push(transport);
@@ -438,12 +450,18 @@ fn parse_replication_term(raw: Option<&str>) -> Result<u64, String> {
 }
 
 fn replication_quorum_from_env() -> Result<crate::replication::QuorumConfig, String> {
-    let mode = env_pair("RED_REPLICATION_QUORUM_MODE", "REDDB_REPLICATION_QUORUM_MODE");
+    let mode = env_pair(
+        "RED_REPLICATION_QUORUM_MODE",
+        "REDDB_REPLICATION_QUORUM_MODE",
+    );
     let min_replicas = env_pair(
         "RED_REPLICATION_QUORUM_MIN_REPLICAS",
         "REDDB_REPLICATION_QUORUM_MIN_REPLICAS",
     );
-    let regions = env_pair("RED_REPLICATION_QUORUM_REGIONS", "REDDB_REPLICATION_QUORUM_REGIONS");
+    let regions = env_pair(
+        "RED_REPLICATION_QUORUM_REGIONS",
+        "REDDB_REPLICATION_QUORUM_REGIONS",
+    );
     let timeout_ms = env_pair(
         "RED_REPLICATION_QUORUM_TIMEOUT_MS",
         "REDDB_REPLICATION_QUORUM_TIMEOUT_MS",
@@ -615,8 +633,14 @@ impl BootstrapConfig {
 fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap::BackupConfig) {
     let endpoint_host = endpoint_host(&cfg.endpoint);
     for (k, v) in [
-        (BACKUP_INTERVAL_META_CHECKPOINT, cfg.checkpoint_interval_secs.to_string()),
-        (BACKUP_INTERVAL_META_WAL_FLUSH, cfg.wal_flush_interval_secs.to_string()),
+        (
+            BACKUP_INTERVAL_META_CHECKPOINT,
+            cfg.checkpoint_interval_secs.to_string(),
+        ),
+        (
+            BACKUP_INTERVAL_META_WAL_FLUSH,
+            cfg.wal_flush_interval_secs.to_string(),
+        ),
         (BACKUP_KIND_META, "s3".to_string()),
         (BACKUP_PAUSE_ON_LAG_META, cfg.pause_on_lag_secs.to_string()),
     ] {
@@ -693,8 +717,16 @@ fn spawn_backup_tasks_if_configured(
     options: &RedDBOptions,
     runtime: &RedDBRuntime,
 ) -> Option<BackupTasksHandle> {
-    let checkpoint_secs: u64 = options.metadata.get(BACKUP_INTERVAL_META_CHECKPOINT)?.parse().ok()?;
-    let wal_secs: u64 = options.metadata.get(BACKUP_INTERVAL_META_WAL_FLUSH)?.parse().ok()?;
+    let checkpoint_secs: u64 = options
+        .metadata
+        .get(BACKUP_INTERVAL_META_CHECKPOINT)?
+        .parse()
+        .ok()?;
+    let wal_secs: u64 = options
+        .metadata
+        .get(BACKUP_INTERVAL_META_WAL_FLUSH)?
+        .parse()
+        .ok()?;
     let pause_on_lag_secs: u64 = options
         .metadata
         .get(BACKUP_PAUSE_ON_LAG_META)
@@ -859,20 +891,21 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
         }
         "http" => {
             let Some(base_url) = env_pair("RED_HTTP_BACKEND_URL", "REDDB_HTTP_BACKEND_URL") else {
-                tracing::warn!(
-                    "RED_BACKEND=http requires RED_HTTP_BACKEND_URL — backend disabled"
-                );
+                tracing::warn!("RED_BACKEND=http requires RED_HTTP_BACKEND_URL — backend disabled");
                 return;
             };
-            let prefix =
-                env_pair("RED_HTTP_BACKEND_PREFIX", "REDDB_HTTP_BACKEND_PREFIX").unwrap_or_default();
+            let prefix = env_pair("RED_HTTP_BACKEND_PREFIX", "REDDB_HTTP_BACKEND_PREFIX")
+                .unwrap_or_default();
             let auth_header = env_pair(
                 "RED_HTTP_BACKEND_AUTH_HEADER_FILE",
                 "REDDB_HTTP_BACKEND_AUTH_HEADER_FILE",
             )
             .and_then(|path| read_trimmed_file(&path))
             .or_else(|| {
-                env_pair("RED_HTTP_BACKEND_AUTH_HEADER", "REDDB_HTTP_BACKEND_AUTH_HEADER")
+                env_pair(
+                    "RED_HTTP_BACKEND_AUTH_HEADER",
+                    "REDDB_HTTP_BACKEND_AUTH_HEADER",
+                )
             });
 
             let mut config =
@@ -1169,7 +1202,10 @@ fn shutdown_on_signal(
     backup_on_shutdown: bool,
     emit_forced: bool,
 ) -> ! {
-    tracing::info!(signal = signal_name, "lifecycle signal received; shutting down");
+    tracing::info!(
+        signal = signal_name,
+        "lifecycle signal received; shutting down"
+    );
     match runtime.graceful_shutdown(backup_on_shutdown) {
         Ok(report) => tracing::info!(
             duration_ms = report.duration_ms,
@@ -1282,22 +1318,31 @@ fn resolve_pg_wire_tls(config: &ServerCommandConfig) -> Option<crate::wire::Wire
         return None;
     }
     resolve_wire_tls_config(config)
-        .map_err(|e| tracing::error!(err = %e, "pg wire TLS config error; listener will run plaintext"))
+        .map_err(
+            |e| tracing::error!(err = %e, "pg wire TLS config error; listener will run plaintext"),
+        )
         .ok()
 }
 
 fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcTlsOptions, String> {
     let (cert_pem, key_pem) = match (&config.grpc_tls_cert, &config.grpc_tls_key) {
-        (Some(cert), Some(key)) => (read_pem_file("grpc cert", cert)?, read_pem_file("grpc key", key)?),
+        (Some(cert), Some(key)) => (
+            read_pem_file("grpc cert", cert)?,
+            read_pem_file("grpc key", key)?,
+        ),
         _ => {
-            if !std::env::var("RED_GRPC_TLS_DEV").ok().is_some_and(|v| is_truthy(&v)) {
+            if !std::env::var("RED_GRPC_TLS_DEV")
+                .ok()
+                .is_some_and(|v| is_truthy(&v))
+            {
                 return Err("gRPC TLS configured but no cert/key supplied — set \
                      REDDB_GRPC_TLS_CERT / REDDB_GRPC_TLS_KEY (or \
                      RED_GRPC_TLS_DEV=1 to auto-generate a self-signed cert)"
                     .to_string());
             }
             let dir = data_parent_dir(config);
-            let (cert_path, key_path) = (dir.join("grpc-tls-cert.pem"), dir.join("grpc-tls-key.pem"));
+            let (cert_path, key_path) =
+                (dir.join("grpc-tls-cert.pem"), dir.join("grpc-tls-key.pem"));
             crate::wire::tls::ensure_dev_tls_cert_pair(
                 &cert_path,
                 &key_path,
@@ -1343,7 +1388,8 @@ fn resolve_wire_tls_config(
             cert_path: cert.clone(),
             key_path: key.clone(),
         }),
-        _ => crate::wire::tls::auto_generate_cert(&data_parent_dir(config)).map_err(|e| e.to_string()),
+        _ => crate::wire::tls::auto_generate_cert(&data_parent_dir(config))
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -1521,15 +1567,17 @@ fn build_runtime_with_bootstrap(
 
 fn maybe_apply_policy_break_glass(auth_store: &Arc<AuthStore>) {
     use crate::auth::self_lock_guard::BREAK_GLASS_ENV;
-    let enabled = std::env::var(BREAK_GLASS_ENV).ok().is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    });
+    let enabled = std::env::var(BREAK_GLASS_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     if !enabled {
         return;
     }
     match auth_store.apply_policy_break_glass(crate::utils::now_unix_millis() as u128) {
         Ok(()) => tracing::warn!(env = BREAK_GLASS_ENV, "policy break-glass recovery applied"),
-        Err(err) => tracing::error!(env = BREAK_GLASS_ENV, %err, "policy break-glass recovery failed"),
+        Err(err) => {
+            tracing::error!(env = BREAK_GLASS_ENV, %err, "policy break-glass recovery failed")
+        }
     }
 }
 
@@ -1783,7 +1831,10 @@ fn apply_production_preset_from_config(
     let first_admin = UserId::platform(result.user.username.clone());
     install_allow_all_policy(auth_store)?;
     auth_store
-        .attach_policy(PrincipalRef::User(first_admin.clone()), FIRST_ADMIN_ALLOW_ALL_POLICY)
+        .attach_policy(
+            PrincipalRef::User(first_admin.clone()),
+            FIRST_ADMIN_ALLOW_ALL_POLICY,
+        )
         .map_err(|err| format!("attach allow-all policy: {err}"))?;
     Ok(first_admin.to_string())
 }
@@ -1833,12 +1884,18 @@ fn apply_cloud_preset(
     install_allow_all_policy(auth_store)?;
     for user_id in [&head_id, &customer_id] {
         auth_store
-            .attach_policy(PrincipalRef::User(user_id.clone()), FIRST_ADMIN_ALLOW_ALL_POLICY)
+            .attach_policy(
+                PrincipalRef::User(user_id.clone()),
+                FIRST_ADMIN_ALLOW_ALL_POLICY,
+            )
             .map_err(|err| format!("attach allow-all policy: {err}"))?;
     }
     install_cloud_guardrails(runtime, auth_store, &head_id)?;
     auth_store
-        .attach_policy(PrincipalRef::User(customer_id), CLOUD_PROTECT_MANAGED_POLICY)
+        .attach_policy(
+            PrincipalRef::User(customer_id),
+            CLOUD_PROTECT_MANAGED_POLICY,
+        )
         .map_err(|err| format!("attach cloud guardrail policy: {err}"))?;
     Ok(head_id.to_string())
 }
@@ -1993,7 +2050,10 @@ fn persist_bootstrap_state(
     first_admin_id: Option<&str>,
 ) -> Result<(), String> {
     let mut tree = crate::serde_json::Map::new();
-    tree.insert(BOOTSTRAP_COMPLETED_KEY.to_string(), crate::serde_json::Value::Bool(true));
+    tree.insert(
+        BOOTSTRAP_COMPLETED_KEY.to_string(),
+        crate::serde_json::Value::Bool(true),
+    );
     tree.insert(
         BOOTSTRAP_PRESET_KEY.to_string(),
         crate::serde_json::Value::String(preset.to_string()),
@@ -2032,8 +2092,12 @@ fn merge_telemetry_with_config(
     }
     if !cli.rotation_keep_days_explicit {
         match store.get_config("logging.keep_days") {
-            Some(Value::Integer(n)) if n >= 0 && n <= u16::MAX as i64 => cli.rotation_keep_days = n as u16,
-            Some(Value::UnsignedInteger(n)) if n <= u16::MAX as u64 => cli.rotation_keep_days = n as u16,
+            Some(Value::Integer(n)) if n >= 0 && n <= u16::MAX as i64 => {
+                cli.rotation_keep_days = n as u16
+            }
+            Some(Value::UnsignedInteger(n)) if n <= u16::MAX as u64 => {
+                cli.rotation_keep_days = n as u16
+            }
             Some(Value::Text(v)) => {
                 if let Ok(n) = v.parse::<u16>() {
                     cli.rotation_keep_days = n;
@@ -2080,13 +2144,13 @@ fn apply_http_limits(
 ) -> RedDBServer {
     let store = runtime.db().store();
     let resolved =
-        crate::server::http_limits::resolve_http_limits(&config.http_limits_cli, |key| {
-            match store.get_config(key) {
-                Some(reddb_types::Value::Text(v)) => Some(v.to_string()),
-                Some(reddb_types::Value::Integer(n)) if n >= 0 => Some(n.to_string()),
-                Some(reddb_types::Value::UnsignedInteger(n)) => Some(n.to_string()),
-                _ => None,
-            }
+        crate::server::http_limits::resolve_http_limits(&config.http_limits_cli, |key| match store
+            .get_config(key)
+        {
+            Some(reddb_types::Value::Text(v)) => Some(v.to_string()),
+            Some(reddb_types::Value::Integer(n)) if n >= 0 => Some(n.to_string()),
+            Some(reddb_types::Value::UnsignedInteger(n)) => Some(n.to_string()),
+            _ => None,
         });
     tracing::info!(
         target: "reddb::http_limits",
@@ -2201,11 +2265,20 @@ fn build_surface_server(
 
 fn spawn_admin_metrics_listeners(runtime: &RedDBRuntime, auth_store: &Arc<AuthStore>) {
     for (env, surface, label) in [
-        ("RED_ADMIN_BIND", crate::server::ServerSurface::AdminOnly, "admin"),
-        ("RED_METRICS_BIND", crate::server::ServerSurface::MetricsOnly, "metrics"),
+        (
+            "RED_ADMIN_BIND",
+            crate::server::ServerSurface::AdminOnly,
+            "admin",
+        ),
+        (
+            "RED_METRICS_BIND",
+            crate::server::ServerSurface::MetricsOnly,
+            "metrics",
+        ),
     ] {
         if let Some(addr) = env_nonempty(env) {
-            let server = build_surface_server(runtime.clone(), auth_store.clone(), addr.clone(), surface);
+            let server =
+                build_surface_server(runtime.clone(), auth_store.clone(), addr.clone(), surface);
             let _ = server.serve_in_background();
             tracing::info!(transport = "http", surface = label, bind = %addr, "listener online");
         }
@@ -2239,7 +2312,11 @@ mod telemetry_merge_tests {
     use super::*;
     use crate::telemetry::{LogFormat, TelemetryConfig};
 
-    fn merge_with(key: &str, value: &str, customize: impl FnOnce(&mut TelemetryConfig)) -> TelemetryConfig {
+    fn merge_with(
+        key: &str,
+        value: &str,
+        customize: impl FnOnce(&mut TelemetryConfig),
+    ) -> TelemetryConfig {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         runtime
             .db()
@@ -2257,7 +2334,9 @@ mod telemetry_merge_tests {
     #[test]
     fn telemetry_merge_precedence_rules() {
         assert_eq!(
-            merge_with("logging.dir", "/var/log/reddb", |_| {}).log_dir.as_deref(),
+            merge_with("logging.dir", "/var/log/reddb", |_| {})
+                .log_dir
+                .as_deref(),
             Some(Path::new("/var/log/reddb"))
         );
         assert_eq!(
@@ -2278,7 +2357,10 @@ mod telemetry_merge_tests {
             .is_none(),
             "--no-log-file must veto config dir"
         );
-        assert_eq!(merge_with("logging.format", "pretty", |_| {}).format, LogFormat::Pretty);
+        assert_eq!(
+            merge_with("logging.format", "pretty", |_| {}).format,
+            LogFormat::Pretty
+        );
         assert_eq!(
             merge_with("logging.format", "pretty", |c| {
                 c.format = LogFormat::Json;
@@ -2300,20 +2382,40 @@ mod tests {
     use reddb_types::Value;
 
     const PRESET_ENVS: &[&str] = &[
-        BOOTSTRAP_PRESET_ENV, PRESET_ENV, "REDDB_BOOTSTRAP_MANIFEST",
-        "REDDB_AUTH", "REDDB_REQUIRE_AUTH", "REDDB_NO_AUTH", "REDDB_DEV", "REDDB_VAULT",
-        "REDDB_USERNAME", "REDDB_PASSWORD", "REDDB_USERNAME_FILE", "REDDB_PASSWORD_FILE",
-        BOOTSTRAP_CERT_OUT_ENV, "REDDB_CLOUD_HEAD_ADMIN", "REDDB_CLOUD_HEAD_ADMIN_PASSWORD",
-        "REDDB_CLOUD_HEAD_ADMIN_PASSWORD_FILE", "REDDB_CUSTOMER_ADMIN",
-        "REDDB_CUSTOMER_ADMIN_PASSWORD", "REDDB_CUSTOMER_ADMIN_PASSWORD_FILE",
-        "REDDB_WS_ALLOWED_ORIGINS", "RED_WS_ALLOWED_ORIGINS",
-        "RED_BACKEND", "RED_REMOTE_KEY",
+        BOOTSTRAP_PRESET_ENV,
+        PRESET_ENV,
+        "REDDB_BOOTSTRAP_MANIFEST",
+        "REDDB_AUTH",
+        "REDDB_REQUIRE_AUTH",
+        "REDDB_NO_AUTH",
+        "REDDB_DEV",
+        "REDDB_VAULT",
+        "REDDB_USERNAME",
+        "REDDB_PASSWORD",
+        "REDDB_USERNAME_FILE",
+        "REDDB_PASSWORD_FILE",
+        BOOTSTRAP_CERT_OUT_ENV,
+        "REDDB_CLOUD_HEAD_ADMIN",
+        "REDDB_CLOUD_HEAD_ADMIN_PASSWORD",
+        "REDDB_CLOUD_HEAD_ADMIN_PASSWORD_FILE",
+        "REDDB_CUSTOMER_ADMIN",
+        "REDDB_CUSTOMER_ADMIN_PASSWORD",
+        "REDDB_CUSTOMER_ADMIN_PASSWORD_FILE",
+        "REDDB_WS_ALLOWED_ORIGINS",
+        "RED_WS_ALLOWED_ORIGINS",
+        "RED_BACKEND",
+        "RED_REMOTE_KEY",
     ];
     const BACKUP_ENVS: &[&str] = &[
-        "REDDB_BACKUP_S3_ENDPOINT", "REDDB_BACKUP_S3_BUCKET", "REDDB_BACKUP_S3_PREFIX",
-        "REDDB_BACKUP_S3_ACCESS_KEY_ID", "REDDB_BACKUP_S3_SECRET_ACCESS_KEY",
-        "REDDB_BACKUP_S3_REGION", "REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS",
-        "REDDB_BACKUP_WAL_FLUSH_INTERVAL_SECS", "REDDB_BACKUP_PAUSE_ON_LAG_SECS",
+        "REDDB_BACKUP_S3_ENDPOINT",
+        "REDDB_BACKUP_S3_BUCKET",
+        "REDDB_BACKUP_S3_PREFIX",
+        "REDDB_BACKUP_S3_ACCESS_KEY_ID",
+        "REDDB_BACKUP_S3_SECRET_ACCESS_KEY",
+        "REDDB_BACKUP_S3_REGION",
+        "REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS",
+        "REDDB_BACKUP_WAL_FLUSH_INTERVAL_SECS",
+        "REDDB_BACKUP_PAUSE_ON_LAG_SECS",
     ];
 
     struct EnvLockGuard {
@@ -2459,23 +2561,67 @@ mod tests {
         options.auth.enabled = true;
         let (runtime, store, _telemetry) =
             build_runtime_with_telemetry(options, None).expect("server runtime");
-        assert!(Arc::ptr_eq(&store, &runtime.auth_store().expect("runtime auth authority")));
+        assert!(Arc::ptr_eq(
+            &store,
+            &runtime.auth_store().expect("runtime auth authority")
+        ));
 
-        assert_eq!((suggested_worker_count(1), suggested_worker_count(2), suggested_worker_count(4)), (1, 2, 3));
+        assert_eq!(
+            (
+                suggested_worker_count(1),
+                suggested_worker_count(2),
+                suggested_worker_count(4)
+            ),
+            (1, 2, 3)
+        );
 
-        let grpc_unit = render_systemd_unit(&systemd_cfg("reddb", reddb_file::default_service_database_path(), None, Some("0.0.0.0:55055"), None));
+        let grpc_unit = render_systemd_unit(&systemd_cfg(
+            "reddb",
+            reddb_file::default_service_database_path(),
+            None,
+            Some("0.0.0.0:55055"),
+            None,
+        ));
         assert!(grpc_unit.contains("ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --grpc-bind 0.0.0.0:55055"));
         assert!(grpc_unit.contains("ReadWritePaths=/var/lib/reddb"));
 
-        let api_cfg = systemd_cfg("reddb-api", PathBuf::from("/srv/reddb/live/data.rdb"), None, None, Some("127.0.0.1:5000"));
+        let api_cfg = systemd_cfg(
+            "reddb-api",
+            PathBuf::from("/srv/reddb/live/data.rdb"),
+            None,
+            None,
+            Some("127.0.0.1:5000"),
+        );
         assert_eq!(api_cfg.data_dir(), PathBuf::from("/srv/reddb/live"));
-        assert_eq!(api_cfg.unit_path(), PathBuf::from("/etc/systemd/system/reddb-api.service"));
+        assert_eq!(
+            api_cfg.unit_path(),
+            PathBuf::from("/etc/systemd/system/reddb-api.service")
+        );
 
-        let dual_unit = render_systemd_unit(&systemd_cfg("reddb", reddb_file::default_service_database_path(), None, Some("0.0.0.0:55055"), Some("0.0.0.0:5000")));
-        assert!(dual_unit.contains("--grpc-bind 0.0.0.0:55055") && dual_unit.contains("--http-bind 0.0.0.0:5000"));
+        let dual_unit = render_systemd_unit(&systemd_cfg(
+            "reddb",
+            reddb_file::default_service_database_path(),
+            None,
+            Some("0.0.0.0:55055"),
+            Some("0.0.0.0:5000"),
+        ));
+        assert!(
+            dual_unit.contains("--grpc-bind 0.0.0.0:55055")
+                && dual_unit.contains("--http-bind 0.0.0.0:5000")
+        );
 
-        let router_unit = render_systemd_unit(&systemd_cfg("reddb", reddb_file::default_service_database_path(), Some(DEFAULT_ROUTER_BIND_ADDR), None, None));
-        assert!(router_unit.contains("--bind 127.0.0.1:5050") && !router_unit.contains("--grpc-bind") && !router_unit.contains("--http-bind"));
+        let router_unit = render_systemd_unit(&systemd_cfg(
+            "reddb",
+            reddb_file::default_service_database_path(),
+            Some(DEFAULT_ROUTER_BIND_ADDR),
+            None,
+            None,
+        ));
+        assert!(
+            router_unit.contains("--bind 127.0.0.1:5050")
+                && !router_unit.contains("--grpc-bind")
+                && !router_unit.contains("--http-bind")
+        );
     }
 
     #[test]
@@ -2484,13 +2630,18 @@ mod tests {
         let addr = held.local_addr().expect("held addr").to_string();
 
         let mut explicit_r = TransportReadiness::default();
-        let err = bind_listener_for_startup(&mut explicit_r, "http", &addr, true).expect_err("fatal");
+        let err =
+            bind_listener_for_startup(&mut explicit_r, "http", &addr, true).expect_err("fatal");
         assert!(err.contains("explicit http listener bind"));
         assert!(explicit_r.active.is_empty() && explicit_r.failed.len() == 1);
         assert!(explicit_r.failed[0].explicit && explicit_r.failed[0].bind_addr == addr);
 
         let mut implicit_r = TransportReadiness::default();
-        assert!(bind_listener_for_startup(&mut implicit_r, "http", &addr, false).expect("nonfatal").is_none());
+        assert!(
+            bind_listener_for_startup(&mut implicit_r, "http", &addr, false)
+                .expect("nonfatal")
+                .is_none()
+        );
         assert!(implicit_r.active.is_empty() && implicit_r.failed.len() == 1);
         assert!(!implicit_r.failed[0].explicit && implicit_r.failed[0].bind_addr == addr);
     }
@@ -2498,7 +2649,11 @@ mod tests {
     #[test]
     fn bootstrap_cert_delivery_and_dockerfiles_contracts() {
         let _env = EnvLockGuard::lock();
-        assert!(require_bootstrap_certificate_output(&BootstrapConfig::default(), PRESET_PRODUCTION).is_err());
+        assert!(require_bootstrap_certificate_output(
+            &BootstrapConfig::default(),
+            PRESET_PRODUCTION
+        )
+        .is_err());
         let configured = BootstrapConfig {
             cert_out: Some(bootstrap_cert_path("required-output")),
             ..BootstrapConfig::default()
@@ -2523,13 +2678,19 @@ mod tests {
         assert!(ensure_persisted_auth_state(true, true, false).is_ok());
 
         let path = bootstrap_cert_path("failed-reservation");
-        let bootstrap = BootstrapConfig { cert_out: Some(path.clone()), ..BootstrapConfig::default() };
+        let bootstrap = BootstrapConfig {
+            cert_out: Some(path.clone()),
+            ..BootstrapConfig::default()
+        };
         let output = open_bootstrap_certificate_output(&bootstrap).expect("reserve output");
         assert!(path.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+                0o600
+            );
         }
         drop(output);
         assert!(!path.exists());
@@ -2547,12 +2708,19 @@ mod tests {
         for (label, use_cert) in [("passphrase-vault", false), ("certificate-vault", true)] {
             let dir = bootstrap_cert_path(label);
             std::fs::create_dir_all(&dir).expect("temp dir");
-            let pager = Arc::new(Pager::open(dir.join("test.rdb"), PagerConfig::default()).expect("pager"));
+            let pager =
+                Arc::new(Pager::open(dir.join("test.rdb"), PagerConfig::default()).expect("pager"));
             let store = Arc::new(if use_cert {
                 let cert = "11".repeat(32);
-                AuthStore::with_vault_certificate(config.clone(), Arc::clone(&pager), &cert).expect("cert vault")
+                AuthStore::with_vault_certificate(config.clone(), Arc::clone(&pager), &cert)
+                    .expect("cert vault")
             } else {
-                AuthStore::with_vault_passphrase(config.clone(), Arc::clone(&pager), "test-passphrase").expect("pw vault")
+                AuthStore::with_vault_passphrase(
+                    config.clone(),
+                    Arc::clone(&pager),
+                    "test-passphrase",
+                )
+                .expect("pw vault")
             });
             assert!(!store.bootstrap_requires_certificate_delivery());
             bootstrap_with_certificate_output(&store, "admin", "secret", &mut None)
@@ -2574,17 +2742,32 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
         apply_preset(&runtime, &auth_store).expect("pending simple preset");
-        assert!(runtime.db().store().try_get_config(BOOTSTRAP_COMPLETED_KEY).expect("lookup").is_none());
+        assert!(runtime
+            .db()
+            .store()
+            .try_get_config(BOOTSTRAP_COMPLETED_KEY)
+            .expect("lookup")
+            .is_none());
     }
 
     fn row_count(runtime: &RedDBRuntime) -> usize {
-        runtime.execute_query("SELECT * FROM t").expect("select").result.records.len()
+        runtime
+            .execute_query("SELECT * FROM t")
+            .expect("select")
+            .result
+            .records
+            .len()
     }
 
     fn server_with_one_row(config: &ServerCommandConfig, checkpoint: bool) {
-        let runtime = RedDBRuntime::with_options(config.to_db_options().expect("options")).expect("runtime");
-        runtime.execute_query("CREATE TABLE t (id INTEGER)").expect("create");
-        runtime.execute_query("INSERT INTO t (id) VALUES (1)").expect("insert");
+        let runtime =
+            RedDBRuntime::with_options(config.to_db_options().expect("options")).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("create");
+        runtime
+            .execute_query("INSERT INTO t (id) VALUES (1)")
+            .expect("insert");
         runtime.audit_log().record_event(
             crate::runtime::audit_log::AuditEvent::builder("test/server_run")
                 .principal("operator")
@@ -2607,9 +2790,17 @@ mod tests {
         assert!(support.join(reddb_file::host::SCRATCH_DIR_NAME).is_dir());
         assert!(support.join("logs").join("audit.log").is_file());
         #[cfg(unix)]
-        for dir in [support.join(reddb_file::host::SCRATCH_DIR_NAME), support.join("logs")] {
+        for dir in [
+            support.join(reddb_file::host::SCRATCH_DIR_NAME),
+            support.join("logs"),
+        ] {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&dir).expect("mode").permissions().mode() & 0o777, 0o700, "{}", dir.display());
+            assert_eq!(
+                std::fs::metadata(&dir).expect("mode").permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
         }
         (volume, data_path)
     }
@@ -2618,7 +2809,8 @@ mod tests {
         let output = destination.join("reddb.rdb");
         let support = reddb_file::layout::support_dir_for(&output);
         assert!(!support.join(reddb_file::host::SCRATCH_DIR_NAME).exists());
-        let audit = std::fs::read_to_string(support.join("logs").join("audit.log")).expect("audit log");
+        let audit =
+            std::fs::read_to_string(support.join("logs").join("audit.log")).expect("audit log");
         assert!(audit.contains("test/server_run"));
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&output).with_bounded_disk_residency(true),
@@ -2646,10 +2838,16 @@ mod tests {
         let options = options.expect("options");
         let scratch = options.scratch_dir.clone().expect("scratch dir");
         assert_eq!(scratch.parent(), Some(volume.path()));
-        assert!(scratch.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(reddb_file::host::SCRATCH_ENTRY_PREFIX)));
+        assert!(scratch
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(reddb_file::host::SCRATCH_ENTRY_PREFIX)));
         let runtime = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(row_count(&runtime), 1);
-        assert_eq!(std::fs::read(&operator_file).expect("operator file"), b"keep me");
+        assert_eq!(
+            std::fs::read(&operator_file).expect("operator file"),
+            b"keep me"
+        );
         assert!(support.join("logs").join("audit.log").is_file());
         drop(runtime);
 
@@ -2663,8 +2861,15 @@ mod tests {
         let recovered = vol_r.path().join("recovered");
         crate::storage::compact::recover_paged_wal(&dp_r, &recovered).expect("recover");
         assert_offline_output(&recovered);
-        std::fs::write(reddb_file::layout::support_dir_for(&dp_r).join("logs").join("notes.txt"), b"x").expect("foreign");
-        let err = crate::storage::compact::recover_paged_wal(&dp_r, &vol_r.path().join("rejected")).expect_err("unknown log");
+        std::fs::write(
+            reddb_file::layout::support_dir_for(&dp_r)
+                .join("logs")
+                .join("notes.txt"),
+            b"x",
+        )
+        .expect("foreign");
+        let err = crate::storage::compact::recover_paged_wal(&dp_r, &vol_r.path().join("rejected"))
+            .expect_err("unknown log");
         assert!(err.to_string().contains("support logs"), "{err}");
 
         // 3) Slow query log never lands in temp dir.
@@ -2676,10 +2881,11 @@ mod tests {
         let (_vol_s, dp_s) = writable_server_store(true);
         unsafe { std::env::remove_var("RED_SLOW_QUERY_THRESHOLD_MS") };
         assert_eq!(legacy.exists(), legacy_existed);
-        let names: Vec<_> = std::fs::read_dir(reddb_file::layout::support_dir_for(&dp_s).join("logs"))
-            .expect("logs")
-            .map(|e| e.expect("entry").file_name())
-            .collect();
+        let names: Vec<_> =
+            std::fs::read_dir(reddb_file::layout::support_dir_for(&dp_s).join("logs"))
+                .expect("logs")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
         assert_eq!(names, [std::ffi::OsString::from("audit.log")]);
 
         // 4) Scratch exclusivity, stale spill cleanup, read-only & bounded_disk_residency flags.
@@ -2691,7 +2897,12 @@ mod tests {
         cfg_l.path = Some(dp_l);
         let opts_l = cfg_l.to_db_options().expect("server options");
         assert_eq!(opts_l.scratch_dir.as_deref(), Some(scr_l.as_path()));
-        assert_eq!(opts_l.layout_overrides.logs.audit_log, Some(crate::storage::layout::LogDestination::File(sup_l.join("logs").join("audit.log"))));
+        assert_eq!(
+            opts_l.layout_overrides.logs.audit_log,
+            Some(crate::storage::layout::LogDestination::File(
+                sup_l.join("logs").join("audit.log")
+            ))
+        );
         drop(RedDBRuntime::with_options(opts_l.clone()).expect("first run"));
         let stale = scr_l.join("reddb-agg-stale");
         std::fs::create_dir_all(&stale).expect("stale dir");
@@ -2708,29 +2919,57 @@ mod tests {
         assert_eq!(cfg_l.to_db_options().expect("ro").scratch_dir, None);
 
         let mut res_cfg = no_auth_test_config(true);
-        assert!(!res_cfg.to_db_options().expect("opts").bounded_disk_residency);
+        assert!(
+            !res_cfg
+                .to_db_options()
+                .expect("opts")
+                .bounded_disk_residency
+        );
         res_cfg.bounded_disk_residency = true;
-        assert!(res_cfg.to_db_options().expect("opts").bounded_disk_residency);
+        assert!(
+            res_cfg
+                .to_db_options()
+                .expect("opts")
+                .bounded_disk_residency
+        );
     }
 
     #[test]
     fn replication_and_ws_allowed_origins_parsers() {
         use crate::replication::quorum::QuorumMode;
-        assert_eq!(parse_replication_term(None).expect("default"), crate::replication::DEFAULT_REPLICATION_TERM);
+        assert_eq!(
+            parse_replication_term(None).expect("default"),
+            crate::replication::DEFAULT_REPLICATION_TERM
+        );
         assert_eq!(parse_replication_term(Some("8")).expect("explicit"), 8);
         for raw in ["", "0", "-1", "abc"] {
-            assert!(parse_replication_term(Some(raw)).expect_err("invalid").contains("positive integer"));
+            assert!(parse_replication_term(Some(raw))
+                .expect_err("invalid")
+                .contains("positive integer"));
         }
 
-        assert!(parse_replication_quorum(None, None, None, None).expect("default").is_async());
-        let sync_q = parse_replication_quorum(Some("sync"), Some("2"), None, Some("7500")).expect("sync");
+        assert!(parse_replication_quorum(None, None, None, None)
+            .expect("default")
+            .is_async());
+        let sync_q =
+            parse_replication_quorum(Some("sync"), Some("2"), None, Some("7500")).expect("sync");
         assert_eq!(sync_q.mode, QuorumMode::Sync { min_replicas: 2 });
         assert_eq!(sync_q.timeout, Some(Duration::from_millis(7500)));
 
-        let reg_q = parse_replication_quorum(Some("regions"), None, Some(" us-east-1 , eu-west-1 "), Some("0")).expect("regions");
+        let reg_q = parse_replication_quorum(
+            Some("regions"),
+            None,
+            Some(" us-east-1 , eu-west-1 "),
+            Some("0"),
+        )
+        .expect("regions");
         match reg_q.mode {
             QuorumMode::Regions { required } => {
-                assert!(required.contains("us-east-1") && required.contains("eu-west-1") && required.len() == 2);
+                assert!(
+                    required.contains("us-east-1")
+                        && required.contains("eu-west-1")
+                        && required.len() == 2
+                );
             }
             other => panic!("expected regions quorum, got {other:?}"),
         }
@@ -2746,20 +2985,31 @@ mod tests {
 
         let env = EnvLockGuard::lock();
         assert_eq!(
-            parse_ws_allowed_origins(" https://app.example.com , , https://admin.example.com, https://app.example.com "),
+            parse_ws_allowed_origins(
+                " https://app.example.com , , https://admin.example.com, https://app.example.com "
+            ),
             vec!["https://app.example.com", "https://admin.example.com"]
         );
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
         let mut cfg = no_auth_test_config(true);
-        assert!(apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &cfg).websocket_allowed_origins().is_empty());
-        env.set(&[("REDDB_WS_ALLOWED_ORIGINS", "https://env.example.com, https://two.example.com")]);
+        assert!(
+            apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &cfg)
+                .websocket_allowed_origins()
+                .is_empty()
+        );
+        env.set(&[(
+            "REDDB_WS_ALLOWED_ORIGINS",
+            "https://env.example.com, https://two.example.com",
+        )]);
         assert_eq!(
-            apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &cfg).websocket_allowed_origins(),
+            apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &cfg)
+                .websocket_allowed_origins(),
             &["https://env.example.com", "https://two.example.com"]
         );
         cfg.ws_allowed_origins = vec!["https://cli.example.com".into()];
         assert_eq!(
-            apply_websocket_allowed_origins(RedDBServer::new(runtime), &cfg).websocket_allowed_origins(),
+            apply_websocket_allowed_origins(RedDBServer::new(runtime), &cfg)
+                .websocket_allowed_origins(),
             &["https://cli.example.com"]
         );
     }
@@ -2769,8 +3019,16 @@ mod tests {
         let env = EnvLockGuard::lock();
         env.set(&[("REDDB_USERNAME", "admin"), ("REDDB_PASSWORD", "hunter2")]);
         let opts = no_auth_test_config(true).to_db_options().expect("opts");
-        assert!(opts.no_auth_active() && !opts.auth.enabled && !opts.auth.require_auth && !opts.auth.vault_enabled);
-        assert_eq!(opts.metadata.get(NO_AUTH_META).map(String::as_str), Some("true"));
+        assert!(
+            opts.no_auth_active()
+                && !opts.auth.enabled
+                && !opts.auth.require_auth
+                && !opts.auth.vault_enabled
+        );
+        assert_eq!(
+            opts.metadata.get(NO_AUTH_META).map(String::as_str),
+            Some("true")
+        );
 
         let auth_store = AuthStore::new(opts.auth.clone());
         if !opts.no_auth_active() {
@@ -2780,10 +3038,18 @@ mod tests {
 
         clear_all_test_envs();
         let def_opts = no_auth_test_config(false).to_db_options().expect("opts");
-        assert!(!def_opts.no_auth_active() && def_opts.metadata.get(NO_AUTH_META).is_none() && def_opts.auth.vault_enabled);
+        assert!(
+            !def_opts.no_auth_active()
+                && def_opts.metadata.get(NO_AUTH_META).is_none()
+                && def_opts.auth.vault_enabled
+        );
 
         clear_all_test_envs();
-        env.set(&[("REDDB_AUTH", "true"), ("REDDB_REQUIRE_AUTH", "true"), ("REDDB_VAULT", "true")]);
+        env.set(&[
+            ("REDDB_AUTH", "true"),
+            ("REDDB_REQUIRE_AUTH", "true"),
+            ("REDDB_VAULT", "true"),
+        ]);
         let mut cfg = no_auth_test_config(false);
         cfg.vault = false;
         let opts = cfg.to_db_options().expect("opts");
@@ -2795,30 +3061,59 @@ mod tests {
             cfg.vault = false;
             cfg.bootstrap.preset = Some(preset.into());
             let opts = cfg.to_db_options().expect("opts");
-            assert!(opts.auth.enabled && opts.auth.require_auth && opts.auth.vault_enabled && !opts.no_auth_active());
+            assert!(
+                opts.auth.enabled
+                    && opts.auth.require_auth
+                    && opts.auth.vault_enabled
+                    && !opts.no_auth_active()
+            );
         }
 
         clear_all_test_envs();
-        env.set(&[("REDDB_NO_AUTH", "true"), (BOOTSTRAP_PRESET_ENV, PRESET_CLOUD)]);
+        env.set(&[
+            ("REDDB_NO_AUTH", "true"),
+            (BOOTSTRAP_PRESET_ENV, PRESET_CLOUD),
+        ]);
         let mut cfg = no_auth_test_config(false);
         cfg.auth = true;
         cfg.require_auth = true;
         let opts = cfg.to_db_options().expect("opts");
-        assert!(opts.no_auth_active() && !opts.auth.enabled && !opts.auth.require_auth && !opts.auth.vault_enabled);
+        assert!(
+            opts.no_auth_active()
+                && !opts.auth.enabled
+                && !opts.auth.require_auth
+                && !opts.auth.vault_enabled
+        );
 
         clear_all_test_envs();
-        env.set(&[(BOOTSTRAP_PRESET_ENV, PRESET_REGULATED), (PRESET_ENV, PRESET_SIMPLE)]);
-        let opts = no_auth_test_config(false).to_db_options().expect("regulated");
+        env.set(&[
+            (BOOTSTRAP_PRESET_ENV, PRESET_REGULATED),
+            (PRESET_ENV, PRESET_SIMPLE),
+        ]);
+        let opts = no_auth_test_config(false)
+            .to_db_options()
+            .expect("regulated");
         assert!(opts.control_events.compliance_mode && opts.query_audit.enabled);
 
         clear_all_test_envs();
-        env.set(&[(PRESET_ENV, PRESET_PRODUCTION), ("REDDB_USERNAME", "ops"), ("REDDB_PASSWORD", "hunter2")]);
+        env.set(&[
+            (PRESET_ENV, PRESET_PRODUCTION),
+            ("REDDB_USERNAME", "ops"),
+            ("REDDB_PASSWORD", "hunter2"),
+        ]);
         let opts = no_auth_test_config(true).to_db_options().expect("opts");
         let (rt, store) = fresh_runtime_and_store();
         if !opts.no_auth_active() {
             apply_preset(&rt, &store).expect("would apply");
         }
-        assert!(store.needs_bootstrap() && rt.db().store().get_config(BOOTSTRAP_COMPLETED_KEY).is_none());
+        assert!(
+            store.needs_bootstrap()
+                && rt
+                    .db()
+                    .store()
+                    .get_config(BOOTSTRAP_COMPLETED_KEY)
+                    .is_none()
+        );
     }
 
     #[test]
@@ -2827,9 +3122,16 @@ mod tests {
         let (rt, store) = fresh_runtime_and_store();
         apply_preset(&rt, &store).expect("simple");
         assert!(store.needs_bootstrap());
-        assert!(matches!(rt.db().store().get_config(BOOTSTRAP_COMPLETED_KEY), Some(Value::Boolean(true))));
+        assert!(matches!(
+            rt.db().store().get_config(BOOTSTRAP_COMPLETED_KEY),
+            Some(Value::Boolean(true))
+        ));
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_SIMPLE);
-        assert!(rt.db().store().get_config(BOOTSTRAP_FIRST_ADMIN_KEY).is_none());
+        assert!(rt
+            .db()
+            .store()
+            .get_config(BOOTSTRAP_FIRST_ADMIN_KEY)
+            .is_none());
 
         // Production preset creates first admin + allow-all policy + idempotent re-run.
         let cert_out = bootstrap_cert_path("production-admin");
@@ -2845,7 +3147,11 @@ mod tests {
         assert!(!store.needs_bootstrap());
         let users = store.list_users();
         assert!(users.len() == 1 && users[0].username == "ops" && users[0].tenant_id.is_none());
-        assert!(!store.get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY).expect("policy").statements.is_empty());
+        assert!(!store
+            .get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY)
+            .expect("policy")
+            .statements
+            .is_empty());
         assert!(store.check_policy_authz(
             &UserId::platform("ops"),
             "config:write",
@@ -2856,18 +3162,30 @@ mod tests {
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_PRODUCTION);
         let fresh = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         apply_preset(&rt, &fresh).expect("re-run silent-skip");
-        assert!(fresh.needs_bootstrap() && fresh.get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY).is_none());
+        assert!(
+            fresh.needs_bootstrap() && fresh.get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY).is_none()
+        );
         let _ = std::fs::remove_file(&cert_out);
 
         // Missing password rejected with nothing persisted.
         clear_all_test_envs();
         let cert_mp = bootstrap_cert_path("production-missing-password");
         let cert_mp_s = cert_mp.to_string_lossy().to_string();
-        env.set(&[(PRESET_ENV, PRESET_PRODUCTION), ("REDDB_USERNAME", "ops"), (BOOTSTRAP_CERT_OUT_ENV, &cert_mp_s)]);
+        env.set(&[
+            (PRESET_ENV, PRESET_PRODUCTION),
+            ("REDDB_USERNAME", "ops"),
+            (BOOTSTRAP_CERT_OUT_ENV, &cert_mp_s),
+        ]);
         let (rt, store) = fresh_runtime_and_store();
         let err = apply_preset(&rt, &store).expect_err("reject missing password");
         assert!(err.contains("REDDB_PASSWORD") && store.needs_bootstrap());
-        assert!(rt.db().store().get_config(BOOTSTRAP_COMPLETED_KEY).is_none() && !cert_mp.exists());
+        assert!(
+            rt.db()
+                .store()
+                .get_config(BOOTSTRAP_COMPLETED_KEY)
+                .is_none()
+                && !cert_mp.exists()
+        );
 
         // Unrecognised preset rejected.
         clear_all_test_envs();
@@ -2893,14 +3211,43 @@ mod tests {
         let (rt, store) = fresh_runtime_and_store();
         apply_preset(&rt, &store).expect("cloud preset");
         assert_eq!(store.get_user(None, "head").expect("head").tenant_id, None);
-        assert_eq!(store.get_user(None, "customer").expect("customer").tenant_id, None);
+        assert_eq!(
+            store
+                .get_user(None, "customer")
+                .expect("customer")
+                .tenant_id,
+            None
+        );
         let ctx = admin_eval_ctx();
-        assert!(store.check_policy_authz(&UserId::platform("customer"), "config:write", &ResourceRef::new("config", "red.config.customer.enabled"), &ctx));
-        assert!(store.check_policy_authz(&UserId::platform("head"), "config:write", &ResourceRef::new("config", "red.config.cloud.enabled"), &ctx));
-        assert!(!store.check_policy_authz(&UserId::platform("customer"), "config:write", &ResourceRef::new("config", "red.config.cloud.enabled"), &ctx));
-        assert!(!store.check_policy_authz(&UserId::platform("customer"), "policy:drop", &ResourceRef::new("policy", CLOUD_PROTECT_MANAGED_POLICY), &ctx));
+        assert!(store.check_policy_authz(
+            &UserId::platform("customer"),
+            "config:write",
+            &ResourceRef::new("config", "red.config.customer.enabled"),
+            &ctx
+        ));
+        assert!(store.check_policy_authz(
+            &UserId::platform("head"),
+            "config:write",
+            &ResourceRef::new("config", "red.config.cloud.enabled"),
+            &ctx
+        ));
+        assert!(!store.check_policy_authz(
+            &UserId::platform("customer"),
+            "config:write",
+            &ResourceRef::new("config", "red.config.cloud.enabled"),
+            &ctx
+        ));
+        assert!(!store.check_policy_authz(
+            &UserId::platform("customer"),
+            "policy:drop",
+            &ResourceRef::new("policy", CLOUD_PROTECT_MANAGED_POLICY),
+            &ctx
+        ));
         assert!(store.get_policy(CLOUD_PROTECT_MANAGED_POLICY).is_some());
-        assert!(rt.config_registry().get_active(CLOUD_CONFIG_NAMESPACE).is_some());
+        assert!(rt
+            .config_registry()
+            .get_active(CLOUD_CONFIG_NAMESPACE)
+            .is_some());
         assert_config_text(&rt, BOOTSTRAP_FIRST_ADMIN_KEY, "head");
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_CLOUD);
         let _ = std::fs::remove_file(&cert_out);
@@ -2925,9 +3272,15 @@ mod tests {
         let create_u = rt.execute_query("CREATE USER app_user WITH PASSWORD 'p' ROLE read");
         let disable_u = rt.execute_query("ALTER USER app_user DISABLE");
         clear_current_auth_identity();
-        assert!(disable_head.expect_err("deny disable head").to_string().contains("user:disable"));
+        assert!(disable_head
+            .expect_err("deny disable head")
+            .to_string()
+            .contains("user:disable"));
         assert!(store.get_user(None, "red_admin").expect("head").enabled);
-        assert!(drop_guard.expect_err("deny drop guardrail").to_string().contains("managed policy"));
+        assert!(drop_guard
+            .expect_err("deny drop guardrail")
+            .to_string()
+            .contains("managed policy"));
         assert!(store.get_policy(CLOUD_PROTECT_MANAGED_POLICY).is_some());
         create_u.expect("create user");
         disable_u.expect("disable user");
@@ -2948,14 +3301,20 @@ mod tests {
         };
         let (rt, store) = fresh_runtime_and_store();
         apply_preset_from_config(&rt, &store, &alias_bs).expect("cloud");
-        store.authenticate("head", "cli-head-pass").expect("CLI wins");
+        store
+            .authenticate("head", "cli-head-pass")
+            .expect("CLI wins");
         assert!(store.authenticate("head", "env-head-pass").is_err());
         let _ = alias_bs.cert_out.as_ref().map(std::fs::remove_file);
 
         // Intent manifest matches cloud flag path and is idempotent.
         clear_all_test_envs();
         let dir = tempfile::tempdir().expect("dir");
-        let (hpw, cpw, mpath) = (dir.path().join("head.secret"), dir.path().join("customer.secret"), dir.path().join("intent.json"));
+        let (hpw, cpw, mpath) = (
+            dir.path().join("head.secret"),
+            dir.path().join("customer.secret"),
+            dir.path().join("intent.json"),
+        );
         std::fs::write(&hpw, "head-pass\n").expect("write");
         std::fs::write(&cpw, "customer-pass\n").expect("write");
         let manifest = ::serde_json::json!({
@@ -2973,7 +3332,9 @@ mod tests {
         let (rt, store) = fresh_runtime_and_store();
         apply_preset_from_config(&rt, &store, &cfg.bootstrap).expect("apply intent");
         store.authenticate("head", "head-pass").expect("head auth");
-        store.authenticate("customer", "customer-pass").expect("customer auth");
+        store
+            .authenticate("customer", "customer-pass")
+            .expect("customer auth");
         assert!(store.get_policy(CLOUD_PROTECT_MANAGED_POLICY).is_some());
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_CLOUD);
         apply_preset_from_config(&rt, &store, &cfg.bootstrap).expect("idempotent second boot");
@@ -2992,14 +3353,22 @@ mod tests {
         let mut cfg = no_auth_test_config(false);
         cfg.role = "primary".into();
         cfg.storage_profile = crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection();
-        let err = cfg.to_db_options().expect_err("reject single-file managed backup");
-        assert!(err.contains("managed backup") && err.contains("operational-directory"), "got: {err}");
+        let err = cfg
+            .to_db_options()
+            .expect_err("reject single-file managed backup");
+        assert!(
+            err.contains("managed backup") && err.contains("operational-directory"),
+            "got: {err}"
+        );
 
         clear_all_test_envs();
         env.set(&[("RED_BACKEND", "fs"), ("RED_REMOTE_KEY", "lease-only-test")]);
         let opts = cfg.to_db_options().expect("lease-only backend options");
         assert!(opts.remote_backend_atomic.is_some());
-        assert_eq!(opts.storage_profile, crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection());
+        assert_eq!(
+            opts.storage_profile,
+            crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection()
+        );
     }
 
     #[test]
@@ -3007,32 +3376,82 @@ mod tests {
         let env = EnvLockGuard::lock();
         env.set(&[(PRESET_ENV, PRESET_REGULATED)]);
 
-        let options = no_auth_test_config(false).to_db_options().expect("regulated options");
-        assert!(options.control_events.compliance_mode && options.query_audit.enabled && options.query_audit.rules.is_empty());
+        let options = no_auth_test_config(false)
+            .to_db_options()
+            .expect("regulated options");
+        assert!(
+            options.control_events.compliance_mode
+                && options.query_audit.enabled
+                && options.query_audit.rules.is_empty()
+        );
 
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         apply_preset(&runtime, &auth_store).expect("regulated preset");
         runtime.set_auth_store(Arc::clone(&auth_store));
 
-        assert!(runtime.control_events_require_persistence() && runtime.query_audit().is_enabled() && runtime.query_audit().rules().is_empty());
-        assert!(runtime.db().store().get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION).is_some());
-        assert!(auth_store.get_policy(REGULATED_PROTECT_MANAGED_POLICY).is_some());
+        assert!(
+            runtime.control_events_require_persistence()
+                && runtime.query_audit().is_enabled()
+                && runtime.query_audit().rules().is_empty()
+        );
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION)
+            .is_some());
+        assert!(auth_store
+            .get_policy(REGULATED_PROTECT_MANAGED_POLICY)
+            .is_some());
 
-        let mp = runtime.config_registry().get_active(REGULATED_PROTECT_MANAGED_POLICY).expect("managed policy");
+        let mp = runtime
+            .config_registry()
+            .get_active(REGULATED_PROTECT_MANAGED_POLICY)
+            .expect("managed policy");
         assert!(mp.managed && mp.resource_type == "policy");
-        assert!(runtime.config_registry().get_active(REGULATED_AUDIT_CONFIG_NAMESPACE).expect("audit ns").managed);
+        assert!(
+            runtime
+                .config_registry()
+                .get_active(REGULATED_AUDIT_CONFIG_NAMESPACE)
+                .expect("audit ns")
+                .managed
+        );
 
         let reg_rows = runtime.execute_query(&format!("SELECT id, managed FROM red.registry WHERE id = '{REGULATED_PROTECT_MANAGED_POLICY}'")).expect("registry");
         assert_eq!(reg_rows.result.records.len(), 1);
-        assert_eq!(reg_rows.result.records[0].get("managed"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            reg_rows.result.records[0].get("managed"),
+            Some(&Value::Boolean(true))
+        );
         assert_eq!(runtime.execute_query(&format!("SELECT policy_id FROM red.managed_policies WHERE policy_id = '{REGULATED_PROTECT_MANAGED_POLICY}'")).expect("mp").result.records.len(), 1);
-        assert_eq!(runtime.execute_query("SELECT action FROM red.control_capabilities WHERE action = 'evidence:export'").expect("cap").result.records.len(), 1);
+        assert_eq!(
+            runtime
+                .execute_query(
+                    "SELECT action FROM red.control_capabilities WHERE action = 'evidence:export'"
+                )
+                .expect("cap")
+                .result
+                .records
+                .len(),
+            1
+        );
 
-        auth_store.create_user("alice", "p", Role::Admin).expect("alice");
+        auth_store
+            .create_user("alice", "p", Role::Admin)
+            .expect("alice");
         auth_store.put_policy(Policy::from_json_str(r#"{"id":"alice-allow-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("pol")).expect("put");
-        auth_store.attach_policy(PrincipalRef::User(UserId::platform("alice")), "alice-allow-all").expect("attach");
-        assert!(!auth_store.check_policy_authz(&UserId::platform("alice"), "policy:drop", &ResourceRef::new("policy", REGULATED_PROTECT_MANAGED_POLICY), &admin_eval_ctx()));
+        auth_store
+            .attach_policy(
+                PrincipalRef::User(UserId::platform("alice")),
+                "alice-allow-all",
+            )
+            .expect("attach");
+        assert!(!auth_store.check_policy_authz(
+            &UserId::platform("alice"),
+            "policy:drop",
+            &ResourceRef::new("policy", REGULATED_PROTECT_MANAGED_POLICY),
+            &admin_eval_ctx()
+        ));
 
         for (statement, guard, action, resource) in [
             (
@@ -3053,7 +3472,9 @@ mod tests {
             clear_current_auth_identity();
             let err = denied.expect_err("guardrail must deny ordinary admin");
             assert!(err.to_string().contains(guard), "{statement}: {err}");
-            assert!(auth_store.get_policy(REGULATED_PROTECT_MANAGED_POLICY).is_some());
+            assert!(auth_store
+                .get_policy(REGULATED_PROTECT_MANAGED_POLICY)
+                .is_some());
 
             let query = format!(
                 "SELECT action, resource, outcome FROM red.control_events \
@@ -3061,14 +3482,31 @@ mod tests {
             );
             let ev = runtime.execute_query(&query).expect("control_events");
             assert_eq!(ev.result.records.len(), 1, "{query}");
-            assert_eq!(ev.result.records[0].get("outcome"), Some(&Value::text("denied")));
+            assert_eq!(
+                ev.result.records[0].get("outcome"),
+                Some(&Value::text("denied"))
+            );
         }
 
-        runtime.execute_query("CREATE TABLE regulated_docs (id INT)").expect("create");
-        runtime.execute_query("INSERT INTO regulated_docs (id) VALUES (1)").expect("insert");
-        runtime.execute_query("SELECT * FROM regulated_docs").expect("select");
-        let audit_rows = runtime.db().store().get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION).expect("coll").query_all(|_| true);
-        assert!(audit_rows.is_empty(), "regulated preset must not globally audit data-plane queries");
+        runtime
+            .execute_query("CREATE TABLE regulated_docs (id INT)")
+            .expect("create");
+        runtime
+            .execute_query("INSERT INTO regulated_docs (id) VALUES (1)")
+            .expect("insert");
+        runtime
+            .execute_query("SELECT * FROM regulated_docs")
+            .expect("select");
+        let audit_rows = runtime
+            .db()
+            .store()
+            .get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION)
+            .expect("coll")
+            .query_all(|_| true);
+        assert!(
+            audit_rows.is_empty(),
+            "regulated preset must not globally audit data-plane queries"
+        );
     }
 
     #[test]
@@ -3096,28 +3534,55 @@ mod tests {
         apply_preset(&rt, &auth).expect("manifest applies cleanly");
         let users = auth.list_users();
         assert!(users.len() == 1 && users[0].username == "ops" && users[0].tenant_id.is_none());
-        assert!(auth.check_policy_authz(&UserId::platform("ops"), "select", &ResourceRef::new("collection", "docs"), &admin_eval_ctx()));
+        assert!(auth.check_policy_authz(
+            &UserId::platform("ops"),
+            "select",
+            &ResourceRef::new("collection", "docs"),
+            &admin_eval_ctx()
+        ));
 
-        let mp = rt.config_registry().get_active("managed-deny-drop").expect("managed policy");
+        let mp = rt
+            .config_registry()
+            .get_active("managed-deny-drop")
+            .expect("managed policy");
         assert!(mp.managed && mp.resource_type == "policy");
-        let mc = rt.config_registry().get_active("red.ai").expect("managed config");
+        let mc = rt
+            .config_registry()
+            .get_active("red.ai")
+            .expect("managed config");
         assert!(mc.managed && mc.resource_type == "config_namespace");
 
         assert_config_text(&rt, "ai.default.provider", "openai");
         let store = rt.db().store();
-        let Value::Json(bytes) = store.get_config("ai.openai.default.secret_ref").expect("secret ref") else {
+        let Value::Json(bytes) = store
+            .get_config("ai.openai.default.secret_ref")
+            .expect("secret ref")
+        else {
             panic!("secret ref must be structured JSON");
         };
-        let reference: crate::serde_json::Value = crate::serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(reference.get("type").and_then(|v| v.as_str()), Some("secret_ref"));
+        let reference: crate::serde_json::Value =
+            crate::serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            reference.get("type").and_then(|v| v.as_str()),
+            Some("secret_ref")
+        );
         assert!(!String::from_utf8_lossy(&bytes).contains("hunter2"));
-        assert!(matches!(store.get_config(BOOTSTRAP_COMPLETED_KEY), Some(Value::Boolean(true))));
-        assert!(store.get_config("system.bootstrap.manifest.registry_entries").is_some());
+        assert!(matches!(
+            store.get_config(BOOTSTRAP_COMPLETED_KEY),
+            Some(Value::Boolean(true))
+        ));
+        assert!(store
+            .get_config("system.bootstrap.manifest.registry_entries")
+            .is_some());
 
         std::fs::remove_file(&mpath).expect("remove manifest");
         let restored = Arc::new(crate::auth::registry::ConfigRegistry::new());
-        crate::cli::bootstrap_manifest::rehydrate_manifest_registry(&rt, &restored).expect("rehydrate");
-        assert!(restored.get_active("managed-deny-drop").is_some() && restored.get_active("red.ai").is_some());
+        crate::cli::bootstrap_manifest::rehydrate_manifest_registry(&rt, &restored)
+            .expect("rehydrate");
+        assert!(
+            restored.get_active("managed-deny-drop").is_some()
+                && restored.get_active("red.ai").is_some()
+        );
 
         let fresh = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         apply_preset(&rt, &fresh).expect("re-run without manifest file");

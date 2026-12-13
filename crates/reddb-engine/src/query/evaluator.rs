@@ -139,18 +139,12 @@ pub enum EvalError {
     },
     /// Unary operator doesn't accept the operand type.
     #[error("unary {op:?} not defined for {operand:?}")]
-    UnaryMismatch {
-        op: UnaryOp,
-        operand: DataType,
-    },
+    UnaryMismatch { op: UnaryOp, operand: DataType },
     /// Function catalog has no overload matching this call's
     /// argument types. Includes user-defined functions because
     /// today's catalog is the static built-in table only.
     #[error("unknown function: {name}({args:?})")]
-    UnknownFunction {
-        name: String,
-        args: Vec<DataType>,
-    },
+    UnknownFunction { name: String, args: Vec<DataType> },
     /// Implicit cast required by the spine failed at runtime — the
     /// catalog said the conversion was legal at `Implicit` context
     /// but the value's bytes couldn't be converted (e.g. overflow on
@@ -170,24 +164,17 @@ pub enum EvalError {
     },
     /// Signed-integer overflow during arithmetic.
     #[error("arithmetic overflow in {op:?}")]
-    ArithmeticOverflow {
-        op: BinOp,
-    },
+    ArithmeticOverflow { op: BinOp },
     /// `n / 0` or `n % 0`.
     #[error("division by zero")]
     DivisionByZero,
     /// Numeric scalar evaluation produced an undefined or non-finite
     /// float result (domain error, overflow, NaN, or infinity).
     #[error("invalid numeric result in {function}: {reason}")]
-    InvalidNumericResult {
-        function: String,
-        reason: String,
-    },
+    InvalidNumericResult { function: String, reason: String },
     /// JSON_PARSE input was not valid JSON text.
     #[error("JSON_PARSE failed to parse JSON: {reason}")]
-    JsonParseFailed {
-        reason: String,
-    },
+    JsonParseFailed { reason: String },
     #[error("invalid regular expression")]
     InvalidRegularExpression,
     #[error("{0}")]
@@ -201,7 +188,9 @@ pub enum EvalError {
     #[error("{0}")]
     ExistsFailed(String),
     /// Decoding an expression input would exceed the host's read allowance.
-    #[error("read memory limit exceeded: requires {required_bytes} bytes, limit {limit_bytes} bytes")]
+    #[error(
+        "read memory limit exceeded: requires {required_bytes} bytes, limit {limit_bytes} bytes"
+    )]
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
@@ -421,7 +410,11 @@ fn dispatch_binop(
                 s.push_str(b);
                 Ok(Value::Text(Arc::from(s)))
             }
-            _ => Err(EvalError::OperatorMismatch { op, lhs: l.data_type(), rhs: r.data_type() }),
+            _ => Err(EvalError::OperatorMismatch {
+                op,
+                lhs: l.data_type(),
+                rhs: r.data_type(),
+            }),
         },
         BinOp::Eq | BinOp::IsNotDistinctFrom => Ok(Value::Boolean(values_equal(&l, &r))),
         BinOp::Ne | BinOp::IsDistinctFrom => Ok(Value::Boolean(!values_equal(&l, &r))),
@@ -434,10 +427,19 @@ fn dispatch_binop(
 }
 
 fn arith_mismatch(op: BinOp, dt: DataType) -> EvalError {
-    EvalError::OperatorMismatch { op, lhs: dt, rhs: dt }
+    EvalError::OperatorMismatch {
+        op,
+        lhs: dt,
+        rhs: dt,
+    }
 }
 
-fn arith_add_sub_mul(op: BinOp, return_type: DataType, l: Value, r: Value) -> Result<Value, EvalError> {
+fn arith_add_sub_mul(
+    op: BinOp,
+    return_type: DataType,
+    l: Value,
+    r: Value,
+) -> Result<Value, EvalError> {
     let overflow = || EvalError::ArithmeticOverflow { op };
     match (return_type, op) {
         (DataType::Integer, _) => match (l, r) {
@@ -510,19 +512,26 @@ pub(crate) fn divide_signed_integers(l: &Value, r: &Value) -> Option<Result<Valu
     if denominator == 0 {
         return Some(Err(EvalError::DivisionByZero));
     }
-    Some(numerator.checked_div(denominator).map(result).ok_or(EvalError::ArithmeticOverflow { op: BinOp::Div }))
+    Some(
+        numerator
+            .checked_div(denominator)
+            .map(result)
+            .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Div }),
+    )
 }
 
 fn arith_mod(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalError> {
     match (entry.return_type, l, r) {
         (DataType::Integer, Value::Integer(_), Value::Integer(0))
         | (DataType::BigInt, Value::BigInt(_), Value::BigInt(0)) => Err(EvalError::DivisionByZero),
-        (DataType::Integer, Value::Integer(a), Value::Integer(b)) => {
-            a.checked_rem(b).map(Value::Integer).ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod })
-        }
-        (DataType::BigInt, Value::BigInt(a), Value::BigInt(b)) => {
-            a.checked_rem(b).map(Value::BigInt).ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod })
-        }
+        (DataType::Integer, Value::Integer(a), Value::Integer(b)) => a
+            .checked_rem(b)
+            .map(Value::Integer)
+            .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod }),
+        (DataType::BigInt, Value::BigInt(a), Value::BigInt(b)) => a
+            .checked_rem(b)
+            .map(Value::BigInt)
+            .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod }),
         (other, _, _) => Err(arith_mismatch(BinOp::Mod, other)),
     }
 }
@@ -579,7 +588,9 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (Value::Time(x), Value::Time(y)) => Some(x.cmp(y)),
         (Value::Uuid(x), Value::Uuid(y)) => Some(x.cmp(y)),
         (Value::Decimal(x), Value::Decimal(y)) => Some(x.cmp(y)),
-        (Value::Integer(_) | Value::Float(_) | Value::BigInt(_), _) => as_f64(a).partial_cmp(&as_f64(b)),
+        (Value::Integer(_) | Value::Float(_) | Value::BigInt(_), _) => {
+            as_f64(a).partial_cmp(&as_f64(b))
+        }
         _ => None,
     }
 }
@@ -594,12 +605,23 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn three_valued_logic(op: BinOp, absorbing: bool, l: &Value, r: &Value) -> Result<Value, EvalError> {
+fn three_valued_logic(
+    op: BinOp,
+    absorbing: bool,
+    l: &Value,
+    r: &Value,
+) -> Result<Value, EvalError> {
     match (l, r) {
-        (Value::Boolean(b), _) | (_, Value::Boolean(b)) if *b == absorbing => Ok(Value::Boolean(absorbing)),
+        (Value::Boolean(b), _) | (_, Value::Boolean(b)) if *b == absorbing => {
+            Ok(Value::Boolean(absorbing))
+        }
         (Value::Boolean(_), Value::Boolean(_)) => Ok(Value::Boolean(!absorbing)),
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        _ => Err(EvalError::OperatorMismatch { op, lhs: l.data_type(), rhs: r.data_type() }),
+        _ => Err(EvalError::OperatorMismatch {
+            op,
+            lhs: l.data_type(),
+            rhs: r.data_type(),
+        }),
     }
 }
 
@@ -615,8 +637,11 @@ fn apply_implicit_cast(value: &Value, src: DataType, target: DataType) -> Result
     if src == target {
         return Ok(value.clone());
     }
-    coerce_via_catalog(value, src, target, None)
-        .map_err(|reason| EvalError::ImplicitCastFailed { from: src, to: target, reason })
+    coerce_via_catalog(value, src, target, None).map_err(|reason| EvalError::ImplicitCastFailed {
+        from: src,
+        to: target,
+        reason,
+    })
 }
 
 fn eval_cast(
@@ -633,7 +658,11 @@ fn eval_cast(
     if src == target {
         return Ok(v);
     }
-    let cast_err = |reason| EvalError::CastFailed { from: src, to: target, reason };
+    let cast_err = |reason| EvalError::CastFailed {
+        from: src,
+        to: target,
+        reason,
+    };
     if let (Value::Text(text), DataType::Json) = (&v, target) {
         return reddb_types::coerce::cast_text_to_sql_json(text).map_err(cast_err);
     }
@@ -660,16 +689,22 @@ fn eval_function(
 ) -> Result<Value, EvalError> {
     if name == reddb_rql::ast::EXISTS_EXPR {
         let Some((Expr::Subquery { query, .. }, parameters)) = args.split_first() else {
-            return Err(EvalError::ExistsFailed("EXISTS requires a SELECT subquery".into()));
+            return Err(EvalError::ExistsFailed(
+                "EXISTS requires a SELECT subquery".into(),
+            ));
         };
         let parameters = parameters
             .iter()
             .map(|arg| evaluate_with_literal_decoder(arg, row, decode_literal))
             .collect::<Result<Vec<_>, _>>()?;
-        return row.evaluate_exists(&query.query, &parameters).map(Value::Boolean);
+        return row
+            .evaluate_exists(&query.query, &parameters)
+            .map(Value::Boolean);
     }
     if name.eq_ignore_ascii_case("CRON_OCCURRENCES") {
-        return Err(EvalError::CronFailed("cron_occurrences requires a top-level SELECT projection".into()));
+        return Err(EvalError::CronFailed(
+            "cron_occurrences requires a top-level SELECT projection".into(),
+        ));
     }
     if name.eq_ignore_ascii_case("COALESCE") {
         for arg in args {
@@ -709,30 +744,47 @@ fn eval_function(
             .map_err(EvalError::InvalidArrayFunctionArgument);
     }
     if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
-        return function.evaluate(&arg_values).ok_or_else(|| unknown_fn(name, &arg_values));
+        return function
+            .evaluate(&arg_values)
+            .ok_or_else(|| unknown_fn(name, &arg_values));
     }
     if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         return match arg_values.as_slice() {
             [Value::Text(text), Value::Text(pattern)] => row
                 .regex_cache()
-                .map_or_else(|| regex_is_match(text, pattern), |cache| cache.is_match(text, pattern))
+                .map_or_else(
+                    || regex_is_match(text, pattern),
+                    |cache| cache.is_match(text, pattern),
+                )
                 .map(Value::Boolean)
                 .map_err(|_| EvalError::InvalidRegularExpression),
-            [Value::Null, Value::Null | Value::Text(_)] | [Value::Text(_), Value::Null] => Ok(Value::Null),
+            [Value::Null, Value::Null | Value::Text(_)] | [Value::Text(_), Value::Null] => {
+                Ok(Value::Null)
+            }
             _ => Err(EvalError::RegexArgumentType),
         };
     }
     let arg_types: Vec<DataType> = arg_values.iter().map(Value::data_type).collect();
 
     if arg_values.iter().any(Value::is_null)
-        && FUNCTION_CATALOG.iter().any(|e| e.name.eq_ignore_ascii_case(name))
-        && FUNCTION_CATALOG.iter().filter(|e| e.name.eq_ignore_ascii_case(name)).all(|e| !e.variadic)
+        && FUNCTION_CATALOG
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(name))
+        && FUNCTION_CATALOG
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(name))
+            .all(|e| !e.variadic)
     {
         return Ok(Value::Null);
     }
 
-    let (entry, coercions) = coercion_spine::resolve_function(name, &arg_types)
-        .ok_or_else(|| EvalError::UnknownFunction { name: name.to_string(), args: arg_types.clone() })?;
+    let (entry, coercions) =
+        coercion_spine::resolve_function(name, &arg_types).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.to_string(),
+                args: arg_types.clone(),
+            }
+        })?;
 
     let mut coerced = Vec::with_capacity(arg_values.len());
     for (idx, value) in arg_values.into_iter().enumerate() {
@@ -774,10 +826,14 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
             Value::Text(s) => Ok(Value::Integer(s.chars().count() as i64)),
             _ => Err(err()),
         },
-        "STARTS_WITH" | "STRPOS" => super::runtime::text::postgres_text_search(name, args).ok_or_else(err),
-        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => super::runtime::text::postgres_text_function(name, args)
-            .map_err(EvalError::InvalidTextFunctionArgument)?
-            .ok_or_else(err),
+        "STARTS_WITH" | "STRPOS" => {
+            super::runtime::text::postgres_text_search(name, args).ok_or_else(err)
+        }
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::runtime::text::postgres_text_function(name, args)
+                .map_err(EvalError::InvalidTextFunctionArgument)?
+                .ok_or_else(err)
+        }
         "OCTET_LENGTH" => match &args[0] {
             Value::Text(s) => Ok(Value::Integer(s.len() as i64)),
             Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),
@@ -799,18 +855,43 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
         "JSON_EXTRACT_TEXT" => Ok(json_extract_value(&args[0], &args[1], true)),
         "CONTAINS" => Ok(contains_value(&args[0], &args[1])),
         "ABS" => match &args[0] {
-            Value::Integer(n) => n.checked_abs().map(Value::Integer).ok_or(EvalError::ArithmeticOverflow { op: BinOp::Sub }),
-            Value::BigInt(n) => n.checked_abs().map(Value::BigInt).ok_or(EvalError::ArithmeticOverflow { op: BinOp::Sub }),
+            Value::Integer(n) => n
+                .checked_abs()
+                .map(Value::Integer)
+                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Sub }),
+            Value::BigInt(n) => n
+                .checked_abs()
+                .map(Value::BigInt)
+                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Sub }),
             Value::Float(n) => Ok(Value::Float(n.abs())),
-            Value::Decimal(n) => n.checked_abs().map(Value::Decimal).ok_or(EvalError::ArithmeticOverflow { op: BinOp::Sub }),
+            Value::Decimal(n) => n
+                .checked_abs()
+                .map(Value::Decimal)
+                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Sub }),
             _ => Err(err()),
         },
-        "SQRT" => unary_math(name, args, |x| (x >= 0.0).then(|| x.sqrt()).ok_or("input must be greater than or equal to zero")),
+        "SQRT" => unary_math(name, args, |x| {
+            (x >= 0.0)
+                .then(|| x.sqrt())
+                .ok_or("input must be greater than or equal to zero")
+        }),
         "POWER" | "POW" => binary_math(name, args, |base, exp| Ok(base.powf(exp))),
         "EXP" => unary_math(name, args, |x| Ok(x.exp())),
-        "LN" => unary_math(name, args, |x| (x > 0.0).then(|| x.ln()).ok_or("input must be greater than zero")),
-        "LOG10" => unary_math(name, args, |x| (x > 0.0).then(|| x.log10()).ok_or("input must be greater than zero")),
-        "LOG" if args.len() == 1 => unary_math(name, args, |x| (x > 0.0).then(|| x.log10()).ok_or("input must be greater than zero")),
+        "LN" => unary_math(name, args, |x| {
+            (x > 0.0)
+                .then(|| x.ln())
+                .ok_or("input must be greater than zero")
+        }),
+        "LOG10" => unary_math(name, args, |x| {
+            (x > 0.0)
+                .then(|| x.log10())
+                .ok_or("input must be greater than zero")
+        }),
+        "LOG" if args.len() == 1 => unary_math(name, args, |x| {
+            (x > 0.0)
+                .then(|| x.log10())
+                .ok_or("input must be greater than zero")
+        }),
         "LOG" => binary_math(name, args, |base, x| {
             if base <= 0.0 {
                 Err("base must be greater than zero")
@@ -825,13 +906,25 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
         "SIN" => unary_math(name, args, |x| Ok(x.sin())),
         "COS" => unary_math(name, args, |x| Ok(x.cos())),
         "TAN" => unary_math(name, args, |x| Ok(x.tan())),
-        "ASIN" | "ARCSIN" => unary_math(name, args, |x| (-1.0..=1.0).contains(&x).then(|| x.asin()).ok_or("input must be between -1 and 1")),
-        "ACOS" | "ARCCOS" => unary_math(name, args, |x| (-1.0..=1.0).contains(&x).then(|| x.acos()).ok_or("input must be between -1 and 1")),
+        "ASIN" | "ARCSIN" => unary_math(name, args, |x| {
+            (-1.0..=1.0)
+                .contains(&x)
+                .then(|| x.asin())
+                .ok_or("input must be between -1 and 1")
+        }),
+        "ACOS" | "ARCCOS" => unary_math(name, args, |x| {
+            (-1.0..=1.0)
+                .contains(&x)
+                .then(|| x.acos())
+                .ok_or("input must be between -1 and 1")
+        }),
         "ATAN" | "ARCTAN" => unary_math(name, args, |x| Ok(x.atan())),
         "ATAN2" => binary_math(name, args, |y, x| Ok(y.atan2(x))),
         "COT" => unary_math(name, args, |x| {
             let tan = x.tan();
-            (tan != 0.0).then(|| 1.0 / tan).ok_or("input must not produce zero tangent")
+            (tan != 0.0)
+                .then(|| 1.0 / tan)
+                .ok_or("input must not produce zero tangent")
         }),
         "DEGREES" => unary_math(name, args, |x| Ok(x.to_degrees())),
         "RADIANS" => unary_math(name, args, |x| Ok(x.to_radians())),
@@ -1155,15 +1248,27 @@ mod tests {
     use reddb_rql::ast::Span;
 
     fn lit(value: Value) -> Expr {
-        Expr::Literal { value, span: Span::synthetic() }
+        Expr::Literal {
+            value,
+            span: Span::synthetic(),
+        }
     }
 
     fn binop(op: BinOp, l: Expr, r: Expr) -> Expr {
-        Expr::BinaryOp { op, lhs: Box::new(l), rhs: Box::new(r), span: Span::synthetic() }
+        Expr::BinaryOp {
+            op,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+            span: Span::synthetic(),
+        }
     }
 
     fn call(name: &str, args: Vec<Value>) -> Expr {
-        Expr::FunctionCall { name: name.into(), args: args.into_iter().map(lit).collect(), span: Span::synthetic() }
+        Expr::FunctionCall {
+            name: name.into(),
+            args: args.into_iter().map(lit).collect(),
+            span: Span::synthetic(),
+        }
     }
 
     fn eval(expr: &Expr) -> Result<Value, EvalError> {
@@ -1184,89 +1289,166 @@ mod tests {
 
     #[test]
     fn integer_addition_overflow_surfaces_as_eval_error() {
-        assert_eq!(eval_binop(BinOp::Add, Value::Integer(i64::MAX), Value::Integer(1)), Err(EvalError::ArithmeticOverflow { op: BinOp::Add }));
+        assert_eq!(
+            eval_binop(BinOp::Add, Value::Integer(i64::MAX), Value::Integer(1)),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Add })
+        );
     }
 
     #[test]
     fn integer_multiplication_overflow_surfaces_as_eval_error() {
-        assert_eq!(eval_binop(BinOp::Mul, Value::Integer(i64::MAX), Value::Integer(2)), Err(EvalError::ArithmeticOverflow { op: BinOp::Mul }));
+        assert_eq!(
+            eval_binop(BinOp::Mul, Value::Integer(i64::MAX), Value::Integer(2)),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Mul })
+        );
     }
 
     #[test]
     fn integer_subtraction_overflow_surfaces_as_eval_error() {
-        assert_eq!(eval_binop(BinOp::Sub, Value::Integer(i64::MIN), Value::Integer(1)), Err(EvalError::ArithmeticOverflow { op: BinOp::Sub }));
+        assert_eq!(
+            eval_binop(BinOp::Sub, Value::Integer(i64::MIN), Value::Integer(1)),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Sub })
+        );
     }
 
     #[test]
     fn unary_neg_overflow_on_min_int_surfaces_as_eval_error() {
-        let expr = Expr::UnaryOp { op: UnaryOp::Neg, operand: Box::new(lit(Value::Integer(i64::MIN))), span: Span::synthetic() };
-        assert_eq!(eval(&expr), Err(EvalError::ArithmeticOverflow { op: BinOp::Sub }));
+        let expr = Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand: Box::new(lit(Value::Integer(i64::MIN))),
+            span: Span::synthetic(),
+        };
+        assert_eq!(
+            eval(&expr),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Sub })
+        );
     }
 
     #[test]
     fn null_propagates_through_arithmetic() {
-        assert_eq!(eval_binop(BinOp::Add, Value::Null, Value::Integer(7)), Ok(Value::Null));
+        assert_eq!(
+            eval_binop(BinOp::Add, Value::Null, Value::Integer(7)),
+            Ok(Value::Null)
+        );
     }
 
     #[test]
     fn null_propagates_through_comparison() {
-        assert_eq!(eval_binop(BinOp::Lt, Value::Integer(1), Value::Null), Ok(Value::Null));
+        assert_eq!(
+            eval_binop(BinOp::Lt, Value::Integer(1), Value::Null),
+            Ok(Value::Null)
+        );
     }
 
     #[test]
     fn null_propagates_through_concat() {
-        assert_eq!(eval_binop(BinOp::Concat, Value::Text(Arc::from("hi")), Value::Null), Ok(Value::Null));
+        assert_eq!(
+            eval_binop(BinOp::Concat, Value::Text(Arc::from("hi")), Value::Null),
+            Ok(Value::Null)
+        );
     }
 
     #[test]
     fn three_valued_and_returns_false_when_one_side_false_even_with_null() {
-        assert_eq!(eval_binop(BinOp::And, Value::Null, Value::Boolean(false)), Ok(Value::Boolean(false)));
+        assert_eq!(
+            eval_binop(BinOp::And, Value::Null, Value::Boolean(false)),
+            Ok(Value::Boolean(false))
+        );
     }
 
     #[test]
     fn three_valued_or_returns_true_when_one_side_true_even_with_null() {
-        assert_eq!(eval_binop(BinOp::Or, Value::Null, Value::Boolean(true)), Ok(Value::Boolean(true)));
+        assert_eq!(
+            eval_binop(BinOp::Or, Value::Null, Value::Boolean(true)),
+            Ok(Value::Boolean(true))
+        );
     }
 
     #[test]
     fn three_valued_and_returns_null_for_null_and_true() {
-        assert_eq!(eval_binop(BinOp::And, Value::Null, Value::Boolean(true)), Ok(Value::Null));
+        assert_eq!(
+            eval_binop(BinOp::And, Value::Null, Value::Boolean(true)),
+            Ok(Value::Null)
+        );
     }
 
     #[test]
     fn implicit_cast_triggers_for_decimal_plus_integer() {
-        assert_eq!(eval_binop(BinOp::Add, Value::Decimal(10000), Value::Integer(2)), Ok(Value::Decimal(30000)));
+        assert_eq!(
+            eval_binop(BinOp::Add, Value::Decimal(10000), Value::Integer(2)),
+            Ok(Value::Decimal(30000))
+        );
     }
 
     #[test]
     fn integer_plus_bigint_resolves_to_preferred_float_overload() {
-        assert_eq!(eval_binop(BinOp::Add, Value::Integer(5), Value::BigInt(40_000_000_000)), Ok(Value::Float(40_000_000_005.0)));
+        assert_eq!(
+            eval_binop(BinOp::Add, Value::Integer(5), Value::BigInt(40_000_000_000)),
+            Ok(Value::Float(40_000_000_005.0))
+        );
     }
 
     #[test]
     fn integer_predicates_preserve_precision_across_signed_and_unsigned_boundaries() {
         let mut values = Vec::new();
-        for n in [i64::MIN, -1, 0, 9_007_199_254_740_992, 9_007_199_254_740_993, i64::MAX] {
+        for n in [
+            i64::MIN,
+            -1,
+            0,
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            i64::MAX,
+        ] {
             values.push((Value::Integer(n), i128::from(n)));
             values.push((Value::BigInt(n), i128::from(n)));
         }
-        for n in [0, 9_007_199_254_740_992, 9_007_199_254_740_993, i64::MAX as u64, u64::MAX - 1, u64::MAX] {
+        for n in [
+            0,
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            i64::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
             values.push((Value::UnsignedInteger(n), i128::from(n)));
         }
         for (left, le) in &values {
             for (right, re) in &values {
                 for (op, expected) in [
-                    (BinOp::Eq, le == re), (BinOp::Ne, le != re), (BinOp::Lt, le < re),
-                    (BinOp::Le, le <= re), (BinOp::Gt, le > re), (BinOp::Ge, le >= re),
+                    (BinOp::Eq, le == re),
+                    (BinOp::Ne, le != re),
+                    (BinOp::Lt, le < re),
+                    (BinOp::Le, le <= re),
+                    (BinOp::Gt, le > re),
+                    (BinOp::Ge, le >= re),
                 ] {
-                    assert_eq!(eval_binop(op, left.clone(), right.clone()).expect("cmp"), Value::Boolean(expected), "{left:?} {op:?} {right:?}");
+                    assert_eq!(
+                        eval_binop(op, left.clone(), right.clone()).expect("cmp"),
+                        Value::Boolean(expected),
+                        "{left:?} {op:?} {right:?}"
+                    );
                 }
                 for negated in [false, true] {
                     let expected = (le == re) != negated;
-                    let membership = Expr::InList { target: Box::new(lit(left.clone())), values: vec![lit(right.clone())], negated, span: Span::synthetic() };
-                    let interval = Expr::Between { target: Box::new(lit(left.clone())), low: Box::new(lit(right.clone())), high: Box::new(lit(right.clone())), negated, span: Span::synthetic() };
+                    let membership = Expr::InList {
+                        target: Box::new(lit(left.clone())),
+                        values: vec![lit(right.clone())],
+                        negated,
+                        span: Span::synthetic(),
+                    };
+                    let interval = Expr::Between {
+                        target: Box::new(lit(left.clone())),
+                        low: Box::new(lit(right.clone())),
+                        high: Box::new(lit(right.clone())),
+                        negated,
+                        span: Span::synthetic(),
+                    };
                     for expr in [membership, interval] {
-                        assert_eq!(eval(&expr).expect("predicate"), Value::Boolean(expected), "{expr:?}");
+                        assert_eq!(
+                            eval(&expr).expect("predicate"),
+                            Value::Boolean(expected),
+                            "{expr:?}"
+                        );
                     }
                 }
             }
@@ -1275,7 +1457,10 @@ mod tests {
 
     #[test]
     fn implicit_cast_promotes_integer_to_float_for_float_addition() {
-        assert_eq!(eval_binop(BinOp::Add, Value::Integer(2), Value::Float(0.5)), Ok(Value::Float(2.5)));
+        assert_eq!(
+            eval_binop(BinOp::Add, Value::Integer(2), Value::Float(0.5)),
+            Ok(Value::Float(2.5))
+        );
     }
 
     #[test]
@@ -1284,7 +1469,11 @@ mod tests {
             (Value::Integer(7), Value::Integer(2), Value::Integer(3)),
             (Value::Integer(-7), Value::Integer(2), Value::Integer(-3)),
             (Value::Integer(7), Value::BigInt(-2), Value::BigInt(-3)),
-            (Value::BigInt(9_007_199_254_740_995), Value::Integer(2), Value::BigInt(4_503_599_627_370_497)),
+            (
+                Value::BigInt(9_007_199_254_740_995),
+                Value::Integer(2),
+                Value::BigInt(4_503_599_627_370_497),
+            ),
             (Value::BigInt(-7), Value::BigInt(-2), Value::BigInt(3)),
             (Value::Integer(7), Value::Float(2.0), Value::Float(3.5)),
             (Value::Float(7.0), Value::BigInt(2), Value::Float(3.5)),
@@ -1296,12 +1485,18 @@ mod tests {
 
     #[test]
     fn integer_division_overflow_is_eval_error() {
-        assert_eq!(eval_binop(BinOp::Div, Value::BigInt(i64::MIN), Value::Integer(-1)), Err(EvalError::ArithmeticOverflow { op: BinOp::Div }));
+        assert_eq!(
+            eval_binop(BinOp::Div, Value::BigInt(i64::MIN), Value::Integer(-1)),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Div })
+        );
     }
 
     #[test]
     fn division_by_zero_is_eval_error() {
-        assert_eq!(eval_binop(BinOp::Div, Value::Integer(7), Value::Integer(0)), Err(EvalError::DivisionByZero));
+        assert_eq!(
+            eval_binop(BinOp::Div, Value::Integer(7), Value::Integer(0)),
+            Err(EvalError::DivisionByZero)
+        );
     }
 
     #[test]
@@ -1314,22 +1509,49 @@ mod tests {
 
     #[test]
     fn coalesce_returns_first_non_null() {
-        assert_eq!(eval(&call("COALESCE", vec![Value::Null, Value::Null, Value::Integer(42), Value::Integer(99)])), Ok(Value::Integer(42)));
+        assert_eq!(
+            eval(&call(
+                "COALESCE",
+                vec![
+                    Value::Null,
+                    Value::Null,
+                    Value::Integer(42),
+                    Value::Integer(99)
+                ]
+            )),
+            Ok(Value::Integer(42))
+        );
     }
 
     #[test]
     fn coalesce_all_null_returns_null() {
-        assert_eq!(eval(&call("COALESCE", vec![Value::Null, Value::Null])), Ok(Value::Null));
+        assert_eq!(
+            eval(&call("COALESCE", vec![Value::Null, Value::Null])),
+            Ok(Value::Null)
+        );
     }
 
     #[test]
     fn variadic_concat_owns_null_semantics() {
-        assert_eq!(eval(&call("CONCAT", vec![Value::Text(Arc::from("red")), Value::Null, Value::Text(Arc::from("db"))])), Ok(Value::Text(Arc::from("reddb"))));
+        assert_eq!(
+            eval(&call(
+                "CONCAT",
+                vec![
+                    Value::Text(Arc::from("red")),
+                    Value::Null,
+                    Value::Text(Arc::from("db"))
+                ]
+            )),
+            Ok(Value::Text(Arc::from("reddb")))
+        );
     }
 
     #[test]
     fn upper_lower_dispatch_through_function_catalog() {
-        assert_eq!(eval(&call("UPPER", vec![Value::Text(Arc::from("hello"))])), Ok(Value::Text(Arc::from("HELLO"))));
+        assert_eq!(
+            eval(&call("UPPER", vec![Value::Text(Arc::from("hello"))])),
+            Ok(Value::Text(Arc::from("HELLO")))
+        );
     }
 
     #[test]
@@ -1374,7 +1596,11 @@ mod tests {
     #[test]
     fn is_null_handles_null_and_non_null() {
         for (val, expected) in [(Value::Null, true), (Value::Integer(7), false)] {
-            let expr = Expr::IsNull { operand: Box::new(lit(val)), negated: false, span: Span::synthetic() };
+            let expr = Expr::IsNull {
+                operand: Box::new(lit(val)),
+                negated: false,
+                span: Span::synthetic(),
+            };
             assert_eq!(eval(&expr), Ok(Value::Boolean(expected)));
         }
     }
@@ -1407,32 +1633,63 @@ mod tests {
     #[test]
     fn column_lookup_walks_field_ref() {
         let row = |field: &FieldRef| match field {
-            FieldRef::TableColumn { table, column } if table == "t" && column == "x" => Some(Value::Integer(11)),
+            FieldRef::TableColumn { table, column } if table == "t" && column == "x" => {
+                Some(Value::Integer(11))
+            }
             _ => None,
         };
-        let expr = Expr::Column { field: FieldRef::TableColumn { table: "t".into(), column: "x".into() }, span: Span::synthetic() };
+        let expr = Expr::Column {
+            field: FieldRef::TableColumn {
+                table: "t".into(),
+                column: "x".into(),
+            },
+            span: Span::synthetic(),
+        };
         assert_eq!(evaluate(&expr, &row), Ok(Value::Integer(11)));
     }
 
     #[test]
     fn missing_column_surfaces_unknown_column() {
-        let expr = Expr::Column { field: FieldRef::TableColumn { table: "t".into(), column: "missing".into() }, span: Span::synthetic() };
+        let expr = Expr::Column {
+            field: FieldRef::TableColumn {
+                table: "t".into(),
+                column: "missing".into(),
+            },
+            span: Span::synthetic(),
+        };
         assert!(matches!(eval(&expr), Err(EvalError::UnknownColumn(_))));
     }
 
     #[test]
     fn parameter_without_bind_is_eval_error() {
-        assert_eq!(eval(&Expr::Parameter { index: 1, span: Span::synthetic() }), Err(EvalError::UnboundParameter(1)));
+        assert_eq!(
+            eval(&Expr::Parameter {
+                index: 1,
+                span: Span::synthetic()
+            }),
+            Err(EvalError::UnboundParameter(1))
+        );
     }
 
     #[test]
     fn cast_integer_to_text_uses_explicit_path() {
-        let expr = Expr::Cast { inner: Box::new(lit(Value::Integer(42))), target: DataType::Text, span: Span::synthetic() };
+        let expr = Expr::Cast {
+            inner: Box::new(lit(Value::Integer(42))),
+            target: DataType::Text,
+            span: Span::synthetic(),
+        };
         assert_eq!(eval(&expr), Ok(Value::Text(Arc::from("42"))));
     }
 
     #[test]
     fn concat_returns_text() {
-        assert_eq!(eval_binop(BinOp::Concat, Value::Text(Arc::from("foo")), Value::Text(Arc::from("bar"))), Ok(Value::Text(Arc::from("foobar"))));
+        assert_eq!(
+            eval_binop(
+                BinOp::Concat,
+                Value::Text(Arc::from("foo")),
+                Value::Text(Arc::from("bar"))
+            ),
+            Ok(Value::Text(Arc::from("foobar")))
+        );
     }
 }

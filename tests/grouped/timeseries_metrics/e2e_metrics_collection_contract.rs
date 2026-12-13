@@ -1,7 +1,7 @@
 use crate::support::{exec, in_memory_runtime as runtime, text_ref as text};
 
-use reddb::catalog::{CollectionModel, SchemaMode};
 use crate::support::{checkpoint_and_reopen, PersistentDbPath};
+use reddb::catalog::{CollectionModel, SchemaMode};
 
 #[test]
 fn create_metrics_persists_minimal_contract_and_introspection() {

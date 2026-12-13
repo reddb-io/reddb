@@ -197,7 +197,9 @@ mod tests {
         assert!(flag.required && flag.expects_value && flag.value_type == ValueType::String);
 
         let bool_flag = FlagSchema::boolean("verbose").hidden();
-        assert!(bool_flag.value_type == ValueType::Bool && !bool_flag.expects_value && bool_flag.hidden);
+        assert!(
+            bool_flag.value_type == ValueType::Bool && !bool_flag.expects_value && bool_flag.hidden
+        );
 
         let globals = global_flags();
         assert!(globals.len() >= 6);
@@ -234,7 +236,13 @@ mod tests {
     #[test]
     fn command_path_and_parsed_command_helpers() {
         for (domain, resource, verb, canonical, complete) in [
-            ("server", Some("grpc"), Some("start"), "server/grpc/start", true),
+            (
+                "server",
+                Some("grpc"),
+                Some("start"),
+                "server/grpc/start",
+                true,
+            ),
             ("query", Some("sql"), None, "query/sql", false),
             ("health", None, None, "health", false),
         ] {
@@ -248,7 +256,8 @@ mod tests {
         }
 
         let mut cmd = ParsedCommand::new();
-        cmd.flags.insert("output".into(), FlagValue::Str("json".into()));
+        cmd.flags
+            .insert("output".into(), FlagValue::Str("json".into()));
         cmd.flags.insert("verbose".into(), FlagValue::Bool(true));
         cmd.flags.insert("quiet".into(), FlagValue::Bool(false));
         cmd.flags.insert("count".into(), FlagValue::Count(3));

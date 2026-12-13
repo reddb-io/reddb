@@ -72,15 +72,25 @@ impl Server {
         let address = listener.local_addr().expect("addr");
         let rt_listener = Arc::clone(&runtime);
         let listener = tokio::spawn(async move {
-            start_redwire_listener_on(listener, rt_listener).await.expect("RedWire listener");
+            start_redwire_listener_on(listener, rt_listener)
+                .await
+                .expect("RedWire listener");
         });
-        Self { address, runtime, auth, listener }
+        Self {
+            address,
+            runtime,
+            auth,
+            listener,
+        }
     }
 
     async fn connect(&self, auth: Auth) -> RedWireClient {
         timeout(
             REQUEST_TIMEOUT,
-            RedWireClient::connect(ConnectOptions::new(self.address.ip().to_string(), self.address.port()).with_auth(auth)),
+            RedWireClient::connect(
+                ConnectOptions::new(self.address.ip().to_string(), self.address.port())
+                    .with_auth(auth),
+            ),
         )
         .await
         .expect("handshake deadline")
@@ -88,7 +98,11 @@ impl Server {
     }
 
     async fn basic(&self, user: &str) -> RedWireClient {
-        self.connect(Auth::Basic { user: user.into(), pass: LOGIN_PASSWORD.into() }).await
+        self.connect(Auth::Basic {
+            user: user.into(),
+            pass: LOGIN_PASSWORD.into(),
+        })
+        .await
     }
 
     async fn tenant_client(&self, tenant: &str, user: &str) -> RedWireClient {
@@ -104,7 +118,13 @@ impl Server {
     async fn wait_for_connections(&self, count: usize) {
         timeout(REQUEST_TIMEOUT, async {
             let target = count.to_string();
-            while self.runtime.health().diagnostics.get("runtime.active_connections") != Some(&target) {
+            while self
+                .runtime
+                .health()
+                .diagnostics
+                .get("runtime.active_connections")
+                != Some(&target)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -116,7 +136,9 @@ impl Server {
         self.wait_for_connections(0).await;
         self.listener.abort();
         let _ = (&mut self.listener).await;
-        self.runtime.checkpoint().expect("checkpoint before restart");
+        self.runtime
+            .checkpoint()
+            .expect("checkpoint before restart");
     }
 }
 
@@ -178,33 +200,95 @@ async fn client_queries_use_prefix_secrets_without_revealing_them_and_grants_are
     }
 
     let mut reader = server.basic("reader").await;
-    assert_eq!(value(&mut reader, "SELECT $secrets.app.a.b.c.token AS value").await, ValueOut::Null);
+    assert_eq!(
+        value(&mut reader, "SELECT $secrets.app.a.b.c.token AS value").await,
+        ValueOut::Null
+    );
     denied(&mut reader, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
 
     grant(&mut admin, "query-access", r#"["select"]"#, "*", "reader").await;
-    grant(&mut admin, "prefix-use", r#"["vault:use"]"#, "vault:app.a.b.c.*", "reader").await;
-    query(&mut admin, "VAULT PUT app.a.b.c.future = 'synthetic-allowed'").await;
+    grant(
+        &mut admin,
+        "prefix-use",
+        r#"["vault:use"]"#,
+        "vault:app.a.b.c.*",
+        "reader",
+    )
+    .await;
+    query(
+        &mut admin,
+        "VAULT PUT app.a.b.c.future = 'synthetic-allowed'",
+    )
+    .await;
     for key in ["token", "future"] {
-        assert_eq!(value(&mut reader, &format!("SELECT $secrets.app.a.b.c.{key} AS value")).await, ValueOut::String("***".into()));
+        assert_eq!(
+            value(
+                &mut reader,
+                &format!("SELECT $secrets.app.a.b.c.{key} AS value")
+            )
+            .await,
+            ValueOut::String("***".into())
+        );
     }
     let selected = query(&mut reader, "SELECT id, LENGTH($secrets.app.a.b.c.token) AS value FROM probes WHERE token = $secrets.app.a.b.c.token").await;
-    assert_eq!(selected.rows, vec![vec![("id".into(), ValueOut::Integer(1)), ("value".into(), ValueOut::String("***".into()))]]);
+    assert_eq!(
+        selected.rows,
+        vec![vec![
+            ("id".into(), ValueOut::Integer(1)),
+            ("value".into(), ValueOut::String("***".into()))
+        ]]
+    );
     assert!(!format!("{selected:?}").contains("synthetic-allowed"));
-    assert_eq!(value(&mut reader, "SELECT $secrets.app.a.b.cx.token AS value").await, ValueOut::Null);
+    assert_eq!(
+        value(&mut reader, "SELECT $secrets.app.a.b.cx.token AS value").await,
+        ValueOut::Null
+    );
     denied(&mut reader, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
 
-    grant(&mut admin, "prefix-reveal", r#"["vault:reveal"]"#, "vault:app.a.b.c.*", "reader").await;
-    assert_eq!(value(&mut reader, "VAULT REVEAL app.a.b.c.token").await, ValueOut::String("synthetic-allowed".into()));
-    query(&mut admin, "VAULT ROTATE app.a.b.c.token = 'synthetic-rotated'").await;
-    denied(&mut reader, "VAULT REVEAL app.a.b.c.token VERSION 1", "vault:reveal_history").await;
+    grant(
+        &mut admin,
+        "prefix-reveal",
+        r#"["vault:reveal"]"#,
+        "vault:app.a.b.c.*",
+        "reader",
+    )
+    .await;
+    assert_eq!(
+        value(&mut reader, "VAULT REVEAL app.a.b.c.token").await,
+        ValueOut::String("synthetic-allowed".into())
+    );
+    query(
+        &mut admin,
+        "VAULT ROTATE app.a.b.c.token = 'synthetic-rotated'",
+    )
+    .await;
+    denied(
+        &mut reader,
+        "VAULT REVEAL app.a.b.c.token VERSION 1",
+        "vault:reveal_history",
+    )
+    .await;
 
-    grant(&mut admin, "prefix-history", r#"["vault:reveal_history"]"#, "vault:app.a.b.c.*", "reader").await;
-    assert_eq!(value(&mut reader, "VAULT REVEAL app.a.b.c.token VERSION 1").await, ValueOut::String("synthetic-allowed".into()));
+    grant(
+        &mut admin,
+        "prefix-history",
+        r#"["vault:reveal_history"]"#,
+        "vault:app.a.b.c.*",
+        "reader",
+    )
+    .await;
+    assert_eq!(
+        value(&mut reader, "VAULT REVEAL app.a.b.c.token VERSION 1").await,
+        ValueOut::String("synthetic-allowed".into())
+    );
 
     query(&mut admin, "DETACH POLICY 'prefix-reveal' FROM USER reader").await;
     denied(&mut reader, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
     query(&mut admin, "DETACH POLICY 'prefix-use' FROM USER reader").await;
-    assert_eq!(value(&mut reader, "SELECT $secrets.app.a.b.c.token AS value").await, ValueOut::Null);
+    assert_eq!(
+        value(&mut reader, "SELECT $secrets.app.a.b.c.token AS value").await,
+        ValueOut::Null
+    );
 
     reader.close().await.expect("close");
     admin.close().await.expect("close");
@@ -216,15 +300,22 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
     let dir = tempfile::tempdir().expect("dir");
     let server = Server::start(&dir.path().join("tenants.rdb"), true).await;
     let auth = server.auth.as_ref().expect("auth");
-    auth.create_user("a", LOGIN_PASSWORD, Role::Read).expect("platform reader");
+    auth.create_user("a", LOGIN_PASSWORD, Role::Read)
+        .expect("platform reader");
     for tenant in ["acme", "globex"] {
-        auth.create_user_in_tenant(Some(tenant), "a", LOGIN_PASSWORD, Role::Read).expect("tenant reader");
-        auth.create_user_in_tenant(Some(tenant), "owner", LOGIN_PASSWORD, Role::Admin).expect("tenant owner");
+        auth.create_user_in_tenant(Some(tenant), "a", LOGIN_PASSWORD, Role::Read)
+            .expect("tenant reader");
+        auth.create_user_in_tenant(Some(tenant), "owner", LOGIN_PASSWORD, Role::Admin)
+            .expect("tenant owner");
         let id = format!("{tenant}-owner");
         let mut p = Policy::from_json_str(&format!(r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#)).expect("policy");
         p.tenant = Some(tenant.into());
         auth.put_policy(p).expect("put");
-        auth.attach_policy(PrincipalRef::User(UserId::from_parts(Some(tenant), "owner")), &id).expect("attach");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::from_parts(Some(tenant), "owner")),
+            &id,
+        )
+        .expect("attach");
     }
 
     let mut admin = server.basic("admin").await;
@@ -233,27 +324,76 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
     let mut owner = server.tenant_client("acme", "owner").await;
     let mut other_owner = server.tenant_client("globex", "owner").await;
     query(&mut owner, "VAULT PUT app.a.b.c.token = 'acme-value'").await;
-    query(&mut other_owner, "VAULT PUT app.a.b.c.token = 'globex-value'").await;
+    query(
+        &mut other_owner,
+        "VAULT PUT app.a.b.c.token = 'globex-value'",
+    )
+    .await;
 
     grant(&mut owner, "local-query", r#"["select"]"#, "*", "a").await;
-    grant(&mut owner, "local-use", r#"["vault:use"]"#, "vault:app.a.b.c.*", "a").await;
-    denied(&mut owner, "ATTACH POLICY 'local-use' TO USER globex.a", "across tenants").await;
+    grant(
+        &mut owner,
+        "local-use",
+        r#"["vault:use"]"#,
+        "vault:app.a.b.c.*",
+        "a",
+    )
+    .await;
+    denied(
+        &mut owner,
+        "ATTACH POLICY 'local-use' TO USER globex.a",
+        "across tenants",
+    )
+    .await;
 
     let mut local = server.tenant_client("acme", "a").await;
     let mut other = server.tenant_client("globex", "a").await;
     let mut platform = server.basic("a").await;
-    assert_eq!(value(&mut platform, "SELECT CURRENT_TENANT() AS value").await, ValueOut::Null);
-    assert_eq!(value(&mut local, "SELECT $secrets.app.a.b.c.token AS value").await, ValueOut::String("***".into()));
+    assert_eq!(
+        value(&mut platform, "SELECT CURRENT_TENANT() AS value").await,
+        ValueOut::Null
+    );
+    assert_eq!(
+        value(&mut local, "SELECT $secrets.app.a.b.c.token AS value").await,
+        ValueOut::String("***".into())
+    );
     for (scope, client) in [("globex", &mut other), ("platform", &mut platform)] {
-        assert_eq!(value(client, "SELECT $secrets.app.a.b.c.token AS value").await, ValueOut::Null, "{scope}");
+        assert_eq!(
+            value(client, "SELECT $secrets.app.a.b.c.token AS value").await,
+            ValueOut::Null,
+            "{scope}"
+        );
     }
-    assert_eq!(value(&mut local, "SELECT $secrets.platform.app.a.b.c.token AS value").await, ValueOut::Null);
+    assert_eq!(
+        value(
+            &mut local,
+            "SELECT $secrets.platform.app.a.b.c.token AS value"
+        )
+        .await,
+        ValueOut::Null
+    );
     denied(&mut local, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
 
-    grant(&mut owner, "local-reveal", r#"["vault:reveal"]"#, "vault:app.a.b.c.*", "a").await;
-    assert_eq!(value(&mut local, "VAULT REVEAL app.a.b.c.token").await, ValueOut::String("acme-value".into()));
-    assert_eq!(value(&mut other_owner, "VAULT REVEAL app.a.b.c.token").await, ValueOut::String("globex-value".into()));
-    assert_eq!(value(&mut admin, "VAULT REVEAL app.a.b.c.token").await, ValueOut::String("platform-value".into()));
+    grant(
+        &mut owner,
+        "local-reveal",
+        r#"["vault:reveal"]"#,
+        "vault:app.a.b.c.*",
+        "a",
+    )
+    .await;
+    assert_eq!(
+        value(&mut local, "VAULT REVEAL app.a.b.c.token").await,
+        ValueOut::String("acme-value".into())
+    );
+    assert_eq!(
+        value(&mut other_owner, "VAULT REVEAL app.a.b.c.token").await,
+        ValueOut::String("globex-value".into())
+    );
+    assert_eq!(
+        value(&mut admin, "VAULT REVEAL app.a.b.c.token").await,
+        ValueOut::String("platform-value".into())
+    );
 
     for c in [local, other, platform, owner, other_owner, admin] {
         c.close().await.expect("close");
@@ -270,8 +410,14 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
     query(&mut writer, "SET SECRET token = 'original'").await;
     query(&mut writer, "BEGIN").await;
     query(&mut writer, "SET SECRET token = 'pending'").await;
-    assert_eq!(value(&mut writer, "VAULT REVEAL red.vault.token").await, ValueOut::String("pending".into()));
-    assert_eq!(value(&mut observer, "VAULT REVEAL red.vault.token").await, ValueOut::String("original".into()));
+    assert_eq!(
+        value(&mut writer, "VAULT REVEAL red.vault.token").await,
+        ValueOut::String("pending".into())
+    );
+    assert_eq!(
+        value(&mut observer, "VAULT REVEAL red.vault.token").await,
+        ValueOut::String("original".into())
+    );
 
     query(&mut observer, "BEGIN").await;
     query(&mut observer, "SET SECRET separate = 'other-transaction'").await;
@@ -280,10 +426,19 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
     query(&mut writer, "SAVEPOINT before_change").await;
     query(&mut writer, "SET SECRET token = 'discarded'").await;
     query(&mut writer, "ROLLBACK TO SAVEPOINT before_change").await;
-    assert_eq!(value(&mut writer, "VAULT REVEAL red.vault.token").await, ValueOut::String("pending".into()));
+    assert_eq!(
+        value(&mut writer, "VAULT REVEAL red.vault.token").await,
+        ValueOut::String("pending".into())
+    );
     query(&mut writer, "COMMIT").await;
-    assert_eq!(value(&mut observer, "VAULT REVEAL red.vault.token").await, ValueOut::String("pending".into()));
-    assert_eq!(value(&mut observer, "SELECT $secrets.default.separate AS value").await, ValueOut::Null);
+    assert_eq!(
+        value(&mut observer, "VAULT REVEAL red.vault.token").await,
+        ValueOut::String("pending".into())
+    );
+    assert_eq!(
+        value(&mut observer, "SELECT $secrets.default.separate AS value").await,
+        ValueOut::Null
+    );
 
     query(&mut writer, "BEGIN").await;
     query(&mut writer, "SET SECRET token = 'abandoned'").await;
@@ -291,9 +446,18 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
     server.wait_for_connections(1).await;
     let mut reused = server.basic("admin").await;
     query(&mut reused, "BEGIN").await;
-    assert_eq!(value(&mut reused, "VAULT REVEAL red.vault.token").await, ValueOut::String("pending".into()));
+    assert_eq!(
+        value(&mut reused, "VAULT REVEAL red.vault.token").await,
+        ValueOut::String("pending".into())
+    );
     query(&mut reused, "COMMIT").await;
-    assert_eq!(query(&mut observer, "VAULT HISTORY red.vault.token").await.rows.len(), 2);
+    assert_eq!(
+        query(&mut observer, "VAULT HISTORY red.vault.token")
+            .await
+            .rows
+            .len(),
+        2
+    );
     reused.close().await.expect("close");
     observer.close().await.expect("close");
     server.stop().await;
@@ -327,7 +491,15 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("password.rdb");
     let mut bootstrap = Command::new(env!("CARGO_BIN_EXE_red"))
-        .args(["bootstrap", "--vault", "--username", "admin", "--password-stdin", "--json", "--path"])
+        .args([
+            "bootstrap",
+            "--vault",
+            "--username",
+            "admin",
+            "--password-stdin",
+            "--json",
+            "--path",
+        ])
         .arg(&path)
         .env("REDDB_VAULT_PASSPHRASE", VAULT_PASSWORD)
         .env_remove("REDDB_VAULT_PASSPHRASE_FILE")
@@ -338,35 +510,68 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
         .stderr(Stdio::piped())
         .spawn()
         .expect("bootstrap CLI");
-    bootstrap.stdin.take().expect("stdin").write_all(format!("{LOGIN_PASSWORD}\n").as_bytes()).expect("write");
+    bootstrap
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{LOGIN_PASSWORD}\n").as_bytes())
+        .expect("write");
     let output = bootstrap.wait_with_output().expect("bootstrap output");
-    assert!(output.status.success(), "bootstrap: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "bootstrap: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).expect("UTF-8");
     assert!(!stdout.contains(VAULT_PASSWORD) && !stdout.contains(LOGIN_PASSWORD));
 
     let server = Server::start(&path, true).await;
     let mut admin = server.basic("admin").await;
     query(&mut admin, "CREATE VAULT app").await;
-    query(&mut admin, "VAULT PUT app.token = 'synthetic-persisted-value'").await;
-    assert_eq!(value(&mut admin, "SELECT $secrets.app.token AS value").await, ValueOut::String("***".into()));
+    query(
+        &mut admin,
+        "VAULT PUT app.token = 'synthetic-persisted-value'",
+    )
+    .await;
+    assert_eq!(
+        value(&mut admin, "SELECT $secrets.app.token AS value").await,
+        ValueOut::String("***".into())
+    );
     admin.close().await.expect("close");
     server.stop().await;
 
     let sealed = Server::start(&path, false).await;
     let mut anon = sealed.connect(Auth::Anonymous).await;
-    assert_eq!(value(&mut anon, "SELECT $secrets.app.token AS value").await, ValueOut::Null);
+    assert_eq!(
+        value(&mut anon, "SELECT $secrets.app.token AS value").await,
+        ValueOut::Null
+    );
     denied(&mut anon, "VAULT REVEAL app.token", "sealed").await;
     anon.close().await.expect("close");
     sealed.stop().await;
 
     {
         let rt = runtime(&path);
-        assert!(AuthStore::with_vault_passphrase(AuthConfig::default(), rt.db().store().pager().expect("pager").clone(), "wrong-password").is_err());
+        assert!(AuthStore::with_vault_passphrase(
+            AuthConfig::default(),
+            rt.db().store().pager().expect("pager").clone(),
+            "wrong-password"
+        )
+        .is_err());
     }
     let unlocked = Server::start(&path, true).await;
     let mut admin = unlocked.basic("admin").await;
-    assert_eq!(value(&mut admin, "VAULT REVEAL app.token").await, ValueOut::String("synthetic-persisted-value".into()));
-    assert_eq!(query(&mut admin, "VAULT HISTORY app.token").await.rows.len(), 1);
+    assert_eq!(
+        value(&mut admin, "VAULT REVEAL app.token").await,
+        ValueOut::String("synthetic-persisted-value".into())
+    );
+    assert_eq!(
+        query(&mut admin, "VAULT HISTORY app.token")
+            .await
+            .rows
+            .len(),
+        1
+    );
     admin.close().await.expect("close");
     unlocked.stop().await;
 }

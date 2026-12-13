@@ -1,5 +1,5 @@
-use crate::support::exec_ok as exec;
 use crate::support;
+use crate::support::exec_ok as exec;
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};

@@ -1,11 +1,11 @@
 use crate::support::exec;
 
-use reddb::RedDBRuntime;
-use reddb_types::Value;
-use serde_json::Value as JsonValue;
 use crate::support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
+use reddb::RedDBRuntime;
+use reddb_types::Value;
+use serde_json::Value as JsonValue;
 
 fn histogram_series(le: &str, count: f64) -> TimeSeries {
     TimeSeries {

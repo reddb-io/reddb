@@ -41,10 +41,10 @@ use super::ai::ner::{
 };
 use super::statement_frame::{EffectiveScope, ReadFrame};
 use super::RedDBRuntime;
-use crate::utils::partial_top_k;
 use crate::api::{RedDBError, RedDBResult};
 use crate::application::SearchContextInput;
 use crate::storage::unified::entity::{EntityData, EntityKind, UnifiedEntity};
+use crate::utils::partial_top_k;
 use reddb_types::Value;
 
 /// Default cap for Stage 4 row output. Override per-call via
@@ -488,7 +488,8 @@ pub fn text_search_bm25_scoped(
 
     runtime
         .inner
-        .db.snapshot()
+        .db
+        .snapshot()
         .store()
         .context_index()
         .search_bm25(question, top_k, Some(&allowed))
@@ -772,7 +773,8 @@ pub fn match_schema(
             // default for AI commands.
             runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .list_collections()
                 .into_iter()
@@ -1216,7 +1218,9 @@ mod tests {
     use crate::auth::Role;
     use crate::runtime::statement_frame::EffectiveScope;
     use crate::runtime::RedDBRuntime;
-    use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+    use crate::storage::unified::entity::{
+        EntityData, EntityId, EntityKind, RowData, UnifiedEntity,
+    };
     use proptest::prelude::*;
     use reddb_types::Value;
     use std::sync::Arc;
@@ -1237,7 +1241,10 @@ mod tests {
     }
 
     fn cands(colls: &[&str]) -> CandidateCollections {
-        CandidateCollections { collections: colls.iter().map(|s| (*s).into()).collect(), columns_by_collection: HashMap::new() }
+        CandidateCollections {
+            collections: colls.iter().map(|s| (*s).into()).collect(),
+            columns_by_collection: HashMap::new(),
+        }
     }
 
     fn test_row(collection: &str, id: u64) -> FilteredRow {
@@ -1245,10 +1252,17 @@ mod tests {
             collection: collection.into(),
             entity: UnifiedEntity::new(
                 EntityId::new(id),
-                EntityKind::TableRow { table: Arc::from(collection), row_id: id },
+                EntityKind::TableRow {
+                    table: Arc::from(collection),
+                    row_id: id,
+                },
                 EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(Box::new([("body".into(), Value::text("ticket FDD-1"))].into_iter().collect())),
+                    named: Some(Box::new(
+                        [("body".into(), Value::text("ticket FDD-1"))]
+                            .into_iter()
+                            .collect(),
+                    )),
                     schema: None,
                 }),
             ),
@@ -1259,22 +1273,38 @@ mod tests {
 
     struct TenantGuard;
     impl TenantGuard {
-        fn set(tenant: &str) -> Self { crate::runtime::impl_core::set_current_tenant(tenant.into()); Self }
+        fn set(tenant: &str) -> Self {
+            crate::runtime::impl_core::set_current_tenant(tenant.into());
+            Self
+        }
     }
     impl Drop for TenantGuard {
-        fn drop(&mut self) { crate::runtime::impl_core::clear_current_tenant(); }
+        fn drop(&mut self) {
+            crate::runtime::impl_core::clear_current_tenant();
+        }
     }
 
     fn row_text<'a>(entity: &'a UnifiedEntity, field: &str) -> Option<&'a str> {
-        match entity.data.as_row()?.get_field(field)? { Value::Text(v) => Some(v.as_ref()), _ => None }
+        match entity.data.as_row()?.get_field(field)? {
+            Value::Text(v) => Some(v.as_ref()),
+            _ => None,
+        }
     }
 
     fn write_config(rt: &RedDBRuntime, key: &str, value: &str) {
-        rt.inner.db.snapshot().store().set_config_tree(key, &crate::serde_json::Value::String(value.into()));
+        rt.inner
+            .db
+            .snapshot()
+            .store()
+            .set_config_tree(key, &crate::serde_json::Value::String(value.into()));
     }
 
     fn seed_rls_docs(rt: &RedDBRuntime, context_idx: bool, body: &str) {
-        let idx = if context_idx { " WITH CONTEXT INDEX ON (body)" } else { "" };
+        let idx = if context_idx {
+            " WITH CONTEXT INDEX ON (body)"
+        } else {
+            ""
+        };
         for sql in [
             format!("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT){idx}"),
             format!("INSERT INTO docs (id, tenant_id, body) VALUES (1,'acme','{body}'),(2,'globex','{body}')"),
@@ -1286,7 +1316,12 @@ mod tests {
     #[test]
     fn extract_tokens_splits_keywords_and_literals() {
         let t = extract_tokens("quais as novidades sobre o passport FDD-12313?");
-        assert!(t.keywords.contains(&"novidades".into()) && t.keywords.contains(&"passport".into()) && t.literals.contains(&"FDD-12313".into()) && !t.is_empty());
+        assert!(
+            t.keywords.contains(&"novidades".into())
+                && t.keywords.contains(&"passport".into())
+                && t.literals.contains(&"FDD-12313".into())
+                && !t.is_empty()
+        );
     }
 
     #[test]
@@ -1297,7 +1332,12 @@ mod tests {
     #[test]
     fn extract_tokens_long_digit_run_is_a_literal() {
         let t = extract_tokens("show order 987654321 details");
-        assert!(t.literals.contains(&"987654321".into()) && t.keywords.contains(&"order".into()) && t.keywords.contains(&"details".into()) && t.keywords.contains(&"show".into()));
+        assert!(
+            t.literals.contains(&"987654321".into())
+                && t.keywords.contains(&"order".into())
+                && t.keywords.contains(&"details".into())
+                && t.keywords.contains(&"show".into())
+        );
     }
 
     #[test]
@@ -1315,12 +1355,21 @@ mod tests {
 
     #[test]
     fn first_literal_in_value_substring_match() {
-        assert_eq!(first_literal_in_value(&Value::text("issue FDD-12313 reported by user"), &["FDD-12313".into()]).as_deref(), Some("FDD-12313"));
+        assert_eq!(
+            first_literal_in_value(
+                &Value::text("issue FDD-12313 reported by user"),
+                &["FDD-12313".into()]
+            )
+            .as_deref(),
+            Some("FDD-12313")
+        );
     }
 
     #[test]
     fn first_literal_in_value_no_match_returns_none() {
-        assert!(first_literal_in_value(&Value::text("nothing here"), &["FDD-12313".into()]).is_none());
+        assert!(
+            first_literal_in_value(&Value::text("nothing here"), &["FDD-12313".into()]).is_none()
+        );
     }
 
     #[test]
@@ -1329,17 +1378,32 @@ mod tests {
         let rt = fresh_runtime();
         let initial = rt.ai_scope();
         let worker = EffectiveScope {
-            tenant: Some("other".into()), identity: Some(("alice".into(), Role::Admin)),
-            auth_principal: Some(UserId::scoped("other", "alice")), ..make_scope(&rt, &[])
+            tenant: Some("other".into()),
+            identity: Some(("alice".into(), Role::Admin)),
+            auth_principal: Some(UserId::scoped("other", "alice")),
+            ..make_scope(&rt, &[])
         };
-        let caller = EffectiveScope { auth_principal: Some(UserId::scoped("acme", "alice")), ..make_scope(&rt, &[]) };
+        let caller = EffectiveScope {
+            auth_principal: Some(UserId::scoped("acme", "alice")),
+            ..make_scope(&rt, &[])
+        };
         let check = |exp: &EffectiveScope| {
             let act = rt.ai_scope();
-            assert_eq!((act.auth_principal, act.identity, act.tenant), (exp.auth_principal.clone(), exp.identity.clone(), exp.tenant.clone()));
+            assert_eq!(
+                (act.auth_principal, act.identity, act.tenant),
+                (
+                    exp.auth_principal.clone(),
+                    exp.identity.clone(),
+                    exp.tenant.clone()
+                )
+            );
         };
         {
             let _w = AskScopeGuard::install(&rt, &worker);
-            { let _t = AskScopeGuard::install(&rt, &caller); check(&caller); }
+            {
+                let _t = AskScopeGuard::install(&rt, &caller);
+                check(&caller);
+            }
             check(&worker);
         }
         check(&initial);
@@ -1351,12 +1415,26 @@ mod tests {
             source_limit: 2,
             filtered_rows: vec![test_row("incidents", 2), test_row("incidents", 1)],
             vector_hits: vec![
-                VectorHit { collection: "incidents".into(), entity_id: 1, score: 0.91 },
-                VectorHit { collection: "docs".into(), entity_id: 9, score: 0.88 },
+                VectorHit {
+                    collection: "incidents".into(),
+                    entity_id: 1,
+                    score: 0.91,
+                },
+                VectorHit {
+                    collection: "docs".into(),
+                    entity_id: 9,
+                    score: 0.88,
+                },
             ],
             ..AskContext::default()
         };
-        assert_eq!(fused_source_order(&ctx), vec![FusedSourceRef::FilteredRow(1), FusedSourceRef::FilteredRow(0)]);
+        assert_eq!(
+            fused_source_order(&ctx),
+            vec![
+                FusedSourceRef::FilteredRow(1),
+                FusedSourceRef::FilteredRow(0)
+            ]
+        );
     }
 
     #[test]
@@ -1364,15 +1442,41 @@ mod tests {
         let ctx = AskContext {
             source_limit: 4,
             filtered_rows: vec![test_row("incidents", 1)],
-            text_hits: vec![TextHit { collection: "articles".into(), entity_id: 5, score: 1.2 }],
+            text_hits: vec![TextHit {
+                collection: "articles".into(),
+                entity_id: 5,
+                score: 1.2,
+            }],
             vector_hits: vec![
-                VectorHit { collection: "incidents".into(), entity_id: 1, score: 0.91 },
-                VectorHit { collection: "docs".into(), entity_id: 9, score: 0.88 },
+                VectorHit {
+                    collection: "incidents".into(),
+                    entity_id: 1,
+                    score: 0.91,
+                },
+                VectorHit {
+                    collection: "docs".into(),
+                    entity_id: 9,
+                    score: 0.88,
+                },
             ],
-            graph_hits: vec![GraphHit { collection: "topology".into(), entity_id: 7, score: 0.80, depth: 1, kind: GraphHitKind::Node }],
+            graph_hits: vec![GraphHit {
+                collection: "topology".into(),
+                entity_id: 7,
+                score: 0.80,
+                depth: 1,
+                kind: GraphHitKind::Node,
+            }],
             ..AskContext::default()
         };
-        assert_eq!(fused_source_order(&ctx), vec![FusedSourceRef::FilteredRow(0), FusedSourceRef::TextHit(0), FusedSourceRef::GraphHit(0), FusedSourceRef::VectorHit(1)]);
+        assert_eq!(
+            fused_source_order(&ctx),
+            vec![
+                FusedSourceRef::FilteredRow(0),
+                FusedSourceRef::TextHit(0),
+                FusedSourceRef::GraphHit(0),
+                FusedSourceRef::VectorHit(1)
+            ]
+        );
     }
 
     fn seed_bm25_docs(rt: &RedDBRuntime) {
@@ -1387,7 +1491,13 @@ mod tests {
     fn text_search_bm25_scoped_ranks_specific_document_first() {
         let rt = fresh_runtime();
         seed_bm25_docs(&rt);
-        let hits = text_search_bm25_scoped(&rt, &make_scope(&rt, &["docs"]), "passport renewal", &cands(&["docs"]), 10);
+        let hits = text_search_bm25_scoped(
+            &rt,
+            &make_scope(&rt, &["docs"]),
+            "passport renewal",
+            &cands(&["docs"]),
+            10,
+        );
         assert_eq!(hits.len(), 2);
         assert!(hits[0].score > hits[1].score, "{hits:?}");
     }
@@ -1397,9 +1507,21 @@ mod tests {
         let rt = fresh_runtime();
         seed_rls_docs(&rt, true, "shared launch plan");
         let _tenant = TenantGuard::set("acme");
-        let hits = text_search_bm25_scoped(&rt, &make_scope(&rt, &["docs"]), "shared launch", &cands(&["docs"]), 10);
+        let hits = text_search_bm25_scoped(
+            &rt,
+            &make_scope(&rt, &["docs"]),
+            "shared launch",
+            &cands(&["docs"]),
+            10,
+        );
         assert_eq!(hits.len(), 1, "{hits:?}");
-        let entity = rt.inner.db.snapshot().store().get("docs", EntityId::new(hits[0].entity_id)).expect("hit");
+        let entity = rt
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get("docs", EntityId::new(hits[0].entity_id))
+            .expect("hit");
         assert_eq!(row_text(&entity, "tenant_id"), Some("acme"));
     }
 
@@ -1407,13 +1529,29 @@ mod tests {
     fn execute_pipeline_retrieves_known_good_bm25_source_order() {
         let rt = fresh_runtime();
         seed_bm25_docs(&rt);
-        rt.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-            collection: "docs".into(), columns: vec!["body".into()], type_tags: Vec::new(), description: None,
-        });
-        let ctx = AskPipeline::execute_with_limit_and_min_score(&rt, &make_scope(&rt, &["docs"]), "body passport renewal", 2, None, Some(1)).expect("pipeline");
+        rt.schema_vocabulary_apply(
+            crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
+                collection: "docs".into(),
+                columns: vec!["body".into()],
+                type_tags: Vec::new(),
+                description: None,
+            },
+        );
+        let ctx = AskPipeline::execute_with_limit_and_min_score(
+            &rt,
+            &make_scope(&rt, &["docs"]),
+            "body passport renewal",
+            2,
+            None,
+            Some(1),
+        )
+        .expect("pipeline");
         assert_eq!(ctx.text_hits.len(), 2);
         assert!(ctx.text_hits[0].score > ctx.text_hits[1].score);
-        assert!(matches!(fused_source_order(&ctx).first(), Some(FusedSourceRef::TextHit(0))));
+        assert!(matches!(
+            fused_source_order(&ctx).first(),
+            Some(FusedSourceRef::TextHit(0))
+        ));
     }
 
     #[test]
@@ -1425,7 +1563,9 @@ mod tests {
             "INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')",
             "INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'alice', 'bob')",
             "INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'bob', 'carol')",
-        ] { rt.execute_query(sql).expect(sql); }
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
         let (scope, c) = (make_scope(&rt, &["tales"]), cands(&["tales"]));
         let d1 = graph_search_scoped(&rt, &scope, "alice", &c, 10, None, Some(1));
         let d2 = graph_search_scoped(&rt, &scope, "alice", &c, 10, None, Some(2));
@@ -1441,7 +1581,10 @@ mod tests {
             collections: vec!["docs".into()],
             columns_by_collection: HashMap::from([("docs".into(), vec!["body".into()])]),
         };
-        let tokens = TokenSet { keywords: vec!["incident".into()], literals: vec!["FDD-12313".into()] };
+        let tokens = TokenSet {
+            keywords: vec!["incident".into()],
+            literals: vec!["FDD-12313".into()],
+        };
         let rows = filter_values(&rt, &make_scope(&rt, &["docs"]), &candidates, &tokens, 10);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(row_text(&rows[0].entity, "tenant_id"), Some("acme"));
@@ -1451,24 +1594,44 @@ mod tests {
     fn execute_refuses_empty_token_set() {
         let rt = fresh_runtime();
         let err = AskPipeline::execute(&rt, &make_scope(&rt, &[]), "??? ...").expect_err("empty");
-        assert!(err.to_string().contains("yielded no usable tokens"), "{err}");
+        assert!(
+            err.to_string().contains("yielded no usable tokens"),
+            "{err}"
+        );
     }
 
     #[test]
     fn match_schema_intersects_with_visible_set() {
         let rt = fresh_runtime();
-        for (coll, cols) in [("travel", vec!["id".into(), "passport".into()]), ("secrets", vec!["passport".into()])] {
-            rt.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: coll.into(), columns: cols, type_tags: Vec::new(), description: None,
-            });
+        for (coll, cols) in [
+            ("travel", vec!["id".into(), "passport".into()]),
+            ("secrets", vec!["passport".into()]),
+        ] {
+            rt.schema_vocabulary_apply(
+                crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
+                    collection: coll.into(),
+                    columns: cols,
+                    type_tags: Vec::new(),
+                    description: None,
+                },
+            );
         }
-        let tokens = TokenSet { keywords: vec!["passport".into()], literals: Vec::new() };
+        let tokens = TokenSet {
+            keywords: vec!["passport".into()],
+            literals: Vec::new(),
+        };
         let res = match_schema(&rt, &make_scope(&rt, &["travel"]), &tokens).expect("ok");
         assert_eq!(res.collections, vec!["travel".to_string()]);
-        assert!(res.columns_by_collection.get("travel").expect("cols").contains(&"passport".into()));
+        assert!(res
+            .columns_by_collection
+            .get("travel")
+            .expect("cols")
+            .contains(&"passport".into()));
     }
 
-    fn arb_collection() -> impl Strategy<Value = String> { "[a-z]{1,4}" }
+    fn arb_collection() -> impl Strategy<Value = String> {
+        "[a-z]{1,4}"
+    }
     static PROPTEST_RUNTIME: std::sync::OnceLock<RedDBRuntime> = std::sync::OnceLock::new();
 
     proptest! {
@@ -1498,20 +1661,37 @@ mod tests {
             "CREATE TABLE secrets (id INT, passport TEXT)",
             "INSERT INTO secrets (id, passport) VALUES (99, 'FDD-12313')",
         ] { rt.execute_query(sql).expect(sql); }
-        let ctx = AskPipeline::execute(&rt, &make_scope(&rt, &["travel"]), "quais as novidades sobre o passport FDD-12313?").expect("runs");
-        assert!(ctx.tokens.keywords.contains(&"passport".into()) && ctx.tokens.literals.contains(&"FDD-12313".into()));
+        let ctx = AskPipeline::execute(
+            &rt,
+            &make_scope(&rt, &["travel"]),
+            "quais as novidades sobre o passport FDD-12313?",
+        )
+        .expect("runs");
+        assert!(
+            ctx.tokens.keywords.contains(&"passport".into())
+                && ctx.tokens.literals.contains(&"FDD-12313".into())
+        );
         assert_eq!(ctx.candidates.collections, vec!["travel".to_string()]);
         let _ = &ctx.vector_hits;
-        assert!(ctx.filtered_rows.iter().any(|r| r.collection == "travel" && r.matched_literal == "FDD-12313"));
+        assert!(ctx
+            .filtered_rows
+            .iter()
+            .any(|r| r.collection == "travel" && r.matched_literal == "FDD-12313"));
         assert!(ctx.filtered_rows.iter().all(|r| r.collection != "secrets"));
-        let _ = ctx.timings.extract_us + ctx.timings.schema_us + ctx.timings.vector_us + ctx.timings.filter_us;
+        let _ = ctx.timings.extract_us
+            + ctx.timings.schema_us
+            + ctx.timings.vector_us
+            + ctx.timings.filter_us;
     }
 
     #[test]
     fn routed_default_backend_runs_heuristic() {
         let rt = fresh_runtime();
-        let t = extract_tokens_routed(&rt, &make_scope(&rt, &[]), "passport FDD-12313").expect("ok");
-        assert!(t.keywords.contains(&"passport".into()) && t.literals.contains(&"FDD-12313".into()));
+        let t =
+            extract_tokens_routed(&rt, &make_scope(&rt, &[]), "passport FDD-12313").expect("ok");
+        assert!(
+            t.keywords.contains(&"passport".into()) && t.literals.contains(&"FDD-12313".into())
+        );
     }
 
     async fn run_llm_ner(fallback: &str) -> crate::api::RedDBResult<TokenSet> {
@@ -1519,13 +1699,19 @@ mod tests {
         write_config(&rt, "ai.ner.backend", "llm");
         write_config(&rt, "ai.ner.fallback", fallback);
         let scope = make_scope(&rt, &[]);
-        tokio::task::spawn_blocking(move || extract_tokens_routed(&rt, &scope, "passport FDD-12313")).await.unwrap()
+        tokio::task::spawn_blocking(move || {
+            extract_tokens_routed(&rt, &scope, "passport FDD-12313")
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_uses_heuristic_fallback() {
         let t = run_llm_ner("use_heuristic").await.expect("fallback ok");
-        assert!(t.keywords.contains(&"passport".into()) && t.literals.contains(&"FDD-12313".into()));
+        assert!(
+            t.keywords.contains(&"passport".into()) && t.literals.contains(&"FDD-12313".into())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1535,20 +1721,38 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_propagate_returns_error() {
-        let msg = run_llm_ner("propagate").await.expect_err("propagate").to_string();
-        assert!(msg.contains("propagate") || msg.contains("ai.ner.backend"), "{msg}");
+        let msg = run_llm_ner("propagate")
+            .await
+            .expect_err("propagate")
+            .to_string();
+        assert!(
+            msg.contains("propagate") || msg.contains("ai.ner.backend"),
+            "{msg}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn execute_with_llm_backend_falls_back_and_completes_pipeline() {
         let rt = fresh_runtime();
         write_config(&rt, "ai.ner.backend", "llm");
-        rt.execute_query("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)").expect("table");
+        rt.execute_query("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)")
+            .expect("table");
         rt.execute_query("INSERT INTO travel (id, passport, notes) VALUES (2, 'PT-002', 'incident FDD-12313 escalated')").expect("seed");
         let scope = make_scope(&rt, &["travel"]);
-        let ctx = tokio::task::spawn_blocking(move || AskPipeline::execute(&rt, &scope, "passport FDD-12313")).await.unwrap().expect("runs");
-        assert!(ctx.tokens.keywords.contains(&"passport".into()) && ctx.tokens.literals.contains(&"FDD-12313".into()));
+        let ctx = tokio::task::spawn_blocking(move || {
+            AskPipeline::execute(&rt, &scope, "passport FDD-12313")
+        })
+        .await
+        .unwrap()
+        .expect("runs");
+        assert!(
+            ctx.tokens.keywords.contains(&"passport".into())
+                && ctx.tokens.literals.contains(&"FDD-12313".into())
+        );
         assert_eq!(ctx.candidates.collections, vec!["travel".to_string()]);
-        assert!(ctx.filtered_rows.iter().any(|r| r.matched_literal == "FDD-12313"));
+        assert!(ctx
+            .filtered_rows
+            .iter()
+            .any(|r| r.matched_literal == "FDD-12313"));
     }
 }

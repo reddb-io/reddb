@@ -791,9 +791,15 @@ mod tests {
     #[test]
     fn simulated_peers_converge_with_loss_delay_and_temporary_partition() {
         let mut plane = SimulatedSignalPlane::new(members(&["a", "b", "c", "d"]));
-        plane.schedule_mut().drop_delivery(0, "a".into(), "c".into());
-        plane.schedule_mut().delay_delivery(1, "b".into(), "d".into(), 1);
-        plane.schedule_mut().partition_between(0, 1, "a".into(), "d".into());
+        plane
+            .schedule_mut()
+            .drop_delivery(0, "a".into(), "c".into());
+        plane
+            .schedule_mut()
+            .delay_delivery(1, "b".into(), "d".into(), 1);
+        plane
+            .schedule_mut()
+            .partition_between(0, 1, "a".into(), "d".into());
 
         let obs = liveness("a", "b");
         plane.publish("a".into(), obs.clone());
@@ -812,7 +818,9 @@ mod tests {
     fn simulated_partition_limits_convergence_to_connected_members() {
         let mut plane = SimulatedSignalPlane::new(members(&["a", "b", "c", "d"]));
         for peer in ["a", "b", "c"] {
-            plane.schedule_mut().partition_between(0, 10, peer.into(), "d".into());
+            plane
+                .schedule_mut()
+                .partition_between(0, 10, peer.into(), "d".into());
         }
         let obs = liveness("a", "b");
         plane.publish("a".into(), obs.clone());
@@ -836,7 +844,10 @@ mod tests {
                 messages: vec![liveness("stranger", "a")],
             })
             .expect_err("unadmitted sender must be rejected");
-        assert_eq!(err, SignalTransportError::SenderNotAdmitted("stranger".into()));
+        assert_eq!(
+            err,
+            SignalTransportError::SenderNotAdmitted("stranger".into())
+        );
         assert_eq!(bus.drain("a".into()).len(), 0);
         assert_eq!(bus.metrics().rejected_frames_total, 1);
     }
@@ -844,7 +855,10 @@ mod tests {
     #[test]
     fn three_node_gossip_converges_over_secured_transport_with_one_member_down() {
         let transport = SharedSignalTransport::default();
-        let limits = SignalPlaneLimits { fanout: 1, max_payload_messages: 2 };
+        let limits = SignalPlaneLimits {
+            fanout: 1,
+            max_payload_messages: 2,
+        };
         let roster = members(&["a", "b", "c"]);
         let mut nodes: Vec<_> = ["a", "b", "c"]
             .into_iter()

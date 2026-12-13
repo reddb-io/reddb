@@ -482,7 +482,8 @@ mod tests {
             use std::sync::atomic::{AtomicU64, Ordering};
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("reddb_test_{}_{id}.db", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("reddb_test_{}_{id}.db", std::process::id()));
             cleanup(&path);
             Self(path)
         }
@@ -519,13 +520,19 @@ mod tests {
     }
 
     fn cow_atomic_write_override(value: bool) -> CowAtomicWriteOverrideGuard {
-        let guard = COW_ATOMIC_WRITE_OVERRIDE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = COW_ATOMIC_WRITE_OVERRIDE_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         COW_ATOMIC_WRITE_TEST_OVERRIDE.store(if value { 1 } else { 2 }, Ordering::Relaxed);
         CowAtomicWriteOverrideGuard(guard)
     }
 
     fn write_at(path: &Path, offset: u64, bytes: &[u8]) {
-        let mut file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(bytes).unwrap();
         file.sync_all().unwrap();
@@ -540,7 +547,8 @@ mod tests {
                 (*id, p)
             })
             .collect();
-        let buf = reddb_file::encode_paged_dwb_frame(pages.iter().map(|(id, p)| (*id, p.as_bytes())));
+        let buf =
+            reddb_file::encode_paged_dwb_frame(pages.iter().map(|(id, p)| (*id, p.as_bytes())));
         write_at(path, dwb_zone_offset_for_test(), &buf);
     }
 
@@ -571,23 +579,39 @@ mod tests {
     fn native_pager_drop_releases_lock_with_inherited_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owner.rdb");
-        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         file.try_lock().unwrap();
         let owner = NativePagerFile(file);
         let inherited = owner.0.try_clone().unwrap();
-        let contender = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         assert!(contender.try_lock().is_err());
         drop(owner);
         contender.try_lock().unwrap();
         drop(inherited);
-        let third = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let third = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         assert!(third.try_lock().is_err());
     }
 
     #[test]
     fn pager_lifecycle_locking_cache_freelist_and_read_only() {
         let p = TempDb::new();
-        assert_eq!(Pager::open_default(&p.0).unwrap().page_count().unwrap(), FIRST_ALLOCATABLE_PAGE);
+        assert_eq!(
+            Pager::open_default(&p.0).unwrap().page_count().unwrap(),
+            FIRST_ALLOCATABLE_PAGE
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let locked_path = dir.path().join("locked-io.rdb");
@@ -598,18 +622,34 @@ mod tests {
         page.insert_cell(b"key", b"kept").unwrap();
         locked.write_page(id, page).unwrap();
         locked.sync().unwrap();
-        assert_eq!(locked.read_page(id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"kept".to_vec()));
-        assert!(matches!(Pager::open_default(&locked_path), Err(PagerError::Locked)));
+        assert_eq!(
+            locked.read_page(id).unwrap().read_cell(0).unwrap(),
+            (b"key".to_vec(), b"kept".to_vec())
+        );
+        assert!(matches!(
+            Pager::open_default(&locked_path),
+            Err(PagerError::Locked)
+        ));
         drop(locked);
         let reopened = Pager::open_default(&locked_path).unwrap();
         assert_eq!(reopened.page_count().unwrap(), FIRST_ALLOCATABLE_PAGE + 1);
-        assert_eq!(reopened.read_page(id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"kept".to_vec()));
+        assert_eq!(
+            reopened.read_page(id).unwrap().read_cell(0).unwrap(),
+            (b"key".to_vec(), b"kept".to_vec())
+        );
         assert!(reopened.cache_stats().hits == 0 || reopened.cache_stats().hits >= 1);
         let _ = reopened.read_page(id).unwrap();
         assert!(reopened.cache_stats().hits >= 1);
         drop(reopened);
 
-        let ro = Pager::open(&locked_path, PagerConfig { read_only: true, ..Default::default() }).unwrap();
+        let ro = Pager::open(
+            &locked_path,
+            PagerConfig {
+                read_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(ro.is_read_only());
         assert!(ro.allocate_page(PageType::BTreeLeaf).is_err());
         drop(ro);
@@ -620,18 +660,31 @@ mod tests {
             let p1 = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
             let p2 = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
             pager.free_page(p1).unwrap();
-            assert_eq!(pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id(), p1);
+            assert_eq!(
+                pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id(),
+                p1
+            );
             pager.free_page(p2).unwrap();
             pager.sync().unwrap();
             p2
         };
-        assert_eq!(Pager::open_default(&pf.0).unwrap().allocate_page(PageType::BTreeLeaf).unwrap().page_id(), freed_id);
+        assert_eq!(
+            Pager::open_default(&pf.0)
+                .unwrap()
+                .allocate_page(PageType::BTreeLeaf)
+                .unwrap()
+                .page_id(),
+            freed_id
+        );
     }
 
     #[test]
     fn dwb_recovery_retired_sidecar_and_corrupt_staging() {
         let p1 = TempDb::new();
-        let cfg = PagerConfig { double_write: true, ..Default::default() };
+        let cfg = PagerConfig {
+            double_write: true,
+            ..Default::default()
+        };
         let page_id = {
             let pager = Pager::open(&p1.0, cfg.clone()).unwrap();
             let id = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
@@ -644,7 +697,10 @@ mod tests {
         assert!(!dwb_path_for(&p1.0).exists());
         {
             let pager = Pager::open(&p1.0, cfg).unwrap();
-            assert_eq!(pager.read_page(page_id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"value".to_vec()));
+            assert_eq!(
+                pager.read_page(page_id).unwrap().read_cell(0).unwrap(),
+                (b"key".to_vec(), b"value".to_vec())
+            );
             assert!(!dwb_path_for(&p1.0).exists());
             recovered.insert_cell(b"key2", b"value2").unwrap();
             pager.write_page(page_id, recovered).unwrap();
@@ -655,7 +711,10 @@ mod tests {
         let p2 = TempDb::new();
         Pager::open_default(&p2.0).unwrap().sync().unwrap();
         fs::write(dwb_path_for(&p2.0), b"legacy dwb sidecar").unwrap();
-        assert!(matches!(Pager::open_default(&p2.0), Err(PagerError::LegacySidecarStore { .. })));
+        assert!(matches!(
+            Pager::open_default(&p2.0),
+            Err(PagerError::LegacySidecarStore { .. })
+        ));
 
         let p3 = TempDb::new();
         Pager::open_default(&p3.0).unwrap().sync().unwrap();
@@ -663,7 +722,8 @@ mod tests {
         Pager::open_default(&p3.0).unwrap().sync().unwrap();
         let mut cleared = [0u8; 4];
         let mut file = OpenOptions::new().read(true).open(&p3.0).unwrap();
-        file.seek(SeekFrom::Start(dwb_zone_offset_for_test())).unwrap();
+        file.seek(SeekFrom::Start(dwb_zone_offset_for_test()))
+            .unwrap();
         file.read_exact(&mut cleared).unwrap();
         assert_ne!(cleared, reddb_file::DWB_MAGIC);
     }
@@ -672,7 +732,12 @@ mod tests {
     fn cow_probe_classification_and_double_write_false_behavior() {
         for (magic, opts, flags, expected) in [
             (ZFS_SUPER_MAGIC, None, None, Some(CowFilesystemKind::Zfs)),
-            (BTRFS_SUPER_MAGIC, Some("rw,relatime"), Some(0), Some(CowFilesystemKind::BtrfsDataCow)),
+            (
+                BTRFS_SUPER_MAGIC,
+                Some("rw,relatime"),
+                Some(0),
+                Some(CowFilesystemKind::BtrfsDataCow),
+            ),
             (BTRFS_SUPER_MAGIC, Some("rw,nodatacow"), Some(0), None),
             (BTRFS_SUPER_MAGIC, Some("rw"), Some(FS_NOCOW_FL), None),
             (BTRFS_SUPER_MAGIC, Some("rw"), None, None),
@@ -681,7 +746,10 @@ mod tests {
             assert_eq!(classify_cow_filesystem(magic, opts, flags), expected);
         }
 
-        let no_dwb = PagerConfig { double_write: false, ..Default::default() };
+        let no_dwb = PagerConfig {
+            double_write: false,
+            ..Default::default()
+        };
         for cow_allowed in [false, true] {
             let _ov = cow_atomic_write_override(cow_allowed);
             let p = TempDb::new();
@@ -707,7 +775,10 @@ mod tests {
         write_dwb_fixture(&p.0, &[(page_id, rec)]);
         {
             let pager = Pager::open(&p.0, no_dwb).unwrap();
-            assert_eq!(pager.read_page(page_id).unwrap().read_cell(0).unwrap(), (b"key".to_vec(), b"value".to_vec()));
+            assert_eq!(
+                pager.read_page(page_id).unwrap().read_cell(0).unwrap(),
+                (b"key".to_vec(), b"value".to_vec())
+            );
         }
         assert!(!dwb_path_for(&p.0).exists());
     }
@@ -721,30 +792,45 @@ mod tests {
 36 35 0:43 /nocow /mnt/reddb/nocow rw,relatime - btrfs /dev/sdb rw,nodatacow\n\
 ";
         assert_eq!(
-            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/data.rdb")).as_deref(),
+            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/data.rdb"))
+                .as_deref(),
             Some("rw,relatime,rw,space_cache=v2")
         );
         assert_eq!(
-            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/nocow/data.rdb")).as_deref(),
+            parse_mountinfo_options_for_path(mountinfo, Path::new("/mnt/reddb/nocow/data.rdb"))
+                .as_deref(),
             Some("rw,relatime,rw,nodatacow")
         );
     }
 
     #[test]
     fn simulated_mid_write_with_and_without_cow() {
-        let cfg = PagerConfig { double_write: false, ..Default::default() };
+        let cfg = PagerConfig {
+            double_write: false,
+            ..Default::default()
+        };
         {
             let _ov = cow_atomic_write_override(true);
             let p = TempDb::new();
             let (page_id, before, after) = seed_two_phase_page(&p.0, &cfg);
             for (whole_page, expected_cells) in [(&before, 1), (&after, 2)] {
-                write_at(&p.0, page_id as u64 * PAGE_SIZE as u64, whole_page.as_bytes());
+                write_at(
+                    &p.0,
+                    page_id as u64 * PAGE_SIZE as u64,
+                    whole_page.as_bytes(),
+                );
                 let pager = Pager::open(&p.0, cfg.clone()).unwrap();
                 let rec = pager.read_page(page_id).unwrap();
                 assert_eq!(rec.cell_count(), expected_cells);
-                assert_eq!(rec.read_cell(0).unwrap(), (b"phase".to_vec(), b"before".to_vec()));
+                assert_eq!(
+                    rec.read_cell(0).unwrap(),
+                    (b"phase".to_vec(), b"before".to_vec())
+                );
                 if expected_cells == 2 {
-                    assert_eq!(rec.read_cell(1).unwrap(), (b"phase2".to_vec(), b"after".to_vec()));
+                    assert_eq!(
+                        rec.read_cell(1).unwrap(),
+                        (b"phase2".to_vec(), b"after".to_vec())
+                    );
                 }
             }
         }
@@ -758,8 +844,14 @@ mod tests {
                 let pager = Pager::open(&p.0, cfg).unwrap();
                 let rec = pager.read_page(page_id).unwrap();
                 assert_eq!(rec.cell_count(), 2);
-                assert_eq!(rec.read_cell(0).unwrap(), (b"phase".to_vec(), b"before".to_vec()));
-                assert_eq!(rec.read_cell(1).unwrap(), (b"phase2".to_vec(), b"after".to_vec()));
+                assert_eq!(
+                    rec.read_cell(0).unwrap(),
+                    (b"phase".to_vec(), b"before".to_vec())
+                );
+                assert_eq!(
+                    rec.read_cell(1).unwrap(),
+                    (b"phase2".to_vec(), b"after".to_vec())
+                );
             }
             assert!(!dwb_path_for(&p.0).exists());
         }
@@ -833,7 +925,10 @@ mod tests {
             (8192, false),
             (0, false),
         ] {
-            assert_eq!(Pager::page_size_misaligned_with_block(PAGE_SIZE, block), misaligned);
+            assert_eq!(
+                Pager::page_size_misaligned_with_block(PAGE_SIZE, block),
+                misaligned
+            );
         }
     }
 }

@@ -227,21 +227,35 @@ mod tests {
             assert!(profile.lease_safety_margin_ms() >= profile.max_clock_drift_ms);
         }
 
-        let err = invalid_profile().validate().expect_err("profile must be rejected");
-        assert!(err.contains("lease safety margin") && err.contains("max clock drift"), "{err}");
+        let err = invalid_profile()
+            .validate()
+            .expect_err("profile must be rejected");
+        assert!(
+            err.contains("lease safety margin") && err.contains("max clock drift"),
+            "{err}"
+        );
 
-        let options = crate::RedDBOptions::in_memory()
-            .with_replication(ReplicationConfig::primary().with_failover_profile(invalid_profile()));
+        let options = crate::RedDBOptions::in_memory().with_replication(
+            ReplicationConfig::primary().with_failover_profile(invalid_profile()),
+        );
         let err = match crate::RedDBRuntime::with_options(options) {
             Ok(_) => panic!("boot must reject config"),
             Err(err) => err,
         };
         let msg = err.to_string();
-        assert!(msg.contains("invalid config") && msg.contains("lease safety margin"), "{msg}");
+        assert!(
+            msg.contains("invalid config") && msg.contains("lease safety margin"),
+            "{msg}"
+        );
 
         let mut config = ReplicationConfig::primary();
-        config.change_failover_profile(FailoverProfile::AGGRESSIVE, "test").expect("valid");
-        assert_eq!(config.failover_profile.name, FailoverProfileName::Aggressive);
+        config
+            .change_failover_profile(FailoverProfile::AGGRESSIVE, "test")
+            .expect("valid");
+        assert_eq!(
+            config.failover_profile.name,
+            FailoverProfileName::Aggressive
+        );
     }
 }
 

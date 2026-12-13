@@ -92,7 +92,9 @@ fn now_unix_nanos() -> u128 {
         .as_nanos()
 }
 
-pub fn encode_serverless_writer_lease_json(lease: &ServerlessWriterLease) -> RdbFileResult<Vec<u8>> {
+pub fn encode_serverless_writer_lease_json(
+    lease: &ServerlessWriterLease,
+) -> RdbFileResult<Vec<u8>> {
     let value = json!({
         "database_key": lease.database_key,
         "holder_id": lease.holder_id,

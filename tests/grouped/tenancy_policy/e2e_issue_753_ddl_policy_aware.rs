@@ -14,8 +14,8 @@
 //!    `schema:write` / `schema:admin` fallbacks gate their respective
 //!    operations.
 
-use crate::support::as_user;
 use crate::support;
+use crate::support::as_user;
 
 use std::sync::Arc;
 

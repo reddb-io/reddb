@@ -41,7 +41,9 @@ struct GroupCommit {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn copy_error(error: &RdbFileError) -> RdbFileError {
@@ -112,7 +114,8 @@ impl FlushBatch<'_> {
         let writers = self.requests.len().saturating_add(state.pending.len());
         let now = Instant::now();
         state.recent_writers = if result.is_ok() && writers > 1 {
-            now.checked_add(now - self.started).map(|until| (writers, until))
+            now.checked_add(now - self.started)
+                .map(|until| (writers, until))
         } else {
             None
         };
@@ -217,14 +220,19 @@ impl GroupCommit {
                 continue;
             }
             state.flushing = true;
-            let first = state.pending.front().expect("unfinished caller must be queued");
+            let first = state
+                .pending
+                .front()
+                .expect("unfinished caller must be queued");
             let options = first.options;
             let started = Instant::now();
             let target = state
                 .recent_writers
                 .filter(|(_, until)| started <= *until && !first.payloads.is_empty())
                 .map_or(1, |(writers, _)| writers.min(options.max_statements.max(1)));
-            let deadline = started.checked_add(options.window).unwrap_or(first.deadline);
+            let deadline = started
+                .checked_add(options.window)
+                .unwrap_or(first.deadline);
             let mut batch = FlushBatch {
                 group: self,
                 requests: Vec::new(),
@@ -344,8 +352,9 @@ impl EmbeddedGroupCommitSession {
 
 impl PendingEmbeddedAppend {
     pub fn wait(&self) -> RdbFileResult<EmbeddedRdbOpen> {
-        self.group
-            .wait(&self.completion, |batch| EmbeddedRdbArtifact::append_wal_payloads(&self.path, batch))
+        self.group.wait(&self.completion, |batch| {
+            EmbeddedRdbArtifact::append_wal_payloads(&self.path, batch)
+        })
     }
 }
 
@@ -376,7 +385,9 @@ pub(super) fn wait_for_pending_appends(path: &Path) -> RdbFileResult<()> {
         },
     )?;
     group
-        .wait(&completion, |batch| EmbeddedRdbArtifact::append_wal_payloads(path, batch))
+        .wait(&completion, |batch| {
+            EmbeddedRdbArtifact::append_wal_payloads(path, batch)
+        })
         .map(|_| ())
 }
 
@@ -568,14 +579,25 @@ mod tests {
             let third = group.enqueue(&[vec![3]], limits).expect("returning writer");
             let batch_size = published_rx.recv_timeout(Duration::from_secs(5));
             if batch_size.is_err() {
-                group.enqueue(&[vec![4]], limits).expect("wake a regressed leader");
+                group
+                    .enqueue(&[vec![4]], limits)
+                    .expect("wake a regressed leader");
             }
-            assert_eq!(batch_size, Ok(2), "publish immediately at the observed width");
+            assert_eq!(
+                batch_size,
+                Ok(2),
+                "publish immediately at the observed width"
+            );
             let published = next.join().expect("leader");
             let shared = group
-                .wait(&third, |payloads| EmbeddedRdbArtifact::append_wal_payloads(&path, payloads))
+                .wait(&third, |payloads| {
+                    EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                })
                 .expect("returning writer publication");
-            assert_eq!(published.selected_superblock.generation, shared.selected_superblock.generation);
+            assert_eq!(
+                published.selected_superblock.generation,
+                shared.selected_superblock.generation
+            );
         });
         assert_eq!(reopen_wal(&path), [vec![1], vec![2], vec![3]]);
     }
@@ -595,7 +617,9 @@ mod tests {
                             .append(
                                 &[vec![value]],
                                 options(),
-                                || { enqueued.wait(); },
+                                || {
+                                    enqueued.wait();
+                                },
                                 |payloads| {
                                     assert_eq!(payloads.len(), 8);
                                     writes.fetch_add(1, Ordering::Relaxed);
@@ -613,7 +637,9 @@ mod tests {
                 .collect()
         });
         assert_eq!(writes.load(Ordering::Relaxed), 1);
-        assert!(generations.iter().all(|g| *g == initial.selected_superblock.generation + 1));
+        assert!(generations
+            .iter()
+            .all(|g| *g == initial.selected_superblock.generation + 1));
         let mut payloads = reopen_wal(&path);
         payloads.sort();
         assert_eq!(payloads, (0_u8..8).map(|v| vec![v]).collect::<Vec<_>>());
@@ -631,7 +657,9 @@ mod tests {
                         group.append(
                             &[vec![value]],
                             options(),
-                            || { enqueued.wait(); },
+                            || {
+                                enqueued.wait();
+                            },
                             |_| {
                                 Err(RdbFileError::Io(std::io::Error::new(
                                     std::io::ErrorKind::PermissionDenied,
@@ -643,17 +671,25 @@ mod tests {
                 })
                 .collect();
             for handle in handles {
-                let err = handle.join().expect("caller").expect_err("no durable acknowledgement");
-                assert!(matches!(err, RdbFileError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+                let err = handle
+                    .join()
+                    .expect("caller")
+                    .expect_err("no durable acknowledgement");
+                assert!(
+                    matches!(err, RdbFileError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+                );
             }
         });
         assert!(!lock(&group.state).flushing);
         let (_dir, path, _) = temp_rdb("retry.rdb");
         assert!(group.enqueue(&[b"retry".to_vec()], options()).is_err());
         GroupCommit::default()
-            .append(&[b"retry".to_vec()], options(), || {}, |p| {
-                EmbeddedRdbArtifact::append_wal_payloads(&path, p)
-            })
+            .append(
+                &[b"retry".to_vec()],
+                options(),
+                || {},
+                |p| EmbeddedRdbArtifact::append_wal_payloads(&path, p),
+            )
             .expect("retry");
     }
 
@@ -674,8 +710,12 @@ mod tests {
         .expect("checkpoint drains the queue itself");
         let committed = pending.wait().expect("durable publication");
         assert!(committed.selected_superblock.wal_live_bytes > 0);
-        assert!(committed.selected_superblock.generation < checkpoint.selected_superblock.generation);
-        assert!(EmbeddedRdbArtifact::read_wal_payloads(&checkpoint).expect("wal").is_empty());
+        assert!(
+            committed.selected_superblock.generation < checkpoint.selected_superblock.generation
+        );
+        assert!(EmbeddedRdbArtifact::read_wal_payloads(&checkpoint)
+            .expect("wal")
+            .is_empty());
     }
 
     #[test]
@@ -688,7 +728,9 @@ mod tests {
         )
         .expect("fill WAL");
         let session = EmbeddedRdbArtifact::group_commit_session(&path);
-        let pending = session.enqueue(&[vec![2; 1024]], options()).expect("queued staged write");
+        let pending = session
+            .enqueue(&[vec![2; 1024]], options())
+            .expect("queued staged write");
         let checkpoint = EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
             &path,
             b"RDST-image includes the staged write",
@@ -699,10 +741,16 @@ mod tests {
             pending.wait(),
             Err(RdbFileError::InvalidOperation(m)) if m.contains("embedded wal region full")
         ));
-        session.check().expect("capacity overflow must not poison the session");
+        session
+            .check()
+            .expect("capacity overflow must not poison the session");
         assert_eq!(checkpoint.manifest.wal_region_bytes, 1024 * 1024);
-        assert!(EmbeddedRdbArtifact::read_wal_payloads(&checkpoint).expect("reclaimed WAL").is_empty());
-        session.append(&[vec![3]], options()).expect("durable retry after checkpoint");
+        assert!(EmbeddedRdbArtifact::read_wal_payloads(&checkpoint)
+            .expect("reclaimed WAL")
+            .is_empty());
+        session
+            .append(&[vec![3]], options())
+            .expect("durable retry after checkpoint");
     }
 
     #[test]
@@ -714,7 +762,9 @@ mod tests {
             let _ = group.wait(&first, |_| panic!("injected IO panic"));
         })
         .is_err());
-        assert!(group.wait(&second, |_| panic!("failed group must not write")).is_err());
+        assert!(group
+            .wait(&second, |_| panic!("failed group must not write"))
+            .is_err());
         assert!(!lock(&group.state).flushing);
     }
 
@@ -722,7 +772,10 @@ mod tests {
     fn batch_limits_preserve_indivisible_operations() {
         let (_dir, path, _) = temp_rdb("bounds.rdb");
         let group = GroupCommit::default();
-        let limits = EmbeddedGroupCommitOptions { max_statements: 2, ..options() };
+        let limits = EmbeddedGroupCommitOptions {
+            max_statements: 2,
+            ..options()
+        };
         let first = group.enqueue(&[vec![1], vec![2]], limits).expect("first");
         let second = group.enqueue(&[vec![3]], options()).expect("second");
         let third = group.enqueue(&[vec![4]], options()).expect("third");
@@ -732,7 +785,9 @@ mod tests {
                 EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
             })
             .expect("bounded first batch");
-        group.wait(&second, |_| panic!("already completed")).expect("second durable");
+        group
+            .wait(&second, |_| panic!("already completed"))
+            .expect("second durable");
         group
             .wait(&third, |payloads| {
                 assert_eq!(payloads, &[vec![4]]);
@@ -745,11 +800,16 @@ mod tests {
     fn byte_limit_allows_one_oversized_operation_without_splitting_it() {
         let (_dir, path, _) = temp_rdb("byte-bound.rdb");
         let group = GroupCommit::default();
-        let limits = EmbeddedGroupCommitOptions { max_wal_bytes: 1, ..options() };
+        let limits = EmbeddedGroupCommitOptions {
+            max_wal_bytes: 1,
+            ..options()
+        };
         let first = group
             .enqueue(&[vec![1; 100], vec![2; 100]], limits)
             .expect("indivisible oversized write");
-        let second = group.enqueue(&[vec![3]], options()).expect("queued follower");
+        let second = group
+            .enqueue(&[vec![3]], options())
+            .expect("queued follower");
         group
             .wait(&first, |payloads| {
                 assert_eq!(payloads, &[vec![1; 100], vec![2; 100]]);
@@ -769,7 +829,9 @@ mod tests {
         let (_dir, path, _) = temp_rdb("uncertain.rdb");
         let session = EmbeddedRdbArtifact::group_commit_session(&path);
         let group = coordinator(&path);
-        let completion = group.enqueue(&[b"possibly committed".to_vec()], options()).expect("enqueue");
+        let completion = group
+            .enqueue(&[b"possibly committed".to_vec()], options())
+            .expect("enqueue");
         let result = group.wait(&completion, |payloads| {
             EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)?;
             Err(RdbFileError::Io(std::io::Error::other(
@@ -790,8 +852,12 @@ mod tests {
         assert_eq!(reopen_wal(&path), vec![b"possibly committed".to_vec()]);
         let session = EmbeddedRdbArtifact::group_commit_session(&path);
         session.check().expect("new session after reload");
-        EmbeddedRdbArtifact::append_wal_payloads_grouped(&path, &[b"after reload".to_vec()], options())
-            .expect("new durable write");
+        EmbeddedRdbArtifact::append_wal_payloads_grouped(
+            &path,
+            &[b"after reload".to_vec()],
+            options(),
+        )
+        .expect("new durable write");
     }
 
     #[test]
@@ -799,13 +865,18 @@ mod tests {
         let (_dir, path, _) = temp_rdb("interrupted.rdb");
         let session = EmbeddedRdbArtifact::group_commit_session(&path);
         let group = coordinator(&path);
-        let completion = group.enqueue(&[b"in flight".to_vec()], options()).expect("enqueue");
+        let completion = group
+            .enqueue(&[b"in flight".to_vec()], options())
+            .expect("enqueue");
         let result = group.wait(&completion, |payloads| {
             let published = EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)?;
             session.fence_interrupted_write();
             Ok(published)
         });
-        assert!(result.is_err(), "a concurrent fence forbids a successful acknowledgment");
+        assert!(
+            result.is_err(),
+            "a concurrent fence forbids a successful acknowledgment"
+        );
         assert!(session.check().is_err());
     }
 }

@@ -210,13 +210,20 @@ fn seal_chain_row(
         chain_conflict_error, COL_BLOCK_HEIGHT, COL_HASH, COL_PREV_HASH, COL_TIMESTAMP,
         RESERVED_COLUMNS,
     };
-    let find_field = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let find_field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
     let supplied_height = find_field(COL_BLOCK_HEIGHT);
     let supplied_prev = find_field(COL_PREV_HASH);
     let supplied_ts = find_field(COL_TIMESTAMP);
     let supplied_hash = fields.iter().any(|(k, _)| k == COL_HASH);
-    let user_supplied_any =
-        supplied_height.is_some() || supplied_prev.is_some() || supplied_ts.is_some() || supplied_hash;
+    let user_supplied_any = supplied_height.is_some()
+        || supplied_prev.is_some()
+        || supplied_ts.is_some()
+        || supplied_hash;
 
     fields.retain(|(k, _)| !RESERVED_COLUMNS.contains(&k.as_str()));
     let payload = crate::runtime::blockchain_kind::canonical_payload(fields);
@@ -244,7 +251,9 @@ fn seal_chain_row(
 
     let (use_prev, use_height, use_ts) = if user_supplied_any {
         if supplied_hash {
-            return Err(conflict("hash column is engine-computed and cannot be supplied"));
+            return Err(conflict(
+                "hash column is engine-computed and cannot be supplied",
+            ));
         }
         let caller_prev = match &supplied_prev {
             Some(Value::Blob(b)) if b.len() == 32 => {
@@ -272,10 +281,7 @@ fn seal_chain_row(
         if caller_height != tip_next_height {
             return Err(conflict("block_height does not match tip+1"));
         }
-        let caller_ts = parse_u64(
-            &supplied_ts,
-            "timestamp missing or not an unsigned integer",
-        )?;
+        let caller_ts = parse_u64(&supplied_ts, "timestamp missing or not an unsigned integer")?;
         if ((caller_ts as i128) - (server_now as i128)).abs() > 60_000 {
             return Err(conflict("timestamp outside ±60s of server_time"));
         }
@@ -369,7 +375,12 @@ impl RedDBRuntime {
                     .hash_lookup(collection, &pocket, &key_bytes)
                 {
                     for candidate_id in candidates {
-                        let Some(entity) = self.inner.db.snapshot().store().get(collection, candidate_id)
+                        let Some(entity) = self
+                            .inner
+                            .db
+                            .snapshot()
+                            .store()
+                            .get(collection, candidate_id)
                         else {
                             continue;
                         };
@@ -2347,7 +2358,12 @@ impl RedDBRuntime {
             )?;
         }
 
-        let _ = self.inner.db.snapshot().hypertables().route(collection, timestamp_ns);
+        let _ = self
+            .inner
+            .db
+            .snapshot()
+            .hypertables()
+            .route(collection, timestamp_ns);
 
         self.cdc_emit(
             crate::replication::cdc::ChangeOperation::Insert,
@@ -3026,7 +3042,13 @@ impl RedDBRuntime {
         let mut admitted = Vec::with_capacity(ids.len());
         for id in ids {
             super::query_budget::charge(1)?;
-            if let Some(entity) = self.inner.db.snapshot().store().try_get(table, id, usize::MAX)? {
+            if let Some(entity) = self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .try_get(table, id, usize::MAX)?
+            {
                 let key = (table.to_string(), entity.logical_id());
                 if locks.get(&key).is_none_or(|owner| *owner == conn_id) {
                     admitted.push(id);
@@ -3846,10 +3868,7 @@ mod tests {
     }
 
     fn int_pairs(res: &RuntimeQueryResult, c1: &str, c2: &str) -> Vec<(i64, i64)> {
-        int_col(res, c1)
-            .into_iter()
-            .zip(int_col(res, c2))
-            .collect()
+        int_col(res, c1).into_iter().zip(int_col(res, c2)).collect()
     }
 
     fn seed_items_hash(rt: &RedDBRuntime) {
@@ -3948,8 +3967,9 @@ mod tests {
         let src_pos = st_batches
             .iter()
             .position(|a| {
-                a.iter()
-                    .any(|x| action_contains_text(x, source) && !action_contains_text(x, event_queue))
+                a.iter().any(|x| {
+                    action_contains_text(x, source) && !action_contains_text(x, event_queue)
+                })
             })
             .expect("source collection write batch is present");
         let evt_pos = st_batches
@@ -3977,7 +3997,10 @@ mod tests {
     #[test]
     fn late_writer_conflict_leaves_no_durable_bulk_update_or_delete_prefix() {
         let runtime = budgeted_rt();
-        exec(&runtime, "CREATE TABLE bulk_conflict (id INTEGER, rev INTEGER)");
+        exec(
+            &runtime,
+            "CREATE TABLE bulk_conflict (id INTEGER, rev INTEGER)",
+        );
         let rows = super::UPDATE_APPLY_CHUNK_SIZE + 2;
         seed_chunked(&runtime, "bulk_conflict", "id, rev", rows, |id| {
             format!("({id},0)")
@@ -4076,7 +4099,9 @@ mod tests {
         let runtime = Arc::new(budgeted_rt());
         exec(&runtime, "CREATE TABLE bulk_lock_order (id INTEGER)");
         let count = super::UPDATE_APPLY_CHUNK_SIZE + 16;
-        seed_chunked(&runtime, "bulk_lock_order", "id", count, |id| format!("({id})"));
+        seed_chunked(&runtime, "bulk_lock_order", "id", count, |id| {
+            format!("({id})")
+        });
         let manager = runtime
             .db()
             .store()
@@ -4088,7 +4113,9 @@ mod tests {
             entity.set_logical_id(crate::storage::EntityId::new(
                 u64::try_from(pos + 1).expect("small identity"),
             ));
-            manager.update(entity).expect("independent logical identity");
+            manager
+                .update(entity)
+                .expect("independent logical identity");
         }
         let mut expected: Vec<_> = manager
             .query_all(|_| true)
@@ -4188,7 +4215,10 @@ mod tests {
         let assert_ids = |expected: [i64; 2]| {
             runtime.invalidate_result_cache();
             assert_eq!(
-                int_col(&exec(&runtime, "SELECT id FROM recheck_probe ORDER BY id"), "id"),
+                int_col(
+                    &exec(&runtime, "SELECT id FROM recheck_probe ORDER BY id"),
+                    "id"
+                ),
                 expected
             );
         };
@@ -4257,7 +4287,10 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(
-            row_count(&rt, "SELECT id, observed_at FROM capabilities WHERE id = 'A'"),
+            row_count(
+                &rt,
+                "SELECT id, observed_at FROM capabilities WHERE id = 'A'"
+            ),
             1,
             "concurrent updates published multiple visible versions"
         );
@@ -4276,7 +4309,10 @@ mod tests {
         assert!(rt
             .execute_query("UPDATE accounts SET email = 'b' WHERE id = 1")
             .is_err());
-        assert_eq!(row_count(&rt, "SELECT id FROM accounts WHERE email = 'a'"), 1);
+        assert_eq!(
+            row_count(&rt, "SELECT id FROM accounts WHERE email = 'a'"),
+            1
+        );
     }
 
     #[test]
@@ -4293,7 +4329,10 @@ mod tests {
             with_conn(conn, || exec(&rt, "BEGIN"));
         }
         with_conn(41, || {
-            exec(&rt, "UPDATE capabilities SET observed_at = 'first' WHERE id = 'A'")
+            exec(
+                &rt,
+                "UPDATE capabilities SET observed_at = 'first' WHERE id = 'A'",
+            )
         });
         let competing = with_conn(42, || {
             rt.execute_query("UPDATE capabilities SET observed_at = 'second' WHERE id = 'A'")
@@ -4301,12 +4340,18 @@ mod tests {
         with_conn(41, || exec(&rt, "COMMIT"));
         with_conn(42, || {
             if competing.is_ok() {
-                assert!(rt.execute_query("COMMIT").is_err(), "both writers committed");
+                assert!(
+                    rt.execute_query("COMMIT").is_err(),
+                    "both writers committed"
+                );
             } else {
                 exec(&rt, "ROLLBACK");
             }
         });
-        assert_eq!(row_count(&rt, "SELECT id FROM capabilities WHERE id = 'A'"), 1);
+        assert_eq!(
+            row_count(&rt, "SELECT id FROM capabilities WHERE id = 'A'"),
+            1
+        );
     }
 
     #[test]
@@ -4335,18 +4380,28 @@ mod tests {
             autocommit.is_err() || commit.is_err(),
             "conflicting writers both committed"
         );
-        assert_eq!(row_count(&rt, "SELECT id FROM capabilities WHERE id = 'A'"), 1);
+        assert_eq!(
+            row_count(&rt, "SELECT id FROM capabilities WHERE id = 'A'"),
+            1
+        );
     }
 
     #[test]
     fn transaction_update_does_not_target_rows_created_after_snapshot() {
         let rt = mem_rt();
         exec(&rt, "CREATE TABLE capabilities (id TEXT, observed_at TEXT)");
-        with_conn(41, || exec_all(&rt, &["BEGIN", "SELECT id FROM capabilities"]));
-        exec(&rt, "INSERT INTO capabilities (id, observed_at) VALUES ('A', 'after')");
         with_conn(41, || {
-            let updated =
-                exec(&rt, "UPDATE capabilities SET observed_at = 'changed' WHERE id = 'A'");
+            exec_all(&rt, &["BEGIN", "SELECT id FROM capabilities"])
+        });
+        exec(
+            &rt,
+            "INSERT INTO capabilities (id, observed_at) VALUES ('A', 'after')",
+        );
+        with_conn(41, || {
+            let updated = exec(
+                &rt,
+                "UPDATE capabilities SET observed_at = 'changed' WHERE id = 'A'",
+            );
             assert_eq!(
                 updated.affected_rows, 0,
                 "updated a row outside the transaction snapshot"
@@ -4374,7 +4429,10 @@ mod tests {
         with_conn(41, || {
             exec_all(
                 &rt,
-                &["BEGIN", "UPDATE capabilities SET status = 'busy' WHERE id = 'A'"],
+                &[
+                    "BEGIN",
+                    "UPDATE capabilities SET status = 'busy' WHERE id = 'A'",
+                ],
             )
         });
         let autocommit =
@@ -4386,7 +4444,10 @@ mod tests {
             );
         }
         with_conn(41, || exec(&rt, "ROLLBACK"));
-        let selected = exec(&rt, "SELECT status, payload FROM capabilities WHERE id = 'A'");
+        let selected = exec(
+            &rt,
+            "SELECT status, payload FROM capabilities WHERE id = 'A'",
+        );
         assert_eq!(selected.result.records.len(), 1);
         assert_eq!(
             selected.result.records[0].get("status"),
@@ -4431,8 +4492,14 @@ mod tests {
         with_conn(41, || exec(&rt, "ROLLBACK"));
         let rows = exec(&rt, "SELECT status, note FROM capabilities WHERE id = 1");
         assert_eq!(rows.result.records.len(), 1);
-        assert_eq!(rows.result.records[0].get("status"), Some(&Value::text("ready")));
-        assert_eq!(rows.result.records[0].get("note"), Some(&Value::text("old")));
+        assert_eq!(
+            rows.result.records[0].get("status"),
+            Some(&Value::text("ready"))
+        );
+        assert_eq!(
+            rows.result.records[0].get("note"),
+            Some(&Value::text("old"))
+        );
     }
 
     #[test]
@@ -4479,7 +4546,10 @@ mod tests {
         let rt = mem_rt();
         exec(&rt, "CREATE TABLE users (id INT, score INT)");
         for id in 0..5 {
-            exec(&rt, &format!("INSERT INTO users (id, score) VALUES ({id}, 0)"));
+            exec(
+                &rt,
+                &format!("INSERT INTO users (id, score) VALUES ({id}, 0)"),
+            );
         }
         exec(&rt, "CREATE INDEX idx_id ON users (id) USING HASH");
         assert_eq!(
@@ -4487,7 +4557,11 @@ mod tests {
             3
         );
         assert_eq!(
-            int_pairs(&exec(&rt, "SELECT id, score FROM users ORDER BY id"), "id", "score"),
+            int_pairs(
+                &exec(&rt, "SELECT id, score FROM users ORDER BY id"),
+                "id",
+                "score"
+            ),
             vec![(0, 0), (1, 42), (2, 0), (3, 42), (4, 42)]
         );
     }
@@ -4496,10 +4570,20 @@ mod tests {
     fn update_routes_through_dml_target_scan_for_indexed_and_scan_paths() {
         let rt = mem_rt();
         seed_items_hash(&rt);
-        assert_eq!(exec(&rt, "UPDATE items SET score = 5 WHERE id = 2").affected_rows, 1);
-        assert_eq!(exec(&rt, "UPDATE items SET score = 7 WHERE score > 25").affected_rows, 2);
         assert_eq!(
-            int_pairs(&exec(&rt, "SELECT id, score FROM items ORDER BY id"), "id", "score"),
+            exec(&rt, "UPDATE items SET score = 5 WHERE id = 2").affected_rows,
+            1
+        );
+        assert_eq!(
+            exec(&rt, "UPDATE items SET score = 7 WHERE score > 25").affected_rows,
+            2
+        );
+        assert_eq!(
+            int_pairs(
+                &exec(&rt, "SELECT id, score FROM items ORDER BY id"),
+                "id",
+                "score"
+            ),
             vec![(0, 0), (1, 10), (2, 5), (3, 7), (4, 7)]
         );
         assert_eq!(exec(&rt, "UPDATE items SET score = 1").affected_rows, 5);
@@ -4514,7 +4598,10 @@ mod tests {
         let rt = mem_rt();
         seed_items_hash(&rt);
         assert_eq!(exec(&rt, "DELETE FROM items WHERE id = 2").affected_rows, 1);
-        assert_eq!(exec(&rt, "DELETE FROM items WHERE score > 25").affected_rows, 2);
+        assert_eq!(
+            exec(&rt, "DELETE FROM items WHERE score > 25").affected_rows,
+            2
+        );
         assert_eq!(
             int_col(&exec(&rt, "SELECT id FROM items ORDER BY id"), "id"),
             vec![0, 1]
@@ -4526,7 +4613,10 @@ mod tests {
     #[test]
     fn collection_contract_gate_blocks_update_and_delete_on_append_only() {
         let rt = mem_rt();
-        exec(&rt, "CREATE TABLE events (id INT, payload TEXT) APPEND ONLY");
+        exec(
+            &rt,
+            "CREATE TABLE events (id INT, payload TEXT) APPEND ONLY",
+        );
         assert_eq!(
             exec(&rt, "INSERT INTO events (id, payload) VALUES (1, 'hello')").affected_rows,
             1
@@ -4554,16 +4644,26 @@ mod tests {
                 "INSERT INTO notes (id, body) VALUES (1, 'a')",
             ],
         );
-        assert_eq!(exec(&rt, "UPDATE notes SET body = 'b' WHERE id = 1").affected_rows, 1);
+        assert_eq!(
+            exec(&rt, "UPDATE notes SET body = 'b' WHERE id = 1").affected_rows,
+            1
+        );
         assert_eq!(exec(&rt, "DELETE FROM notes WHERE id = 1").affected_rows, 1);
     }
 
     #[test]
     fn insert_into_event_enabled_table_emits_event_to_configured_queue() {
         let rt = mem_rt();
-        exec(&rt, "CREATE TABLE users (id INT, email TEXT) WITH EVENTS (INSERT) TO audit_log");
+        exec(
+            &rt,
+            "CREATE TABLE users (id INT, email TEXT) WITH EVENTS (INSERT) TO audit_log",
+        );
         assert_eq!(
-            exec(&rt, "INSERT INTO users (id, email) VALUES (7, 'a@example.com')").affected_rows,
+            exec(
+                &rt,
+                "INSERT INTO users (id, email) VALUES (7, 'a@example.com')"
+            )
+            .affected_rows,
             1
         );
         let events = queue_payloads(&rt, "audit_log");
@@ -4577,7 +4677,10 @@ mod tests {
         assert!(matches!(ev.get("before"), Some(JsonValue::Null)));
         let after = ev_sub(ev, "after");
         assert_eq!(after.get("id").and_then(JsonValue::as_u64), Some(7));
-        assert_eq!(after.get("email").and_then(JsonValue::as_str), Some("a@example.com"));
+        assert_eq!(
+            after.get("email").and_then(JsonValue::as_str),
+            Some("a@example.com")
+        );
     }
 
     #[test]
@@ -4595,10 +4698,16 @@ mod tests {
             let obj = ev_obj(event);
             assert_eq!(obj.get("op").and_then(JsonValue::as_str), Some("insert"));
             assert_eq!(obj.get("id").and_then(JsonValue::as_u64), Some(expected_id));
-            let lsn = obj.get("lsn").and_then(JsonValue::as_u64).expect("event lsn");
+            let lsn = obj
+                .get("lsn")
+                .and_then(JsonValue::as_u64)
+                .expect("event lsn");
             assert!(lsn > prev_lsn, "event LSNs should increase in row order");
             prev_lsn = lsn;
-            assert_eq!(ev_sub(obj, "after").get("id").and_then(JsonValue::as_u64), Some(expected_id));
+            assert_eq!(
+                ev_sub(obj, "after").get("id").and_then(JsonValue::as_u64),
+                Some(expected_id)
+            );
         }
     }
 
@@ -4629,7 +4738,10 @@ mod tests {
         );
         let snap = rt.claim_telemetry_snapshot();
         for (metric, expected) in [("attempts", 1), ("skipped_locked", 2), ("misses", 0)] {
-            assert_eq!(claim_metric_count(&snap, metric, "claim_metric_locked", "table"), expected);
+            assert_eq!(
+                claim_metric_count(&snap, metric, "claim_metric_locked", "table"),
+                expected
+            );
         }
         assert_eq!(
             snap.skipped_locked.len(),
@@ -4653,18 +4765,33 @@ mod tests {
         assert_eq!(reg.name, "idx_id");
         assert_eq!(reg.collection, "bench_users");
         assert_eq!(reg.columns, vec!["id".to_string()]);
-        assert!(matches!(reg.method, super::super::index_store::IndexMethodKind::Hash));
+        assert!(matches!(
+            reg.method,
+            super::super::index_store::IndexMethodKind::Hash
+        ));
         for id in 2..=5 {
-            exec(&rt, &format!("INSERT INTO bench_users (id, score) VALUES ({id}, {})", id * 10));
+            exec(
+                &rt,
+                &format!(
+                    "INSERT INTO bench_users (id, score) VALUES ({id}, {})",
+                    id * 10
+                ),
+            );
         }
         for id in 1..=5 {
             assert_eq!(
-                row_count(&rt, &format!("SELECT score FROM bench_users WHERE id = {id}")),
+                row_count(
+                    &rt,
+                    &format!("SELECT score FROM bench_users WHERE id = {id}")
+                ),
                 1,
                 "id={id} should match one row"
             );
         }
-        assert_eq!(exec(&rt, "DELETE FROM bench_users WHERE id = 3").affected_rows, 1);
+        assert_eq!(
+            exec(&rt, "DELETE FROM bench_users WHERE id = 3").affected_rows,
+            1
+        );
     }
 
     #[test]
@@ -4679,7 +4806,13 @@ mod tests {
         );
         assert_eq!(id_index_name(&rt, "bench_bulk").as_deref(), Some("idx_id"));
         for id in 1..=3 {
-            assert_eq!(row_count(&rt, &format!("SELECT score FROM bench_bulk WHERE id = {id}")), 1);
+            assert_eq!(
+                row_count(
+                    &rt,
+                    &format!("SELECT score FROM bench_bulk WHERE id = {id}")
+                ),
+                1
+            );
         }
     }
 
@@ -4694,7 +4827,10 @@ mod tests {
             ],
         );
         assert!(id_index_name(&rt, "plain").is_none());
-        assert!(rt.index_store_ref().find_index_for_column("plain", "uid").is_none());
+        assert!(rt
+            .index_store_ref()
+            .find_index_for_column("plain", "uid")
+            .is_none());
     }
 
     #[test]
@@ -4765,8 +4901,14 @@ mod tests {
         assert_eq!(events.len(), 1, "expected exactly 1 update event");
         let ev = ev_obj(&events[0]);
         assert_ev_meta(ev, "update", "users");
-        assert_eq!(ev_sub(ev, "before").get("name").and_then(JsonValue::as_str), Some("Alice"));
-        assert_eq!(ev_sub(ev, "after").get("name").and_then(JsonValue::as_str), Some("Bob"));
+        assert_eq!(
+            ev_sub(ev, "before").get("name").and_then(JsonValue::as_str),
+            Some("Alice")
+        );
+        assert_eq!(
+            ev_sub(ev, "after").get("name").and_then(JsonValue::as_str),
+            Some("Bob")
+        );
     }
 
     #[test]
@@ -4817,7 +4959,10 @@ mod tests {
         assert_ev_meta(ev, "delete", "users");
         let before = ev_sub(ev, "before");
         assert_eq!(before.get("id").and_then(JsonValue::as_u64), Some(42));
-        assert_eq!(before.get("name").and_then(JsonValue::as_str), Some("Alice"));
+        assert_eq!(
+            before.get("name").and_then(JsonValue::as_str),
+            Some("Alice")
+        );
         assert!(matches!(ev.get("after"), Some(JsonValue::Null)));
     }
 
@@ -4903,7 +5048,11 @@ mod tests {
             ],
             "evts",
         );
-        assert_eq!(events.len(), 1, "only the non-suppressed INSERT should emit");
+        assert_eq!(
+            events.len(),
+            1,
+            "only the non-suppressed INSERT should emit"
+        );
         assert_eq!(events[0].get("id").and_then(JsonValue::as_u64), Some(2));
     }
 }

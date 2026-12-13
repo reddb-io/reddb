@@ -131,7 +131,10 @@ impl RedDBRuntime {
         let mut migrated = false;
         for entry in entries {
             let item = decode(&entry.bytes).ok_or_else(|| {
-                RedDBError::Internal(format!("invalid persisted {kind} state for '{}'", entry.name))
+                RedDBError::Internal(format!(
+                    "invalid persisted {kind} state for '{}'",
+                    entry.name
+                ))
             })?;
             if entry.migrated_from_legacy_hex {
                 self.persist_probabilistic_blob(prefix, &entry.name, &entry.bytes)?;
@@ -178,7 +181,13 @@ impl RedDBRuntime {
         kind: &str,
         reject_legacy_hex: bool,
     ) -> RedDBResult<Vec<ProbabilisticStateEntry>> {
-        let Some(manager) = self.inner.db.snapshot().store().get_collection("red.config") else {
+        let Some(manager) = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection("red.config")
+        else {
             return Ok(Vec::new());
         };
         let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> =
@@ -253,7 +262,13 @@ impl RedDBRuntime {
     }
 
     fn probabilistic_raw_encoding_marker(&self) -> RedDBResult<bool> {
-        let Some(manager) = self.inner.db.snapshot().store().get_collection("red.config") else {
+        let Some(manager) = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection("red.config")
+        else {
             return Ok(false);
         };
         let mut latest: Option<(u64, bool)> = None;
@@ -417,14 +432,20 @@ impl RedDBRuntime {
         operands: Vec<Vec<u8>>,
     ) -> RedDBResult<()> {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .append_probabilistic_delta_record(kind, operation, name, operands)
             .map_err(|err| RedDBError::Internal(format!("append probabilistic WAL delta: {err}")))
     }
 
     fn apply_replayed_probabilistic_deltas(&self) -> RedDBResult<()> {
-        let deltas = self.inner.db.snapshot().store().take_replayed_probabilistic_deltas();
+        let deltas = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .take_replayed_probabilistic_deltas();
         // A later snapshot or drop replaces all prior state for that object.
         // Ignore earlier deltas: its persisted base may already reflect the
         // later operation, and sketch increments are not idempotent.
@@ -688,7 +709,8 @@ impl RedDBRuntime {
             .create_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(probabilistic_collection_contract(name, model))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
@@ -698,7 +720,8 @@ impl RedDBRuntime {
             );
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.invalidate_result_cache();
@@ -886,7 +909,9 @@ impl RedDBRuntime {
                     "create",
                 ))
             } else {
-                Err(RedDBError::Query(format!("{label} '{name}' already exists")))
+                Err(RedDBError::Query(format!(
+                    "{label} '{name}' already exists"
+                )))
             };
         }
         let item = build()?;
@@ -920,11 +945,14 @@ impl RedDBRuntime {
         state: &super::probabilistic_store::ProbabilisticStore,
         persist_legacy: bool,
     ) -> CommandResult {
-        let not_found = |label: &str, name: &str| {
-            RedDBError::NotFound(format!("{label} '{name}' not found"))
-        };
+        let not_found =
+            |label: &str, name: &str| RedDBError::NotFound(format!("{label} '{name}' not found"));
         let ok_msg = |msg: &str, ty: &'static str| {
-            Ok(RuntimeQueryResult::ok_message(raw_query.to_string(), msg, ty))
+            Ok(RuntimeQueryResult::ok_message(
+                raw_query.to_string(),
+                msg,
+                ty,
+            ))
         };
         match cmd {
             // ── HyperLogLog ──────────────────────────────────────────
@@ -965,7 +993,10 @@ impl RedDBRuntime {
                         elements.iter().map(|e| e.as_bytes().to_vec()).collect(),
                     )?;
                 }
-                ok_msg(&format!("{} element(s) added to HLL '{name}'", elements.len()), "insert")
+                ok_msg(
+                    &format!("{} element(s) added to HLL '{name}'", elements.len()),
+                    "insert",
+                )
             }
             ProbabilisticCommand::HllCount { names } => {
                 let hlls = state.hlls.read();
@@ -974,8 +1005,13 @@ impl RedDBRuntime {
                         .ok_or_else(|| not_found("HLL", &names[0]))?
                         .count()
                 } else {
-                    merge_hlls(&hlls, "COUNT", names, "HLL COUNT requires at least one HLL name")?
-                        .count()
+                    merge_hlls(
+                        &hlls,
+                        "COUNT",
+                        names,
+                        "HLL COUNT requires at least one HLL name",
+                    )?
+                    .count()
                 };
                 Ok(probabilistic_select_result(
                     raw_query,
@@ -1000,7 +1036,10 @@ impl RedDBRuntime {
                     )?;
                 }
                 hlls.insert(dest.clone(), merged);
-                ok_msg(&format!("HLL '{dest}' created from merge of {}", sources.join(", ")), "create")
+                ok_msg(
+                    &format!("HLL '{dest}' created from merge of {}", sources.join(", ")),
+                    "create",
+                )
             }
             ProbabilisticCommand::HllInfo { name } => {
                 let hlls = state.hlls.read();
@@ -1012,7 +1051,10 @@ impl RedDBRuntime {
                         ("name", Value::text(name.clone())),
                         ("precision", Value::UnsignedInteger(hll.precision() as u64)),
                         ("count", Value::UnsignedInteger(hll.count())),
-                        ("memory_bytes", Value::UnsignedInteger(hll.memory_bytes() as u64)),
+                        (
+                            "memory_bytes",
+                            Value::UnsignedInteger(hll.memory_bytes() as u64),
+                        ),
                     ],
                 ))
             }
@@ -1054,7 +1096,9 @@ impl RedDBRuntime {
                 count,
             } => {
                 let mut sketches = state.sketches.write();
-                let sketch = sketches.get_mut(name).ok_or_else(|| not_found("SKETCH", name))?;
+                let sketch = sketches
+                    .get_mut(name)
+                    .ok_or_else(|| not_found("SKETCH", name))?;
                 sketch.add(element.as_bytes(), *count);
                 if persist_legacy {
                     self.append_probabilistic_add_delta(
@@ -1067,11 +1111,16 @@ impl RedDBRuntime {
             }
             ProbabilisticCommand::SketchCount { name, element } => {
                 let sketches = state.sketches.read();
-                let sketch = sketches.get(name).ok_or_else(|| not_found("SKETCH", name))?;
+                let sketch = sketches
+                    .get(name)
+                    .ok_or_else(|| not_found("SKETCH", name))?;
                 Ok(probabilistic_select_result(
                     raw_query,
                     "sketch_count",
-                    &[("estimate", Value::UnsignedInteger(sketch.estimate(element.as_bytes())))],
+                    &[(
+                        "estimate",
+                        Value::UnsignedInteger(sketch.estimate(element.as_bytes())),
+                    )],
                 ))
             }
             ProbabilisticCommand::SketchMerge { dest, sources } => {
@@ -1097,11 +1146,19 @@ impl RedDBRuntime {
                     )?;
                 }
                 sketches.insert(dest.clone(), merged);
-                ok_msg(&format!("SKETCH '{dest}' created from merge of {}", sources.join(", ")), "create")
+                ok_msg(
+                    &format!(
+                        "SKETCH '{dest}' created from merge of {}",
+                        sources.join(", ")
+                    ),
+                    "create",
+                )
             }
             ProbabilisticCommand::SketchInfo { name } => {
                 let sketches = state.sketches.read();
-                let sketch = sketches.get(name).ok_or_else(|| not_found("SKETCH", name))?;
+                let sketch = sketches
+                    .get(name)
+                    .ok_or_else(|| not_found("SKETCH", name))?;
                 Ok(probabilistic_select_result(
                     raw_query,
                     "sketch_info",
@@ -1110,7 +1167,10 @@ impl RedDBRuntime {
                         ("width", Value::UnsignedInteger(sketch.width() as u64)),
                         ("depth", Value::UnsignedInteger(sketch.depth() as u64)),
                         ("total", Value::UnsignedInteger(sketch.total())),
-                        ("memory_bytes", Value::UnsignedInteger(sketch.memory_bytes() as u64)),
+                        (
+                            "memory_bytes",
+                            Value::UnsignedInteger(sketch.memory_bytes() as u64),
+                        ),
                     ],
                 ))
             }
@@ -1147,7 +1207,9 @@ impl RedDBRuntime {
             ),
             ProbabilisticCommand::FilterAdd { name, element } => {
                 let mut filters = state.filters.write();
-                let filter = filters.get_mut(name).ok_or_else(|| not_found("FILTER", name))?;
+                let filter = filters
+                    .get_mut(name)
+                    .ok_or_else(|| not_found("FILTER", name))?;
                 if !filter.insert(element.as_bytes()) {
                     return Err(RedDBError::Query(format!("FILTER '{name}' is full")));
                 }
@@ -1166,12 +1228,17 @@ impl RedDBRuntime {
                 Ok(probabilistic_select_result(
                     raw_query,
                     "filter_check",
-                    &[("exists", Value::Boolean(filter.contains(element.as_bytes())))],
+                    &[(
+                        "exists",
+                        Value::Boolean(filter.contains(element.as_bytes())),
+                    )],
                 ))
             }
             ProbabilisticCommand::FilterDelete { name, element } => {
                 let mut filters = state.filters.write();
-                let filter = filters.get_mut(name).ok_or_else(|| not_found("FILTER", name))?;
+                let filter = filters
+                    .get_mut(name)
+                    .ok_or_else(|| not_found("FILTER", name))?;
                 let removed = filter.delete(element.as_bytes());
                 if persist_legacy {
                     self.append_probabilistic_delete_delta(
@@ -1207,7 +1274,10 @@ impl RedDBRuntime {
                         ("name", Value::text(name.clone())),
                         ("count", Value::UnsignedInteger(filter.count() as u64)),
                         ("load_factor", Value::Float(filter.load_factor())),
-                        ("memory_bytes", Value::UnsignedInteger(filter.memory_bytes() as u64)),
+                        (
+                            "memory_bytes",
+                            Value::UnsignedInteger(filter.memory_bytes() as u64),
+                        ),
                     ],
                 ))
             }
@@ -1338,7 +1408,10 @@ impl RedDBRuntime {
                         RedDBError::NotFound(format!("SKETCH '{collection}' not found"))
                     })?;
                     columns.push(label.clone());
-                    record.set(label, Value::UnsignedInteger(sketch.estimate(element.as_bytes())));
+                    record.set(
+                        label,
+                        Value::UnsignedInteger(sketch.estimate(element.as_bytes())),
+                    );
                 }
                 ProbabilisticReadProjection::Contains { element, label } => {
                     let filters = state.filters.read();

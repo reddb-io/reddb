@@ -3,8 +3,8 @@
 //! shape, the DRY RUN no-op, the refusal path, and the actual mode
 //! flip when the delta is empty.
 
-use crate::support::as_user;
 use crate::support;
+use crate::support::as_user;
 
 use std::sync::Arc;
 

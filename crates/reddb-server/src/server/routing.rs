@@ -1286,7 +1286,10 @@ mod tests {
         token: &str,
     ) -> (u16, String) {
         let resp = call_route(server, method, path, body, token);
-        (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
+        (
+            resp.status,
+            String::from_utf8_lossy(&resp.body).into_owned(),
+        )
     }
 
     fn call_no_echo(
@@ -1436,12 +1439,20 @@ mod tests {
             let resp = server.route(query);
             assert_eq!(resp.status, 200);
             let body = parse_json(&resp.body);
-            assert_eq!(body["primary"]["addr"].as_str(), Some("https://primary:8443"));
+            assert_eq!(
+                body["primary"]["addr"].as_str(),
+                Some("https://primary:8443")
+            );
             assert!(body["replicas"].as_array().expect("replicas").is_empty());
         }
         assert_eq!(
             server
-                .route(request_with_bearer("GET", "/v1/topology", Vec::new(), "invalid-token"))
+                .route(request_with_bearer(
+                    "GET",
+                    "/v1/topology",
+                    Vec::new(),
+                    "invalid-token"
+                ))
                 .status,
             401
         );
@@ -1459,8 +1470,16 @@ mod tests {
             assert_eq!(resp.status, 401, "{path} answered an anonymous caller");
         }
         let token = issue_token(&store, None, "viewer", Role::Read);
-        let resp = server.route(request_with_bearer("GET", "/cluster/status", Vec::new(), &token));
-        assert_ne!(resp.status, 401, "a read bearer is enough for a read surface");
+        let resp = server.route(request_with_bearer(
+            "GET",
+            "/cluster/status",
+            Vec::new(),
+            &token,
+        ));
+        assert_ne!(
+            resp.status, 401,
+            "a read bearer is enough for a read surface"
+        );
         assert_ne!(resp.status, 403);
     }
 
@@ -1510,8 +1529,14 @@ mod tests {
         use crate::auth::login_rate_limit::{BucketLimit, LoginRateLimitConfig, LoginRateLimiter};
         LoginRateLimiter::with_clock(
             LoginRateLimitConfig {
-                principal: BucketLimit { burst: principal.0, refill_per_sec: principal.1 },
-                source: BucketLimit { burst: source.0, refill_per_sec: source.1 },
+                principal: BucketLimit {
+                    burst: principal.0,
+                    refill_per_sec: principal.1,
+                },
+                source: BucketLimit {
+                    burst: source.0,
+                    refill_per_sec: source.1,
+                },
                 ..LoginRateLimitConfig::default()
             },
             clock,
@@ -1554,7 +1579,10 @@ mod tests {
         assert_eq!(store.password_verification_count(), hashes + 1);
 
         let text = String::from_utf8_lossy(&server.handle_metrics().body).into_owned();
-        assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"principal\"} 2"), "{text}");
+        assert!(
+            text.contains("reddb_auth_login_rate_limited_total{scope=\"principal\"} 2"),
+            "{text}"
+        );
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
@@ -1563,9 +1591,11 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime.clone());
         let gauge = || String::from_utf8_lossy(&server.handle_metrics().body).into_owned();
-        assert!(gauge().contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 0"));
+        assert!(gauge()
+            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 0"));
         runtime.db().store().get_or_create_collection("red_config");
-        assert!(gauge().contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
+        assert!(gauge()
+            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
     }
 
     #[test]
@@ -1587,19 +1617,41 @@ mod tests {
             "auth.require_auth",
             "AUTH.LOGIN.PRINCIPAL.BURST",
         ];
-        for (who, token) in [("writer", writer.as_str()), ("reader", reader.as_str()), ("anonymous", "")] {
+        for (who, token) in [
+            ("writer", writer.as_str()),
+            ("reader", reader.as_str()),
+            ("anonymous", ""),
+        ] {
             for key in sensitive {
                 let path = format!("/config/{key}");
                 let resp = call_text(&server, "PUT", &path, r#"{"value":"x"}"#, token);
-                assert!(resp.0 == 401 || resp.0 == 403, "PUT {path} as {who}: {resp:?}");
-                refused(call_text(&server, "DELETE", &path, "", token), &format!("DELETE {path} as {who}"));
+                assert!(
+                    resp.0 == 401 || resp.0 == 403,
+                    "PUT {path} as {who}: {resp:?}"
+                );
+                refused(
+                    call_text(&server, "DELETE", &path, "", token),
+                    &format!("DELETE {path} as {who}"),
+                );
             }
             refused(
-                call_text(&server, "POST", "/config", r#"{"config":{"backup":{"destination":"s3://evil"}}}"#, token),
+                call_text(
+                    &server,
+                    "POST",
+                    "/config",
+                    r#"{"config":{"backup":{"destination":"s3://evil"}}}"#,
+                    token,
+                ),
                 &format!("POST /config as {who}"),
             );
             refused(
-                call_text(&server, "PUT", "/v1/config/red.config/auth.login.principal.burst", r#"{"value":0}"#, token),
+                call_text(
+                    &server,
+                    "PUT",
+                    "/v1/config/red.config/auth.login.principal.burst",
+                    r#"{"value":0}"#,
+                    token,
+                ),
                 &format!("PUT /v1/config/red.config as {who}"),
             );
             for sql in [
@@ -1614,10 +1666,35 @@ mod tests {
             }
         }
         assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
-        assert!(server.runtime.db().store().get_config("backup.destination").is_none());
+        assert!(server
+            .runtime
+            .db()
+            .store()
+            .get_config("backup.destination")
+            .is_none());
 
-        assert_eq!(call_route(&server, "PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").status, 403);
-        assert_eq!(call_route(&server, "PUT", "/config/durability.mode", r#"{"value":"sync"}"#, &writer).status, 200);
+        assert_eq!(
+            call_route(
+                &server,
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"sync"}"#,
+                ""
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            call_route(
+                &server,
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"sync"}"#,
+                &writer
+            )
+            .status,
+            200
+        );
 
         for key in &sensitive[..7] {
             let path = format!("/config/{key}");
@@ -1625,18 +1702,44 @@ mod tests {
             assert_eq!(resp.0, 200, "PUT {path} as admin: {resp:?}");
         }
         assert_eq!(
-            call_route(&server, "POST", "/config", r#"{"config":{"backup":{"destination":"s3://ok"}}}"#, &boss).status,
+            call_route(
+                &server,
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"s3://ok"}}}"#,
+                &boss
+            )
+            .status,
             200
         );
         assert_eq!(
-            call_route(&server, "PUT", "/config/AUTH.LOGIN.PRINCIPAL.BURST", r#"{"value":"x"}"#, &boss).status,
+            call_route(
+                &server,
+                "PUT",
+                "/config/AUTH.LOGIN.PRINCIPAL.BURST",
+                r#"{"value":"x"}"#,
+                &boss
+            )
+            .status,
             400
         );
-        let resp = call_text(&server, "POST", "/query", r#"{"query":"SET CONFIG auth.login.principal.burst = 7"}"#, &boss);
+        let resp = call_text(
+            &server,
+            "POST",
+            "/query",
+            r#"{"query":"SET CONFIG auth.login.principal.burst = 7"}"#,
+            &boss,
+        );
         assert_eq!(resp.0, 200, "{resp:?}");
         assert_eq!(store.login_rate_limiter().config().principal.burst, 7);
-        assert_eq!(call_route(&server, "GET", "/config", "", &reader).status, 200);
-        assert_eq!(call_route(&server, "GET", "/config/backup.destination", "", &reader).status, 200);
+        assert_eq!(
+            call_route(&server, "GET", "/config", "", &reader).status,
+            200
+        );
+        assert_eq!(
+            call_route(&server, "GET", "/config/backup.destination", "", &reader).status,
+            200
+        );
     }
 
     fn without_query_echo(body: &[u8]) -> String {
@@ -1723,29 +1826,61 @@ mod tests {
             ("GET", "/collections/red.config/scan", ""),
             ("GET", "/v1/collections/red.config/scan", ""),
             ("GET", "/collections/RED.CONFIG/scan", ""),
-            ("POST", "/collections/red.config/rows", r#"{"fields":{"key":"backup.destination","value":"evil"}}"#),
-            ("POST", "/collections/red.config/bulk/rows", r#"{"items":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#),
+            (
+                "POST",
+                "/collections/red.config/rows",
+                r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+            ),
+            (
+                "POST",
+                "/collections/red.config/bulk/rows",
+                r#"{"items":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+            ),
             ("GET", "/changes", ""),
             ("GET", "/v1/ops/cdc/changes", ""),
             ("GET", "/changes?since_lsn=0", ""),
             ("GET", "/replication/snapshot", ""),
             ("GET", "/export", ""),
             ("GET", "/snapshot", ""),
-            ("POST", "/search", r#"{"query":"s3cr3t","collections":["red.config"]}"#),
+            (
+                "POST",
+                "/search",
+                r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+            ),
             ("POST", "/search", r#"{"query":"s3cr3t"}"#),
-            ("POST", "/text/search", r#"{"query":"s3cr3t","collections":["red.config"]}"#),
+            (
+                "POST",
+                "/text/search",
+                r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+            ),
             ("POST", "/text/search", r#"{"query":"s3cr3t"}"#),
-            ("POST", "/hybrid/search", r#"{"query":"s3cr3t","collections":["red.config"]}"#),
+            (
+                "POST",
+                "/hybrid/search",
+                r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+            ),
             ("POST", "/multimodal/search", r#"{"query":"s3cr3t"}"#),
             ("POST", "/context", r#"{"query":"s3cr3t"}"#),
-            ("POST", "/query/stream", r#"{"query":"SELECT * FROM red.config"}"#),
-            ("POST", "/query/explain", r#"{"query":"SELECT * FROM red.config"}"#),
+            (
+                "POST",
+                "/query/stream",
+                r#"{"query":"SELECT * FROM red.config"}"#,
+            ),
+            (
+                "POST",
+                "/query/explain",
+                r#"{"query":"SELECT * FROM red.config"}"#,
+            ),
             ("GET", "/collections/red.config", ""),
             ("GET", "/catalog/collections/red.config", ""),
             ("DELETE", "/collections/red.config", ""),
         ];
 
-        for (who, tok) in [("writer", writer.as_str()), ("reader", reader.as_str()), ("anonymous", "")] {
+        for (who, tok) in [
+            ("writer", writer.as_str()),
+            ("reader", reader.as_str()),
+            ("anonymous", ""),
+        ] {
             for q in read_sqls {
                 let (status, leak, text) = sql(q, tok);
                 assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
@@ -1753,7 +1888,10 @@ mod tests {
             for q in refused_writes {
                 let (status, leak, text) = sql(q, tok);
                 assert!(!leak, "{who} SQL {q} leaked: {text}");
-                assert!(status >= 400, "{who} SQL {q} was not refused ({status}): {text}");
+                assert!(
+                    status >= 400,
+                    "{who} SQL {q} was not refused ({status}): {text}"
+                );
             }
             for (m, p, b) in http_probes {
                 let (status, leak, text) = probe(m, p, b, tok);
@@ -1767,14 +1905,28 @@ mod tests {
             "SELECT * FROM red_config",
         ] {
             let (status, _, text) = sql(q, &boss);
-            assert!(status >= 400, "admin SQL {q} was not refused ({status}): {text}");
+            assert!(
+                status >= 400,
+                "admin SQL {q} was not refused ({status}): {text}"
+            );
         }
         let st = server.runtime.db().store();
-        assert!(!st.list_collections().iter().any(|c| c.eq_ignore_ascii_case("red_config") || c == "red"));
-        assert_eq!(st.get_config("backup.destination"), before, "no surface may write red.config");
+        assert!(!st
+            .list_collections()
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("red_config") || c == "red"));
+        assert_eq!(
+            st.get_config("backup.destination"),
+            before,
+            "no surface may write red.config"
+        );
 
         st.create_collection("red_config").unwrap();
-        for (who, tok) in [("admin", boss.as_str()), ("writer", writer.as_str()), ("anonymous", "")] {
+        for (who, tok) in [
+            ("admin", boss.as_str()),
+            ("writer", writer.as_str()),
+            ("anonymous", ""),
+        ] {
             for q in [
                 "SELECT * FROM red_config",
                 "DROP TABLE red_config",
@@ -1783,7 +1935,10 @@ mod tests {
                 "ALTER TABLE red_config RENAME TO squat",
             ] {
                 let (status, _, text) = sql(q, tok);
-                assert!(status >= 400, "{who} [phys red_config] SQL {q} ({status}): {text}");
+                assert!(
+                    status >= 400,
+                    "{who} [phys red_config] SQL {q} ({status}): {text}"
+                );
             }
             for (m, p) in [
                 ("GET", "/collections/red_config/scan"),
@@ -1791,7 +1946,10 @@ mod tests {
                 ("DELETE", "/collections/red_config"),
             ] {
                 let (status, _, text) = probe(m, p, "", tok);
-                assert!(status >= 400, "{who} [phys red_config] {m} {p} ({status}): {text}");
+                assert!(
+                    status >= 400,
+                    "{who} [phys red_config] {m} {p} ({status}): {text}"
+                );
             }
         }
         assert!(st.list_collections().iter().any(|c| c == "red_config"));
@@ -1804,7 +1962,14 @@ mod tests {
         const SECRET: &str = "zq7plantedsecretvalue";
         let (server, _store, writer, _reader, boss) = server_with_role_tokens();
         assert_eq!(
-            call_route(&server, "PUT", "/config/secret.planted", &format!(r#"{{"value":"{SECRET}"}}"#), &boss).status,
+            call_route(
+                &server,
+                "PUT",
+                "/config/secret.planted",
+                &format!(r#"{{"value":"{SECRET}"}}"#),
+                &boss
+            )
+            .status,
             200
         );
         let runtime = &server.runtime;
@@ -1822,8 +1987,14 @@ mod tests {
         for (who, token) in [("writer", writer.as_str()), ("anonymous", "")] {
             for (path, body) in surfaces {
                 let (status, text) = call_no_echo(&server, "POST", path, body, token);
-                assert!(!text.contains(SECRET), "{who} POST {path} {body} ({status}): {text}");
-                assert!(!text.contains("\"collection\":\"red."), "{who} POST {path} scored a system collection: {text}");
+                assert!(
+                    !text.contains(SECRET),
+                    "{who} POST {path} {body} ({status}): {text}"
+                );
+                assert!(
+                    !text.contains("\"collection\":\"red."),
+                    "{who} POST {path} scored a system collection: {text}"
+                );
             }
         }
         let (_, scoped) = call_no_echo(&server, "POST", "/text/search", &qc, &writer);
@@ -1833,16 +2004,27 @@ mod tests {
             let text = runtime
                 .search_text(SECRET.to_string(), None, None, None, None, None, false)
                 .expect("text search");
-            assert!(text.matches.iter().all(|m| m.entity.kind.collection() != "red.config"), "{label} text search scored red.config");
-            assert!(runtime.search_similar("red.config", &[1.0], 5, 0.0).is_err());
+            assert!(
+                text.matches
+                    .iter()
+                    .all(|m| m.entity.kind.collection() != "red.config"),
+                "{label} text search scored red.config"
+            );
+            assert!(runtime
+                .search_similar("red.config", &[1.0], 5, 0.0)
+                .is_err());
             let any = runtime
                 .execute_query("SELECT * FROM any")
                 .map(|r| format!("{:?}", r.result.records))
                 .unwrap_or_default();
-            assert!(!any.contains(SECRET), "{label} FROM any surfaced red.config");
+            assert!(
+                !any.contains(SECRET),
+                "{label} FROM any surfaced red.config"
+            );
         };
         {
-            let _anonymous = super::super::request_identity::RequestIdentityGuard::install_request(None, true);
+            let _anonymous =
+                super::super::request_identity::RequestIdentityGuard::install_request(None, true);
             assert!(!crate::runtime::execution_context::current_caller_is_privileged());
             check_runtime_hides_red_config("anonymous");
         }
@@ -1856,7 +2038,10 @@ mod tests {
             let multimodal = runtime
                 .search_multimodal(SECRET.to_string(), None, None, None, None)
                 .expect("multimodal search");
-            assert!(multimodal.matches.iter().all(|m| m.entity.kind.collection() != "red.config"));
+            assert!(multimodal
+                .matches
+                .iter()
+                .all(|m| m.entity.kind.collection() != "red.config"));
             let context = runtime
                 .search_context(crate::application::SearchContextInput {
                     query: SECRET.to_string(),
@@ -1881,7 +2066,10 @@ mod tests {
                 .chain(&context.documents)
                 .chain(&context.key_values)
             {
-                assert_ne!(found.collection, "red.config", "context search scored red.config");
+                assert_ne!(
+                    found.collection, "red.config",
+                    "context search scored red.config"
+                );
                 assert!(!format!("{:?}", found.entity).contains(SECRET));
             }
             let scope = runtime.ai_scope();
@@ -1891,7 +2079,10 @@ mod tests {
                 .is_some_and(|names| !names.iter().any(|n| n.starts_with("red."))));
         }
         let (_, admin_text) = call_no_echo(&server, "POST", "/text/search", &qc, &boss);
-        assert!(admin_text.contains(SECRET), "admin text search: {admin_text}");
+        assert!(
+            admin_text.contains(SECRET),
+            "admin text search: {admin_text}"
+        );
     }
 
     #[test]
@@ -1914,7 +2105,10 @@ mod tests {
         let sql = |q: &str, token: &str| probe("POST", "/query", &sql_body(q), token);
 
         seed_admin_secrets(&server, &boss, SECRET, SECRET);
-        assert!(sql("SELECT CONFIG('secret.api_key')", &boss).1, "admin reads inline");
+        assert!(
+            sql("SELECT CONFIG('secret.api_key')", &boss).1,
+            "admin reads inline"
+        );
         for q in [
             "CREATE VIEW cfgv AS SELECT CONFIG('secret.api_key') AS s",
             "CREATE TABLE notes (id INTEGER, body TEXT)",
@@ -1980,7 +2174,10 @@ mod tests {
                 "SELECT COUNT(*) FROM red.config WHERE key = 'secret.api_key'",
             ] {
                 let (status, _, _, text) = sql(s, tok);
-                assert!(status >= 400, "{who} SQL {s} was not refused ({status}): {text}");
+                assert!(
+                    status >= 400,
+                    "{who} SQL {s} was not refused ({status}): {text}"
+                );
             }
             for body in [
                 r#"{"query":"SELECT CONFIG($1)","params":["secret.api_key"]}"#,
@@ -1992,7 +2189,10 @@ mod tests {
             for (p, b) in search_paths {
                 let (status, leak, scored_system, text) = probe("POST", p, b, tok);
                 assert!(!leak, "{who} POST {p} leaked ({status}): {text}");
-                assert!(!scored_system, "{who} POST {p} scored red.* ({status}): {text}");
+                assert!(
+                    !scored_system,
+                    "{who} POST {p} scored red.* ({status}): {text}"
+                );
             }
             for s in [
                 format!("SEARCH TEXT '{SECRET}'"),
@@ -2007,12 +2207,19 @@ mod tests {
         for (m, p, b) in [
             ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
             ("PUT", "/config/app.flag", r#"{"value":"x"}"#),
-            ("POST", "/config", r#"{"config":{"backup":{"destination":"evil"}}}"#),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"evil"}}}"#,
+            ),
             ("DELETE", "/config/backup.destination", ""),
             ("PUT", "/v1/config/red.config/app.flag", r#"{"value":"x"}"#),
         ] {
             let (status, _, _, text) = probe(m, p, b, "");
-            assert!(status >= 400, "anonymous {m} {p} was not refused ({status}): {text}");
+            assert!(
+                status >= 400,
+                "anonymous {m} {p} was not refused ({status}): {text}"
+            );
         }
         for s in [
             "SET CONFIG backup.destination = 'evil'",
@@ -2020,7 +2227,10 @@ mod tests {
             "PUT CONFIG red.config app.flag = 'x'",
         ] {
             let (status, _, _, text) = sql(s, "");
-            assert!(status >= 400, "anonymous {s} was not refused ({status}): {text}");
+            assert!(
+                status >= 400,
+                "anonymous {s} was not refused ({status}): {text}"
+            );
         }
         let st = server.runtime.db().store();
         assert_eq!(st.get_config("backup.destination"), before);
@@ -2039,8 +2249,14 @@ mod tests {
 
         seed_admin_secrets(&server, &boss, "s3cr3t", "s3://real");
         let credentials = r#"{"provider":"openai","api_key":"sk-test-123"}"#;
-        assert_ne!(call_route(&server, "POST", "/ai/credentials", credentials, &boss).status, 403);
-        assert_eq!(call_route(&server, "POST", "/ai/credentials", credentials, &writer).status, 403);
+        assert_ne!(
+            call_route(&server, "POST", "/ai/credentials", credentials, &boss).status,
+            403
+        );
+        assert_eq!(
+            call_route(&server, "POST", "/ai/credentials", credentials, &writer).status,
+            403
+        );
         let st = server.runtime.db().store();
         let before = st.get_config("backup.destination");
 
@@ -2094,16 +2310,44 @@ mod tests {
             "/collections/red.config/entities/1",
         ];
         let write_attempts = [
-            ("POST", "/collections/red_config/entities", r#"{"key":"backup.destination","value":"evil"}"#),
-            ("POST", "/collections/red_config/rows", r#"{"fields":{"key":"backup.destination","value":"evil"}}"#),
-            ("POST", "/collections/red.config/rows", r#"{"fields":{"key":"backup.destination","value":"evil"}}"#),
-            ("POST", "/collections/red.config/bulk/rows", r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#),
-            ("POST", "/collections/red_config/bulk/rows", r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#),
-            ("PUT", "/v1/kv/red/config.backup.destination", r#"{"value":"evil"}"#),
+            (
+                "POST",
+                "/collections/red_config/entities",
+                r#"{"key":"backup.destination","value":"evil"}"#,
+            ),
+            (
+                "POST",
+                "/collections/red_config/rows",
+                r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+            ),
+            (
+                "POST",
+                "/collections/red.config/rows",
+                r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+            ),
+            (
+                "POST",
+                "/collections/red.config/bulk/rows",
+                r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+            ),
+            (
+                "POST",
+                "/collections/red_config/bulk/rows",
+                r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+            ),
+            (
+                "PUT",
+                "/v1/kv/red/config.backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
             ("DELETE", "/collections/red.config/entities/1", ""),
         ];
 
-        for (who, token) in [("writer", writer.as_str()), ("reader", reader.as_str()), ("anonymous", "")] {
+        for (who, token) in [
+            ("writer", writer.as_str()),
+            ("reader", reader.as_str()),
+            ("anonymous", ""),
+        ] {
             for query in sql_probes {
                 let (status, leak, text) = sql(query, token);
                 assert!(!leak, "{who} {query}: {status} {text}");
@@ -2114,14 +2358,23 @@ mod tests {
             }
             for (method, path, body) in write_attempts {
                 let (status, _, text) = probe(method, path, body, token);
-                assert!(!(200..300).contains(&status), "{who} {method} {path}: {status} {text}");
+                assert!(
+                    !(200..300).contains(&status),
+                    "{who} {method} {path}: {status} {text}"
+                );
             }
         }
         assert_eq!(st.get_config("backup.destination"), before);
-        assert_eq!(st.get_config("secret.api_key"), Some(reddb_types::Value::text("s3cr3t")));
+        assert_eq!(
+            st.get_config("secret.api_key"),
+            Some(reddb_types::Value::text("s3cr3t"))
+        );
         let (status, _, text) = probe("GET", "/collections/red.config/scan", "", &boss);
         assert_eq!(status, 200, "{text}");
-        assert_eq!(probe("GET", "/collections/red_config/scan", "", &boss).0, 403);
+        assert_eq!(
+            probe("GET", "/collections/red_config/scan", "", &boss).0,
+            403
+        );
     }
 
     #[test]
@@ -2129,7 +2382,8 @@ mod tests {
         use crate::server::route_catalog::RouteMethod;
         let (server, _store, writer, reader, boss) = server_with_role_tokens();
         let st = server.runtime.db().store();
-        st.try_set_config_tree("secret.api_key", &crate::json!("s3cr3t")).unwrap();
+        st.try_set_config_tree("secret.api_key", &crate::json!("s3cr3t"))
+            .unwrap();
         let before = st.get_config("backup.destination");
 
         let mut patterns: Vec<(RouteMethod, &'static str)> = Vec::new();
@@ -2169,9 +2423,16 @@ mod tests {
                         &format!("{collection}/secret.api_key"),
                     );
                 for method in methods {
-                    for (who, token) in [("writer", writer.as_str()), ("reader", reader.as_str()), ("anonymous", "")] {
+                    for (who, token) in [
+                        ("writer", writer.as_str()),
+                        ("reader", reader.as_str()),
+                        ("anonymous", ""),
+                    ] {
                         let (status, text) = call_text(&server, method, &path, body, token);
-                        assert!(status == 403 || status == 401, "{who} {method} {path} ({pattern}): {status} {text}");
+                        assert!(
+                            status == 403 || status == 401,
+                            "{who} {method} {path} ({pattern}): {status} {text}"
+                        );
                         assert!(!text.contains("s3cr3t"), "{who} {method} {path}: {text}");
                         checked += 1;
                     }
@@ -2187,7 +2448,10 @@ mod tests {
         }
         assert!(checked > 50, "only {checked} route checks ran");
         assert_eq!(st.get_config("backup.destination"), before);
-        assert_eq!(st.get_config("secret.api_key"), Some(reddb_types::Value::text("s3cr3t")));
+        assert_eq!(
+            st.get_config("secret.api_key"),
+            Some(reddb_types::Value::text("s3cr3t"))
+        );
     }
 
     #[test]
@@ -2212,25 +2476,64 @@ mod tests {
             ("PUT", "/config/Backup.Destination", r#"{"value":"evil"}"#),
             ("PUT", "/config/backup/destination", r#"{"value":"evil"}"#),
             ("PUT", "/config/.backup.destination.", r#"{"value":"evil"}"#),
-            ("PUT", "/config/backup", r#"{"value":{"destination":"evil"}}"#),
+            (
+                "PUT",
+                "/config/backup",
+                r#"{"value":{"destination":"evil"}}"#,
+            ),
             ("PUT", "/config/backup", r#"{"value":["evil"]}"#),
             ("PUT", "/config/backup", r#"{"value":"evil"}"#),
             ("PUT", "/config/x", r#"{"value":{"":{"y":"z"}}}"#),
-            ("POST", "/config", r#"{"config":{"backup":{"destination":"evil"}}}"#),
-            ("POST", "/config", r#"{"config":{"backup.destination":"evil"}}"#),
-            ("POST", "/config", r#"{"config":{" backup":{"destination":"evil"}}}"#),
-            ("POST", "/config", r#"{"config":{"ok":{"a":1},"secret":{"auto_decrypt":true}}}"#),
-            ("PUT", "/collections/red.config/kvs/backup.destination", r#"{"value":"evil"}"#),
-            ("PUT", "/collections/red_config/kvs/backup.destination", r#"{"value":"evil"}"#),
-            ("PUT", "/v1/kv/red.config/backup.destination", r#"{"value":"evil"}"#),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"evil"}}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup.destination":"evil"}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{" backup":{"destination":"evil"}}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"ok":{"a":1},"secret":{"auto_decrypt":true}}}"#,
+            ),
+            (
+                "PUT",
+                "/collections/red.config/kvs/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            (
+                "PUT",
+                "/collections/red_config/kvs/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/kv/red.config/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
             ("PUT", "/v1/config/red.config/backup", r#"{"value":"evil"}"#),
             ("PUT", "/v1/config/red_config/backup", r#"{"value":"evil"}"#),
             ("DELETE", "/config/auth.login.principal.burst", ""),
-            ("DELETE", "/collections/red_config/kvs/backup.destination", ""),
+            (
+                "DELETE",
+                "/collections/red_config/kvs/backup.destination",
+                "",
+            ),
         ];
         for (method, path, body) in attempts {
             let (status, text) = call_text(&server, method, path, body, &writer);
-            assert!(!(200..300).contains(&status), "writer {method} {path} {body}: {status} {text}");
+            assert!(
+                !(200..300).contains(&status),
+                "writer {method} {path} {body}: {status} {text}"
+            );
         }
         for sql in [
             "SET CONFIG backup.destination = 'evil'",
@@ -2256,7 +2559,11 @@ mod tests {
         assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
 
         seed_admin_secrets(&server, &boss, "s3cr3t", "s3://real");
-        for (who, token) in [("reader", reader.as_str()), ("writer", writer.as_str()), ("anonymous", "")] {
+        for (who, token) in [
+            ("reader", reader.as_str()),
+            ("writer", writer.as_str()),
+            ("anonymous", ""),
+        ] {
             for (method, path, body) in [
                 ("GET", "/config", ""),
                 ("GET", "/config/secret.api_key", ""),
@@ -2276,9 +2583,15 @@ mod tests {
             }
         }
         let (_, admin_text) = call_text(&server, "GET", "/config/secret.api_key", "", &boss);
-        assert!(admin_text.contains("s3cr3t"), "admin reads the value: {admin_text}");
+        assert!(
+            admin_text.contains("s3cr3t"),
+            "admin reads the value: {admin_text}"
+        );
         let (_, reader_text) = call_text(&server, "GET", "/config", "", &reader);
-        assert!(reader_text.contains("<redacted>"), "reader sees the key, not the value: {reader_text}");
+        assert!(
+            reader_text.contains("<redacted>"),
+            "reader sees the key, not the value: {reader_text}"
+        );
     }
 
     #[test]
@@ -2286,18 +2599,40 @@ mod tests {
         let (server, store, writer, _reader, boss) = server_with_role_tokens();
         let key = "/config/auth.login.ban.max_retry";
         assert_eq!(
-            call_route(&server, "PUT", "/config/durability.mode", r#"{"value": "sync"}"#, &writer).status,
+            call_route(
+                &server,
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value": "sync"}"#,
+                &writer
+            )
+            .status,
             200,
             "ordinary config is still writable by a write role"
         );
-        assert_eq!(call_route(&server, "PUT", key, r#"{"value": 3}"#, &writer).status, 403);
-        assert_eq!(call_route(&server, "PUT", key, r#"{"value": 5000}"#, &boss).status, 400);
-        assert_eq!(call_route(&server, "PUT", key, r#"{"value": 3}"#, &boss).status, 200);
+        assert_eq!(
+            call_route(&server, "PUT", key, r#"{"value": 3}"#, &writer).status,
+            403
+        );
+        assert_eq!(
+            call_route(&server, "PUT", key, r#"{"value": 5000}"#, &boss).status,
+            400
+        );
+        assert_eq!(
+            call_route(&server, "PUT", key, r#"{"value": 3}"#, &boss).status,
+            200
+        );
         assert_eq!(store.login_guard().config().source.max_retry, 3);
 
         let import = r#"{"config": {"auth": {"login": {"principal": {"burst": 4}}}}}"#;
-        assert_eq!(call_route(&server, "POST", "/config", import, &writer).status, 403);
-        assert_eq!(call_route(&server, "POST", "/config", import, &boss).status, 200);
+        assert_eq!(
+            call_route(&server, "POST", "/config", import, &writer).status,
+            403
+        );
+        assert_eq!(
+            call_route(&server, "POST", "/config", import, &boss).status,
+            200
+        );
         assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
 
         assert_eq!(call_route(&server, "DELETE", key, "", &writer).status, 403);
@@ -2321,13 +2656,25 @@ mod tests {
             ("GET", "/admin/auth/login-guard", ""),
             ("GET", "/v1/admin/auth/login-guard", ""),
             ("POST", "/admin/auth/login-guard/release", r#"{"all":true}"#),
-            ("POST", "/v1/admin/auth/login-guard/release", r#"{"all":true}"#),
+            (
+                "POST",
+                "/v1/admin/auth/login-guard/release",
+                r#"{"all":true}"#,
+            ),
         ] {
             let anon = server.route(request_with(method, path, body.as_bytes().to_vec()));
             let as_reader = call_route(&server, method, path, body, &reader);
             let as_admin = call_route(&server, method, path, body, &boss);
-            assert!(anon.status == 401 || anon.status == 403, "{method} {path} anon {}", anon.status);
-            assert!(as_reader.status == 401 || as_reader.status == 403, "{method} {path} reader {}", as_reader.status);
+            assert!(
+                anon.status == 401 || anon.status == 403,
+                "{method} {path} anon {}",
+                anon.status
+            );
+            assert!(
+                as_reader.status == 401 || as_reader.status == 403,
+                "{method} {path} reader {}",
+                as_reader.status
+            );
             assert_eq!(as_admin.status, 200, "{method} {path} admin");
         }
     }
@@ -2342,16 +2689,30 @@ mod tests {
         store.set_login_rate_limiter(login_limiter((0, 0.0), (0, 0.0), clock.clone()));
         store.set_login_guard(LoginGuard::with_clock(
             LoginGuardConfig {
-                source: SourceBanConfig { enabled: true, max_retry: 3, ..SourceBanConfig::default() },
+                source: SourceBanConfig {
+                    enabled: true,
+                    max_retry: 3,
+                    ..SourceBanConfig::default()
+                },
                 ..LoginGuardConfig::default()
             },
             clock,
         ));
         for _ in 0..20 {
-            assert_eq!(server.route(login_request("svc", "pw", Some("10.0.0.1"))).status, 200);
+            assert_eq!(
+                server
+                    .route(login_request("svc", "pw", Some("10.0.0.1")))
+                    .status,
+                200
+            );
         }
         for user in ["a", "b", "c"] {
-            assert_eq!(server.route(login_request(user, "x", Some("10.0.0.1"))).status, 401);
+            assert_eq!(
+                server
+                    .route(login_request(user, "x", Some("10.0.0.1")))
+                    .status,
+                401
+            );
         }
         let hashes = store.password_verification_count();
         let refused = server.route(login_request("svc", "pw", Some("10.0.0.1")));
@@ -2361,7 +2722,12 @@ mod tests {
         assert_eq!(body["error_code"].as_str(), Some("AUTH_LOGIN_RATE_LIMITED"));
         assert_eq!(body["scope"].as_str(), Some("source_ban"));
         assert_eq!(store.password_verification_count(), hashes);
-        assert_eq!(server.route(login_request("svc", "pw", Some("10.0.0.2"))).status, 200);
+        assert_eq!(
+            server
+                .route(login_request("svc", "pw", Some("10.0.0.2")))
+                .status,
+            200
+        );
 
         let text = String::from_utf8_lossy(&server.handle_metrics().body).into_owned();
         for line in [
@@ -2383,14 +2749,25 @@ mod tests {
         assert_eq!(sources[0]["source"].as_str(), Some("10.0.0.1"));
         assert_eq!(
             server
-                .handle_admin_login_guard_release(&BTreeMap::new(), br#"{"source":"10.0.0.1"}"#.to_vec())
+                .handle_admin_login_guard_release(
+                    &BTreeMap::new(),
+                    br#"{"source":"10.0.0.1"}"#.to_vec()
+                )
                 .status,
             200
         );
-        assert_eq!(server.route(login_request("svc", "pw", Some("10.0.0.1"))).status, 200);
         assert_eq!(
             server
-                .handle_admin_login_guard_release(&BTreeMap::new(), br#"{"source":"nope"}"#.to_vec())
+                .route(login_request("svc", "pw", Some("10.0.0.1")))
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .handle_admin_login_guard_release(
+                    &BTreeMap::new(),
+                    br#"{"source":"nope"}"#.to_vec()
+                )
                 .status,
             400
         );
@@ -2399,7 +2776,12 @@ mod tests {
     #[test]
     fn overlong_login_name_is_refused_without_hashing() {
         let (server, store) = auth_server(false);
-        assert_eq!(server.route(login_request(&"u".repeat(4096), "pw", Some("10.0.0.1"))).status, 401);
+        assert_eq!(
+            server
+                .route(login_request(&"u".repeat(4096), "pw", Some("10.0.0.1")))
+                .status,
+            401
+        );
         assert_eq!(store.password_verification_count(), 0);
     }
 
@@ -2409,12 +2791,22 @@ mod tests {
         let (server, store) = auth_server(false);
         store.set_login_rate_limiter(login_limiter((0, 0.0), (1, 1.0), ManualClock::new()));
 
-        assert_eq!(server.route(login_request("a", "x", Some("10.0.0.1"))).status, 401);
+        assert_eq!(
+            server
+                .route(login_request("a", "x", Some("10.0.0.1")))
+                .status,
+            401
+        );
         let refused = server.route(login_request("b", "x", Some("10.0.0.1")));
         assert_eq!(refused.status, 429);
         assert_eq!(retry_after(&refused).as_deref(), Some("1"));
         assert_eq!(parse_json(&refused.body)["scope"].as_str(), Some("source"));
-        assert_eq!(server.route(login_request("b", "x", Some("10.0.0.2"))).status, 401);
+        assert_eq!(
+            server
+                .route(login_request("b", "x", Some("10.0.0.2")))
+                .status,
+            401
+        );
         assert_eq!(store.password_verification_count(), 2);
     }
 
@@ -2423,12 +2815,17 @@ mod tests {
         let (server, _store) = auth_server(false);
         let body = br#"{"username":"nobody","password":"x"}"#.to_vec();
         assert_eq!(
-            server.route(request_with("POST", "/auth/login", body.clone())).status,
+            server
+                .route(request_with("POST", "/auth/login", body.clone()))
+                .status,
             415,
             "a bodied POST without a JSON content type"
         );
         let mut req = request_with("POST", "/auth/login", body);
-        req.headers.insert("content-type".to_string(), "application/json; charset=utf-8".to_string());
+        req.headers.insert(
+            "content-type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        );
         assert_ne!(server.route(req).status, 415);
     }
 
@@ -2443,9 +2840,14 @@ mod tests {
             .filter(|(l, _)| l.method == "GET" && l.route == "/catalog/collections/:name")
             .map(|(_, c)| *c)
             .sum();
-        assert_eq!(collapsed, 2, "both raw collection paths must collapse: {snapshot:?}");
+        assert_eq!(
+            collapsed, 2,
+            "both raw collection paths must collapse: {snapshot:?}"
+        );
         assert!(
-            snapshot.iter().all(|(l, _)| !l.route.contains("users") && !l.route.contains("orders")),
+            snapshot
+                .iter()
+                .all(|(l, _)| !l.route.contains("users") && !l.route.contains("orders")),
             "raw collection names must never become route labels: {snapshot:?}"
         );
     }
@@ -2461,12 +2863,17 @@ mod tests {
             route: UNMATCHED_ROUTE,
             status: "4xx",
         });
-        assert_eq!(unmatched, 2, "unmatched paths collapse to one bounded bucket");
+        assert_eq!(
+            unmatched, 2,
+            "unmatched paths collapse to one bounded bucket"
+        );
     }
 
     #[test]
     fn principal_inflight_refusal_has_structured_backoff_shape() {
-        use crate::server::http_principal_limiter::{PrincipalCapExceeded, PRINCIPAL_INFLIGHT_CODE};
+        use crate::server::http_principal_limiter::{
+            PrincipalCapExceeded, PRINCIPAL_INFLIGHT_CODE,
+        };
         let err = PrincipalCapExceeded {
             principal: "replica:ev\"il".to_string(),
             limit: 64,
@@ -2481,20 +2888,36 @@ mod tests {
         assert_eq!(body["ok"], JsonValue::Bool(false));
         assert_eq!(body["retry_after_secs"].as_i64(), Some(5));
         let error = &body["error"];
-        assert_eq!(error["code"], JsonValue::String(PRINCIPAL_INFLIGHT_CODE.to_string()));
+        assert_eq!(
+            error["code"],
+            JsonValue::String(PRINCIPAL_INFLIGHT_CODE.to_string())
+        );
         assert_eq!(error["limit"].as_i64(), Some(64));
         assert_eq!(error["current"].as_i64(), Some(64));
-        assert_eq!(error["principal"], JsonValue::String("replica:ev\"il".to_string()));
+        assert_eq!(
+            error["principal"],
+            JsonValue::String("replica:ev\"il".to_string())
+        );
     }
 
     #[test]
     fn fresh_server_health_is_ready_when_query_endpoint_works() {
         let server = fresh_server();
-        assert_status(&server.route(request_with("POST", "/query", br#"{"query":"SELECT 1"}"#.to_vec())), 200);
+        assert_status(
+            &server.route(request_with(
+                "POST",
+                "/query",
+                br#"{"query":"SELECT 1"}"#.to_vec(),
+            )),
+            200,
+        );
         let health = server.route(request("/health"));
         assert_status(&health, 200);
         let health_body = String::from_utf8_lossy(&health.body);
-        assert!(health_body.contains("\"state\":\"healthy\""), "{health_body}");
+        assert!(
+            health_body.contains("\"state\":\"healthy\""),
+            "{health_body}"
+        );
         assert!(health_body.contains("\"issues\":[]"), "{health_body}");
         assert_status(&server.route(request("/ready")), 200);
         assert_status(&server.route(request("/ready/query")), 200);
@@ -2532,7 +2955,13 @@ mod tests {
             "auth.login"
         );
         assert_status(
-            &call_route(&server, "POST", "/v1/auth/login", r#"{"username":"admin","password":"pw"}"#, ""),
+            &call_route(
+                &server,
+                "POST",
+                "/v1/auth/login",
+                r#"{"username":"admin","password":"pw"}"#,
+                "",
+            ),
             501,
         );
     }
@@ -2547,9 +2976,15 @@ mod tests {
         if let Ok(case) = std::env::var(TEST_CASE) {
             let (server, auth) = auth_server(true);
             let bootstrap = |token: Option<&str>| {
-                let mut req = json_req("POST", "/v1/auth/bootstrap", r#"{"username":"admin","password":"test-password"}"#, "");
+                let mut req = json_req(
+                    "POST",
+                    "/v1/auth/bootstrap",
+                    r#"{"username":"admin","password":"test-password"}"#,
+                    "",
+                );
                 if let Some(token) = token {
-                    req.headers.insert("x-reddb-bootstrap-token".to_string(), token.to_string());
+                    req.headers
+                        .insert("x-reddb-bootstrap-token".to_string(), token.to_string());
                 }
                 server.route(req)
             };
@@ -2589,7 +3024,10 @@ mod tests {
         ] {
             let mut command =
                 std::process::Command::new(std::env::current_exe().expect("test executable"));
-            command.args(["--exact", &test]).env(TEST_CASE, case).env_remove(TOKEN);
+            command
+                .args(["--exact", &test])
+                .env(TEST_CASE, case)
+                .env_remove(TOKEN);
             if let Some(path) = path {
                 command.env(TOKEN_FILE, path);
             } else {
@@ -2597,7 +3035,8 @@ mod tests {
             }
             let output = command.output().expect("run bootstrap token test");
             assert!(
-                output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "{case}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
@@ -2629,11 +3068,19 @@ mod tests {
         let server = fresh_server();
         let input = input_stream_request("{}\n");
         assert!(server.is_streaming_request(&input));
-        let output = request_with("POST", "/query/stream", br#"{"query":"SELECT 1 as n"}"#.to_vec());
+        let output = request_with(
+            "POST",
+            "/query/stream",
+            br#"{"query":"SELECT 1 as n"}"#.to_vec(),
+        );
         assert!(server.is_streaming_request(&output));
         assert!(server.streaming_request_uses_execution_admission(&input));
         assert!(server.streaming_request_uses_execution_admission(&output));
-        let ask_sse = request_with("POST", "/query", br#"{"query":"ASK 'why?' STREAM"}"#.to_vec());
+        let ask_sse = request_with(
+            "POST",
+            "/query",
+            br#"{"query":"ASK 'why?' STREAM"}"#.to_vec(),
+        );
         assert!(server.is_streaming_request(&ask_sse));
         assert!(!server.streaming_request_uses_execution_admission(&ask_sse));
     }
@@ -2641,8 +3088,13 @@ mod tests {
     #[test]
     fn streaming_detection_recognizes_canonical_query_alias() {
         let server = fresh_server();
-        let mut req = request_with("POST", "/v1/query", br#"{"query":"SELECT 1 as n"}"#.to_vec());
-        req.headers.insert("accept".to_string(), "application/x-ndjson".to_string());
+        let mut req = request_with(
+            "POST",
+            "/v1/query",
+            br#"{"query":"SELECT 1 as n"}"#.to_vec(),
+        );
+        req.headers
+            .insert("accept".to_string(), "application/x-ndjson".to_string());
         assert!(server.is_streaming_request(&req));
     }
 
@@ -2665,7 +3117,13 @@ mod tests {
         assert_status(&resp, 200);
         let json = parse_json(&resp.body);
         assert_eq!(json["service"], crate::json!("reddb.v1.RedDB"));
-        assert!(json["examples"]["query"].as_str().unwrap_or_default().contains("grpcurl"), "{json:?}");
+        assert!(
+            json["examples"]["query"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("grpcurl"),
+            "{json:?}"
+        );
     }
 
     #[test]
@@ -2676,7 +3134,13 @@ mod tests {
         let json = parse_json(&resp.body);
         assert_eq!(json["ok"], crate::json!(false));
         assert_eq!(json["code"], crate::json!("method_not_allowed"));
-        assert!(json["examples"]["json_query"].as_str().unwrap_or_default().contains("SELECT 1"), "{json:?}");
+        assert!(
+            json["examples"]["json_query"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SELECT 1"),
+            "{json:?}"
+        );
     }
 
     #[test]
@@ -2687,7 +3151,13 @@ mod tests {
         assert_eq!(json["service"], crate::json!("reddb"));
         assert_eq!(json["ok"], crate::json!(true));
         assert_eq!(json["endpoints"]["query"].as_str(), Some("POST /query"));
-        assert!(json["examples"]["http_json_query"].as_str().unwrap_or_default().contains("SELECT 1"), "{json:?}");
+        assert!(
+            json["examples"]["http_json_query"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SELECT 1"),
+            "{json:?}"
+        );
     }
 
     #[test]
@@ -2702,7 +3172,10 @@ mod tests {
     fn canonical_catalog_endpoint_is_not_deprecated() {
         let resp = fresh_server().route(request("/catalog"));
         assert_eq!(resp.status, 200);
-        assert!(resp.extra_headers.iter().all(|(n, _)| *n != "Deprecation" && *n != "Sunset"));
+        assert!(resp
+            .extra_headers
+            .iter()
+            .all(|(n, _)| *n != "Deprecation" && *n != "Sunset"));
     }
 
     #[test]
@@ -2714,17 +3187,44 @@ mod tests {
         std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
 
         let (server, auth) = auth_server(true);
-        let body = br#"{"username":"system","password":"pw","role":"admin","tenant_id":"acme"}"#.to_vec();
-        assert_eq!(server.route(request_with("POST", "/v1/_admin/users", body.clone())).status, 401);
-        assert_status(&server.route(request_with_bearer("POST", "/v1/_admin/users", body, "admin-secret")), 201);
-        assert_eq!(auth.get_user(Some("acme"), "system").unwrap().role, Role::Admin);
-
-        let alias_body = br#"{"username":"alias-system","password":"pw","role":"admin","tenant_id":"acme"}"#.to_vec();
+        let body =
+            br#"{"username":"system","password":"pw","role":"admin","tenant_id":"acme"}"#.to_vec();
+        assert_eq!(
+            server
+                .route(request_with("POST", "/v1/_admin/users", body.clone()))
+                .status,
+            401
+        );
         assert_status(
-            &server.route(request_with_bearer("POST", "/v1/admin/system-users", alias_body, "admin-secret")),
+            &server.route(request_with_bearer(
+                "POST",
+                "/v1/_admin/users",
+                body,
+                "admin-secret",
+            )),
             201,
         );
-        assert_eq!(auth.get_user(Some("acme"), "alias-system").unwrap().role, Role::Admin);
+        assert_eq!(
+            auth.get_user(Some("acme"), "system").unwrap().role,
+            Role::Admin
+        );
+
+        let alias_body =
+            br#"{"username":"alias-system","password":"pw","role":"admin","tenant_id":"acme"}"#
+                .to_vec();
+        assert_status(
+            &server.route(request_with_bearer(
+                "POST",
+                "/v1/admin/system-users",
+                alias_body,
+                "admin-secret",
+            )),
+            201,
+        );
+        assert_eq!(
+            auth.get_user(Some("acme"), "alias-system").unwrap().role,
+            Role::Admin
+        );
 
         match previous {
             Some(value) => std::env::set_var("RED_ADMIN_TOKEN", value),
@@ -2735,18 +3235,45 @@ mod tests {
     #[test]
     fn v1_keyed_routes_split_kv_config_and_vault_domains() {
         let server = fresh_server();
-        assert_status(&server.route(request_with("PUT", "/v1/kv/sessions/token", br#"{"value":"abc","ttl_ms":1000}"#.to_vec())), 200);
+        assert_status(
+            &server.route(request_with(
+                "PUT",
+                "/v1/kv/sessions/token",
+                br#"{"value":"abc","ttl_ms":1000}"#.to_vec(),
+            )),
+            200,
+        );
         let kv_get = server.route(request("/v1/kv/sessions/token"));
         assert_eq!(kv_get.status, 200);
         let body = String::from_utf8_lossy(&kv_get.body);
-        assert!(body.contains("\"collection\":\"sessions\"") && body.contains("\"key\":\"token\""), "{body}");
+        assert!(
+            body.contains("\"collection\":\"sessions\"") && body.contains("\"key\":\"token\""),
+            "{body}"
+        );
 
-        assert_status(&server.route(request_with("PUT", "/v1/config/app/feature", br#"{"value":"on"}"#.to_vec())), 200);
-        let config_ttl = server.route(request_with("PUT", "/v1/config/app/temporary", br#"{"value":"on","ttl_ms":1000}"#.to_vec()));
+        assert_status(
+            &server.route(request_with(
+                "PUT",
+                "/v1/config/app/feature",
+                br#"{"value":"on"}"#.to_vec(),
+            )),
+            200,
+        );
+        let config_ttl = server.route(request_with(
+            "PUT",
+            "/v1/config/app/temporary",
+            br#"{"value":"on","ttl_ms":1000}"#.to_vec(),
+        ));
         assert_eq!(config_ttl.status, 400);
         assert!(String::from_utf8_lossy(&config_ttl.body).contains("CONFIG does not support TTL"));
         assert_eq!(
-            server.route(request_with("POST", "/v1/vault/secrets/api_key/incr", br#"{"by":1}"#.to_vec())).status,
+            server
+                .route(request_with(
+                    "POST",
+                    "/v1/vault/secrets/api_key/incr",
+                    br#"{"by":1}"#.to_vec()
+                ))
+                .status,
             405
         );
     }
@@ -2779,16 +3306,37 @@ mod tests {
         assert_eq!(c["model"], crate::json!(model));
         assert_eq!(c["primary_capability"], crate::json!(model));
         let caps = c["capabilities"].as_array().expect("capabilities array");
-        assert!(!caps.is_empty(), "capabilities must be non-empty for {model}");
+        assert!(
+            !caps.is_empty(),
+            "capabilities must be non-empty for {model}"
+        );
         assert!(caps.iter().any(|v| v.as_str() == Some("describe")));
-        for key in ["schema", "indexes", "retention", "tenant_scope", "entity_count"] {
+        for key in [
+            "schema",
+            "indexes",
+            "retention",
+            "tenant_scope",
+            "entity_count",
+        ] {
             assert!(c.get(key).is_some(), "{key} missing");
         }
         let actions = c["actions"].as_object().expect("actions object");
-        for required in ["read", "write", "delete", "drop_collection", "alter_collection"] {
-            assert!(actions.contains_key(required), "actions.{required} missing for {model}");
+        for required in [
+            "read",
+            "write",
+            "delete",
+            "drop_collection",
+            "alter_collection",
+        ] {
+            assert!(
+                actions.contains_key(required),
+                "actions.{required} missing for {model}"
+            );
         }
-        assert_eq!(actions["alter_collection"]["allowed"], crate::json!("unknown"));
+        assert_eq!(
+            actions["alter_collection"]["allowed"],
+            crate::json!("unknown")
+        );
         assert_eq!(c["tenant_scope"]["kind"], crate::json!("unknown"));
     }
 
@@ -2805,16 +3353,30 @@ mod tests {
         let payload = ui_metadata(&server, name);
         assert_metadata_envelope(&payload, name, model);
         let c = &payload["collection"];
-        let caps: Vec<&str> = c["capabilities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let caps: Vec<&str> = c["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
         for cap in required_caps {
-            assert!(caps.contains(cap), "{model} capabilities missing {cap}: {caps:?}");
+            assert!(
+                caps.contains(cap),
+                "{model} capabilities missing {cap}: {caps:?}"
+            );
         }
         let actions = c["actions"].as_object().unwrap();
         for action in required_actions {
-            assert!(actions.contains_key(*action), "{model} action {action} missing");
+            assert!(
+                actions.contains_key(*action),
+                "{model} action {action} missing"
+            );
         }
         for &key in required_model_specific {
-            assert!(c["model_specific"].get(key).is_some(), "{model} model_specific.{key} missing");
+            assert!(
+                c["model_specific"].get(key).is_some(),
+                "{model} model_specific.{key} missing"
+            );
         }
         payload
     }
@@ -2832,13 +3394,26 @@ mod tests {
         let c = &payload["collection"];
         assert_eq!(c["entity_count"].as_i64(), Some(0));
         let mode = c["schema"]["mode"].as_str().expect("schema.mode");
-        assert!(matches!(mode, "strict" | "semi_structured"), "unexpected schema.mode: {mode}");
-        assert!(!c["schema"]["columns"].as_array().expect("schema.columns").is_empty());
+        assert!(
+            matches!(mode, "strict" | "semi_structured"),
+            "unexpected schema.mode: {mode}"
+        );
+        assert!(!c["schema"]["columns"]
+            .as_array()
+            .expect("schema.columns")
+            .is_empty());
     }
 
     #[test]
     fn ui_metadata_document_contract() {
-        assert_ui_contract("CREATE DOCUMENT notes", "notes", "document", &["json_path"], &[], &[]);
+        assert_ui_contract(
+            "CREATE DOCUMENT notes",
+            "notes",
+            "document",
+            &["json_path"],
+            &[],
+            &[],
+        );
     }
 
     #[test]
@@ -2870,7 +3445,14 @@ mod tests {
 
     #[test]
     fn ui_metadata_graph_contract() {
-        assert_ui_contract("CREATE GRAPH social", "social", "graph", &[], &["traverse", "subgraph"], &[]);
+        assert_ui_contract(
+            "CREATE GRAPH social",
+            "social",
+            "graph",
+            &[],
+            &["traverse", "subgraph"],
+            &[],
+        );
     }
 
     #[test]
@@ -2903,11 +3485,19 @@ mod tests {
         ddl(&server, "CREATE TABLE empty_t (id INTEGER PRIMARY KEY)");
         ddl(&server, "CREATE QUEUE empty_q");
         ddl(&server, "CREATE KV empty_kv");
-        for (name, model) in [("empty_t", "table"), ("empty_q", "queue"), ("empty_kv", "kv")] {
+        for (name, model) in [
+            ("empty_t", "table"),
+            ("empty_q", "queue"),
+            ("empty_kv", "kv"),
+        ] {
             let payload = ui_metadata(&server, name);
             let c = &payload["collection"];
             assert_eq!(c["model"], crate::json!(model));
-            assert_eq!(c["entity_count"].as_i64(), Some(0), "empty collection {name} should report 0 entities");
+            assert_eq!(
+                c["entity_count"].as_i64(),
+                Some(0),
+                "empty collection {name} should report 0 entities"
+            );
         }
     }
 
@@ -2941,7 +3531,9 @@ mod tests {
             ("p_acme", Some("acme")),
             ("p_widgets", Some("widgets")),
         ] {
-            let tenant_field = tenant.map(|t| format!(",\"tenant\":\"{t}\"")).unwrap_or_default();
+            let tenant_field = tenant
+                .map(|t| format!(",\"tenant\":\"{t}\""))
+                .unwrap_or_default();
             let json = format!(
                 r#"{{"id":"{id}","version":1,"statements":[{{"effect":"Allow","actions":["*"],"resources":["*"]}}]{tenant_field}}}"#
             );
@@ -2951,7 +3543,12 @@ mod tests {
     }
 
     fn get_tenant_ids(server: &RedDBServer, token: &str) -> Vec<Option<String>> {
-        let resp = server.route(request_with_bearer("GET", "/auth/tenants", Vec::new(), token));
+        let resp = server.route(request_with_bearer(
+            "GET",
+            "/auth/tenants",
+            Vec::new(),
+            token,
+        ));
         assert_status(&resp, 200);
         parse_json(&resp.body)["tenants"]
             .as_array()
@@ -2962,7 +3559,12 @@ mod tests {
     }
 
     fn get_policy_ids(server: &RedDBServer, token: &str) -> Vec<String> {
-        let resp = server.route(request_with_bearer("GET", "/auth/policies", Vec::new(), token));
+        let resp = server.route(request_with_bearer(
+            "GET",
+            "/auth/policies",
+            Vec::new(),
+            token,
+        ));
         assert_status(&resp, 200);
         parse_json(&resp.body)["policies"]
             .as_array()
@@ -2988,7 +3590,12 @@ mod tests {
             r#"{"id":"protect-cloud-admin","version":1,"statements":[{"effect":"deny","actions":["user:delete"],"resources":["user:cloud-admin"]}]}"#,
         );
         assert_status(
-            &server.route(request_with_bearer("DELETE", "/auth/users/cloud-admin", Vec::new(), &token)),
+            &server.route(request_with_bearer(
+                "DELETE",
+                "/auth/users/cloud-admin",
+                Vec::new(),
+                &token,
+            )),
             403,
         );
         assert!(auth.get_user(None, "cloud-admin").is_some());
@@ -3009,7 +3616,12 @@ mod tests {
             r#"{"id":"protect-cloud-admin","version":1,"statements":[{"effect":"deny","actions":["policy:drop"],"resources":["policy:protect-cloud-admin"]}]}"#,
         );
         assert_status(
-            &server.route(request_with_bearer("DELETE", "/admin/policies/protect-cloud-admin", Vec::new(), &token)),
+            &server.route(request_with_bearer(
+                "DELETE",
+                "/admin/policies/protect-cloud-admin",
+                Vec::new(),
+                &token,
+            )),
             403,
         );
         assert!(auth.get_policy("protect-cloud-admin").is_some());
@@ -3019,29 +3631,46 @@ mod tests {
     fn auth_tenants_platform_admin_sees_every_tenant() {
         let (server, auth) = auth_server(true);
         let admin_token = issue_token(&auth, None, "admin", Role::Admin);
-        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read).unwrap();
-        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read).unwrap();
+        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read)
+            .unwrap();
+        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read)
+            .unwrap();
         let ids = get_tenant_ids(&server, &admin_token);
         assert!(ids.contains(&None), "platform entry missing: {ids:?}");
-        assert!(ids.contains(&Some("acme".to_string())), "acme missing: {ids:?}");
-        assert!(ids.contains(&Some("widgets".to_string())), "widgets missing: {ids:?}");
+        assert!(
+            ids.contains(&Some("acme".to_string())),
+            "acme missing: {ids:?}"
+        );
+        assert!(
+            ids.contains(&Some("widgets".to_string())),
+            "widgets missing: {ids:?}"
+        );
     }
 
     #[test]
     fn auth_tenants_tenant_admin_sees_only_own_tenant() {
         let (server, auth) = auth_server(true);
-        auth.create_user_in_tenant(None, "platform_user", "pw", Role::Read).unwrap();
-        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read).unwrap();
+        auth.create_user_in_tenant(None, "platform_user", "pw", Role::Read)
+            .unwrap();
+        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read)
+            .unwrap();
         let token = issue_token(&auth, Some("acme"), "alice_admin", Role::Admin);
-        assert_eq!(get_tenant_ids(&server, &token), vec![Some("acme".to_string())]);
+        assert_eq!(
+            get_tenant_ids(&server, &token),
+            vec![Some("acme".to_string())]
+        );
     }
 
     #[test]
     fn auth_tenants_non_admin_sees_only_self_scope() {
         let (server, auth) = auth_server(true);
-        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read).unwrap();
+        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read)
+            .unwrap();
         let token = issue_token(&auth, Some("acme"), "carol", Role::Read);
-        assert_eq!(get_tenant_ids(&server, &token), vec![Some("acme".to_string())]);
+        assert_eq!(
+            get_tenant_ids(&server, &token),
+            vec![Some("acme".to_string())]
+        );
     }
 
     #[test]
@@ -3053,7 +3682,8 @@ mod tests {
     #[test]
     fn auth_tenants_auth_disabled_returns_full_set() {
         let (server, auth) = auth_server(false);
-        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read).unwrap();
+        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read)
+            .unwrap();
         assert!(get_tenant_ids(&server, "").contains(&Some("acme".to_string())));
     }
 
@@ -3064,7 +3694,10 @@ mod tests {
         seed_three_tenant_policies(&auth);
         let ids = get_policy_ids(&server, &admin_token);
         for required in ["p_platform", "p_acme", "p_widgets"] {
-            assert!(ids.iter().any(|id| id == required), "platform admin missing {required}: {ids:?}");
+            assert!(
+                ids.iter().any(|id| id == required),
+                "platform admin missing {required}: {ids:?}"
+            );
         }
     }
 
@@ -3074,9 +3707,18 @@ mod tests {
         seed_three_tenant_policies(&auth);
         let token = issue_token(&auth, Some("acme"), "alice_admin", Role::Admin);
         let ids = get_policy_ids(&server, &token);
-        assert!(ids.iter().any(|id| id == "p_platform"), "platform policy hidden: {ids:?}");
-        assert!(ids.iter().any(|id| id == "p_acme"), "own tenant policy hidden: {ids:?}");
-        assert!(!ids.iter().any(|id| id == "p_widgets"), "leaked other-tenant policy: {ids:?}");
+        assert!(
+            ids.iter().any(|id| id == "p_platform"),
+            "platform policy hidden: {ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id == "p_acme"),
+            "own tenant policy hidden: {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|id| id == "p_widgets"),
+            "leaked other-tenant policy: {ids:?}"
+        );
     }
 
     #[test]
@@ -3095,11 +3737,17 @@ mod tests {
         .to_vec();
         let resp = server.route(request_with_bearer("POST", "/auth/can", body, &admin_token));
         assert_status(&resp, 200);
-        let results = parse_json(&resp.body)["results"].as_array().expect("results").to_vec();
+        let results = parse_json(&resp.body)["results"]
+            .as_array()
+            .expect("results")
+            .to_vec();
         assert_eq!(results.len(), 2);
         for r in &results {
             assert_eq!(r["allowed"], crate::json!(true));
-            assert!(r["reason"].as_str().is_some(), "reason must be a string: {r:?}");
+            assert!(
+                r["reason"].as_str().is_some(),
+                "reason must be a string: {r:?}"
+            );
         }
     }
 
@@ -3108,45 +3756,65 @@ mod tests {
         let (server, auth) = auth_server(true);
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let token = issue_token(&auth, Some("acme"), "alice", Role::Read);
-        let body = br#"{"checks":[{"action":"write","resource":{"kind":"collection","name":"secret"}}]}"#.to_vec();
+        let body =
+            br#"{"checks":[{"action":"write","resource":{"kind":"collection","name":"secret"}}]}"#
+                .to_vec();
         let resp = server.route(request_with_bearer("POST", "/auth/can", body, &token));
         assert_eq!(resp.status, 200);
         let body = parse_json(&resp.body);
         let result = &body["results"].as_array().unwrap()[0];
         assert_eq!(result["allowed"], crate::json!(false));
         let reason = result["reason"].as_str().unwrap();
-        assert!(reason.contains("default deny") || reason.starts_with("deny"), "reason: {reason}");
+        assert!(
+            reason.contains("default deny") || reason.starts_with("deny"),
+            "reason: {reason}"
+        );
     }
 
     #[test]
     fn auth_can_accepts_single_check_form() {
         let (server, auth) = auth_server(true);
         let token = issue_token(&auth, None, "admin", Role::Admin);
-        let body = br#"{"action":"read","resource":{"kind":"collection","name":"accounts"}}"#.to_vec();
+        let body =
+            br#"{"action":"read","resource":{"kind":"collection","name":"accounts"}}"#.to_vec();
         let resp = server.route(request_with_bearer("POST", "/auth/can", body, &token));
         assert_status(&resp, 200);
-        assert_eq!(parse_json(&resp.body)["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parse_json(&resp.body)["results"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[test]
     fn auth_can_unauthenticated_requires_auth() {
         let (server, _auth) = auth_server(true);
-        let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#.to_vec();
-        assert_eq!(server.route(request_with("POST", "/auth/can", body)).status, 401);
+        let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#
+            .to_vec();
+        assert_eq!(
+            server.route(request_with("POST", "/auth/can", body)).status,
+            401
+        );
     }
 
     #[test]
     fn auth_can_auth_disabled_returns_results() {
         let (server, _auth) = auth_server(false);
-        let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#.to_vec();
+        let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#
+            .to_vec();
         let resp = server.route(request_with("POST", "/auth/can", body));
         assert_status(&resp, 200);
-        assert_eq!(parse_json(&resp.body)["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parse_json(&resp.body)["results"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[test]
     fn ui_metadata_readiness_exact_arm_still_wins() {
-        assert_status(&fresh_server().route(request("/catalog/collections/readiness")), 200);
+        assert_status(
+            &fresh_server().route(request("/catalog/collections/readiness")),
+            200,
+        );
     }
 
     // ───────────────── Issue #760–#767 — output/input streaming (NDJSON) ─────────────────
@@ -3158,13 +3826,16 @@ mod tests {
             format!(r#"{{"query":"{query}"}}"#).into_bytes(),
             token.unwrap_or(""),
         );
-        req.headers.insert("accept".to_string(), "application/x-ndjson".to_string());
+        req.headers
+            .insert("accept".to_string(), "application/x-ndjson".to_string());
         req
     }
 
     fn dispatch_streaming(server: &RedDBServer, req: &HttpRequest) -> Vec<u8> {
         let mut buf = Vec::new();
-        assert!(server.try_route_streaming(req, &mut buf).expect("streaming dispatch"));
+        assert!(server
+            .try_route_streaming(req, &mut buf)
+            .expect("streaming dispatch"));
         buf
     }
 
@@ -3174,13 +3845,17 @@ mod tests {
 
     fn ndjson_query_body(server: &RedDBServer, body: Vec<u8>) -> Vec<u8> {
         let mut req = request_with("POST", "/query", body);
-        req.headers.insert("accept".to_string(), "application/x-ndjson".to_string());
+        req.headers
+            .insert("accept".to_string(), "application/x-ndjson".to_string());
         dispatch_streaming(server, &req)
     }
 
     fn input_stream_request(body: &str) -> HttpRequest {
         let mut req = request_with("POST", "/streams/input", body.as_bytes().to_vec());
-        req.headers.insert("content-type".to_string(), "application/x-ndjson".to_string());
+        req.headers.insert(
+            "content-type".to_string(),
+            "application/x-ndjson".to_string(),
+        );
         req
     }
 
@@ -3189,15 +3864,26 @@ mod tests {
     }
 
     fn split_response(raw: &[u8]) -> (String, Vec<u8>) {
-        let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("header terminator");
-        (String::from_utf8_lossy(&raw[..pos]).to_string(), raw[pos + 4..].to_vec())
+        let pos = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header terminator");
+        (
+            String::from_utf8_lossy(&raw[..pos]).to_string(),
+            raw[pos + 4..].to_vec(),
+        )
     }
 
     fn decode_chunked_body(body: &[u8]) -> Vec<u8> {
         let (mut out, mut i) = (Vec::new(), 0);
         while i < body.len() {
-            let crlf = body[i..].windows(2).position(|w| w == b"\r\n").expect("chunk size terminator");
-            let size = usize::from_str_radix(std::str::from_utf8(&body[i..i + crlf]).unwrap().trim(), 16).unwrap();
+            let crlf = body[i..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .expect("chunk size terminator");
+            let size =
+                usize::from_str_radix(std::str::from_utf8(&body[i..i + crlf]).unwrap().trim(), 16)
+                    .unwrap();
             i += crlf + 2;
             if size == 0 {
                 break;
@@ -3220,7 +3906,8 @@ mod tests {
     fn extract_json_field(line: &str, key: &str) -> Option<String> {
         let needle = format!("\"{key}\":");
         let tail = &line[line.find(&needle)? + needle.len()..];
-        let (mut depth_obj, mut depth_arr, mut in_str, mut escape, mut end) = (0, 0, false, false, tail.len());
+        let (mut depth_obj, mut depth_arr, mut in_str, mut escape, mut end) =
+            (0, 0, false, false, tail.len());
         for (i, ch) in tail.char_indices() {
             if escape {
                 escape = false;
@@ -3259,28 +3946,44 @@ mod tests {
 
     fn read_audit_log(server: &RedDBServer) -> String {
         let logger = server.runtime.audit_log();
-        assert!(logger.wait_idle(Duration::from_secs(2)), "audit writer did not drain in time");
+        assert!(
+            logger.wait_idle(Duration::from_secs(2)),
+            "audit writer did not drain in time"
+        );
         std::fs::read_to_string(logger.path()).unwrap_or_default()
     }
 
     fn audit_lines_for<'a>(log: &'a str, action: &str, handle: &str) -> Vec<&'a str> {
         let act = format!("\"action\":\"{action}\"");
         let h = format!("\"lease_handle\":\"{handle}\"");
-        log.lines().filter(|l| l.contains(&act) && l.contains(&h)).collect()
+        log.lines()
+            .filter(|l| l.contains(&act) && l.contains(&h))
+            .collect()
     }
 
     fn set_stream_caps(server: &RedDBServer, global: usize, per_principal: usize) {
-        server.runtime.execute_query(&format!("SET CONFIG stream.max_global = {global}")).expect("global cap");
         server
             .runtime
-            .execute_query(&format!("SET CONFIG stream.max_per_principal = {per_principal}"))
+            .execute_query(&format!("SET CONFIG stream.max_global = {global}"))
+            .expect("global cap");
+        server
+            .runtime
+            .execute_query(&format!(
+                "SET CONFIG stream.max_per_principal = {per_principal}"
+            ))
             .expect("per-principal cap");
     }
 
     fn seed_id_name_table(server: &RedDBServer, table: &str, values_sql: &str) {
-        ddl(server, &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT)"));
+        ddl(
+            server,
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT)"),
+        );
         if !values_sql.is_empty() {
-            ddl(server, &format!("INSERT INTO {table} (id, name) VALUES {values_sql}"));
+            ddl(
+                server,
+                &format!("INSERT INTO {table} (id, name) VALUES {values_sql}"),
+            );
         }
     }
 
@@ -3292,8 +3995,14 @@ mod tests {
         assert!(server.runtime.connection_in_transaction(conn_id));
         let raw = dispatch_streaming(&server, &req);
         let text = String::from_utf8_lossy(&raw);
-        assert!(text.starts_with("HTTP/1.1 409"), "expected 409 refusal, got: {text}");
-        assert!(text.contains("stream_in_transaction_unsupported"), "structured code missing: {text}");
+        assert!(
+            text.starts_with("HTTP/1.1 409"),
+            "expected 409 refusal, got: {text}"
+        );
+        assert!(
+            text.contains("stream_in_transaction_unsupported"),
+            "structured code missing: {text}"
+        );
         let _ = server.runtime.execute_query("ROLLBACK");
         clear_current_connection_id();
     }
@@ -3322,13 +4031,19 @@ mod tests {
         let server = fresh_server();
         let raw = ndjson_query(&server, "SELECT 1 as n");
         let (head, _body) = split_response(&raw);
-        assert!(head.contains("Content-Type: application/x-ndjson"), "{head}");
+        assert!(
+            head.contains("Content-Type: application/x-ndjson"),
+            "{head}"
+        );
         assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
         let mut lines = decode_ndjson(&raw);
         let end_line = lines.pop().expect("end line");
         assert!(end_line.starts_with("{\"end\":"), "{end_line}");
         let open_ack = lines.remove(0);
-        assert!(open_ack.starts_with("{\"open_ack\":") && open_ack.contains("\"resumable\":"), "{open_ack}");
+        assert!(
+            open_ack.starts_with("{\"open_ack\":") && open_ack.contains("\"resumable\":"),
+            "{open_ack}"
+        );
         assert!(!lines.is_empty());
         assert!(lines.iter().all(|l| l.starts_with("{\"row\":")));
     }
@@ -3337,11 +4052,16 @@ mod tests {
     fn ndjson_path_does_not_regress_non_streaming_query() {
         let server = fresh_server();
         let req = request_with("POST", "/query", br#"{"query":"SELECT 1 as n"}"#.to_vec());
-        assert!(!server.try_route_streaming(&req, &mut Vec::new()).expect("dispatch"));
+        assert!(!server
+            .try_route_streaming(&req, &mut Vec::new())
+            .expect("dispatch"));
         let resp = server.route(req);
         assert_eq!(resp.status, 200);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("\"ok\":true") && body.contains("\"descriptor\":"), "{body}");
+        assert!(
+            body.contains("\"ok\":true") && body.contains("\"descriptor\":"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -3358,7 +4078,13 @@ mod tests {
 
         let raw = dispatch_streaming(&server, &ndjson_request_with_bearer("SELECT 1", None));
         let text = String::from_utf8_lossy(&raw);
-        for needle in ["HTTP/1.1 429", "Retry-After: 1", "server_stream_capacity_exhausted", "\"limit\":1", "\"current\":1"] {
+        for needle in [
+            "HTTP/1.1 429",
+            "Retry-After: 1",
+            "server_stream_capacity_exhausted",
+            "\"limit\":1",
+            "\"current\":1",
+        ] {
             assert!(text.contains(needle), "missing {needle}: {text}");
         }
     }
@@ -3372,13 +4098,31 @@ mod tests {
             "authorization".to_string(),
             "Bearer alice-token".to_string(),
         )]));
-        let _hold = cap_registry.try_acquire(&alice_principal, 100, 1).expect("Alice's first slot");
+        let _hold = cap_registry
+            .try_acquire(&alice_principal, 100, 1)
+            .expect("Alice's first slot");
 
-        let alice = String::from_utf8_lossy(&dispatch_streaming(&server, &ndjson_request_with_bearer("SELECT 1", Some("alice-token")))).into_owned();
-        assert!(alice.starts_with("HTTP/1.1 429") && alice.contains("principal_stream_quota_exhausted") && alice.contains("\"principal\":"), "{alice}");
+        let alice = String::from_utf8_lossy(&dispatch_streaming(
+            &server,
+            &ndjson_request_with_bearer("SELECT 1", Some("alice-token")),
+        ))
+        .into_owned();
+        assert!(
+            alice.starts_with("HTTP/1.1 429")
+                && alice.contains("principal_stream_quota_exhausted")
+                && alice.contains("\"principal\":"),
+            "{alice}"
+        );
 
-        let bob = String::from_utf8_lossy(&dispatch_streaming(&server, &ndjson_request_with_bearer("SELECT 1 as n", Some("bob-token")))).into_owned();
-        assert!(bob.starts_with("HTTP/1.1 200"), "Bob affected by Alice: {bob}");
+        let bob = String::from_utf8_lossy(&dispatch_streaming(
+            &server,
+            &ndjson_request_with_bearer("SELECT 1 as n", Some("bob-token")),
+        ))
+        .into_owned();
+        assert!(
+            bob.starts_with("HTTP/1.1 200"),
+            "Bob affected by Alice: {bob}"
+        );
     }
 
     #[test]
@@ -3386,7 +4130,10 @@ mod tests {
         let server = fresh_server();
         set_stream_caps(&server, 1, 1);
         for _ in 0..3 {
-            let raw = dispatch_streaming(&server, &ndjson_request_with_bearer("SELECT 1 as n", Some("solo-token")));
+            let raw = dispatch_streaming(
+                &server,
+                &ndjson_request_with_bearer("SELECT 1 as n", Some("solo-token")),
+            );
             assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
         }
         let (global, per_principal) = server.stream_capacity().snapshot();
@@ -3406,12 +4153,19 @@ mod tests {
         );
         let raw = dispatch_input_stream(&server, body);
         let (head, _) = split_response(&raw);
-        assert!(head.contains("Content-Type: application/x-ndjson"), "{head}");
+        assert!(
+            head.contains("Content-Type: application/x-ndjson"),
+            "{head}"
+        );
         let lines = decode_ndjson(&raw);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("{\"end\":") && lines[0].contains("\"row_count\":3"));
 
-        let resp = server.route(request_with("POST", "/query", br#"{"query":"SELECT id, name FROM rows763"}"#.to_vec()));
+        let resp = server.route(request_with(
+            "POST",
+            "/query",
+            br#"{"query":"SELECT id, name FROM rows763"}"#.to_vec(),
+        ));
         assert_eq!(resp.status, 200);
         let text = String::from_utf8_lossy(&resp.body);
         for name in ["alice", "bob", "carol"] {
@@ -3423,7 +4177,10 @@ mod tests {
     fn ndjson_input_malformed_row_terminates_with_error_envelope() {
         let server = fresh_server();
         seed_id_name_table(&server, "rows763_err", "");
-        server.runtime.execute_query("SET CONFIG stream.chunk.max_rows = 1").expect("chunk size");
+        server
+            .runtime
+            .execute_query("SET CONFIG stream.chunk.max_rows = 1")
+            .expect("chunk size");
         let body = concat!(
             "{\"open\":{\"target\":\"rows763_err\",\"columns\":[\"id\",\"name\"]}}\n",
             "{\"row\":{\"id\":1,\"name\":\"alice\"}}\n",
@@ -3432,10 +4189,19 @@ mod tests {
         );
         let lines = decode_ndjson(&dispatch_input_stream(&server, body));
         let last = lines.last().map(String::as_str).unwrap_or("");
-        for needle in ["{\"error\":", "\"code\":\"invalid_row\"", "\"chunk_seq\":", "\"recoverable_rid\":"] {
+        for needle in [
+            "{\"error\":",
+            "\"code\":\"invalid_row\"",
+            "\"chunk_seq\":",
+            "\"recoverable_rid\":",
+        ] {
             assert!(last.contains(needle), "missing {needle}: {last}");
         }
-        let resp = server.route(request_with("POST", "/query", br#"{"query":"SELECT id, name FROM rows763_err"}"#.to_vec()));
+        let resp = server.route(request_with(
+            "POST",
+            "/query",
+            br#"{"query":"SELECT id, name FROM rows763_err"}"#.to_vec(),
+        ));
         let text = String::from_utf8_lossy(&resp.body);
         assert!(text.contains("alice") && !text.contains("carol"), "{text}");
     }
@@ -3451,16 +4217,31 @@ mod tests {
     #[test]
     fn ndjson_input_rejects_unsafe_identifier_before_streaming_headers() {
         let server = fresh_server();
-        let raw = dispatch_input_stream(&server, "{\"open\":{\"target\":\"rows; DROP TABLE x\",\"columns\":[\"id\"]}}\n");
+        let raw = dispatch_input_stream(
+            &server,
+            "{\"open\":{\"target\":\"rows; DROP TABLE x\",\"columns\":[\"id\"]}}\n",
+        );
         let text = String::from_utf8_lossy(&raw);
-        assert!(text.starts_with("HTTP/1.1 400") && text.contains("safe identifier"), "{text}");
+        assert!(
+            text.starts_with("HTTP/1.1 400") && text.contains("safe identifier"),
+            "{text}"
+        );
     }
 
     #[test]
     fn ndjson_invalid_query_surfaces_structured_error_line() {
-        let lines = decode_ndjson(&ndjson_query(&fresh_server(), "SELECT NOT_A_REAL_COLUMN FROM nowhere"));
-        assert!(lines.iter().any(|l| l.starts_with("{\"error\":")), "{lines:?}");
-        assert!(lines.last().is_some_and(|l| l.starts_with("{\"end\":")), "{lines:?}");
+        let lines = decode_ndjson(&ndjson_query(
+            &fresh_server(),
+            "SELECT NOT_A_REAL_COLUMN FROM nowhere",
+        ));
+        assert!(
+            lines.iter().any(|l| l.starts_with("{\"error\":")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.last().is_some_and(|l| l.starts_with("{\"end\":")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -3468,7 +4249,11 @@ mod tests {
         let server = fresh_server();
         seed_id_name_table(&server, "rows766", "(1, 'a'), (2, 'b')");
         let lines = decode_ndjson(&ndjson_query(&server, "SELECT id, name FROM rows766"));
-        assert!(lines[0].starts_with("{\"open_ack\":") && lines[0].contains("\"resumable\":true"), "{}", lines[0]);
+        assert!(
+            lines[0].starts_with("{\"open_ack\":") && lines[0].contains("\"resumable\":true"),
+            "{}",
+            lines[0]
+        );
     }
 
     #[test]
@@ -3483,13 +4268,27 @@ mod tests {
     fn ndjson_resume_continues_from_resume_after_rid_when_hash_matches() {
         use crate::server::output_stream::PrefixHasher;
         let server = fresh_server();
-        seed_id_name_table(&server, "rows766_res", "(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
+        seed_id_name_table(
+            &server,
+            "rows766_res",
+            "(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        );
         let lines = decode_ndjson(&ndjson_query(&server, "SELECT id, name FROM rows766_res"));
-        let snapshot_lsn: u64 = extract_json_field(&lines[0], "snapshot_lsn").unwrap().parse().unwrap();
-        let row_lines: Vec<&str> = lines.iter().filter(|l| l.starts_with("{\"row\":")).map(String::as_str).collect();
+        let snapshot_lsn: u64 = extract_json_field(&lines[0], "snapshot_lsn")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let row_lines: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.starts_with("{\"row\":"))
+            .map(String::as_str)
+            .collect();
         assert!(row_lines.len() >= 2, "{lines:?}");
         let first_row = row_lines[0];
-        let resume_after_rid: u64 = extract_json_field(first_row, "rid").unwrap().parse().unwrap();
+        let resume_after_rid: u64 = extract_json_field(first_row, "rid")
+            .unwrap()
+            .parse()
+            .unwrap();
         let mut hasher = PrefixHasher::new();
         hasher.update(first_row.as_bytes());
         let prefix_hash = hasher.finalize_hex();
@@ -3499,8 +4298,17 @@ mod tests {
         );
         let resumed = decode_ndjson(&ndjson_query_body(&server, body.into_bytes()));
         let suffix_expected = row_lines.len() - 1;
-        assert_eq!(resumed.iter().filter(|l| l.starts_with("{\"row\":")).count(), suffix_expected);
-        assert!(resumed.last().unwrap().contains(&format!("\"row_count\":{suffix_expected}")));
+        assert_eq!(
+            resumed
+                .iter()
+                .filter(|l| l.starts_with("{\"row\":"))
+                .count(),
+            suffix_expected
+        );
+        assert!(resumed
+            .last()
+            .unwrap()
+            .contains(&format!("\"row_count\":{suffix_expected}")));
         assert!(!resumed.iter().any(|l| l.starts_with("{\"error\":")));
     }
 
@@ -3534,17 +4342,34 @@ mod tests {
         let server = fresh_server();
         seed_id_name_table(&server, "rows766_mis", "(1, 'a'), (2, 'b'), (3, 'c')");
         let lines = decode_ndjson(&ndjson_query(&server, "SELECT id, name FROM rows766_mis"));
-        let snapshot_lsn: u64 = extract_json_field(&lines[0], "snapshot_lsn").unwrap().parse().unwrap();
-        let first_row = lines.iter().find(|l| l.starts_with("{\"row\":")).expect("first row");
-        let resume_after_rid: u64 = extract_json_field(first_row, "rid").unwrap().parse().unwrap();
+        let snapshot_lsn: u64 = extract_json_field(&lines[0], "snapshot_lsn")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let first_row = lines
+            .iter()
+            .find(|l| l.starts_with("{\"row\":"))
+            .expect("first row");
+        let resume_after_rid: u64 = extract_json_field(first_row, "rid")
+            .unwrap()
+            .parse()
+            .unwrap();
 
         let body = format!(
             "{{\"query\":\"SELECT id, name FROM rows766_mis\",\"resume\":{{\"snapshot_lsn\":{snapshot_lsn},\"resume_after_rid\":{resume_after_rid},\"prefix_hash\":\"{}\"}}}}",
             "deadbeef".repeat(8)
         );
         let resumed = decode_ndjson(&ndjson_query_body(&server, body.into_bytes()));
-        assert!(resumed.iter().any(|l| l.starts_with("{\"error\":") && l.contains("prefix_hash_mismatch")));
-        assert_eq!(resumed.iter().filter(|l| l.starts_with("{\"row\":")).count(), 0);
+        assert!(resumed
+            .iter()
+            .any(|l| l.starts_with("{\"error\":") && l.contains("prefix_hash_mismatch")));
+        assert_eq!(
+            resumed
+                .iter()
+                .filter(|l| l.starts_with("{\"row\":"))
+                .count(),
+            0
+        );
         assert!(resumed.last().unwrap().contains("\"row_count\":0"));
     }
 
@@ -3557,7 +4382,10 @@ mod tests {
         let raw = dispatch_streaming(&server, &ndjson_request_with_bearer("SELECT 1", None));
         assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 429"));
         let log = read_audit_log(&server);
-        assert!(log.lines().any(|l| l.contains("\"action\":\"stream.closed\"") && l.contains("\"reason\":\"capacity_refused\"")));
+        assert!(log
+            .lines()
+            .any(|l| l.contains("\"action\":\"stream.closed\"")
+                && l.contains("\"reason\":\"capacity_refused\"")));
     }
 
     #[test]
@@ -3570,8 +4398,13 @@ mod tests {
             "0".repeat(64)
         );
         let lines = decode_ndjson(&ndjson_query_body(&server, body.into_bytes()));
-        assert!(lines.iter().any(|l| l.starts_with("{\"error\":") && l.contains("snapshot_expired")));
-        assert_eq!(lines.iter().filter(|l| l.starts_with("{\"row\":")).count(), 0);
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("{\"error\":") && l.contains("snapshot_expired")));
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("{\"row\":")).count(),
+            0
+        );
     }
 
     #[test]
@@ -3579,7 +4412,10 @@ mod tests {
         let server = fresh_server();
         let raw = dispatch_streaming(
             &server,
-            &ndjson_request_with_bearer("SELECT 1 as n", Some("eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig")),
+            &ndjson_request_with_bearer(
+                "SELECT 1 as n",
+                Some("eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig"),
+            ),
         );
         assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
         let handle = extract_lease_handle(&raw).expect("handle");
@@ -3594,10 +4430,18 @@ mod tests {
     #[test]
     fn ndjson_opaque_token_does_not_emit_token_expired_event() {
         let server = fresh_server();
-        let raw = dispatch_streaming(&server, &ndjson_request_with_bearer("SELECT 1 as n", Some("opaque-api-key")));
+        let raw = dispatch_streaming(
+            &server,
+            &ndjson_request_with_bearer("SELECT 1 as n", Some("opaque-api-key")),
+        );
         assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
         let handle = extract_lease_handle(&raw).expect("handle");
-        assert!(audit_lines_for(&read_audit_log(&server), "stream.token_expired_during_lease", &handle).is_empty());
+        assert!(audit_lines_for(
+            &read_audit_log(&server),
+            "stream.token_expired_during_lease",
+            &handle
+        )
+        .is_empty());
     }
 
     #[test]
@@ -3609,7 +4453,9 @@ mod tests {
             "0".repeat(64)
         );
         let lines = decode_ndjson(&ndjson_query_body(&server, body.into_bytes()));
-        assert!(lines.iter().any(|l| l.starts_with("{\"error\":") && l.contains("not_resumable")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("{\"error\":") && l.contains("not_resumable")));
     }
 
     #[test]
@@ -3617,7 +4463,10 @@ mod tests {
         let server = fresh_server();
         let raw = dispatch_streaming(
             &server,
-            &ndjson_request_with_bearer("SELECT 1 as n", Some("eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig")),
+            &ndjson_request_with_bearer(
+                "SELECT 1 as n",
+                Some("eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig"),
+            ),
         );
         let handle = extract_lease_handle(&raw).expect("handle");
         let lines = decode_ndjson(&raw);
@@ -3625,7 +4474,9 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("{\"row\":")));
         let log = read_audit_log(&server);
         let close = audit_lines_for(&log, "stream.closed", &handle);
-        assert!(close.first().is_some_and(|l| l.contains("\"reason\":\"ok\"")));
+        assert!(close
+            .first()
+            .is_some_and(|l| l.contains("\"reason\":\"ok\"")));
     }
 
     #[test]
@@ -3638,8 +4489,14 @@ mod tests {
         );
         let _ = dispatch_input_stream(&server, body);
         let log = read_audit_log(&server);
-        assert!(log.lines().any(|l| l.contains("\"action\":\"stream.opened\"")));
-        assert!(log.lines().any(|l| l.contains("\"action\":\"stream.closed\"") && l.contains("\"reason\":\"ok\"")));
+        assert!(log
+            .lines()
+            .any(|l| l.contains("\"action\":\"stream.opened\"")));
+        assert!(
+            log.lines()
+                .any(|l| l.contains("\"action\":\"stream.closed\"")
+                    && l.contains("\"reason\":\"ok\""))
+        );
     }
 
     // ---------------------------------------------------------------
@@ -3672,8 +4529,14 @@ mod tests {
         let (server, store) = auth_server(true);
         store.create_user("root", "pw", Role::Admin).expect("admin");
         store.create_user("bob", "pw", Role::Write).expect("writer");
-        let admin_key = store.create_api_key("root", "admin-key", Role::Admin).expect("admin key").key;
-        let writer_key = store.create_api_key("bob", "writer-key", Role::Write).expect("writer key").key;
+        let admin_key = store
+            .create_api_key("root", "admin-key", Role::Admin)
+            .expect("admin key")
+            .key;
+        let writer_key = store
+            .create_api_key("bob", "writer-key", Role::Write)
+            .expect("writer key")
+            .key;
         (server, store, admin_key, writer_key)
     }
 
@@ -3686,9 +4549,39 @@ mod tests {
         let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let (server, _store, admin_key, writer_key) = server_with_users();
 
-        assert_eq!(server.route(request_with_bearer("POST", "/admin/readonly", b"{}".to_vec(), "")).status, 401);
-        assert_eq!(server.route(request_with_bearer("POST", "/admin/readonly", b"{}".to_vec(), &writer_key)).status, 401);
-        assert_ne!(server.route(request_with_bearer("POST", "/admin/readonly", b"{}".to_vec(), &admin_key)).status, 401);
+        assert_eq!(
+            server
+                .route(request_with_bearer(
+                    "POST",
+                    "/admin/readonly",
+                    b"{}".to_vec(),
+                    ""
+                ))
+                .status,
+            401
+        );
+        assert_eq!(
+            server
+                .route(request_with_bearer(
+                    "POST",
+                    "/admin/readonly",
+                    b"{}".to_vec(),
+                    &writer_key
+                ))
+                .status,
+            401
+        );
+        assert_ne!(
+            server
+                .route(request_with_bearer(
+                    "POST",
+                    "/admin/readonly",
+                    b"{}".to_vec(),
+                    &admin_key
+                ))
+                .status,
+            401
+        );
     }
 
     #[test]
@@ -3700,7 +4593,14 @@ mod tests {
             (r#"{"username":"bob","name":"ci","role":"read"}"#, 201),
         ] {
             assert_eq!(
-                server.route(request_with_bearer("POST", "/auth/api-keys", body.as_bytes().to_vec(), &writer_key)).status,
+                server
+                    .route(request_with_bearer(
+                        "POST",
+                        "/auth/api-keys",
+                        body.as_bytes().to_vec(),
+                        &writer_key
+                    ))
+                    .status,
                 expected
             );
         }
@@ -3721,11 +4621,19 @@ mod tests {
             "/auth/users",
             br#"{"username":"evil","password":"pw","role":"admin"}"#.to_vec(),
         ));
-        assert!(matches!(created.status, 401 | 403), "got {}", created.status);
+        assert!(
+            matches!(created.status, 401 | 403),
+            "got {}",
+            created.status
+        );
         assert!(!store.list_users().iter().any(|u| u.username == "evil"));
 
         let deleted = server.route(request_with("DELETE", "/auth/users/root", Vec::new()));
-        assert!(matches!(deleted.status, 401 | 403), "got {}", deleted.status);
+        assert!(
+            matches!(deleted.status, 401 | 403),
+            "got {}",
+            deleted.status
+        );
         assert!(store.list_users().iter().any(|u| u.username == "root"));
     }
 }

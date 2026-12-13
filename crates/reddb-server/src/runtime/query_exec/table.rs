@@ -137,11 +137,9 @@ fn compile_table_filter(
             table_alias,
             schema.as_ref(),
         ),
-        None => super::filter_compiled::CompiledEntityFilter::compile(
-            filter,
-            table_name,
-            table_alias,
-        ),
+        None => {
+            super::filter_compiled::CompiledEntityFilter::compile(filter, table_name, table_alias)
+        }
     }
 }
 
@@ -1634,20 +1632,19 @@ fn execute_runtime_canonical_table_query_inner(
                 } else {
                     usize::MAX
                 };
-                let sorted_range = find_range_predicate_with_sorted_index(
-                    filter, table_name, idx_store,
-                )
-                .map(|range_filter| {
-                    try_sorted_index_filtered_by_set(
-                        range_filter,
-                        table_name,
-                        idx_store,
-                        &intersection,
-                        limit,
-                    )
-                })
-                .transpose()?
-                .flatten();
+                let sorted_range =
+                    find_range_predicate_with_sorted_index(filter, table_name, idx_store)
+                        .map(|range_filter| {
+                            try_sorted_index_filtered_by_set(
+                                range_filter,
+                                table_name,
+                                idx_store,
+                                &intersection,
+                                limit,
+                            )
+                        })
+                        .transpose()?
+                        .flatten();
                 let entity_ids = match sorted_range {
                     Some(range_ids) => range_ids,
                     None => {
@@ -3525,18 +3522,25 @@ mod tests {
     }
 
     fn exec(rt: &RedDBRuntime, sql: &str) {
-        rt.execute_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        rt.execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
     }
 
     fn q_rows(rt: &RedDBRuntime, sql: &str) -> Vec<crate::storage::query::unified::UnifiedRecord> {
-        rt.execute_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")).result.records
+        rt.execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+            .result
+            .records
     }
 
     fn text_values(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
-        q_rows(rt, sql).iter().map(|r| match r.get(col) {
-            Some(Value::Text(v)) => v.to_string(),
-            other => panic!("expected text column {col}, got {other:?}"),
-        }).collect()
+        q_rows(rt, sql)
+            .iter()
+            .map(|r| match r.get(col) {
+                Some(Value::Text(v)) => v.to_string(),
+                other => panic!("expected text column {col}, got {other:?}"),
+            })
+            .collect()
     }
 
     fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
@@ -3547,47 +3551,116 @@ mod tests {
         }
     }
 
-    fn make_row_entity(id: u64, table: &str, row_id: u64, values: Vec<Value>, schema: &Arc<Vec<String>>, columnar: bool) -> UnifiedEntity {
+    fn make_row_entity(
+        id: u64,
+        table: &str,
+        row_id: u64,
+        values: Vec<Value>,
+        schema: &Arc<Vec<String>>,
+        columnar: bool,
+    ) -> UnifiedEntity {
         let mut e = UnifiedEntity::table_row(EntityId::new(id), table, row_id, vec![]);
         e.data = EntityData::Row(if columnar {
-            RowData { columns: values, named: None, schema: Some(Arc::clone(schema)) }
+            RowData {
+                columns: values,
+                named: None,
+                schema: Some(Arc::clone(schema)),
+            }
         } else {
             RowData::with_names(values, schema.as_ref().clone())
         });
         e
     }
 
-    fn replace_index_posting(rt: &RedDBRuntime, table: &str, method: &str, old_id: EntityId, new_id: EntityId) -> Vec<EntityId> {
+    fn replace_index_posting(
+        rt: &RedDBRuntime,
+        table: &str,
+        method: &str,
+        old_id: EntityId,
+        new_id: EntityId,
+    ) -> Vec<EntityId> {
         let val = Value::text("org-a");
         let key = crate::runtime::index_store::value_to_bytes(&val);
-        let idx = rt.index_store_ref().find_index_for_column(table, "org_id").expect("registered index");
+        let idx = rt
+            .index_store_ref()
+            .find_index_for_column(table, "org_id")
+            .expect("registered index");
         if method == "HASH" {
             let hname = idx.hash_lookup_name();
-            assert!(rt.index_store_ref().hash.remove(table, hname.as_ref(), &key, old_id).expect("rm"));
-            rt.index_store_ref().hash.insert(table, hname.as_ref(), key.clone(), new_id).expect("ins");
-            rt.index_store_ref().hash_lookup(table, hname.as_ref(), &key).expect("lookup").iter().copied().collect()
+            assert!(rt
+                .index_store_ref()
+                .hash
+                .remove(table, hname.as_ref(), &key, old_id)
+                .expect("rm"));
+            rt.index_store_ref()
+                .hash
+                .insert(table, hname.as_ref(), key.clone(), new_id)
+                .expect("ins");
+            rt.index_store_ref()
+                .hash_lookup(table, hname.as_ref(), &key)
+                .expect("lookup")
+                .iter()
+                .copied()
+                .collect()
         } else {
-            rt.index_store_ref().sorted.delete_one(table, "org_id", &val, old_id);
-            rt.index_store_ref().sorted.insert_one(table, "org_id", &val, new_id);
+            rt.index_store_ref()
+                .sorted
+                .delete_one(table, "org_id", &val, old_id);
+            rt.index_store_ref()
+                .sorted
+                .insert_one(table, "org_id", &val, new_id);
             let sk = crate::runtime::index_store::value_to_sorted_key(&val).expect("key");
-            rt.index_store_ref().sorted.ge_lookup(table, "org_id", sk).expect("lookup")
+            rt.index_store_ref()
+                .sorted
+                .ge_lookup(table, "org_id", sk)
+                .expect("lookup")
         }
     }
 
     #[test]
     fn filtered_pagination_applies_the_window_after_sorting() {
         let runtime = rt();
-        exec(&runtime, "CREATE TABLE page_items (item_no INTEGER, category TEXT, sort_rank INTEGER)");
+        exec(
+            &runtime,
+            "CREATE TABLE page_items (item_no INTEGER, category TEXT, sort_rank INTEGER)",
+        );
         exec(&runtime, "INSERT INTO page_items (item_no, category, sort_rank) VALUES (4,'books',2),(3,'music',9),(1,'books',3),(6,'books',1),(5,'books',2),(2,'books',3)");
         let run = |sql: &str, params: &[Value], expected: &[i64]| {
-            let actual: Vec<_> = runtime.execute_query_with_params(sql, params).unwrap().result.records.iter().map(|r| r.get("item_no").cloned().unwrap()).collect();
-            assert_eq!(actual, expected.iter().copied().map(Value::Integer).collect::<Vec<_>>(), "{sql}");
+            let actual: Vec<_> = runtime
+                .execute_query_with_params(sql, params)
+                .unwrap()
+                .result
+                .records
+                .iter()
+                .map(|r| r.get("item_no").cloned().unwrap())
+                .collect();
+            assert_eq!(
+                actual,
+                expected
+                    .iter()
+                    .copied()
+                    .map(Value::Integer)
+                    .collect::<Vec<_>>(),
+                "{sql}"
+            );
         };
         let books = [Value::text("books")];
         for indexed in [false, true] {
-            if indexed { exec(&runtime, "CREATE INDEX page_category ON page_items (category) USING HASH"); }
+            if indexed {
+                exec(
+                    &runtime,
+                    "CREATE INDEX page_category ON page_items (category) USING HASH",
+                );
+            }
             let ordered = "SELECT item_no FROM page_items WHERE category = $1 ORDER BY sort_rank DESC, item_no";
-            for (win, exp) in [("LIMIT 2", &[1, 2][..]), ("LIMIT 2 OFFSET 2", &[4, 5][..]), ("LIMIT 2 OFFSET 4", &[6][..]), ("LIMIT 2 OFFSET 5", &[][..]), ("LIMIT 0 OFFSET 2", &[][..]), ("OFFSET 4", &[6][..])] {
+            for (win, exp) in [
+                ("LIMIT 2", &[1, 2][..]),
+                ("LIMIT 2 OFFSET 2", &[4, 5][..]),
+                ("LIMIT 2 OFFSET 4", &[6][..]),
+                ("LIMIT 2 OFFSET 5", &[][..]),
+                ("LIMIT 0 OFFSET 2", &[][..]),
+                ("OFFSET 4", &[6][..]),
+            ] {
                 run(&format!("{ordered} {win}"), &books, exp);
             }
             run("SELECT item_no FROM page_items WHERE category = $1 AND (sort_rank < $2 OR (sort_rank = $2 AND item_no > $3)) ORDER BY sort_rank DESC, item_no LIMIT 2", &[Value::text("books"), Value::Integer(3), Value::Integer(1)], &[2, 4]);
@@ -3605,9 +3678,21 @@ mod tests {
         let runtime = rt();
         exec(&runtime, "CREATE TABLE page_point (item_no INTEGER)");
         exec(&runtime, "INSERT INTO page_point (item_no) VALUES (10)");
-        let eid = q_rows(&runtime, "SELECT entity_id AS eid FROM page_point")[0].get("eid").unwrap().clone();
-        for (win, cnt) in [("LIMIT 1 OFFSET 0", 1), ("LIMIT 1 OFFSET 1", 0), ("LIMIT 0", 0)] {
-            let res = runtime.execute_query_with_params(&format!("SELECT * FROM page_point WHERE entity_id = $1 {win}"), std::slice::from_ref(&eid)).unwrap();
+        let eid = q_rows(&runtime, "SELECT entity_id AS eid FROM page_point")[0]
+            .get("eid")
+            .unwrap()
+            .clone();
+        for (win, cnt) in [
+            ("LIMIT 1 OFFSET 0", 1),
+            ("LIMIT 1 OFFSET 1", 0),
+            ("LIMIT 0", 0),
+        ] {
+            let res = runtime
+                .execute_query_with_params(
+                    &format!("SELECT * FROM page_point WHERE entity_id = $1 {win}"),
+                    std::slice::from_ref(&eid),
+                )
+                .unwrap();
             assert_eq!(res.result.records.len(), cnt, "{win}");
         }
     }
@@ -3615,10 +3700,20 @@ mod tests {
     #[test]
     fn filtered_and_computed_top_k_match_the_full_ordered_result() {
         let runtime = rt();
-        exec(&runtime, "CREATE TABLE ordered_candidates (id INTEGER, cohort INTEGER)");
+        exec(
+            &runtime,
+            "CREATE TABLE ordered_candidates (id INTEGER, cohort INTEGER)",
+        );
         for id in 0..96 {
-            let cohort = if id % 7 == 0 { "NULL".to_string() } else { (id % 5).to_string() };
-            exec(&runtime, &format!("INSERT INTO ordered_candidates (id, cohort) VALUES ({id}, {cohort})"));
+            let cohort = if id % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                (id % 5).to_string()
+            };
+            exec(
+                &runtime,
+                &format!("INSERT INTO ordered_candidates (id, cohort) VALUES ({id}, {cohort})"),
+            );
         }
         for sql in [
             "SELECT id, cohort FROM ordered_candidates WHERE cohort >= 0 ORDER BY cohort, id DESC",
@@ -3641,16 +3736,44 @@ mod tests {
         let dir = tempfile::tempdir().expect("SQL fixture");
         let options = RedDBOptions::persistent(dir.path().join("cold-sql.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
-            .with_storage_profile(crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
             .expect("profile");
         let runtime = RedDBRuntime::with_options(options).expect("paged runtime");
-        exec(&runtime, "CREATE TABLE cold_rows (id INTEGER, cohort INTEGER, payload TEXT)");
+        exec(
+            &runtime,
+            "CREATE TABLE cold_rows (id INTEGER, cohort INTEGER, payload TEXT)",
+        );
         let schema = Arc::new(vec!["id".into(), "cohort".into(), "payload".into()]);
-        runtime.db().store().bulk_insert("cold_rows", (1..=4096).map(|id| {
-            let payload = if id == 4096 { "x".repeat(32 * 1024) } else { "preserved".to_string() };
-            make_row_entity(0, "cold_rows", 0, vec![Value::Integer(id), Value::Integer(1), Value::text(payload)], &schema, false)
-        }).collect()).expect("bulk");
-        exec(&runtime, "CREATE INDEX cold_rows_id ON cold_rows (id) USING HASH");
+        runtime
+            .db()
+            .store()
+            .bulk_insert(
+                "cold_rows",
+                (1..=4096)
+                    .map(|id| {
+                        let payload = if id == 4096 {
+                            "x".repeat(32 * 1024)
+                        } else {
+                            "preserved".to_string()
+                        };
+                        make_row_entity(
+                            0,
+                            "cold_rows",
+                            0,
+                            vec![Value::Integer(id), Value::Integer(1), Value::text(payload)],
+                            &schema,
+                            false,
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("bulk");
+        exec(
+            &runtime,
+            "CREATE INDEX cold_rows_id ON cold_rows (id) USING HASH",
+        );
         let queries = [
             "SELECT id FROM cold_rows ORDER BY id",
             "SELECT id FROM cold_rows WHERE cohort >= 0 ORDER BY id",
@@ -3659,37 +3782,84 @@ mod tests {
         ];
         let observe = |sql: &str| {
             runtime.invalidate_result_cache();
-            q_rows(&runtime, sql).iter().map(|r| r.iter_fields().map(|(k, v)| (k.to_string(), v.clone())).collect::<BTreeMap<_, _>>()).collect::<Vec<_>>()
+            q_rows(&runtime, sql)
+                .iter()
+                .map(|r| {
+                    r.iter_fields()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .collect::<Vec<_>>()
         };
         let expected: Vec<_> = queries.iter().map(|sql| observe(sql)).collect();
-        assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), vec![4096, 4096, 1, 1]);
+        assert_eq!(
+            expected.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![4096, 4096, 1, 1]
+        );
         let store = runtime.db().store();
         store.persist().expect("durable base");
         let mgr = store.get_collection("cold_rows").expect("rows");
         let root = store.collection_root_page("cold_rows").expect("root");
-        let tree = Arc::new(BTree::with_root(Arc::clone(store.pager().expect("pager")), root));
-        mgr.install_backing(Arc::new(PagedCollection::new(tree)), root, store.format_version(), 128 * 1024, mgr.count() as u64);
-        let mismatches: Vec<_> = queries.iter().zip(expected).filter_map(|(sql, exp)| {
-            let act = observe(sql);
-            (act != exp).then(|| format!("{sql}: expected {} got {}", exp.len(), act.len()))
-        }).collect();
-        assert!(mismatches.is_empty(), "cold SQL paths differ: {mismatches:#?}");
+        let tree = Arc::new(BTree::with_root(
+            Arc::clone(store.pager().expect("pager")),
+            root,
+        ));
+        mgr.install_backing(
+            Arc::new(PagedCollection::new(tree)),
+            root,
+            store.format_version(),
+            128 * 1024,
+            mgr.count() as u64,
+        );
+        let mismatches: Vec<_> = queries
+            .iter()
+            .zip(expected)
+            .filter_map(|(sql, exp)| {
+                let act = observe(sql);
+                (act != exp).then(|| format!("{sql}: expected {} got {}", exp.len(), act.len()))
+            })
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "cold SQL paths differ: {mismatches:#?}"
+        );
         let (base, _) = mgr.current_backing_overlay().expect("cold generation");
         mgr.install_backing(base, root, store.format_version(), 4096, mgr.count() as u64);
         runtime.invalidate_result_cache();
-        assert!(runtime.execute_query("SELECT id FROM cold_rows WHERE cohort >= 0 ORDER BY id").is_err());
+        assert!(runtime
+            .execute_query("SELECT id FROM cold_rows WHERE cohort >= 0 ORDER BY id")
+            .is_err());
     }
 
     #[test]
     fn projected_filtered_scans_do_not_clone_unreturned_payloads() {
         let observe = |payload_bytes, columnar| {
             let runtime = rt();
-            exec(&runtime, "CREATE TABLE projected_scan (id INTEGER, cohort INTEGER, payload BLOB)");
-            let mgr = runtime.db().store().get_collection("projected_scan").expect("manager");
+            exec(
+                &runtime,
+                "CREATE TABLE projected_scan (id INTEGER, cohort INTEGER, payload BLOB)",
+            );
+            let mgr = runtime
+                .db()
+                .store()
+                .get_collection("projected_scan")
+                .expect("manager");
             let schema = Arc::new(vec!["id".into(), "cohort".into(), "payload".into()]);
             for id in 1..=4096u64 {
-                let vals = vec![Value::Integer(id as i64), Value::Integer(0), Value::Blob(vec![7; payload_bytes])];
-                mgr.insert(make_row_entity(1_000_000 + id, "projected_scan", id, vals, &schema, columnar)).expect("row");
+                let vals = vec![
+                    Value::Integer(id as i64),
+                    Value::Integer(0),
+                    Value::Blob(vec![7; payload_bytes]),
+                ];
+                mgr.insert(make_row_entity(
+                    1_000_000 + id,
+                    "projected_scan",
+                    id,
+                    vals,
+                    &schema,
+                    columnar,
+                ))
+                .expect("row");
             }
             assert_eq!(mgr.stats().sealed_count, 0);
             let sql = "SELECT id FROM projected_scan WHERE cohort >= 0";
@@ -3698,31 +3868,64 @@ mod tests {
             let (res, allocs) = measure_allocations(|| runtime.execute_query(sql));
             let rows = res.expect("projected scan").result.records;
             assert_eq!(rows.len(), 4096);
-            let ids: BTreeSet<_> = rows.iter().map(|r| match r.get("id") { Some(Value::Integer(id)) => *id, other => panic!("{other:?}") }).collect();
+            let ids: BTreeSet<_> = rows
+                .iter()
+                .map(|r| match r.get("id") {
+                    Some(Value::Integer(id)) => *id,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
             assert_eq!(ids, (1..=4096).collect());
-            let ordered = q_rows(&runtime, "SELECT id FROM projected_scan WHERE cohort >= 0 ORDER BY id DESC LIMIT 2 OFFSET 1");
+            let ordered = q_rows(
+                &runtime,
+                "SELECT id FROM projected_scan WHERE cohort >= 0 ORDER BY id DESC LIMIT 2 OFFSET 1",
+            );
             assert_eq!(ordered.len(), 2);
             assert_eq!(ordered[0].get("id"), Some(&Value::Integer(4095)));
             assert_eq!(ordered[1].get("id"), Some(&Value::Integer(4094)));
-            let sel = q_rows(&runtime, "SELECT payload FROM projected_scan WHERE id = 4096");
+            let sel = q_rows(
+                &runtime,
+                "SELECT payload FROM projected_scan WHERE id = 4096",
+            );
             assert_eq!(sel.len(), 1);
-            assert_eq!(sel[0].get("payload"), Some(&Value::Blob(vec![7; payload_bytes])));
+            assert_eq!(
+                sel[0].get("payload"),
+                Some(&Value::Blob(vec![7; payload_bytes]))
+            );
             allocs
         };
         for columnar in [false, true] {
             let (base, meas) = (observe(0, columnar), observe(8192, columnar));
-            eprintln!("projected scan allocation bytes (columnar={columnar}): {} -> {}", base.allocated_bytes, meas.allocated_bytes);
-            assert!(meas.allocated_bytes <= base.allocated_bytes + 1024 * 1024, "{base:?} -> {meas:?}");
+            eprintln!(
+                "projected scan allocation bytes (columnar={columnar}): {} -> {}",
+                base.allocated_bytes, meas.allocated_bytes
+            );
+            assert!(
+                meas.allocated_bytes <= base.allocated_bytes + 1024 * 1024,
+                "{base:?} -> {meas:?}"
+            );
         }
     }
 
     #[test]
     fn indexed_projections_do_not_clone_unreturned_payloads() {
         let cases = [
-            ("sorted", vec!["cohort USING BTREE"], "WHERE cohort >= 0 ORDER BY id DESC LIMIT 2 OFFSET 1"),
+            (
+                "sorted",
+                vec!["cohort USING BTREE"],
+                "WHERE cohort >= 0 ORDER BY id DESC LIMIT 2 OFFSET 1",
+            ),
             ("hash", vec!["cohort USING HASH"], "WHERE cohort = 0"),
-            ("cross", vec!["cohort USING HASH", "id USING BTREE"], "WHERE cohort = 0 AND id >= 1"),
-            ("bitmap", vec!["cohort USING HASH", "bucket USING HASH"], "WHERE cohort = 0 AND bucket = 0"),
+            (
+                "cross",
+                vec!["cohort USING HASH", "id USING BTREE"],
+                "WHERE cohort = 0 AND id >= 1",
+            ),
+            (
+                "bitmap",
+                vec!["cohort USING HASH", "bucket USING HASH"],
+                "WHERE cohort = 0 AND bucket = 0",
+            ),
         ];
         let mut regressions = Vec::new();
         for (name, indexes, pred) in cases {
@@ -3730,64 +3933,174 @@ mod tests {
                 let observe = |payload_bytes| {
                     let runtime = rt();
                     exec(&runtime, "CREATE TABLE indexed_projection (id INTEGER, cohort INTEGER, bucket INTEGER, payload BLOB)");
-                    let mgr = runtime.db().store().get_collection("indexed_projection").expect("manager");
-                    let schema = Arc::new(vec!["id".into(), "cohort".into(), "bucket".into(), "payload".into()]);
+                    let mgr = runtime
+                        .db()
+                        .store()
+                        .get_collection("indexed_projection")
+                        .expect("manager");
+                    let schema = Arc::new(vec![
+                        "id".into(),
+                        "cohort".into(),
+                        "bucket".into(),
+                        "payload".into(),
+                    ]);
                     for id in 1..=256u64 {
-                        let vals = vec![Value::Integer(id as i64), Value::Integer(0), Value::Integer(0), Value::Blob(vec![7; payload_bytes])];
-                        mgr.insert(make_row_entity(1_000_000 + id, "indexed_projection", id, vals, &schema, columnar)).expect("row");
+                        let vals = vec![
+                            Value::Integer(id as i64),
+                            Value::Integer(0),
+                            Value::Integer(0),
+                            Value::Blob(vec![7; payload_bytes]),
+                        ];
+                        mgr.insert(make_row_entity(
+                            1_000_000 + id,
+                            "indexed_projection",
+                            id,
+                            vals,
+                            &schema,
+                            columnar,
+                        ))
+                        .expect("row");
                     }
                     for (n, def) in indexes.iter().enumerate() {
                         let (col, method) = def.split_once(" USING ").expect("def");
                         exec(&runtime, &format!("CREATE INDEX projection_{n} ON indexed_projection ({col}) USING {method}"));
-                        assert!(runtime.index_store_ref().find_index_for_column("indexed_projection", col).is_some());
+                        assert!(runtime
+                            .index_store_ref()
+                            .find_index_for_column("indexed_projection", col)
+                            .is_some());
                     }
                     let sql = format!("SELECT id FROM indexed_projection {pred}");
                     exec(&runtime, &sql);
                     runtime.invalidate_result_cache();
                     let (res, allocs) = measure_allocations(|| runtime.execute_query(&sql));
-                    let actual: Vec<_> = res.expect("ok").result.records.iter().map(|r| {
-                        assert!(r.get("payload").is_none());
-                        match r.get("id") { Some(Value::Integer(id)) => *id, other => panic!("{other:?}") }
-                    }).collect();
-                    if name == "sorted" { assert_eq!(actual, vec![255, 254]); }
-                    else { assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(), (1..=256).collect()); }
+                    let actual: Vec<_> = res
+                        .expect("ok")
+                        .result
+                        .records
+                        .iter()
+                        .map(|r| {
+                            assert!(r.get("payload").is_none());
+                            match r.get("id") {
+                                Some(Value::Integer(id)) => *id,
+                                other => panic!("{other:?}"),
+                            }
+                        })
+                        .collect();
+                    if name == "sorted" {
+                        assert_eq!(actual, vec![255, 254]);
+                    } else {
+                        assert_eq!(
+                            actual.into_iter().collect::<BTreeSet<_>>(),
+                            (1..=256).collect()
+                        );
+                    }
                     allocs
                 };
                 let (base, meas) = (observe(0), observe(16 * 1024));
-                eprintln!("indexed {name} allocation bytes (columnar={columnar}): {} -> {}", base.allocated_bytes, meas.allocated_bytes);
+                eprintln!(
+                    "indexed {name} allocation bytes (columnar={columnar}): {} -> {}",
+                    base.allocated_bytes, meas.allocated_bytes
+                );
                 if meas.allocated_bytes > base.allocated_bytes + 1024 * 1024 {
                     regressions.push(format!("{name}, columnar={columnar}: {base:?} -> {meas:?}"));
                 }
             }
         }
-        assert!(regressions.is_empty(), "unreturned indexed payloads were cloned: {regressions:#?}");
+        assert!(
+            regressions.is_empty(),
+            "unreturned indexed payloads were cloned: {regressions:#?}"
+        );
     }
 
     #[test]
     fn indexed_candidates_preserve_order_windows_and_errors_across_segments() {
         let runtime = rt();
-        exec(&runtime, "CREATE TABLE index_window (id INTEGER, payload BLOB)");
-        let mgr = runtime.db().store().get_collection("index_window").expect("manager");
+        exec(
+            &runtime,
+            "CREATE TABLE index_window (id INTEGER, payload BLOB)",
+        );
+        let mgr = runtime
+            .db()
+            .store()
+            .get_collection("index_window")
+            .expect("manager");
         let schema = Arc::new(vec!["id".into(), "payload".into()]);
         for id in 1..=4u64 {
-            mgr.insert(make_row_entity(1_000_000 + id, "index_window", id, vec![Value::Integer(id as i64), Value::Blob(vec![7; 8192])], &schema, false)).expect("row");
-            if id == 2 { mgr.force_seal().expect("seal"); }
+            mgr.insert(make_row_entity(
+                1_000_000 + id,
+                "index_window",
+                id,
+                vec![Value::Integer(id as i64), Value::Blob(vec![7; 8192])],
+                &schema,
+                false,
+            ))
+            .expect("row");
+            if id == 2 {
+                mgr.force_seal().expect("seal");
+            }
         }
         assert_eq!(mgr.stats().sealed_count, 1);
         let cands = [2, 4, 1, 3].map(|id| EntityId::new(1_000_000 + id));
         let cols = vec!["id".to_string()];
-        let ids = |recs: Vec<crate::storage::query::unified::UnifiedRecord>| recs.into_iter().map(|r| r.get("id").cloned().expect("id")).collect::<Vec<_>>();
-        let recs = super::indexed_table_records(&runtime.db(), "index_window", &cands, &cols, usize::MAX, |_| Ok(true)).expect("ok").expect("valid");
+        let ids = |recs: Vec<crate::storage::query::unified::UnifiedRecord>| {
+            recs.into_iter()
+                .map(|r| r.get("id").cloned().expect("id"))
+                .collect::<Vec<_>>()
+        };
+        let recs = super::indexed_table_records(
+            &runtime.db(),
+            "index_window",
+            &cands,
+            &cols,
+            usize::MAX,
+            |_| Ok(true),
+        )
+        .expect("ok")
+        .expect("valid");
         assert_eq!(ids(recs), [2, 4, 1, 3].map(Value::Integer));
-        assert!(super::indexed_table_records(&runtime.db(), "index_window", &[EntityId::new(1_000_099)], &cols, usize::MAX, |_| Ok(true)).expect("ok").is_none());
+        assert!(super::indexed_table_records(
+            &runtime.db(),
+            "index_window",
+            &[EntityId::new(1_000_099)],
+            &cols,
+            usize::MAX,
+            |_| Ok(true)
+        )
+        .expect("ok")
+        .is_none());
         let mut visited = Vec::new();
-        let recs = super::indexed_table_records(&runtime.db(), "index_window", &cands, &cols, 1, |e| { visited.push(e.id.raw()); Ok(e.id.raw() % 2 == 1) }).expect("ok").expect("valid");
+        let recs =
+            super::indexed_table_records(&runtime.db(), "index_window", &cands, &cols, 1, |e| {
+                visited.push(e.id.raw());
+                Ok(e.id.raw() % 2 == 1)
+            })
+            .expect("ok")
+            .expect("valid");
         assert_eq!(ids(recs), vec![Value::Integer(1)]);
         assert_eq!(visited, vec![1_000_002, 1_000_004, 1_000_001]);
-        assert!(super::indexed_table_records(&runtime.db(), "index_window", &cands, &cols, usize::MAX, |e| {
-            if e.id.raw() == 1_000_003 { Err(crate::RedDBError::Internal("injected indexed predicate failure".into())) } else { Ok(true) }
-        }).is_err());
-        let zero = super::indexed_table_records(&runtime.db(), "index_window", &cands, &cols, 0, |_| panic!("LIMIT 0 must not evaluate")).expect("ok").expect("valid");
+        assert!(super::indexed_table_records(
+            &runtime.db(),
+            "index_window",
+            &cands,
+            &cols,
+            usize::MAX,
+            |e| {
+                if e.id.raw() == 1_000_003 {
+                    Err(crate::RedDBError::Internal(
+                        "injected indexed predicate failure".into(),
+                    ))
+                } else {
+                    Ok(true)
+                }
+            }
+        )
+        .is_err());
+        let zero =
+            super::indexed_table_records(&runtime.db(), "index_window", &cands, &cols, 0, |_| {
+                panic!("LIMIT 0 must not evaluate")
+            })
+            .expect("ok")
+            .expect("valid");
         assert!(zero.is_empty());
     }
 
@@ -3795,23 +4108,49 @@ mod tests {
     fn indexed_queries_follow_stale_mvcc_postings_to_the_visible_head() {
         let runtime = rt();
         for (table, method) in [("stale_hash", "HASH"), ("stale_btree", "BTREE")] {
-            exec(&runtime, &format!("CREATE TABLE {table} (id TEXT, org_id TEXT, payload TEXT)"));
-            exec(&runtime, &format!("CREATE INDEX {table}_org ON {table} (org_id) USING {method}"));
-            exec(&runtime, &format!("INSERT INTO {table} (id, org_id, payload) VALUES ('db-1', 'org-a', 'before')"));
+            exec(
+                &runtime,
+                &format!("CREATE TABLE {table} (id TEXT, org_id TEXT, payload TEXT)"),
+            );
+            exec(
+                &runtime,
+                &format!("CREATE INDEX {table}_org ON {table} (org_id) USING {method}"),
+            );
+            exec(
+                &runtime,
+                &format!(
+                    "INSERT INTO {table} (id, org_id, payload) VALUES ('db-1', 'org-a', 'before')"
+                ),
+            );
             let mgr = runtime.db().store().get_collection(table).expect("manager");
             let old = mgr.query_all(|e| e.xmax == 0).pop().expect("old");
-            exec(&runtime, &format!("UPDATE {table} SET payload = 'after' WHERE org_id = 'org-a'"));
+            exec(
+                &runtime,
+                &format!("UPDATE {table} SET payload = 'after' WHERE org_id = 'org-a'"),
+            );
             let cur = mgr.query_all(|e| e.xmax == 0).pop().expect("cur");
             assert_ne!(old.id, cur.id);
             assert_eq!(old.logical_id(), cur.logical_id());
             let cands = replace_index_posting(&runtime, table, method, cur.id, old.id);
             assert_eq!(cands, vec![old.id], "{method}");
-            let resolved = super::indexed_table_records(&runtime.db(), table, &cands, &["payload".to_string()], usize::MAX, |_| Ok(true)).expect("ok").expect("valid");
+            let resolved = super::indexed_table_records(
+                &runtime.db(),
+                table,
+                &cands,
+                &["payload".to_string()],
+                usize::MAX,
+                |_| Ok(true),
+            )
+            .expect("ok")
+            .expect("valid");
             assert_eq!(resolved.len(), 1);
             assert_eq!(resolved[0].get("payload"), Some(&Value::text("after")));
             runtime.invalidate_result_cache();
             let op = if method == "HASH" { "=" } else { ">=" };
-            let rows = q_rows(&runtime, &format!("SELECT payload FROM {table} WHERE org_id {op} 'org-a'"));
+            let rows = q_rows(
+                &runtime,
+                &format!("SELECT payload FROM {table} WHERE org_id {op} 'org-a'"),
+            );
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("payload"), Some(&Value::text("after")));
         }
@@ -3821,17 +4160,47 @@ mod tests {
     fn dangling_hash_and_btree_postings_fall_back_to_the_authoritative_scan() {
         let runtime = rt();
         for (table, method) in [("dangling_hash", "HASH"), ("dangling_btree", "BTREE")] {
-            exec(&runtime, &format!("CREATE TABLE {table} (id TEXT, org_id TEXT, payload TEXT)"));
-            exec(&runtime, &format!("CREATE INDEX {table}_org ON {table} (org_id) USING {method}"));
-            exec(&runtime, &format!("INSERT INTO {table} (id, org_id, payload) VALUES ('db-1', 'org-a', 'present')"));
-            let cur = runtime.db().store().get_collection(table).expect("mgr").query_all(|e| e.xmax == 0).pop().expect("cur");
+            exec(
+                &runtime,
+                &format!("CREATE TABLE {table} (id TEXT, org_id TEXT, payload TEXT)"),
+            );
+            exec(
+                &runtime,
+                &format!("CREATE INDEX {table}_org ON {table} (org_id) USING {method}"),
+            );
+            exec(
+                &runtime,
+                &format!(
+                    "INSERT INTO {table} (id, org_id, payload) VALUES ('db-1', 'org-a', 'present')"
+                ),
+            );
+            let cur = runtime
+                .db()
+                .store()
+                .get_collection(table)
+                .expect("mgr")
+                .query_all(|e| e.xmax == 0)
+                .pop()
+                .expect("cur");
             let dangling = EntityId::new(cur.id.raw().saturating_add(1_000_000));
             let cands = replace_index_posting(&runtime, table, method, cur.id, dangling);
             assert_eq!(cands, vec![dangling]);
-            assert!(super::indexed_table_records(&runtime.db(), table, &cands, &["payload".to_string()], usize::MAX, |_| Ok(true)).expect("ok").is_none());
+            assert!(super::indexed_table_records(
+                &runtime.db(),
+                table,
+                &cands,
+                &["payload".to_string()],
+                usize::MAX,
+                |_| Ok(true)
+            )
+            .expect("ok")
+            .is_none());
             runtime.invalidate_result_cache();
             let op = if method == "HASH" { "=" } else { ">=" };
-            let rows = q_rows(&runtime, &format!("SELECT payload FROM {table} WHERE org_id {op} 'org-a'"));
+            let rows = q_rows(
+                &runtime,
+                &format!("SELECT payload FROM {table} WHERE org_id {op} 'org-a'"),
+            );
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("payload"), Some(&Value::text("present")));
         }
@@ -3840,19 +4209,43 @@ mod tests {
     #[test]
     fn indexed_compact_rows_restore_schema_and_selected_payloads() {
         let runtime = rt();
-        exec(&runtime, "CREATE TABLE compact_index (id INTEGER, tenant_id TEXT, payload BLOB)");
-        let mgr = runtime.db().store().get_collection("compact_index").expect("manager");
+        exec(
+            &runtime,
+            "CREATE TABLE compact_index (id INTEGER, tenant_id TEXT, payload BLOB)",
+        );
+        let mgr = runtime
+            .db()
+            .store()
+            .get_collection("compact_index")
+            .expect("manager");
         mgr.set_column_schema_if_empty(vec!["id".into(), "tenant_id".into(), "payload".into()]);
-        let mut entity = UnifiedEntity::table_row(EntityId::new(1_000_001), "compact_index", 1, vec![]);
-        entity.data = EntityData::Row(RowData::new(vec![Value::Integer(1), Value::text("tenant-a"), Value::Blob(vec![7; 8192])]));
+        let mut entity =
+            UnifiedEntity::table_row(EntityId::new(1_000_001), "compact_index", 1, vec![]);
+        entity.data = EntityData::Row(RowData::new(vec![
+            Value::Integer(1),
+            Value::text("tenant-a"),
+            Value::Blob(vec![7; 8192]),
+        ]));
         mgr.insert(entity).expect("compact row");
         mgr.get_with(EntityId::new(1_000_001), |e| {
-            let EntityData::Row(row) = &e.data else { panic!("row") };
+            let EntityData::Row(row) = &e.data else {
+                panic!("row")
+            };
             assert!(row.named.is_none() && row.schema.is_none());
-        }).expect("resident raw row");
+        })
+        .expect("resident raw row");
         let cands = [EntityId::new(1_000_001)];
         for cols in [vec![], vec!["id".into(), "tenant".into(), "payload".into()]] {
-            let recs = super::indexed_table_records(&runtime.db(), "compact_index", &cands, &cols, usize::MAX, |_| Ok(true)).expect("ok").expect("valid");
+            let recs = super::indexed_table_records(
+                &runtime.db(),
+                "compact_index",
+                &cands,
+                &cols,
+                usize::MAX,
+                |_| Ok(true),
+            )
+            .expect("ok")
+            .expect("valid");
             assert_eq!(recs.len(), 1);
             assert_eq!(recs[0].get("id"), Some(&Value::Integer(1)));
             assert_eq!(recs[0].get("tenant"), Some(&Value::text("tenant-a")));
@@ -3864,7 +4257,10 @@ mod tests {
     fn canonical_table_plan_keeps_ordering_projection_and_wide_bounds() {
         let runtime = rt();
         exec(&runtime, "CREATE TABLE plan_values (id INT)");
-        exec(&runtime, "INSERT INTO plan_values (id) VALUES (1), (2), (3), (4)");
+        exec(
+            &runtime,
+            "INSERT INTO plan_values (id) VALUES (1), (2), (3), (4)",
+        );
         let rows = q_rows(&runtime, "SELECT id * 2 AS doubled FROM plan_values WHERE id >= 2 ORDER BY id DESC LIMIT 1 OFFSET 1");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("doubled"), Some(&Value::Integer(6)));
@@ -3875,10 +4271,18 @@ mod tests {
     fn document_rid_lookup_survives_paged_checkpoint_and_reopen() {
         let dir = tempfile::tempdir().expect("directory");
         let path = dir.path().join("documents.rdb");
-        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_bounded_disk_residency(true)).expect("runtime");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("runtime")
+        };
         let runtime = open();
         exec(&runtime, "CREATE DOCUMENT point_docs");
-        exec(&runtime, r#"INSERT INTO point_docs DOCUMENT VALUES ({"seq":1})"#);
+        exec(
+            &runtime,
+            r#"INSERT INTO point_docs DOCUMENT VALUES ({"seq":1})"#,
+        );
         let rid = match q_rows(&runtime, "SELECT rid FROM point_docs")[0].get("rid") {
             Some(Value::UnsignedInteger(r)) => *r,
             Some(Value::Integer(r)) => u64::try_from(*r).expect("rid"),
@@ -3890,7 +4294,11 @@ mod tests {
                 assert_eq!(rows.len(), 1, "RID {key}");
                 assert_eq!(rows[0].get("seq"), Some(&Value::Integer(1)));
             }
-            assert!(q_rows(rt, &format!("SELECT seq FROM point_docs WHERE rid = {rid} AND seq = 2")).is_empty());
+            assert!(q_rows(
+                rt,
+                &format!("SELECT seq FROM point_docs WHERE rid = {rid} AND seq = 2")
+            )
+            .is_empty());
         };
         check(&runtime);
         let store = runtime.db().store();
@@ -3907,24 +4315,52 @@ mod tests {
         let dir = tempfile::tempdir().expect("directory");
         let path = dir.path().join("indexed.rdb");
         let sql = "SELECT seq, item FROM indexed WHERE seq = 42";
-        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).expect("parse").query else { panic!("table") };
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).expect("parse").query else {
+            panic!("table")
+        };
         let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
         let (col, bytes) = super::extract_index_candidate(&filter).expect("candidate");
         assert_eq!(col, "seq");
         for reopen in [false, true] {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+            let runtime =
+                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
             if !reopen {
-                exec(&runtime, "CREATE TABLE indexed (seq INTEGER, item TEXT, unused TEXT)");
+                exec(
+                    &runtime,
+                    "CREATE TABLE indexed (seq INTEGER, item TEXT, unused TEXT)",
+                );
                 exec(&runtime, "INSERT INTO indexed (seq, item, unused) VALUES (42, 'answer', 'unreturned'), (43, 'other', 'unreturned')");
-                exec(&runtime, "CREATE INDEX indexed_seq ON indexed (seq) USING HASH");
+                exec(
+                    &runtime,
+                    "CREATE INDEX indexed_seq ON indexed (seq) USING HASH",
+                );
             }
-            let idx = runtime.index_store_ref().find_index_for_column("indexed", &col).expect("idx");
-            assert_eq!(runtime.index_store_ref().hash_lookup("indexed", idx.hash_lookup_name().as_ref(), &bytes).expect("lookup").len(), 1);
+            let idx = runtime
+                .index_store_ref()
+                .find_index_for_column("indexed", &col)
+                .expect("idx");
+            assert_eq!(
+                runtime
+                    .index_store_ref()
+                    .hash_lookup("indexed", idx.hash_lookup_name().as_ref(), &bytes)
+                    .expect("lookup")
+                    .len(),
+                1
+            );
             let _ = super::take_last_segment_scan_stats();
-            let recs = super::execute_runtime_canonical_table_query_indexed(&runtime.db(), &query, Some(runtime.index_store_ref())).expect("kernel");
+            let recs = super::execute_runtime_canonical_table_query_indexed(
+                &runtime.db(),
+                &query,
+                Some(runtime.index_store_ref()),
+            )
+            .expect("kernel");
             assert_eq!(recs.len(), 1);
             assert_eq!(recs[0].get("item"), Some(&Value::text("answer")));
-            assert_eq!(super::take_last_segment_scan_stats().segments_scanned, 0, "reopen={reopen}");
+            assert_eq!(
+                super::take_last_segment_scan_stats().segments_scanned,
+                0,
+                "reopen={reopen}"
+            );
             assert!(q_rows(&runtime, "SELECT item FROM indexed WHERE seq = 99").is_empty());
         }
     }
@@ -3933,10 +4369,16 @@ mod tests {
     fn hash_miss_keeps_sql_numeric_equality_fallback() {
         let runtime = rt();
         exec(&runtime, "CREATE TABLE numeric_hash (n FLOAT, item TEXT)");
-        exec(&runtime, "INSERT INTO numeric_hash (n, item) VALUES (42.0, 'answer')");
+        exec(
+            &runtime,
+            "INSERT INTO numeric_hash (n, item) VALUES (42.0, 'answer')",
+        );
         let sql = "SELECT item FROM numeric_hash WHERE n = 42";
         assert_eq!(q_rows(&runtime, sql).len(), 1);
-        exec(&runtime, "CREATE INDEX numeric_hash_n ON numeric_hash (n) USING HASH");
+        exec(
+            &runtime,
+            "CREATE INDEX numeric_hash_n ON numeric_hash (n) USING HASH",
+        );
         let after = q_rows(&runtime, sql);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].get("item"), Some(&Value::text("answer")));
@@ -3947,22 +4389,48 @@ mod tests {
         let rt = rt();
         exec(&rt, "CREATE TABLE where_errors (id INT)");
         exec(&rt, "INSERT INTO where_errors (id) VALUES (1)");
-        assert!(rt.execute_query("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0").expect_err("overflow").to_string().contains("arithmetic overflow"));
-        assert!(rt.execute_query("SELECT id FROM where_errors WHERE 1 / 0 > 0").expect_err("div0").to_string().contains("division by zero"));
+        assert!(rt
+            .execute_query("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0")
+            .expect_err("overflow")
+            .to_string()
+            .contains("arithmetic overflow"));
+        assert!(rt
+            .execute_query("SELECT id FROM where_errors WHERE 1 / 0 > 0")
+            .expect_err("div0")
+            .to_string()
+            .contains("division by zero"));
     }
 
     #[test]
     fn where_sparse_document_fields_are_null_without_hiding_errors() {
         let rt = rt();
         exec(&rt, "CREATE DOCUMENT sparse_values");
-        exec(&rt, r#"INSERT INTO sparse_values DOCUMENT VALUES ({"name":"absent"}), ({"name":"present","n":1})"#);
+        exec(
+            &rt,
+            r#"INSERT INTO sparse_values DOCUMENT VALUES ({"name":"absent"}), ({"name":"present","n":1})"#,
+        );
         for pred in ["n + 1 > 1", "ABS(n) > 0"] {
-            assert_eq!(text_values(&rt, &format!("SELECT name FROM sparse_values WHERE {pred}"), "name"), ["present"]);
+            assert_eq!(
+                text_values(
+                    &rt,
+                    &format!("SELECT name FROM sparse_values WHERE {pred}"),
+                    "name"
+                ),
+                ["present"]
+            );
         }
-        assert!(rt.execute_query("SELECT name FROM sparse_values WHERE n / 0 > 0").expect_err("div0").to_string().contains("division by zero"));
+        assert!(rt
+            .execute_query("SELECT name FROM sparse_values WHERE n / 0 > 0")
+            .expect_err("div0")
+            .to_string()
+            .contains("division by zero"));
         exec(&rt, "CREATE TABLE strict_values (n INT)");
         exec(&rt, "INSERT INTO strict_values (n) VALUES (1)");
-        assert!(rt.execute_query("SELECT n FROM strict_values WHERE missing + 1 > 1").expect_err("unknown").to_string().contains("unknown column"));
+        assert!(rt
+            .execute_query("SELECT n FROM strict_values WHERE missing + 1 > 1")
+            .expect_err("unknown")
+            .to_string()
+            .contains("unknown column"));
     }
 
     #[test]
@@ -3972,25 +4440,55 @@ mod tests {
         exec(&rt, "INSERT INTO nullable_values (id) VALUES (1)");
         exec(&rt, "INSERT INTO nullable_values (id, n) VALUES (2, 1)");
         for pred in ["n + 1 > 1", "ABS(v.n) > 0"] {
-            let rows = q_rows(&rt, &format!("SELECT id FROM nullable_values AS v WHERE {pred}"));
+            let rows = q_rows(
+                &rt,
+                &format!("SELECT id FROM nullable_values AS v WHERE {pred}"),
+            );
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
         }
-        assert!(rt.execute_query("SELECT id FROM nullable_values WHERE n / 0 > 0").expect_err("div0").to_string().contains("division by zero"));
+        assert!(rt
+            .execute_query("SELECT id FROM nullable_values WHERE n / 0 > 0")
+            .expect_err("div0")
+            .to_string()
+            .contains("division by zero"));
     }
 
     #[test]
     fn covered_sorted_index_rejects_tombstoned_stale_candidate() {
         let rt = rt();
         set_current_connection_id(51001);
-        exec(&rt, "CREATE TABLE mvcc_idx_stale (id INT, status TEXT, marker TEXT)");
-        exec(&rt, "INSERT INTO mvcc_idx_stale (id, status, marker) VALUES (1, 'gone', 'stable')");
-        exec(&rt, "CREATE INDEX idx_mvcc_stale_status ON mvcc_idx_stale (status) USING BTREE");
+        exec(
+            &rt,
+            "CREATE TABLE mvcc_idx_stale (id INT, status TEXT, marker TEXT)",
+        );
+        exec(
+            &rt,
+            "INSERT INTO mvcc_idx_stale (id, status, marker) VALUES (1, 'gone', 'stable')",
+        );
+        exec(
+            &rt,
+            "CREATE INDEX idx_mvcc_stale_status ON mvcc_idx_stale (status) USING BTREE",
+        );
         let stale_id = rid(&rt, "mvcc_idx_stale", 1);
         exec(&rt, "DELETE FROM mvcc_idx_stale WHERE id = 1");
-        rt.index_store_ref().index_entity_insert("mvcc_idx_stale", EntityId::new(stale_id), &[("status".into(), Value::text("gone"))]).expect("stale");
-        let indexed = text_values(&rt, "SELECT status FROM mvcc_idx_stale WHERE status IN ('gone')", "status");
-        let scanned = text_values(&rt, "SELECT status FROM mvcc_idx_stale WHERE marker = 'stable'", "status");
+        rt.index_store_ref()
+            .index_entity_insert(
+                "mvcc_idx_stale",
+                EntityId::new(stale_id),
+                &[("status".into(), Value::text("gone"))],
+            )
+            .expect("stale");
+        let indexed = text_values(
+            &rt,
+            "SELECT status FROM mvcc_idx_stale WHERE status IN ('gone')",
+            "status",
+        );
+        let scanned = text_values(
+            &rt,
+            "SELECT status FROM mvcc_idx_stale WHERE marker = 'stable'",
+            "status",
+        );
         assert_eq!(indexed, scanned);
         assert!(indexed.is_empty());
         clear_current_connection_id();
@@ -4008,37 +4506,85 @@ mod tests {
             "INSERT INTO social NODE (label, node_type, passport) VALUES ('person', 'Person', 'ABC123123')",
             "INSERT INTO places NODE (label, node_type, name) VALUES ('city', 'Place', 'Paris')",
         ] { exec(&rt, sql); }
-        let QueryExpr::Table(query) = reddb_rql::parser::parse("SELECT * WHERE passport = 'ABC123123'").expect("parse").query else { panic!("table") };
-        let filter = Filter::Compare { field: FieldRef::column("", "passport"), op: CompareOp::Eq, value: Value::text("ABC123123") };
-        let cands = super::universal_candidate_collections_for_filter(&rt.db(), &query, &filter).expect("candidates");
-        for yes in ["travelers", "social"] { assert!(cands.iter().any(|n| n == yes)); }
-        for no in ["pets", "places"] { assert!(!cands.iter().any(|n| n == no)); }
+        let QueryExpr::Table(query) =
+            reddb_rql::parser::parse("SELECT * WHERE passport = 'ABC123123'")
+                .expect("parse")
+                .query
+        else {
+            panic!("table")
+        };
+        let filter = Filter::Compare {
+            field: FieldRef::column("", "passport"),
+            op: CompareOp::Eq,
+            value: Value::text("ABC123123"),
+        };
+        let cands = super::universal_candidate_collections_for_filter(&rt.db(), &query, &filter)
+            .expect("candidates");
+        for yes in ["travelers", "social"] {
+            assert!(cands.iter().any(|n| n == yes));
+        }
+        for no in ["pets", "places"] {
+            assert!(!cands.iter().any(|n| n == no));
+        }
         for (coll, field, expected) in [
-            ("embeddings", "content", true), ("metrics", "content", false),
-            ("metrics", "tags", true), ("embeddings", "tags", false),
-            ("jobs", "payload", true), ("travelers", "payload", false),
+            ("embeddings", "content", true),
+            ("metrics", "content", false),
+            ("metrics", "tags", true),
+            ("embeddings", "tags", false),
+            ("jobs", "payload", true),
+            ("travelers", "payload", false),
         ] {
-            assert_eq!(super::universal_collection_may_have_fields(&rt.db(), coll, &[field.into()]), expected);
+            assert_eq!(
+                super::universal_collection_may_have_fields(&rt.db(), coll, &[field.into()]),
+                expected
+            );
         }
     }
 
     #[test]
     fn bigint_primary_key_uses_hash_index_for_eq_and_in_and_deduplicates() {
         let rt = rt();
-        exec(&rt, "CREATE TABLE pk_big (id BIGINT PRIMARY KEY, label TEXT)");
-        let vals = (1..=20).map(|i| format!("({i}, 'row-{i}')")).collect::<Vec<_>>().join(", ");
-        exec(&rt, &format!("INSERT INTO pk_big (id, label) VALUES {vals}"));
+        exec(
+            &rt,
+            "CREATE TABLE pk_big (id BIGINT PRIMARY KEY, label TEXT)",
+        );
+        let vals = (1..=20)
+            .map(|i| format!("({i}, 'row-{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        exec(
+            &rt,
+            &format!("INSERT INTO pk_big (id, label) VALUES {vals}"),
+        );
         let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12)).expect("key");
         assert_eq!(key.as_ref(), &12_i64.to_le_bytes());
-        let idx = rt.index_store_ref().find_hash_index_for_column("pk_big", "id").expect("pk hash");
-        assert_eq!(rt.index_store_ref().hash_lookup("pk_big", idx.hash_lookup_name().as_ref(), key.as_ref()).expect("lookup").len(), 1);
+        let idx = rt
+            .index_store_ref()
+            .find_hash_index_for_column("pk_big", "id")
+            .expect("pk hash");
+        assert_eq!(
+            rt.index_store_ref()
+                .hash_lookup("pk_big", idx.hash_lookup_name().as_ref(), key.as_ref())
+                .expect("lookup")
+                .len(),
+            1
+        );
         let hit = q_rows(&rt, "SELECT id, label FROM pk_big WHERE id = 12");
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].get("id"), Some(&Value::BigInt(12)));
         assert_eq!(hit[0].get("label"), Some(&Value::text("row-12")));
         assert!(q_rows(&rt, "SELECT id, label FROM pk_big WHERE id = 999999").is_empty());
-        let in_ids: Vec<_> = q_rows(&rt, "SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id").iter().filter_map(|r| r.get("id").cloned()).collect();
-        assert_eq!(in_ids, vec![Value::BigInt(3), Value::BigInt(7), Value::BigInt(15)]);
+        let in_ids: Vec<_> = q_rows(
+            &rt,
+            "SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id",
+        )
+        .iter()
+        .filter_map(|r| r.get("id").cloned())
+        .collect();
+        assert_eq!(
+            in_ids,
+            vec![Value::BigInt(3), Value::BigInt(7), Value::BigInt(15)]
+        );
         assert!(q_rows(&rt, "SELECT id FROM pk_big WHERE id IN (998, 999)").is_empty());
     }
 
@@ -4046,9 +4592,24 @@ mod tests {
     fn parameterized_between_and_in_use_indexes_and_match_literal_results() {
         let rt = rt();
         exec(&rt, "CREATE TABLE page_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)");
-        exec(&rt, "CREATE INDEX page_items_org_score_idx ON page_items (org_id, score)");
-        let vals = (1..=600i64).map(|i| format!("({i}, {}, {:.1}, 'item-{i}')", (i % 10) + 1, (i % 100) as f64 * 10.0 + 0.5)).collect::<Vec<_>>().join(", ");
-        exec(&rt, &format!("INSERT INTO page_items (id, org_id, score, title) VALUES {vals}"));
+        exec(
+            &rt,
+            "CREATE INDEX page_items_org_score_idx ON page_items (org_id, score)",
+        );
+        let vals = (1..=600i64)
+            .map(|i| {
+                format!(
+                    "({i}, {}, {:.1}, 'item-{i}')",
+                    (i % 10) + 1,
+                    (i % 100) as f64 * 10.0 + 0.5
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        exec(
+            &rt,
+            &format!("INSERT INTO page_items (id, org_id, score, title) VALUES {vals}"),
+        );
         let lit = q_rows(&rt, "SELECT id, title, score FROM page_items WHERE org_id = 3 AND score BETWEEN 100.0 AND 700.0 ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2");
         let param = rt.execute_query_with_params("SELECT id, title, score FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2", &[Value::BigInt(3), Value::Float(100.0), Value::Float(700.0)]).expect("param").result.records;
         assert_eq!(param.len(), lit.len());
@@ -4057,8 +4618,29 @@ mod tests {
             assert_eq!(a.get("id"), b.get("id"));
             assert_eq!(a.get("score"), b.get("score"));
         }
-        assert!(rt.execute_query_with_params("SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3", &[Value::BigInt(3), Value::Null, Value::Float(700.0)]).expect("null").result.records.is_empty());
-        let in_ids: Vec<_> = rt.execute_query_with_params("SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id", &[Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)]).expect("in").result.records.iter().filter_map(|r| r.get("id").cloned()).collect();
-        assert_eq!(in_ids, vec![Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)]);
+        assert!(rt
+            .execute_query_with_params(
+                "SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3",
+                &[Value::BigInt(3), Value::Null, Value::Float(700.0)]
+            )
+            .expect("null")
+            .result
+            .records
+            .is_empty());
+        let in_ids: Vec<_> = rt
+            .execute_query_with_params(
+                "SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id",
+                &[Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)],
+            )
+            .expect("in")
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("id").cloned())
+            .collect();
+        assert_eq!(
+            in_ids,
+            vec![Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)]
+        );
     }
 }

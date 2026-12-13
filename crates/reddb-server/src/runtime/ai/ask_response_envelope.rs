@@ -183,10 +183,19 @@ pub fn build(result: &AskResult) -> Value {
         ("answer", Value::String(result.answer.clone())),
         ("cache_hit", Value::Bool(result.cache_hit)),
         ("citations", citations_value(&result.citations)),
-        ("completion_tokens", Value::Number(result.completion_tokens as f64)),
+        (
+            "completion_tokens",
+            Value::Number(result.completion_tokens as f64),
+        ),
         ("cost_usd", Value::Number(result.cost_usd)),
         ("exploratory_queries", result.exploratory_queries.clone()),
-        ("final_query", result.final_query.as_ref().map_or(Value::Null, |q| Value::String(q.clone()))),
+        (
+            "final_query",
+            result
+                .final_query
+                .as_ref()
+                .map_or(Value::Null, |q| Value::String(q.clone())),
+        ),
         ("final_query_params", result.final_query_params.clone()),
         ("mode", Value::String(result.effective_mode.as_str().into())),
         ("model", Value::String(result.model.clone())),
@@ -205,7 +214,12 @@ pub(super) fn citations_value(cites: &[Citation]) -> Value {
     Value::Array(
         sorted
             .into_iter()
-            .map(|c| obj([("marker", Value::Number(c.marker as f64)), ("urn", Value::String(c.urn))]))
+            .map(|c| {
+                obj([
+                    ("marker", Value::Number(c.marker as f64)),
+                    ("urn", Value::String(c.urn)),
+                ])
+            })
             .collect(),
     )
 }
@@ -213,20 +227,44 @@ pub(super) fn citations_value(cites: &[Citation]) -> Value {
 pub(super) fn sources_value(rows: &[SourceRow]) -> Value {
     Value::Array(
         rows.iter()
-            .map(|r| obj([("payload", Value::String(r.payload.clone())), ("urn", Value::String(r.urn.clone()))]))
+            .map(|r| {
+                obj([
+                    ("payload", Value::String(r.payload.clone())),
+                    ("urn", Value::String(r.urn.clone())),
+                ])
+            })
             .collect(),
     )
 }
 
 fn kind_detail(kind: &str, detail: &str) -> Value {
-    obj([("detail", Value::String(detail.to_string())), ("kind", Value::String(kind.to_string()))])
+    obj([
+        ("detail", Value::String(detail.to_string())),
+        ("kind", Value::String(kind.to_string())),
+    ])
 }
 
 pub(super) fn validation_value(v: &Validation) -> Value {
     obj([
-        ("errors", Value::Array(v.errors.iter().map(|e| kind_detail(&e.kind, &e.detail)).collect())),
+        (
+            "errors",
+            Value::Array(
+                v.errors
+                    .iter()
+                    .map(|e| kind_detail(&e.kind, &e.detail))
+                    .collect(),
+            ),
+        ),
         ("ok", Value::Bool(v.ok)),
-        ("warnings", Value::Array(v.warnings.iter().map(|w| kind_detail(&w.kind, &w.detail)).collect())),
+        (
+            "warnings",
+            Value::Array(
+                v.warnings
+                    .iter()
+                    .map(|w| kind_detail(&w.kind, &w.detail))
+                    .collect(),
+            ),
+        ),
     ])
 }
 
@@ -236,14 +274,32 @@ mod tests {
 
     fn fixture() -> AskResult {
         AskResult {
-            answer: "X is 42 [^1].".into(), reasoning: Value::Null,
-            exploratory_queries: Value::Array(Vec::new()), final_query: None, final_query_params: Value::Array(Vec::new()),
-            sources_flat: vec![SourceRow { urn: "urn:reddb:row:1".into(), payload: "{\"k\":\"v\"}".into() }],
-            citations: vec![Citation { marker: 1, urn: "urn:reddb:row:1".into() }],
-            validation: Validation { ok: true, warnings: vec![], errors: vec![] },
-            cache_hit: false, provider: "openai".into(), model: "gpt-4o-mini".into(),
-            prompt_tokens: 123, completion_tokens: 45, cost_usd: 0.000_321,
-            effective_mode: Mode::Strict, retry_count: 0,
+            answer: "X is 42 [^1].".into(),
+            reasoning: Value::Null,
+            exploratory_queries: Value::Array(Vec::new()),
+            final_query: None,
+            final_query_params: Value::Array(Vec::new()),
+            sources_flat: vec![SourceRow {
+                urn: "urn:reddb:row:1".into(),
+                payload: "{\"k\":\"v\"}".into(),
+            }],
+            citations: vec![Citation {
+                marker: 1,
+                urn: "urn:reddb:row:1".into(),
+            }],
+            validation: Validation {
+                ok: true,
+                warnings: vec![],
+                errors: vec![],
+            },
+            cache_hit: false,
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            prompt_tokens: 123,
+            completion_tokens: 45,
+            cost_usd: 0.000_321,
+            effective_mode: Mode::Strict,
+            retry_count: 0,
         }
     }
 
@@ -258,53 +314,129 @@ mod tests {
         let v = build(&fixture());
         let mut keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, vec![
-            "answer", "cache_hit", "citations", "completion_tokens", "cost_usd", "exploratory_queries",
-            "final_query", "final_query_params", "mode", "model", "prompt_tokens", "provider",
-            "reasoning", "retry_count", "sources_flat", "validation",
-        ]);
+        assert_eq!(
+            keys,
+            vec![
+                "answer",
+                "cache_hit",
+                "citations",
+                "completion_tokens",
+                "cost_usd",
+                "exploratory_queries",
+                "final_query",
+                "final_query_params",
+                "mode",
+                "model",
+                "prompt_tokens",
+                "provider",
+                "reasoning",
+                "retry_count",
+                "sources_flat",
+                "validation",
+            ]
+        );
     }
 
     #[test]
     fn answer_text_preserved_with_inline_markers() {
-        assert_eq!(build(&fixture()).get("answer").and_then(Value::as_str), Some("X is 42 [^1]."));
+        assert_eq!(
+            build(&fixture()).get("answer").and_then(Value::as_str),
+            Some("X is 42 [^1].")
+        );
     }
 
     #[test]
     fn planner_trace_is_preserved_without_reformatting() {
         let v = build_with(|r| {
-            r.reasoning = Value::Object([("summary".into(), Value::String("Checked events".into()))].into_iter().collect());
-            r.exploratory_queries = Value::Array(vec![Value::Object([("sql".into(), Value::String("SELECT id FROM events LIMIT 1".into()))].into_iter().collect())]);
+            r.reasoning = Value::Object(
+                [("summary".into(), Value::String("Checked events".into()))]
+                    .into_iter()
+                    .collect(),
+            );
+            r.exploratory_queries = Value::Array(vec![Value::Object(
+                [(
+                    "sql".into(),
+                    Value::String("SELECT id FROM events LIMIT 1".into()),
+                )]
+                .into_iter()
+                .collect(),
+            )]);
             r.final_query = Some("SELECT id FROM events ORDER BY id DESC LIMIT 1".into());
             r.final_query_params = Value::Array(vec![Value::Integer(7)]);
         });
-        assert_eq!(v.get("reasoning").and_then(|x| x.get("summary")).and_then(Value::as_str), Some("Checked events"));
-        assert_eq!(v.get("final_query").and_then(Value::as_str), Some("SELECT id FROM events ORDER BY id DESC LIMIT 1"));
+        assert_eq!(
+            v.get("reasoning")
+                .and_then(|x| x.get("summary"))
+                .and_then(Value::as_str),
+            Some("Checked events")
+        );
+        assert_eq!(
+            v.get("final_query").and_then(Value::as_str),
+            Some("SELECT id FROM events ORDER BY id DESC LIMIT 1")
+        );
     }
 
     #[test]
     fn cache_hit_serializes_as_bool() {
-        assert_eq!(build_with(|r| r.cache_hit = true).get("cache_hit").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            build_with(|r| r.cache_hit = true)
+                .get("cache_hit")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]
     fn citations_are_sorted_by_marker_ascending() {
-        let v = build_with(|r| r.citations = [(3, "urn:c"), (1, "urn:a"), (2, "urn:b")].into_iter().map(|(marker, u)| Citation { marker, urn: u.into() }).collect());
-        let markers: Vec<_> = v.get("citations").and_then(Value::as_array).unwrap().iter().map(|c| c.get("marker").and_then(Value::as_u64).unwrap()).collect();
+        let v = build_with(|r| {
+            r.citations = [(3, "urn:c"), (1, "urn:a"), (2, "urn:b")]
+                .into_iter()
+                .map(|(marker, u)| Citation {
+                    marker,
+                    urn: u.into(),
+                })
+                .collect()
+        });
+        let markers: Vec<_> = v
+            .get("citations")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|c| c.get("marker").and_then(Value::as_u64).unwrap())
+            .collect();
         assert_eq!(markers, vec![1, 2, 3]);
     }
 
     #[test]
     fn sources_flat_preserves_input_order() {
-        let v = build_with(|r| r.sources_flat = ["urn:z", "urn:a"].into_iter().map(|u| SourceRow { urn: u.into(), payload: "{}".into() }).collect());
+        let v = build_with(|r| {
+            r.sources_flat = ["urn:z", "urn:a"]
+                .into_iter()
+                .map(|u| SourceRow {
+                    urn: u.into(),
+                    payload: "{}".into(),
+                })
+                .collect()
+        });
         let arr = v.get("sources_flat").and_then(Value::as_array).unwrap();
-        assert_eq!((arr[0].get("urn").and_then(Value::as_str), arr[1].get("urn").and_then(Value::as_str)), (Some("urn:z"), Some("urn:a")));
+        assert_eq!(
+            (
+                arr[0].get("urn").and_then(Value::as_str),
+                arr[1].get("urn").and_then(Value::as_str)
+            ),
+            (Some("urn:z"), Some("urn:a"))
+        );
     }
 
     #[test]
     fn sources_row_carries_payload_as_string() {
         let v = build(&fixture());
-        assert_eq!(v.get("sources_flat").and_then(Value::as_array).unwrap()[0].get("payload").and_then(Value::as_str), Some("{\"k\":\"v\"}"));
+        assert_eq!(
+            v.get("sources_flat").and_then(Value::as_array).unwrap()[0]
+                .get("payload")
+                .and_then(Value::as_str),
+            Some("{\"k\":\"v\"}")
+        );
     }
 
     #[test]
@@ -312,43 +444,94 @@ mod tests {
         let v = build(&fixture());
         let val = v.get("validation").unwrap();
         assert_eq!(val.get("ok").and_then(Value::as_bool), Some(true));
-        assert_eq!((val.get("warnings").and_then(Value::as_array).unwrap().len(), val.get("errors").and_then(Value::as_array).unwrap().len()), (0, 0));
+        assert_eq!(
+            (
+                val.get("warnings").and_then(Value::as_array).unwrap().len(),
+                val.get("errors").and_then(Value::as_array).unwrap().len()
+            ),
+            (0, 0)
+        );
     }
 
     #[test]
     fn validation_carries_warnings_and_errors_with_kind_detail() {
-        let v = build_with(|r| r.validation = Validation {
-            ok: false,
-            warnings: vec![ValidationWarning { kind: "mode_fallback".into(), detail: "ollama".into() }],
-            errors: vec![ValidationError { kind: "out_of_range".into(), detail: "marker 7 > 3 sources".into() }],
+        let v = build_with(|r| {
+            r.validation = Validation {
+                ok: false,
+                warnings: vec![ValidationWarning {
+                    kind: "mode_fallback".into(),
+                    detail: "ollama".into(),
+                }],
+                errors: vec![ValidationError {
+                    kind: "out_of_range".into(),
+                    detail: "marker 7 > 3 sources".into(),
+                }],
+            }
         });
         let val = v.get("validation").unwrap();
         assert_eq!(val.get("ok").and_then(Value::as_bool), Some(false));
-        let (w, e) = (val.get("warnings").and_then(Value::as_array).unwrap(), val.get("errors").and_then(Value::as_array).unwrap());
-        assert_eq!((w[0].get("kind").and_then(Value::as_str), w[0].get("detail").and_then(Value::as_str), e[0].get("kind").and_then(Value::as_str)), (Some("mode_fallback"), Some("ollama"), Some("out_of_range")));
+        let (w, e) = (
+            val.get("warnings").and_then(Value::as_array).unwrap(),
+            val.get("errors").and_then(Value::as_array).unwrap(),
+        );
+        assert_eq!(
+            (
+                w[0].get("kind").and_then(Value::as_str),
+                w[0].get("detail").and_then(Value::as_str),
+                e[0].get("kind").and_then(Value::as_str)
+            ),
+            (Some("mode_fallback"), Some("ollama"), Some("out_of_range"))
+        );
     }
 
     #[test]
     fn mode_serializes_as_strict_or_lenient() {
-        assert_eq!(build_with(|r| r.effective_mode = Mode::Strict).get("mode").and_then(Value::as_str), Some("strict"));
-        assert_eq!(build_with(|r| r.effective_mode = Mode::Lenient).get("mode").and_then(Value::as_str), Some("lenient"));
+        assert_eq!(
+            build_with(|r| r.effective_mode = Mode::Strict)
+                .get("mode")
+                .and_then(Value::as_str),
+            Some("strict")
+        );
+        assert_eq!(
+            build_with(|r| r.effective_mode = Mode::Lenient)
+                .get("mode")
+                .and_then(Value::as_str),
+            Some("lenient")
+        );
     }
 
     #[test]
     fn usage_fields_flat_at_top_level() {
         let v = build(&fixture());
-        assert_eq!((v.get("prompt_tokens").and_then(Value::as_u64), v.get("completion_tokens").and_then(Value::as_u64), v.get("cost_usd").is_some()), (Some(123), Some(45), true));
+        assert_eq!(
+            (
+                v.get("prompt_tokens").and_then(Value::as_u64),
+                v.get("completion_tokens").and_then(Value::as_u64),
+                v.get("cost_usd").is_some()
+            ),
+            (Some(123), Some(45), true)
+        );
     }
 
     #[test]
     fn cost_usd_keeps_fractional_precision() {
-        assert_eq!(build_with(|r| r.cost_usd = 0.000_321).get("cost_usd").and_then(Value::as_f64), Some(0.000_321));
+        assert_eq!(
+            build_with(|r| r.cost_usd = 0.000_321)
+                .get("cost_usd")
+                .and_then(Value::as_f64),
+            Some(0.000_321)
+        );
     }
 
     #[test]
     fn retry_count_zero_and_one_both_round_trip() {
         for n in [0u32, 1] {
-            assert_eq!(build_with(|r| r.retry_count = n).get("retry_count").and_then(Value::as_u64), Some(n as u64));
+            assert_eq!(
+                build_with(|r| r.retry_count = n)
+                    .get("retry_count")
+                    .and_then(Value::as_u64),
+                Some(n as u64)
+            );
         }
     }
 
@@ -361,14 +544,26 @@ mod tests {
 
     #[test]
     fn empty_sources_and_citations_are_arrays_not_null() {
-        let v = build_with(|r| { r.sources_flat.clear(); r.citations.clear(); });
-        assert!(v.get("sources_flat").and_then(Value::as_array).unwrap().is_empty());
-        assert!(v.get("citations").and_then(Value::as_array).unwrap().is_empty());
+        let v = build_with(|r| {
+            r.sources_flat.clear();
+            r.citations.clear();
+        });
+        assert!(v
+            .get("sources_flat")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
+        assert!(v
+            .get("citations")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn answer_escaping_handled_by_compact_encoder() {
-        let bytes = build_with(|r| r.answer = "she said \"hi\"\nnewline".into()).to_string_compact();
+        let bytes =
+            build_with(|r| r.answer = "she said \"hi\"\nnewline".into()).to_string_compact();
         assert!(bytes.contains(r#"\"hi\""#) && bytes.contains(r#"\n"#));
     }
 
@@ -381,20 +576,45 @@ mod tests {
     #[test]
     fn build_is_deterministic_across_clone_inputs() {
         let r1 = fixture();
-        assert_eq!(build(&r1).to_string_compact(), build(&r1.clone()).to_string_compact());
+        assert_eq!(
+            build(&r1).to_string_compact(),
+            build(&r1.clone()).to_string_compact()
+        );
     }
 
     #[test]
     fn top_level_key_order_is_alphabetical() {
         let bytes = build(&fixture()).to_string_compact();
-        let pos: Vec<_> = ["\"answer\"", "\"cache_hit\"", "\"citations\"", "\"validation\""].into_iter().map(|k| bytes.find(k).unwrap()).collect();
+        let pos: Vec<_> = [
+            "\"answer\"",
+            "\"cache_hit\"",
+            "\"citations\"",
+            "\"validation\"",
+        ]
+        .into_iter()
+        .map(|k| bytes.find(k).unwrap())
+        .collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]
     fn citation_with_same_marker_is_stable_under_sort() {
-        let v = build_with(|r| r.citations = ["urn:first", "urn:second"].into_iter().map(|u| Citation { marker: 1, urn: u.into() }).collect());
+        let v = build_with(|r| {
+            r.citations = ["urn:first", "urn:second"]
+                .into_iter()
+                .map(|u| Citation {
+                    marker: 1,
+                    urn: u.into(),
+                })
+                .collect()
+        });
         let arr = v.get("citations").and_then(Value::as_array).unwrap();
-        assert_eq!((arr[0].get("urn").and_then(Value::as_str), arr[1].get("urn").and_then(Value::as_str)), (Some("urn:first"), Some("urn:second")));
+        assert_eq!(
+            (
+                arr[0].get("urn").and_then(Value::as_str),
+                arr[1].get("urn").and_then(Value::as_str)
+            ),
+            (Some("urn:first"), Some("urn:second"))
+        );
     }
 }

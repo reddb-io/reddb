@@ -381,7 +381,12 @@ mod tests {
     }
 
     fn lazy_seq(n: u64, hwm: usize) -> RowStream {
-        RowStream::from_lazy(vec!["n".into()], Default::default(), hwm, Box::new((0..n).map(|i| Ok(row(i)))))
+        RowStream::from_lazy(
+            vec!["n".into()],
+            Default::default(),
+            hwm,
+            Box::new((0..n).map(|i| Ok(row(i)))),
+        )
     }
 
     fn sample_unified() -> UnifiedResult {
@@ -407,7 +412,10 @@ mod tests {
         assert_eq!(total, N);
         assert!(chunks >= N / HWM as u64);
         assert_eq!(stream.peak_buffered(), HWM);
-        assert_eq!(stream.terminal(), Some(&StreamTerminal::End { row_count: N }));
+        assert_eq!(
+            stream.terminal(),
+            Some(&StreamTerminal::End { row_count: N })
+        );
     }
 
     #[test]
@@ -415,34 +423,67 @@ mod tests {
         let mut n = 0;
         let src = std::iter::from_fn(move || {
             n += 1;
-            match n { 1..=3 => Some(Ok(row(n))), 4 => Some(Err(RedDBError::Query("boom".into()))), _ => None }
+            match n {
+                1..=3 => Some(Ok(row(n))),
+                4 => Some(Err(RedDBError::Query("boom".into()))),
+                _ => None,
+            }
         });
-        let mut stream = RowStream::from_lazy(vec!["n".into()], Default::default(), 2, Box::new(src));
+        let mut stream =
+            RowStream::from_lazy(vec!["n".into()], Default::default(), 2, Box::new(src));
         let mut delivered = 0u64;
-        while let Some(c) = stream.next_chunk() { delivered += c.records.len() as u64; }
+        while let Some(c) = stream.next_chunk() {
+            delivered += c.records.len() as u64;
+        }
         assert_eq!(delivered, 3);
-        assert!(matches!(stream.terminal(), Some(StreamTerminal::Error { code, message }) if code == "query_error" && message == "query error: boom"));
+        assert!(
+            matches!(stream.terminal(), Some(StreamTerminal::Error { code, message }) if code == "query_error" && message == "query error: boom")
+        );
     }
 
     #[test]
     fn collect_unified_round_trips_a_materialised_result_verbatim() {
         let orig = sample_unified();
-        let got = RowStream::from_unified(orig.clone(), 2).collect_unified().expect("ok");
-        assert_eq!((got.columns, got.records.len(), got.pre_serialized_json), (orig.columns, orig.records.len(), orig.pre_serialized_json));
+        let got = RowStream::from_unified(orig.clone(), 2)
+            .collect_unified()
+            .expect("ok");
+        assert_eq!(
+            (got.columns, got.records.len(), got.pre_serialized_json),
+            (orig.columns, orig.records.len(), orig.pre_serialized_json)
+        );
     }
 
     #[test]
     fn collect_unified_propagates_a_source_error() {
         let mut n = 0;
-        let src = std::iter::from_fn(move || { n += 1; match n { 1 => Some(Ok(row(1))), 2 => Some(Err(RedDBError::NotFound("t".into()))), _ => None } });
-        assert!(RowStream::from_lazy(vec!["n".into()], Default::default(), 8, Box::new(src)).collect_unified().is_err());
+        let src = std::iter::from_fn(move || {
+            n += 1;
+            match n {
+                1 => Some(Ok(row(1))),
+                2 => Some(Err(RedDBError::NotFound("t".into()))),
+                _ => None,
+            }
+        });
+        assert!(
+            RowStream::from_lazy(vec!["n".into()], Default::default(), 8, Box::new(src))
+                .collect_unified()
+                .is_err()
+        );
     }
 
     #[test]
     fn empty_source_closes_with_zero_row_end() {
-        let mut stream = RowStream::from_lazy(Vec::new(), Default::default(), 16, Box::new(std::iter::empty()));
+        let mut stream = RowStream::from_lazy(
+            Vec::new(),
+            Default::default(),
+            16,
+            Box::new(std::iter::empty()),
+        );
         assert!(stream.next_chunk().is_none());
-        assert_eq!(stream.terminal(), Some(&StreamTerminal::End { row_count: 0 }));
+        assert_eq!(
+            stream.terminal(),
+            Some(&StreamTerminal::End { row_count: 0 })
+        );
     }
 
     #[test]
@@ -461,7 +502,10 @@ mod tests {
     #[test]
     fn arena_reset_drops_retained_buffers() {
         let mut arena = RowBufferArena::new();
-        for _ in 0..2 { let b = arena.lease(); arena.recycle(b); }
+        for _ in 0..2 {
+            let b = arena.lease();
+            arena.recycle(b);
+        }
         assert!(arena.pooled() >= 1);
         arena.reset();
         assert_eq!(arena.pooled(), 0);
@@ -471,17 +515,28 @@ mod tests {
     fn arena_backed_stream_reuses_buffer_and_matches_baseline() {
         let baseline = lazy_seq(5_000, 256).collect_records().expect("baseline");
         let arena = Rc::new(RefCell::new(RowBufferArena::new()));
-        let got = lazy_seq(5_000, 256).with_arena(Rc::clone(&arena)).collect_records().expect("arena");
+        let got = lazy_seq(5_000, 256)
+            .with_arena(Rc::clone(&arena))
+            .collect_records()
+            .expect("arena");
         assert_eq!(got.len(), baseline.len());
-        for (a, b) in got.iter().zip(baseline.iter()) { assert_eq!(a.get("n"), b.get("n")); }
+        for (a, b) in got.iter().zip(baseline.iter()) {
+            assert_eq!(a.get("n"), b.get("n"));
+        }
         assert_eq!(arena.borrow().pooled(), 1);
     }
 
     #[test]
     fn arena_backed_from_unified_round_trips_verbatim() {
         let orig = sample_unified();
-        let got = RowStream::from_unified(orig.clone(), 2).with_arena(Rc::new(RefCell::new(RowBufferArena::new()))).collect_unified().expect("ok");
-        assert_eq!((got.columns, got.records.len(), got.pre_serialized_json), (orig.columns, orig.records.len(), orig.pre_serialized_json));
+        let got = RowStream::from_unified(orig.clone(), 2)
+            .with_arena(Rc::new(RefCell::new(RowBufferArena::new())))
+            .collect_unified()
+            .expect("ok");
+        assert_eq!(
+            (got.columns, got.records.len(), got.pre_serialized_json),
+            (orig.columns, orig.records.len(), orig.pre_serialized_json)
+        );
     }
 
     #[test]
@@ -489,11 +544,18 @@ mod tests {
         const N: usize = 500;
         const HWM: usize = 64;
         let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("rt");
-        rt.execute_query("CREATE TABLE t (id INT, name TEXT)").expect("table");
-        let vals = (0..N).map(|i| format!("({i}, 'row{i}')")).collect::<Vec<_>>().join(", ");
-        rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {vals}")).expect("rows");
+        rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
+            .expect("table");
+        let vals = (0..N)
+            .map(|i| format!("({i}, 'row{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {vals}"))
+            .expect("rows");
         let db = rt.db();
-        let mut stream = crate::runtime::record_search::stream_runtime_table_source_scan(db.as_ref(), "t", HWM).expect("stream");
+        let mut stream =
+            crate::runtime::record_search::stream_runtime_table_source_scan(db.as_ref(), "t", HWM)
+                .expect("stream");
         let mut total = 0usize;
         while let Some(c) = stream.next_chunk() {
             assert!(c.records.len() <= HWM);
@@ -501,6 +563,11 @@ mod tests {
         }
         assert_eq!(total, N);
         assert!(stream.peak_buffered() <= HWM);
-        assert_eq!(stream.terminal(), Some(&StreamTerminal::End { row_count: N as u64 }));
+        assert_eq!(
+            stream.terminal(),
+            Some(&StreamTerminal::End {
+                row_count: N as u64
+            })
+        );
     }
 }

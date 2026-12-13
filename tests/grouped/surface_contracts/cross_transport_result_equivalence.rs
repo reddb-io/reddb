@@ -48,26 +48,46 @@ impl FiveTransports {
         let grpc_port = pick_port();
         let grpc_server = RedDBGrpcServer::with_options(
             runtime.as_ref().clone(),
-            GrpcServerOptions { bind_addr: format!("127.0.0.1:{grpc_port}"), tls: None },
+            GrpcServerOptions {
+                bind_addr: format!("127.0.0.1:{grpc_port}"),
+                tls: None,
+            },
             Arc::new(AuthStore::new(AuthConfig::default())),
         );
-        tokio::spawn(async move { let _ = grpc_server.serve().await; });
+        tokio::spawn(async move {
+            let _ = grpc_server.serve().await;
+        });
         wait_for_port(grpc_port, 10_000).await;
 
-        let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("redwire bind");
+        let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redwire bind");
         let wire_addr = wire_listener.local_addr().expect("redwire addr");
         let rt_wire = Arc::clone(&runtime);
-        tokio::spawn(async move { let _ = start_redwire_listener_on(wire_listener, rt_wire).await; });
+        tokio::spawn(async move {
+            let _ = start_redwire_listener_on(wire_listener, rt_wire).await;
+        });
         wait_for_port(wire_addr.port(), 10_000).await;
 
         let pg_port = pick_port();
-        let pg_cfg = PgWireConfig { bind_addr: format!("127.0.0.1:{pg_port}"), ..PgWireConfig::default() };
+        let pg_cfg = PgWireConfig {
+            bind_addr: format!("127.0.0.1:{pg_port}"),
+            ..PgWireConfig::default()
+        };
         let rt_pg = Arc::clone(&runtime);
-        tokio::spawn(async move { let _ = start_pg_wire_listener(pg_cfg, rt_pg).await; });
+        tokio::spawn(async move {
+            let _ = start_pg_wire_listener(pg_cfg, rt_pg).await;
+        });
         wait_for_port(pg_port, 10_000).await;
         let pg_addr: SocketAddr = format!("127.0.0.1:{pg_port}").parse().expect("pg addr");
 
-        Self { runtime, http_addr, grpc_port, wire_addr, pg_addr }
+        Self {
+            runtime,
+            http_addr,
+            grpc_port,
+            wire_addr,
+            pg_addr,
+        }
     }
 }
 
@@ -106,25 +126,35 @@ impl Transport {
                 c.query(sql).await.expect("redwire query");
                 let _ = c.close().await;
             }
-            _ => { let _ = self.query(t, sql, sql).await; }
+            _ => {
+                let _ = self.query(t, sql, sql).await;
+            }
         }
     }
 
     async fn run_document_crud(self, t: &FiveTransports, col: &str) -> DocumentCrudTrace {
-        let sel = |name: &str| (
+        let sel =
+            |name: &str| {
+                (
             format!("SELECT name, score, keep, status FROM {col} WHERE name = '{name}'"),
             format!("SELECT name, score, keep, status FROM {col} WHERE name = '{name}' AND $1 = 0"),
-        );
+        )
+            };
         self.cmd(t, &format!("CREATE DOCUMENT {col}")).await;
         self.cmd(t, &format!("INSERT INTO {col} DOCUMENT VALUES ({{\"name\":\"alpha\",\"score\":10,\"keep\":\"sibling\",\"status\":\"draft\"}})")).await;
         let (s, rw) = sel("alpha");
         let after_insert = self.query(t, &s, &rw).await;
-        self.cmd(t, &format!("UPDATE {col} SET score += 5 WHERE name = 'alpha'")).await;
+        self.cmd(
+            t,
+            &format!("UPDATE {col} SET score += 5 WHERE name = 'alpha'"),
+        )
+        .await;
         let after_partial = self.query(t, &s, &rw).await;
         self.cmd(t, &format!("UPDATE {col} SET name = 'beta', score = 99, keep = 'replacement', status = 'done' WHERE name = 'alpha'")).await;
         let (s, rw) = sel("beta");
         let after_replace = self.query(t, &s, &rw).await;
-        self.cmd(t, &format!("DELETE FROM {col} WHERE name = 'beta'")).await;
+        self.cmd(t, &format!("DELETE FROM {col} WHERE name = 'beta'"))
+            .await;
         let after_delete = self
             .query(
                 t,
@@ -209,36 +239,51 @@ async fn drive_grpc_sql(port: u16, sql: &str) -> NormResult {
         .connect_timeout(Duration::from_secs(5));
     let mut client = RedDbClient::new(ep.connect().await.expect("grpc connect"));
     let reply = client
-        .query(QueryRequest { query: sql.to_string(), entity_types: vec![], capabilities: vec![], params: vec![] })
+        .query(QueryRequest {
+            query: sql.to_string(),
+            entity_types: vec![],
+            capabilities: vec![],
+            params: vec![],
+        })
         .await
         .expect("grpc query rpc")
         .into_inner();
-    let result_json: serde_json::Value = serde_json::from_str(&reply.result_json).expect("grpc result_json");
+    let result_json: serde_json::Value =
+        serde_json::from_str(&reply.result_json).expect("grpc result_json");
     let env = json!({ "statement": reply.statement, "affected_rows": reply.record_count, "result": result_json });
     norm_query_result(&QueryResult::from_envelope(env))
 }
 
 async fn connect_redwire(addr: SocketAddr) -> RedWireClient {
-    RedWireClient::connect(ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous))
-        .await
-        .expect("redwire connect")
+    RedWireClient::connect(
+        ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
+    )
+    .await
+    .expect("redwire connect")
 }
 
 async fn drive_redwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
     let mut c = connect_redwire(addr).await;
-    let qr = c.query_with(sql, &[ClientValue::Int(0)]).await.expect("redwire query_with");
+    let qr = c
+        .query_with(sql, &[ClientValue::Int(0)])
+        .await
+        .expect("redwire query_with");
     let _ = c.close().await;
     norm_query_result(&qr)
 }
 
 async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut s = tokio::net::TcpStream::connect(addr).await.expect("pgwire connect");
+    let mut s = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("pgwire connect");
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&196_608u32.to_be_bytes());
     payload.extend_from_slice(b"user\0reddb\0\0");
-    s.write_all(&((payload.len() + 4) as u32).to_be_bytes()).await.expect("pg startup len");
+    s.write_all(&((payload.len() + 4) as u32).to_be_bytes())
+        .await
+        .expect("pg startup len");
     s.write_all(&payload).await.expect("pg startup payload");
 
     async fn read_msg(s: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
@@ -253,7 +298,9 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
 
     let sql_nul = format!("{sql}\0");
     s.write_all(&[b'Q']).await.expect("pg Q tag");
-    s.write_all(&((sql_nul.len() + 4) as u32).to_be_bytes()).await.expect("pg Q len");
+    s.write_all(&((sql_nul.len() + 4) as u32).to_be_bytes())
+        .await
+        .expect("pg Q len");
     s.write_all(sql_nul.as_bytes()).await.expect("pg Q sql");
 
     let (mut columns, mut rows, mut error) = (Vec::new(), Vec::new(), None);
@@ -264,8 +311,16 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
                 let count = i16::from_be_bytes([body[0], body[1]]) as usize;
                 let mut pos = 2;
                 for _ in 0..count {
-                    let end = pos + body[pos..].iter().position(|&b| b == 0).expect("pg col nul");
-                    columns.push(std::str::from_utf8(&body[pos..end]).expect("utf8").to_string());
+                    let end = pos
+                        + body[pos..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .expect("pg col nul");
+                    columns.push(
+                        std::str::from_utf8(&body[pos..end])
+                            .expect("utf8")
+                            .to_string(),
+                    );
                     pos = end + 19;
                 }
             }
@@ -274,13 +329,18 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
                 let mut pos = 2;
                 let mut row = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let cell_len = i32::from_be_bytes(body[pos..pos + 4].try_into().expect("cell len"));
+                    let cell_len =
+                        i32::from_be_bytes(body[pos..pos + 4].try_into().expect("cell len"));
                     pos += 4;
                     if cell_len < 0 {
                         row.push("null".to_string());
                     } else {
                         let n = cell_len as usize;
-                        row.push(std::str::from_utf8(&body[pos..pos + n]).expect("utf8").to_string());
+                        row.push(
+                            std::str::from_utf8(&body[pos..pos + n])
+                                .expect("utf8")
+                                .to_string(),
+                        );
                         pos += n;
                     }
                 }
@@ -313,7 +373,11 @@ async fn cross_transport_select_results_are_equivalent() {
 
     let mut results = Vec::new();
     for (name, kind) in Transport::ALL {
-        results.push((name, kind.query(&transports, SELECT_SQL, SELECT_SQL_REDWIRE).await));
+        results.push((
+            name,
+            kind.query(&transports, SELECT_SQL, SELECT_SQL_REDWIRE)
+                .await,
+        ));
     }
     let (base_name, (base_cols, base_rows)) = &results[0];
     for (name, (cols, rows)) in &results[1..] {
@@ -334,13 +398,29 @@ async fn cross_transport_document_crud_results_are_equivalent() {
 
     let mut traces = Vec::new();
     for (name, kind) in Transport::ALL {
-        traces.push((name, kind.run_document_crud(&transports, &format!("doc_crud_{name}")).await));
+        traces.push((
+            name,
+            kind.run_document_crud(&transports, &format!("doc_crud_{name}"))
+                .await,
+        ));
     }
     let expected_cols = vec!["name", "score", "keep", "status"];
     let expected: [(&str, &[&str], &[&str]); 4] = [
-        ("after_insert", &expected_cols, &["alpha", "10", "sibling", "draft"]),
-        ("after_partial_update", &expected_cols, &["alpha", "15", "sibling", "draft"]),
-        ("after_replace", &expected_cols, &["beta", "99", "replacement", "done"]),
+        (
+            "after_insert",
+            &expected_cols,
+            &["alpha", "10", "sibling", "draft"],
+        ),
+        (
+            "after_partial_update",
+            &expected_cols,
+            &["alpha", "15", "sibling", "draft"],
+        ),
+        (
+            "after_replace",
+            &expected_cols,
+            &["beta", "99", "replacement", "done"],
+        ),
         ("after_delete", &["remaining"], &["0"]),
     ];
     let embedded = &traces[0].1;
@@ -386,6 +466,9 @@ async fn cross_transport_bigint_results_are_equivalent() {
         ]
     );
     for (name, actual) in &results[1..] {
-        assert_eq!(embedded, actual, "BIGINT cross-transport result diverged for {name}");
+        assert_eq!(
+            embedded, actual,
+            "BIGINT cross-transport result diverged for {name}"
+        );
     }
 }

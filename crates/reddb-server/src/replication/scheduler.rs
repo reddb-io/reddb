@@ -100,7 +100,10 @@ impl BackupScheduler {
             .name("reddb-backup-scheduler".into())
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
-                    let secs = state.read().unwrap_or_else(|e| e.into_inner()).interval_secs;
+                    let secs = state
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .interval_secs;
                     std::thread::sleep(Duration::from_secs(secs));
                     if !running.load(Ordering::SeqCst) {
                         break;
@@ -123,7 +126,10 @@ impl BackupScheduler {
 
     /// Update the backup interval.
     pub fn set_interval(&self, secs: u64) {
-        self.state.write().unwrap_or_else(|e| e.into_inner()).interval_secs = secs;
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .interval_secs = secs;
     }
 
     /// Record a manual backup result.

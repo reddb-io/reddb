@@ -152,30 +152,50 @@ pub fn decode_append_only_segment_with_limit(
     }
     let (header_len, body_len) = (read_u32(bytes, 8)? as usize, read_u64(bytes, 12)? as usize);
     let (header_crc, body_crc) = (read_u32(bytes, 20)?, read_u32(bytes, 24)?);
-    let body_start = FIXED_HEADER_LEN.checked_add(header_len).ok_or_else(|| invalid_operation("append-only segment size overflow"))?;
-    let end = body_start.checked_add(body_len).ok_or_else(|| invalid_operation("append-only segment size overflow"))?;
+    let body_start = FIXED_HEADER_LEN
+        .checked_add(header_len)
+        .ok_or_else(|| invalid_operation("append-only segment size overflow"))?;
+    let end = body_start
+        .checked_add(body_len)
+        .ok_or_else(|| invalid_operation("append-only segment size overflow"))?;
     if bytes.len() != end {
-        return Err(invalid_operation("append-only segment frame length mismatch"));
+        return Err(invalid_operation(
+            "append-only segment frame length mismatch",
+        ));
     }
-    let (header_bytes, body) = (&bytes[FIXED_HEADER_LEN..body_start], &bytes[body_start..end]);
+    let (header_bytes, body) = (
+        &bytes[FIXED_HEADER_LEN..body_start],
+        &bytes[body_start..end],
+    );
     if crc32fast::hash(header_bytes) != header_crc {
-        return Err(invalid_operation("append-only segment header checksum mismatch"));
+        return Err(invalid_operation(
+            "append-only segment header checksum mismatch",
+        ));
     }
     if crc32fast::hash(body) != body_crc {
-        return Err(invalid_operation("append-only segment body checksum mismatch"));
+        return Err(invalid_operation(
+            "append-only segment body checksum mismatch",
+        ));
     }
     let header: SegmentHeader = serde_json::from_slice(header_bytes).map_err(invalid_operation)?;
     if header.uncompressed_len > max_uncompressed_bytes as u64 {
-        return Err(invalid_operation("append-only segment exceeds uncompressed read limit"));
+        return Err(invalid_operation(
+            "append-only segment exceeds uncompressed read limit",
+        ));
     }
     if header.version != APPEND_ONLY_SEGMENT_VERSION {
-        return Err(invalid_operation(format!("unsupported append-only segment version: {}", header.version)));
+        return Err(invalid_operation(format!(
+            "unsupported append-only segment version: {}",
+            header.version
+        )));
     }
     if header.chunk_size != APPEND_ONLY_SEGMENT_CHUNK_BYTES {
         return Err(invalid_operation("append-only segment chunk size mismatch"));
     }
     if header.chunk_checksums != chunk_checksums(body) {
-        return Err(invalid_operation("append-only segment chunk checksum mismatch"));
+        return Err(invalid_operation(
+            "append-only segment chunk checksum mismatch",
+        ));
     }
     let plain = match header.codec {
         AppendOnlySegmentCodec::Zstd => {
@@ -186,7 +206,9 @@ pub fn decode_append_only_segment_with_limit(
         AppendOnlySegmentCodec::None => body.to_vec(),
     };
     if plain.len() as u64 != header.uncompressed_len {
-        return Err(invalid_operation("append-only segment plain length mismatch"));
+        return Err(invalid_operation(
+            "append-only segment plain length mismatch",
+        ));
     }
     let row_json: Vec<RowJson> = serde_json::from_slice(&plain).map_err(invalid_operation)?;
     if row_json.len() as u64 != header.row_count {
@@ -194,10 +216,12 @@ pub fn decode_append_only_segment_with_limit(
     }
     let rows = row_json
         .into_iter()
-        .map(|row| Ok(AppendOnlySegmentRow {
-            primary_key: hex::decode(row.primary_key_hex).map_err(invalid_operation)?,
-            payload: hex::decode(row.payload_hex).map_err(invalid_operation)?,
-        }))
+        .map(|row| {
+            Ok(AppendOnlySegmentRow {
+                primary_key: hex::decode(row.primary_key_hex).map_err(invalid_operation)?,
+                payload: hex::decode(row.payload_hex).map_err(invalid_operation)?,
+            })
+        })
         .collect::<RdbFileResult<Vec<_>>>()?;
     Ok(AppendOnlySegment {
         version: header.version,

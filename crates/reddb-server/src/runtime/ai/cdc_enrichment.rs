@@ -321,10 +321,7 @@ impl CdcEnrichmentConsumer {
 /// Inserts always qualify; updates qualify when any declared field changed
 /// (or no damage vector is available, so we act conservatively). Consumer
 /// write-backs only touch derived/marker columns and never re-trigger loops.
-fn change_touches_fields(
-    event: &crate::replication::cdc::ChangeEvent,
-    fields: &[String],
-) -> bool {
+fn change_touches_fields(event: &crate::replication::cdc::ChangeEvent, fields: &[String]) -> bool {
     match event.operation {
         ChangeOperation::Insert => true,
         ChangeOperation::Update => match &event.changed_columns {

@@ -16,8 +16,14 @@ const TRANSACTIONS_DOC: &str = include_str!("../../../docs/legacy/query/transact
 
 #[derive(Debug, PartialEq)]
 enum ReservationAttempt {
-    Created { reservation_id: String, units_claimed: i64 },
-    Existing { reservation_id: String, units_claimed: i64 },
+    Created {
+        reservation_id: String,
+        units_claimed: i64,
+    },
+    Existing {
+        reservation_id: String,
+        units_claimed: i64,
+    },
 }
 
 fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {
@@ -67,22 +73,33 @@ fn existing_reservation(rt: &RedDBRuntime, key: &str) -> Option<(String, i64)> {
 }
 
 fn units_reserved_for(rt: &RedDBRuntime, key: &str) -> usize {
-    row_count(rt, &format!("SELECT unit_id FROM inventory_units WHERE reservation_key = '{key}'"))
+    row_count(
+        rt,
+        &format!("SELECT unit_id FROM inventory_units WHERE reservation_key = '{key}'"),
+    )
 }
 
 fn idempotency_count(rt: &RedDBRuntime, key: &str) -> usize {
     row_count(
         rt,
-        &format!("SELECT reservation_id FROM reservation_idempotency WHERE idempotency_key = '{key}'"),
+        &format!(
+            "SELECT reservation_id FROM reservation_idempotency WHERE idempotency_key = '{key}'"
+        ),
     )
 }
 
 fn available_unit_count(rt: &RedDBRuntime) -> usize {
-    row_count(rt, "SELECT unit_id FROM inventory_units WHERE status = 'available'")
+    row_count(
+        rt,
+        "SELECT unit_id FROM inventory_units WHERE status = 'available'",
+    )
 }
 
 fn queued_work_count(rt: &RedDBRuntime) -> usize {
-    exec(rt, "QUEUE PEEK reservation_work 10").result.records.len()
+    exec(rt, "QUEUE PEEK reservation_work 10")
+        .result
+        .records
+        .len()
 }
 
 fn stage_reservation_steps(rt: &RedDBRuntime, key: &str, requested: i64) -> String {
@@ -118,11 +135,17 @@ fn stage_reservation_steps(rt: &RedDBRuntime, key: &str, requested: i64) -> Stri
 
 fn reserve_units(rt: &RedDBRuntime, key: &str, requested: i64) -> ReservationAttempt {
     if let Some((reservation_id, units_claimed)) = existing_reservation(rt, key) {
-        return ReservationAttempt::Existing { reservation_id, units_claimed };
+        return ReservationAttempt::Existing {
+            reservation_id,
+            units_claimed,
+        };
     }
     let reservation_id = stage_reservation_steps(rt, key, requested);
     exec(rt, "COMMIT");
-    ReservationAttempt::Created { reservation_id, units_claimed: requested }
+    ReservationAttempt::Created {
+        reservation_id,
+        units_claimed: requested,
+    }
 }
 
 fn store_commit_batches(wal_path: &Path) -> Vec<Vec<Vec<u8>>> {
@@ -138,7 +161,9 @@ fn store_commit_batches(wal_path: &Path) -> Vec<Vec<Vec<u8>>> {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
 }
 
 fn commit_batch_span_containing(wal_path: &Path, needle: &str) -> (u64, u64) {
@@ -159,29 +184,37 @@ fn commit_batch_span_containing(wal_path: &Path, needle: &str) -> (u64, u64) {
 }
 
 fn batch_entity_payload_contains_text(actions: &[Vec<u8>], needle: &str) -> bool {
-    actions.iter().any(|bytes| match StoreWalAction::decode(bytes).expect("store WAL action decodes") {
-        StoreWalAction::UpsertEntityRecord { record, .. } => contains_bytes(&record, needle),
-        StoreWalAction::BulkUpsertEntityRecords { records, .. } => {
-            records.iter().any(|r| contains_bytes(r, needle))
+    actions.iter().any(|bytes| {
+        match StoreWalAction::decode(bytes).expect("store WAL action decodes") {
+            StoreWalAction::UpsertEntityRecord { record, .. } => contains_bytes(&record, needle),
+            StoreWalAction::BulkUpsertEntityRecords { records, .. } => {
+                records.iter().any(|r| contains_bytes(r, needle))
+            }
+            _ => false,
         }
-        _ => false,
     })
 }
 
 fn batch_mutates_collection(actions: &[Vec<u8>], expected: &str) -> bool {
-    actions.iter().any(|bytes| matches!(
-        StoreWalAction::decode(bytes).expect("store WAL action decodes"),
-        StoreWalAction::UpsertEntityRecord { collection, .. }
-            | StoreWalAction::DeleteEntityRecord { collection, .. }
-            | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
-            | StoreWalAction::RefreshCollection { collection, .. }
-            if collection == expected
-    ))
+    actions.iter().any(|bytes| {
+        matches!(
+            StoreWalAction::decode(bytes).expect("store WAL action decodes"),
+            StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::RefreshCollection { collection, .. }
+                if collection == expected
+        )
+    })
 }
 
 /// Drop the last byte of one WAL record (and any later records) to simulate a torn commit batch.
 fn tear_wal_record_at(path: &Path, record_start: u64, record_end: u64) {
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("open wal");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open wal");
     let len = file.metadata().expect("wal metadata").len();
     assert!(record_end <= len && record_end > reddb_file::WAL_FILE_HEADER_BYTES as u64);
     file.set_len(record_end - 1).expect("truncate wal");
@@ -191,15 +224,25 @@ fn tear_wal_record_at(path: &Path, record_start: u64, record_end: u64) {
     let mut saw_torn_record = false;
     for item in WalReader::open(path).expect("truncated wal opens").iter() {
         match item {
-            Ok((lsn, _)) => assert!(lsn < record_start, "the selected commit batch remained complete after truncation"),
+            Ok((lsn, _)) => assert!(
+                lsn < record_start,
+                "the selected commit batch remained complete after truncation"
+            ),
             Err(error) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "truncated commit batch must decode as an incomplete WAL tail: {error}");
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated commit batch must decode as an incomplete WAL tail: {error}"
+                );
                 saw_torn_record = true;
                 break;
             }
         }
     }
-    assert!(saw_torn_record, "truncated WAL must expose an incomplete tail");
+    assert!(
+        saw_torn_record,
+        "truncated WAL must expose an incomplete tail"
+    );
 }
 
 #[test]
@@ -216,15 +259,33 @@ fn reservation_recipe_claims_units_key_and_queue_work_in_one_transaction() {
     set_current_connection_id(145601);
     assert_eq!(
         reserve_units(&rt, "reserve-1", 2),
-        ReservationAttempt::Created { reservation_id: "resv-reserve-1".into(), units_claimed: 2 }
+        ReservationAttempt::Created {
+            reservation_id: "resv-reserve-1".into(),
+            units_claimed: 2
+        }
     );
     assert_eq!(
         reserve_units(&rt, "reserve-1", 2),
-        ReservationAttempt::Existing { reservation_id: "resv-reserve-1".into(), units_claimed: 2 }
+        ReservationAttempt::Existing {
+            reservation_id: "resv-reserve-1".into(),
+            units_claimed: 2
+        }
     );
-    assert_eq!(units_reserved_for(&rt, "reserve-1"), 2, "retry must not claim duplicate resource units");
-    assert_eq!(idempotency_count(&rt, "reserve-1"), 1, "retry must not create a duplicate idempotency outcome");
-    assert_eq!(queued_work_count(&rt), 1, "retry must not enqueue duplicate downstream work");
+    assert_eq!(
+        units_reserved_for(&rt, "reserve-1"),
+        2,
+        "retry must not claim duplicate resource units"
+    );
+    assert_eq!(
+        idempotency_count(&rt, "reserve-1"),
+        1,
+        "retry must not create a duplicate idempotency outcome"
+    );
+    assert_eq!(
+        queued_work_count(&rt),
+        1,
+        "retry must not enqueue duplicate downstream work"
+    );
     clear_current_connection_id();
 }
 
@@ -235,9 +296,21 @@ fn reservation_rollback_discards_claim_key_and_queue_work() {
     set_current_connection_id(145602);
     stage_reservation_steps(&rt, "rollback-key", 1);
     exec(&rt, "ROLLBACK");
-    assert_eq!(units_reserved_for(&rt, "rollback-key"), 0, "rollback must remove claimed resource state");
-    assert_eq!(idempotency_count(&rt, "rollback-key"), 0, "rollback must remove the idempotency outcome");
-    assert_eq!(queued_work_count(&rt), 0, "rollback must remove queued downstream work");
+    assert_eq!(
+        units_reserved_for(&rt, "rollback-key"),
+        0,
+        "rollback must remove claimed resource state"
+    );
+    assert_eq!(
+        idempotency_count(&rt, "rollback-key"),
+        0,
+        "rollback must remove the idempotency outcome"
+    );
+    assert_eq!(
+        queued_work_count(&rt),
+        0,
+        "rollback must remove queued downstream work"
+    );
     clear_current_connection_id();
 }
 
@@ -252,17 +325,30 @@ fn reservation_commit_has_no_wal_prefix_with_claim_without_key_or_work() {
     set_current_connection_id(145603);
     assert_eq!(
         reserve_units(&rt, "reserve-wal", 1),
-        ReservationAttempt::Created { reservation_id: "resv-reserve-wal".into(), units_claimed: 1 }
+        ReservationAttempt::Created {
+            reservation_id: "resv-reserve-wal".into(),
+            units_claimed: 1
+        }
     );
     clear_current_connection_id();
 
     let batches = store_commit_batches(&wal_path);
     let batch = batches[before_batches..]
         .iter()
-        .find(|a| batch_entity_payload_contains_text(a, "reserve-wal") && batch_mutates_collection(a, "inventory_units"))
+        .find(|a| {
+            batch_entity_payload_contains_text(a, "reserve-wal")
+                && batch_mutates_collection(a, "inventory_units")
+        })
         .expect("the reservation transaction must create a durable commit batch");
-    for col in ["inventory_units", "reservation_idempotency", "reservation_work"] {
-        assert!(batch_mutates_collection(batch, col), "commit batch must include {col}");
+    for col in [
+        "inventory_units",
+        "reservation_idempotency",
+        "reservation_work",
+    ] {
+        assert!(
+            batch_mutates_collection(batch, col),
+            "commit batch must include {col}"
+        );
     }
 }
 
@@ -275,7 +361,10 @@ fn reservation_commit_recovers_all_three_effects_after_reopen() {
         set_current_connection_id(145606);
         assert_eq!(
             reserve_units(&rt, "reserve-durable", 2),
-            ReservationAttempt::Created { reservation_id: "resv-reserve-durable".into(), units_claimed: 2 }
+            ReservationAttempt::Created {
+                reservation_id: "resv-reserve-durable".into(),
+                units_claimed: 2
+            }
         );
         clear_current_connection_id();
     }
@@ -283,7 +372,10 @@ fn reservation_commit_recovers_all_three_effects_after_reopen() {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145607);
         assert_eq!(units_reserved_for(&rt, "reserve-durable"), 2);
-        assert_eq!(existing_reservation(&rt, "reserve-durable"), Some(("resv-reserve-durable".into(), 2)));
+        assert_eq!(
+            existing_reservation(&rt, "reserve-durable"),
+            Some(("resv-reserve-durable".into(), 2))
+        );
         assert_eq!(queued_work_count(&rt), 1);
         clear_current_connection_id();
     }
@@ -305,7 +397,10 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
         set_current_connection_id(145608);
         assert_eq!(
             reserve_units(&rt, "reserve-crash", 2),
-            ReservationAttempt::Created { reservation_id: "resv-reserve-crash".into(), units_claimed: 2 }
+            ReservationAttempt::Created {
+                reservation_id: "resv-reserve-crash".into(),
+                units_claimed: 2
+            }
         );
         clear_current_connection_id();
     }

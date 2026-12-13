@@ -8,9 +8,8 @@ use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
 
 use crate::support::{
-    checkpoint_and_reopen, exec, http_request_json as http_request,
-    in_memory_runtime as runtime, spawn_persistent_http_server, text_ref as text_field,
-    PersistentDbPath,
+    checkpoint_and_reopen, exec, http_request_json as http_request, in_memory_runtime as runtime,
+    spawn_persistent_http_server, text_ref as text_field, PersistentDbPath,
 };
 
 fn number_field(row: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 {
@@ -28,8 +27,16 @@ fn json_field(row: &reddb::storage::query::UnifiedRecord, field: &str) -> JsonVa
     }
 }
 
-fn patch_op(op: PatchEntityOperationType, path: &[&str], value: Option<RedJsonValue>) -> PatchEntityOperation {
-    PatchEntityOperation { op, path: path.iter().map(|s| (*s).into()).collect(), value }
+fn patch_op(
+    op: PatchEntityOperationType,
+    path: &[&str],
+    value: Option<RedJsonValue>,
+) -> PatchEntityOperation {
+    PatchEntityOperation {
+        op,
+        path: path.iter().map(|s| (*s).into()).collect(),
+        value,
+    }
 }
 
 #[test]
@@ -38,7 +45,10 @@ fn create_document_insert_returning_select_and_reopen() {
     let rt = path.open_runtime();
 
     exec(&rt, "CREATE DOCUMENT events");
-    let catalog = exec(&rt, "SELECT name, model FROM red.collections WHERE name = 'events'");
+    let catalog = exec(
+        &rt,
+        "SELECT name, model FROM red.collections WHERE name = 'events'",
+    );
     assert_eq!(catalog.result.records.len(), 1);
     assert_eq!(text_field(&catalog.result.records[0], "model"), "document");
 
@@ -46,16 +56,28 @@ fn create_document_insert_returning_select_and_reopen() {
         &rt,
         r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","success":true,"attempts":2,"details":{"ip":"10.0.0.5","agent":"cli"},"roles":["admin","ops"]}) RETURNING *"#,
     );
-    assert_eq!((inserted.affected_rows, inserted.result.records.len()), (1, 1));
+    assert_eq!(
+        (inserted.affected_rows, inserted.result.records.len()),
+        (1, 1)
+    );
     assert!(inserted.result.records[0].get("rid").is_some());
-    assert_eq!(text_field(&inserted.result.records[0], "event_type"), "login");
+    assert_eq!(
+        text_field(&inserted.result.records[0], "event_type"),
+        "login"
+    );
     assert_eq!(number_field(&inserted.result.records[0], "attempts"), 2.0);
 
     let sel_sql = "SELECT event_type, attempts, body FROM events WHERE event_type = 'login'";
     let selected = exec(&rt, sel_sql);
     assert_eq!(selected.result.records.len(), 1);
-    assert_eq!(text_field(&selected.result.records[0], "event_type"), "login");
-    assert!(matches!(selected.result.records[0].get("body"), Some(Value::Json(_))));
+    assert_eq!(
+        text_field(&selected.result.records[0], "event_type"),
+        "login"
+    );
+    assert!(matches!(
+        selected.result.records[0].get("body"),
+        Some(Value::Json(_))
+    ));
 
     let reopened = checkpoint_and_reopen(&path, rt);
     let after = exec(&reopened, sel_sql);
@@ -75,7 +97,12 @@ fn http_document_insert_get_scan_and_delete() {
             "roles": ["reader", "ops"]
         }
     });
-    let (st, created) = http_request(&addr, "POST", "/collections/events/documents", Some(payload));
+    let (st, created) = http_request(
+        &addr,
+        "POST",
+        "/collections/events/documents",
+        Some(payload),
+    );
     assert_eq!(st, 200, "{created}");
     assert_eq!(created["ok"].as_bool(), Some(true));
     let id = created["id"].as_u64().expect("id");
@@ -84,12 +111,23 @@ fn http_document_insert_get_scan_and_delete() {
     let (st, fetched) = http_request(&addr, "GET", &entity_path, None);
     assert_eq!(st, 200, "{fetched}");
     assert_eq!(fetched["data"]["named"]["event_type"], json!("logout"));
-    assert_eq!(fetched["data"]["named"]["body"]["details"]["ip"], json!("10.0.0.6"));
+    assert_eq!(
+        fetched["data"]["named"]["body"]["details"]["ip"],
+        json!("10.0.0.6")
+    );
 
-    let (st, scanned) = http_request(&addr, "GET", "/collections/events/scan?offset=0&limit=10", None);
+    let (st, scanned) = http_request(
+        &addr,
+        "GET",
+        "/collections/events/scan?offset=0&limit=10",
+        None,
+    );
     assert_eq!(st, 200, "{scanned}");
     assert_eq!(scanned["total"].as_u64(), Some(1));
-    assert_eq!(scanned["items"][0]["data"]["named"]["body"]["roles"][1], json!("ops"));
+    assert_eq!(
+        scanned["items"][0]["data"]["named"]["body"]["roles"][1],
+        json!("ops")
+    );
 
     let patch = json!({
         "operations": [
@@ -103,13 +141,19 @@ fn http_document_insert_get_scan_and_delete() {
     assert_eq!(st, 200, "{patched}");
     let pbody = &patched["entity"]["data"]["named"]["body"];
     assert_eq!(pbody["details"]["reviewed"], json!(true));
-    assert_eq!(pbody["preferences"]["notifications"]["email"], json!("weekly"));
+    assert_eq!(
+        pbody["preferences"]["notifications"]["email"],
+        json!("weekly")
+    );
     assert!(pbody["details"].get("agent").is_none());
 
-    let array_patch = json!({ "operations": [{ "op": "set", "path": "/body/roles/0", "value": "owner" }] });
+    let array_patch =
+        json!({ "operations": [{ "op": "set", "path": "/body/roles/0", "value": "owner" }] });
     let (st, array_err) = http_request(&addr, "PATCH", &entity_path, Some(array_patch));
     assert_eq!(st, 400, "{array_err}");
-    assert!(array_err["error"].as_str().is_some_and(|m| m.contains("array positional document patch paths")));
+    assert!(array_err["error"]
+        .as_str()
+        .is_some_and(|m| m.contains("array positional document patch paths")));
 
     let merge_patch = json!({
         "event_type": "patched",
@@ -159,14 +203,32 @@ fn rql_document_update_body_replaces_full_body_by_id() {
     );
     assert_eq!(replaced.affected_rows, 1);
 
-    let selected = exec(&rt, &format!("SELECT body, event_type FROM issue1366_rql_replace WHERE id = {}", created.id.raw()));
+    let selected = exec(
+        &rt,
+        &format!(
+            "SELECT body, event_type FROM issue1366_rql_replace WHERE id = {}",
+            created.id.raw()
+        ),
+    );
     assert_eq!(selected.result.records.len(), 1);
-    assert_eq!(text_field(&selected.result.records[0], "event_type"), "replaced");
+    assert_eq!(
+        text_field(&selected.result.records[0], "event_type"),
+        "replaced"
+    );
     let body = json_field(&selected.result.records[0], "body");
     assert_eq!(body["event_type"], json!("replaced"));
     assert_eq!(body["details"]["ip"], json!("127.0.0.1"));
     assert!(body.get("roles").is_none());
-    assert_eq!(exec(&rt, "SELECT event_type FROM issue1366_rql_replace WHERE success = true").result.records.len(), 0);
+    assert_eq!(
+        exec(
+            &rt,
+            "SELECT event_type FROM issue1366_rql_replace WHERE success = true"
+        )
+        .result
+        .records
+        .len(),
+        0
+    );
 }
 
 #[test]
@@ -175,24 +237,43 @@ fn http_put_document_replaces_full_body_by_id() {
     let payload = json!({
         "body": { "event_type": "login", "success": true, "roles": ["admin", "ops"], "details": { "ip": "10.0.0.5", "agent": "cli" } }
     });
-    let (st, created) = http_request(&addr, "POST", "/collections/issue1366_http_replace/documents", Some(payload));
+    let (st, created) = http_request(
+        &addr,
+        "POST",
+        "/collections/issue1366_http_replace/documents",
+        Some(payload),
+    );
     assert_eq!(st, 200, "{created}");
     let id = created["id"].as_u64().expect("id");
     let entity_path = format!("/collections/issue1366_http_replace/entities/{id}");
 
-    let replacement = json!({ "body": { "event_type": "replaced", "details": { "ip": "127.0.0.1" } } });
+    let replacement =
+        json!({ "body": { "event_type": "replaced", "details": { "ip": "127.0.0.1" } } });
     let (st, replaced) = http_request(&addr, "PUT", &entity_path, Some(replacement));
     assert_eq!(st, 200, "{replaced}");
-    assert_eq!(replaced["entity"]["data"]["named"]["body"]["event_type"], json!("replaced"));
-    assert!(replaced["entity"]["data"]["named"]["body"].get("roles").is_none());
+    assert_eq!(
+        replaced["entity"]["data"]["named"]["body"]["event_type"],
+        json!("replaced")
+    );
+    assert!(replaced["entity"]["data"]["named"]["body"]
+        .get("roles")
+        .is_none());
     assert!(replaced["entity"]["data"]["named"].get("roles").is_none());
 
     let (st, fetched) = http_request(&addr, "GET", &entity_path, None);
     assert_eq!(st, 200, "{fetched}");
-    assert_eq!(fetched["data"]["named"]["body"]["details"]["ip"], json!("127.0.0.1"));
+    assert_eq!(
+        fetched["data"]["named"]["body"]["details"]["ip"],
+        json!("127.0.0.1")
+    );
     assert!(fetched["data"]["named"]["body"].get("success").is_none());
 
-    let (st, scanned) = http_request(&addr, "GET", "/collections/issue1366_http_replace/scan?offset=0&limit=10", None);
+    let (st, scanned) = http_request(
+        &addr,
+        "GET",
+        "/collections/issue1366_http_replace/scan?offset=0&limit=10",
+        None,
+    );
     assert_eq!(st, 200, "{scanned}");
     assert_eq!(scanned["total"].as_u64(), Some(1));
 }
@@ -222,32 +303,62 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
             id: created.id,
             payload: RedJsonValue::Object(Default::default()),
             operations: vec![
-                patch_op(PatchEntityOperationType::Set, &["body", "contact", "verified"], Some(RedJsonValue::Bool(true))),
-                patch_op(PatchEntityOperationType::Set, &["body", "preferences", "notifications", "email"], Some(RedJsonValue::String("weekly".into()))),
-                patch_op(PatchEntityOperationType::Unset, &["body", "contact", "phone"], None),
-                patch_op(PatchEntityOperationType::Unset, &["body", "contact", "missing"], None),
+                patch_op(
+                    PatchEntityOperationType::Set,
+                    &["body", "contact", "verified"],
+                    Some(RedJsonValue::Bool(true)),
+                ),
+                patch_op(
+                    PatchEntityOperationType::Set,
+                    &["body", "preferences", "notifications", "email"],
+                    Some(RedJsonValue::String("weekly".into())),
+                ),
+                patch_op(
+                    PatchEntityOperationType::Unset,
+                    &["body", "contact", "phone"],
+                    None,
+                ),
+                patch_op(
+                    PatchEntityOperationType::Unset,
+                    &["body", "contact", "missing"],
+                    None,
+                ),
             ],
         })
         .expect("patch document body");
     let patched_body = patched
         .entity
         .as_ref()
-        .and_then(|e| match &e.data { reddb::storage::EntityData::Row(r) => r.named.as_ref(), _ => None })
+        .and_then(|e| match &e.data {
+            reddb::storage::EntityData::Row(r) => r.named.as_ref(),
+            _ => None,
+        })
         .and_then(|n| n.get("body"))
-        .and_then(|v| match v { Value::Json(b) => serde_json::from_slice::<JsonValue>(b).ok(), _ => None })
+        .and_then(|v| match v {
+            Value::Json(b) => serde_json::from_slice::<JsonValue>(b).ok(),
+            _ => None,
+        })
         .expect("patched body");
     assert_eq!(patched_body["contact"]["verified"], json!(true));
-    assert_eq!(patched_body["preferences"]["notifications"]["email"], json!("weekly"));
+    assert_eq!(
+        patched_body["preferences"]["notifications"]["email"],
+        json!("weekly")
+    );
     assert!(patched_body["contact"].get("phone").is_none());
 
     let reopened = checkpoint_and_reopen(&path, rt);
     let after = reopened
-        .execute(ExecuteQueryInput { query: "SELECT name, body FROM profiles WHERE name = 'Ada'".into() })
+        .execute(ExecuteQueryInput {
+            query: "SELECT name, body FROM profiles WHERE name = 'Ada'".into(),
+        })
         .expect("select patched");
     assert_eq!(after.result.records.len(), 1);
     let body = json_field(&after.result.records[0], "body");
     assert_eq!(body["contact"]["verified"], json!(true));
-    assert_eq!(body["preferences"]["notifications"]["email"], json!("weekly"));
+    assert_eq!(
+        body["preferences"]["notifications"]["email"],
+        json!("weekly")
+    );
     assert!(body["contact"].get("phone").is_none());
 }
 
@@ -256,26 +367,71 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
     let path = PersistentDbPath::new("document_crud_conformance");
     let rt = path.open_runtime();
     exec(&rt, "CREATE DOCUMENT conformance_docs");
-    exec(&rt, r#"INSERT INTO conformance_docs DOCUMENT VALUES ({"name":"alpha","score":10,"keep":"sibling","status":"draft"})"#);
+    exec(
+        &rt,
+        r#"INSERT INTO conformance_docs DOCUMENT VALUES ({"name":"alpha","score":10,"keep":"sibling","status":"draft"})"#,
+    );
 
-    let initial = exec(&rt, "SELECT name, score, keep, status FROM conformance_docs WHERE name = 'alpha'");
+    let initial = exec(
+        &rt,
+        "SELECT name, score, keep, status FROM conformance_docs WHERE name = 'alpha'",
+    );
     assert_eq!(initial.result.records.len(), 1);
     let r = &initial.result.records[0];
-    assert_eq!((text_field(r, "name"), number_field(r, "score"), text_field(r, "keep"), text_field(r, "status")), ("alpha", 10.0, "sibling", "draft"));
+    assert_eq!(
+        (
+            text_field(r, "name"),
+            number_field(r, "score"),
+            text_field(r, "keep"),
+            text_field(r, "status")
+        ),
+        ("alpha", 10.0, "sibling", "draft")
+    );
 
-    exec(&rt, "UPDATE conformance_docs SET score += 5 WHERE name = 'alpha'");
-    let pbody = json_field(&exec(&rt, "SELECT body FROM conformance_docs WHERE name = 'alpha'").result.records[0], "body");
-    assert_eq!((&pbody["score"], &pbody["keep"], &pbody["status"]), (&json!(15), &json!("sibling"), &json!("draft")));
+    exec(
+        &rt,
+        "UPDATE conformance_docs SET score += 5 WHERE name = 'alpha'",
+    );
+    let pbody = json_field(
+        &exec(
+            &rt,
+            "SELECT body FROM conformance_docs WHERE name = 'alpha'",
+        )
+        .result
+        .records[0],
+        "body",
+    );
+    assert_eq!(
+        (&pbody["score"], &pbody["keep"], &pbody["status"]),
+        (&json!(15), &json!("sibling"), &json!("draft"))
+    );
 
     exec(&rt, "UPDATE conformance_docs SET name = 'beta', score = 99, keep = 'replacement', status = 'done' WHERE name = 'alpha'");
     let reopened = checkpoint_and_reopen(&path, rt);
-    let after = exec(&reopened, "SELECT name, score, keep, status FROM conformance_docs WHERE name = 'beta'");
+    let after = exec(
+        &reopened,
+        "SELECT name, score, keep, status FROM conformance_docs WHERE name = 'beta'",
+    );
     assert_eq!(after.result.records.len(), 1);
     let r = &after.result.records[0];
-    assert_eq!((text_field(r, "name"), number_field(r, "score"), text_field(r, "keep"), text_field(r, "status")), ("beta", 99.0, "replacement", "done"));
+    assert_eq!(
+        (
+            text_field(r, "name"),
+            number_field(r, "score"),
+            text_field(r, "keep"),
+            text_field(r, "status")
+        ),
+        ("beta", 99.0, "replacement", "done")
+    );
 
-    exec(&reopened, "DELETE FROM conformance_docs WHERE name = 'beta'");
+    exec(
+        &reopened,
+        "DELETE FROM conformance_docs WHERE name = 'beta'",
+    );
     let reopened = checkpoint_and_reopen(&path, reopened);
-    let rem = exec(&reopened, "SELECT COUNT(*) AS remaining FROM conformance_docs WHERE name = 'beta'");
+    let rem = exec(
+        &reopened,
+        "SELECT COUNT(*) AS remaining FROM conformance_docs WHERE name = 'beta'",
+    );
     assert_eq!(number_field(&rem.result.records[0], "remaining"), 0.0);
 }

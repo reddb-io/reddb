@@ -259,20 +259,35 @@ mod tests {
             let store = Arc::new(AuthStore::new(AuthConfig::default()));
             store.create_user("seeder", "p", Role::Admin).unwrap();
             let seeder = UserId::platform("seeder");
-            let fx = Self { store, seeder, reg: ConfigRegistry::new() };
-            fx.attach(&fx.seeder, policy("p-reg-allow", "allow", "red.registry:*", "registry:*"));
+            let fx = Self {
+                store,
+                seeder,
+                reg: ConfigRegistry::new(),
+            };
+            fx.attach(
+                &fx.seeder,
+                policy("p-reg-allow", "allow", "red.registry:*", "registry:*"),
+            );
             fx
         }
 
         fn attach(&self, uid: &UserId, p: Policy) {
             let id = p.id.clone();
             self.store.put_policy(p).unwrap();
-            self.store.attach_policy(PrincipalRef::User(uid.clone()), &id).unwrap();
+            self.store
+                .attach_policy(PrincipalRef::User(uid.clone()), &id)
+                .unwrap();
         }
 
         fn register(&self, draft: ConfigRegistryDraft) -> ConfigRegistryEntry {
             self.reg
-                .register(&self.store, &self.seeder, &platform_ctx(true, 1_700_000_000_000), draft, 1_000)
+                .register(
+                    &self.store,
+                    &self.seeder,
+                    &platform_ctx(true, 1_700_000_000_000),
+                    draft,
+                    1_000,
+                )
                 .unwrap()
         }
 
@@ -312,7 +327,10 @@ mod tests {
     #[test]
     fn registry_entry_can_mark_a_config_key_as_managed() {
         let fx = Fixture::new();
-        assert!(fx.register(key_draft("red.config.audit.enabled", true)).managed);
+        assert!(
+            fx.register(key_draft("red.config.audit.enabled", true))
+                .managed
+        );
         assert!(!fx.register(key_draft("app.feature_flag", false)).managed);
     }
 
@@ -327,7 +345,9 @@ mod tests {
             let alice = UserId::platform("alice");
             fx.register(namespace_draft(registry_id, true));
             let ctx = platform_ctx(false, 1_700_000_000_001);
-            let decision = fx.gate().check_red_config_write(&fx.store, &alice, &ctx, content_key);
+            let decision = fx
+                .gate()
+                .check_red_config_write(&fx.store, &alice, &ctx, content_key);
             assert!(
                 matches!(decision, ManagedConfigDecision::Deny { ref entry_id, .. } if entry_id == registry_id),
                 "canonical key {content_key} bypassed managed registry {registry_id}: {decision:?}"
@@ -342,43 +362,112 @@ mod tests {
         let alice = UserId::platform("alice");
         fx.attach(&alice, policy("p-allow-cfg", "allow", "config:*", "*"));
         fx.register(key_draft("red.config.audit.enabled", true));
-        let decision = fx.gate().check_write(&fx.store, &alice, &platform_ctx(true, 1_700_000_000_001), "red.config.audit.enabled");
-        assert!(matches!(decision, ManagedConfigDecision::Allow { .. }), "got {decision:?}");
+        let decision = fx.gate().check_write(
+            &fx.store,
+            &alice,
+            &platform_ctx(true, 1_700_000_000_001),
+            "red.config.audit.enabled",
+        );
+        assert!(
+            matches!(decision, ManagedConfigDecision::Allow { .. }),
+            "got {decision:?}"
+        );
     }
 
     #[test]
     fn caller_with_matching_policy_is_allowed() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Admin, None).expect("create user");
+        fx.store
+            .create_admin_user("ops", "p", Role::Admin, None)
+            .expect("create user");
         let ops = UserId::platform("ops");
-        fx.attach(&ops, policy("p-cfg-write", "allow", "config:write", "config:red.config.audit.*"));
+        fx.attach(
+            &ops,
+            policy(
+                "p-cfg-write",
+                "allow",
+                "config:write",
+                "config:red.config.audit.*",
+            ),
+        );
         fx.register(key_draft("red.config.audit.enabled", true));
-        let decision = fx.gate().check_write(&fx.store, &ops, &platform_ctx(true, 1_700_000_000_002), "red.config.audit.enabled");
-        assert!(matches!(decision, ManagedConfigDecision::Allow { .. }), "got {decision:?}");
+        let decision = fx.gate().check_write(
+            &fx.store,
+            &ops,
+            &platform_ctx(true, 1_700_000_000_002),
+            "red.config.audit.enabled",
+        );
+        assert!(
+            matches!(decision, ManagedConfigDecision::Allow { .. }),
+            "got {decision:?}"
+        );
         assert!(decision.permitted());
     }
 
     #[test]
     fn caller_without_matching_policy_is_policy_denied() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Write, None).unwrap();
+        fx.store
+            .create_admin_user("ops", "p", Role::Write, None)
+            .unwrap();
         let ops = UserId::platform("ops");
-        fx.attach(&ops, policy("p-unrelated", "allow", "select", "table:public.x"));
+        fx.attach(
+            &ops,
+            policy("p-unrelated", "allow", "select", "table:public.x"),
+        );
         fx.register(key_draft("red.config.audit.enabled", true));
-        let decision = fx.gate().check_write(&fx.store, &ops, &platform_ctx(false, 1_700_000_000_003), "red.config.audit.enabled");
-        assert!(matches!(decision, ManagedConfigDecision::Deny { reason: DenyReason::PolicyDenied, .. }), "got {decision:?}");
+        let decision = fx.gate().check_write(
+            &fx.store,
+            &ops,
+            &platform_ctx(false, 1_700_000_000_003),
+            "red.config.audit.enabled",
+        );
+        assert!(
+            matches!(
+                decision,
+                ManagedConfigDecision::Deny {
+                    reason: DenyReason::PolicyDenied,
+                    ..
+                }
+            ),
+            "got {decision:?}"
+        );
     }
 
     #[test]
     fn explicit_deny_overrides_allow() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Admin, None).unwrap();
+        fx.store
+            .create_admin_user("ops", "p", Role::Admin, None)
+            .unwrap();
         let ops = UserId::platform("ops");
         fx.attach(&ops, policy("p-allow", "allow", "config:*", "*"));
-        fx.attach(&ops, policy("p-deny", "deny", "config:write", "config:red.config.audit.*"));
+        fx.attach(
+            &ops,
+            policy(
+                "p-deny",
+                "deny",
+                "config:write",
+                "config:red.config.audit.*",
+            ),
+        );
         fx.register(key_draft("red.config.audit.enabled", true));
-        let decision = fx.gate().check_write(&fx.store, &ops, &platform_ctx(true, 1_700_000_000_004), "red.config.audit.enabled");
-        assert!(matches!(decision, ManagedConfigDecision::Deny { reason: DenyReason::PolicyDenied, .. }), "got {decision:?}");
+        let decision = fx.gate().check_write(
+            &fx.store,
+            &ops,
+            &platform_ctx(true, 1_700_000_000_004),
+            "red.config.audit.enabled",
+        );
+        assert!(
+            matches!(
+                decision,
+                ManagedConfigDecision::Deny {
+                    reason: DenyReason::PolicyDenied,
+                    ..
+                }
+            ),
+            "got {decision:?}"
+        );
     }
 
     #[test]
@@ -389,15 +478,30 @@ mod tests {
         let mut draft = key_draft("red.config.backup.retention_days", true);
         draft.evidence_requirement = EvidenceRequirement::Full;
         fx.register(draft);
-        let decision = fx.gate().check_write(&fx.store, &alice, &platform_ctx(true, 1_700_000_000_005), "red.config.backup.retention_days");
+        let decision = fx.gate().check_write(
+            &fx.store,
+            &alice,
+            &platform_ctx(true, 1_700_000_000_005),
+            "red.config.backup.retention_days",
+        );
         match decision {
-            ManagedConfigDecision::Deny { entry_id, entry_version, matched_action, matched_resource, reason, .. } => {
+            ManagedConfigDecision::Deny {
+                entry_id,
+                entry_version,
+                matched_action,
+                matched_resource,
+                reason,
+                ..
+            } => {
                 assert_eq!(entry_id, "red.config.backup.retention_days");
                 assert_eq!(entry_version, 1);
                 assert_eq!(matched_action, "config:write");
                 assert_eq!(matched_resource, "config:red.config.backup.retention_days");
                 let rendered = reason.to_string();
-                assert!(rendered.contains("policy permission"), "reason should be Control-Event-renderable: {rendered}");
+                assert!(
+                    rendered.contains("policy permission"),
+                    "reason should be Control-Event-renderable: {rendered}"
+                );
             }
             other => panic!("expected Deny, got {other:?}"),
         }
@@ -406,7 +510,12 @@ mod tests {
     #[test]
     fn non_managed_application_config_passes_through() {
         let fx = Fixture::new();
-        let d = fx.gate().check_write(&fx.store, &UserId::platform("alice"), &EvalContext::default(), "app.feature_flag");
+        let d = fx.gate().check_write(
+            &fx.store,
+            &UserId::platform("alice"),
+            &EvalContext::default(),
+            "app.feature_flag",
+        );
         assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }) && d.permitted());
     }
 
@@ -414,7 +523,12 @@ mod tests {
     fn unmanaged_registry_entry_also_passes_through() {
         let fx = Fixture::new();
         fx.register(key_draft("app.feature_flag", false));
-        let d = fx.gate().check_write(&fx.store, &UserId::platform("alice"), &EvalContext::default(), "app.feature_flag");
+        let d = fx.gate().check_write(
+            &fx.store,
+            &UserId::platform("alice"),
+            &EvalContext::default(),
+            "app.feature_flag",
+        );
         assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
 
@@ -423,18 +537,33 @@ mod tests {
         let fx = Fixture::new();
         fx.register(namespace_draft("red.config.audit", true));
         let alice = UserId::platform("alice");
-        let ctx = EvalContext { principal_is_platform_scoped: true, ..EvalContext::default() };
-        for key in ["red.config.audit.enabled", "red.config.audit.sink.kafka.brokers"] {
+        let ctx = EvalContext {
+            principal_is_platform_scoped: true,
+            ..EvalContext::default()
+        };
+        for key in [
+            "red.config.audit.enabled",
+            "red.config.audit.sink.kafka.brokers",
+        ] {
             match fx.gate().check_write(&fx.store, &alice, &ctx, key) {
-                ManagedConfigDecision::Deny { entry_id, matched_resource, .. } => {
+                ManagedConfigDecision::Deny {
+                    entry_id,
+                    matched_resource,
+                    ..
+                } => {
                     assert_eq!(entry_id, "red.config.audit");
                     assert_eq!(matched_resource, "config:red.config.audit.*");
                 }
                 other => panic!("expected Deny for {key}, got {other:?}"),
             }
         }
-        let d = fx.gate().check_write(&fx.store, &alice, &ctx, "red.config.storage.tier");
-        assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }), "got {d:?}");
+        let d = fx
+            .gate()
+            .check_write(&fx.store, &alice, &ctx, "red.config.storage.tier");
+        assert!(
+            matches!(d, ManagedConfigDecision::PassThrough { .. }),
+            "got {d:?}"
+        );
     }
 
     #[test]
@@ -443,11 +572,21 @@ mod tests {
         fx.register(namespace_draft("red.config.audit", false));
         fx.register(key_draft("red.config.audit.enabled", true));
         let alice = UserId::platform("alice");
-        let ctx = EvalContext { principal_is_platform_scoped: true, ..EvalContext::default() };
-        let d = fx.gate().check_write(&fx.store, &alice, &ctx, "red.config.audit.enabled");
+        let ctx = EvalContext {
+            principal_is_platform_scoped: true,
+            ..EvalContext::default()
+        };
+        let d = fx
+            .gate()
+            .check_write(&fx.store, &alice, &ctx, "red.config.audit.enabled");
         assert!(matches!(d, ManagedConfigDecision::Deny { .. }), "got {d:?}");
-        let d = fx.gate().check_write(&fx.store, &alice, &ctx, "red.config.audit.sink");
-        assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }), "got {d:?}");
+        let d = fx
+            .gate()
+            .check_write(&fx.store, &alice, &ctx, "red.config.audit.sink");
+        assert!(
+            matches!(d, ManagedConfigDecision::PassThrough { .. }),
+            "got {d:?}"
+        );
     }
 
     #[test]
@@ -456,14 +595,31 @@ mod tests {
         let mut d = key_draft("red.config.audit.enabled", true);
         d.resource_type = "vault_path".into();
         fx.register(d);
-        let dec = fx.gate().check_write(&fx.store, &UserId::platform("alice"), &EvalContext::default(), "red.config.audit.enabled");
-        assert!(matches!(dec, ManagedConfigDecision::PassThrough { .. }), "got {dec:?}");
+        let dec = fx.gate().check_write(
+            &fx.store,
+            &UserId::platform("alice"),
+            &EvalContext::default(),
+            "red.config.audit.enabled",
+        );
+        assert!(
+            matches!(dec, ManagedConfigDecision::PassThrough { .. }),
+            "got {dec:?}"
+        );
     }
 
     #[test]
     fn split_required_resource_handles_bare_string() {
-        assert_eq!(split_required_resource("config:red.config.audit.enabled"), ("config", "red.config.audit.enabled"));
-        assert_eq!(split_required_resource("red.config.audit.enabled"), ("config", "red.config.audit.enabled"));
-        assert_eq!(split_required_resource(":only-name"), ("config", ":only-name"));
+        assert_eq!(
+            split_required_resource("config:red.config.audit.enabled"),
+            ("config", "red.config.audit.enabled")
+        );
+        assert_eq!(
+            split_required_resource("red.config.audit.enabled"),
+            ("config", "red.config.audit.enabled")
+        );
+        assert_eq!(
+            split_required_resource(":only-name"),
+            ("config", ":only-name")
+        );
     }
 }

@@ -17,25 +17,45 @@ fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
     )
     .expect("create");
     portable
-        .append_wal_payloads(&[b"first transaction".to_vec(), b"second transaction".to_vec()])
+        .append_wal_payloads(&[
+            b"first transaction".to_vec(),
+            b"second transaction".to_vec(),
+        ])
         .expect("append");
     drop(portable);
 
     let native = EmbeddedRdbArtifact::open(&path).expect("native open");
-    assert_eq!(EmbeddedRdbArtifact::read_snapshot(&native).expect("snapshot"), Some(b"RDSTfirst".to_vec()));
+    assert_eq!(
+        EmbeddedRdbArtifact::read_snapshot(&native).expect("snapshot"),
+        Some(b"RDSTfirst".to_vec())
+    );
     assert_eq!(
         EmbeddedRdbArtifact::read_wal_payloads(&native).expect("WAL"),
-        vec![b"first transaction".to_vec(), b"second transaction".to_vec()]
+        vec![
+            b"first transaction".to_vec(),
+            b"second transaction".to_vec()
+        ]
     );
     EmbeddedRdbArtifact::write_snapshot(&path, b"RDSTcheckpoint").expect("native checkpoint");
-    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"native transaction".to_vec()]).expect("native append");
+    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"native transaction".to_vec()])
+        .expect("native append");
 
-    let mut portable =
-        EmbeddedRdbFile::open(StdVfs.open(&path, OpenMode::create_keep()).expect("file"), &path)
-            .expect("portable reopen");
-    assert_eq!(portable.read_snapshot().expect("snapshot"), Some(b"RDSTcheckpoint".to_vec()));
-    assert_eq!(portable.read_wal_payloads().expect("WAL"), vec![b"native transaction".to_vec()]);
-    portable.write_snapshot(b"RDSTportable checkpoint", 128 * 1024).expect("portable checkpoint");
+    let mut portable = EmbeddedRdbFile::open(
+        StdVfs.open(&path, OpenMode::create_keep()).expect("file"),
+        &path,
+    )
+    .expect("portable reopen");
+    assert_eq!(
+        portable.read_snapshot().expect("snapshot"),
+        Some(b"RDSTcheckpoint".to_vec())
+    );
+    assert_eq!(
+        portable.read_wal_payloads().expect("WAL"),
+        vec![b"native transaction".to_vec()]
+    );
+    portable
+        .write_snapshot(b"RDSTportable checkpoint", 128 * 1024)
+        .expect("portable checkpoint");
     drop(portable);
 
     let native = EmbeddedRdbArtifact::open(&path).expect("native reopen");
@@ -44,7 +64,9 @@ fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
         EmbeddedRdbArtifact::read_snapshot(&native).expect("snapshot"),
         Some(b"RDSTportable checkpoint".to_vec())
     );
-    assert!(EmbeddedRdbArtifact::read_wal_payloads(&native).expect("WAL").is_empty());
+    assert!(EmbeddedRdbArtifact::read_wal_payloads(&native)
+        .expect("WAL")
+        .is_empty());
 }
 
 #[derive(Default)]
@@ -76,7 +98,10 @@ struct MemoryFile {
 
 impl MemoryFile {
     fn new(image: &Rc<RefCell<Image>>) -> Self {
-        Self { image: Rc::clone(image), position: 0 }
+        Self {
+            image: Rc::clone(image),
+            position: 0,
+        }
     }
 }
 
@@ -90,7 +115,9 @@ impl VfsFile for MemoryFile {
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut image = self.image.borrow_mut();
         image.operation()?;
-        image.bytes.resize(usize::try_from(len).expect("test file size"), 0);
+        image
+            .bytes
+            .resize(usize::try_from(len).expect("test file size"), 0);
         Ok(())
     }
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -109,7 +136,10 @@ impl VfsFile for MemoryFile {
         let image = self.image.borrow();
         let start = usize::try_from(self.position).expect("test offset");
         // Exercise the default read_exact loop rather than full reads only.
-        let count = bytes.len().min(37).min(image.bytes.len().saturating_sub(start));
+        let count = bytes
+            .len()
+            .min(37)
+            .min(image.bytes.len().saturating_sub(start));
         if count > 0 {
             bytes[..count].copy_from_slice(&image.bytes[start..start + count]);
         }
@@ -119,8 +149,14 @@ impl VfsFile for MemoryFile {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.position = match position {
             SeekFrom::Start(offset) => offset,
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset).ok_or(io::ErrorKind::InvalidInput)?,
-            SeekFrom::End(offset) => self.file_len()?.checked_add_signed(offset).ok_or(io::ErrorKind::InvalidInput)?,
+            SeekFrom::Current(offset) => self
+                .position
+                .checked_add_signed(offset)
+                .ok_or(io::ErrorKind::InvalidInput)?,
+            SeekFrom::End(offset) => self
+                .file_len()?
+                .checked_add_signed(offset)
+                .ok_or(io::ErrorKind::InvalidInput)?,
         };
         Ok(self.position)
     }
@@ -134,8 +170,10 @@ impl VfsFile for MemoryFile {
 
 fn seeded_file() -> (Rc<RefCell<Image>>, EmbeddedRdbFile<MemoryFile>) {
     let image = Rc::new(RefCell::new(Image::default()));
-    let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1).expect("create");
-    file.append_wal_payloads(&[b"acknowledged".to_vec()]).expect("seed append");
+    let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
+        .expect("create");
+    file.append_wal_payloads(&[b"acknowledged".to_vec()])
+        .expect("seed append");
     image.borrow_mut().operations = 0;
     (image, file)
 }
@@ -156,9 +194,18 @@ fn assert_crash_recovery<T, E: std::fmt::Debug>(
         post_fail_check(&mut file);
         drop(file);
         image.borrow_mut().crash();
-        let mut recovered = EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("recover");
-        assert_eq!(recovered.read_snapshot().expect("snapshot"), Some(b"RDSTbase".to_vec()), "failure {failure}");
-        assert_eq!(recovered.read_wal_payloads().expect("WAL"), vec![b"acknowledged".to_vec()], "failure {failure}");
+        let mut recovered =
+            EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("recover");
+        assert_eq!(
+            recovered.read_snapshot().expect("snapshot"),
+            Some(b"RDSTbase".to_vec()),
+            "failure {failure}"
+        );
+        assert_eq!(
+            recovered.read_wal_payloads().expect("WAL"),
+            vec![b"acknowledged".to_vec()],
+            "failure {failure}"
+        );
     }
 }
 
@@ -196,7 +243,10 @@ fn invalid_checkpoint_input_does_not_publish_or_invalidate_the_handle() {
     for invalid in [b"SQL instead of a native snapshot".as_slice(), b"RDS"] {
         assert!(file.write_snapshot(invalid, 0).is_err());
         assert_eq!(image.borrow().bytes, before);
-        assert_eq!(file.read_wal_payloads().expect("unchanged WAL"), vec![b"acknowledged".to_vec()]);
+        assert_eq!(
+            file.read_wal_payloads().expect("unchanged WAL"),
+            vec![b"acknowledged".to_vec()]
+        );
     }
 }
 

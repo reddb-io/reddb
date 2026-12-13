@@ -649,21 +649,39 @@ mod tests {
     use super::*;
 
     fn row(key: usize) -> UnifiedEntity {
-        UnifiedEntity::table_row(EntityId::new(0), "keys", 0, vec![Value::Integer(key as i64)])
+        UnifiedEntity::table_row(
+            EntityId::new(0),
+            "keys",
+            0,
+            vec![Value::Integer(key as i64)],
+        )
     }
     fn pub_ins_del(inserts: Vec<usize>, deletes: Vec<EntityId>) -> RowPublication {
         RowPublication {
             versioned_update: None,
             replacements: Vec::new(),
-            inserts: inserts.into_iter().map(|k| ("keys".into(), row(k), None)).collect(),
+            inserts: inserts
+                .into_iter()
+                .map(|k| ("keys".into(), row(k), None))
+                .collect(),
             deletes: deletes.into_iter().map(|id| ("keys".into(), id)).collect(),
         }
     }
     fn req(
-        prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<RowPublication, StoreError> + Send + 'static,
+        prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<RowPublication, StoreError>
+            + Send
+            + 'static,
     ) -> (Request, PublicationResult) {
         let result = Arc::new(parking_lot::Mutex::new(None));
-        (Request { prepare: Box::new(prepare), bytes: 0, result: Arc::clone(&result), enqueued_at: None }, result)
+        (
+            Request {
+                prepare: Box::new(prepare),
+                bytes: 0,
+                result: Arc::clone(&result),
+                enqueued_at: None,
+            },
+            result,
+        )
     }
 
     #[test]
@@ -682,12 +700,31 @@ mod tests {
             assert_eq!(prev.len(), 1);
             Ok(pub_ins_del(vec![3], vec![]))
         });
-        store.test_fail_deferred_wal_append.store(true, Ordering::Release);
+        store
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
         store.publish_prepared_group(vec![r1, r2, r3]);
-        assert!(first.lock().as_ref().unwrap().is_err() && second.lock().as_ref().unwrap().is_err());
-        assert!(invalid.lock().as_ref().unwrap().as_ref().unwrap_err().contains("invalid request"));
+        assert!(
+            first.lock().as_ref().unwrap().is_err() && second.lock().as_ref().unwrap().is_err()
+        );
+        assert!(invalid
+            .lock()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("invalid request"));
         assert_eq!(store.get_collection("keys").unwrap().count(), 1);
-        assert_eq!(store.get("keys", original).unwrap().data.as_row().unwrap().columns, vec![Value::Integer(1)]);
+        assert_eq!(
+            store
+                .get("keys", original)
+                .unwrap()
+                .data
+                .as_row()
+                .unwrap()
+                .columns,
+            vec![Value::Integer(1)]
+        );
         assert!(!UnifiedStore::deferred_store_wal_capture_active());
 
         let store2 = UnifiedStore::new();
@@ -697,18 +734,42 @@ mod tests {
             Ok(pub_ins_del(vec![7], vec![]))
         });
         store2.publish_prepared_group(vec![r_bad, r_ok]);
-        assert!(bad_res.lock().as_ref().unwrap().is_err() && ok_res.lock().as_ref().unwrap().is_ok());
+        assert!(
+            bad_res.lock().as_ref().unwrap().is_err() && ok_res.lock().as_ref().unwrap().is_ok()
+        );
         assert_eq!(store2.get_collection("keys").unwrap().count(), 1);
 
         let store3 = UnifiedStore::new();
         let a = store3.insert_auto("keys", row(1)).unwrap();
         let b = store3.insert_auto("keys", row(2)).unwrap();
-        store3.test_fail_deferred_wal_append.store(true, Ordering::Release);
-        assert!(store3.publish_rows(pub_ins_del(vec![3], vec![a, b])).is_err());
+        store3
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        assert!(store3
+            .publish_rows(pub_ins_del(vec![3], vec![a, b]))
+            .is_err());
         assert!(!UnifiedStore::deferred_store_wal_capture_active());
         assert_eq!(store3.get_collection("keys").unwrap().count(), 2);
-        assert_eq!(store3.get("keys", a).unwrap().data.as_row().unwrap().columns, vec![Value::Integer(1)]);
-        assert_eq!(store3.get("keys", b).unwrap().data.as_row().unwrap().columns, vec![Value::Integer(2)]);
+        assert_eq!(
+            store3
+                .get("keys", a)
+                .unwrap()
+                .data
+                .as_row()
+                .unwrap()
+                .columns,
+            vec![Value::Integer(1)]
+        );
+        assert_eq!(
+            store3
+                .get("keys", b)
+                .unwrap()
+                .data
+                .as_row()
+                .unwrap()
+                .columns,
+            vec![Value::Integer(2)]
+        );
     }
 
     #[cfg(unix)]
@@ -716,11 +777,14 @@ mod tests {
     fn prepared_publications_obey_byte_limit_and_recover() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("prepared.rdb");
-        let mut config = UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
+        let mut config =
+            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
         config.group_commit.max_wal_bytes = 1;
         let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
         store.create_collection("keys").unwrap();
-        let (reqs, results): (Vec<_>, Vec<_>) = (0..4).map(|k| req(move |_, _| Ok(pub_ins_del(vec![k], vec![])))).unzip();
+        let (reqs, results): (Vec<_>, Vec<_>) = (0..4)
+            .map(|k| req(move |_, _| Ok(pub_ins_del(vec![k], vec![]))))
+            .unzip();
         let before = store.commit.as_ref().unwrap().fsync_count();
         store.publish_prepared_group(reqs);
         assert_eq!(store.commit.as_ref().unwrap().fsync_count() - before, 4);
@@ -740,7 +804,8 @@ mod tests {
         for bounded in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("group.rdb");
-            let mut config = UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
+            let mut config = UnifiedStoreConfig::default()
+                .with_durability_mode(DurabilityMode::WalDurableGrouped);
             config.group_commit.window_ms = 10;
             config.group_commit.max_statements = WRITERS;
             if bounded {
@@ -769,7 +834,17 @@ mod tests {
             for _ in 0..3 {
                 let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
                 for (key, id) in ids.iter().enumerate() {
-                    assert_eq!(store.try_get("keys", *id, usize::MAX).unwrap().unwrap().data.as_row().unwrap().columns, vec![Value::Integer(key as i64)]);
+                    assert_eq!(
+                        store
+                            .try_get("keys", *id, usize::MAX)
+                            .unwrap()
+                            .unwrap()
+                            .data
+                            .as_row()
+                            .unwrap()
+                            .columns,
+                        vec![Value::Integer(key as i64)]
+                    );
                 }
                 store.persist().unwrap();
             }
@@ -781,7 +856,8 @@ mod tests {
     fn concurrent_publication_checkpoint_and_failed_replacement_recover() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("concurrent.rdb");
-        let mut config = UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
+        let mut config =
+            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
         config.resident_memory_bytes_max = Some(64 * 1024 * 1024);
         let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
         store.create_collection("keys").unwrap();
@@ -803,14 +879,28 @@ mod tests {
             ckpt.join().unwrap();
             ids
         });
-        store.test_fail_deferred_wal_append.store(true, Ordering::Release);
-        assert!(store.write_keyed_row("keys", row(99), None, Some(ids[0])).is_err());
+        store
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        assert!(store
+            .write_keyed_row("keys", row(99), None, Some(ids[0]))
+            .is_err());
         store.persist().unwrap();
         drop(store);
         for _ in 0..3 {
             let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
             for (key, id) in ids.iter().enumerate() {
-                assert_eq!(store.try_get("keys", *id, usize::MAX).unwrap().unwrap().data.as_row().unwrap().columns, vec![Value::Integer(key as i64)]);
+                assert_eq!(
+                    store
+                        .try_get("keys", *id, usize::MAX)
+                        .unwrap()
+                        .unwrap()
+                        .data
+                        .as_row()
+                        .unwrap()
+                        .columns,
+                    vec![Value::Integer(key as i64)]
+                );
             }
             store.persist().unwrap();
         }

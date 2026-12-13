@@ -544,21 +544,24 @@ mod tests {
 
     #[test]
     fn test_select_columns() {
-        let result = exec(
-            QueryPlan::new("employees").select(vec!["name".to_string(), "age".to_string()]),
-        );
+        let result =
+            exec(QueryPlan::new("employees").select(vec!["name".to_string(), "age".to_string()]));
         assert_eq!(result.columns, vec!["name", "age"]);
         assert_eq!(result.rows[0].len(), 2);
     }
 
     #[test]
     fn test_filter_eq() {
-        assert_eq!(exec(QueryPlan::new("employees").filter(eng_filter())).len(), 3);
+        assert_eq!(
+            exec(QueryPlan::new("employees").filter(eng_filter())).len(),
+            3
+        );
     }
 
     #[test]
     fn test_filter_gt() {
-        let result = exec(QueryPlan::new("employees").filter(Filter::gt("age", Value::Integer(30))));
+        let result =
+            exec(QueryPlan::new("employees").filter(Filter::gt("age", Value::Integer(30))));
         assert_eq!(result.len(), 2);
     }
 
@@ -575,7 +578,10 @@ mod tests {
     #[test]
     fn test_order_by() {
         let result = exec(QueryPlan::new("employees").order_by(OrderBy::new().asc("age")));
-        assert_eq!(result.get_value(0, "name"), Some(&Value::text("Bob".to_string())));
+        assert_eq!(
+            result.get_value(0, "name"),
+            Some(&Value::text("Bob".to_string()))
+        );
         assert_eq!(
             result.get_value(4, "name"),
             Some(&Value::text("Charlie".to_string()))
@@ -589,7 +595,10 @@ mod tests {
             result.get_value(0, "name"),
             Some(&Value::text("Charlie".to_string()))
         );
-        assert_eq!(result.get_value(4, "name"), Some(&Value::text("Bob".to_string())));
+        assert_eq!(
+            result.get_value(4, "name"),
+            Some(&Value::text("Bob".to_string()))
+        );
     }
 
     #[test]

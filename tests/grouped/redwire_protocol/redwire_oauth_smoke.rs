@@ -44,16 +44,28 @@ async fn start_fixture() -> Fixture {
     let validator = OAuthValidator::with_verifier(config, jwt_mint::build_verifier());
     validator.set_jwks(vec![jwt_mint::build_jwk_for_validator()]);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redwire");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redwire");
     let addr = listener.local_addr().expect("local_addr");
     drop(listener);
 
     let runtime = Arc::new(in_memory_runtime());
-    let cfg = RedWireConfig { bind_addr: addr.to_string(), auth_store: None, oauth: Some(Arc::new(validator)) };
+    let cfg = RedWireConfig {
+        bind_addr: addr.to_string(),
+        auth_store: None,
+        oauth: Some(Arc::new(validator)),
+    };
     let issuer = jwks.issuer.clone();
-    tokio::spawn(async move { let _ = start_redwire_listener(cfg, runtime).await; });
+    tokio::spawn(async move {
+        let _ = start_redwire_listener(cfg, runtime).await;
+    });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    Fixture { redwire_addr: addr, issuer, _jwks: jwks }
+    Fixture {
+        redwire_addr: addr,
+        issuer,
+        _jwks: jwks,
+    }
 }
 
 fn happy_claims(issuer: &str) -> Claims {
@@ -83,7 +95,9 @@ async fn read_frame(sock: &mut TcpStream) -> Frame {
 
 async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
     let mut sock = TcpStream::connect(addr).await.expect("connect");
-    sock.write_all(&supported_client_preface()).await.expect("preface");
+    sock.write_all(&supported_client_preface())
+        .await
+        .expect("preface");
     let hello = Frame::new(
         MessageKind::Hello,
         1,
@@ -92,10 +106,19 @@ async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
     sock.write_all(&encode_frame(&hello)).await.expect("hello");
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::HelloAck);
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&ack.payload).expect("ack")["auth"], "oauth-jwt");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ack.payload).expect("ack")["auth"],
+        "oauth-jwt"
+    );
 
     let body = serde_json::to_vec(&serde_json::json!({ "jwt": jwt })).expect("auth body");
-    sock.write_all(&encode_frame(&Frame::new(MessageKind::AuthResponse, 2, body))).await.expect("auth");
+    sock.write_all(&encode_frame(&Frame::new(
+        MessageKind::AuthResponse,
+        2,
+        body,
+    )))
+    .await
+    .expect("auth");
     read_frame(&mut sock).await
 }
 
@@ -104,7 +127,12 @@ async fn oauth_jwt_smoke_happy_path() {
     let fix = start_fixture().await;
     let jwt = jwt_mint::mint_rs256(&happy_claims(&fix.issuer));
     let frame = run_handshake(fix.redwire_addr, &jwt).await;
-    assert_eq!(frame.kind, MessageKind::AuthOk, "{}", String::from_utf8_lossy(&frame.payload));
+    assert_eq!(
+        frame.kind,
+        MessageKind::AuthOk,
+        "{}",
+        String::from_utf8_lossy(&frame.payload)
+    );
     let ok: serde_json::Value = serde_json::from_slice(&frame.payload).expect("AuthOk JSON");
     assert_eq!(ok["username"], "driver-smoke@example.com");
     assert_eq!(ok["role"], "admin");
@@ -130,7 +158,11 @@ async fn oauth_jwt_smoke_tampered_signature_refused() {
     let parts: Vec<&str> = real.split('.').collect();
     assert_eq!(parts.len(), 3);
     let mut sig = parts[2].chars();
-    let flipped = if sig.next().unwrap_or('A') == 'A' { 'B' } else { 'A' };
+    let flipped = if sig.next().unwrap_or('A') == 'A' {
+        'B'
+    } else {
+        'A'
+    };
     let tampered = format!("{}.{}.{}{}", parts[0], parts[1], flipped, sig.as_str());
 
     let frame = run_handshake(fix.redwire_addr, &tampered).await;

@@ -1065,7 +1065,11 @@ mod tests {
         let m = SnapshotManager::new();
         let (committed, active) = (commit_one(&m), m.begin());
         let snap = m.fresh_read_snapshot();
-        assert!(snap.sees(committed, XID_NONE) && !snap.sees(active, XID_NONE) && snap.in_progress.contains(&active));
+        assert!(
+            snap.sees(committed, XID_NONE)
+                && !snap.sees(active, XID_NONE)
+                && snap.in_progress.contains(&active)
+        );
     }
 
     #[test]
@@ -1158,7 +1162,10 @@ mod tests {
         let concurrent = m.fresh_read_snapshot();
         assert!(m.snapshot_hides_writers(&concurrent));
         m.commit(writer);
-        assert!(m.snapshot_hides_writers(&concurrent) && !m.snapshot_hides_writers(&m.fresh_read_snapshot()));
+        assert!(
+            m.snapshot_hides_writers(&concurrent)
+                && !m.snapshot_hides_writers(&m.fresh_read_snapshot())
+        );
     }
 
     #[test]
@@ -1175,7 +1182,9 @@ mod tests {
 
         let writer = m.begin();
         let concurrent = m.fresh_read_snapshot();
-        assert!(m.snapshot_hides_real_writers(&concurrent) && !m.real_writer_began_after(&concurrent));
+        assert!(
+            m.snapshot_hides_real_writers(&concurrent) && !m.real_writer_began_after(&concurrent)
+        );
         assert!(!m.snapshot_hides_real_writers(&quiet) && m.real_writer_began_after(&quiet));
         m.commit(writer);
         assert!(m.snapshot_hides_real_writers(&concurrent) && m.real_writer_began_after(&quiet));
@@ -1189,17 +1198,33 @@ mod tests {
         let quiet = m.fresh_read_snapshot();
         let update = m.begin_in("orders");
         let concurrent = m.fresh_read_snapshot();
-        assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders") && !m.snapshot_hides_real_writers_of(&concurrent, "customers") && m.snapshot_hides_real_writers(&concurrent));
-        assert!(m.real_writer_of_began_after(&quiet, "orders") && !m.real_writer_of_began_after(&quiet, "customers"));
+        assert!(
+            m.snapshot_hides_real_writers_of(&concurrent, "orders")
+                && !m.snapshot_hides_real_writers_of(&concurrent, "customers")
+                && m.snapshot_hides_real_writers(&concurrent)
+        );
+        assert!(
+            m.real_writer_of_began_after(&quiet, "orders")
+                && !m.real_writer_of_began_after(&quiet, "customers")
+        );
         m.commit(update);
-        assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders") && !m.snapshot_hides_real_writers_of(&concurrent, "customers"));
+        assert!(
+            m.snapshot_hides_real_writers_of(&concurrent, "orders")
+                && !m.snapshot_hides_real_writers_of(&concurrent, "customers")
+        );
 
         let transaction = m.begin();
         let during = m.fresh_read_snapshot();
-        assert!(m.snapshot_hides_real_writers_of(&during, "customers") && m.real_writer_of_began_after(&quiet, "customers"));
+        assert!(
+            m.snapshot_hides_real_writers_of(&during, "customers")
+                && m.real_writer_of_began_after(&quiet, "customers")
+        );
         m.commit(transaction);
         let after = m.fresh_read_snapshot();
-        assert!(!m.snapshot_hides_real_writers_of(&after, "orders") && !m.real_writer_of_began_after(&after, "orders"));
+        assert!(
+            !m.snapshot_hides_real_writers_of(&after, "orders")
+                && !m.real_writer_of_began_after(&after, "orders")
+        );
     }
 
     #[test]
@@ -1207,7 +1232,10 @@ mod tests {
         let m = Arc::new(SnapshotManager::new());
         let orders = m.begin_in("orders");
         let short = std::time::Duration::from_millis(5);
-        assert!(m.await_real_writers_of("customers", short) && !m.await_real_writers_of("orders", short));
+        assert!(
+            m.await_real_writers_of("customers", short)
+                && !m.await_real_writers_of("orders", short)
+        );
         let finisher = {
             let m = Arc::clone(&m);
             std::thread::spawn(move || {
@@ -1232,7 +1260,10 @@ mod tests {
             let later = m.begin_in("orders");
             m.commit(later);
         }
-        assert!(m.snapshot_hides_real_writers_of(&during, "customers"), "forgotten scope must count everywhere");
+        assert!(
+            m.snapshot_hides_real_writers_of(&during, "customers"),
+            "forgotten scope must count everywhere"
+        );
         m.commit(first);
     }
 
@@ -1243,7 +1274,11 @@ mod tests {
         let before = m.fresh_read_snapshot();
         assert!(!m.snapshot_hides_real_writers(&before));
         let replayed = m.allocate_replayed_xid();
-        assert!(before.in_progress.contains(&replayed) && m.snapshot_hides_real_writers(&before) && m.real_writer_began_after(&before));
+        assert!(
+            before.in_progress.contains(&replayed)
+                && m.snapshot_hides_real_writers(&before)
+                && m.real_writer_began_after(&before)
+        );
         let after = m.fresh_read_snapshot();
         assert!(!m.snapshot_hides_real_writers(&after) && !m.real_writer_began_after(&after));
     }
@@ -1256,7 +1291,10 @@ mod tests {
         for _ in 0..(AUTOCOMMIT_POOL_BATCH_HISTORY as u64 + 2) * AUTOCOMMIT_POOL_BATCH {
             m.allocate_committed_xid();
         }
-        assert!(m.snapshot_hides_real_writers(&old), "forgotten reservation must err towards a writer");
+        assert!(
+            m.snapshot_hides_real_writers(&old),
+            "forgotten reservation must err towards a writer"
+        );
     }
 
     #[test]
@@ -1265,7 +1303,10 @@ mod tests {
         let (mut seen, mut last) = (HashSet::new(), 0u64);
         for _ in 0..50 {
             let x = m.allocate_committed_xid();
-            assert!(x > last && seen.insert(x), "non-monotonic or duplicate xid {x} after {last}");
+            assert!(
+                x > last && seen.insert(x),
+                "non-monotonic or duplicate xid {x} after {last}"
+            );
             last = x;
         }
     }
@@ -1293,7 +1334,11 @@ mod tests {
         let m = SnapshotManager::new();
         let (writer, reader) = (m.allocate_committed_xid(), m.begin());
         let snap = m.snapshot(reader);
-        assert!(!snap.in_progress.contains(&writer) && !m.is_aborted(writer) && snap.sees(writer, XID_NONE));
+        assert!(
+            !snap.in_progress.contains(&writer)
+                && !m.is_aborted(writer)
+                && snap.sees(writer, XID_NONE)
+        );
     }
 
     #[test]
@@ -1351,7 +1396,9 @@ mod tests {
         let future = m.allocate_committed_xid();
         assert!(future > reader);
         for snap in [tx_snap, stmt_snap] {
-            assert!(snap.sees(old, XID_NONE) && !snap.sees(future, XID_NONE) && snap.sees(old, future));
+            assert!(
+                snap.sees(old, XID_NONE) && !snap.sees(future, XID_NONE) && snap.sees(old, future)
+            );
         }
         assert!(m.fresh_read_snapshot().sees(future, XID_NONE));
         m.rollback(reader);
@@ -1378,7 +1425,10 @@ mod tests {
         for replayed in [first + 2, m.peek_next_xid() + 10] {
             let captured = m.fresh_read_snapshot();
             m.observe_committed_xid(replayed);
-            assert!(!captured.sees(replayed, XID_NONE) && m.fresh_read_snapshot().sees(replayed, XID_NONE));
+            assert!(
+                !captured.sees(replayed, XID_NONE)
+                    && m.fresh_read_snapshot().sees(replayed, XID_NONE)
+            );
             assert!(m.allocate_committed_xid() > replayed);
         }
     }

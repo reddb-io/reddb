@@ -223,7 +223,12 @@ impl CredentialRegistry {
         Self::store_local_cache(
             cache,
             owner,
-            CachedLocalGrants { modified, len, hash, grants: Arc::clone(&grants) },
+            CachedLocalGrants {
+                modified,
+                len,
+                hash,
+                grants: Arc::clone(&grants),
+            },
         );
         Ok(Some(grants))
     }
@@ -235,10 +240,12 @@ impl CredentialRegistry {
     ) -> Result<Option<Grant>, String> {
         match self {
             Self::Memory(all) => Ok(all.lock().get(owner).and_then(select)),
-            Self::Local { backend, root, cache } => {
-                Ok(Self::read_local_grants(&**backend, root, cache, owner)?
-                    .and_then(|grants| select(&grants)))
-            }
+            Self::Local {
+                backend,
+                root,
+                cache,
+            } => Ok(Self::read_local_grants(&**backend, root, cache, owner)?
+                .and_then(|grants| select(&grants))),
             Self::Shared(backend, root) => {
                 let record = Self::remote_read(&**backend, &format!("{root}/{owner}"))?;
                 Ok(select(&record.grants))
@@ -292,7 +299,11 @@ impl CredentialRegistry {
     ) -> Result<bool, String> {
         let (backend, root, cache) = match self {
             Self::Memory(all) => return Ok(apply(all.lock().entry(owner.to_owned()).or_default())),
-            Self::Local { backend, root, cache } => (backend, root, Some(cache)),
+            Self::Local {
+                backend,
+                root,
+                cache,
+            } => (backend, root, Some(cache)),
             Self::Shared(backend, root) => (backend, root, None),
             Self::Unsupported => return Err(UNSUPPORTED_ERR.into()),
         };

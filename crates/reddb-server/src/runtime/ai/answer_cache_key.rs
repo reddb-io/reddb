@@ -234,17 +234,30 @@ pub enum TtlParseError {
 mod tests {
     use super::*;
 
-    fn scope() -> Scope<'static> { Scope { tenant: "acme", user: "alice" } }
+    fn scope() -> Scope<'static> {
+        Scope {
+            tenant: "acme",
+            user: "alice",
+        }
+    }
 
     fn inputs() -> Inputs<'static> {
         Inputs {
-            question: "what is the capital of france?", provider: "openai", model: "gpt-4o-mini",
-            temperature: Some(0.0), seed: Some(42), sources_fingerprint: "abc123",
+            question: "what is the capital of france?",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            temperature: Some(0.0),
+            seed: Some(42),
+            sources_fingerprint: "abc123",
         }
     }
 
     fn settings(enabled: bool, ttl: Option<u64>) -> Settings {
-        Settings { enabled, default_ttl: ttl.map(Duration::from_secs), max_entries: 100 }
+        Settings {
+            enabled,
+            default_ttl: ttl.map(Duration::from_secs),
+            max_entries: 100,
+        }
     }
 
     fn key_with(f: impl FnOnce(&mut Inputs<'static>)) -> String {
@@ -257,45 +270,107 @@ mod tests {
     fn key_is_deterministic_across_calls() {
         let (k1, k2) = (derive_key(scope(), inputs()), derive_key(scope(), inputs()));
         assert_eq!((&k1, k1.len()), (&k2, 64));
-        assert!(k1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+        assert!(k1
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
     }
 
     #[test]
     fn key_changes_with_tenant() {
-        assert_ne!(derive_key(scope(), inputs()), derive_key(Scope { tenant: "globex", user: "alice" }, inputs()));
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            derive_key(
+                Scope {
+                    tenant: "globex",
+                    user: "alice"
+                },
+                inputs()
+            )
+        );
     }
 
     #[test]
     fn key_changes_with_user() {
-        assert_ne!(derive_key(scope(), inputs()), derive_key(Scope { tenant: "acme", user: "bob" }, inputs()));
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            derive_key(
+                Scope {
+                    tenant: "acme",
+                    user: "bob"
+                },
+                inputs()
+            )
+        );
     }
 
     #[test]
     fn empty_user_is_distinct_from_named_user() {
-        assert_ne!(derive_key(Scope { tenant: "acme", user: "" }, inputs()), derive_key(scope(), inputs()));
+        assert_ne!(
+            derive_key(
+                Scope {
+                    tenant: "acme",
+                    user: ""
+                },
+                inputs()
+            ),
+            derive_key(scope(), inputs())
+        );
     }
 
     #[test]
-    fn key_changes_with_question() { assert_ne!(derive_key(scope(), inputs()), key_with(|i| i.question = "different question")); }
+    fn key_changes_with_question() {
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.question = "different question")
+        );
+    }
 
     #[test]
-    fn key_changes_with_provider() { assert_ne!(derive_key(scope(), inputs()), key_with(|i| i.provider = "anthropic")); }
+    fn key_changes_with_provider() {
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.provider = "anthropic")
+        );
+    }
 
     #[test]
-    fn key_changes_with_model() { assert_ne!(derive_key(scope(), inputs()), key_with(|i| i.model = "gpt-4o")); }
+    fn key_changes_with_model() {
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.model = "gpt-4o")
+        );
+    }
 
     #[test]
-    fn key_changes_with_temperature() { assert_ne!(derive_key(scope(), inputs()), key_with(|i| i.temperature = Some(0.7))); }
+    fn key_changes_with_temperature() {
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.temperature = Some(0.7))
+        );
+    }
 
     #[test]
-    fn key_changes_with_seed() { assert_ne!(derive_key(scope(), inputs()), key_with(|i| i.seed = Some(43))); }
+    fn key_changes_with_seed() {
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.seed = Some(43))
+        );
+    }
 
     #[test]
-    fn key_changes_with_fingerprint() { assert_ne!(derive_key(scope(), inputs()), key_with(|i| i.sources_fingerprint = "def456")); }
+    fn key_changes_with_fingerprint() {
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.sources_fingerprint = "def456")
+        );
+    }
 
     #[test]
     fn temperature_none_distinct_from_zero() {
-        assert_ne!(key_with(|i| i.temperature = None), key_with(|i| i.temperature = Some(0.0)));
+        assert_ne!(
+            key_with(|i| i.temperature = None),
+            key_with(|i| i.temperature = Some(0.0))
+        );
     }
 
     #[test]
@@ -306,88 +381,182 @@ mod tests {
     #[test]
     fn key_pinned_against_known_value() {
         let key = derive_key(
-            Scope { tenant: "t", user: "u" },
-            Inputs { question: "q", provider: "p", model: "m", temperature: Some(0.0), seed: Some(1), sources_fingerprint: "f" },
+            Scope {
+                tenant: "t",
+                user: "u",
+            },
+            Inputs {
+                question: "q",
+                provider: "p",
+                model: "m",
+                temperature: Some(0.0),
+                seed: Some(1),
+                sources_fingerprint: "f",
+            },
         );
-        assert_eq!(key, "ca47974209a1e07b9890aa73b5bdbcc2fda1bae0ba1d77f186c9dc168b54f903");
+        assert_eq!(
+            key,
+            "ca47974209a1e07b9890aa73b5bdbcc2fda1bae0ba1d77f186c9dc168b54f903"
+        );
     }
 
     #[test]
-    fn decide_nocache_always_bypasses() { assert_eq!(decide(Mode::NoCache, settings(true, Some(60))), Decision::Bypass); }
+    fn decide_nocache_always_bypasses() {
+        assert_eq!(
+            decide(Mode::NoCache, settings(true, Some(60))),
+            Decision::Bypass
+        );
+    }
 
     #[test]
     fn decide_per_query_cache_wins_over_disabled_setting() {
-        assert_eq!(decide(Mode::Cache(Duration::from_secs(300)), Settings::default()), Decision::Use { ttl: Duration::from_secs(300) });
+        assert_eq!(
+            decide(Mode::Cache(Duration::from_secs(300)), Settings::default()),
+            Decision::Use {
+                ttl: Duration::from_secs(300)
+            }
+        );
     }
 
     #[test]
-    fn decide_default_bypass_when_disabled() { assert_eq!(decide(Mode::Default, settings(false, Some(60))), Decision::Bypass); }
+    fn decide_default_bypass_when_disabled() {
+        assert_eq!(
+            decide(Mode::Default, settings(false, Some(60))),
+            Decision::Bypass
+        );
+    }
 
     #[test]
-    fn decide_default_bypass_when_no_default_ttl() { assert_eq!(decide(Mode::Default, settings(true, None)), Decision::Bypass); }
+    fn decide_default_bypass_when_no_default_ttl() {
+        assert_eq!(
+            decide(Mode::Default, settings(true, None)),
+            Decision::Bypass
+        );
+    }
 
     #[test]
     fn decide_default_uses_setting_ttl_when_enabled_and_ttl_set() {
-        assert_eq!(decide(Mode::Default, settings(true, Some(120))), Decision::Use { ttl: Duration::from_secs(120) });
+        assert_eq!(
+            decide(Mode::Default, settings(true, Some(120))),
+            Decision::Use {
+                ttl: Duration::from_secs(120)
+            }
+        );
     }
 
     #[test]
     fn decide_per_query_cache_overrides_setting_default() {
-        assert_eq!(decide(Mode::Cache(Duration::from_secs(900)), settings(true, Some(60))), Decision::Use { ttl: Duration::from_secs(900) });
+        assert_eq!(
+            decide(
+                Mode::Cache(Duration::from_secs(900)),
+                settings(true, Some(60))
+            ),
+            Decision::Use {
+                ttl: Duration::from_secs(900)
+            }
+        );
     }
 
     #[test]
-    fn parse_ttl_seconds() { assert_eq!(parse_ttl("30s").unwrap(), Duration::from_secs(30)); }
+    fn parse_ttl_seconds() {
+        assert_eq!(parse_ttl("30s").unwrap(), Duration::from_secs(30));
+    }
 
     #[test]
-    fn parse_ttl_minutes() { assert_eq!(parse_ttl("5m").unwrap(), Duration::from_secs(300)); }
+    fn parse_ttl_minutes() {
+        assert_eq!(parse_ttl("5m").unwrap(), Duration::from_secs(300));
+    }
 
     #[test]
-    fn parse_ttl_hours() { assert_eq!(parse_ttl("2h").unwrap(), Duration::from_secs(7200)); }
+    fn parse_ttl_hours() {
+        assert_eq!(parse_ttl("2h").unwrap(), Duration::from_secs(7200));
+    }
 
     #[test]
-    fn parse_ttl_days() { assert_eq!(parse_ttl("1d").unwrap(), Duration::from_secs(86_400)); }
+    fn parse_ttl_days() {
+        assert_eq!(parse_ttl("1d").unwrap(), Duration::from_secs(86_400));
+    }
 
     #[test]
-    fn parse_ttl_empty_rejected() { assert_eq!(parse_ttl(""), Err(TtlParseError::Empty)); }
+    fn parse_ttl_empty_rejected() {
+        assert_eq!(parse_ttl(""), Err(TtlParseError::Empty));
+    }
 
     #[test]
-    fn parse_ttl_zero_rejected() { assert_eq!(parse_ttl("0s"), Err(TtlParseError::ZeroTtl)); }
+    fn parse_ttl_zero_rejected() {
+        assert_eq!(parse_ttl("0s"), Err(TtlParseError::ZeroTtl));
+    }
 
     #[test]
-    fn parse_ttl_missing_unit_rejected() { assert_eq!(parse_ttl("30"), Err(TtlParseError::MissingUnit)); }
+    fn parse_ttl_missing_unit_rejected() {
+        assert_eq!(parse_ttl("30"), Err(TtlParseError::MissingUnit));
+    }
 
     #[test]
-    fn parse_ttl_missing_number_rejected() { assert_eq!(parse_ttl("m"), Err(TtlParseError::MissingNumber)); }
+    fn parse_ttl_missing_number_rejected() {
+        assert_eq!(parse_ttl("m"), Err(TtlParseError::MissingNumber));
+    }
 
     #[test]
     fn parse_ttl_unknown_unit_rejected() {
-        assert_eq!((parse_ttl("5x"), parse_ttl("5ms")), (Err(TtlParseError::UnknownUnit), Err(TtlParseError::UnknownUnit)));
+        assert_eq!(
+            (parse_ttl("5x"), parse_ttl("5ms")),
+            (
+                Err(TtlParseError::UnknownUnit),
+                Err(TtlParseError::UnknownUnit)
+            )
+        );
     }
 
     #[test]
     fn parse_ttl_whitespace_rejected() {
-        assert_eq!((parse_ttl("5 m"), parse_ttl(" 5m")), (Err(TtlParseError::UnknownUnit), Err(TtlParseError::MissingNumber)));
+        assert_eq!(
+            (parse_ttl("5 m"), parse_ttl(" 5m")),
+            (
+                Err(TtlParseError::UnknownUnit),
+                Err(TtlParseError::MissingNumber)
+            )
+        );
     }
 
     #[test]
-    fn parse_ttl_negative_rejected() { assert_eq!(parse_ttl("-5m"), Err(TtlParseError::MissingNumber)); }
+    fn parse_ttl_negative_rejected() {
+        assert_eq!(parse_ttl("-5m"), Err(TtlParseError::MissingNumber));
+    }
 
     #[test]
-    fn parse_ttl_invalid_number_rejected() { assert_eq!(parse_ttl("99999999999999999999s"), Err(TtlParseError::InvalidNumber)); }
+    fn parse_ttl_invalid_number_rejected() {
+        assert_eq!(
+            parse_ttl("99999999999999999999s"),
+            Err(TtlParseError::InvalidNumber)
+        );
+    }
 
     #[test]
     fn parse_ttl_overflow_on_unit_multiplication() {
-        assert_eq!(parse_ttl(&format!("{}d", u64::MAX / 86_400 + 1)), Err(TtlParseError::Overflow));
+        assert_eq!(
+            parse_ttl(&format!("{}d", u64::MAX / 86_400 + 1)),
+            Err(TtlParseError::Overflow)
+        );
     }
 
     #[test]
-    fn mode_default_is_inherit() { assert_eq!(Mode::default(), Mode::Default); }
+    fn mode_default_is_inherit() {
+        assert_eq!(Mode::default(), Mode::Default);
+    }
 
     #[test]
     fn decide_is_deterministic_across_calls() {
-        let s = Settings { enabled: true, default_ttl: Some(Duration::from_secs(60)), max_entries: 10 };
-        for m in [Mode::Default, Mode::NoCache, Mode::Cache(Duration::from_secs(120))] {
+        let s = Settings {
+            enabled: true,
+            default_ttl: Some(Duration::from_secs(60)),
+            max_entries: 10,
+        };
+        for m in [
+            Mode::Default,
+            Mode::NoCache,
+            Mode::Cache(Duration::from_secs(120)),
+        ] {
             assert_eq!(decide(m, s), decide(m, s));
         }
     }

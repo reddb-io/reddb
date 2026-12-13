@@ -6,12 +6,19 @@ const QUORUM: usize = 2;
 
 #[test]
 fn maelstrom_protocol_model_reports_replayable_safety_runs() {
-    let report = MaelstromHarness::new(0x5eed).run(240).expect("seed 0x5eed stays safe");
+    let report = MaelstromHarness::new(0x5eed)
+        .run(240)
+        .expect("seed 0x5eed stays safe");
     assert_eq!(report.trace_id, "seed=0x0000000000005eed");
     let s = &report.stats;
     assert!(
-        s.elections > 0 && s.client_writes > 0 && s.partitions > 0 && s.drops > 0
-            && s.delays > 0 && s.reorders > 0 && s.crashes > 0,
+        s.elections > 0
+            && s.client_writes > 0
+            && s.partitions > 0
+            && s.drops > 0
+            && s.delays > 0
+            && s.reorders > 0
+            && s.crashes > 0,
         "{report:?}"
     );
 }
@@ -23,7 +30,10 @@ fn maelstrom_protocol_model_failure_reports_replay_seed_and_trace() {
         harness.nodes[idx].role = Role::Leader;
         harness.nodes[idx].term = 4;
     }
-    let rendered = harness.assert_invariants("injected").expect_err("must detect split brain").to_string();
+    let rendered = harness
+        .assert_invariants("injected")
+        .expect_err("must detect split brain")
+        .to_string();
     assert!(rendered.contains("seed=0x0000000000000bad"), "{rendered}");
     assert!(rendered.contains("trace="), "{rendered}");
     assert!(rendered.contains("single-writer"), "{rendered}");
@@ -51,10 +61,25 @@ struct Message {
 
 #[derive(Clone, Debug)]
 enum MessageKind {
-    VoteRequest { term: u64, candidate: usize, last_log_index: usize, last_log_term: u64 },
-    VoteResponse { term: u64, granted: bool },
-    AppendEntries { term: u64, entries: Vec<LogEntry>, leader_commit: usize },
-    AppendResponse { term: u64, success: bool },
+    VoteRequest {
+        term: u64,
+        candidate: usize,
+        last_log_index: usize,
+        last_log_term: u64,
+    },
+    VoteResponse {
+        term: u64,
+        granted: bool,
+    },
+    AppendEntries {
+        term: u64,
+        entries: Vec<LogEntry>,
+        leader_commit: usize,
+    },
+    AppendResponse {
+        term: u64,
+        success: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,7 +234,10 @@ impl MaelstromHarness {
             self.apply_action(step, &action)?;
             self.assert_invariants(&format!("after step {step}"))?;
         }
-        Ok(ModelReport { trace_id: self.trace_id(), stats: self.stats })
+        Ok(ModelReport {
+            trace_id: self.trace_id(),
+            stats: self.stats,
+        })
     }
 
     fn bootstrap(&mut self) -> Result<(), ModelError> {
@@ -238,7 +266,10 @@ impl MaelstromHarness {
         match step % 12 {
             0 => format!("timeout n{}", self.rng.node()),
             1 | 4 | 11 => "deliver".to_string(),
-            2 => format!("client-write n{}", self.current_leader().unwrap_or_else(|| self.rng.node())),
+            2 => format!(
+                "client-write n{}",
+                self.current_leader().unwrap_or_else(|| self.rng.node())
+            ),
             3 => format!("partition isolate n{}", self.rng.node()),
             5 => "drop".to_string(),
             6 => "heal".to_string(),
@@ -257,28 +288,47 @@ impl MaelstromHarness {
             Some("deliver") => self.deliver_one(step),
             Some("client-write") => self.client_write(parse_node(parts.next())),
             Some("partition") => self.partition(parse_node(parts.nth(1))),
-            Some("drop") => { self.drop_one(); Ok(()) }
-            Some("heal") => { self.links = [[true; NODE_COUNT]; NODE_COUNT]; self.assert_invariants("heal") }
+            Some("drop") => {
+                self.drop_one();
+                Ok(())
+            }
+            Some("heal") => {
+                self.links = [[true; NODE_COUNT]; NODE_COUNT];
+                self.assert_invariants("heal")
+            }
             Some("crash") => self.crash(parse_node(parts.next())),
             Some("restart") => {
                 let id = parse_node(parts.next());
                 self.nodes[id].reset_volatile(true);
                 self.assert_invariants(&format!("restart n{id}"))
             }
-            Some("reorder") => { self.reorder(); Ok(()) }
-            Some("delay") => { self.delay_one(); Ok(()) }
+            Some("reorder") => {
+                self.reorder();
+                Ok(())
+            }
+            Some("delay") => {
+                self.delay_one();
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
 
     fn current_leader(&self) -> Option<usize> {
-        self.nodes.iter().position(|n| n.alive && n.role == Role::Leader)
+        self.nodes
+            .iter()
+            .position(|n| n.alive && n.role == Role::Leader)
     }
 
     fn broadcast(&mut self, from: usize, kind: impl Fn() -> MessageKind) {
         for to in 0..NODE_COUNT {
             if to != from {
-                self.messages.push(Message { from, to, deliver_at: self.step, kind: kind() });
+                self.messages.push(Message {
+                    from,
+                    to,
+                    deliver_at: self.step,
+                    kind: kind(),
+                });
             }
         }
     }
@@ -306,7 +356,8 @@ impl MaelstromHarness {
         node.role = Role::Candidate;
         node.votes.clear();
         node.votes.insert(node_id);
-        let (term, last_log_index, last_log_term) = (node.term, node.log.len(), node.last_log_term());
+        let (term, last_log_index, last_log_term) =
+            (node.term, node.log.len(), node.last_log_term());
         self.stats.elections += 1;
         self.broadcast(node_id, || MessageKind::VoteRequest {
             term,
@@ -326,10 +377,18 @@ impl MaelstromHarness {
             return Ok(());
         }
         match msg.kind {
-            MessageKind::VoteRequest { term, candidate, last_log_index, last_log_term } => {
-                let granted = self.consider_vote(msg.to, candidate, term, last_log_index, last_log_term);
+            MessageKind::VoteRequest {
+                term,
+                candidate,
+                last_log_index,
+                last_log_term,
+            } => {
+                let granted =
+                    self.consider_vote(msg.to, candidate, term, last_log_index, last_log_term);
                 self.messages.push(Message {
-                    from: msg.to, to: msg.from, deliver_at: self.step,
+                    from: msg.to,
+                    to: msg.from,
+                    deliver_at: self.step,
                     kind: MessageKind::VoteResponse { term, granted },
                 });
             }
@@ -337,15 +396,22 @@ impl MaelstromHarness {
                 let node = &mut self.nodes[msg.to];
                 if term > node.term {
                     node.step_down(term);
-                } else if granted && node.alive && node.role == Role::Candidate && node.term == term {
+                } else if granted && node.alive && node.role == Role::Candidate && node.term == term
+                {
                     node.votes.insert(msg.from);
                     self.promote_if_quorum(msg.to)?;
                 }
             }
-            MessageKind::AppendEntries { term, entries, leader_commit } => {
+            MessageKind::AppendEntries {
+                term,
+                entries,
+                leader_commit,
+            } => {
                 let success = self.append_entries(msg.to, term, &entries, leader_commit);
                 self.messages.push(Message {
-                    from: msg.to, to: msg.from, deliver_at: self.step,
+                    from: msg.to,
+                    to: msg.from,
+                    deliver_at: self.step,
                     kind: MessageKind::AppendResponse { term, success },
                 });
             }
@@ -362,7 +428,14 @@ impl MaelstromHarness {
         Ok(())
     }
 
-    fn consider_vote(&mut self, voter_id: usize, candidate: usize, term: u64, idx: usize, log_term: u64) -> bool {
+    fn consider_vote(
+        &mut self,
+        voter_id: usize,
+        candidate: usize,
+        term: u64,
+        idx: usize,
+        log_term: u64,
+    ) -> bool {
         let voter = &mut self.nodes[voter_id];
         if !voter.alive || term < voter.term {
             return false;
@@ -371,7 +444,8 @@ impl MaelstromHarness {
             voter.step_down(term);
         }
         let voter_term = voter.last_log_term();
-        let up_to_date = log_term > voter_term || (log_term == voter_term && idx >= voter.log.len());
+        let up_to_date =
+            log_term > voter_term || (log_term == voter_term && idx >= voter.log.len());
         if (voter.voted_for.is_none() || voter.voted_for == Some(candidate)) && up_to_date {
             voter.voted_for = Some(candidate);
             true
@@ -393,12 +467,24 @@ impl MaelstromHarness {
 
     fn client_write(&mut self, node_id: usize) -> Result<(), ModelError> {
         let node = &self.nodes[node_id];
-        let reachable = self.nodes.iter().enumerate().filter(|(p, n)| n.alive && self.links[node_id][*p]).count();
-        if !node.alive || node.role != Role::Leader || node.term < self.highest_elected_term || reachable < QUORUM {
+        let reachable = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(p, n)| n.alive && self.links[node_id][*p])
+            .count();
+        if !node.alive
+            || node.role != Role::Leader
+            || node.term < self.highest_elected_term
+            || reachable < QUORUM
+        {
             return Ok(());
         }
         let term = node.term;
-        let entry = LogEntry { id: self.next_write_id, term };
+        let entry = LogEntry {
+            id: self.next_write_id,
+            term,
+        };
         self.next_write_id += 1;
 
         let node = &mut self.nodes[node_id];
@@ -407,17 +493,27 @@ impl MaelstromHarness {
         node.acks.insert(node_id);
         let (entries, leader_commit) = (node.log.clone(), node.commit_index);
         self.accepted_writes.push(AcceptedWrite {
-            leader: node_id, term, id: entry.id,
+            leader: node_id,
+            term,
+            id: entry.id,
             highest_elected_term_at_accept: self.highest_elected_term,
         });
         self.stats.client_writes += 1;
         self.broadcast(node_id, || MessageKind::AppendEntries {
-            term, entries: entries.clone(), leader_commit,
+            term,
+            entries: entries.clone(),
+            leader_commit,
         });
         Ok(())
     }
 
-    fn append_entries(&mut self, follower_id: usize, term: u64, entries: &[LogEntry], leader_commit: usize) -> bool {
+    fn append_entries(
+        &mut self,
+        follower_id: usize,
+        term: u64,
+        entries: &[LogEntry],
+        leader_commit: usize,
+    ) -> bool {
         let follower = &mut self.nodes[follower_id];
         if !follower.alive || term < follower.term {
             return false;
@@ -430,9 +526,13 @@ impl MaelstromHarness {
             follower.log.truncate(mismatch);
         }
         if follower.log.len() < entries.len() {
-            follower.log.extend_from_slice(&entries[follower.log.len()..]);
+            follower
+                .log
+                .extend_from_slice(&entries[follower.log.len()..]);
         }
-        follower.commit_index = follower.commit_index.max(leader_commit.min(follower.log.len()));
+        follower.commit_index = follower
+            .commit_index
+            .max(leader_commit.min(follower.log.len()));
         true
     }
 
@@ -521,7 +621,10 @@ impl MaelstromHarness {
                 if let Some(prev) = leaders_by_term.insert(node.term, id) {
                     return Err(self.error(
                         "single-writer",
-                        format!("{context}: n{prev} and n{id} are both leaders in term {}", node.term),
+                        format!(
+                            "{context}: n{prev} and n{id} are both leaders in term {}",
+                            node.term
+                        ),
                     ));
                 }
             }
@@ -536,7 +639,10 @@ impl MaelstromHarness {
         }
         for (&committed_index, committed_entry) in &self.committed {
             for (id, node) in self.nodes.iter().enumerate() {
-                if node.role == Role::Leader && node.term >= committed_entry.term && node.log.get(committed_index - 1) != Some(committed_entry) {
+                if node.role == Role::Leader
+                    && node.term >= committed_entry.term
+                    && node.log.get(committed_index - 1) != Some(committed_entry)
+                {
                     return Err(self.error(
                         "committed-write-loss",
                         format!("{context}: leader n{id} term {} lacks committed {committed_entry:?} at index {committed_index}", node.term),
@@ -552,7 +658,13 @@ impl MaelstromHarness {
     }
 
     fn error(&self, property: &'static str, detail: String) -> ModelError {
-        ModelError { trace_id: self.trace_id(), step: self.step, property, detail, trace: self.trace.clone() }
+        ModelError {
+            trace_id: self.trace_id(),
+            step: self.step,
+            property,
+            detail,
+            trace: self.trace.clone(),
+        }
     }
 }
 

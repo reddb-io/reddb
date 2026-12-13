@@ -24,7 +24,6 @@
 //! The version is exposed as a constant — callers must read it from
 //! [`FORMAT_VERSION`] / [`FORMAT_VERSION_V1`] rather than hard-coding.
 
-
 pub use crate::file_format::{
     VECTOR_BTREE_FORMAT_VERSION as FORMAT_VERSION,
     VECTOR_BTREE_FORMAT_VERSION_V1 as FORMAT_VERSION_V1,
@@ -206,7 +205,11 @@ pub fn encode_leaf_cell_v2(
 /// `[key_len: u16 LE, payload_len: u32 LE, key, payload]` — no flag
 /// byte. Only used by tests that build legacy fixtures; production
 /// writes always go through [`encode_leaf_cell_v2`].
-pub fn encode_leaf_cell_v1(key: &[u8], payload: &[u8], out: &mut Vec<u8>) -> Result<(), PageFormatError> {
+pub fn encode_leaf_cell_v1(
+    key: &[u8],
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), PageFormatError> {
     encode_leaf_cell_inner(None, key, payload, out)
 }
 
@@ -217,10 +220,16 @@ fn encode_leaf_cell_inner(
     out: &mut Vec<u8>,
 ) -> Result<(), PageFormatError> {
     if key.len() > u16::MAX as usize {
-        return Err(PageFormatError::FieldTooLarge { field: "key", len: key.len() });
+        return Err(PageFormatError::FieldTooLarge {
+            field: "key",
+            len: key.len(),
+        });
     }
     if payload.len() > u32::MAX as usize {
-        return Err(PageFormatError::FieldTooLarge { field: "payload", len: payload.len() });
+        return Err(PageFormatError::FieldTooLarge {
+            field: "payload",
+            len: payload.len(),
+        });
     }
     out.reserve(usize::from(flags.is_some()) + 6 + key.len() + payload.len());
     if let Some(f) = flags {
@@ -241,7 +250,10 @@ fn encode_leaf_cell_inner(
 /// reported with [`LeafCellFlags::INLINE_RAW`] and the payload bytes
 /// are returned byte-identically — that is the v1 read-compat
 /// contract.
-pub fn decode_leaf_cell(version: u16, bytes: &[u8]) -> Result<(LeafCell<'_>, usize), PageFormatError> {
+pub fn decode_leaf_cell(
+    version: u16,
+    bytes: &[u8],
+) -> Result<(LeafCell<'_>, usize), PageFormatError> {
     let header_len = match version {
         FORMAT_VERSION_V1 => 6,
         FORMAT_VERSION_V2 => 7,
@@ -257,14 +269,29 @@ pub fn decode_leaf_cell(version: u16, bytes: &[u8]) -> Result<(LeafCell<'_>, usi
     };
     let off = header_len - 6;
     let key_len = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
-    let payload_len = u32::from_le_bytes([bytes[off + 2], bytes[off + 3], bytes[off + 4], bytes[off + 5]]) as usize;
-    let total = header_len.checked_add(key_len).and_then(|n| n.checked_add(payload_len)).ok_or(PageFormatError::TruncatedCell)?;
+    let payload_len = u32::from_le_bytes([
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+    ]) as usize;
+    let total = header_len
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(payload_len))
+        .ok_or(PageFormatError::TruncatedCell)?;
     if bytes.len() < total {
         return Err(PageFormatError::TruncatedCell);
     }
     let key = &bytes[header_len..header_len + key_len];
     let payload = &bytes[header_len + key_len..total];
-    Ok((LeafCell { flags, key, payload }, total))
+    Ok((
+        LeafCell {
+            flags,
+            key,
+            payload,
+        },
+        total,
+    ))
 }
 
 /// Errors returned by the page-format codec.
@@ -290,7 +317,10 @@ mod tests {
 
     #[test]
     fn format_version_constant_is_v2() {
-        assert_eq!((FORMAT_VERSION, FORMAT_VERSION_V1, FORMAT_VERSION_V2), (2, 1, 2));
+        assert_eq!(
+            (FORMAT_VERSION, FORMAT_VERSION_V1, FORMAT_VERSION_V2),
+            (2, 1, 2)
+        );
     }
 
     #[test]
@@ -300,12 +330,20 @@ mod tests {
         header.encode(&mut buf).expect("encode");
         let decoded = PageHeader::decode(&buf).expect("decode");
         assert_eq!(decoded, header);
-        assert_eq!((decoded.page_type, decoded.version), (PageType::Overflow, FORMAT_VERSION_V2));
+        assert_eq!(
+            (decoded.page_type, decoded.version),
+            (PageType::Overflow, FORMAT_VERSION_V2)
+        );
     }
 
     #[test]
     fn page_header_round_trips_every_type() {
-        for pt in [PageType::Free, PageType::Leaf, PageType::Internal, PageType::Overflow] {
+        for pt in [
+            PageType::Free,
+            PageType::Leaf,
+            PageType::Internal,
+            PageType::Overflow,
+        ] {
             let mut buf = [0u8; PAGE_HEADER_SIZE];
             PageHeader::new(pt, 42).encode(&mut buf).unwrap();
             let decoded = PageHeader::decode(&buf).unwrap();
@@ -318,7 +356,10 @@ mod tests {
         let mut buf = [0u8; PAGE_HEADER_SIZE];
         buf[0..2].copy_from_slice(&FORMAT_VERSION_V2.to_le_bytes());
         buf[2] = 99;
-        assert_eq!(PageHeader::decode(&buf).unwrap_err(), PageFormatError::UnknownPageType(99));
+        assert_eq!(
+            PageHeader::decode(&buf).unwrap_err(),
+            PageFormatError::UnknownPageType(99)
+        );
     }
 
     #[test]
@@ -326,26 +367,38 @@ mod tests {
         let mut buf = [0u8; PAGE_HEADER_SIZE];
         buf[0..2].copy_from_slice(&7u16.to_le_bytes());
         buf[2] = PageType::Leaf.to_byte();
-        assert_eq!(PageHeader::decode(&buf).unwrap_err(), PageFormatError::UnsupportedVersion(7));
+        assert_eq!(
+            PageHeader::decode(&buf).unwrap_err(),
+            PageFormatError::UnsupportedVersion(7)
+        );
     }
 
     #[test]
     fn page_header_rejects_version_zero() {
         let mut buf = [0u8; PAGE_HEADER_SIZE];
         buf[2] = PageType::Leaf.to_byte();
-        assert_eq!(PageHeader::decode(&buf).unwrap_err(), PageFormatError::UnsupportedVersion(0));
+        assert_eq!(
+            PageHeader::decode(&buf).unwrap_err(),
+            PageFormatError::UnsupportedVersion(0)
+        );
     }
 
     #[test]
     fn page_header_decode_rejects_short_buffer() {
-        assert!(matches!(PageHeader::decode(&[0u8; PAGE_HEADER_SIZE - 1]), Err(PageFormatError::ShortBuffer { .. })));
+        assert!(matches!(
+            PageHeader::decode(&[0u8; PAGE_HEADER_SIZE - 1]),
+            Err(PageFormatError::ShortBuffer { .. })
+        ));
     }
 
     #[test]
     fn leaf_cell_flags_byte_round_trip() {
         for is_pointer in [false, true] {
             for is_compressed in [false, true] {
-                let flags = LeafCellFlags { is_pointer, is_compressed };
+                let flags = LeafCellFlags {
+                    is_pointer,
+                    is_compressed,
+                };
                 assert_eq!(LeafCellFlags::from_byte(flags.to_byte()).unwrap(), flags);
             }
         }
@@ -354,16 +407,25 @@ mod tests {
     #[test]
     fn leaf_cell_flags_reject_reserved_bits() {
         for reserved in [0b0000_0100u8, 0b1000_0000, 0xFF] {
-            assert_eq!(LeafCellFlags::from_byte(reserved).unwrap_err(), PageFormatError::UnknownCellFlags(reserved));
+            assert_eq!(
+                LeafCellFlags::from_byte(reserved).unwrap_err(),
+                PageFormatError::UnknownCellFlags(reserved)
+            );
         }
     }
 
     #[test]
     fn all_four_leaf_cell_shapes_round_trip() {
-        let (key, payload) = (b"vec:42".as_slice(), b"\xDE\xAD\xBE\xEF\x00\x01\x02\x03".as_slice());
+        let (key, payload) = (
+            b"vec:42".as_slice(),
+            b"\xDE\xAD\xBE\xEF\x00\x01\x02\x03".as_slice(),
+        );
         for is_pointer in [false, true] {
             for is_compressed in [false, true] {
-                let flags = LeafCellFlags { is_pointer, is_compressed };
+                let flags = LeafCellFlags {
+                    is_pointer,
+                    is_compressed,
+                };
                 let mut buf = Vec::new();
                 encode_leaf_cell_v2(flags, key, payload, &mut buf).unwrap();
                 let (cell, consumed) = decode_leaf_cell(FORMAT_VERSION_V2, &buf).unwrap();
@@ -400,7 +462,10 @@ mod tests {
         let mut cursor = 0;
         for (k, v) in &cells {
             let (cell, n) = decode_leaf_cell(FORMAT_VERSION_V1, &buf[cursor..]).unwrap();
-            assert_eq!((cell.flags, cell.key, cell.payload), (LeafCellFlags::INLINE_RAW, *k, *v));
+            assert_eq!(
+                (cell.flags, cell.key, cell.payload),
+                (LeafCellFlags::INLINE_RAW, *k, *v)
+            );
             cursor += n;
         }
         assert_eq!(cursor, buf.len());
@@ -423,9 +488,13 @@ mod tests {
             (b"orig-c", b"value-c"),
         ];
         let mut page = vec![0u8; PAGE_HEADER_SIZE];
-        PageHeader { version: FORMAT_VERSION_V1, page_type: PageType::Leaf, cell_count: 3 }
-            .encode(&mut page)
-            .unwrap();
+        PageHeader {
+            version: FORMAT_VERSION_V1,
+            page_type: PageType::Leaf,
+            cell_count: 3,
+        }
+        .encode(&mut page)
+        .unwrap();
         let mut offsets = Vec::new();
         for (k, v) in originals {
             offsets.push(page.len());
@@ -439,9 +508,16 @@ mod tests {
         let header = PageHeader::decode(&page[..PAGE_HEADER_SIZE]).unwrap();
         assert_eq!(header.version, FORMAT_VERSION_V1);
         let mut cursor = PAGE_HEADER_SIZE;
-        for (k, v) in [(originals[0].0, originals[0].1), (originals[1].0, new_value.as_slice()), (originals[2].0, originals[2].1)] {
+        for (k, v) in [
+            (originals[0].0, originals[0].1),
+            (originals[1].0, new_value.as_slice()),
+            (originals[2].0, originals[2].1),
+        ] {
             let (cell, n) = decode_leaf_cell(header.version, &page[cursor..]).unwrap();
-            assert_eq!((cell.flags, cell.key, cell.payload), (LeafCellFlags::INLINE_RAW, k, v));
+            assert_eq!(
+                (cell.flags, cell.key, cell.payload),
+                (LeafCellFlags::INLINE_RAW, k, v)
+            );
             cursor += n;
         }
         assert_eq!(cursor, page.len());
@@ -449,7 +525,12 @@ mod tests {
 
     #[test]
     fn page_type_byte_values_are_stable() {
-        for (pt, byte) in [(PageType::Free, 0), (PageType::Leaf, 1), (PageType::Internal, 2), (PageType::Overflow, 3)] {
+        for (pt, byte) in [
+            (PageType::Free, 0),
+            (PageType::Leaf, 1),
+            (PageType::Internal, 2),
+            (PageType::Overflow, 3),
+        ] {
             assert_eq!(pt.to_byte(), byte);
         }
     }
@@ -459,19 +540,35 @@ mod tests {
         let mut buf = Vec::new();
         encode_leaf_cell_v2(LeafCellFlags::INLINE_RAW, b"abc", b"xyz", &mut buf).unwrap();
         for trunc in 0..buf.len() {
-            assert_eq!(decode_leaf_cell(FORMAT_VERSION_V2, &buf[..trunc]).unwrap_err(), PageFormatError::TruncatedCell, "truncation at {trunc}");
+            assert_eq!(
+                decode_leaf_cell(FORMAT_VERSION_V2, &buf[..trunc]).unwrap_err(),
+                PageFormatError::TruncatedCell,
+                "truncation at {trunc}"
+            );
         }
     }
 
     #[test]
     fn decode_leaf_cell_unknown_version_rejected() {
-        assert_eq!(decode_leaf_cell(99, &[0u8; 16]).unwrap_err(), PageFormatError::UnsupportedVersion(99));
+        assert_eq!(
+            decode_leaf_cell(99, &[0u8; 16]).unwrap_err(),
+            PageFormatError::UnsupportedVersion(99)
+        );
     }
 
     #[test]
     fn encoded_v2_cell_has_flag_byte_then_v1_layout() {
         let (mut v2, mut v1) = (Vec::new(), Vec::new());
-        encode_leaf_cell_v2(LeafCellFlags { is_pointer: true, is_compressed: false }, b"k", b"p", &mut v2).unwrap();
+        encode_leaf_cell_v2(
+            LeafCellFlags {
+                is_pointer: true,
+                is_compressed: false,
+            },
+            b"k",
+            b"p",
+            &mut v2,
+        )
+        .unwrap();
         encode_leaf_cell_v1(b"k", b"p", &mut v1).unwrap();
         assert_eq!(v2[0], FLAG_POINTER);
         assert_eq!(&v2[1..], &v1[..]);

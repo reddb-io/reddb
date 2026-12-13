@@ -145,8 +145,8 @@ pub(super) fn subscriptions_snapshot(
             .copied()
             .unwrap_or(0);
         for sub in collection.subscriptions {
-            let mode = subscription_queue_mode(store.as_ref(), &sub.target_queue)
-                .to_ascii_uppercase();
+            let mode =
+                subscription_queue_mode(store.as_ref(), &sub.target_queue).to_ascii_uppercase();
             let name = if sub.name.is_empty() {
                 format!("{}_to_{}", sub.source, sub.target_queue)
             } else {
@@ -222,12 +222,12 @@ pub(super) fn retention_snapshot(
             if let Some(manager) = store.get_collection(&collection.name) {
                 manager.for_each_entity(|entity| {
                     let ts = match ts_column.as_deref() {
-                        Some("created_at") => {
-                            i64::try_from(entity.created_at).ok().and_then(|v| v.checked_mul(1_000))
-                        }
-                        Some("updated_at") => {
-                            i64::try_from(entity.updated_at).ok().and_then(|v| v.checked_mul(1_000))
-                        }
+                        Some("created_at") => i64::try_from(entity.created_at)
+                            .ok()
+                            .and_then(|v| v.checked_mul(1_000)),
+                        Some("updated_at") => i64::try_from(entity.updated_at)
+                            .ok()
+                            .and_then(|v| v.checked_mul(1_000)),
                         Some(name) => entity
                             .data
                             .as_row()
@@ -359,13 +359,21 @@ pub(super) fn queue_pending_snapshot(
     let mut records = Vec::new();
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
     for entity in queue_meta_pending_entities(&manager) {
-        let Some(row) = entity.data.as_row() else { continue };
-        let Some(queue) = row_text(row, "queue") else { continue };
+        let Some(row) = entity.data.as_row() else {
+            continue;
+        };
+        let Some(queue) = row_text(row, "queue") else {
+            continue;
+        };
         if !collection_is_visible(&queue, visible_collections) {
             continue;
         }
-        let Some(group) = row_text(row, "group") else { continue };
-        let Some(message_id) = row_u64(row, "message_id") else { continue };
+        let Some(group) = row_text(row, "group") else {
+            continue;
+        };
+        let Some(message_id) = row_u64(row, "message_id") else {
+            continue;
+        };
         if !seen_pending.insert((queue.clone(), group.clone(), message_id)) {
             continue;
         }
@@ -436,8 +444,12 @@ pub(super) fn queues_snapshot(
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
     if let Some(manager) = store.get_collection("red.queue.meta") {
         for entity in queue_meta_pending_entities(&manager) {
-            let Some(row) = entity.data.as_row() else { continue };
-            let Some(queue) = row_text(row, "queue") else { continue };
+            let Some(row) = entity.data.as_row() else {
+                continue;
+            };
+            let Some(queue) = row_text(row, "queue") else {
+                continue;
+            };
             let group = row_text(row, "group").unwrap_or_default();
             let message_id = row_u64(row, "message_id").unwrap_or(0);
             if !seen_pending.insert((queue.clone(), group, message_id)) {

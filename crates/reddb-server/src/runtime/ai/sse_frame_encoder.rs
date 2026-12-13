@@ -236,24 +236,53 @@ mod tests {
     use super::*;
 
     fn audit_fixture() -> AuditSummary {
-        AuditSummary { provider: "openai".into(), model: "gpt-4o-mini".into(), prompt_tokens: 123, completion_tokens: 45, cache_hit: false }
+        AuditSummary {
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            prompt_tokens: 123,
+            completion_tokens: 45,
+            cache_hit: false,
+        }
     }
-    fn tok(text: &str) -> String { encode(&Frame::AnswerToken { text: text.into() }) }
+    fn tok(text: &str) -> String {
+        encode(&Frame::AnswerToken { text: text.into() })
+    }
 
     #[test]
     fn event_names_pinned() {
-        assert_eq!((event::SOURCES, event::ANSWER_TOKEN, event::VALIDATION, event::ERROR), ("sources", "answer_token", "validation", "error"));
+        assert_eq!(
+            (
+                event::SOURCES,
+                event::ANSWER_TOKEN,
+                event::VALIDATION,
+                event::ERROR
+            ),
+            ("sources", "answer_token", "validation", "error")
+        );
     }
 
     #[test]
     fn encodes_sources_frame_with_event_and_terminator() {
-        let out = encode(&Frame::Sources { sources_flat: vec![SourceRow { urn: "urn:reddb:row:1".into(), payload: "{\"k\":\"v\"}".into() }] });
-        assert!(out.starts_with("event: sources\n") && out.ends_with("\n\n") && out.contains("data: {") && out.contains("\"urn\":\"urn:reddb:row:1\""));
+        let out = encode(&Frame::Sources {
+            sources_flat: vec![SourceRow {
+                urn: "urn:reddb:row:1".into(),
+                payload: "{\"k\":\"v\"}".into(),
+            }],
+        });
+        assert!(
+            out.starts_with("event: sources\n")
+                && out.ends_with("\n\n")
+                && out.contains("data: {")
+                && out.contains("\"urn\":\"urn:reddb:row:1\"")
+        );
     }
 
     #[test]
     fn encodes_answer_token_frame_with_text_field() {
-        assert_eq!(tok("hello"), "event: answer_token\ndata: {\"text\":\"hello\"}\n\n");
+        assert_eq!(
+            tok("hello"),
+            "event: answer_token\ndata: {\"text\":\"hello\"}\n\n"
+        );
     }
 
     #[test]
@@ -264,44 +293,79 @@ mod tests {
 
     #[test]
     fn encodes_validation_frame_with_full_shape() {
-        let out = encode(&Frame::Validation { ok: true, warnings: vec![], audit: audit_fixture() });
-        assert!(out.starts_with("event: validation\n") && out.contains("\"ok\":true") && out.contains("\"prompt_tokens\":123") && out.contains("\"cache_hit\":false") && out.ends_with("\n\n"));
+        let out = encode(&Frame::Validation {
+            ok: true,
+            warnings: vec![],
+            audit: audit_fixture(),
+        });
+        assert!(
+            out.starts_with("event: validation\n")
+                && out.contains("\"ok\":true")
+                && out.contains("\"prompt_tokens\":123")
+                && out.contains("\"cache_hit\":false")
+                && out.ends_with("\n\n")
+        );
     }
 
     #[test]
     fn validation_carries_warnings_array() {
         let out = encode(&Frame::Validation {
-            ok: false, audit: audit_fixture(),
+            ok: false,
+            audit: audit_fixture(),
             warnings: vec![
-                ValidationWarning { kind: "out_of_range".into(), detail: "[^9] but only 3 sources".into() },
-                ValidationWarning { kind: "mode_fallback".into(), detail: "ollama".into() },
+                ValidationWarning {
+                    kind: "out_of_range".into(),
+                    detail: "[^9] but only 3 sources".into(),
+                },
+                ValidationWarning {
+                    kind: "mode_fallback".into(),
+                    detail: "ollama".into(),
+                },
             ],
         });
-        assert!(out.contains("\"kind\":\"out_of_range\"") && out.contains("\"kind\":\"mode_fallback\"") && out.contains("\"ok\":false"));
+        assert!(
+            out.contains("\"kind\":\"out_of_range\"")
+                && out.contains("\"kind\":\"mode_fallback\"")
+                && out.contains("\"ok\":false")
+        );
     }
 
     #[test]
     fn encodes_error_frame_with_code() {
         assert_eq!(
-            encode(&Frame::Error { code: 413, message: "max_prompt_tokens exceeded".into() }),
+            encode(&Frame::Error {
+                code: 413,
+                message: "max_prompt_tokens exceeded".into()
+            }),
             "event: error\ndata: {\"code\":413,\"message\":\"max_prompt_tokens exceeded\"}\n\n"
         );
     }
 
     #[test]
     fn error_frame_handles_504_timeout() {
-        assert!(encode(&Frame::Error { code: 504, message: "timeout_ms exceeded".into() }).contains("\"code\":504"));
+        assert!(encode(&Frame::Error {
+            code: 504,
+            message: "timeout_ms exceeded".into()
+        })
+        .contains("\"code\":504"));
     }
 
     #[test]
     fn multiline_payload_splits_across_data_lines() {
-        assert_eq!(tok("line1\nline2"), "event: answer_token\ndata: {\"text\":\"line1\\nline2\"}\n\n");
+        assert_eq!(
+            tok("line1\nline2"),
+            "event: answer_token\ndata: {\"text\":\"line1\\nline2\"}\n\n"
+        );
     }
 
     #[test]
     fn encoder_splits_on_literal_newlines_in_payload() {
         let mut out = String::from("event: x\n");
-        for line in "a\nb\nc".split('\n') { out.push_str("data: "); out.push_str(line); out.push('\n'); }
+        for line in "a\nb\nc".split('\n') {
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
         out.push('\n');
         assert_eq!(out, "event: x\ndata: a\ndata: b\ndata: c\n\n");
     }
@@ -309,9 +373,21 @@ mod tests {
     #[test]
     fn frame_terminator_is_double_newline() {
         for frame in [
-            Frame::Sources { sources_flat: vec![] }, Frame::AnswerToken { text: String::new() },
-            Frame::Validation { ok: true, warnings: vec![], audit: audit_fixture() },
-            Frame::Error { code: 500, message: String::new() },
+            Frame::Sources {
+                sources_flat: vec![],
+            },
+            Frame::AnswerToken {
+                text: String::new(),
+            },
+            Frame::Validation {
+                ok: true,
+                warnings: vec![],
+                audit: audit_fixture(),
+            },
+            Frame::Error {
+                code: 500,
+                message: String::new(),
+            },
         ] {
             let out = encode(&frame);
             assert!(out.ends_with("\n\n") && !out.ends_with("\n\n\n"), "{out:?}");
@@ -320,7 +396,12 @@ mod tests {
 
     #[test]
     fn sources_frame_with_empty_list_is_well_formed() {
-        assert_eq!(encode(&Frame::Sources { sources_flat: vec![] }), "event: sources\ndata: {\"sources_flat\":[]}\n\n");
+        assert_eq!(
+            encode(&Frame::Sources {
+                sources_flat: vec![]
+            }),
+            "event: sources\ndata: {\"sources_flat\":[]}\n\n"
+        );
     }
 
     #[test]
@@ -330,18 +411,50 @@ mod tests {
 
     #[test]
     fn encoding_is_deterministic_across_calls() {
-        let f = Frame::Validation { ok: true, warnings: vec![ValidationWarning { kind: "k".into(), detail: "d".into() }], audit: audit_fixture() };
+        let f = Frame::Validation {
+            ok: true,
+            warnings: vec![ValidationWarning {
+                kind: "k".into(),
+                detail: "d".into(),
+            }],
+            audit: audit_fixture(),
+        };
         assert_eq!(encode(&f), encode(&f));
     }
 
     #[test]
     fn event_name_matches_pinned_constants() {
         for (f, exp) in [
-            (Frame::Sources { sources_flat: vec![] }, event::SOURCES),
-            (Frame::AnswerToken { text: String::new() }, event::ANSWER_TOKEN),
-            (Frame::Validation { ok: true, warnings: vec![], audit: audit_fixture() }, event::VALIDATION),
-            (Frame::Error { code: 0, message: String::new() }, event::ERROR),
-        ] { assert_eq!(f.event_name(), exp); }
+            (
+                Frame::Sources {
+                    sources_flat: vec![],
+                },
+                event::SOURCES,
+            ),
+            (
+                Frame::AnswerToken {
+                    text: String::new(),
+                },
+                event::ANSWER_TOKEN,
+            ),
+            (
+                Frame::Validation {
+                    ok: true,
+                    warnings: vec![],
+                    audit: audit_fixture(),
+                },
+                event::VALIDATION,
+            ),
+            (
+                Frame::Error {
+                    code: 0,
+                    message: String::new(),
+                },
+                event::ERROR,
+            ),
+        ] {
+            assert_eq!(f.event_name(), exp);
+        }
     }
 
     #[test]

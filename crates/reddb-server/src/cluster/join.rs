@@ -227,7 +227,14 @@ mod tests {
 
         let req = || JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Data);
         let first = seed.evaluate_join(req()).expect("authorized join succeeds");
-        assert_eq!((first.outcome, first.snapshot.cluster_id, first.snapshot.members.len()), (AdmissionOutcome::Admitted, cid(), 3));
+        assert_eq!(
+            (
+                first.outcome,
+                first.snapshot.cluster_id,
+                first.snapshot.members.len()
+            ),
+            (AdmissionOutcome::Admitted, cid(), 3)
+        );
         assert!(seed.catalog().is_authorized(&ident("CN=node-c")));
         assert!(seed.catalog().assess_baseline().meets_baseline());
         assert!(seed.catalog().is_autodetect_eligible(&ident("CN=node-c")));
@@ -237,7 +244,10 @@ mod tests {
         assert!(!joined.holds_user_ranges() && joined.owned_range_count() == 0);
 
         let second = seed.evaluate_join(req()).expect("idempotent rejoin");
-        assert_eq!((second.outcome, seed.catalog().len()), (AdmissionOutcome::AlreadyMember, 3));
+        assert_eq!(
+            (second.outcome, seed.catalog().len()),
+            (AdmissionOutcome::AlreadyMember, 3)
+        );
     }
 
     #[test]
@@ -251,7 +261,10 @@ mod tests {
             ),
             (
                 JoinRequest::authenticated(other.clone(), ident("CN=node-c"), MemberKind::Data),
-                JoinRejection::WrongCluster { expected: cid(), presented: other },
+                JoinRejection::WrongCluster {
+                    expected: cid(),
+                    presented: other,
+                },
             ),
             (
                 JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Witness),

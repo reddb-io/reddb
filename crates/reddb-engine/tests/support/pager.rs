@@ -48,7 +48,10 @@ pub fn pager_barriers_and_restart() {
     assert_eq!(
         &operations[..5],
         &[
-            Operation::Write(pager_io::dwb_zone_offset(), reddb_file::PAGED_DWB_HEADER_SIZE + reddb_file::PAGED_DWB_ENTRY_SIZE),
+            Operation::Write(
+                pager_io::dwb_zone_offset(),
+                reddb_file::PAGED_DWB_HEADER_SIZE + reddb_file::PAGED_DWB_ENTRY_SIZE
+            ),
             Operation::Sync,
             Operation::Write(u64::from(restart::PAGE_ID) * PAGE_SIZE as u64, PAGE_SIZE),
             Operation::Sync,
@@ -73,8 +76,15 @@ pub fn pager_failure_boundaries() {
         for retain_pending in [false, true] {
             let mut interrupted = MemoryFile::from_bytes(baseline.clone());
             interrupted.fail_at = Some(fail_at);
-            assert!(restart::update(&mut interrupted).is_err(), "boundary {fail_at}");
-            assert_eq!(interrupted.operations.borrow().len(), fail_at, "stop at first I/O failure");
+            assert!(
+                restart::update(&mut interrupted).is_err(),
+                "boundary {fail_at}"
+            );
+            assert_eq!(
+                interrupted.operations.borrow().len(),
+                fail_at,
+                "stop at first I/O failure"
+            );
             let mut reopened = MemoryFile::from_bytes(crash_image(interrupted, retain_pending));
             pager_io::recover_from_dwb(&mut reopened).expect("recover interrupted page write");
             let value = pager_io::read_page(&mut reopened, restart::PAGE_ID, true)
@@ -120,11 +130,18 @@ pub fn pager_frame_bounds_and_read_errors() {
         assert_eq!(restored.as_bytes(), page.as_bytes());
     }
     file.bytes.borrow_mut()[restart::PAGE_ID as usize * PAGE_SIZE + 20] ^= 1;
-    assert!(matches!(pager_io::read_page(&mut file, restart::PAGE_ID, true), Err(pager_io::PagerIoError::Page(_))));
-    pager_io::read_page(&mut file, restart::PAGE_ID, false).expect("authenticated encrypted path can skip page CRC");
+    assert!(matches!(
+        pager_io::read_page(&mut file, restart::PAGE_ID, true),
+        Err(pager_io::PagerIoError::Page(_))
+    ));
+    pager_io::read_page(&mut file, restart::PAGE_ID, false)
+        .expect("authenticated encrypted path can skip page CRC");
     assert!(pager_io::read_page(&mut file, u32::MAX, true).is_err());
     file.fail_len.set(true);
-    assert!(pager_io::read_superblock_zone(&mut file).is_err(), "metadata failure is not an empty file");
+    assert!(
+        pager_io::read_superblock_zone(&mut file).is_err(),
+        "metadata failure is not an empty file"
+    );
     assert!(pager_io::recover_from_dwb(&mut file).is_err());
 }
 
@@ -151,16 +168,26 @@ pub fn pager_multiframe_checkpoint_io_and_crash_recovery() {
     let operations = successful.operations.borrow().clone();
     let bytes: usize = operations
         .iter()
-        .map(|op| match op { Operation::Write(_, len) => *len, Operation::Sync => 0 })
+        .map(|op| match op {
+            Operation::Write(_, len) => *len,
+            Operation::Sync => 0,
+        })
         .sum();
     let frames = count.div_ceil(pager_io::DWB_MAX_PAGES_PER_FRAME);
-    let expected_bytes = count * (2 * PAGE_SIZE + 4) + frames * reddb_file::PAGED_DWB_HEADER_SIZE + pager_io::DWB_ZONE_BYTES;
-    assert_eq!(bytes, expected_bytes, "clear the recovery zone once per batch");
+    let expected_bytes = count * (2 * PAGE_SIZE + 4)
+        + frames * reddb_file::PAGED_DWB_HEADER_SIZE
+        + pager_io::DWB_ZONE_BYTES;
+    assert_eq!(
+        bytes, expected_bytes,
+        "clear the recovery zone once per batch"
+    );
     assert_eq!(sync_count(&operations), 2 * frames + 1);
     for (index, operation) in operations.iter().enumerate() {
         let fail_at = index + 1;
         let prefixes = match operation {
-            Operation::Write(offset, len) if *offset == pager_io::dwb_zone_offset() && *len > PAGE_SIZE => {
+            Operation::Write(offset, len)
+                if *offset == pager_io::dwb_zone_offset() && *len > PAGE_SIZE =>
+            {
                 vec![None, Some(0), Some(4), Some(12), Some(len - 1)]
             }
             _ => vec![None],
@@ -213,7 +240,11 @@ pub fn pager_recovery_failure_boundaries() {
             let mut file = MemoryFile::from_bytes(baseline.clone());
             file.fail_at = Some(fail_at);
             assert!(pager_io::recover_from_dwb(&mut file).is_err());
-            assert_eq!(file.operations.borrow().len(), fail_at, "stop at first recovery I/O failure");
+            assert_eq!(
+                file.operations.borrow().len(),
+                fail_at,
+                "stop at first recovery I/O failure"
+            );
             let mut reopened = MemoryFile::from_bytes(crash_image(file, retain_pending));
             restart::recover(&mut reopened).expect("retry recovery on a fresh handle");
         }
@@ -229,13 +260,15 @@ pub fn pager_superblock_failure_boundaries() {
             let mut file = MemoryFile::from_bytes(baseline.clone());
             let mut slot = [0; reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE];
             slot.copy_from_slice(&baseline[..reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE]);
-            reddb_file::set_database_header_page_count(&mut slot, restart::PAGE_ID + 2).expect("valid header image");
+            reddb_file::set_database_header_page_count(&mut slot, restart::PAGE_ID + 2)
+                .expect("valid header image");
             file.fail_at = Some(fail_at);
             assert!(pager_io::write_superblock_slot(&mut file, &mut slot, 0, 3).is_err());
             assert_eq!(file.operations.borrow().len(), fail_at);
             let mut reopened = MemoryFile::from_bytes(crash_image(file, retain_pending));
             let zone = pager_io::read_superblock_zone(&mut reopened).expect("read surviving root");
-            let selected = reddb_file::select_paged_superblock(&zone).expect("one root always survives");
+            let selected =
+                reddb_file::select_paged_superblock(&zone).expect("one root always survives");
             assert!(selected.generation == 2 || selected.generation == 3);
             let page = pager_io::read_page(&mut reopened, restart::PAGE_ID, true)
                 .expect("root publication leaves existing pages readable");
@@ -248,7 +281,10 @@ fn open_pager(file: MemoryFile, create: bool) -> Pager<MemoryFile, NoWal> {
     Pager::open_owned(
         file,
         "shared-pager.rdb".into(),
-        PagerConfig { cache_size: 2, ..PagerConfig::default() },
+        PagerConfig {
+            cache_size: 2,
+            ..PagerConfig::default()
+        },
         NoWal,
         create,
     )
@@ -256,7 +292,9 @@ fn open_pager(file: MemoryFile, create: bool) -> Pager<MemoryFile, NoWal> {
 }
 
 fn pager_state(pager: &Pager<MemoryFile, NoWal>) -> Vec<u8> {
-    pager.with_file(|file| file.durable.borrow().clone()).expect("read fixture durable bytes")
+    pager
+        .with_file(|file| file.durable.borrow().clone())
+        .expect("read fixture durable bytes")
 }
 
 pub fn pager_orchestration_restart() {
@@ -269,12 +307,20 @@ pub fn pager_orchestration_restart() {
         pager.write_page(id, page).expect("write");
         ids.push(id);
     }
-    assert!(pager.cache_len() <= pager.cache_capacity() && pager.cache_len() < 96, "small cache forces dirty eviction");
+    assert!(
+        pager.cache_len() <= pager.cache_capacity() && pager.cache_len() < 96,
+        "small cache forces dirty eviction"
+    );
     pager.sync().expect("sync allocation and data");
     let pager = open_pager(MemoryFile::from_bytes(pager_state(&pager)), false);
     for (index, id) in ids.iter().enumerate() {
         assert_eq!(
-            pager.read_page(*id).expect("read evicted page").read_cell(0).expect("cell").1,
+            pager
+                .read_page(*id)
+                .expect("read evicted page")
+                .read_cell(0)
+                .expect("cell")
+                .1,
             vec![u8::try_from(index).expect("fixture value fits")]
         );
     }
@@ -286,15 +332,22 @@ pub fn pager_orchestration_restart() {
     let (pending, published) = pager.deferred_reclamation_pages().expect("deferred pages");
     assert_eq!(pending, ids[..4]);
     assert!(published.is_empty());
-    pager.complete_deferred_publication(&[], &pending).expect("publish removed roots");
+    pager
+        .complete_deferred_publication(&[], &pending)
+        .expect("publish removed roots");
     pager.sync().expect("persist freelist");
     let pager = open_pager(MemoryFile::from_bytes(pager_state(&pager)), false);
-    let reused = pager.allocate_page(PageType::BTreeLeaf).expect("reuse free page").page_id();
+    let reused = pager
+        .allocate_page(PageType::BTreeLeaf)
+        .expect("reuse free page")
+        .page_id();
     assert!(
         ids[..4].contains(&reused) || reused == pager_io::FIRST_ALLOCATABLE_PAGE + 96,
         "freelist may also reuse its consumed trunk"
     );
-    pager.sync().expect("mirror allocation ownership to both roots");
+    pager
+        .sync()
+        .expect("mirror allocation ownership to both roots");
     let bytes = pager_state(&pager);
     for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
         let mut damaged = bytes.clone();
@@ -302,7 +355,10 @@ pub fn pager_orchestration_restart() {
         damaged[start..start + reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE].fill(0);
         let recovered = open_pager(MemoryFile::from_bytes(damaged), false);
         assert_ne!(
-            recovered.allocate_page(PageType::BTreeLeaf).expect("allocate through sibling").page_id(),
+            recovered
+                .allocate_page(PageType::BTreeLeaf)
+                .expect("allocate through sibling")
+                .page_id(),
             reused,
             "sibling root cannot reuse live ownership"
         );
@@ -317,16 +373,34 @@ pub fn pager_orchestration_wal_barrier() {
     }
     impl WalBarrier for Barrier {
         fn flush_until(&self, lsn: u64) -> io::Result<()> {
-            assert!(self.operations.borrow().is_empty(), "WAL barrier precedes every data-file write");
+            assert!(
+                self.operations.borrow().is_empty(),
+                "WAL barrier precedes every data-file write"
+            );
             self.seen.set(lsn);
-            if self.failed.get() { Err(io::Error::other("injected WAL failure")) } else { Ok(()) }
+            if self.failed.get() {
+                Err(io::Error::other("injected WAL failure"))
+            } else {
+                Ok(())
+            }
         }
     }
     for fail in [false, true] {
         let file = MemoryFile::default();
         let operations = Rc::clone(&file.operations);
-        let barrier = Barrier { operations: Rc::clone(&operations), failed: Cell::new(fail), seen: Cell::new(0) };
-        let pager = Pager::open_owned(file, "wal.rdb".into(), PagerConfig::default(), barrier, true).expect("pager");
+        let barrier = Barrier {
+            operations: Rc::clone(&operations),
+            failed: Cell::new(fail),
+            seen: Cell::new(0),
+        };
+        let pager = Pager::open_owned(
+            file,
+            "wal.rdb".into(),
+            PagerConfig::default(),
+            barrier,
+            true,
+        )
+        .expect("pager");
         operations.borrow_mut().clear();
         let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
         let id = page.page_id();
@@ -334,7 +408,11 @@ pub fn pager_orchestration_wal_barrier() {
         pager.write_page(id, page).expect("write");
         assert_eq!(pager.flush().is_err(), fail);
         assert_eq!(pager.wal_barrier().seen.get(), 42);
-        assert_eq!(operations.borrow().is_empty(), fail, "failed WAL must prevent home or DWB writes");
+        assert_eq!(
+            operations.borrow().is_empty(),
+            fail,
+            "failed WAL must prevent home or DWB writes"
+        );
     }
     let pager = open_pager(MemoryFile::default(), true);
     let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
@@ -346,7 +424,8 @@ pub fn pager_orchestration_wal_barrier() {
 
 pub fn pager_orchestration_checkpoint_recovery() {
     let mut file = MemoryFile::default();
-    orchestration_restart::create(BorrowedMemoryFile(&mut file)).expect("create shared pager fixture");
+    orchestration_restart::create(BorrowedMemoryFile(&mut file))
+        .expect("create shared pager fixture");
     let initial = file.durable.borrow().clone();
     let mut complete = MemoryFile::from_bytes(initial.clone());
     complete.operations.borrow_mut().clear();
@@ -357,53 +436,109 @@ pub fn pager_orchestration_checkpoint_recovery() {
             let mut interrupted = MemoryFile::from_bytes(initial.clone());
             interrupted.fail_at = Some(fail_at);
             assert!(orchestration_restart::update(BorrowedMemoryFile(&mut interrupted)).is_err());
-            let reopened = open_pager(MemoryFile::from_bytes(crash_image(interrupted, retain_pending)), false);
-            let value = reopened.read_page(orchestration_restart::PAGE_ID).expect("recover whole page").read_cell(0).expect("cell").1;
-            assert!(value == b"before" || value == b"after", "recover a complete page");
+            let reopened = open_pager(
+                MemoryFile::from_bytes(crash_image(interrupted, retain_pending)),
+                false,
+            );
+            let value = reopened
+                .read_page(orchestration_restart::PAGE_ID)
+                .expect("recover whole page")
+                .read_cell(0)
+                .expect("cell")
+                .1;
+            assert!(
+                value == b"before" || value == b"after",
+                "recover a complete page"
+            );
             assert!(reopened.header().expect("header").checkpoint_in_progress);
         }
     }
-    orchestration_restart::recover(BorrowedMemoryFile(&mut complete)).expect("complete interrupted checkpoint");
-    orchestration_restart::verify(BorrowedMemoryFile(&mut complete)).expect("checkpoint survives fresh pager");
+    orchestration_restart::recover(BorrowedMemoryFile(&mut complete))
+        .expect("complete interrupted checkpoint");
+    orchestration_restart::verify(BorrowedMemoryFile(&mut complete))
+        .expect("checkpoint survives fresh pager");
 }
 
 pub(crate) struct BorrowedMemoryFile<'a>(pub(crate) &'a mut MemoryFile);
 impl VfsFile for BorrowedMemoryFile<'_> {
-    fn try_clone(&self) -> io::Result<Self> { Err(io::ErrorKind::Unsupported.into()) }
-    fn file_len(&self) -> io::Result<u64> { self.0.file_len() }
-    fn set_len(&self, size: u64) -> io::Result<()> { self.0.set_len(size) }
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> { self.0.write_all(bytes) }
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { self.0.read(bytes) }
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.0.seek(pos) }
-    fn sync_all(&self) -> io::Result<()> { self.0.sync_all() }
+    fn try_clone(&self) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn file_len(&self) -> io::Result<u64> {
+        self.0.file_len()
+    }
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.0.set_len(size)
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes)
+    }
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes)
+    }
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+    fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
 }
 
 pub fn pager_orchestration_open_policy() {
     assert!(
-        Pager::open_owned(MemoryFile::default(), "empty.rdb".into(), PagerConfig::default(), NoWal, false).is_err(),
+        Pager::open_owned(
+            MemoryFile::default(),
+            "empty.rdb".into(),
+            PagerConfig::default(),
+            NoWal,
+            false
+        )
+        .is_err(),
         "empty existing file is not recreated"
     );
     let mut corrupt = MemoryFile::from_bytes(vec![42; PAGE_SIZE]);
     for create in [true, false] {
-        assert!(Pager::open_owned(BorrowedMemoryFile(&mut corrupt), "corrupt.rdb".into(), PagerConfig::default(), NoWal, create).is_err());
+        assert!(Pager::open_owned(
+            BorrowedMemoryFile(&mut corrupt),
+            "corrupt.rdb".into(),
+            PagerConfig::default(),
+            NoWal,
+            create
+        )
+        .is_err());
     }
-    assert_eq!(*corrupt.bytes.borrow(), vec![42; PAGE_SIZE], "corruption is preserved");
+    assert_eq!(
+        *corrupt.bytes.borrow(),
+        vec![42; PAGE_SIZE],
+        "corruption is preserved"
+    );
     let pager = open_pager(MemoryFile::default(), true);
     let bytes = pager_state(&pager);
     let mut partial = bytes.clone();
     partial.extend_from_slice(&[1; 17]);
     let reopened = open_pager(MemoryFile::from_bytes(partial), false);
-    assert_eq!(reopened.allocate_page(PageType::BTreeLeaf).expect("allocate past partial tail").page_id(), pager_io::FIRST_ALLOCATABLE_PAGE + 1);
+    assert_eq!(
+        reopened
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate past partial tail")
+            .page_id(),
+        pager_io::FIRST_ALLOCATABLE_PAGE + 1
+    );
     let read_only = Pager::open_owned(
         MemoryFile::from_bytes(bytes),
         "readonly.rdb".into(),
-        PagerConfig { read_only: true, ..PagerConfig::default() },
+        PagerConfig {
+            read_only: true,
+            ..PagerConfig::default()
+        },
         NoWal,
         false,
     )
     .expect("read only opens");
     assert!(read_only.allocate_page(PageType::BTreeLeaf).is_err());
-    assert!(read_only.free_page(pager_io::FIRST_ALLOCATABLE_PAGE).is_err());
+    assert!(read_only
+        .free_page(pager_io::FIRST_ALLOCATABLE_PAGE)
+        .is_err());
     assert!(read_only.complete_checkpoint(42).is_err());
 }
 
@@ -411,7 +546,10 @@ pub fn pager_orchestration_allocation_fence() {
     let initial = open_pager(MemoryFile::default(), true);
     // Without a recovery journal, the trunk stays on disk until its last ID
     // (the trunk itself) is consumed. Exercise that same two-superblock fence.
-    let id = initial.allocate_page(PageType::BTreeLeaf).expect("allocate").page_id();
+    let id = initial
+        .allocate_page(PageType::BTreeLeaf)
+        .expect("allocate")
+        .page_id();
     initial.sync().expect("persist allocated pages");
     initial.free_page(id).expect("free");
     initial.sync().expect("persist freelist trunk");
@@ -430,35 +568,89 @@ pub fn pager_orchestration_allocation_fence() {
             })
             .expect("inject ownership fence failure");
         assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
-        pager.with_file(|file| file.fail_at = None).expect("restore file I/O");
-        pager.allocate_page(PageType::BTreeLeaf).expect("retry completes both fences before reuse");
+        pager
+            .with_file(|file| file.fail_at = None)
+            .expect("restore file I/O");
+        pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("retry completes both fences before reuse");
         let bytes = pager_state(&pager);
         for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
             let start = copy * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE;
-            let header = reddb_file::decode_database_header(&bytes[start..start + reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE])
-                .expect("valid fenced root");
-            assert_ne!(header.freelist_head, trunk, "both roots relinquish consumed trunk before reuse");
+            let header = reddb_file::decode_database_header(
+                &bytes[start..start + reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE],
+            )
+            .expect("valid fenced root");
+            assert_ne!(
+                header.freelist_head, trunk,
+                "both roots relinquish consumed trunk before reuse"
+            );
         }
     }
 }
 
 pub const CASES: [(&str, fn()); 18] = [
-    ("pager_eviction_batch_stays_within_one_frame", eviction::pager_eviction_batch_stays_within_one_frame),
-    ("pager_sparse_dirty_pages_share_a_protected_batch", eviction::pager_sparse_dirty_pages_share_a_protected_batch),
-    ("pager_dirty_eviction_recovers_a_torn_home_write", eviction::pager_dirty_eviction_recovers_a_torn_home_write),
-    ("pager_dirty_eviction_obeys_wal_barrier", eviction::pager_dirty_eviction_obeys_wal_barrier),
-    ("btree_persisted_round_trip", btree::btree_persisted_round_trip),
-    ("btree_reclamation_and_cursor_lifetime", btree::btree_reclamation_and_cursor_lifetime),
-    ("btree_bounds_and_corruption", btree::btree_bounds_and_corruption),
+    (
+        "pager_eviction_batch_stays_within_one_frame",
+        eviction::pager_eviction_batch_stays_within_one_frame,
+    ),
+    (
+        "pager_sparse_dirty_pages_share_a_protected_batch",
+        eviction::pager_sparse_dirty_pages_share_a_protected_batch,
+    ),
+    (
+        "pager_dirty_eviction_recovers_a_torn_home_write",
+        eviction::pager_dirty_eviction_recovers_a_torn_home_write,
+    ),
+    (
+        "pager_dirty_eviction_obeys_wal_barrier",
+        eviction::pager_dirty_eviction_obeys_wal_barrier,
+    ),
+    (
+        "btree_persisted_round_trip",
+        btree::btree_persisted_round_trip,
+    ),
+    (
+        "btree_reclamation_and_cursor_lifetime",
+        btree::btree_reclamation_and_cursor_lifetime,
+    ),
+    (
+        "btree_bounds_and_corruption",
+        btree::btree_bounds_and_corruption,
+    ),
     ("pager_orchestration_restart", pager_orchestration_restart),
-    ("pager_orchestration_allocation_fence", pager_orchestration_allocation_fence),
-    ("pager_orchestration_wal_barrier", pager_orchestration_wal_barrier),
-    ("pager_orchestration_checkpoint_recovery", pager_orchestration_checkpoint_recovery),
-    ("pager_orchestration_open_policy", pager_orchestration_open_policy),
+    (
+        "pager_orchestration_allocation_fence",
+        pager_orchestration_allocation_fence,
+    ),
+    (
+        "pager_orchestration_wal_barrier",
+        pager_orchestration_wal_barrier,
+    ),
+    (
+        "pager_orchestration_checkpoint_recovery",
+        pager_orchestration_checkpoint_recovery,
+    ),
+    (
+        "pager_orchestration_open_policy",
+        pager_orchestration_open_policy,
+    ),
     ("pager_barriers_and_restart", pager_barriers_and_restart),
     ("pager_failure_boundaries", pager_failure_boundaries),
-    ("pager_multiframe_checkpoint_io_and_crash_recovery", pager_multiframe_checkpoint_io_and_crash_recovery),
-    ("pager_frame_bounds_and_read_errors", pager_frame_bounds_and_read_errors),
-    ("pager_superblock_failure_boundaries", pager_superblock_failure_boundaries),
-    ("pager_recovery_failure_boundaries", pager_recovery_failure_boundaries),
+    (
+        "pager_multiframe_checkpoint_io_and_crash_recovery",
+        pager_multiframe_checkpoint_io_and_crash_recovery,
+    ),
+    (
+        "pager_frame_bounds_and_read_errors",
+        pager_frame_bounds_and_read_errors,
+    ),
+    (
+        "pager_superblock_failure_boundaries",
+        pager_superblock_failure_boundaries,
+    ),
+    (
+        "pager_recovery_failure_boundaries",
+        pager_recovery_failure_boundaries,
+    ),
 ];

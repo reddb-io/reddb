@@ -386,7 +386,9 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(manifest
             .append_only_segments
             .iter()
-            .filter(|s| s.state == AppendOnlySegmentState::Active && matches_retention_cutoff(s, cutoffs))
+            .filter(|s| {
+                s.state == AppendOnlySegmentState::Active && matches_retention_cutoff(s, cutoffs)
+            })
             .take(limit)
             .map(|s| (s.collection.clone(), s.segment_id))
             .collect())
@@ -431,10 +433,12 @@ fn matches_retention_cutoff(
     entry: &AppendOnlySegmentManifestEntry,
     cutoffs: &BTreeMap<String, (i64, String)>,
 ) -> bool {
-    cutoffs.get(&entry.collection).is_some_and(|(cutoff, column)| {
-        entry.retention_timestamp_column.as_ref() == Some(column)
-            && entry.retention_max_ms.is_some_and(|max| max < *cutoff)
-    })
+    cutoffs
+        .get(&entry.collection)
+        .is_some_and(|(cutoff, column)| {
+            entry.retention_timestamp_column.as_ref() == Some(column)
+                && entry.retention_max_ms.is_some_and(|max| max < *cutoff)
+        })
 }
 
 pub(super) fn next_unverified_from_manifest(

@@ -29,7 +29,11 @@ fn ddl_already_exists_or_err(
 ) -> CommandResult {
     let msg = format!("{label} '{name}' already exists");
     if if_not_exists {
-        Ok(RuntimeQueryResult::ok_message(raw_query.to_string(), &msg, "create"))
+        Ok(RuntimeQueryResult::ok_message(
+            raw_query.to_string(),
+            &msg,
+            "create",
+        ))
     } else {
         Err(RedDBError::Query(msg))
     }
@@ -460,12 +464,19 @@ impl RedDBRuntime {
             analytics_config,
         );
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if !self.inner.db.snapshot().contract_save_publishes_immediately() {
+        if !self
+            .inner
+            .db
+            .snapshot()
+            .contract_save_publishes_immediately()
+        {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -498,10 +509,13 @@ impl RedDBRuntime {
                 };
                 let result = self.execute_create_vector(raw_query, &create)?;
                 if let Some(description) = &query.description {
-                    if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
+                    if let Some(mut contract) =
+                        self.inner.db.snapshot().collection_contract(&query.name)
+                    {
                         contract.description = Some(description.clone());
                         self.inner
-                            .db.snapshot()
+                            .db
+                            .snapshot()
                             .save_collection_contract(contract)
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
                         self.schema_vocabulary_sync_descriptions(&query.name);
@@ -516,7 +530,8 @@ impl RedDBRuntime {
                 let store = self.inner.db.snapshot().store();
                 crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .persist_metadata()
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 // Eagerly construct the state so the TurboExtent (if
@@ -632,7 +647,12 @@ impl RedDBRuntime {
         self.check_ddl_writable_collection(&query.name)?;
         let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_some() {
-            return ddl_already_exists_or_err(raw_query, "vector", &query.name, query.if_not_exists);
+            return ddl_already_exists_or_err(
+                raw_query,
+                "vector",
+                &query.name,
+                query.if_not_exists,
+            );
         }
 
         store
@@ -764,8 +784,10 @@ impl RedDBRuntime {
             );
         }
 
-        let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
+        let actual = polymorphic_resolver::resolve(
+            &query.name,
+            &self.inner.db.snapshot().catalog_model_snapshot(),
+        )?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -2021,7 +2043,10 @@ impl RedDBRuntime {
             .map(|contract| contract.declared_model)
             .map(Ok)
             .unwrap_or_else(|| {
-                polymorphic_resolver::resolve(name, &self.inner.db.snapshot().catalog_model_snapshot())
+                polymorphic_resolver::resolve(
+                    name,
+                    &self.inner.db.snapshot().catalog_model_snapshot(),
+                )
             })?;
         polymorphic_resolver::ensure_model_match(expected_model, actual)?;
         if expected_model == CollectionModel::Metrics {
@@ -2042,8 +2067,10 @@ impl RedDBRuntime {
             return ddl_missing_or_err(raw_query, label, &query.name, query.if_exists, "truncate");
         }
 
-        let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
+        let actual = polymorphic_resolver::resolve(
+            &query.name,
+            &self.inner.db.snapshot().catalog_model_snapshot(),
+        )?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -2061,7 +2088,10 @@ impl RedDBRuntime {
         let affected = self.truncate_collection_entities(&query.name)?;
         // Emit 1 truncate event (not N delete events) for event-enabled collections.
         crate::runtime::mutation::emit_truncate_event_for_collection(self, &query.name, affected)?;
-        self.inner.db.snapshot().invalidate_vector_index(&query.name);
+        self.inner
+            .db
+            .snapshot()
+            .invalidate_vector_index(&query.name);
         self.clear_table_planner_stats(&query.name);
         self.invalidate_result_cache();
 
@@ -2143,7 +2173,10 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.forget_dropped_table_rls(name)?;
         self.inner.db.snapshot().invalidate_vector_index(name);
-        self.inner.db.snapshot().clear_collection_default_ttl_ms(name);
+        self.inner
+            .db
+            .snapshot()
+            .clear_collection_default_ttl_ms(name);
         self.inner
             .db
             .snapshot()
@@ -2357,7 +2390,10 @@ fn find_declared_col_mut<'a>(
     contract: &'a mut crate::physical::CollectionContract,
     name: &str,
 ) -> Option<&'a mut crate::physical::DeclaredColumnContract> {
-    contract.declared_columns.iter_mut().find(|c| c.name == name)
+    contract
+        .declared_columns
+        .iter_mut()
+        .find(|c| c.name == name)
 }
 
 fn find_table_col_mut<'a>(
@@ -2412,7 +2448,8 @@ fn apply_alter_operations_to_contract(
                     declared.not_null = *not_null;
                 }
                 if let Some(table_def) = contract.table_def.as_mut() {
-                    if let Some(col_def) = table_def.columns.iter_mut().find(|c| c.name == *column) {
+                    if let Some(col_def) = table_def.columns.iter_mut().find(|c| c.name == *column)
+                    {
                         col_def.nullable = !*not_null;
                     }
                     let is_col_not_null = |c: &reddb_types::Constraint| {
@@ -2465,7 +2502,11 @@ fn apply_alter_operations_to_contract(
                 }
             }
             AlterOperation::AddColumn(column) => {
-                if !contract.declared_columns.iter().any(|existing| existing.name == column.name) {
+                if !contract
+                    .declared_columns
+                    .iter()
+                    .any(|existing| existing.name == column.name)
+                {
                     contract
                         .declared_columns
                         .push(declared_column_contract_from_ddl(column));
@@ -2498,7 +2539,9 @@ fn apply_alter_operations_to_contract(
                 }
             }
             AlterOperation::DropColumn(name) => {
-                contract.declared_columns.retain(|column| column.name != *name);
+                contract
+                    .declared_columns
+                    .retain(|column| column.name != *name);
                 if let Some(table_def) = contract.table_def.as_mut() {
                     if let Some(index) = table_def.column_index(name) {
                         table_def.columns.remove(index);
@@ -2513,7 +2556,11 @@ fn apply_alter_operations_to_contract(
                 }
             }
             AlterOperation::RenameColumn { from, to } => {
-                if contract.declared_columns.iter().any(|column| column.name == *to) {
+                if contract
+                    .declared_columns
+                    .iter()
+                    .any(|column| column.name == *to)
+                {
                     continue;
                 }
                 if let Some(column) = find_declared_col_mut(contract, from) {
@@ -2584,14 +2631,19 @@ fn apply_alter_operations_to_contract(
             }
             AlterOperation::AddAnalytics(views) => {
                 for view in views {
-                    if !contract.analytics_config.iter().any(|existing| existing.output == view.output)
+                    if !contract
+                        .analytics_config
+                        .iter()
+                        .any(|existing| existing.output == view.output)
                     {
                         contract.analytics_config.push(view.clone());
                     }
                 }
             }
             AlterOperation::DropAnalytics(output) => {
-                contract.analytics_config.retain(|view| view.output != *output);
+                contract
+                    .analytics_config
+                    .retain(|view| view.output != *output);
             }
         }
     }
@@ -2875,7 +2927,8 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner
-        .db.snapshot()
+        .db
+        .snapshot()
         .save_collection_contract(event_queue_collection_contract(queue))
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
     store.set_config_tree(
@@ -3030,14 +3083,18 @@ mod tests {
         for table in ["duplicated", "clean"] {
             let mgr = store.get_collection(table).expect("collection");
             assert!(mgr.has_backing(), "{table} must be read from disk");
-            assert!(mgr.query_all(|_| true).is_empty(), "{table} must have no row in memory");
+            assert!(
+                mgr.query_all(|_| true).is_empty(),
+                "{table} must have no row in memory"
+            );
         }
         let err = rt
             .execute_query("CREATE UNIQUE INDEX idx_duplicated_id ON duplicated (id)")
             .expect_err("the duplicates are on disk");
         assert!(err.to_string().contains("share the same (id) key"), "{err}");
 
-        rt.execute_query("CREATE UNIQUE INDEX idx_clean_id ON clean (id)").expect("no duplicates");
+        rt.execute_query("CREATE UNIQUE INDEX idx_clean_id ON clean (id)")
+            .expect("no duplicates");
         let err = rt
             .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
             .expect_err("a duplicate of a row on disk");
@@ -3052,10 +3109,13 @@ mod tests {
         f: impl FnOnce(&RedDBRuntime) -> T,
     ) -> T {
         let rt = mem_rt();
-        rt.execute_query(&format!("CREATE TABLE {table} (id INT)")).unwrap();
+        rt.execute_query(&format!("CREATE TABLE {table} (id INT)"))
+            .unwrap();
         let store = wire_auth_store(&rt);
         if policy_only {
-            store.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+            store.set_enforcement_mode(
+                crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
+            );
         }
         attach_and_run(&rt, &store, user, policy, || f(&rt))
     }
@@ -3069,7 +3129,10 @@ mod tests {
             false,
             |rt| rt.execute_query("DROP TABLE foo").unwrap_err(),
         );
-        assert!(format!("{err}").contains("denied by IAM policy"), "got: {err}");
+        assert!(
+            format!("{err}").contains("denied by IAM policy"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -3080,7 +3143,10 @@ mod tests {
             make_policy(
                 "allow-drop-bar",
                 "drop",
-                ResourcePattern::Exact { kind: "collection".into(), name: "bar".into() },
+                ResourcePattern::Exact {
+                    kind: "collection".into(),
+                    name: "bar".into(),
+                },
             ),
             false,
             |rt| rt.execute_query("DROP TABLE bar").unwrap(),
@@ -3107,7 +3173,10 @@ mod tests {
             true,
             |rt| rt.execute_query("TRUNCATE TABLE qux").unwrap_err(),
         );
-        assert!(format!("{err}").contains("denied by IAM policy"), "got: {err}");
+        assert!(
+            format!("{err}").contains("denied by IAM policy"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -3122,17 +3191,34 @@ mod tests {
             ],
         );
         let truncated = rt.execute_query("TRUNCATE TABLE users").unwrap();
-        assert_eq!((truncated.statement_type, truncated.affected_rows), ("truncate", 0));
-        assert!(rt.execute_query("SELECT id FROM users").unwrap().result.records.is_empty());
-
-        rt.execute_query("INSERT INTO users (id, name) VALUES (3, 'cy')").unwrap();
         assert_eq!(
-            rt.execute_query("SELECT name FROM users WHERE id = 3").unwrap().result.records[0]
+            (truncated.statement_type, truncated.affected_rows),
+            ("truncate", 0)
+        );
+        assert!(rt
+            .execute_query("SELECT id FROM users")
+            .unwrap()
+            .result
+            .records
+            .is_empty());
+
+        rt.execute_query("INSERT INTO users (id, name) VALUES (3, 'cy')")
+            .unwrap();
+        assert_eq!(
+            rt.execute_query("SELECT name FROM users WHERE id = 3")
+                .unwrap()
+                .result
+                .records[0]
                 .get("name"),
             Some(&Value::text("cy"))
         );
         assert!(rt.db().collection_contract("users").is_some());
-        assert!(rt.inner.index_store.list_indices("users").iter().any(|i| i.name == "idx_users_id"));
+        assert!(rt
+            .inner
+            .index_store
+            .list_indices("users")
+            .iter()
+            .any(|i| i.name == "idx_users_id"));
     }
 
     #[test]
@@ -3151,7 +3237,9 @@ mod tests {
     #[test]
     fn truncate_system_schema_is_read_only() {
         let rt = mem_rt();
-        let err = rt.execute_query("TRUNCATE COLLECTION red.collections").unwrap_err();
+        let err = rt
+            .execute_query("TRUNCATE COLLECTION red.collections")
+            .unwrap_err();
         assert!(format!("{err}").contains("system schema is read-only"));
     }
 
@@ -3169,7 +3257,13 @@ mod tests {
         );
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(events.len(), 1);
-        assert_collection_event(events[0].as_object().unwrap(), "truncate", "users", "entities_count", 3);
+        assert_collection_event(
+            events[0].as_object().unwrap(),
+            "truncate",
+            "users",
+            "entities_count",
+            3,
+        );
     }
 
     #[test]
@@ -3183,7 +3277,12 @@ mod tests {
                 "TRUNCATE TABLE plain",
             ],
         );
-        assert!(rt.execute_query("SELECT id FROM plain").unwrap().result.records.is_empty());
+        assert!(rt
+            .execute_query("SELECT id FROM plain")
+            .unwrap()
+            .result
+            .records
+            .is_empty());
     }
 
     #[test]
@@ -3207,7 +3306,9 @@ mod tests {
             "final_entities_count",
             2,
         );
-        assert!(format!("{}", rt.execute_query("SELECT id FROM users").unwrap_err()).contains("users"));
+        assert!(
+            format!("{}", rt.execute_query("SELECT id FROM users").unwrap_err()).contains("users")
+        );
     }
 
     #[test]
@@ -3221,7 +3322,9 @@ mod tests {
                 "DROP TABLE plain",
             ],
         );
-        assert!(format!("{}", rt.execute_query("SELECT id FROM plain").unwrap_err()).contains("plain"));
+        assert!(
+            format!("{}", rt.execute_query("SELECT id FROM plain").unwrap_err()).contains("plain")
+        );
     }
 
     fn run_and_peek_events(sqls: &[&str], queue: &str) -> Vec<JsonValue> {
@@ -3242,7 +3345,14 @@ mod tests {
             "items_events",
         );
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].as_object().unwrap().get("op").and_then(JsonValue::as_str), Some("insert"));
+        assert_eq!(
+            events[0]
+                .as_object()
+                .unwrap()
+                .get("op")
+                .and_then(JsonValue::as_str),
+            Some("insert")
+        );
     }
 
     #[test]
@@ -3259,7 +3369,12 @@ mod tests {
         let ev = events[0].as_object().unwrap();
         assert_eq!(ev.get("op").and_then(JsonValue::as_str), Some("insert"));
         assert_eq!(
-            ev.get("after").unwrap().as_object().unwrap().get("status").and_then(JsonValue::as_str),
+            ev.get("after")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("status")
+                .and_then(JsonValue::as_str),
             Some("active")
         );
     }
@@ -3277,7 +3392,14 @@ mod tests {
             "items_events",
         );
         assert_eq!(events.len(), 1, "expected 1 event: {events:?}");
-        assert_eq!(events[0].as_object().unwrap().get("op").and_then(JsonValue::as_str), Some("insert"));
+        assert_eq!(
+            events[0]
+                .as_object()
+                .unwrap()
+                .get("op")
+                .and_then(JsonValue::as_str),
+            Some("insert")
+        );
     }
 
     #[test]
@@ -3292,7 +3414,14 @@ mod tests {
             "users_events",
         );
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].as_object().unwrap().get("op").and_then(JsonValue::as_str), Some("delete"));
+        assert_eq!(
+            events[0]
+                .as_object()
+                .unwrap()
+                .get("op")
+                .and_then(JsonValue::as_str),
+            Some("delete")
+        );
     }
 
     #[test]
@@ -3314,11 +3443,12 @@ mod tests {
     fn rows_inserted_together_after_add_column_keep_its_values() {
         let dir = tempfile::tempdir().expect("directory");
         let path = dir.path().join("alter.rdb");
-        let text_field = |rec: &crate::storage::query::unified::UnifiedRecord, name: &str| match rec.get(name) {
-            Some(Value::Text(t)) => Some(t.to_string()),
-            Some(Value::Null) | None => None,
-            other => panic!("{name}: {other:?}"),
-        };
+        let text_field =
+            |rec: &crate::storage::query::unified::UnifiedRecord, name: &str| match rec.get(name) {
+                Some(Value::Text(t)) => Some(t.to_string()),
+                Some(Value::Null) | None => None,
+                other => panic!("{name}: {other:?}"),
+            };
         let values = |rt: &RedDBRuntime| {
             rt.execute_query("SELECT id, e FROM t ORDER BY id")
                 .expect("select")
@@ -3367,13 +3497,22 @@ mod tests {
                 ],
             );
             assert_eq!(values(&rt), expected, "in memory");
-            assert_eq!(groups(&rt, "SELECT e, COUNT(*) AS n FROM t GROUP BY e"), expected_groups);
-            assert_eq!(groups(&rt, "SELECT g, e, COUNT(*) AS n FROM t GROUP BY g, e"), expected_groups);
+            assert_eq!(
+                groups(&rt, "SELECT e, COUNT(*) AS n FROM t GROUP BY e"),
+                expected_groups
+            );
+            assert_eq!(
+                groups(&rt, "SELECT g, e, COUNT(*) AS n FROM t GROUP BY g, e"),
+                expected_groups
+            );
             rt.checkpoint().expect("checkpoint");
         }
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
         assert_eq!(values(&rt), expected, "after a reopen");
-        assert_eq!(groups(&rt, "SELECT g, e, COUNT(*) AS n FROM t GROUP BY g, e"), expected_groups);
+        assert_eq!(
+            groups(&rt, "SELECT g, e, COUNT(*) AS n FROM t GROUP BY g, e"),
+            expected_groups
+        );
     }
 
     #[test]
@@ -3388,7 +3527,8 @@ mod tests {
         );
         let contract = rt.db().collection_contract("items").unwrap();
         assert!(!contract.declared_columns.iter().any(|c| c.name == "secret"));
-        rt.execute_query("ALTER TABLE items ENABLE ROW LEVEL SECURITY").unwrap();
+        rt.execute_query("ALTER TABLE items ENABLE ROW LEVEL SECURITY")
+            .unwrap();
         assert!(contract.subscriptions.iter().any(|s| s.enabled));
     }
 
@@ -3396,7 +3536,10 @@ mod tests {
     fn create_vector_marks_collection_as_turbo_baseline() {
         let rt = mem_rt();
         rt.execute_query("CREATE VECTOR embeddings DIM 4").unwrap();
-        assert!(crate::runtime::vector_turbo_kind::is_turbo(&rt.db().store(), "embeddings"));
+        assert!(crate::runtime::vector_turbo_kind::is_turbo(
+            &rt.db().store(),
+            "embeddings"
+        ));
         assert!(rt.db().turbo_state("embeddings").is_some());
     }
 
@@ -3404,15 +3547,22 @@ mod tests {
     fn create_table_does_not_mark_turbo() {
         let rt = mem_rt();
         rt.execute_query("CREATE TABLE plain (id INT)").unwrap();
-        assert!(!crate::runtime::vector_turbo_kind::is_turbo(&rt.db().store(), "plain"));
+        assert!(!crate::runtime::vector_turbo_kind::is_turbo(
+            &rt.db().store(),
+            "plain"
+        ));
         assert!(rt.db().turbo_state("plain").is_none());
     }
 
     #[test]
     fn create_collection_kind_vector_turbo_still_marked() {
         let rt = mem_rt();
-        rt.execute_query("CREATE COLLECTION turbo_v KIND vector.turbo DIM 4").unwrap();
-        assert!(crate::runtime::vector_turbo_kind::is_turbo(&rt.db().store(), "turbo_v"));
+        rt.execute_query("CREATE COLLECTION turbo_v KIND vector.turbo DIM 4")
+            .unwrap();
+        assert!(crate::runtime::vector_turbo_kind::is_turbo(
+            &rt.db().store(),
+            "turbo_v"
+        ));
         assert!(rt.db().turbo_state("turbo_v").is_some());
     }
 
@@ -3443,7 +3593,10 @@ mod tests {
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Closed);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Flag);
         let vision = policy.vision.as_ref().expect("vision");
-        assert_eq!((vision.image_field.as_str(), vision.model.as_str()), ("photo", "gpt-4o"));
+        assert_eq!(
+            (vision.image_field.as_str(), vision.model.as_str()),
+            ("photo", "gpt-4o")
+        );
     }
 
     #[test]
@@ -3456,7 +3609,11 @@ mod tests {
                  )",
             )
             .unwrap_err();
-        assert!(err.to_string().contains("cannot serve the 'embed' modality"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("cannot serve the 'embed' modality"),
+            "{err}"
+        );
         assert!(rt.db().store().get_collection("bad").is_none());
     }
 
@@ -3476,17 +3633,31 @@ mod tests {
                     "ALTER COLLECTION contacts ALTER COLUMN balance SET DESCRIPTION 'Account balance'",
                 ],
             );
-            let c = rt.db().collection_contract("contacts").expect("table contract");
+            let c = rt
+                .db()
+                .collection_contract("contacts")
+                .expect("table contract");
             assert_eq!(c.description.as_deref(), Some("Contact records"));
-            assert_eq!(c.declared_columns[0].description.as_deref(), Some("Contact address"));
-            assert_eq!(c.declared_columns[1].description.as_deref(), Some("Account balance"));
+            assert_eq!(
+                c.declared_columns[0].description.as_deref(),
+                Some("Contact address")
+            );
+            assert_eq!(
+                c.declared_columns[1].description.as_deref(),
+                Some("Account balance")
+            );
             assert!(!c.declared_columns[1].description_generated);
-            let show = rt.execute_query("SHOW CREATE TABLE contacts").expect("show create");
+            let show = rt
+                .execute_query("SHOW CREATE TABLE contacts")
+                .expect("show create");
             let Some(Value::Text(ddl)) = show.result.records[0].get("ddl") else {
                 panic!("DDL text");
             };
             assert!(ddl.contains("DESCRIPTION 'Account balance'"), "{ddl}");
-            assert!(ddl.contains("WITH (DESCRIPTION = 'Contact records')"), "{ddl}");
+            assert!(
+                ddl.contains("WITH (DESCRIPTION = 'Contact records')"),
+                "{ddl}"
+            );
             assert_eq!(
                 rt.execute_query("SELECT description FROM red.collections WHERE name = 'contacts'")
                     .unwrap()
@@ -3504,17 +3675,28 @@ mod tests {
                 Some(&Value::text("Contact address"))
             );
             assert!(rt
-                .execute_query("ALTER COLLECTION contacts ALTER COLUMN missing SET DESCRIPTION 'Nope'")
+                .execute_query(
+                    "ALTER COLLECTION contacts ALTER COLUMN missing SET DESCRIPTION 'Nope'"
+                )
                 .is_err());
             rt.checkpoint().expect("checkpoint");
         }
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
-            reopened.db().collection_contract("articles").unwrap().description.as_deref(),
+            reopened
+                .db()
+                .collection_contract("articles")
+                .unwrap()
+                .description
+                .as_deref(),
             Some("Editorial articles")
         );
         assert_eq!(
-            reopened.db().collection_contract("contacts").unwrap().declared_columns[1]
+            reopened
+                .db()
+                .collection_contract("contacts")
+                .unwrap()
+                .declared_columns[1]
                 .description
                 .as_deref(),
             Some("Account balance")
@@ -3542,12 +3724,20 @@ mod tests {
             )
             .expect("save generated"));
         let generated = rt.db().collection_contract("readings").unwrap();
-        assert_eq!(generated.declared_columns[0].description.as_deref(), Some("Manual"));
+        assert_eq!(
+            generated.declared_columns[0].description.as_deref(),
+            Some("Manual")
+        );
         assert!(!generated.declared_columns[0].description_generated);
-        assert_eq!(generated.declared_columns[1].description.as_deref(), Some("Generated amount"));
+        assert_eq!(
+            generated.declared_columns[1].description.as_deref(),
+            Some("Generated amount")
+        );
         assert!(generated.declared_columns[1].description_generated);
-        rt.execute_query("ALTER COLLECTION readings ALTER COLUMN amount SET DESCRIPTION 'Manual amount'")
-            .expect("manual override");
+        rt.execute_query(
+            "ALTER COLLECTION readings ALTER COLUMN amount SET DESCRIPTION 'Manual amount'",
+        )
+        .expect("manual override");
         assert!(!rt
             .db()
             .save_generated_descriptions_if_version(
@@ -3559,7 +3749,10 @@ mod tests {
             )
             .expect("stale rejected"));
         let updated = rt.db().collection_contract("readings").unwrap();
-        assert_eq!(updated.declared_columns[1].description.as_deref(), Some("Manual amount"));
+        assert_eq!(
+            updated.declared_columns[1].description.as_deref(),
+            Some("Manual amount")
+        );
         assert!(!updated.declared_columns[1].description_generated);
     }
 
@@ -3571,7 +3764,10 @@ mod tests {
             ("CREATE DOCUMENT documents", "documents"),
             ("CREATE GRAPH network", "network"),
             ("CREATE VECTOR embeddings DIM 3", "embeddings"),
-            ("CREATE TIMESERIES measurements RETENTION 90 d", "measurements"),
+            (
+                "CREATE TIMESERIES measurements RETENTION 90 d",
+                "measurements",
+            ),
             ("CREATE QUEUE jobs MAX_SIZE 100", "jobs"),
             ("CREATE KV settings", "settings"),
         ] {

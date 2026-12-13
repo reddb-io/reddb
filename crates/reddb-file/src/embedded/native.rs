@@ -178,7 +178,12 @@ impl EmbeddedRdbWriterLock {
                     return Err(error.into());
                 }
                 if created {
-                    create_file(&mut NativeFile(&mut data_file), data_path, &[], now_unix_ms())?;
+                    create_file(
+                        &mut NativeFile(&mut data_file),
+                        data_path,
+                        &[],
+                        now_unix_ms(),
+                    )?;
                 }
                 #[cfg(windows)]
                 let data_file = read_fence.unwrap_or(data_file);
@@ -520,7 +525,9 @@ impl EmbeddedRdbArtifact {
                 payloads: Vec::new(),
             },
             None => match wal_region_start_checked(&open)? {
-                Some(wal_start) => scan_wal_with_file(&mut NativeFile(&mut file), &open, wal_start)?,
+                Some(wal_start) => {
+                    scan_wal_with_file(&mut NativeFile(&mut file), &open, wal_start)?
+                }
                 None => WalScan::empty(),
             },
         };

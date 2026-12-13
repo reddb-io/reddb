@@ -360,11 +360,18 @@ mod tests {
                 name,
                 std::process::id(),
             );
-            Self { _dir: dir, pager, wal_path }
+            Self {
+                _dir: dir,
+                pager,
+                wal_path,
+            }
         }
 
         fn alloc(&self) -> u32 {
-            self.pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id()
+            self.pager
+                .allocate_page(PageType::BTreeLeaf)
+                .unwrap()
+                .page_id()
         }
 
         fn write_tx(&self, tx_id: u64, write: Option<(u32, u8)>, commit: bool) {
@@ -393,32 +400,66 @@ mod tests {
     #[test]
     fn checkpoint_empty_committed_aborted_mixed_and_truncate() {
         let empty = CkptFixture::new("empty");
-        let r = Checkpointer::default_mode().checkpoint(&empty.pager, &empty.wal_path).unwrap();
+        let r = Checkpointer::default_mode()
+            .checkpoint(&empty.pager, &empty.wal_path)
+            .unwrap();
         assert_eq!((r.transactions_processed, r.pages_checkpointed), (0, 0));
 
         let committed = CkptFixture::new("committed");
         let pid = committed.alloc();
         committed.write_tx(1, Some((pid, 0x42)), true);
-        let r = Checkpointer::new(CheckpointMode::Full).checkpoint(&committed.pager, &committed.wal_path).unwrap();
-        assert_eq!((r.transactions_processed, r.pages_checkpointed, r.records_processed), (1, 1, 3));
-        assert_eq!(committed.pager.read_page(pid).unwrap().as_bytes()[HEADER_SIZE], 0x42);
+        let r = Checkpointer::new(CheckpointMode::Full)
+            .checkpoint(&committed.pager, &committed.wal_path)
+            .unwrap();
+        assert_eq!(
+            (
+                r.transactions_processed,
+                r.pages_checkpointed,
+                r.records_processed
+            ),
+            (1, 1, 3)
+        );
+        assert_eq!(
+            committed.pager.read_page(pid).unwrap().as_bytes()[HEADER_SIZE],
+            0x42
+        );
 
         let aborted = CkptFixture::new("aborted");
         let apid = aborted.alloc();
         aborted.write_tx(1, Some((apid, 0x42)), false);
-        let r = Checkpointer::new(CheckpointMode::Full).checkpoint(&aborted.pager, &aborted.wal_path).unwrap();
+        let r = Checkpointer::new(CheckpointMode::Full)
+            .checkpoint(&aborted.pager, &aborted.wal_path)
+            .unwrap();
         assert_eq!((r.transactions_processed, r.pages_checkpointed), (0, 0));
-        assert_ne!(aborted.pager.read_page(apid).unwrap().as_bytes()[HEADER_SIZE], 0x42);
+        assert_ne!(
+            aborted.pager.read_page(apid).unwrap().as_bytes()[HEADER_SIZE],
+            0x42
+        );
 
         let mixed = CkptFixture::new("truncate");
         let (p1, p2) = (mixed.alloc(), mixed.alloc());
         mixed.write_tx(1, Some((p1, 0x11)), true);
         mixed.write_tx(2, Some((p2, 0x22)), false);
         mixed.write_tx(3, Some((p2, 0x33)), true);
-        let r = Checkpointer::new(CheckpointMode::Full).checkpoint(&mixed.pager, &mixed.wal_path).unwrap();
-        assert_eq!((r.transactions_processed, r.max_transaction_id, r.pages_checkpointed), (2, 3, 2));
-        assert_eq!(mixed.pager.read_page(p1).unwrap().as_bytes()[HEADER_SIZE], 0x11);
-        assert_eq!(mixed.pager.read_page(p2).unwrap().as_bytes()[HEADER_SIZE], 0x33);
+        let r = Checkpointer::new(CheckpointMode::Full)
+            .checkpoint(&mixed.pager, &mixed.wal_path)
+            .unwrap();
+        assert_eq!(
+            (
+                r.transactions_processed,
+                r.max_transaction_id,
+                r.pages_checkpointed
+            ),
+            (2, 3, 2)
+        );
+        assert_eq!(
+            mixed.pager.read_page(p1).unwrap().as_bytes()[HEADER_SIZE],
+            0x11
+        );
+        assert_eq!(
+            mixed.pager.read_page(p2).unwrap().as_bytes()[HEADER_SIZE],
+            0x33
+        );
 
         let trunc = CkptFixture::new("full-page-images");
         trunc.write_tx(1, None, true);

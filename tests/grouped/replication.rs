@@ -95,7 +95,8 @@ pub(crate) mod repl_helpers {
         let t = Some(Duration::from_secs(timeout_secs));
         stream.set_read_timeout(t).map_err(|e| e.to_string())?;
         stream.set_write_timeout(t).map_err(|e| e.to_string())?;
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
         if let Some(body) = body {
             req.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -104,7 +105,9 @@ pub(crate) mod repl_helpers {
         } else {
             req.push_str("\r\n");
         }
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         let raw = String::from_utf8_lossy(&raw);
@@ -113,7 +116,10 @@ pub(crate) mod repl_helpers {
             .nth(1)
             .and_then(|v| v.parse::<u16>().ok())
             .ok_or_else(|| format!("missing HTTP status in {raw}"))?;
-        let body_part = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+        let body_part = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
         Ok((status, body_part.to_string()))
     }
 
@@ -134,12 +140,16 @@ pub(crate) mod repl_helpers {
         let mut last = String::new();
         while Instant::now() < deadline {
             if child.has_exited() {
-                panic!("{name} exited before becoming healthy; output:\n{}", child.stop_and_read_output());
+                panic!(
+                    "{name} exited before becoming healthy; output:\n{}",
+                    child.stop_and_read_output()
+                );
             }
             if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                let req =
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
                 let _ = stream.write_all(req.as_bytes());
                 let mut line = String::new();
                 let _ = BufReader::new(stream).read_line(&mut line);
@@ -164,14 +174,21 @@ pub(crate) mod repl_helpers {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("{name} did not exit within {timeout:?}; output:\n{}", child.stop_and_read_output());
+        panic!(
+            "{name} did not exit within {timeout:?}; output:\n{}",
+            child.stop_and_read_output()
+        );
     }
 
     pub fn open_primary_replica_dev(path: &Path, read_only: bool) -> RedDBRuntime {
         let opts = RedDBOptions::persistent(path)
             .with_storage_profile(reddb::StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("native storage profile");
-        let opts = if read_only { opts.with_read_only(true) } else { opts };
+        let opts = if read_only {
+            opts.with_read_only(true)
+        } else {
+            opts
+        };
         RedDBRuntime::with_options(opts).expect("open primary-replica-dev runtime")
     }
 
@@ -198,18 +215,36 @@ pub(crate) mod repl_helpers {
         actions: &[&str],
         resource: &str,
     ) {
-        let actions_json = actions.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(",");
+        let actions_json = actions
+            .iter()
+            .map(|a| format!("\"{a}\""))
+            .collect::<Vec<_>>()
+            .join(",");
         let policy_json = format!(
             r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":[{actions_json}],"resources":["{resource}"]}}]}}"#
         );
-        store.put_policy(Policy::from_json_str(&policy_json).expect("policy parses")).expect("put policy");
-        store.attach_policy(PrincipalRef::User(UserId::platform(username)), id).expect("attach policy");
+        store
+            .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
+            .expect("put policy");
+        store
+            .attach_policy(PrincipalRef::User(UserId::platform(username)), id)
+            .expect("attach policy");
     }
 
     pub fn add_replica_user(store: &AuthStore, username: &str, actions: &[&str]) -> String {
-        store.create_user(username, "p", Role::Read).expect("create replica user");
-        let key = store.create_api_key(username, &format!("key-{username}"), Role::Read).expect("create api key");
-        install_policy(store, username, &format!("p_{username}_replication"), actions, "cluster:replication");
+        store
+            .create_user(username, "p", Role::Read)
+            .expect("create replica user");
+        let key = store
+            .create_api_key(username, &format!("key-{username}"), Role::Read)
+            .expect("create api key");
+        install_policy(
+            store,
+            username,
+            &format!("p_{username}_replication"),
+            actions,
+            "cluster:replication",
+        );
         key.key
     }
 
@@ -240,7 +275,10 @@ pub(crate) mod repl_helpers {
         request
     }
 
-    pub fn json_request(payload_json: String, token: Option<&str>) -> tonic::Request<JsonPayloadRequest> {
+    pub fn json_request(
+        payload_json: String,
+        token: Option<&str>,
+    ) -> tonic::Request<JsonPayloadRequest> {
         let msg = JsonPayloadRequest { payload_json };
         match token {
             Some(tok) => bearer_request(msg, tok),

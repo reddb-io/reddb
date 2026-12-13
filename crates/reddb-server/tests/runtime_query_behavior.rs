@@ -158,10 +158,7 @@ fn join_query_executes_against_real_table_rows() {
         &rt,
         "FROM users u JOIN orders o ON u.id = o.user_id RETURN u.name, o.total ORDER BY o.total",
     );
-    assert_eq!(
-        (result.engine, result.result.len()),
-        ("runtime-join", 2)
-    );
+    assert_eq!((result.engine, result.result.len()), ("runtime-join", 2));
     assert_eq!(
         (text_at(&result, 0, "name"), int_at(&result, 0, "total")),
         ("Ada", 50)
@@ -194,10 +191,7 @@ fn select_led_inner_join_executes_against_real_table_rows() {
         &rt,
         "SELECT u.name AS user_name, o.total AS total FROM users u JOIN orders o ON u.id = o.user_id ORDER BY o.total",
     );
-    assert_eq!(
-        (result.engine, result.result.len()),
-        ("runtime-join", 2)
-    );
+    assert_eq!((result.engine, result.result.len()), ("runtime-join", 2));
     assert_eq!(
         (
             text_at(&result, 0, "user_name"),
@@ -261,10 +255,7 @@ fn select_led_multiple_table_joins_execute() {
         &rt,
         "SELECT u.name AS user_name, o.total AS total, r.name AS region_name FROM users u JOIN orders o ON u.id = o.user_id JOIN regions r ON o.region_id = r.id ORDER BY o.total",
     );
-    assert_eq!(
-        (result.engine, result.result.len()),
-        ("runtime-join", 2)
-    );
+    assert_eq!((result.engine, result.result.len()), ("runtime-join", 2));
     assert_eq!(
         (
             text_at(&result, 0, "user_name"),

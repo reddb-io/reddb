@@ -177,7 +177,11 @@ impl RouteTree {
             };
         }
 
-        let Some(resource) = resolve_key(&domain_entry.resources, &domain_entry.aliases, positionals[1]) else {
+        let Some(resource) = resolve_key(
+            &domain_entry.resources,
+            &domain_entry.aliases,
+            positionals[1],
+        ) else {
             if positionals.len() >= 3 {
                 if let Some(res) = self.try_compat_swap(
                     &domain,
@@ -272,7 +276,8 @@ impl RouteTree {
         second_token: &str,
         remaining: &[Token],
     ) -> Option<RouteResolution> {
-        let swapped_resource = resolve_key(&domain_entry.resources, &domain_entry.aliases, second_token)?;
+        let swapped_resource =
+            resolve_key(&domain_entry.resources, &domain_entry.aliases, second_token)?;
         let resource_entry = domain_entry.resources.get(&swapped_resource)?;
         let swapped_verb = if resource_entry.verbs.contains(first_token) {
             first_token.to_string()
@@ -333,12 +338,30 @@ mod tests {
     fn resolve_full_alias_compat_and_remaining_tokens() {
         let tree = test_tree();
         for (input, exp_d, exp_r, exp_v) in [
-            (vec![pos("data"), pos("collection"), pos("list")], "data", "collection", "list"),
-            (vec![pos("s"), pos("grpc"), pos("s")], "server", "grpc", "start"),
-            (vec![pos("data"), pos("list"), pos("collection")], "data", "collection", "list"),
+            (
+                vec![pos("data"), pos("collection"), pos("list")],
+                "data",
+                "collection",
+                "list",
+            ),
+            (
+                vec![pos("s"), pos("grpc"), pos("s")],
+                "server",
+                "grpc",
+                "start",
+            ),
+            (
+                vec![pos("data"), pos("list"), pos("collection")],
+                "data",
+                "collection",
+                "list",
+            ),
         ] {
             match tree.resolve(&input) {
-                RouteResolution::Resolved { path, remaining_tokens } => {
+                RouteResolution::Resolved {
+                    path,
+                    remaining_tokens,
+                } => {
                     assert_eq!(path.domain, exp_d);
                     assert_eq!(path.resource.as_deref(), Some(exp_r));
                     assert_eq!(path.verb.as_deref(), Some(exp_v));
@@ -353,12 +376,25 @@ mod tests {
             pos("grpc"),
             pos("start"),
             pos("--path"),
-            Token::LongFlag { name: "bind".into(), value: None },
+            Token::LongFlag {
+                name: "bind".into(),
+                value: None,
+            },
             pos("0.0.0.0:6380"),
         ];
         match tree.resolve(&tokens) {
-            RouteResolution::Resolved { path, remaining_tokens } => {
-                assert_eq!((path.domain.as_str(), path.resource.as_deref(), path.verb.as_deref()), ("server", Some("grpc"), Some("start")));
+            RouteResolution::Resolved {
+                path,
+                remaining_tokens,
+            } => {
+                assert_eq!(
+                    (
+                        path.domain.as_str(),
+                        path.resource.as_deref(),
+                        path.verb.as_deref()
+                    ),
+                    ("server", Some("grpc"), Some("start"))
+                );
                 assert_eq!(remaining_tokens.len(), 3);
                 assert_eq!(remaining_tokens[0], pos("--path"));
             }
@@ -371,7 +407,10 @@ mod tests {
         let tree = test_tree();
         for cmd in ["help", "version"] {
             match tree.resolve(&[pos(cmd)]) {
-                RouteResolution::GlobalCommand { name, remaining_tokens } => {
+                RouteResolution::GlobalCommand {
+                    name,
+                    remaining_tokens,
+                } => {
                     assert_eq!(name, cmd);
                     assert!(remaining_tokens.is_empty());
                 }
@@ -380,21 +419,31 @@ mod tests {
         }
 
         match tree.resolve(&[pos("data")]) {
-            RouteResolution::PartialDomain { domain, remaining_tokens } => {
+            RouteResolution::PartialDomain {
+                domain,
+                remaining_tokens,
+            } => {
                 assert_eq!(domain, "data");
                 assert!(remaining_tokens.is_empty());
             }
             other => panic!("expected PartialDomain, got {other:?}"),
         }
         match tree.resolve(&[pos("data"), pos("collection")]) {
-            RouteResolution::PartialResource { domain, resource, remaining_tokens } => {
+            RouteResolution::PartialResource {
+                domain,
+                resource,
+                remaining_tokens,
+            } => {
                 assert_eq!((domain.as_str(), resource.as_str()), ("data", "collection"));
                 assert!(remaining_tokens.is_empty());
             }
             other => panic!("expected PartialResource, got {other:?}"),
         }
         match tree.resolve(&[pos("daat"), pos("collection"), pos("list")]) {
-            RouteResolution::Unknown { tokens, suggestions } => {
+            RouteResolution::Unknown {
+                tokens,
+                suggestions,
+            } => {
                 assert_eq!(tokens, vec!["daat", "collection", "list"]);
                 assert!(suggestions.contains(&"data".to_string()));
             }

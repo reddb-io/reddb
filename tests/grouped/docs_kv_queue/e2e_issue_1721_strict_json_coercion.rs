@@ -6,7 +6,6 @@ use crate::support::in_memory_runtime as runtime;
 // JSON-typed table column — and prove `JSON_PARSE(<expr>)` is the sanctioned
 // escape hatch for both.
 
-
 use reddb_types::Value;
 
 // --- Document body via parameter -------------------------------------------

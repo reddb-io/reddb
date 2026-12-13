@@ -156,9 +156,10 @@ fn legacy_or_moved(
 ) -> QueryResponse {
     match result {
         Ok(legacy) => QueryResponse::Legacy(legacy, correlation_id),
-        Err(moved) => {
-            QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(correlation_id, &moved))
-        }
+        Err(moved) => QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(
+            correlation_id,
+            &moved,
+        )),
     }
 }
 
@@ -219,8 +220,11 @@ where
         Ok((raw, returned_session)) => {
             *stream_session = returned_session;
             if send_if_empty || !raw.is_empty() {
-                queue_send(out_tx, rewrap_length_prefixed_handler_response(&raw, correlation_id))
-                    .await?;
+                queue_send(
+                    out_tx,
+                    rewrap_length_prefixed_handler_response(&raw, correlation_id),
+                )
+                .await?;
             }
             Ok(())
         }
@@ -957,23 +961,55 @@ where
             // the same frame kind: payload `payload` = single,
             // payload `payloads` = array.
             MessageKind::BulkInsert => {
-                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_insert_dispatch).await?;
+                dispatch_blocking_frame(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame,
+                    run_insert_dispatch,
+                )
+                .await?;
             }
             MessageKind::TypedInsert => {
-                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_typed_insert).await?;
+                dispatch_blocking_frame(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame,
+                    run_typed_insert,
+                )
+                .await?;
             }
             MessageKind::BulkInsertBinary => {
-                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, |rt, f| {
-                    let raw = crate::wire::listener::handle_bulk_insert_binary(rt, &f.payload);
-                    rewrap_length_prefixed_handler_response(&raw, f.correlation_id)
-                })
+                dispatch_blocking_frame(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame,
+                    |rt, f| {
+                        let raw = crate::wire::listener::handle_bulk_insert_binary(rt, &f.payload);
+                        rewrap_length_prefixed_handler_response(&raw, f.correlation_id)
+                    },
+                )
                 .await?;
             }
             MessageKind::BulkInsertPrevalidated => {
-                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, |rt, f| {
-                    let raw = crate::wire::listener::handle_bulk_insert_binary_prevalidated(rt, &f.payload);
-                    rewrap_length_prefixed_handler_response(&raw, f.correlation_id)
-                })
+                dispatch_blocking_frame(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame,
+                    |rt, f| {
+                        let raw = crate::wire::listener::handle_bulk_insert_binary_prevalidated(
+                            rt, &f.payload,
+                        );
+                        rewrap_length_prefixed_handler_response(&raw, f.correlation_id)
+                    },
+                )
                 .await?;
             }
             // Streaming bulk insert (PG COPY equivalent).
@@ -1028,10 +1064,26 @@ where
                 .await?;
             }
             MessageKind::Get => {
-                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_get).await?;
+                dispatch_blocking_frame(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame,
+                    run_get,
+                )
+                .await?;
             }
             MessageKind::Delete => {
-                dispatch_blocking_frame(&runtime, &out_tx, operation_context, session.role, frame, run_delete).await?;
+                dispatch_blocking_frame(
+                    &runtime,
+                    &out_tx,
+                    operation_context,
+                    session.role,
+                    frame,
+                    run_delete,
+                )
+                .await?;
             }
             // Output-stream lifecycle (issue #762 / PRD #759 S3).
             //
@@ -1057,8 +1109,16 @@ where
                     let req = match is::parse_open_input(&frame.payload) {
                         Ok(r) => r,
                         Err(e) => {
-                            send_input_stream_error(&out_tx, frame_id, sid, e.code(), e.message(), 0, 0)
-                                .await?;
+                            send_input_stream_error(
+                                &out_tx,
+                                frame_id,
+                                sid,
+                                e.code(),
+                                e.message(),
+                                0,
+                                0,
+                            )
+                            .await?;
                             continue;
                         }
                     };
@@ -1479,7 +1539,12 @@ where
     // Step 2: read the Hello frame.
     let hello = read_frame(stream).await?;
     if hello.kind != MessageKind::Hello {
-        return refuse_handshake(stream, hello.correlation_id, "first frame after magic must be Hello").await;
+        return refuse_handshake(
+            stream,
+            hello.correlation_id,
+            "first frame after magic must be Hello",
+        )
+        .await;
     }
     let hello_msg = match Hello::from_payload(&hello.payload) {
         Ok(h) => h,
@@ -1487,7 +1552,12 @@ where
     };
 
     let Some(chosen_version) = choose_hello_minor_version(&hello_msg.versions) else {
-        return refuse_handshake(stream, hello.correlation_id, "no overlapping protocol version").await;
+        return refuse_handshake(
+            stream,
+            hello.correlation_id,
+            "no overlapping protocol version",
+        )
+        .await;
     };
 
     let server_anon_ok = auth_store.map(|s| !s.is_enabled()).unwrap_or(true);
@@ -1643,7 +1713,9 @@ where
             )
             .await
         }
-        AuthOutcome::Refused(reason) => refuse_handshake(stream, resp.correlation_id, &reason).await,
+        AuthOutcome::Refused(reason) => {
+            refuse_handshake(stream, resp.correlation_id, &reason).await
+        }
     }
 }
 
@@ -1665,8 +1737,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let Some(store) = auth_store else {
-        return refuse_handshake(stream, initial_correlation, "scram-sha-256 requires an AuthStore")
-            .await;
+        return refuse_handshake(
+            stream,
+            initial_correlation,
+            "scram-sha-256 requires an AuthStore",
+        )
+        .await;
     };
 
     let mut handshake = ScramServerHandshake::new(
@@ -2220,7 +2296,9 @@ mod tests {
     }
 
     fn all_message_kinds() -> Vec<MessageKind> {
-        (u8::MIN..=u8::MAX).filter_map(MessageKind::from_u8).collect()
+        (u8::MIN..=u8::MAX)
+            .filter_map(MessageKind::from_u8)
+            .collect()
     }
 
     fn enabled_auth_store() -> Arc<AuthStore> {
@@ -2279,15 +2357,26 @@ mod tests {
         let qr = runtime
             .execute_query(&format!("SELECT * FROM {table}"))
             .expect("scan");
-        assert!(qr.result.records.is_empty(), "{msg}: {} rows present", qr.result.records.len());
+        assert!(
+            qr.result.records.is_empty(),
+            "{msg}: {} rows present",
+            qr.result.records.len()
+        );
     }
 
     #[tokio::test]
     async fn redwire_execution_refuses_when_shared_runtime_queue_is_full() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.configure_execution_admission(1, 0, 100);
-        let active = runtime.execution_admission().acquire().await.expect("active slot");
-        assert_eq!(redwire_execution_permit(&runtime).await.unwrap_err().code(), "execution_queue_full");
+        let active = runtime
+            .execution_admission()
+            .acquire()
+            .await
+            .expect("active slot");
+        assert_eq!(
+            redwire_execution_permit(&runtime).await.unwrap_err().code(),
+            "execution_queue_full"
+        );
         drop(active);
     }
 
@@ -2295,8 +2384,15 @@ mod tests {
     async fn redwire_execution_reports_queue_deadline_separately() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.configure_execution_admission(1, 1, 1);
-        let active = runtime.execution_admission().acquire().await.expect("active slot");
-        assert_eq!(redwire_execution_permit(&runtime).await.unwrap_err().code(), "execution_queue_timeout");
+        let active = runtime
+            .execution_admission()
+            .acquire()
+            .await
+            .expect("active slot");
+        assert_eq!(
+            redwire_execution_permit(&runtime).await.unwrap_err().code(),
+            "execution_queue_timeout"
+        );
         drop(active);
     }
 
@@ -2318,13 +2414,22 @@ mod tests {
         let matrix = crate::server::route_catalog::render_command_coverage_matrix(
             crate::server::discovered_route_catalog(),
         );
-        assert!(matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |"));
-        for (command, expected) in [("query.execute", "served"), ("catalog.snapshot", "undeclared")] {
+        assert!(
+            matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |")
+        );
+        for (command, expected) in [
+            ("query.execute", "served"),
+            ("catalog.snapshot", "undeclared"),
+        ] {
             let row = matrix
                 .lines()
                 .find(|line| line.starts_with(&format!("| {command} |")))
                 .expect("catalog command has a coverage row");
-            assert_eq!(row.rsplit('|').nth(1).map(str::trim), Some(expected), "RedWire coverage for {command}: {row}");
+            assert_eq!(
+                row.rsplit('|').nth(1).map(str::trim),
+                Some(expected),
+                "RedWire coverage for {command}: {row}"
+            );
         }
     }
 
@@ -2350,29 +2455,47 @@ mod tests {
         assert_eq!(policy.0.get(), 1);
         assert_eq!(
             error,
-            crate::server::route_catalog::CommandAuthorizationError::Denied { command_id: "query.execute" }
+            crate::server::route_catalog::CommandAuthorizationError::Denied {
+                command_id: "query.execute"
+            }
         );
     }
 
     #[test]
     fn redwire_local_admission_enforces_expiry_and_connection_limit() {
         let store = enabled_auth_store();
-        store.create_user("alice", "secret", Role::Read).expect("user");
+        store
+            .create_user("alice", "secret", Role::Read)
+            .expect("user");
         let id = crate::auth::UserId::platform("alice");
         store
-            .set_user_attributes(&id, crate::auth::UserAttributes { valid_until: Some(1), ..Default::default() })
+            .set_user_attributes(
+                &id,
+                crate::auth::UserAttributes {
+                    valid_until: Some(1),
+                    ..Default::default()
+                },
+            )
             .expect("expired attributes");
         assert!(acquire_local_connection_lease(Some(&store), None, "alice").is_err());
 
         store
-            .set_user_attributes(&id, crate::auth::UserAttributes { connection_limit: Some(1), ..Default::default() })
+            .set_user_attributes(
+                &id,
+                crate::auth::UserAttributes {
+                    connection_limit: Some(1),
+                    ..Default::default()
+                },
+            )
             .expect("limited attributes");
         let first = acquire_local_connection_lease(Some(&store), None, "alice")
             .expect("first admission")
             .expect("local lease");
         assert!(acquire_local_connection_lease(Some(&store), None, "alice").is_err());
         drop(first);
-        assert!(acquire_local_connection_lease(Some(&store), None, "alice").expect("slot released").is_some());
+        assert!(acquire_local_connection_lease(Some(&store), None, "alice")
+            .expect("slot released")
+            .is_some());
     }
 
     #[test]
@@ -2420,7 +2543,10 @@ mod tests {
 
     impl EnvGuard {
         fn set(vars: &[(&'static str, &'static str)]) -> Self {
-            let previous = vars.iter().map(|(k, _)| (*k, std::env::var(k).ok())).collect();
+            let previous = vars
+                .iter()
+                .map(|(k, _)| (*k, std::env::var(k).ok()))
+                .collect();
             for (k, v) in vars {
                 std::env::set_var(k, v);
             }
@@ -2441,7 +2567,11 @@ mod tests {
 
     fn temp_data_path(name: &str) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
-        path.push(format!("reddb-redwire-{name}-{}-{}.rdb", std::process::id(), crate::utils::now_unix_millis()));
+        path.push(format!(
+            "reddb-redwire-{name}-{}-{}.rdb",
+            std::process::id(),
+            crate::utils::now_unix_millis()
+        ));
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -2477,12 +2607,16 @@ mod tests {
         let frame = typed_insert_frame(
             40,
             "redwire_typed_users",
-            vec![("id", RedWireParamValue::Int(7)), ("name", RedWireParamValue::Text("Ada".into()))],
+            vec![
+                ("id", RedWireParamValue::Int(7)),
+                ("name", RedWireParamValue::Text("Ada".into())),
+            ],
         );
 
         let reply = run_typed_insert(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::BulkOk);
-        let result = reddb_wire::redwire::decode_bulk_ok_payload(&reply.payload).expect("typed insert result");
+        let result = reddb_wire::redwire::decode_bulk_ok_payload(&reply.payload)
+            .expect("typed insert result");
         assert_eq!(result.affected, 1);
         assert_eq!(result.rids.len(), 1);
 
@@ -2490,9 +2624,18 @@ mod tests {
             .execute_query("SELECT id, name, active FROM redwire_typed_users WHERE id = 7")
             .expect("select typed row");
         assert_eq!(selected.result.records.len(), 1);
-        assert_eq!(selected.result.records[0].get("id"), Some(&reddb_types::Value::Integer(7)));
-        assert_eq!(selected.result.records[0].get("name"), Some(&reddb_types::Value::text("Ada")));
-        assert_eq!(selected.result.records[0].get("active"), Some(&reddb_types::Value::Boolean(true)));
+        assert_eq!(
+            selected.result.records[0].get("id"),
+            Some(&reddb_types::Value::Integer(7))
+        );
+        assert_eq!(
+            selected.result.records[0].get("name"),
+            Some(&reddb_types::Value::text("Ada"))
+        );
+        assert_eq!(
+            selected.result.records[0].get("active"),
+            Some(&reddb_types::Value::Boolean(true))
+        );
     }
 
     #[test]
@@ -2504,20 +2647,29 @@ mod tests {
         let frame = typed_insert_frame(
             41,
             "redwire_typed_json",
-            vec![("id", RedWireParamValue::Int(1)), ("body", RedWireParamValue::Json(b"{".to_vec()))],
+            vec![
+                ("id", RedWireParamValue::Int(1)),
+                ("body", RedWireParamValue::Json(b"{".to_vec())),
+            ],
         );
 
         let reply = run_typed_insert(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&reply.payload).contains("invalid JSON"));
-        assert_table_empty(&runtime, "redwire_typed_json", "invalid json must not write");
+        assert_table_empty(
+            &runtime,
+            "redwire_typed_json",
+            "invalid json must not write",
+        );
     }
 
     #[test]
     fn redwire_typed_insert_participates_in_connection_transaction() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime.execute_query("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)").expect("create typed table");
+        runtime
+            .execute_query("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)")
+            .expect("create typed table");
         let ctx = OperationContextFactory::build(OperationContextInput {
             request_id: Some("redwire-typed-tx".into()),
             connection_id: Some(77),
@@ -2526,19 +2678,39 @@ mod tests {
         });
 
         let begin = reddb_wire::redwire::build_query_frame(42, "BEGIN").expect("begin frame");
-        let insert = typed_insert_frame(43, "redwire_typed_tx", vec![("id", RedWireParamValue::Int(9))]);
-        let rollback = reddb_wire::redwire::build_query_frame(44, "ROLLBACK").expect("rollback frame");
+        let insert = typed_insert_frame(
+            43,
+            "redwire_typed_tx",
+            vec![("id", RedWireParamValue::Int(9))],
+        );
+        let rollback =
+            reddb_wire::redwire::build_query_frame(44, "ROLLBACK").expect("rollback frame");
         execute_with_redwire_context(&ctx, Role::Read, || {
-            assert_eq!(run_query(&runtime, &prepared, &begin).kind, MessageKind::Result);
-            assert_eq!(run_typed_insert(&runtime, &insert).kind, MessageKind::BulkOk);
-            assert_eq!(run_query(&runtime, &prepared, &rollback).kind, MessageKind::Result);
+            assert_eq!(
+                run_query(&runtime, &prepared, &begin).kind,
+                MessageKind::Result
+            );
+            assert_eq!(
+                run_typed_insert(&runtime, &insert).kind,
+                MessageKind::BulkOk
+            );
+            assert_eq!(
+                run_query(&runtime, &prepared, &rollback).kind,
+                MessageKind::Result
+            );
         });
-        assert_table_empty(&runtime, "redwire_typed_tx", "rolled-back insert must not remain");
+        assert_table_empty(
+            &runtime,
+            "redwire_typed_tx",
+            "rolled-back insert must not remain",
+        );
     }
 
     fn create_graph_collection(runtime: &RedDBRuntime, name: &str) {
         let db = runtime.db();
-        db.store().create_collection(name).expect("create collection");
+        db.store()
+            .create_collection(name)
+            .expect("create collection");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2597,11 +2769,20 @@ mod tests {
         );
         assert_eq!(nodes_reply.kind, MessageKind::BulkOk);
         let node_body = parse_reply_json(&nodes_reply);
-        assert_eq!(node_body.get("affected").and_then(JsonValue::as_u64), Some(2));
-        let ids = node_body.get("ids").and_then(JsonValue::as_array).expect("node ids");
+        assert_eq!(
+            node_body.get("affected").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        let ids = node_body
+            .get("ids")
+            .and_then(JsonValue::as_array)
+            .expect("node ids");
         assert_eq!(ids.len(), 2);
 
-        let (from, to) = (ids[0].as_u64().expect("from id"), ids[1].as_u64().expect("to id"));
+        let (from, to) = (
+            ids[0].as_u64().expect("from id"),
+            ids[1].as_u64().expect("to id"),
+        );
         let edges_reply = dispatch_bulk_insert(
             &runtime,
             8,
@@ -2611,19 +2792,40 @@ mod tests {
         );
         assert_eq!(edges_reply.kind, MessageKind::BulkOk);
         let edge_body = parse_reply_json(&edges_reply);
-        assert_eq!(edge_body.get("affected").and_then(JsonValue::as_u64), Some(1));
-        assert_eq!(edge_body.get("ids").and_then(JsonValue::as_array).map(|ids| ids.len()), Some(1));
+        assert_eq!(
+            edge_body.get("affected").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            edge_body
+                .get("ids")
+                .and_then(JsonValue::as_array)
+                .map(|ids| ids.len()),
+            Some(1)
+        );
     }
 
     #[test]
     fn bulk_insert_dispatch_surfaces_row_ids() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
 
-        let reply = dispatch_bulk_insert(&runtime, 9, br#"{"collection":"rows_rid","payload":{"name":"eve"}}"#);
-        assert_eq!(reply.kind, MessageKind::BulkOk, "body={:?}", String::from_utf8_lossy(&reply.payload));
+        let reply = dispatch_bulk_insert(
+            &runtime,
+            9,
+            br#"{"collection":"rows_rid","payload":{"name":"eve"}}"#,
+        );
+        assert_eq!(
+            reply.kind,
+            MessageKind::BulkOk,
+            "body={:?}",
+            String::from_utf8_lossy(&reply.payload)
+        );
         let body = parse_reply_json(&reply);
         assert_eq!(body.get("affected").and_then(JsonValue::as_u64), Some(1));
-        assert!(body.get("id").and_then(JsonValue::as_u64).is_some(), "single insert must carry id: {body}");
+        assert!(
+            body.get("id").and_then(JsonValue::as_u64).is_some(),
+            "single insert must carry id: {body}"
+        );
 
         let reply = dispatch_bulk_insert(
             &runtime,
@@ -2652,34 +2854,67 @@ mod tests {
         use reddb_wire::redwire::{build_delete_frame, build_get_frame};
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let reply = dispatch_bulk_insert(&runtime, 11, br#"{"collection":"rows_rid_del","payload":{"name":"k"}}"#);
+        let reply = dispatch_bulk_insert(
+            &runtime,
+            11,
+            br#"{"collection":"rows_rid_del","payload":{"name":"k"}}"#,
+        );
         assert_eq!(reply.kind, MessageKind::BulkOk);
-        let rid = parse_reply_json(&reply).get("id").and_then(JsonValue::as_u64).expect("assigned id").to_string();
+        let rid = parse_reply_json(&reply)
+            .get("id")
+            .and_then(JsonValue::as_u64)
+            .expect("assigned id")
+            .to_string();
 
         let get = build_get_frame(12, encode_key_payload("rows_rid_del", &rid)).expect("get");
         let reply = run_get(&runtime, &get);
         assert_eq!(reply.kind, MessageKind::Result);
-        assert_eq!(decode_get_result_payload(&reply.payload).expect("get").get("found").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            decode_get_result_payload(&reply.payload)
+                .expect("get")
+                .get("found")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
 
         // Non-numeric ids name no row: not found / 0 affected, never spliced into SQL.
         for id in ["1 OR 1=1", "'1'", "rid_that_does_not_exist"] {
-            let reply = run_get(&runtime, &build_get_frame(13, encode_key_payload("rows_rid_del", id)).expect("get"));
+            let reply = run_get(
+                &runtime,
+                &build_get_frame(13, encode_key_payload("rows_rid_del", id)).expect("get"),
+            );
             assert_eq!(reply.kind, MessageKind::Result, "{id:?}");
-            assert_eq!(decode_get_result_payload(&reply.payload).expect("get").get("found").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(
+                decode_get_result_payload(&reply.payload)
+                    .expect("get")
+                    .get("found")
+                    .and_then(|v| v.as_bool()),
+                Some(false)
+            );
 
-            let reply = run_delete(&runtime, &build_delete_frame(13, encode_key_payload("rows_rid_del", id)).expect("del"));
+            let reply = run_delete(
+                &runtime,
+                &build_delete_frame(13, encode_key_payload("rows_rid_del", id)).expect("del"),
+            );
             assert_eq!(reply.kind, MessageKind::DeleteOk, "{id:?}");
-            assert_eq!(decode_delete_ok_affected(&reply.payload).expect("affected"), 0);
+            assert_eq!(
+                decode_delete_ok_affected(&reply.payload).expect("affected"),
+                0
+            );
         }
         // Collection that is not a bare identifier is refused outright.
-        let bad = build_delete_frame(13, encode_key_payload("rows_rid_del WHERE 1=1 --", &rid)).expect("del");
+        let bad = build_delete_frame(13, encode_key_payload("rows_rid_del WHERE 1=1 --", &rid))
+            .expect("del");
         assert_eq!(run_delete(&runtime, &bad).kind, MessageKind::Error);
 
         let del = build_delete_frame(14, encode_key_payload("rows_rid_del", &rid)).expect("del");
         for expected in [1u64, 0u64] {
             let reply = run_delete(&runtime, &del);
             assert_eq!(reply.kind, MessageKind::DeleteOk);
-            assert_eq!(decode_delete_ok_affected(&reply.payload).expect("affected"), expected);
+            assert_eq!(
+                decode_delete_ok_affected(&reply.payload).expect("affected"),
+                expected
+            );
         }
     }
 
@@ -2687,11 +2922,20 @@ mod tests {
     fn redwire_query_with_params_preserves_json_columns() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime.execute_query("KV PUT proj.a.b.c.d = 12").expect("put nested number");
-        runtime.execute_query("KV PUT proj.a.b.e = 'x'").expect("put nested string");
+        runtime
+            .execute_query("KV PUT proj.a.b.c.d = 12")
+            .expect("put nested number");
+        runtime
+            .execute_query("KV PUT proj.a.b.e = 'x'")
+            .expect("put nested string");
 
         let reply = run_params_query(&runtime, &prepared, 99, "LIST KV proj AS JSON", &[], None);
-        assert_eq!(reply.kind, MessageKind::Result, "body={}", String::from_utf8_lossy(&reply.payload));
+        assert_eq!(
+            reply.kind,
+            MessageKind::Result,
+            "body={}",
+            String::from_utf8_lossy(&reply.payload)
+        );
         let body = parse_reply_json(&reply);
         let value = body
             .get("result")
@@ -2703,7 +2947,12 @@ mod tests {
             .expect("json value column");
 
         let b = value.get("a").and_then(|a| a.get("b")).expect("a.b");
-        assert_eq!(b.get("c").and_then(|c| c.get("d")).and_then(JsonValue::as_f64), Some(12.0));
+        assert_eq!(
+            b.get("c")
+                .and_then(|c| c.get("d"))
+                .and_then(JsonValue::as_f64),
+            Some(12.0)
+        );
         assert_eq!(b.get("e").and_then(JsonValue::as_str), Some("x"));
     }
 
@@ -2714,14 +2963,26 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
 
-        let query = reddb_wire::redwire::build_query_frame(98, "SELECT 7 AS value").expect("query frame");
+        let query =
+            reddb_wire::redwire::build_query_frame(98, "SELECT 7 AS value").expect("query frame");
         let query_reply = run_query(&runtime, &prepared, &query);
         assert_eq!(query_reply.kind, MessageKind::Result);
-        let summary = reddb_wire::redwire::operations::decode_query_result_payload(&query_reply.payload)
-            .expect("Query replies with the summary payload");
-        assert_eq!(summary.get("statement").and_then(|v| v.as_str()), Some("select"));
-        assert_eq!(summary.get("affected").and_then(|v| v.as_u64()), Some(0), "got {summary}");
-        assert!(summary.get("result").is_none(), "Query must not carry full envelope, got {summary}");
+        let summary =
+            reddb_wire::redwire::operations::decode_query_result_payload(&query_reply.payload)
+                .expect("Query replies with the summary payload");
+        assert_eq!(
+            summary.get("statement").and_then(|v| v.as_str()),
+            Some("select")
+        );
+        assert_eq!(
+            summary.get("affected").and_then(|v| v.as_u64()),
+            Some(0),
+            "got {summary}"
+        );
+        assert!(
+            summary.get("result").is_none(),
+            "Query must not carry full envelope, got {summary}"
+        );
 
         let params_reply = run_params_query(
             &runtime,
@@ -2751,7 +3012,8 @@ mod tests {
         let _env = EnvGuard::set(&[("RED_MAX_CONCURRENT_QUERIES", "1")]);
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        let query = reddb_wire::redwire::build_query_frame(100, "SELECT 1 AS healthy").expect("query frame");
+        let query = reddb_wire::redwire::build_query_frame(100, "SELECT 1 AS healthy")
+            .expect("query frame");
 
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let request_scope = cancellation.install();
@@ -2776,16 +3038,26 @@ mod tests {
     #[test]
     fn redwire_prepared_requests_use_connection_registry_guards() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("CREATE TABLE redwire_prepared (id INTEGER)").expect("create table");
-        runtime.execute_query("INSERT INTO redwire_prepared (id) VALUES (7)").expect("seed row");
+        runtime
+            .execute_query("CREATE TABLE redwire_prepared (id INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO redwire_prepared (id) VALUES (7)")
+            .expect("seed row");
         let mut first_connection = crate::wire::listener::PreparedStatements::default();
         let second_connection = crate::wire::listener::PreparedStatements::default();
 
-        let prepare_payload =
-            reddb_wire::redwire::encode_prepare_payload(41, "SELECT * FROM redwire_prepared WHERE id = 7")
-                .expect("encode prepare");
+        let prepare_payload = reddb_wire::redwire::encode_prepare_payload(
+            41,
+            "SELECT * FROM redwire_prepared WHERE id = 7",
+        )
+        .expect("encode prepare");
         let prepared = rewrap_length_prefixed_handler_response(
-            &crate::wire::listener::handle_prepare(&runtime, &prepare_payload, &mut first_connection),
+            &crate::wire::listener::handle_prepare(
+                &runtime,
+                &prepare_payload,
+                &mut first_connection,
+            ),
             100,
         );
         assert_eq!(prepared.kind, MessageKind::PreparedOk);
@@ -2810,17 +3082,27 @@ mod tests {
 
         let wrong_connection = exec(&second_connection, 102);
         assert_eq!(wrong_connection.kind, MessageKind::Error);
-        assert!(String::from_utf8_lossy(&wrong_connection.payload).contains("unknown prepared stmt_id"));
+        assert!(
+            String::from_utf8_lossy(&wrong_connection.payload).contains("unknown prepared stmt_id")
+        );
 
-        runtime.execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)").expect("advance DDL epoch");
+        runtime
+            .execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)")
+            .expect("advance DDL epoch");
         let stale = exec(&first_connection, 103);
         assert_eq!(stale.kind, MessageKind::Error);
-        assert_eq!(String::from_utf8_lossy(&stale.payload), "prepared_needs_replan");
+        assert_eq!(
+            String::from_utf8_lossy(&stale.payload),
+            "prepared_needs_replan"
+        );
 
         first_connection.registry().disable();
         let disabled = exec(&first_connection, 104);
         assert_eq!(disabled.kind, MessageKind::Error);
-        assert_eq!(String::from_utf8_lossy(&disabled.payload), "prepared statements disabled");
+        assert_eq!(
+            String::from_utf8_lossy(&disabled.payload),
+            "prepared statements disabled"
+        );
     }
 
     #[test]
@@ -2862,7 +3144,9 @@ mod tests {
         let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
         let runtime = quorum_primary_runtime();
         let prepared = PreparedRegistry::new();
-        runtime.execute_query("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)").expect("create table");
+        runtime
+            .execute_query("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)")
+            .expect("create table");
 
         let reply = run_params_query(
             &runtime,
@@ -2875,7 +3159,11 @@ mod tests {
         assert_eq!(reply.kind, MessageKind::Error);
         let body = String::from_utf8_lossy(&reply.payload);
         assert!(body.contains("COMMIT_POLICY_BELOW_FLOOR"), "got {body}");
-        assert_table_empty(&runtime, "redwire_request_floor", "a policy-rejected write must not be visible");
+        assert_table_empty(
+            &runtime,
+            "redwire_request_floor",
+            "a policy-rejected write must not be visible",
+        );
     }
 
     #[test]
@@ -2884,8 +3172,12 @@ mod tests {
         let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
         let runtime = quorum_primary_runtime();
         let prepared = PreparedRegistry::new();
-        runtime.execute_query("CREATE TABLE redwire_request_read (id INTEGER)").expect("create table");
-        runtime.execute_query("INSERT INTO redwire_request_read (id) VALUES (1)").expect("seed row");
+        runtime
+            .execute_query("CREATE TABLE redwire_request_read (id INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO redwire_request_read (id) VALUES (1)")
+            .expect("seed row");
 
         let reply = run_params_query(
             &runtime,
@@ -2895,7 +3187,12 @@ mod tests {
             &[],
             Some("local"),
         );
-        assert_eq!(reply.kind, MessageKind::Result, "body={}", String::from_utf8_lossy(&reply.payload));
+        assert_eq!(
+            reply.kind,
+            MessageKind::Result,
+            "body={}",
+            String::from_utf8_lossy(&reply.payload)
+        );
     }
 
     // ── Issue #587 — BatchInsertEndpoint RedWire mirror ──────────────
@@ -2903,19 +3200,28 @@ mod tests {
     #[test]
     fn redwire_batch_insert_happy_path_returns_bulkok_with_count() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("CREATE TABLE events_587_ok (id INTEGER, name TEXT)").expect("create table");
+        runtime
+            .execute_query("CREATE TABLE events_587_ok (id INTEGER, name TEXT)")
+            .expect("create table");
 
         let reply = dispatch_bulk_insert(
             &runtime,
             100,
             br#"{"collection":"events_587_ok","idempotency_key":"k-ok","payloads":[{"fields":{"id":1,"name":"a"}},{"fields":{"id":2,"name":"b"}},{"fields":{"id":3,"name":"c"}}]}"#,
         );
-        assert_eq!(reply.kind, MessageKind::BulkOk, "body={:?}", String::from_utf8_lossy(&reply.payload));
+        assert_eq!(
+            reply.kind,
+            MessageKind::BulkOk,
+            "body={:?}",
+            String::from_utf8_lossy(&reply.payload)
+        );
         let body = parse_reply_json(&reply);
         assert_eq!(body.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(body.get("count").and_then(JsonValue::as_u64), Some(3));
 
-        let qr = runtime.execute_query("SELECT name FROM events_587_ok ORDER BY id ASC").expect("scan");
+        let qr = runtime
+            .execute_query("SELECT name FROM events_587_ok ORDER BY id ASC")
+            .expect("scan");
         let names: Vec<String> = qr
             .result
             .records
@@ -2931,7 +3237,9 @@ mod tests {
     #[test]
     fn redwire_batch_insert_row_failure_rolls_back_with_row_index() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)").expect("create table");
+        runtime
+            .execute_query("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)")
+            .expect("create table");
 
         let reply = dispatch_bulk_insert(
             &runtime,
@@ -2941,24 +3249,38 @@ mod tests {
         assert_eq!(reply.kind, MessageKind::Error);
         let body = parse_reply_json(&reply);
         assert_eq!(body.get("ok").and_then(JsonValue::as_bool), Some(false));
-        assert_eq!(body.get("code").and_then(JsonValue::as_str), Some("RowParseFailure"));
+        assert_eq!(
+            body.get("code").and_then(JsonValue::as_str),
+            Some("RowParseFailure")
+        );
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-        assert_table_empty(&runtime, "events_587_rollback", "row 0 leaked despite row 1 rejection");
+        assert_table_empty(
+            &runtime,
+            "events_587_rollback",
+            "row 0 leaked despite row 1 rejection",
+        );
     }
 
     #[test]
     fn redwire_batch_insert_idempotency_key_replays_committed_result() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)").expect("create table");
+        runtime
+            .execute_query("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)")
+            .expect("create table");
 
         let key = format!(
             "redwire-587-{}",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         );
         let reply1 = dispatch_bulk_insert(
             &runtime,
             200,
-            format!(r#"{{"collection":"events_587_dedup","idempotency_key":"{key}","payloads":[{{"fields":{{"id":1,"name":"first"}}}}]}}"#),
+            format!(
+                r#"{{"collection":"events_587_dedup","idempotency_key":"{key}","payloads":[{{"fields":{{"id":1,"name":"first"}}}}]}}"#
+            ),
         );
         assert_eq!(reply1.kind, MessageKind::BulkOk);
 
@@ -2966,13 +3288,24 @@ mod tests {
         let reply2 = dispatch_bulk_insert(
             &runtime,
             201,
-            format!(r#"{{"collection":"events_587_dedup","idempotency_key":"{key}","payloads":[{{"fields":{{"id":2,"name":"second"}}}}]}}"#),
+            format!(
+                r#"{{"collection":"events_587_dedup","idempotency_key":"{key}","payloads":[{{"fields":{{"id":2,"name":"second"}}}}]}}"#
+            ),
         );
         assert_eq!(reply2.kind, MessageKind::BulkOk);
-        assert_eq!(reply2.payload, reply1.payload, "replay must return committed body byte-for-byte");
+        assert_eq!(
+            reply2.payload, reply1.payload,
+            "replay must return committed body byte-for-byte"
+        );
 
-        let qr = runtime.execute_query("SELECT name FROM events_587_dedup").expect("scan");
-        assert_eq!(qr.result.records.len(), 1, "replay re-executed and committed the second row");
+        let qr = runtime
+            .execute_query("SELECT name FROM events_587_dedup")
+            .expect("scan");
+        assert_eq!(
+            qr.result.records.len(),
+            1,
+            "replay re-executed and committed the second row"
+        );
     }
 
     #[test]
@@ -2980,8 +3313,11 @@ mod tests {
         use crate::runtime::analytics_schema_registry as reg;
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)").expect("create table");
-        let schema = r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
+        runtime
+            .execute_query("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)")
+            .expect("create table");
+        let schema =
+            r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
         reg::register(runtime.db().store().as_ref(), "click_587", schema).expect("register schema");
 
         let reply = dispatch_bulk_insert(
@@ -2991,15 +3327,24 @@ mod tests {
         );
         assert_eq!(reply.kind, MessageKind::Error);
         let body = parse_reply_json(&reply);
-        assert_eq!(body.get("code").and_then(JsonValue::as_str), Some("RowSchemaRejected"));
+        assert_eq!(
+            body.get("code").and_then(JsonValue::as_str),
+            Some("RowSchemaRejected")
+        );
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-        assert_table_empty(&runtime, "events_587_schema", "row 0 leaked despite row 1 schema rejection");
+        assert_table_empty(
+            &runtime,
+            "events_587_schema",
+            "row 0 leaked despite row 1 schema rejection",
+        );
     }
 
     #[test]
     fn redwire_batch_insert_oversize_returns_error_before_storage() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)").expect("create table");
+        runtime
+            .execute_query("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)")
+            .expect("create table");
 
         // Default `red.batch.max_rows = 10_000`; submit one more without mutating env.
         let max = 10_000usize;
@@ -3015,11 +3360,22 @@ mod tests {
         let reply = dispatch_bulk_insert(
             &runtime,
             500,
-            format!(r#"{{"collection":"events_587_oversize","idempotency_key":"k-oversize-587","payloads":{payloads}}}"#),
+            format!(
+                r#"{{"collection":"events_587_oversize","idempotency_key":"k-oversize-587","payloads":{payloads}}}"#
+            ),
         );
         assert_eq!(reply.kind, MessageKind::Error);
-        assert_eq!(parse_reply_json(&reply).get("code").and_then(JsonValue::as_str), Some("BatchTooLarge"));
-        assert_table_empty(&runtime, "events_587_oversize", "oversize batch leaked rows into storage");
+        assert_eq!(
+            parse_reply_json(&reply)
+                .get("code")
+                .and_then(JsonValue::as_str),
+            Some("BatchTooLarge")
+        );
+        assert_table_empty(
+            &runtime,
+            "events_587_oversize",
+            "oversize batch leaked rows into storage",
+        );
     }
 
     /// Drive one RedWire SCRAM login from `peer`. `Ok(true)` on AuthOk,
@@ -3033,13 +3389,20 @@ mod tests {
     ) -> Result<bool, String> {
         use reddb_wire::redwire::scram::{ScramClientHandshake, ScramClientOutput};
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(crate::wire::admission::with_connection_peer(Some(peer), async move {
-            let _ = handle_session(server_io, runtime, Some(store), None).await;
-        }));
+        let server = tokio::spawn(crate::wire::admission::with_connection_peer(
+            Some(peer),
+            async move {
+                let _ = handle_session(server_io, runtime, Some(store), None).await;
+            },
+        ));
         client.write_all(&[1u8]).await.unwrap();
-        let hello = reddb_wire::redwire::build_client_hello_frame(1, ["scram-sha-256"], 0, None).unwrap();
+        let hello =
+            reddb_wire::redwire::build_client_hello_frame(1, ["scram-sha-256"], 0, None).unwrap();
         client.write_all(&encode_frame(&hello)).await.unwrap();
-        assert_eq!(read_frame_async(&mut client).await.unwrap().kind, MessageKind::HelloAck);
+        assert_eq!(
+            read_frame_async(&mut client).await.unwrap().kind,
+            MessageKind::HelloAck
+        );
         let mut scram = ScramClientHandshake::new(username, password, "clientnonce").unwrap();
         let ScramClientOutput::Response(first) = scram.start().unwrap() else {
             panic!("client-first");
@@ -3052,7 +3415,9 @@ mod tests {
             return Err(String::from_utf8_lossy(&challenge.payload).into_owned());
         }
         assert_eq!(challenge.kind, MessageKind::AuthRequest);
-        let ScramClientOutput::Response(last) = scram.step(challenge.kind, &challenge.payload).unwrap() else {
+        let ScramClientOutput::Response(last) =
+            scram.step(challenge.kind, &challenge.payload).unwrap()
+        else {
             panic!("client-final");
         };
         let frame = reddb_wire::redwire::build_auth_response_frame(3, last).unwrap();
@@ -3066,14 +3431,19 @@ mod tests {
     #[tokio::test]
     async fn redwire_scram_failures_ban_the_source_and_delay_the_account() {
         use crate::auth::login_guard::{
-            AccountGuardConfig, LoginGuard, LoginGuardConfig, LoginGuardCounter as C, SourceBanConfig,
+            AccountGuardConfig, LoginGuard, LoginGuardConfig, LoginGuardCounter as C,
+            SourceBanConfig,
         };
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
         let store = enabled_auth_store();
         store.create_user("alice", "secret", Role::Read).unwrap();
         store.create_user("bob", "secret", Role::Read).unwrap();
         store.set_login_guard(LoginGuard::new(LoginGuardConfig {
-            source: SourceBanConfig { enabled: true, max_retry: 3, ..SourceBanConfig::default() },
+            source: SourceBanConfig {
+                enabled: true,
+                max_retry: 3,
+                ..SourceBanConfig::default()
+            },
             account: AccountGuardConfig {
                 delay_threshold: 2,
                 min_delay: std::time::Duration::from_secs(60),

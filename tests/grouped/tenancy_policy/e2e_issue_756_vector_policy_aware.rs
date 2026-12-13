@@ -12,8 +12,8 @@
 //!
 //! Refs #756 — child of PRD #735.
 
-use crate::support::{as_user, attach_alice_policy};
 use crate::support;
+use crate::support::{as_user, attach_alice_policy};
 
 use std::sync::Arc;
 

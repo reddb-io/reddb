@@ -393,9 +393,7 @@ impl<'rt> MutationEngine<'rt> {
         for values in rows {
             if let Some(ts_idx) = hypertable_ts_col_idx {
                 match values.get(ts_idx) {
-                    Some(Value::Integer(v) | Value::BigInt(v) | Value::Timestamp(v))
-                        if *v >= 0 =>
-                    {
+                    Some(Value::Integer(v) | Value::BigInt(v) | Value::Timestamp(v)) if *v >= 0 => {
                         hypertable_timestamps.push(*v as u64);
                     }
                     Some(Value::UnsignedInteger(v)) => {
@@ -1298,7 +1296,9 @@ impl crate::RedDBRuntime {
         }
         let store = self.db().store();
         for (&id, &lsn) in ids.iter().zip(lsns) {
-            let Some(entity) = store.get(collection, id) else { continue };
+            let Some(entity) = store.get(collection, id) else {
+                continue;
+            };
             let after = table_row_after_json(&entity);
             let item_kind = event_item_kind_for_entity(self, collection, &entity);
             let raw_id = entity.logical_id().raw();
@@ -1413,7 +1413,10 @@ impl crate::RedDBRuntime {
             _ => "row",
         };
         for (&id, &lsn) in deleted_ids.iter().zip(lsns) {
-            let before = pre_images.get(&id.raw()).cloned().unwrap_or(JsonValue::Null);
+            let before = pre_images
+                .get(&id.raw())
+                .cloned()
+                .unwrap_or(JsonValue::Null);
             let id_json = JsonValue::Number(id.raw() as f64);
             let event_id =
                 deterministic_event_id(collection, &json_id_for_hash(&id_json), lsn, "delete");
@@ -1684,7 +1687,11 @@ fn build_table_entity_columnar(
     let id = store.next_entity_id();
     let mut row = RowData::new(columns);
     row.schema = Some(schema);
-    let mut entity = UnifiedEntity::new(id, EntityKind::TableRow { table, row_id: 0 }, EntityData::Row(row));
+    let mut entity = UnifiedEntity::new(
+        id,
+        EntityKind::TableRow { table, row_id: 0 },
+        EntityData::Row(row),
+    );
     attach_cross_refs(&mut entity, id, node_links, vector_links);
     entity
 }
@@ -1907,7 +1914,13 @@ pub(crate) fn emit_truncate_event_for_collection(
     collection: &str,
     entities_count: u64,
 ) -> crate::RedDBResult<()> {
-    emit_collection_lifecycle_event(runtime, collection, "truncate", "entities_count", entities_count)
+    emit_collection_lifecycle_event(
+        runtime,
+        collection,
+        "truncate",
+        "entities_count",
+        entities_count,
+    )
 }
 
 pub(crate) fn emit_collection_dropped_event_for_collection(

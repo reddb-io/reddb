@@ -20,8 +20,8 @@
 //! mirroring the discipline used by the #540 / #541 / #542 / #543 /
 //! #544 regression commits.
 
-use crate::support::http_get_json as http_get;
 use crate::support;
+use crate::support::http_get_json as http_get;
 
 use std::net::TcpListener;
 
@@ -29,7 +29,7 @@ use reddb::server::{RedDBServer, ServerOptions};
 use reddb::service_cli::{
     bind_listener_for_startup, TransportListenerFailure, TransportListenerState, TransportReadiness,
 };
-use serde_json::{Value as JsonValue};
+use serde_json::Value as JsonValue;
 
 /// Bind a throwaway listener and return its `addr:port` so a second
 /// bind attempt at the same address provokes the OS error

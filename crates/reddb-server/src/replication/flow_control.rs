@@ -202,13 +202,21 @@ mod tests {
 
     #[test]
     fn quorum_classification_across_async_sync_and_regions() {
-        assert!(!is_in_quorum(&replica("r1", Some("us"), 0), &QuorumConfig::async_commit()));
+        assert!(!is_in_quorum(
+            &replica("r1", Some("us"), 0),
+            &QuorumConfig::async_commit()
+        ));
         let sync = QuorumConfig::sync(2);
         assert!(is_in_quorum(&replica("r1", None, 0), &sync));
         assert!(is_in_quorum(&replica("r2", Some("eu"), 0), &sync));
 
         let regions = QuorumConfig::regions(["us", "eu"]);
-        for (reg, expected) in [(Some("us"), true), (Some("eu"), true), (Some("ap"), false), (None, false)] {
+        for (reg, expected) in [
+            (Some("us"), true),
+            (Some("eu"), true),
+            (Some("ap"), false),
+            (None, false),
+        ] {
             assert_eq!(is_in_quorum(&replica("r", reg, 0), &regions), expected);
         }
     }
@@ -223,10 +231,18 @@ mod tests {
         // Engages above soft target, releases on recovery, boundary == target does not throttle.
         let fc = FlowController::new(100, QuorumConfig::sync(1));
         assert!(fc.observe(&[replica("r1", Some("us"), 350)], 500));
-        assert!(fc.is_throttled() && fc.observed_lag_lsn() == 150 && fc.try_admit() == Admission::Throttled);
+        assert!(
+            fc.is_throttled()
+                && fc.observed_lag_lsn() == 150
+                && fc.try_admit() == Admission::Throttled
+        );
 
         assert!(!fc.observe(&[replica("r1", Some("us"), 450)], 500));
-        assert!(!fc.is_throttled() && fc.observed_lag_lsn() == 50 && fc.try_admit() == Admission::Granted);
+        assert!(
+            !fc.is_throttled()
+                && fc.observed_lag_lsn() == 50
+                && fc.try_admit() == Admission::Granted
+        );
 
         assert!(!fc.observe(&[replica("r1", Some("us"), 400)], 500));
         assert!(!fc.is_throttled());
@@ -238,10 +254,23 @@ mod tests {
 
         // Regions quorum: async read-replica lag is ignored; in-quorum lag throttles; no in-quorum never throttles.
         let reg_fc = FlowController::new(100, QuorumConfig::regions(["us"]));
-        assert!(!reg_fc.observe(&[replica("us", Some("us"), 500), replica("ap", Some("ap"), 0)], 500));
-        assert!(!reg_fc.is_throttled() && reg_fc.observed_lag_lsn() == 0 && reg_fc.try_admit() == Admission::Granted);
+        assert!(!reg_fc.observe(
+            &[replica("us", Some("us"), 500), replica("ap", Some("ap"), 0)],
+            500
+        ));
+        assert!(
+            !reg_fc.is_throttled()
+                && reg_fc.observed_lag_lsn() == 0
+                && reg_fc.try_admit() == Admission::Granted
+        );
 
-        assert!(reg_fc.observe(&[replica("us", Some("us"), 300), replica("ap", Some("ap"), 500)], 500));
+        assert!(reg_fc.observe(
+            &[
+                replica("us", Some("us"), 300),
+                replica("ap", Some("ap"), 500)
+            ],
+            500
+        ));
         assert!(reg_fc.is_throttled() && reg_fc.observed_lag_lsn() == 200);
 
         let ap_only = FlowController::new(10, QuorumConfig::regions(["us"]));

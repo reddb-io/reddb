@@ -138,8 +138,16 @@ impl LoginRateLimitConfig {
         let mut config = Self::default();
         let read = |name: &str| lookup(name).map(|v| v.trim().to_string());
         for (burst_env, rate_env, bucket) in [
-            (ENV_PRINCIPAL_BURST, ENV_PRINCIPAL_REFILL_PER_SEC, &mut config.principal),
-            (ENV_SOURCE_BURST, ENV_SOURCE_REFILL_PER_SEC, &mut config.source),
+            (
+                ENV_PRINCIPAL_BURST,
+                ENV_PRINCIPAL_REFILL_PER_SEC,
+                &mut config.principal,
+            ),
+            (
+                ENV_SOURCE_BURST,
+                ENV_SOURCE_REFILL_PER_SEC,
+                &mut config.source,
+            ),
             (ENV_SCRAM_BURST, ENV_SCRAM_REFILL_PER_SEC, &mut config.scram),
         ] {
             if let Some(value) = read(burst_env) {
@@ -627,8 +635,14 @@ pub(crate) mod tests {
 
     fn config(principal: (u32, f64), source: (u32, f64)) -> LoginRateLimitConfig {
         LoginRateLimitConfig {
-            principal: BucketLimit { burst: principal.0, refill_per_sec: principal.1 },
-            source: BucketLimit { burst: source.0, refill_per_sec: source.1 },
+            principal: BucketLimit {
+                burst: principal.0,
+                refill_per_sec: principal.1,
+            },
+            source: BucketLimit {
+                burst: source.0,
+                refill_per_sec: source.1,
+            },
             ..LoginRateLimitConfig::default()
         }
     }
@@ -650,7 +664,10 @@ pub(crate) mod tests {
             limiter.check("svc", ip(1)).expect("within burst");
         }
         let refused = limiter.check("svc", ip(1)).expect_err("burst exhausted");
-        assert_eq!((refused.scope, refused.retry_after_secs), (LoginRateScope::Principal, 2));
+        assert_eq!(
+            (refused.scope, refused.retry_after_secs),
+            (LoginRateScope::Principal, 2)
+        );
         clock.advance(Duration::from_millis(500));
         // 0.25 token now: 0.75 missing / 0.5 per s = 1.5 s -> ceil 2.
         assert_eq!(limiter.check("svc", ip(1)).unwrap_err().retry_after_secs, 2);
@@ -685,10 +702,17 @@ pub(crate) mod tests {
         limiter.check("a", ip(1)).unwrap();
         limiter.check("b", ip(1)).unwrap();
         let refused = limiter.check("c", ip(1)).expect_err("source 1 exhausted");
-        assert_eq!((refused.scope, refused.retry_after_secs), (LoginRateScope::Source, 1));
+        assert_eq!(
+            (refused.scope, refused.retry_after_secs),
+            (LoginRateScope::Source, 1)
+        );
         // Another address is unaffected, for any principal.
-        limiter.check("c", ip(2)).expect("source 2 has its own bucket");
-        limiter.check("a", ip(2)).expect("source 2 has its own bucket");
+        limiter
+            .check("c", ip(2))
+            .expect("source 2 has its own bucket");
+        limiter
+            .check("a", ip(2))
+            .expect("source 2 has its own bucket");
         assert_eq!(limiter.rejected_total(LoginRateScope::Source), 1);
         assert_eq!(limiter.rejected_total(LoginRateScope::Principal), 0);
     }
@@ -698,9 +722,17 @@ pub(crate) mod tests {
         let (_clock, limiter) = clocked((1, 1.0), (1, 1.0));
         limiter.check("alice", ip(1)).unwrap();
         // ip(1) is empty: bob is refused by source and keeps his token.
-        assert_eq!(limiter.check("bob", ip(1)).unwrap_err().scope, LoginRateScope::Source);
-        limiter.check("bob", ip(2)).expect("bob's principal token unspent");
-        assert_eq!(limiter.check("alice", ip(3)).unwrap_err().scope, LoginRateScope::Principal);
+        assert_eq!(
+            limiter.check("bob", ip(1)).unwrap_err().scope,
+            LoginRateScope::Source
+        );
+        limiter
+            .check("bob", ip(2))
+            .expect("bob's principal token unspent");
+        assert_eq!(
+            limiter.check("alice", ip(3)).unwrap_err().scope,
+            LoginRateScope::Principal
+        );
     }
 
     #[test]
@@ -716,7 +748,10 @@ pub(crate) mod tests {
     #[test]
     fn idle_buckets_are_swept_and_the_map_is_capped() {
         let clock = ManualClock::new();
-        let cfg = LoginRateLimitConfig { max_tracked_keys: 64, ..config((2, 1.0), (2, 1.0)) };
+        let cfg = LoginRateLimitConfig {
+            max_tracked_keys: 64,
+            ..config((2, 1.0), (2, 1.0))
+        };
         let limiter = LoginRateLimiter::with_clock(cfg, clock.clone());
         for i in 0..1_000u32 {
             let source = Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)));
@@ -760,10 +795,19 @@ pub(crate) mod tests {
             (ENV_MAX_TRACKED_KEYS, "500"),
         ]);
         let cfg = LoginRateLimitConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_string()));
-        assert_eq!((cfg.principal.burst, cfg.principal.refill_per_sec), (3, 0.25));
-        assert_eq!((cfg.source.burst, cfg.source.refill_per_sec), (DEFAULT_SOURCE_BURST, DEFAULT_SOURCE_REFILL_PER_SEC));
+        assert_eq!(
+            (cfg.principal.burst, cfg.principal.refill_per_sec),
+            (3, 0.25)
+        );
+        assert_eq!(
+            (cfg.source.burst, cfg.source.refill_per_sec),
+            (DEFAULT_SOURCE_BURST, DEFAULT_SOURCE_REFILL_PER_SEC)
+        );
         assert_eq!(cfg.max_tracked_keys, 500);
-        assert_eq!(LoginRateLimitConfig::from_lookup(|_| None), LoginRateLimitConfig::default());
+        assert_eq!(
+            LoginRateLimitConfig::from_lookup(|_| None),
+            LoginRateLimitConfig::default()
+        );
     }
 
     /// Review of #3270: a refused-by-source attempt used to insert and keep
@@ -771,11 +815,19 @@ pub(crate) mod tests {
     #[test]
     fn source_refusal_leaves_no_principal_bucket_and_keys_are_fixed_size() {
         let clock = ManualClock::new();
-        let cfg = LoginRateLimitConfig { max_tracked_keys: 10_000, ..config((10, 1.0), (1, 0.001)) };
+        let cfg = LoginRateLimitConfig {
+            max_tracked_keys: 10_000,
+            ..config((10, 1.0), (1, 0.001))
+        };
         let limiter = LoginRateLimiter::with_clock(cfg, clock);
         let pad = "x".repeat(64 * 1024);
-        let admitted = (0..1_000u32).filter(|i| limiter.check(&format!("{i:08}{pad}"), ip(1)).is_ok()).count();
-        assert_eq!(admitted, 1, "only the first attempt passes the source bucket");
+        let admitted = (0..1_000u32)
+            .filter(|i| limiter.check(&format!("{i:08}{pad}"), ip(1)).is_ok())
+            .count();
+        assert_eq!(
+            admitted, 1,
+            "only the first attempt passes the source bucket"
+        );
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
         assert_eq!(std::mem::size_of::<PrincipalKey>(), 16);
     }
@@ -813,10 +865,20 @@ pub(crate) mod tests {
         let base = 0x2001_0db8_0000_0001u128 << 64;
         let v6 = |n: u128| Some(IpAddr::V6(Ipv6Addr::from(n)));
         limiter.check("x", v6(base | 1)).unwrap();
-        assert_eq!(limiter.check("x", v6(base | 0xffff)).unwrap_err().scope, LoginRateScope::Source);
-        limiter.check("x", v6(base + (1u128 << 64))).expect("the next /64 has its own bucket");
+        assert_eq!(
+            limiter.check("x", v6(base | 0xffff)).unwrap_err().scope,
+            LoginRateScope::Source
+        );
+        limiter
+            .check("x", v6(base + (1u128 << 64)))
+            .expect("the next /64 has its own bucket");
         limiter.check("x", ip(9)).unwrap();
-        assert!(limiter.check("x", Some(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 9).to_ipv6_mapped()))).is_err());
+        assert!(limiter
+            .check(
+                "x",
+                Some(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 9).to_ipv6_mapped()))
+            )
+            .is_err());
     }
 
     /// Review of #3270: a flood refused by the source bucket must not evict
@@ -824,7 +886,10 @@ pub(crate) mod tests {
     #[test]
     fn refused_flood_does_not_reset_a_drained_principal() {
         let clock = ManualClock::new();
-        let cfg = LoginRateLimitConfig { max_tracked_keys: 1_000, ..config((10, 1.0), (1, 0.0001)) };
+        let cfg = LoginRateLimitConfig {
+            max_tracked_keys: 1_000,
+            ..config((10, 1.0), (1, 0.0001))
+        };
         let limiter = LoginRateLimiter::with_clock(cfg, clock.clone());
         for _ in 0..10 {
             let _ = limiter.check("victim", None);
@@ -844,7 +909,10 @@ pub(crate) mod tests {
         // Principal empty for 10 s, source for 1 s: the source refuses, but
         // the client must wait for the principal too.
         let refused = limiter.check("svc", ip(1)).unwrap_err();
-        assert_eq!((refused.scope, refused.retry_after_secs), (LoginRateScope::Source, 10));
+        assert_eq!(
+            (refused.scope, refused.retry_after_secs),
+            (LoginRateScope::Source, 10)
+        );
         // A principal without a bucket is not created by the peek.
         assert!(limiter.check("other", ip(1)).is_err());
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);

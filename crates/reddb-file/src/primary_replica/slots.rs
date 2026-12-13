@@ -26,9 +26,15 @@ impl ReplicationDurability {
     pub fn is_satisfied(self, commit_lsn: u64, acks: &[ReplicaAck]) -> bool {
         match self {
             Self::Async => true,
-            Self::RemoteWrite { quorum } => count_matching_acks(acks, |a| a.written_lsn >= commit_lsn) >= quorum,
-            Self::RemoteFlush { quorum } => count_matching_acks(acks, |a| a.flushed_lsn >= commit_lsn) >= quorum,
-            Self::RemoteApply { quorum } => count_matching_acks(acks, |a| a.applied_lsn >= commit_lsn) >= quorum,
+            Self::RemoteWrite { quorum } => {
+                count_matching_acks(acks, |a| a.written_lsn >= commit_lsn) >= quorum
+            }
+            Self::RemoteFlush { quorum } => {
+                count_matching_acks(acks, |a| a.flushed_lsn >= commit_lsn) >= quorum
+            }
+            Self::RemoteApply { quorum } => {
+                count_matching_acks(acks, |a| a.applied_lsn >= commit_lsn) >= quorum
+            }
         }
     }
 }
@@ -304,7 +310,10 @@ impl ReplicationSlotCatalog {
                 });
                 let obj = val.as_object_mut().expect("json object");
                 if let Some(reason) = slot.invalidation_reason {
-                    obj.insert("invalidation_reason".into(), JsonValue::from(reason.as_str()));
+                    obj.insert(
+                        "invalidation_reason".into(),
+                        JsonValue::from(reason.as_str()),
+                    );
                 }
                 if let Some(invalidated_at) = slot.invalidated_at_unix_ms {
                     obj.insert(
@@ -389,7 +398,9 @@ impl ReplicationSlotCatalog {
             .map(Vec::as_slice)
             .unwrap_or(&[])
         {
-            let Some(object) = entry.as_object() else { continue };
+            let Some(object) = entry.as_object() else {
+                continue;
+            };
             let (Some(id), Some(restart_lsn), Some(confirmed_lsn)) = (
                 object.get("id").and_then(JsonValue::as_str),
                 object.get("restart_lsn").and_then(JsonValue::as_u64),

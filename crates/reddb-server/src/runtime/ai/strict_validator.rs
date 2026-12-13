@@ -174,104 +174,225 @@ mod tests {
     use crate::runtime::ai::citation_parser::{Citation, CitationParseResult, CitationWarning};
 
     fn ok_result() -> CitationParseResult {
-        CitationParseResult { citations: vec![Citation { marker: 1, span: 0..4, source_index: 0 }], warnings: vec![] }
+        CitationParseResult {
+            citations: vec![Citation {
+                marker: 1,
+                span: 0..4,
+                source_index: 0,
+            }],
+            warnings: vec![],
+        }
     }
     fn malformed_result() -> CitationParseResult {
-        CitationParseResult { citations: vec![], warnings: vec![CitationWarning { kind: CitationWarningKind::Malformed, span: 0..4, detail: "empty marker body".into() }] }
+        CitationParseResult {
+            citations: vec![],
+            warnings: vec![CitationWarning {
+                kind: CitationWarningKind::Malformed,
+                span: 0..4,
+                detail: "empty marker body".into(),
+            }],
+        }
     }
     fn out_of_range_result() -> CitationParseResult {
         CitationParseResult {
-            citations: vec![Citation { marker: 9, span: 0..4, source_index: 8 }],
-            warnings: vec![CitationWarning { kind: CitationWarningKind::OutOfRange, span: 0..4, detail: "marker [^9] references source #9 but only 2 sources available".into() }],
+            citations: vec![Citation {
+                marker: 9,
+                span: 0..4,
+                source_index: 8,
+            }],
+            warnings: vec![CitationWarning {
+                kind: CitationWarningKind::OutOfRange,
+                span: 0..4,
+                detail: "marker [^9] references source #9 but only 2 sources available".into(),
+            }],
         }
     }
     fn mixed_result() -> CitationParseResult {
         CitationParseResult {
             citations: vec![],
             warnings: vec![
-                CitationWarning { kind: CitationWarningKind::Malformed, span: 0..3, detail: "empty".into() },
-                CitationWarning { kind: CitationWarningKind::OutOfRange, span: 4..8, detail: "marker [^7] references source #7 but only 1 sources available".into() },
+                CitationWarning {
+                    kind: CitationWarningKind::Malformed,
+                    span: 0..3,
+                    detail: "empty".into(),
+                },
+                CitationWarning {
+                    kind: CitationWarningKind::OutOfRange,
+                    span: 4..8,
+                    detail: "marker [^7] references source #7 but only 1 sources available".into(),
+                },
             ],
         }
     }
 
     #[test]
-    fn strict_clean_is_ok_on_first() { assert_eq!(validate(&ok_result(), Mode::Strict, Attempt::First), Decision::Ok); }
+    fn strict_clean_is_ok_on_first() {
+        assert_eq!(
+            validate(&ok_result(), Mode::Strict, Attempt::First),
+            Decision::Ok
+        );
+    }
 
     #[test]
-    fn strict_clean_is_ok_on_retry_too() { assert_eq!(validate(&ok_result(), Mode::Strict, Attempt::Retry), Decision::Ok); }
+    fn strict_clean_is_ok_on_retry_too() {
+        assert_eq!(
+            validate(&ok_result(), Mode::Strict, Attempt::Retry),
+            Decision::Ok
+        );
+    }
 
     #[test]
     fn strict_malformed_first_attempt_asks_for_retry() {
-        let Decision::Retry { prompt } = validate(&malformed_result(), Mode::Strict, Attempt::First) else { panic!("expected Retry") };
-        assert!(prompt.contains("Reissue the answer") && prompt.contains("malformed") && prompt.contains("empty marker body"));
+        let Decision::Retry { prompt } =
+            validate(&malformed_result(), Mode::Strict, Attempt::First)
+        else {
+            panic!("expected Retry")
+        };
+        assert!(
+            prompt.contains("Reissue the answer")
+                && prompt.contains("malformed")
+                && prompt.contains("empty marker body")
+        );
     }
 
     #[test]
     fn strict_out_of_range_first_attempt_asks_for_retry() {
-        let Decision::Retry { prompt } = validate(&out_of_range_result(), Mode::Strict, Attempt::First) else { panic!("expected Retry") };
-        assert!(prompt.contains("out_of_range") && prompt.contains("source #9") && prompt.contains("Do not invent"));
+        let Decision::Retry { prompt } =
+            validate(&out_of_range_result(), Mode::Strict, Attempt::First)
+        else {
+            panic!("expected Retry")
+        };
+        assert!(
+            prompt.contains("out_of_range")
+                && prompt.contains("source #9")
+                && prompt.contains("Do not invent")
+        );
     }
 
     #[test]
     fn strict_malformed_retry_attempt_gives_up() {
-        let Decision::GiveUp { errors } = validate(&malformed_result(), Mode::Strict, Attempt::Retry) else { panic!("expected GiveUp") };
-        assert_eq!((errors.len(), errors[0].kind, errors[0].detail.as_str()), (1, ValidationErrorKind::Malformed, "empty marker body"));
+        let Decision::GiveUp { errors } =
+            validate(&malformed_result(), Mode::Strict, Attempt::Retry)
+        else {
+            panic!("expected GiveUp")
+        };
+        assert_eq!(
+            (errors.len(), errors[0].kind, errors[0].detail.as_str()),
+            (1, ValidationErrorKind::Malformed, "empty marker body")
+        );
     }
 
     #[test]
     fn strict_out_of_range_retry_attempt_gives_up() {
-        let Decision::GiveUp { errors } = validate(&out_of_range_result(), Mode::Strict, Attempt::Retry) else { panic!("expected GiveUp") };
-        assert_eq!((errors.len(), errors[0].kind), (1, ValidationErrorKind::OutOfRange));
+        let Decision::GiveUp { errors } =
+            validate(&out_of_range_result(), Mode::Strict, Attempt::Retry)
+        else {
+            panic!("expected GiveUp")
+        };
+        assert_eq!(
+            (errors.len(), errors[0].kind),
+            (1, ValidationErrorKind::OutOfRange)
+        );
         assert!(errors[0].detail.contains("source #9"));
     }
 
     #[test]
     fn strict_mixed_warnings_carry_through_to_giveup() {
-        let Decision::GiveUp { errors } = validate(&mixed_result(), Mode::Strict, Attempt::Retry) else { panic!("expected GiveUp") };
-        assert_eq!(errors.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![ValidationErrorKind::Malformed, ValidationErrorKind::OutOfRange]);
+        let Decision::GiveUp { errors } = validate(&mixed_result(), Mode::Strict, Attempt::Retry)
+        else {
+            panic!("expected GiveUp")
+        };
+        assert_eq!(
+            errors.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![
+                ValidationErrorKind::Malformed,
+                ValidationErrorKind::OutOfRange
+            ]
+        );
     }
 
     #[test]
     fn strict_mixed_warnings_first_attempt_still_retries() {
-        assert!(matches!(validate(&mixed_result(), Mode::Strict, Attempt::First), Decision::Retry { .. }));
+        assert!(matches!(
+            validate(&mixed_result(), Mode::Strict, Attempt::First),
+            Decision::Retry { .. }
+        ));
     }
 
     #[test]
-    fn lenient_passes_clean() { assert_eq!(validate(&ok_result(), Mode::Lenient, Attempt::First), Decision::Ok); }
+    fn lenient_passes_clean() {
+        assert_eq!(
+            validate(&ok_result(), Mode::Lenient, Attempt::First),
+            Decision::Ok
+        );
+    }
 
     #[test]
-    fn lenient_passes_malformed() { assert_eq!(validate(&malformed_result(), Mode::Lenient, Attempt::First), Decision::Ok); }
+    fn lenient_passes_malformed() {
+        assert_eq!(
+            validate(&malformed_result(), Mode::Lenient, Attempt::First),
+            Decision::Ok
+        );
+    }
 
     #[test]
-    fn lenient_passes_out_of_range() { assert_eq!(validate(&out_of_range_result(), Mode::Lenient, Attempt::First), Decision::Ok); }
+    fn lenient_passes_out_of_range() {
+        assert_eq!(
+            validate(&out_of_range_result(), Mode::Lenient, Attempt::First),
+            Decision::Ok
+        );
+    }
 
     #[test]
-    fn lenient_ignores_attempt() { assert_eq!(validate(&malformed_result(), Mode::Lenient, Attempt::Retry), Decision::Ok); }
+    fn lenient_ignores_attempt() {
+        assert_eq!(
+            validate(&malformed_result(), Mode::Lenient, Attempt::Retry),
+            Decision::Ok
+        );
+    }
 
     #[test]
     fn retry_prompt_includes_every_warning_detail() {
         let parsed = mixed_result();
-        let Decision::Retry { prompt } = validate(&parsed, Mode::Strict, Attempt::First) else { panic!("expected Retry") };
-        for w in &parsed.warnings { assert!(prompt.contains(&w.detail), "missing `{}` in:\n{prompt}", w.detail); }
+        let Decision::Retry { prompt } = validate(&parsed, Mode::Strict, Attempt::First) else {
+            panic!("expected Retry")
+        };
+        for w in &parsed.warnings {
+            assert!(
+                prompt.contains(&w.detail),
+                "missing `{}` in:\n{prompt}",
+                w.detail
+            );
+        }
     }
 
     #[test]
     fn retry_prompt_is_deterministic() {
         let p = mixed_result();
-        assert_eq!(validate(&p, Mode::Strict, Attempt::First), validate(&p, Mode::Strict, Attempt::First));
+        assert_eq!(
+            validate(&p, Mode::Strict, Attempt::First),
+            validate(&p, Mode::Strict, Attempt::First)
+        );
     }
 
     #[test]
     fn retry_prompt_forbids_fabrication() {
-        let Decision::Retry { prompt } = validate(&out_of_range_result(), Mode::Strict, Attempt::First) else { panic!("expected Retry") };
+        let Decision::Retry { prompt } =
+            validate(&out_of_range_result(), Mode::Strict, Attempt::First)
+        else {
+            panic!("expected Retry")
+        };
         assert!(prompt.contains("Do not invent"));
     }
 
     #[test]
     fn empty_parse_is_ok_in_either_mode() {
         let empty = CitationParseResult::default();
-        for (m, a) in [(Mode::Strict, Attempt::First), (Mode::Strict, Attempt::Retry), (Mode::Lenient, Attempt::First)] {
+        for (m, a) in [
+            (Mode::Strict, Attempt::First),
+            (Mode::Strict, Attempt::Retry),
+            (Mode::Lenient, Attempt::First),
+        ] {
             assert_eq!(validate(&empty, m, a), Decision::Ok);
         }
     }
@@ -279,9 +400,19 @@ mod tests {
     #[test]
     fn citations_without_warnings_are_ok() {
         let parsed = CitationParseResult {
-            citations: [(1, 0..4, 0), (2, 5..9, 1), (3, 10..14, 2)].into_iter().map(|(marker, span, source_index)| Citation { marker, span, source_index }).collect(),
+            citations: [(1, 0..4, 0), (2, 5..9, 1), (3, 10..14, 2)]
+                .into_iter()
+                .map(|(marker, span, source_index)| Citation {
+                    marker,
+                    span,
+                    source_index,
+                })
+                .collect(),
             warnings: vec![],
         };
-        assert_eq!(validate(&parsed, Mode::Strict, Attempt::First), Decision::Ok);
+        assert_eq!(
+            validate(&parsed, Mode::Strict, Attempt::First),
+            Decision::Ok
+        );
     }
 }

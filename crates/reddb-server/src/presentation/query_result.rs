@@ -294,11 +294,21 @@ fn write_value_json(buf: &mut String, value: &Value) {
         Value::UnsignedInteger(n) | Value::Phone(n) => {
             let _ = write!(buf, "{n}");
         }
-        Value::Date(days) => { let _ = write!(buf, "{days}"); }
-        Value::Time(ms) => { let _ = write!(buf, "{ms}"); }
-        Value::EnumValue(i) => { let _ = write!(buf, "{i}"); }
-        Value::Port(p) => { let _ = write!(buf, "{p}"); }
-        Value::PageRef(p) => { let _ = write!(buf, "{p}"); }
+        Value::Date(days) => {
+            let _ = write!(buf, "{days}");
+        }
+        Value::Time(ms) => {
+            let _ = write!(buf, "{ms}");
+        }
+        Value::EnumValue(i) => {
+            let _ = write!(buf, "{i}");
+        }
+        Value::Port(p) => {
+            let _ = write!(buf, "{p}");
+        }
+        Value::PageRef(p) => {
+            let _ = write!(buf, "{p}");
+        }
         Value::Float(f) => {
             if f.is_finite() {
                 let _ = write!(buf, "{f}");
@@ -404,7 +414,13 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         .result
         .records
         .first()
-        .map(|first| first.column_names().into_iter().map(|c| c.to_string()).collect())
+        .map(|first| {
+            first
+                .column_names()
+                .into_iter()
+                .map(|c| c.to_string())
+                .collect()
+        })
         .unwrap_or_default();
     columns.sort();
 

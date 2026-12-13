@@ -235,7 +235,10 @@ impl LeaseStore {
         }
     }
 
-    fn require_held_version(&self, lease: &WriterLease) -> Result<BackendObjectVersion, LeaseError> {
+    fn require_held_version(
+        &self,
+        lease: &WriterLease,
+    ) -> Result<BackendObjectVersion, LeaseError> {
         match self.current_versioned(&lease.database_key)? {
             Some(o)
                 if o.lease.holder_id == lease.holder_id
@@ -464,7 +467,10 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn store() -> LeaseStore {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         LeaseStore::new(Arc::new(LocalBackend)).with_prefix(format!(
             "{}/leases-test-{nanos}",
             std::env::temp_dir().to_string_lossy()
@@ -475,13 +481,19 @@ mod tests {
     fn acquire_contention_poach_and_release_lifecycle() {
         let s = store();
         let lease = s.try_acquire("db", "writer-a", 60_000).unwrap();
-        assert_eq!((lease.generation, lease.holder_id.as_str()), (1, "writer-a"));
+        assert_eq!(
+            (lease.generation, lease.holder_id.as_str()),
+            (1, "writer-a")
+        );
         assert_eq!(lease.term, crate::replication::DEFAULT_REPLICATION_TERM);
         assert!(!lease.fenced_by_term(crate::replication::DEFAULT_REPLICATION_TERM));
 
         match s.try_acquire("db", "writer-b", 60_000).unwrap_err() {
             LeaseError::Held { current, .. } => {
-                assert_eq!((current.holder_id.as_str(), current.generation), ("writer-a", 1));
+                assert_eq!(
+                    (current.holder_id.as_str(), current.generation),
+                    ("writer-a", 1)
+                );
             }
             other => panic!("expected Held, got {other:?}"),
         }
@@ -497,7 +509,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         let poached = s2.try_acquire("db", "writer-b", 60_000).unwrap();
         assert_eq!(poached.holder_id, "writer-b");
-        assert_eq!(poached.generation, 2, "generation must increment when poaching");
+        assert_eq!(
+            poached.generation, 2,
+            "generation must increment when poaching"
+        );
     }
 
     #[test]
@@ -513,7 +528,10 @@ mod tests {
         let old = s2.try_acquire("db", "writer-a", 1).unwrap();
         std::thread::sleep(Duration::from_millis(10));
         let _ = s2.try_acquire("db", "writer-b", 60_000).unwrap();
-        assert!(matches!(s2.refresh(&old, 60_000).unwrap_err(), LeaseError::Stale { .. }));
+        assert!(matches!(
+            s2.refresh(&old, 60_000).unwrap_err(),
+            LeaseError::Stale { .. }
+        ));
     }
 
     #[test]
@@ -526,8 +544,15 @@ mod tests {
         let s2 = store();
         let _ = s2.try_acquire_for_term("db", "new-primary", 1, 5).unwrap();
         std::thread::sleep(Duration::from_millis(10));
-        match s2.try_acquire_for_term("db", "ex-primary", 60_000, 4).unwrap_err() {
-            LeaseError::Fenced { attempted_term, current_term, .. } => {
+        match s2
+            .try_acquire_for_term("db", "ex-primary", 60_000, 4)
+            .unwrap_err()
+        {
+            LeaseError::Fenced {
+                attempted_term,
+                current_term,
+                ..
+            } => {
                 assert_eq!((attempted_term, current_term), (4, 5));
             }
             other => panic!("expected Fenced, got {other:?}"),
@@ -535,14 +560,24 @@ mod tests {
 
         // Same or higher term may poach an expired lease and advances generation.
         let lease = s2.try_acquire_for_term("db", "new", 60_000, 6).unwrap();
-        assert_eq!((lease.holder_id.as_str(), lease.term, lease.generation), ("new", 6, 2));
+        assert_eq!(
+            (lease.holder_id.as_str(), lease.term, lease.generation),
+            ("new", 6, 2)
+        );
 
         // Refresh fails closed once cluster term advances, succeeds while term holds.
         let s3 = store();
         let deposed = s3.try_acquire_for_term("db", "deposed", 60_000, 4).unwrap();
         match s3.refresh_for_term(&deposed, 60_000, 5).unwrap_err() {
-            LeaseError::Fenced { attempted_holder, attempted_term, current_term } => {
-                assert_eq!((attempted_holder.as_str(), attempted_term, current_term), ("deposed", 4, 5));
+            LeaseError::Fenced {
+                attempted_holder,
+                attempted_term,
+                current_term,
+            } => {
+                assert_eq!(
+                    (attempted_holder.as_str(), attempted_term, current_term),
+                    ("deposed", 4, 5)
+                );
             }
             other => panic!("expected Fenced, got {other:?}"),
         }

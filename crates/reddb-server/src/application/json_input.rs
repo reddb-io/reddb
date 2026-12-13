@@ -65,7 +65,9 @@ pub(crate) fn parse_f32_array_json_value(
         .as_array()
         .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
     if non_empty && values.is_empty() {
-        return Err(RedDBError::Query(format!("field '{field}' cannot be empty")));
+        return Err(RedDBError::Query(format!(
+            "field '{field}' cannot be empty"
+        )));
     }
     values
         .iter()
@@ -120,9 +122,7 @@ pub(crate) fn json_metadata_value_to_string(value: &JsonValue) -> String {
         JsonValue::Integer(value) => value.to_string(),
         JsonValue::Number(value) => value.to_string(),
         JsonValue::Decimal(value) | JsonValue::String(value) => value.clone(),
-        JsonValue::Array(_) | JsonValue::Object(_) => {
-            json_to_string(value).unwrap_or_default()
-        }
+        JsonValue::Array(_) | JsonValue::Object(_) => json_to_string(value).unwrap_or_default(),
     }
 }
 

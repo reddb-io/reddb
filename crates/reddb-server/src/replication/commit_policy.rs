@@ -61,7 +61,11 @@ impl CommitPolicy {
             "local" => Some(Self::Local),
             "remote_wal" => Some(Self::RemoteWal),
             "quorum" => Some(Self::Quorum),
-            _ => lower.strip_prefix("ack_n=")?.parse::<u32>().ok().map(Self::AckN),
+            _ => lower
+                .strip_prefix("ack_n=")?
+                .parse::<u32>()
+                .ok()
+                .map(Self::AckN),
         }
     }
 
@@ -110,7 +114,10 @@ mod tests {
             assert_eq!(parsed.label(), label);
         }
         assert_eq!(CommitPolicy::AckN(5).label(), "ack_n");
-        assert_eq!(CommitPolicy::parse_strict("ack_n=2"), Some(CommitPolicy::AckN(2)));
+        assert_eq!(
+            CommitPolicy::parse_strict("ack_n=2"),
+            Some(CommitPolicy::AckN(2))
+        );
         for bad in ["nonsense", "ack_n=abc", ""] {
             assert_eq!(CommitPolicy::parse(bad), CommitPolicy::Local);
             assert_eq!(CommitPolicy::parse_strict(bad), None);

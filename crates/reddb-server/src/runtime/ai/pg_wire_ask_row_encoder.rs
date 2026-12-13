@@ -90,18 +90,54 @@ pub struct AskRow {
 /// Canonical column list, in wire order. Kept private so callers can't
 /// pull out a stale copy and drift from `encode()`.
 const COLUMNS: &[ColumnDesc] = &[
-    ColumnDesc { name: "answer", oid: PgOid::Text },
-    ColumnDesc { name: "cache_hit", oid: PgOid::Bool },
-    ColumnDesc { name: "citations", oid: PgOid::Jsonb },
-    ColumnDesc { name: "completion_tokens", oid: PgOid::Int8 },
-    ColumnDesc { name: "cost_usd", oid: PgOid::Numeric },
-    ColumnDesc { name: "mode", oid: PgOid::Text },
-    ColumnDesc { name: "model", oid: PgOid::Text },
-    ColumnDesc { name: "prompt_tokens", oid: PgOid::Int8 },
-    ColumnDesc { name: "provider", oid: PgOid::Text },
-    ColumnDesc { name: "retry_count", oid: PgOid::Int8 },
-    ColumnDesc { name: "sources_flat", oid: PgOid::Jsonb },
-    ColumnDesc { name: "validation", oid: PgOid::Jsonb },
+    ColumnDesc {
+        name: "answer",
+        oid: PgOid::Text,
+    },
+    ColumnDesc {
+        name: "cache_hit",
+        oid: PgOid::Bool,
+    },
+    ColumnDesc {
+        name: "citations",
+        oid: PgOid::Jsonb,
+    },
+    ColumnDesc {
+        name: "completion_tokens",
+        oid: PgOid::Int8,
+    },
+    ColumnDesc {
+        name: "cost_usd",
+        oid: PgOid::Numeric,
+    },
+    ColumnDesc {
+        name: "mode",
+        oid: PgOid::Text,
+    },
+    ColumnDesc {
+        name: "model",
+        oid: PgOid::Text,
+    },
+    ColumnDesc {
+        name: "prompt_tokens",
+        oid: PgOid::Int8,
+    },
+    ColumnDesc {
+        name: "provider",
+        oid: PgOid::Text,
+    },
+    ColumnDesc {
+        name: "retry_count",
+        oid: PgOid::Int8,
+    },
+    ColumnDesc {
+        name: "sources_flat",
+        oid: PgOid::Jsonb,
+    },
+    ColumnDesc {
+        name: "validation",
+        oid: PgOid::Jsonb,
+    },
 ];
 
 /// Encode an [`AskResult`] as the single-row PG-wire result set.
@@ -113,8 +149,16 @@ const COLUMNS: &[ColumnDesc] = &[
 pub fn encode(result: &AskResult) -> AskRow {
     let cells = vec![
         Some(result.answer.as_bytes().to_vec()),
-        Some(if result.cache_hit { b"t".to_vec() } else { b"f".to_vec() }),
-        Some(ask_response_envelope::citations_value(&result.citations).to_string_compact().into_bytes()),
+        Some(if result.cache_hit {
+            b"t".to_vec()
+        } else {
+            b"f".to_vec()
+        }),
+        Some(
+            ask_response_envelope::citations_value(&result.citations)
+                .to_string_compact()
+                .into_bytes(),
+        ),
         Some(result.completion_tokens.to_string().into_bytes()),
         Some(result.cost_usd.to_string().into_bytes()),
         Some(result.effective_mode.as_str().as_bytes().to_vec()),
@@ -122,8 +166,16 @@ pub fn encode(result: &AskResult) -> AskRow {
         Some(result.prompt_tokens.to_string().into_bytes()),
         Some(result.provider.as_bytes().to_vec()),
         Some(result.retry_count.to_string().into_bytes()),
-        Some(ask_response_envelope::sources_value(&result.sources_flat).to_string_compact().into_bytes()),
-        Some(ask_response_envelope::validation_value(&result.validation).to_string_compact().into_bytes()),
+        Some(
+            ask_response_envelope::sources_value(&result.sources_flat)
+                .to_string_compact()
+                .into_bytes(),
+        ),
+        Some(
+            ask_response_envelope::validation_value(&result.validation)
+                .to_string_compact()
+                .into_bytes(),
+        ),
     ];
     AskRow {
         columns: COLUMNS.to_vec(),
@@ -148,14 +200,32 @@ mod tests {
 
     fn fixture() -> AskResult {
         AskResult {
-            answer: "X is 42 [^1].".into(), reasoning: crate::json::Value::Null,
-            exploratory_queries: crate::json::Value::Array(Vec::new()), final_query: None, final_query_params: crate::json::Value::Array(Vec::new()),
-            sources_flat: vec![SourceRow { urn: "urn:reddb:row:1".into(), payload: "{\"k\":\"v\"}".into() }],
-            citations: vec![Citation { marker: 1, urn: "urn:reddb:row:1".into() }],
-            validation: Validation { ok: true, warnings: vec![], errors: vec![] },
-            cache_hit: false, provider: "openai".into(), model: "gpt-4o-mini".into(),
-            prompt_tokens: 123, completion_tokens: 45, cost_usd: 0.000_321,
-            effective_mode: Mode::Strict, retry_count: 0,
+            answer: "X is 42 [^1].".into(),
+            reasoning: crate::json::Value::Null,
+            exploratory_queries: crate::json::Value::Array(Vec::new()),
+            final_query: None,
+            final_query_params: crate::json::Value::Array(Vec::new()),
+            sources_flat: vec![SourceRow {
+                urn: "urn:reddb:row:1".into(),
+                payload: "{\"k\":\"v\"}".into(),
+            }],
+            citations: vec![Citation {
+                marker: 1,
+                urn: "urn:reddb:row:1".into(),
+            }],
+            validation: Validation {
+                ok: true,
+                warnings: vec![],
+                errors: vec![],
+            },
+            cache_hit: false,
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            prompt_tokens: 123,
+            completion_tokens: 45,
+            cost_usd: 0.000_321,
+            effective_mode: Mode::Strict,
+            retry_count: 0,
         }
     }
 
@@ -165,7 +235,9 @@ mod tests {
         encode(&r)
     }
 
-    fn cell_str(row: &AskRow, idx: usize) -> &str { std::str::from_utf8(row.cells[idx].as_ref().unwrap()).unwrap() }
+    fn cell_str(row: &AskRow, idx: usize) -> &str {
+        std::str::from_utf8(row.cells[idx].as_ref().unwrap()).unwrap()
+    }
 
     #[test]
     fn emits_exactly_twelve_columns() {
@@ -176,25 +248,59 @@ mod tests {
     #[test]
     fn column_order_matches_envelope_alphabetical_order() {
         let names: Vec<_> = encode(&fixture()).columns.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["answer", "cache_hit", "citations", "completion_tokens", "cost_usd", "mode", "model", "prompt_tokens", "provider", "retry_count", "sources_flat", "validation"]);
+        assert_eq!(
+            names,
+            vec![
+                "answer",
+                "cache_hit",
+                "citations",
+                "completion_tokens",
+                "cost_usd",
+                "mode",
+                "model",
+                "prompt_tokens",
+                "provider",
+                "retry_count",
+                "sources_flat",
+                "validation"
+            ]
+        );
     }
 
     #[test]
-    fn columns_helper_returns_same_descriptors_as_encode() { assert_eq!(columns(), encode(&fixture()).columns); }
+    fn columns_helper_returns_same_descriptors_as_encode() {
+        assert_eq!(columns(), encode(&fixture()).columns);
+    }
 
     #[test]
     fn oids_match_pg_type_d_h_canonical_values() {
-        let by_name: std::collections::BTreeMap<&str, PgOid> = encode(&fixture()).columns.iter().map(|c| (c.name, c.oid)).collect();
+        let by_name: std::collections::BTreeMap<&str, PgOid> = encode(&fixture())
+            .columns
+            .iter()
+            .map(|c| (c.name, c.oid))
+            .collect();
         for (name, oid) in [
-            ("answer", PgOid::Text), ("cache_hit", PgOid::Bool), ("citations", PgOid::Jsonb),
-            ("completion_tokens", PgOid::Int8), ("cost_usd", PgOid::Numeric), ("mode", PgOid::Text),
-            ("model", PgOid::Text), ("prompt_tokens", PgOid::Int8), ("provider", PgOid::Text),
-            ("retry_count", PgOid::Int8), ("sources_flat", PgOid::Jsonb), ("validation", PgOid::Jsonb),
-        ] { assert_eq!(by_name[name], oid); }
+            ("answer", PgOid::Text),
+            ("cache_hit", PgOid::Bool),
+            ("citations", PgOid::Jsonb),
+            ("completion_tokens", PgOid::Int8),
+            ("cost_usd", PgOid::Numeric),
+            ("mode", PgOid::Text),
+            ("model", PgOid::Text),
+            ("prompt_tokens", PgOid::Int8),
+            ("provider", PgOid::Text),
+            ("retry_count", PgOid::Int8),
+            ("sources_flat", PgOid::Jsonb),
+            ("validation", PgOid::Jsonb),
+        ] {
+            assert_eq!(by_name[name], oid);
+        }
     }
 
     #[test]
-    fn answer_text_preserved_with_inline_markers() { assert_eq!(cell_str(&encode(&fixture()), 0), "X is 42 [^1]."); }
+    fn answer_text_preserved_with_inline_markers() {
+        assert_eq!(cell_str(&encode(&fixture()), 0), "X is 42 [^1].");
+    }
 
     #[test]
     fn cache_hit_serializes_as_pg_bool_text() {
@@ -204,19 +310,36 @@ mod tests {
 
     #[test]
     fn citations_jsonb_is_marker_ascending() {
-        let row = encode_with(|r| r.citations = [(3, "urn:c"), (1, "urn:a"), (2, "urn:b")].into_iter().map(|(marker, u)| Citation { marker, urn: u.into() }).collect());
+        let row = encode_with(|r| {
+            r.citations = [(3, "urn:c"), (1, "urn:a"), (2, "urn:b")]
+                .into_iter()
+                .map(|(marker, u)| Citation {
+                    marker,
+                    urn: u.into(),
+                })
+                .collect()
+        });
         let s = cell_str(&row, 2);
-        let (p1, p2, p3) = (s.find("\"marker\":1").unwrap(), s.find("\"marker\":2").unwrap(), s.find("\"marker\":3").unwrap());
+        let (p1, p2, p3) = (
+            s.find("\"marker\":1").unwrap(),
+            s.find("\"marker\":2").unwrap(),
+            s.find("\"marker\":3").unwrap(),
+        );
         assert!(p1 < p2 && p2 < p3, "order: {s}");
     }
 
     #[test]
-    fn empty_citations_serialize_as_empty_array_not_null() { assert_eq!(cell_str(&encode_with(|r| r.citations.clear()), 2), "[]"); }
+    fn empty_citations_serialize_as_empty_array_not_null() {
+        assert_eq!(cell_str(&encode_with(|r| r.citations.clear()), 2), "[]");
+    }
 
     #[test]
     fn completion_tokens_is_decimal_text() {
         assert_eq!(cell_str(&encode_with(|r| r.completion_tokens = 0), 3), "0");
-        assert_eq!(cell_str(&encode_with(|r| r.completion_tokens = 1_000_000), 3), "1000000");
+        assert_eq!(
+            cell_str(&encode_with(|r| r.completion_tokens = 1_000_000), 3),
+            "1000000"
+        );
     }
 
     #[test]
@@ -228,18 +351,35 @@ mod tests {
 
     #[test]
     fn mode_serialises_as_strict_or_lenient_text() {
-        assert_eq!(cell_str(&encode_with(|r| r.effective_mode = Mode::Strict), 5), "strict");
-        assert_eq!(cell_str(&encode_with(|r| r.effective_mode = Mode::Lenient), 5), "lenient");
+        assert_eq!(
+            cell_str(&encode_with(|r| r.effective_mode = Mode::Strict), 5),
+            "strict"
+        );
+        assert_eq!(
+            cell_str(&encode_with(|r| r.effective_mode = Mode::Lenient), 5),
+            "lenient"
+        );
     }
 
     #[test]
     fn model_and_provider_are_utf8_text() {
-        let row = encode_with(|r| { r.model = "claude-sonnet-4-6".into(); r.provider = "anthropic".into(); });
-        assert_eq!((cell_str(&row, 6), cell_str(&row, 8)), ("claude-sonnet-4-6", "anthropic"));
+        let row = encode_with(|r| {
+            r.model = "claude-sonnet-4-6".into();
+            r.provider = "anthropic".into();
+        });
+        assert_eq!(
+            (cell_str(&row, 6), cell_str(&row, 8)),
+            ("claude-sonnet-4-6", "anthropic")
+        );
     }
 
     #[test]
-    fn prompt_tokens_is_decimal_text() { assert_eq!(cell_str(&encode_with(|r| r.prompt_tokens = 4096), 7), "4096"); }
+    fn prompt_tokens_is_decimal_text() {
+        assert_eq!(
+            cell_str(&encode_with(|r| r.prompt_tokens = 4096), 7),
+            "4096"
+        );
+    }
 
     #[test]
     fn retry_count_is_zero_or_one() {
@@ -249,37 +389,81 @@ mod tests {
 
     #[test]
     fn sources_flat_preserves_input_order() {
-        let row = encode_with(|r| r.sources_flat = ["urn:z", "urn:a"].into_iter().map(|u| SourceRow { urn: u.into(), payload: "{}".into() }).collect());
+        let row = encode_with(|r| {
+            r.sources_flat = ["urn:z", "urn:a"]
+                .into_iter()
+                .map(|u| SourceRow {
+                    urn: u.into(),
+                    payload: "{}".into(),
+                })
+                .collect()
+        });
         let s = cell_str(&row, 10);
-        assert!(s.find("urn:z").unwrap() < s.find("urn:a").unwrap(), "order: {s}");
+        assert!(
+            s.find("urn:z").unwrap() < s.find("urn:a").unwrap(),
+            "order: {s}"
+        );
     }
 
     #[test]
-    fn empty_sources_flat_serializes_as_empty_array() { assert_eq!(cell_str(&encode_with(|r| r.sources_flat.clear()), 10), "[]"); }
+    fn empty_sources_flat_serializes_as_empty_array() {
+        assert_eq!(cell_str(&encode_with(|r| r.sources_flat.clear()), 10), "[]");
+    }
 
     #[test]
     fn validation_jsonb_carries_ok_false_with_errors() {
-        let row = encode_with(|r| r.validation = Validation { ok: false, warnings: vec![], errors: vec![ValidationError { kind: "out_of_range".into(), detail: "marker 5 > sources_count 2".into() }] });
+        let row = encode_with(|r| {
+            r.validation = Validation {
+                ok: false,
+                warnings: vec![],
+                errors: vec![ValidationError {
+                    kind: "out_of_range".into(),
+                    detail: "marker 5 > sources_count 2".into(),
+                }],
+            }
+        });
         let s = cell_str(&row, 11);
-        assert!(s.contains("\"ok\":false") && s.contains("\"kind\":\"out_of_range\"") && s.contains("marker 5 > sources_count 2"), "got {s}");
+        assert!(
+            s.contains("\"ok\":false")
+                && s.contains("\"kind\":\"out_of_range\"")
+                && s.contains("marker 5 > sources_count 2"),
+            "got {s}"
+        );
     }
 
     #[test]
     fn validation_jsonb_with_warnings_only_keeps_ok_true() {
-        let row = encode_with(|r| r.validation = Validation { ok: true, warnings: vec![ValidationWarning { kind: "mode_fallback".into(), detail: "provider does not support citations".into() }], errors: vec![] });
+        let row = encode_with(|r| {
+            r.validation = Validation {
+                ok: true,
+                warnings: vec![ValidationWarning {
+                    kind: "mode_fallback".into(),
+                    detail: "provider does not support citations".into(),
+                }],
+                errors: vec![],
+            }
+        });
         let s = cell_str(&row, 11);
-        assert!(s.contains("\"ok\":true") && s.contains("\"kind\":\"mode_fallback\""), "got {s}");
+        assert!(
+            s.contains("\"ok\":true") && s.contains("\"kind\":\"mode_fallback\""),
+            "got {s}"
+        );
     }
 
     #[test]
     fn validation_empty_arrays_are_present_not_null() {
         let cells = encode(&fixture());
         let s = cell_str(&cells, 11);
-        assert!(s.contains("\"errors\":[]") && s.contains("\"warnings\":[]"), "got {s}");
+        assert!(
+            s.contains("\"errors\":[]") && s.contains("\"warnings\":[]"),
+            "got {s}"
+        );
     }
 
     #[test]
-    fn every_cell_is_some_no_nulls() { assert!(encode(&fixture()).cells.iter().all(|c| c.is_some())); }
+    fn every_cell_is_some_no_nulls() {
+        assert!(encode(&fixture()).cells.iter().all(|c| c.is_some()));
+    }
 
     #[test]
     fn encode_is_deterministic_across_calls() {
@@ -312,7 +496,10 @@ mod tests {
     #[test]
     fn answer_with_multibyte_utf8_round_trips_byte_for_byte() {
         let row = encode_with(|r| r.answer = "Café — résumé 中文 [^1]".into());
-        assert_eq!(row.cells[0].as_ref().unwrap().as_slice(), "Café — résumé 中文 [^1]".as_bytes());
+        assert_eq!(
+            row.cells[0].as_ref().unwrap().as_slice(),
+            "Café — résumé 中文 [^1]".as_bytes()
+        );
     }
 
     #[test]
@@ -320,7 +507,10 @@ mod tests {
         let row = encode(&fixture());
         for idx in [2usize, 10, 11] {
             let s = cell_str(&row, idx);
-            assert!(!s.contains('\n') && !s.contains(": "), "col {idx} not compact: {s}");
+            assert!(
+                !s.contains('\n') && !s.contains(": "),
+                "col {idx} not compact: {s}"
+            );
         }
     }
 

@@ -343,21 +343,65 @@ mod tests {
     #[test]
     fn test_page_header_roundtrip() {
         let h = PageHeader {
-            page_type: PageType::BTreeLeaf, flags: 0x05, cell_count: 42,
-            free_start: 100, free_end: 4000, page_id: 12345, parent_id: 99,
-            right_child: 0, lsn: 0xDEADBEEF, checksum: 0x12345678,
+            page_type: PageType::BTreeLeaf,
+            flags: 0x05,
+            cell_count: 42,
+            free_start: 100,
+            free_end: 4000,
+            page_id: 12345,
+            parent_id: 99,
+            right_child: 0,
+            lsn: 0xDEADBEEF,
+            checksum: 0x12345678,
         };
         let d = PageHeader::from_bytes(&h.to_bytes()).unwrap();
         assert_eq!(
-            (d.page_type, d.flags, d.cell_count, d.free_start, d.free_end, d.page_id, d.parent_id, d.right_child, d.lsn, d.checksum),
-            (h.page_type, h.flags, h.cell_count, h.free_start, h.free_end, h.page_id, h.parent_id, h.right_child, h.lsn, h.checksum)
+            (
+                d.page_type,
+                d.flags,
+                d.cell_count,
+                d.free_start,
+                d.free_end,
+                d.page_id,
+                d.parent_id,
+                d.right_child,
+                d.lsn,
+                d.checksum
+            ),
+            (
+                h.page_type,
+                h.flags,
+                h.cell_count,
+                h.free_start,
+                h.free_end,
+                h.page_id,
+                h.parent_id,
+                h.right_child,
+                h.lsn,
+                h.checksum
+            )
         );
     }
 
     #[test]
     fn test_page_new() {
         let h = leaf(42).header().unwrap();
-        assert_eq!((h.page_type, h.page_id, h.cell_count, h.free_start, h.free_end), (PageType::BTreeLeaf, 42, 0, HEADER_SIZE as u16, PAGE_SIZE as u16));
+        assert_eq!(
+            (
+                h.page_type,
+                h.page_id,
+                h.cell_count,
+                h.free_start,
+                h.free_end
+            ),
+            (
+                PageType::BTreeLeaf,
+                42,
+                0,
+                HEADER_SIZE as u16,
+                PAGE_SIZE as u16
+            )
+        );
     }
 
     #[test]
@@ -374,18 +418,31 @@ mod tests {
         let mut page = leaf(1);
         assert_eq!(page.insert_cell(b"hello", b"world").unwrap(), 0);
         assert_eq!(page.cell_count(), 1);
-        assert_eq!(page.read_cell(0).unwrap(), (b"hello".to_vec(), b"world".to_vec()));
+        assert_eq!(
+            page.read_cell(0).unwrap(),
+            (b"hello".to_vec(), b"world".to_vec())
+        );
     }
 
     #[test]
     fn test_page_multiple_cells() {
         let mut page = leaf(1);
         for i in 0..10 {
-            page.insert_cell(format!("key{i:03}").as_bytes(), format!("value{i}").as_bytes()).unwrap();
+            page.insert_cell(
+                format!("key{i:03}").as_bytes(),
+                format!("value{i}").as_bytes(),
+            )
+            .unwrap();
         }
         assert_eq!(page.cell_count(), 10);
         for i in 0..10 {
-            assert_eq!(page.read_cell(i).unwrap(), (format!("key{i:03}").into_bytes(), format!("value{i}").into_bytes()));
+            assert_eq!(
+                page.read_cell(i).unwrap(),
+                (
+                    format!("key{i:03}").into_bytes(),
+                    format!("value{i}").into_bytes()
+                )
+            );
         }
     }
 
@@ -393,9 +450,16 @@ mod tests {
     fn test_page_search_key() {
         let mut page = leaf(1);
         for i in [10, 20, 30, 40, 50] {
-            page.insert_cell(format!("{i:03}").as_bytes(), b"v").unwrap();
+            page.insert_cell(format!("{i:03}").as_bytes(), b"v")
+                .unwrap();
         }
-        for (k, expected) in [(b"020", Ok(1)), (b"040", Ok(3)), (b"015", Err(1)), (b"000", Err(0)), (b"060", Err(5))] {
+        for (k, expected) in [
+            (b"020", Ok(1)),
+            (b"040", Ok(3)),
+            (b"015", Err(1)),
+            (b"000", Err(0)),
+            (b"060", Err(5)),
+        ] {
             assert_eq!(page.search_key(k), expected);
         }
     }
@@ -419,7 +483,10 @@ mod tests {
     fn test_header_page() {
         let page = Page::new_header_page(100);
         assert!(page.verify_header_page().is_ok());
-        assert_eq!((page.read_page_count(), page.read_freelist_head()), (100, 0));
+        assert_eq!(
+            (page.read_page_count(), page.read_freelist_head()),
+            (100, 0)
+        );
     }
 
     #[test]
@@ -436,16 +503,29 @@ mod tests {
 
     #[test]
     fn test_free_space_calculation() {
-        assert_eq!(leaf(1).header().unwrap().free_space(), PAGE_SIZE - HEADER_SIZE);
+        assert_eq!(
+            leaf(1).header().unwrap().free_space(),
+            PAGE_SIZE - HEADER_SIZE
+        );
     }
 
     #[test]
     fn test_all_page_types() {
         let types = [
-            PageType::Free, PageType::BTreeLeaf, PageType::BTreeInterior, PageType::Overflow,
-            PageType::Vector, PageType::FreelistTrunk, PageType::Header, PageType::GraphNode,
-            PageType::GraphEdge, PageType::GraphAdjacency, PageType::GraphMeta,
-            PageType::NativeMeta, PageType::Vault, PageType::ColumnBlock,
+            PageType::Free,
+            PageType::BTreeLeaf,
+            PageType::BTreeInterior,
+            PageType::Overflow,
+            PageType::Vector,
+            PageType::FreelistTrunk,
+            PageType::Header,
+            PageType::GraphNode,
+            PageType::GraphEdge,
+            PageType::GraphAdjacency,
+            PageType::GraphMeta,
+            PageType::NativeMeta,
+            PageType::Vault,
+            PageType::ColumnBlock,
         ];
         for (i, &pt) in types.iter().enumerate() {
             let page = Page::new(pt, i as u32);
@@ -456,9 +536,15 @@ mod tests {
     #[test]
     fn test_page_type_from_u8() {
         for (raw, expected) in [
-            (0, Some(PageType::Free)), (1, Some(PageType::BTreeLeaf)), (2, Some(PageType::BTreeInterior)),
-            (10, Some(PageType::GraphMeta)), (11, Some(PageType::NativeMeta)), (12, Some(PageType::Vault)),
-            (13, Some(PageType::ColumnBlock)), (14, None), (255, None),
+            (0, Some(PageType::Free)),
+            (1, Some(PageType::BTreeLeaf)),
+            (2, Some(PageType::BTreeInterior)),
+            (10, Some(PageType::GraphMeta)),
+            (11, Some(PageType::NativeMeta)),
+            (12, Some(PageType::Vault)),
+            (13, Some(PageType::ColumnBlock)),
+            (14, None),
+            (255, None),
         ] {
             assert_eq!(PageType::from_u8(raw), expected);
         }
@@ -467,13 +553,22 @@ mod tests {
     #[test]
     fn test_page_from_slice_valid() {
         let restored = Page::from_slice(leaf(123).as_bytes()).unwrap();
-        assert_eq!((restored.page_id(), restored.page_type().unwrap()), (123, PageType::BTreeLeaf));
+        assert_eq!(
+            (restored.page_id(), restored.page_type().unwrap()),
+            (123, PageType::BTreeLeaf)
+        );
     }
 
     #[test]
     fn test_page_from_slice_invalid_size() {
-        assert!(matches!(Page::from_slice(&[0u8; 100]), Err(PageError::InvalidSize(100))));
-        assert!(matches!(Page::from_slice(&[0u8; 5000]), Err(PageError::InvalidSize(5000))));
+        assert!(matches!(
+            Page::from_slice(&[0u8; 100]),
+            Err(PageError::InvalidSize(100))
+        ));
+        assert!(matches!(
+            Page::from_slice(&[0u8; 5000]),
+            Err(PageError::InvalidSize(5000))
+        ));
     }
 
     #[test]
@@ -489,21 +584,40 @@ mod tests {
     #[test]
     fn test_cell_pointer_bounds() {
         let page = leaf(1);
-        assert!(matches!(page.get_cell_pointer(0), Err(PageError::CellOutOfBounds(0))));
-        assert!(matches!(page.get_cell_pointer(100), Err(PageError::CellOutOfBounds(100))));
+        assert!(matches!(
+            page.get_cell_pointer(0),
+            Err(PageError::CellOutOfBounds(0))
+        ));
+        assert!(matches!(
+            page.get_cell_pointer(100),
+            Err(PageError::CellOutOfBounds(100))
+        ));
     }
 
     #[test]
     fn test_cell_pointer_invalid_value() {
         let mut page = leaf(1);
-        assert!(matches!(page.set_cell_pointer(0, 10), Err(PageError::InvalidCellPointer(10))));
-        assert!(matches!(page.set_cell_pointer(0, PAGE_SIZE as u16 + 1), Err(PageError::InvalidCellPointer(_))));
+        assert!(matches!(
+            page.set_cell_pointer(0, 10),
+            Err(PageError::InvalidCellPointer(10))
+        ));
+        assert!(matches!(
+            page.set_cell_pointer(0, PAGE_SIZE as u16 + 1),
+            Err(PageError::InvalidCellPointer(_))
+        ));
     }
 
     #[test]
     fn test_empty_key_value() {
         let mut page = leaf(1);
-        for (idx, (k, v)) in [(&b""[..], &b"value"[..]), (&b"key"[..], &b""[..]), (&b""[..], &b""[..])].into_iter().enumerate() {
+        for (idx, (k, v)) in [
+            (&b""[..], &b"value"[..]),
+            (&b"key"[..], &b""[..]),
+            (&b""[..], &b""[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             page.insert_cell(k, v).unwrap();
             assert_eq!(page.read_cell(idx).unwrap(), (k.to_vec(), v.to_vec()));
         }
@@ -511,7 +625,10 @@ mod tests {
 
     #[test]
     fn test_large_value_overflow() {
-        assert!(matches!(leaf(1).insert_cell(b"key", &vec![0xAB; CONTENT_SIZE]), Err(PageError::OverflowRequired)));
+        assert!(matches!(
+            leaf(1).insert_cell(b"key", &vec![0xAB; CONTENT_SIZE]),
+            Err(PageError::OverflowRequired)
+        ));
     }
 
     #[test]
@@ -554,13 +671,23 @@ mod tests {
     fn test_search_single_cell() {
         let mut page = leaf(1);
         page.insert_cell(b"middle", b"v").unwrap();
-        assert_eq!((page.search_key(b"middle"), page.search_key(b"aaa"), page.search_key(b"zzz")), (Ok(0), Err(0), Err(1)));
+        assert_eq!(
+            (
+                page.search_key(b"middle"),
+                page.search_key(b"aaa"),
+                page.search_key(b"zzz")
+            ),
+            (Ok(0), Err(0), Err(1))
+        );
     }
 
     #[test]
     fn test_binary_data() {
         let mut page = leaf(1);
-        let (bk, bv) = ([0x00, 0x01, 0x02, 0xFF, 0xFE], [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00]);
+        let (bk, bv) = (
+            [0x00, 0x01, 0x02, 0xFF, 0xFE],
+            [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00],
+        );
         page.insert_cell(&bk, &bv).unwrap();
         assert_eq!(page.read_cell(0).unwrap(), (bk.to_vec(), bv.to_vec()));
     }
@@ -596,17 +723,26 @@ mod tests {
         let restored = Page::from_bytes(*page.as_bytes());
         assert_eq!(restored.page_id(), 999);
         assert!(restored.verify_checksum().is_ok());
-        assert_eq!(restored.read_cell(0).unwrap(), (b"key".to_vec(), b"value".to_vec()));
+        assert_eq!(
+            restored.read_cell(0).unwrap(),
+            (b"key".to_vec(), b"value".to_vec())
+        );
     }
 
     #[test]
     fn test_header_page_operations() {
         let mut page = Page::new_header_page(1000);
         assert!(page.verify_header_page().is_ok());
-        assert_eq!((page.read_page_count(), page.read_freelist_head()), (1000, 0));
+        assert_eq!(
+            (page.read_page_count(), page.read_freelist_head()),
+            (1000, 0)
+        );
         page.write_page_count(2000);
         page.write_freelist_head(42);
-        assert_eq!((page.read_page_count(), page.read_freelist_head()), (2000, 42));
+        assert_eq!(
+            (page.read_page_count(), page.read_freelist_head()),
+            (2000, 42)
+        );
     }
 
     #[test]
@@ -615,16 +751,28 @@ mod tests {
         for f in [PageFlag::Dirty, PageFlag::Locked, PageFlag::Encrypted] {
             h.set_flag(f);
         }
-        assert!(h.has_flag(PageFlag::Dirty) && h.has_flag(PageFlag::Locked) && h.has_flag(PageFlag::Encrypted) && !h.has_flag(PageFlag::Pinned));
+        assert!(
+            h.has_flag(PageFlag::Dirty)
+                && h.has_flag(PageFlag::Locked)
+                && h.has_flag(PageFlag::Encrypted)
+                && !h.has_flag(PageFlag::Pinned)
+        );
         h.clear_flag(PageFlag::Locked);
-        assert!(h.has_flag(PageFlag::Dirty) && !h.has_flag(PageFlag::Locked) && h.has_flag(PageFlag::Encrypted));
+        assert!(
+            h.has_flag(PageFlag::Dirty)
+                && !h.has_flag(PageFlag::Locked)
+                && h.has_flag(PageFlag::Encrypted)
+        );
     }
 
     #[test]
     fn test_page_error_display() {
         let errors = [
             PageError::InvalidPageType(99),
-            PageError::ChecksumMismatch { expected: 0x1234, actual: 0x5678 },
+            PageError::ChecksumMismatch {
+                expected: 0x1234,
+                actual: 0x5678,
+            },
             PageError::InvalidSize(100),
             PageError::PageFull,
             PageError::CellOutOfBounds(5),
@@ -640,7 +788,10 @@ mod tests {
     fn test_cell_count_consistency() {
         let mut page = leaf(1);
         assert_eq!(page.cell_count(), 0);
-        for (idx, (k, v)) in [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")].into_iter().enumerate() {
+        for (idx, (k, v)) in [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")]
+            .into_iter()
+            .enumerate()
+        {
             page.insert_cell(k, v).unwrap();
             assert_eq!(page.cell_count(), (idx + 1) as u16);
         }

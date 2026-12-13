@@ -30,7 +30,10 @@ impl ServerShape {
         if config.router_bind_addr.is_some() {
             return Some(Self::Router);
         }
-        match (config.grpc_bind_addr.is_some(), config.http_bind_addr.is_some()) {
+        match (
+            config.grpc_bind_addr.is_some(),
+            config.http_bind_addr.is_some(),
+        ) {
             (true, true) => Some(Self::Dual),
             (true, false) => Some(Self::Grpc),
             (false, true) => Some(Self::Http),
@@ -160,7 +163,10 @@ impl BootedNode {
             build_runtime_and_auth_store(&config, db_options.clone())?;
         let backup_tasks = spawn_backup_tasks_if_configured(&db_options, &runtime);
 
-        if matches!(shape, ServerShape::Router | ServerShape::Dual | ServerShape::Http) {
+        if matches!(
+            shape,
+            ServerShape::Router | ServerShape::Dual | ServerShape::Http
+        ) {
             spawn_admin_metrics_listeners(&runtime, &auth_store);
         }
 
@@ -253,7 +259,11 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
     };
     let add_wire_family = |descriptors: &mut Vec<TransportDescriptor>| {
         for (kind, addr, explicit) in [
-            (TransportKind::Wire, &config.wire_bind_addr, config.wire_bind_explicit),
+            (
+                TransportKind::Wire,
+                &config.wire_bind_addr,
+                config.wire_bind_explicit,
+            ),
             (TransportKind::WireTls, &config.wire_tls_bind_addr, true),
             (TransportKind::Postgres, &config.pg_bind_addr, true),
         ] {
@@ -262,33 +272,117 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
     };
 
     match shape {
-        ServerShape::Router => push_desc(&mut descriptors, TransportKind::Router, &config.router_bind_addr, config.router_bind_explicit, TransportRole::Primary),
+        ServerShape::Router => push_desc(
+            &mut descriptors,
+            TransportKind::Router,
+            &config.router_bind_addr,
+            config.router_bind_explicit,
+            TransportRole::Primary,
+        ),
         ServerShape::Dual => {
-            push_desc(&mut descriptors, TransportKind::Http, &config.http_bind_addr, config.http_bind_explicit, TransportRole::Secondary);
-            push_desc(&mut descriptors, TransportKind::Grpc, &config.grpc_bind_addr, config.grpc_bind_explicit, TransportRole::Primary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::Http,
+                &config.http_bind_addr,
+                config.http_bind_explicit,
+                TransportRole::Secondary,
+            );
+            push_desc(
+                &mut descriptors,
+                TransportKind::Grpc,
+                &config.grpc_bind_addr,
+                config.grpc_bind_explicit,
+                TransportRole::Primary,
+            );
             add_wire_family(&mut descriptors);
-            push_desc(&mut descriptors, TransportKind::Https, &config.http_tls_bind_addr, true, TransportRole::Secondary);
-            push_desc(&mut descriptors, TransportKind::GrpcTls, &config.grpc_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::Https,
+                &config.http_tls_bind_addr,
+                true,
+                TransportRole::Secondary,
+            );
+            push_desc(
+                &mut descriptors,
+                TransportKind::GrpcTls,
+                &config.grpc_tls_bind_addr,
+                true,
+                TransportRole::Secondary,
+            );
         }
         ServerShape::Grpc => {
-            push_desc(&mut descriptors, TransportKind::Grpc, &config.grpc_bind_addr, config.grpc_bind_explicit, TransportRole::Primary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::Grpc,
+                &config.grpc_bind_addr,
+                config.grpc_bind_explicit,
+                TransportRole::Primary,
+            );
             add_wire_family(&mut descriptors);
-            push_desc(&mut descriptors, TransportKind::GrpcTls, &config.grpc_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::GrpcTls,
+                &config.grpc_tls_bind_addr,
+                true,
+                TransportRole::Secondary,
+            );
         }
         ServerShape::Http => {
-            push_desc(&mut descriptors, TransportKind::Http, &config.http_bind_addr, config.http_bind_explicit, TransportRole::Primary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::Http,
+                &config.http_bind_addr,
+                config.http_bind_explicit,
+                TransportRole::Primary,
+            );
             add_wire_family(&mut descriptors);
-            push_desc(&mut descriptors, TransportKind::Https, &config.http_tls_bind_addr, true, TransportRole::Secondary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::Https,
+                &config.http_tls_bind_addr,
+                true,
+                TransportRole::Secondary,
+            );
         }
         ServerShape::Wire => {
-            push_desc(&mut descriptors, TransportKind::Wire, &config.wire_bind_addr, config.wire_bind_explicit, TransportRole::Primary);
-            push_desc(&mut descriptors, TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Secondary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::Wire,
+                &config.wire_bind_addr,
+                config.wire_bind_explicit,
+                TransportRole::Primary,
+            );
+            push_desc(
+                &mut descriptors,
+                TransportKind::Postgres,
+                &config.pg_bind_addr,
+                true,
+                TransportRole::Secondary,
+            );
         }
         ServerShape::WireTls => {
-            push_desc(&mut descriptors, TransportKind::WireTls, &config.wire_tls_bind_addr, true, TransportRole::Primary);
-            push_desc(&mut descriptors, TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Secondary);
+            push_desc(
+                &mut descriptors,
+                TransportKind::WireTls,
+                &config.wire_tls_bind_addr,
+                true,
+                TransportRole::Primary,
+            );
+            push_desc(
+                &mut descriptors,
+                TransportKind::Postgres,
+                &config.pg_bind_addr,
+                true,
+                TransportRole::Secondary,
+            );
         }
-        ServerShape::Postgres => push_desc(&mut descriptors, TransportKind::Postgres, &config.pg_bind_addr, true, TransportRole::Primary),
+        ServerShape::Postgres => push_desc(
+            &mut descriptors,
+            TransportKind::Postgres,
+            &config.pg_bind_addr,
+            true,
+            TransportRole::Primary,
+        ),
     }
     TransportSet::new(descriptors)
 }
@@ -311,7 +405,9 @@ pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
         .stack_size(8 * 1024 * 1024)
         .spawn(move || bootstrap_server(config)?.run())
         .map_err(|err| format!("failed to spawn server thread: {err}"))?;
-    handle.join().unwrap_or_else(|_| Err("server thread panicked".to_string()))
+    handle
+        .join()
+        .unwrap_or_else(|_| Err("server thread panicked".to_string()))
 }
 
 fn resolve_degraded_front_binds(
@@ -320,7 +416,9 @@ fn resolve_degraded_front_binds(
     front: &mut Vec<BoundTransport>,
 ) -> Result<(), String> {
     let bound = |kind: TransportKind| {
-        front.iter().any(|t| t.descriptor.kind == kind && t.listener.is_some())
+        front
+            .iter()
+            .any(|t| t.descriptor.kind == kind && t.listener.is_some())
     };
     let (http_bound, grpc_bound) = (bound(TransportKind::Http), bound(TransportKind::Grpc));
     match shape {
@@ -340,7 +438,10 @@ fn resolve_degraded_front_binds(
             return Err("no listener started; implicit HTTP and gRPC binds failed".to_string());
         }
         ServerShape::Dual if !grpc_bound => {
-            for t in front.iter_mut().filter(|t| t.descriptor.kind == TransportKind::Http) {
+            for t in front
+                .iter_mut()
+                .filter(|t| t.descriptor.kind == TransportKind::Http)
+            {
                 t.descriptor.role = TransportRole::Primary;
             }
         }
@@ -382,7 +483,12 @@ fn bind_deferred_transport(
         TransportKind::GrpcTls => match resolve_grpc_tls_options(config) {
             Ok(options) => PreparedTransport::GrpcTls(options),
             Err(err) => {
-                readiness.failed(transport, &descriptor.bind_addr, descriptor.explicit, format!("gRPC TLS config error: {err}"));
+                readiness.failed(
+                    transport,
+                    &descriptor.bind_addr,
+                    descriptor.explicit,
+                    format!("gRPC TLS config error: {err}"),
+                );
                 tracing::error!(target: "reddb::security", transport = "grpc", err = %err, "gRPC TLS config error; TLS listener will not start");
                 return Ok(None);
             }
@@ -391,7 +497,12 @@ fn bind_deferred_transport(
             Ok(tls) => PreparedTransport::WireTls(tls),
             Err(err) => {
                 let reason = format!("redwire TLS config error: {err}");
-                readiness.failed(transport, &descriptor.bind_addr, descriptor.explicit, reason.clone());
+                readiness.failed(
+                    transport,
+                    &descriptor.bind_addr,
+                    descriptor.explicit,
+                    reason.clone(),
+                );
                 tracing::error!(transport = "wire-tls", bind = %descriptor.bind_addr, error = %err, "fatal explicit redwire TLS config error");
                 return Err(format!("explicit {reason}"));
             }
@@ -405,35 +516,58 @@ fn bind_deferred_transport(
         && (descriptor.bind_addr.starts_with("unix://") || descriptor.bind_addr.starts_with('/'))
     {
         readiness.active(transport, &descriptor.bind_addr, descriptor.explicit);
-        return Ok(Some(BoundTransport { descriptor, listener: None, prepared }));
+        return Ok(Some(BoundTransport {
+            descriptor,
+            listener: None,
+            prepared,
+        }));
     }
 
-    let policy = if descriptor.kind == TransportKind::Https && http_tls_profile != HttpTlsProfile::Default {
-        BindPolicy::Fatal
-    } else {
-        bind_policy(&descriptor)
-    };
+    let policy =
+        if descriptor.kind == TransportKind::Https && http_tls_profile != HttpTlsProfile::Default {
+            BindPolicy::Fatal
+        } else {
+            bind_policy(&descriptor)
+        };
     let listener = match policy {
         BindPolicy::Fatal => Some(bind_fatal_listener(readiness, &descriptor)?),
-        BindPolicy::ExplicitFatal => {
-            bind_listener_for_startup(readiness, transport, &descriptor.bind_addr, descriptor.explicit)?
-        }
+        BindPolicy::ExplicitFatal => bind_listener_for_startup(
+            readiness,
+            transport,
+            &descriptor.bind_addr,
+            descriptor.explicit,
+        )?,
         BindPolicy::Degrade => bind_degrading_listener(readiness, &descriptor),
     };
-    Ok(listener.map(|listener| BoundTransport { descriptor, listener: Some(listener), prepared }))
+    Ok(listener.map(|listener| BoundTransport {
+        descriptor,
+        listener: Some(listener),
+        prepared,
+    }))
 }
 
 fn bind_fatal_listener(
     readiness: &mut TransportReadiness,
     descriptor: &TransportDescriptor,
 ) -> Result<TcpListener, String> {
-    match bind_listener_for_startup(readiness, descriptor.kind.as_str(), &descriptor.bind_addr, descriptor.explicit)? {
+    match bind_listener_for_startup(
+        readiness,
+        descriptor.kind.as_str(),
+        &descriptor.bind_addr,
+        descriptor.explicit,
+    )? {
         Some(listener) => Ok(listener),
         None => Err(readiness
             .failed
             .last()
             .map(|f| f.reason.clone())
-            .unwrap_or_else(|| format!("{} listener bind {} failed", descriptor.kind.as_str(), descriptor.bind_addr))),
+            .unwrap_or_else(|| {
+                format!(
+                    "{} listener bind {} failed",
+                    descriptor.kind.as_str(),
+                    descriptor.bind_addr
+                )
+            })),
     }
 }
 
@@ -449,7 +583,12 @@ fn bind_degrading_listener(
         }
         Err(err) => {
             let reason = format!("{transport} listener bind {}: {err}", descriptor.bind_addr);
-            readiness.failed(transport, &descriptor.bind_addr, descriptor.explicit, reason);
+            readiness.failed(
+                transport,
+                &descriptor.bind_addr,
+                descriptor.explicit,
+                reason,
+            );
             tracing::error!(transport, bind = %descriptor.bind_addr, error = %err, "non-fatal listener bind failure; listener degraded");
             None
         }
@@ -469,14 +608,23 @@ fn build_shared_grpc_server(
     let bind_addr = find_addr(TransportKind::Grpc).or_else(|| find_addr(TransportKind::GrpcTls))?;
     let grpc = RedDBGrpcServer::with_options(
         context.runtime.clone(),
-        GrpcServerOptions { bind_addr: bind_addr.clone(), tls: None },
+        GrpcServerOptions {
+            bind_addr: bind_addr.clone(),
+            tls: None,
+        },
         context.auth_store.clone(),
     );
     let http_addr = find_addr(TransportKind::Http)
         .map(|a| format!("http://{a}"))
         .unwrap_or_default();
     let wire_addr = find_addr(TransportKind::Wire).unwrap_or_default();
-    Some(attach_env_supervisor(grpc, &context.runtime, &bind_addr, &http_addr, &wire_addr))
+    Some(attach_env_supervisor(
+        grpc,
+        &context.runtime,
+        &bind_addr,
+        &http_addr,
+        &wire_addr,
+    ))
 }
 
 fn attach_env_supervisor(
@@ -490,20 +638,26 @@ fn attach_env_supervisor(
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
 
-    match crate::cluster::ClusterConfig::from_env(&default_node_id, &default_advertise, http_addr, redwire_addr) {
+    match crate::cluster::ClusterConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        http_addr,
+        redwire_addr,
+    ) {
         Ok(Some(cluster_cfg)) => {
             let sup_peers: Vec<_> = cluster_cfg
                 .peers
                 .iter()
                 .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
                 .collect();
-            let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
-                cluster_cfg.node_id.clone(),
-                cluster_cfg.grpc_advertise_addr.clone(),
-                sup_peers,
-                profile,
-            )
-            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let mut sup_cfg =
+                crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                    cluster_cfg.node_id.clone(),
+                    cluster_cfg.grpc_advertise_addr.clone(),
+                    sup_peers,
+                    profile,
+                )
+                .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
             if let Ok(Some(env_sup)) = crate::replication::supervisor::SupervisorConfig::from_env(
                 &cluster_cfg.node_id,
                 &cluster_cfg.grpc_advertise_addr,
@@ -517,8 +671,10 @@ fn attach_env_supervisor(
                 sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
                 sup_cfg.shared_secret = env_sup.shared_secret;
             }
-            let supervisor = crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
-            let coordinator = crate::cluster::LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
+            let supervisor =
+                crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
+            let coordinator =
+                crate::cluster::LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
             coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
             tracing::info!(
                 target: "reddb::cluster",
@@ -538,10 +694,15 @@ fn attach_env_supervisor(
         ),
     }
 
-    match crate::replication::supervisor::SupervisorConfig::from_env(&default_node_id, &default_advertise, profile, false) {
-        Ok(Some(sup_cfg)) => {
-            grpc.with_supervisor(crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg))
-        }
+    match crate::replication::supervisor::SupervisorConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        profile,
+        false,
+    ) {
+        Ok(Some(sup_cfg)) => grpc.with_supervisor(
+            crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg),
+        ),
         Ok(None) => grpc,
         Err(err) => {
             tracing::error!(
@@ -580,7 +741,10 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
     };
 
     let default_node_id = format!("witness-{}", std::process::id());
-    let default_advertise = format!("{}://{bind_addr}", if tls.is_some() { "https" } else { "http" });
+    let default_advertise = format!(
+        "{}://{bind_addr}",
+        if tls.is_some() { "https" } else { "http" }
+    );
     let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
         &default_node_id,
         &default_advertise,
@@ -588,12 +752,16 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         true,
     )?
     .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
-    let supervisor = crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
+    let supervisor =
+        crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|err| format!("bind witness gRPC listener {bind_addr}: {err}"))?;
     let witness_server = crate::grpc::WitnessGrpcServer::new(
         supervisor,
-        GrpcServerOptions { bind_addr: bind_addr.clone(), tls },
+        GrpcServerOptions {
+            bind_addr: bind_addr.clone(),
+            tls,
+        },
     );
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -626,7 +794,11 @@ fn configure_http_server(
             bind_addr,
             readiness,
         ),
-        None => build_http_server(context.runtime.clone(), context.auth_store.clone(), bind_addr),
+        None => build_http_server(
+            context.runtime.clone(),
+            context.auth_store.clone(),
+            bind_addr,
+        ),
     };
     let server = apply_http_limits(server, &context.config, &context.runtime);
     let server = apply_websocket_allowed_origins(server, &context.config);
@@ -637,7 +809,10 @@ fn configure_http_server(
     }
 }
 
-fn serve_transport(bound: BoundTransport, context: &ServeContext) -> Result<TransportFuture, String> {
+fn serve_transport(
+    bound: BoundTransport,
+    context: &ServeContext,
+) -> Result<TransportFuture, String> {
     let bind_addr = bound.descriptor.bind_addr.clone();
     match (bound.descriptor.kind, bound.listener, bound.prepared) {
         (TransportKind::Router, Some(listener), PreparedTransport::Plain) => {
@@ -645,7 +820,10 @@ fn serve_transport(bound: BoundTransport, context: &ServeContext) -> Result<Tran
             let grpc_server = attach_env_supervisor(
                 RedDBGrpcServer::with_options(
                     context.runtime.clone(),
-                    GrpcServerOptions { bind_addr: bind_addr.clone(), tls: None },
+                    GrpcServerOptions {
+                        bind_addr: bind_addr.clone(),
+                        tls: None,
+                    },
                     context.auth_store.clone(),
                 ),
                 &context.runtime,
@@ -680,7 +858,14 @@ fn serve_transport(bound: BoundTransport, context: &ServeContext) -> Result<Tran
                 join_http_thread(server.serve_in_background_on(listener)).await
             }))
         }
-        (TransportKind::Https, Some(listener), PreparedTransport::HttpTls { server_config, mtls }) => {
+        (
+            TransportKind::Https,
+            Some(listener),
+            PreparedTransport::HttpTls {
+                server_config,
+                mtls,
+            },
+        ) => {
             let server = configure_http_server(context, bind_addr.clone(), None, false)?;
             Ok(Box::pin(async move {
                 tracing::info!(transport = "https", bind = %bind_addr, mtls = %mtls, "TLS listener online");
@@ -688,20 +873,34 @@ fn serve_transport(bound: BoundTransport, context: &ServeContext) -> Result<Tran
             }))
         }
         (TransportKind::Grpc, Some(listener), PreparedTransport::Plain) => {
-            let server = shared_grpc_server(&context.grpc_server)?
-                .with_listener_options(GrpcServerOptions { bind_addr: bind_addr.clone(), tls: None });
+            let server = shared_grpc_server(&context.grpc_server)?.with_listener_options(
+                GrpcServerOptions {
+                    bind_addr: bind_addr.clone(),
+                    tls: None,
+                },
+            );
             let (cpus, workers) = (context.rt_config.available_cpus, context.worker_threads);
             Ok(Box::pin(async move {
                 tracing::info!(transport = "grpc", bind = %bind_addr, cpus, workers, "listener online");
-                server.serve_on(listener).await.map_err(|err| err.to_string())
+                server
+                    .serve_on(listener)
+                    .await
+                    .map_err(|err| err.to_string())
             }))
         }
         (TransportKind::GrpcTls, Some(listener), PreparedTransport::GrpcTls(tls)) => {
-            let server = shared_grpc_server(&context.grpc_server)?
-                .with_listener_options(GrpcServerOptions { bind_addr: bind_addr.clone(), tls: Some(tls) });
+            let server = shared_grpc_server(&context.grpc_server)?.with_listener_options(
+                GrpcServerOptions {
+                    bind_addr: bind_addr.clone(),
+                    tls: Some(tls),
+                },
+            );
             Ok(Box::pin(async move {
                 tracing::info!(transport = "grpc+tls", bind = %bind_addr, "listener online");
-                server.serve_on(listener).await.map_err(|err| err.to_string())
+                server
+                    .serve_on(listener)
+                    .await
+                    .map_err(|err| err.to_string())
             }))
         }
         (TransportKind::Wire, listener, PreparedTransport::Plain) => {
@@ -709,11 +908,16 @@ fn serve_transport(bound: BoundTransport, context: &ServeContext) -> Result<Tran
             Ok(Box::pin(async move {
                 #[cfg(unix)]
                 if listener.is_none() {
-                    return crate::wire::redwire::listener::start_redwire_unix_listener(&bind_addr, wire_runtime)
-                        .await
-                        .map_err(|err| err.to_string());
+                    return crate::wire::redwire::listener::start_redwire_unix_listener(
+                        &bind_addr,
+                        wire_runtime,
+                    )
+                    .await
+                    .map_err(|err| err.to_string());
                 }
-                let listener = into_tokio_listener(listener.expect("TCP wire descriptor carries a bound listener"))?;
+                let listener = into_tokio_listener(
+                    listener.expect("TCP wire descriptor carries a bound listener"),
+                )?;
                 crate::wire::redwire::listener::start_redwire_listener_on(listener, wire_runtime)
                     .await
                     .map_err(|err| err.to_string())
@@ -736,7 +940,9 @@ fn serve_transport(bound: BoundTransport, context: &ServeContext) -> Result<Tran
                 let scram_auth = match std::env::var("REDDB_PG_AUTH_METHOD").as_deref() {
                     Ok("password") | Err(std::env::VarError::NotPresent) => false,
                     Ok("scram-sha-256") => true,
-                    _ => return Err("REDDB_PG_AUTH_METHOD must be password or scram-sha-256".into()),
+                    _ => {
+                        return Err("REDDB_PG_AUTH_METHOD must be password or scram-sha-256".into())
+                    }
                 };
                 let pg_config = crate::wire::PgWireConfig {
                     scram_auth,
@@ -760,7 +966,9 @@ fn shared_grpc_server(server: &Option<RedDBGrpcServer>) -> Result<RedDBGrpcServe
 }
 
 fn into_tokio_listener(listener: TcpListener) -> Result<tokio::net::TcpListener, String> {
-    listener.set_nonblocking(true).map_err(|err| err.to_string())?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| err.to_string())?;
     tokio::net::TcpListener::from_std(listener).map_err(|err| err.to_string())
 }
 
@@ -778,7 +986,9 @@ fn log_listener_exit(kind: TransportKind, err: &str) {
         TransportKind::Wire => tracing::error!(err, "redwire listener error"),
         TransportKind::WireTls => tracing::error!(err, "redwire+tls listener error"),
         TransportKind::Postgres => tracing::error!(err, "pg wire listener error"),
-        TransportKind::GrpcTls => tracing::error!(transport = "grpc+tls", err, "gRPC TLS listener error"),
+        TransportKind::GrpcTls => {
+            tracing::error!(transport = "grpc+tls", err, "gRPC TLS listener error")
+        }
         _ => tracing::error!(transport = kind.as_str(), err, "listener error"),
     }
 }
@@ -812,7 +1022,9 @@ fn plaintext_listener_needs_warning(
     postgres_tls_configured: bool,
 ) -> bool {
     let plaintext = match descriptor.kind {
-        TransportKind::Router | TransportKind::Http | TransportKind::Grpc | TransportKind::Wire => true,
+        TransportKind::Router | TransportKind::Http | TransportKind::Grpc | TransportKind::Wire => {
+            true
+        }
         TransportKind::Postgres => !postgres_tls_configured,
         TransportKind::Https | TransportKind::GrpcTls | TransportKind::WireTls => false,
     };
@@ -834,7 +1046,10 @@ mod tests {
         ] {
             let descriptor =
                 TransportDescriptor::new(kind, bind.to_string(), true, TransportRole::Secondary);
-            assert_eq!(plaintext_listener_needs_warning(&descriptor, true), expected);
+            assert_eq!(
+                plaintext_listener_needs_warning(&descriptor, true),
+                expected
+            );
         }
     }
 }

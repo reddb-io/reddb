@@ -1462,7 +1462,10 @@ fn archive_objects_stay_under_the_database_root() {
     let root = format!("{DATABASE_KEY}.serverless/");
     let owner = reddb::utils::to_hex(&reddb::crypto::sha256(br#"[null,"admin"]"#));
     let credential = format!("{DATABASE_KEY}.credentials.v1/{owner}");
-    assert!(keys.contains(&credential), "missing admin credential record");
+    assert!(
+        keys.contains(&credential),
+        "missing admin credential record"
+    );
     let unexpected: BTreeSet<&String> = keys
         .iter()
         .filter(|key| !key.starts_with(&root) && !key.starts_with("leases/") && *key != &credential)

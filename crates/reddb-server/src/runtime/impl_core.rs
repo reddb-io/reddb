@@ -12,9 +12,9 @@ pub(crate) use super::authz::policy_columns::*;
 // RLS injection family to `super::rls_injection`. Re-export the free fns still
 // referenced from this module (and via `crate::runtime::impl_core::…` paths by
 // sibling files) so those call sites need no edits.
-pub(crate) use super::graph_tvf::is_graph_tvf_name;
 #[cfg(test)]
 use super::graph_tvf::abstract_degree_centrality;
+pub(crate) use super::graph_tvf::is_graph_tvf_name;
 pub(crate) use super::rls_injection::{
     apply_foreign_table_filters, inject_rls_filters, inject_rls_into_join, rls_is_enabled,
     rls_policy_filter, rls_policy_filter_for_kind,
@@ -372,12 +372,16 @@ fn ddl_exists_or_err(
             stmt,
         ));
     }
-    Err(RedDBError::Internal(format!("{kind} {name} already exists")))
+    Err(RedDBError::Internal(format!(
+        "{kind} {name} already exists"
+    )))
 }
 
 fn require_ddl_exists(existed: bool, if_exists: bool, kind: &str, name: &str) -> RedDBResult<()> {
     if !existed && !if_exists {
-        return Err(RedDBError::Internal(format!("{kind} {name} does not exist")));
+        return Err(RedDBError::Internal(format!(
+            "{kind} {name} does not exist"
+        )));
     }
     Ok(())
 }
@@ -1668,7 +1672,12 @@ impl RedDBRuntime {
             QueryExpr::DropSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                require_ddl_exists(store.get_config(&key).is_some(), q.if_exists, "schema", &q.name)?;
+                require_ddl_exists(
+                    store.get_config(&key).is_some(),
+                    q.if_exists,
+                    "schema",
+                    &q.name,
+                )?;
                 // Remove marker from red.config via set to null.
                 store.set_config_tree(&key, &crate::serde_json::Value::Null);
                 let suffix = if q.cascade {
@@ -1915,13 +1924,16 @@ impl RedDBRuntime {
                             self.stage_or_publish_logical_record(record)?;
                         }
                         let duration_ms = started.elapsed().as_millis() as u64;
-                        self.inner.materialized_views.write().record_refresh_success(
-                            &q.name,
-                            format!("{:?}", inner_result.result).into_bytes(),
-                            row_count,
-                            duration_ms,
-                            now_ms,
-                        );
+                        self.inner
+                            .materialized_views
+                            .write()
+                            .record_refresh_success(
+                                &q.name,
+                                format!("{:?}", inner_result.result).into_bytes(),
+                                row_count,
+                                duration_ms,
+                                now_ms,
+                            );
                         self.invalidate_result_cache();
                         ok_msg(
                             &format!("materialized view {} refreshed", q.name),
@@ -1952,7 +1964,10 @@ impl RedDBRuntime {
                         policy: q.name.clone(),
                     },
                 );
-                ok_msg(&format!("policy {} on {} created", q.name, q.table), "create_policy")
+                ok_msg(
+                    &format!("policy {} on {} created", q.name, q.table),
+                    "create_policy",
+                )
             }
             QueryExpr::DropPolicy(ref q) => {
                 if q.name.eq_ignore_ascii_case("__tenant_iso") {
@@ -1975,7 +1990,10 @@ impl RedDBRuntime {
                         policy: q.name.clone(),
                     },
                 );
-                ok_msg(&format!("policy {} on {} dropped", q.name, q.table), "drop_policy")
+                ok_msg(
+                    &format!("policy {} on {} dropped", q.name, q.table),
+                    "drop_policy",
+                )
             }
             // Foreign Data Wrappers (Phase 3.2 PG parity).
             //
@@ -2070,7 +2088,10 @@ impl RedDBRuntime {
                     &q.name,
                 )?;
                 self.invalidate_plan_cache();
-                ok_msg(&format!("foreign table {} dropped", q.name), "drop_foreign_table")
+                ok_msg(
+                    &format!("foreign table {} dropped", q.name),
+                    "drop_foreign_table",
+                )
             }
             // COPY table FROM 'path' (Phase 1.5 PG parity).
             //
@@ -2474,7 +2495,14 @@ impl RedDBRuntime {
         // for a point command. Keep the snapshot fallback for undeclared legacy
         // collections and orphaned contracts, preserving their inference rules.
         if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
-            if self.inner.db.snapshot().store().get_collection(name).is_some() {
+            if self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(name)
+                .is_some()
+            {
                 return polymorphic_resolver::ensure_model_match(
                     expected_model,
                     contract.declared_model,
@@ -3040,7 +3068,11 @@ impl RedDBRuntime {
                 operand: res_box(operand)?,
                 span,
             }),
-            Expr::Cast { inner, target, span } => Ok(Expr::Cast {
+            Expr::Cast {
+                inner,
+                target,
+                span,
+            } => Ok(Expr::Cast {
                 inner: res_box(inner)?,
                 target,
                 span,
@@ -3071,20 +3103,37 @@ impl RedDBRuntime {
                     span,
                 })
             }
-            Expr::Case { branches, else_, span } => {
+            Expr::Case {
+                branches,
+                else_,
+                span,
+            } => {
                 let branches = branches
                     .into_iter()
                     .map(|(cond, value)| Ok((res(cond)?, res(value)?)))
                     .collect::<RedDBResult<Vec<_>>>()?;
                 let else_ = else_.map(res_box).transpose()?;
-                Ok(Expr::Case { branches, else_, span })
+                Ok(Expr::Case {
+                    branches,
+                    else_,
+                    span,
+                })
             }
-            Expr::IsNull { operand, negated, span } => Ok(Expr::IsNull {
+            Expr::IsNull {
+                operand,
+                negated,
+                span,
+            } => Ok(Expr::IsNull {
                 operand: res_box(operand)?,
                 negated,
                 span,
             }),
-            Expr::InList { target, values, negated, span } => {
+            Expr::InList {
+                target,
+                values,
+                negated,
+                span,
+            } => {
                 let target = res_box(target)?;
                 let mut resolved = Vec::new();
                 for value in values {
@@ -3105,7 +3154,13 @@ impl RedDBRuntime {
                     span,
                 })
             }
-            Expr::Between { target, low, high, negated, span } => Ok(Expr::Between {
+            Expr::Between {
+                target,
+                low,
+                high,
+                negated,
+                span,
+            } => Ok(Expr::Between {
                 target: res_box(target)?,
                 low: res_box(low)?,
                 high: res_box(high)?,
@@ -3132,9 +3187,11 @@ impl RedDBRuntime {
         let query = self.resolve_select_expr_subqueries(query, frame)?;
         let query = self.authorize_relational_select_expr(query, frame)?;
         let result = match query {
-            QueryExpr::Table(table) => {
-                execute_runtime_table_query(&self.inner.db.snapshot(), &table, Some(&self.inner.index_store))?
-            }
+            QueryExpr::Table(table) => execute_runtime_table_query(
+                &self.inner.db.snapshot(),
+                &table,
+                Some(&self.inner.index_store),
+            )?,
             QueryExpr::Join(join) => execute_runtime_join_query(self, &join)?,
             other => {
                 return Err(RedDBError::Query(format!(
@@ -3241,7 +3298,10 @@ impl RedDBRuntime {
         }
         if sql_frame.is_some() {
             if let Some(result) = self.execute_probabilistic_select(&table)? {
-                return Ok(DispatchFlow::Return(ok_select("runtime-probabilistic", result)));
+                return Ok(DispatchFlow::Return(ok_select(
+                    "runtime-probabilistic",
+                    result,
+                )));
             }
             if self.inner.foreign_tables.is_foreign_table(&table.table) {
                 let records = self
@@ -3307,16 +3367,12 @@ impl RedDBRuntime {
         allow_retention_delete: bool,
     ) -> CommandResult {
         match expr {
-            QueryExpr::Insert(insert) if super::red_schema::is_virtual_table(&insert.table) => {
-                Err(RedDBError::Query(
-                    super::red_schema::READ_ONLY_ERROR.to_string(),
-                ))
-            }
-            QueryExpr::Update(update) if super::red_schema::is_virtual_table(&update.table) => {
-                Err(RedDBError::Query(
-                    super::red_schema::READ_ONLY_ERROR.to_string(),
-                ))
-            }
+            QueryExpr::Insert(insert) if super::red_schema::is_virtual_table(&insert.table) => Err(
+                RedDBError::Query(super::red_schema::READ_ONLY_ERROR.to_string()),
+            ),
+            QueryExpr::Update(update) if super::red_schema::is_virtual_table(&update.table) => Err(
+                RedDBError::Query(super::red_schema::READ_ONLY_ERROR.to_string()),
+            ),
             // The retention sweeper's scoped DELETE is the only write that may
             // reach the physical `red.control_events` ledger (issue #2900).
             QueryExpr::Delete(delete)
@@ -3625,17 +3681,32 @@ impl RedDBRuntime {
                 "approximate_distance_evaluations",
                 Value::UnsignedInteger(vector.approximate_distance_evaluations),
             ),
-            ("peak_topk_entries", Value::UnsignedInteger(vector.peak_topk_entries)),
-            ("candidates_examined", Value::UnsignedInteger(vector.candidates_examined)),
-            ("metadata_rejected", Value::UnsignedInteger(vector.metadata_rejected)),
+            (
+                "peak_topk_entries",
+                Value::UnsignedInteger(vector.peak_topk_entries),
+            ),
+            (
+                "candidates_examined",
+                Value::UnsignedInteger(vector.candidates_examined),
+            ),
+            (
+                "metadata_rejected",
+                Value::UnsignedInteger(vector.metadata_rejected),
+            ),
             ("rls_rejected", Value::UnsignedInteger(vector.rls_rejected)),
-            ("visibility_rejected", Value::UnsignedInteger(vector.visibility_rejected)),
+            (
+                "visibility_rejected",
+                Value::UnsignedInteger(vector.visibility_rejected),
+            ),
             (
                 "exact_distance_evaluations",
                 Value::UnsignedInteger(vector.exact_distance_evaluations),
             ),
             ("actual_rows", Value::UnsignedInteger(vector.rows_returned)),
-            ("actual_ms", Value::Float(stats.exec_time_us as f64 / 1000.0)),
+            (
+                "actual_ms",
+                Value::Float(stats.exec_time_us as f64 / 1000.0),
+            ),
             ("metrics_scope", Value::text("vector_pipeline")),
             (
                 "operators",
@@ -3692,16 +3763,36 @@ impl RedDBRuntime {
                 },
             ),
             ("actual_rows", Value::UnsignedInteger(rows)),
-            ("actual_ms", Value::Float(started.elapsed().as_secs_f64() * 1000.0)),
-            ("rows_examined", scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.resident + s.decoded))),
-            ("rows_matched", scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.matched))),
-            ("resident_rows", scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.resident))),
-            ("decoded_rows", scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.decoded))),
+            (
+                "actual_ms",
+                Value::Float(started.elapsed().as_secs_f64() * 1000.0),
+            ),
+            (
+                "rows_examined",
+                scan.map_or(Value::Null, |s| {
+                    Value::UnsignedInteger(s.resident + s.decoded)
+                }),
+            ),
+            (
+                "rows_matched",
+                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.matched)),
+            ),
+            (
+                "resident_rows",
+                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.resident)),
+            ),
+            (
+                "decoded_rows",
+                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.decoded)),
+            ),
             ("logical_page_reads", page_count(metrics.logical_page_reads)),
             ("page_cache_hits", page_count(metrics.page_cache_hits)),
             ("file_page_reads", page_count(metrics.file_page_reads)),
             ("sealed_rows_pruned", page_count(metrics.sealed_rows_pruned)),
-            ("sealed_block_decompressions", page_count(metrics.sealed_block_decompressions)),
+            (
+                "sealed_block_decompressions",
+                page_count(metrics.sealed_block_decompressions),
+            ),
         ];
         execution.result = single_record_result(fields, execution.result.stats);
         execution.query = raw_query.to_string();
@@ -3937,17 +4028,28 @@ mod declared_model_validation_tests {
     #[test]
     fn declared_model_validation_keeps_mismatches_and_observes_contract_changes() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("KV PUT declared.item = 1").expect("seed");
-        runtime.validate_model_operations_before_auth(&get("declared")).expect("KV contract");
+        runtime
+            .execute_query("KV PUT declared.item = 1")
+            .expect("seed");
+        runtime
+            .validate_model_operations_before_auth(&get("declared"))
+            .expect("KV contract");
         let db = runtime.db();
-        for (model, name) in [(CollectionModel::Table, "table"), (CollectionModel::Mixed, "mixed")] {
+        for (model, name) in [
+            (CollectionModel::Table, "table"),
+            (CollectionModel::Mixed, "mixed"),
+        ] {
             let mut contract = db.collection_contract("declared").expect("contract");
             contract.declared_model = model;
-            db.save_collection_contract(contract).expect("replace contract");
+            db.save_collection_contract(contract)
+                .expect("replace contract");
             let error = runtime
                 .validate_model_operations_before_auth(&get("declared"))
                 .expect_err("mismatch");
-            assert_eq!(error.to_string(), format!("INVALID_OPERATION: model mismatch: expected kv, got {name}"));
+            assert_eq!(
+                error.to_string(),
+                format!("INVALID_OPERATION: model mismatch: expected kv, got {name}")
+            );
         }
     }
 
@@ -3956,7 +4058,9 @@ mod declared_model_validation_tests {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let db = runtime.db();
         let store = db.store();
-        store.create_collection("legacy").expect("legacy collection");
+        store
+            .create_collection("legacy")
+            .expect("legacy collection");
         store
             .get_collection("legacy")
             .expect("manager")
@@ -3968,38 +4072,59 @@ mod declared_model_validation_tests {
             ))
             .expect("uncontracted table row");
         assert!(db.collection_contract("legacy").is_none());
-        let error = runtime.validate_model_operations_before_auth(&get("legacy")).expect_err("inferred table");
-        assert!(error.to_string().contains("model mismatch: expected kv, got table"));
-        runtime.validate_model_operations_before_auth(&get("missing")).expect("missing stays deferred");
+        let error = runtime
+            .validate_model_operations_before_auth(&get("legacy"))
+            .expect_err("inferred table");
+        assert!(error
+            .to_string()
+            .contains("model mismatch: expected kv, got table"));
+        runtime
+            .validate_model_operations_before_auth(&get("missing"))
+            .expect("missing stays deferred");
     }
 
     #[test]
     fn declared_model_validation_does_not_treat_orphan_contracts_as_collections() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("KV PUT declared.item = 1").expect("seed");
+        runtime
+            .execute_query("KV PUT declared.item = 1")
+            .expect("seed");
         let db = runtime.db();
         let mut contract = db.collection_contract("declared").expect("contract");
         contract.name = "orphan".into();
         contract.declared_model = CollectionModel::Table;
-        db.save_collection_contract(contract).expect("orphan contract");
+        db.save_collection_contract(contract)
+            .expect("orphan contract");
         assert!(db.store().get_collection("orphan").is_none());
-        runtime.validate_model_operations_before_auth(&get("orphan")).expect("no physical collection");
+        runtime
+            .validate_model_operations_before_auth(&get("orphan"))
+            .expect("no physical collection");
     }
 
     #[test]
     fn declared_model_validation_allocates_nothing_with_unrelated_collections() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.execute_query("KV PUT declared.item = 1").expect("seed");
+        runtime
+            .execute_query("KV PUT declared.item = 1")
+            .expect("seed");
         let expr = get("declared");
         for unrelated in [0, 64] {
             let store = runtime.db().store();
             for index in 0..unrelated {
-                store.create_collection(&format!("unrelated_{index}")).expect("unrelated collection");
+                store
+                    .create_collection(&format!("unrelated_{index}"))
+                    .expect("unrelated collection");
             }
-            runtime.validate_model_operations_before_auth(&expr).expect("warm contract cache");
-            let (result, count) = measure_allocations(|| runtime.validate_model_operations_before_auth(&expr));
+            runtime
+                .validate_model_operations_before_auth(&expr)
+                .expect("warm contract cache");
+            let (result, count) =
+                measure_allocations(|| runtime.validate_model_operations_before_auth(&expr));
             result.expect("declared KV");
-            assert_eq!(count.allocs, 0, "validation must only borrow the target contract");
+            assert_eq!(
+                count.allocs, 0,
+                "validation must only borrow the target contract"
+            );
         }
     }
 }
@@ -4215,7 +4340,13 @@ mod result_cache_execution_tests {
     }
 
     fn aggregate_value(runtime: &RedDBRuntime) -> i64 {
-        match runtime.execute_query(QUERY).expect("aggregate query").result.records[0].get("n") {
+        match runtime
+            .execute_query(QUERY)
+            .expect("aggregate query")
+            .result
+            .records[0]
+            .get("n")
+        {
             Some(reddb_types::Value::Integer(value)) => *value,
             other => panic!("expected integer aggregate, got {other:?}"),
         }
@@ -4228,7 +4359,11 @@ mod result_cache_execution_tests {
         assert_eq!(result_cache_miss_executions(), 1);
         assert_eq!(aggregate_value(runtime), expected);
         let after = runtime.result_cache_metrics();
-        assert_eq!(result_cache_miss_executions(), 1, "hit re-entered the executor");
+        assert_eq!(
+            result_cache_miss_executions(),
+            1,
+            "hit re-entered the executor"
+        );
         assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
     }
 
@@ -4245,7 +4380,11 @@ mod result_cache_execution_tests {
         assert_eq!(aggregate_value(&runtime), 60);
         assert_eq!(aggregate_value(&runtime), 60);
         assert_eq!(result_cache_miss_executions(), 2);
-        assert_eq!(runtime.result_cache_metrics(), before, "disabled cache must not report lookups");
+        assert_eq!(
+            runtime.result_cache_metrics(),
+            before,
+            "disabled cache must not report lookups"
+        );
     }
 
     #[test]

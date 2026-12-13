@@ -267,19 +267,22 @@ impl RedDB {
                     }
                 }
             }
-            let mut push_artifact =
-                |artifact_kind: &str, vector_count: u64, dimension: u32, max_layer: u32, bytes: Vec<u8>| {
-                    let summary = NativeVectorArtifactSummary {
-                        collection: collection.clone(),
-                        artifact_kind: artifact_kind.to_string(),
-                        vector_count,
-                        dimension,
-                        max_layer,
-                        serialized_bytes: bytes.len() as u64,
-                        checksum: crate::storage::engine::crc32(&bytes) as u64,
-                    };
-                    artifacts.push((summary, bytes));
+            let mut push_artifact = |artifact_kind: &str,
+                                     vector_count: u64,
+                                     dimension: u32,
+                                     max_layer: u32,
+                                     bytes: Vec<u8>| {
+                let summary = NativeVectorArtifactSummary {
+                    collection: collection.clone(),
+                    artifact_kind: artifact_kind.to_string(),
+                    vector_count,
+                    dimension,
+                    max_layer,
+                    serialized_bytes: bytes.len() as u64,
+                    checksum: crate::storage::engine::crc32(&bytes) as u64,
                 };
+                artifacts.push((summary, bytes));
+            };
             if !vectors.is_empty() {
                 let dimension = vectors[0].1.len();
                 let mut hnsw = HnswIndex::with_dimension(dimension);
@@ -1487,7 +1490,11 @@ impl RedDB {
         // synchronous lazy populate.
         #[cfg(target_family = "wasm")]
         if inserted_now {
-            crate::runtime::vector_turbo_kind::rebuild_and_publish(&self.store, collection, &handle);
+            crate::runtime::vector_turbo_kind::rebuild_and_publish(
+                &self.store,
+                collection,
+                &handle,
+            );
         }
         #[cfg(not(target_family = "wasm"))]
         if inserted_now {

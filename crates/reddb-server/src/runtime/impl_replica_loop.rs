@@ -479,7 +479,11 @@ mod tests {
     }
 
     fn set_repl(rt: &RedDBRuntime, cfg: crate::serde_json::Value) {
-        rt.inner.db.snapshot().store().set_config_tree("replication", &cfg);
+        rt.inner
+            .db
+            .snapshot()
+            .store()
+            .set_config_tree("replication", &cfg);
     }
 
     #[tokio::test]
@@ -492,7 +496,11 @@ mod tests {
             writer.publish();
             let cursor = RedDBRuntime::replica_cursor_config(10, None, 12, Some(2))
                 .expect("prepare durable replay progress");
-            rt.inner.db.snapshot().store().publish_replica_control(None, &cursor)
+            rt.inner
+                .db
+                .snapshot()
+                .store()
+                .publish_replica_control(None, &cursor)
                 .expect("replay cursor can publish while the health worker is blocked");
             assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 10);
             assert_eq!(rt.config_u64("replication.last_seen_primary_lsn", 0), 12);
@@ -518,14 +526,19 @@ mod tests {
 
     #[test]
     fn legacy_wal_fallback_is_only_for_old_servers() {
-        assert!(should_fallback_to_legacy_wal(&tonic::Status::unimplemented("old primary")));
+        assert!(should_fallback_to_legacy_wal(
+            &tonic::Status::unimplemented("old primary")
+        ));
         for status in [
             tonic::Status::unauthenticated("bad credential"),
             tonic::Status::permission_denied("missing capability"),
             tonic::Status::resource_exhausted("record too large"),
             tonic::Status::data_loss("invalid chunk"),
         ] {
-            assert!(!should_fallback_to_legacy_wal(&status), "must not downgrade after {status}");
+            assert!(
+                !should_fallback_to_legacy_wal(&status),
+                "must not downgrade after {status}"
+            );
         }
     }
 
@@ -564,9 +577,15 @@ mod tests {
             Some(3),
             Some(reddb_file::ReplicaCatchupMode::Reclone),
         );
-        assert_eq!(rt.config_string("replication.state", ""), "reclone_required");
+        assert_eq!(
+            rt.config_string("replication.state", ""),
+            "reclone_required"
+        );
         assert_eq!(rt.config_string("replication.catchup_mode", ""), "reclone");
-        assert_eq!(rt.config_string("replication.last_error", ""), "no usable basebackup is available");
+        assert_eq!(
+            rt.config_string("replication.last_error", ""),
+            "no usable basebackup is available"
+        );
     }
 
     #[test]
@@ -612,10 +631,16 @@ mod tests {
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
         let rt = mem_runtime();
-        set_repl(&rt, crate::json!({ "state": "rejoin_follow_wal", "rejoin_start_lsn": 950 }));
+        set_repl(
+            &rt,
+            crate::json!({ "state": "rejoin_follow_wal", "rejoin_start_lsn": 950 }),
+        );
         assert_eq!(
             rt.replica_rejoin_startup(1_200),
-            ReplicaRejoinStartup::Continue { since_lsn: 950, force_reclone: false }
+            ReplicaRejoinStartup::Continue {
+                since_lsn: 950,
+                force_reclone: false
+            }
         );
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 950);
         assert_eq!(rt.config_string("replication.state", ""), "rejoining");
@@ -644,23 +669,32 @@ mod tests {
             let rt = mem_runtime();
             set_repl(&rt, cfg);
             assert_eq!(rt.replica_rejoin_startup(77), blocked);
-            assert_eq!(rt.config_string("replication.state", ""), "rejoin_rewind_required");
+            assert_eq!(
+                rt.config_string("replication.state", ""),
+                "rejoin_rewind_required"
+            );
         }
     }
 
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
         let rt = mem_runtime();
-        set_repl(&rt, crate::json!({
-            "state": "rejoin_rewind_required",
-            "rejoin_target_timeline": 3,
-            "rejoin_rewind_to_lsn": 42,
-            "last_applied_lsn": 77,
-        }));
+        set_repl(
+            &rt,
+            crate::json!({
+                "state": "rejoin_rewind_required",
+                "rejoin_target_timeline": 3,
+                "rejoin_rewind_to_lsn": 42,
+                "last_applied_lsn": 77,
+            }),
+        );
         rt.mark_replica_rejoin_rewind_confirmed(3, 42).unwrap();
         assert_eq!(
             rt.replica_rejoin_startup(77),
-            ReplicaRejoinStartup::Continue { since_lsn: 42, force_reclone: false }
+            ReplicaRejoinStartup::Continue {
+                since_lsn: 42,
+                force_reclone: false
+            }
         );
         assert_eq!(rt.config_string("replication.state", ""), "rejoining");
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 42);
@@ -669,12 +703,21 @@ mod tests {
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
         let rt = mem_runtime();
-        set_repl(&rt, crate::json!({ "state": "reclone_required", "last_applied_lsn": 77 }));
+        set_repl(
+            &rt,
+            crate::json!({ "state": "reclone_required", "last_applied_lsn": 77 }),
+        );
         assert_eq!(
             rt.replica_rejoin_startup(77),
-            ReplicaRejoinStartup::Continue { since_lsn: 0, force_reclone: true }
+            ReplicaRejoinStartup::Continue {
+                since_lsn: 0,
+                force_reclone: true
+            }
         );
-        assert_eq!(rt.config_string("replication.state", ""), "reclone_required");
+        assert_eq!(
+            rt.config_string("replication.state", ""),
+            "reclone_required"
+        );
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 77);
     }
 
@@ -707,7 +750,10 @@ mod tests {
             .expect("wait_for_causal_replay must not error");
         let elapsed = started.elapsed();
         handle.join().expect("notifier thread");
-        assert!(outcome.is_ok(), "expected causal watermark reached, got {outcome:?}");
+        assert!(
+            outcome.is_ok(),
+            "expected causal watermark reached, got {outcome:?}"
+        );
         assert!(
             elapsed < std::time::Duration::from_millis(250),
             "condvar wakeup should complete promptly after publish, took {elapsed:?}"
@@ -745,7 +791,8 @@ mod tests {
         rt.primary_replication()
             .expect("primary replication")
             .register_replica("stalled-sync-replica".to_string());
-        rt.execute_query("CREATE TABLE fc_items (id INT)").expect("create table");
+        rt.execute_query("CREATE TABLE fc_items (id INT)")
+            .expect("create table");
         for i in 1..=3 {
             let _ = rt.execute_query(&format!("INSERT INTO fc_items (id) VALUES ({i})"));
         }
@@ -766,7 +813,10 @@ mod tests {
             reddb_wire::replication::WalStreamChunk {
                 records: lsns
                     .iter()
-                    .map(|&lsn| reddb_wire::replication::WalStreamRecord { lsn, data: vec![lsn as u8] })
+                    .map(|&lsn| reddb_wire::replication::WalStreamRecord {
+                        lsn,
+                        data: vec![lsn as u8],
+                    })
                     .collect(),
                 current_lsn,
                 oldest_available_lsn: Some(1),
@@ -779,17 +829,39 @@ mod tests {
         };
         let mut target = mk_chunk(&[1], 1, false);
         let mut endpoints = None;
-        assert!(merge_wal_chunk_into(&mut target, &mut endpoints, mk_chunk(&[2, 3], 3, false), None, 3).is_none());
-        assert_eq!(target.records.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(merge_wal_chunk_into(
+            &mut target,
+            &mut endpoints,
+            mk_chunk(&[2, 3], 3, false),
+            None,
+            3
+        )
+        .is_none());
+        assert_eq!(
+            target.records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
         assert_eq!(target.current_lsn, 3);
 
-        let deferred = merge_wal_chunk_into(&mut target, &mut endpoints, mk_chunk(&[4], 4, false), None, 3)
-            .expect("overflow chunk must be deferred");
+        let deferred = merge_wal_chunk_into(
+            &mut target,
+            &mut endpoints,
+            mk_chunk(&[4], 4, false),
+            None,
+            3,
+        )
+        .expect("overflow chunk must be deferred");
         assert_eq!(deferred.0.records[0].lsn, 4);
 
         let mut target2 = mk_chunk(&[1], 1, false);
-        let deferred_rb = merge_wal_chunk_into(&mut target2, &mut endpoints, mk_chunk(&[], 5, true), None, 10)
-            .expect("rebootstrap notice must be deferred");
+        let deferred_rb = merge_wal_chunk_into(
+            &mut target2,
+            &mut endpoints,
+            mk_chunk(&[], 5, true),
+            None,
+            10,
+        )
+        .expect("rebootstrap notice must be deferred");
         assert!(deferred_rb.0.needs_rebootstrap);
     }
 }
@@ -1010,14 +1082,23 @@ impl RedDBRuntime {
         } else {
             self.stage_primary_replica_rebootstrap_from_snapshot(client, 4 * 1024 * 1024)
                 .await
-                .map_err(|err| ("rebootstrap_error", format!("failed to stage basebackup rebootstrap: {err}")))?
+                .map_err(|err| {
+                    (
+                        "rebootstrap_error",
+                        format!("failed to stage basebackup rebootstrap: {err}"),
+                    )
+                })?
         };
         let Some(checkpoint_lsn) = staged_lsn else {
             return Err(("rebootstrap_required", fallback_msg));
         };
         health_writer.discard_pending();
         let rt_swap = self.clone();
-        match tokio::task::spawn_blocking(move || rt_swap.complete_online_rebootstrap(checkpoint_lsn)).await {
+        match tokio::task::spawn_blocking(move || {
+            rt_swap.complete_online_rebootstrap(checkpoint_lsn)
+        })
+        .await
+        {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(err)) => {
                 let msg = match catchup_mode {
@@ -1031,7 +1112,10 @@ impl RedDBRuntime {
                 };
                 Err(("rebootstrap_ready", msg))
             }
-            Err(err) => Err(("rebootstrap_ready", format!("online swap task failed: {err}"))),
+            Err(err) => Err((
+                "rebootstrap_ready",
+                format!("online swap task failed: {err}"),
+            )),
         }
     }
 
@@ -1047,8 +1131,20 @@ impl RedDBRuntime {
         } else {
             format!("http://{primary_addr}")
         };
-        let poll_ms = self.inner.db.snapshot().options().replication.poll_interval_ms;
-        let max_count = self.inner.db.snapshot().options().replication.max_batch_size;
+        let poll_ms = self
+            .inner
+            .db
+            .snapshot()
+            .options()
+            .replication
+            .poll_interval_ms;
+        let max_count = self
+            .inner
+            .db
+            .snapshot()
+            .options()
+            .replication
+            .max_batch_size;
         let mut since_lsn = self.config_u64("replication.last_applied_lsn", 0);
         let force_reclone;
         match self.replica_rejoin_startup(since_lsn) {
@@ -1088,7 +1184,8 @@ impl RedDBRuntime {
                 return;
             }
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .set_config_tree("replication", &crate::json!({ "replica_id": principal }));
             principal.to_string()

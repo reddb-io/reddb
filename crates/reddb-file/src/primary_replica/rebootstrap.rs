@@ -168,11 +168,23 @@ mod tests {
         fs::create_dir_all(&staging_root).unwrap();
         let previous = layout::rebootstrap_previous_path(&data_path);
         let sidecars = [
-            (layout::rebootstrap_pending_path(&data_path), b"pending".as_slice()),
-            (layout::rebootstrap_ready_marker_path(&data_path), b"ready".as_slice()),
-            (layout::rebootstrap_intent_log_path(&data_path), b"intent".as_slice()),
+            (
+                layout::rebootstrap_pending_path(&data_path),
+                b"pending".as_slice(),
+            ),
+            (
+                layout::rebootstrap_ready_marker_path(&data_path),
+                b"ready".as_slice(),
+            ),
+            (
+                layout::rebootstrap_intent_log_path(&data_path),
+                b"intent".as_slice(),
+            ),
             (previous.clone(), b"previous".as_slice()),
-            (layout::unified_wal_path(&previous), b"previous wal".as_slice()),
+            (
+                layout::unified_wal_path(&previous),
+                b"previous wal".as_slice(),
+            ),
         ];
         for (path, bytes) in &sidecars {
             fs::write(path, bytes).unwrap();
@@ -193,8 +205,14 @@ mod tests {
         for (path, bytes) in [
             (data_path.clone(), b"old".as_slice()),
             (layout::unified_wal_path(&data_path), b"old wal".as_slice()),
-            (layout::rebootstrap_pending_path(&data_path), b"new".as_slice()),
-            (layout::rebootstrap_ready_marker_path(&data_path), b"ready".as_slice()),
+            (
+                layout::rebootstrap_pending_path(&data_path),
+                b"new".as_slice(),
+            ),
+            (
+                layout::rebootstrap_ready_marker_path(&data_path),
+                b"ready".as_slice(),
+            ),
         ] {
             fs::write(path, bytes).unwrap();
         }
@@ -204,7 +222,10 @@ mod tests {
         let previous = layout::rebootstrap_previous_path(&data_path);
         assert_eq!(fs::read(&data_path).unwrap(), b"new");
         assert_eq!(fs::read(&previous).unwrap(), b"old");
-        assert_eq!(fs::read(layout::unified_wal_path(&previous)).unwrap(), b"old wal");
+        assert_eq!(
+            fs::read(layout::unified_wal_path(&previous)).unwrap(),
+            b"old wal"
+        );
         assert!(!layout::unified_wal_path(&data_path).exists());
         assert!(!layout::rebootstrap_pending_path(&data_path).exists());
         assert!(!layout::rebootstrap_ready_marker_path(&data_path).exists());

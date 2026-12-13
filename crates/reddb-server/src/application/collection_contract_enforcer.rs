@@ -740,8 +740,9 @@ mod write_adapter {
                                             for (p_idx, prior) in
                                                 rows[..row_index].iter().enumerate()
                                             {
-                                                if let Some(p) =
-                                                    prior.get(slot).filter(|v| !matches!(v, Value::Null))
+                                                if let Some(p) = prior
+                                                    .get(slot)
+                                                    .filter(|v| !matches!(v, Value::Null))
                                                 {
                                                     let mut b = Vec::with_capacity(17);
                                                     encode_tagged_value(p, &mut stack, &mut b);

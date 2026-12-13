@@ -236,7 +236,11 @@ fn check_invariants_on(
                 column,
                 context,
             );
-            assert_eq!(found, vec![*score], "{context}: {table} key {id} ({payload})");
+            assert_eq!(
+                found,
+                vec![*score],
+                "{context}: {table} key {id} ({payload})"
+            );
         }
         let mut scores: Vec<i64> = rows.iter().map(|r| r.1).collect();
         scores.sort_unstable();
@@ -254,12 +258,15 @@ fn check_invariants_on(
         }
         if let Some((id, score, _)) = rows.first() {
             let dup = runtime.execute_query(&if with_payload {
-                format!("INSERT INTO {table} (id, {column}, payload) VALUES ({id}, -7, 'duplicate')")
+                format!(
+                    "INSERT INTO {table} (id, {column}, payload) VALUES ({id}, -7, 'duplicate')"
+                )
             } else {
                 format!("INSERT INTO {table} (id, {column}) VALUES ({id}, -7)")
             });
             assert!(
-                dup.as_ref().is_err_and(|e| e.to_string().contains("primary key")),
+                dup.as_ref()
+                    .is_err_and(|e| e.to_string().contains("primary key")),
                 "{context}: {table} accepted duplicate key {id}: {:?}",
                 dup.map(|r| r.affected_rows)
             );
@@ -306,7 +313,11 @@ impl Writers {
         while inserted.load(Ordering::Acquire) < 5 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        Self { stop, inserted, thread }
+        Self {
+            stop,
+            inserted,
+            thread,
+        }
     }
 
     fn stop(self) -> (u64, Duration) {
@@ -374,7 +385,14 @@ fn thread_stacks() -> String {
     };
     let errors = file.try_clone().expect("stack file");
     let status = std::process::Command::new("timeout")
-        .args(["-s", "KILL", "300", "gdb", "-p", &std::process::id().to_string()])
+        .args([
+            "-s",
+            "KILL",
+            "300",
+            "gdb",
+            "-p",
+            &std::process::id().to_string(),
+        ])
         .args(["-batch", "-nx", "-ex", "thread apply all bt 40"])
         .stdin(std::process::Stdio::null())
         .stdout(file)
@@ -393,20 +411,41 @@ fn thread_states() -> String {
         .flatten()
         .map(|task| {
             let p = task.path();
-            let read = |n: &str| std::fs::read_to_string(p.join(n)).unwrap_or_default().trim().to_owned();
-            let state = read("status").lines().find(|l| l.starts_with("State:")).unwrap_or_default().to_owned();
-            format!("  {} {:?} {state} wchan={}", task.file_name().to_string_lossy(), read("comm"), read("wchan"))
+            let read = |n: &str| {
+                std::fs::read_to_string(p.join(n))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            };
+            let state = read("status")
+                .lines()
+                .find(|l| l.starts_with("State:"))
+                .unwrap_or_default()
+                .to_owned();
+            format!(
+                "  {} {:?} {state} wchan={}",
+                task.file_name().to_string_lossy(),
+                read("comm"),
+                read("wchan")
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 fn of_ratings(log: Vec<String>) -> Vec<String> {
-    log.into_iter().filter(|e| e.starts_with("ratings:")).collect()
+    log.into_iter()
+        .filter(|e| e.starts_with("ratings:"))
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
-fn run_child_test(test_name: &str, env_key: &str, env_val: &Path, timeout_secs: Option<u64>) -> std::process::Output {
+fn run_child_test(
+    test_name: &str,
+    env_key: &str,
+    env_val: &Path,
+    timeout_secs: Option<u64>,
+) -> std::process::Output {
     let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
     cmd.args([
         "--exact",
@@ -458,10 +497,19 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     let (inserted_during, longest_wait) = writers.stop();
     let republished = of_ratings(take_republished_collections());
     let deferred = of_ratings(take_deferred_collections());
-    assert!(republished.is_empty(), "checkpoint copied table: {republished:?}");
+    assert!(
+        republished.is_empty(),
+        "checkpoint copied table: {republished:?}"
+    );
     assert_eq!(deferred.len(), 1, "checkpoint did not defer: {deferred:?}");
-    assert!(checkpoint < Duration::from_millis(1_500), "took {checkpoint:?}");
-    assert!(longest_wait < Duration::from_millis(1_500), "waited {longest_wait:?}");
+    assert!(
+        checkpoint < Duration::from_millis(1_500),
+        "took {checkpoint:?}"
+    );
+    assert!(
+        longest_wait < Duration::from_millis(1_500),
+        "waited {longest_wait:?}"
+    );
     let stats = runtime.db().store().checkpoint_deferral_stats();
     assert_eq!((stats.deferrals_total, stats.deferred_collections), (1, 1));
     assert!(stats.retained_wal_bytes > 0, "{stats:?}");
@@ -471,7 +519,10 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     scan.release();
     exec(
         &runtime,
-        &format!("INSERT INTO ratings (id, score, payload) VALUES ({}, 1, 'after')", ROWS + inserted_during),
+        &format!(
+            "INSERT INTO ratings (id, score, payload) VALUES ({}, 1, 'after')",
+            ROWS + inserted_during
+        ),
     );
     let inserted = inserted_during + 1;
     deadline.step("next checkpoint");
@@ -479,7 +530,11 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     assert!(of_ratings(take_republished_collections()).is_empty());
     assert!(of_ratings(take_deferred_collections()).is_empty());
     let stats = runtime.db().store().checkpoint_deferral_stats();
-    assert_eq!((stats.deferred_collections, stats.retained_wal_bytes), (0, 0), "{stats:?}");
+    assert_eq!(
+        (stats.deferred_collections, stats.retained_wal_bytes),
+        (0, 0),
+        "{stats:?}"
+    );
     assert_eq!(state(&runtime), expected(inserted));
     drop(runtime);
 
@@ -515,7 +570,12 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
         &path,
         Some(300),
     );
-    assert_eq!(output.status.code(), Some(86), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(86),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     deadline.step("recover");
     let recovered = open(&path);
     assert_eq!(state(&recovered), expected(AFTER));
@@ -529,7 +589,10 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
 #[cfg(target_os = "linux")]
 fn load_scored(runtime: &RedDBRuntime, from: u64, to: u64) {
     for id in from..to {
-        exec(runtime, &format!("INSERT INTO ratings (id, score, payload) VALUES ({id}, 1, 'w')"));
+        exec(
+            runtime,
+            &format!("INSERT INTO ratings (id, score, payload) VALUES ({id}, 1, 'w')"),
+        );
     }
 }
 
@@ -558,12 +621,18 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
         let bound = Duration::from_millis(if checkpoint <= 3 { 1_500 } else { 2_500 });
         assert!(took < bound, "checkpoint {checkpoint} took {took:?}");
-        assert!(longest_wait < bound, "checkpoint {checkpoint}: waited {longest_wait:?}");
+        assert!(
+            longest_wait < bound,
+            "checkpoint {checkpoint}: waited {longest_wait:?}"
+        );
         let stats = runtime.db().store().checkpoint_deferral_stats();
         assert_eq!(stats.deferrals_total, checkpoint);
         wal_bytes.push(stats.retained_wal_bytes);
     }
-    assert!(wal_bytes.windows(2).all(|p| p[0] <= p[1]), "kept WAL shrank: {wal_bytes:?}");
+    assert!(
+        wal_bytes.windows(2).all(|p| p[0] <= p[1]),
+        "kept WAL shrank: {wal_bytes:?}"
+    );
     assert_eq!(state(&runtime), expected(inserted));
 
     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
@@ -578,7 +647,11 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     assert!(of_ratings(take_deferred_collections()).is_empty());
     take_republished_collections();
     let stats = runtime.db().store().checkpoint_deferral_stats();
-    assert_eq!((stats.deferred_collections, stats.retained_wal_bytes), (0, 0), "{stats:?}");
+    assert_eq!(
+        (stats.deferred_collections, stats.retained_wal_bytes),
+        (0, 0),
+        "{stats:?}"
+    );
     assert_eq!(state(&runtime), expected(inserted));
     drop(runtime);
     assert_eq!(state(&open(&path)), expected(inserted));
@@ -600,7 +673,10 @@ fn without_a_reader_the_checkpoint_writes_the_delta_and_cuts_the_wal() {
 
 #[test]
 fn an_explicit_checkpoint_never_defers() {
-    let _deadline = Deadline::new("an_explicit_checkpoint_never_defers", Duration::from_secs(180));
+    let _deadline = Deadline::new(
+        "an_explicit_checkpoint_never_defers",
+        Duration::from_secs(180),
+    );
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = open(&directory.path().join("explicit.rdb"));
     prepare(&runtime);
@@ -608,7 +684,14 @@ fn an_explicit_checkpoint_never_defers() {
     runtime.checkpoint().expect("checkpoint");
     scan.release();
     assert!(of_ratings(take_deferred_collections()).is_empty());
-    assert_eq!(runtime.db().store().checkpoint_deferral_stats().retained_wal_bytes, 0);
+    assert_eq!(
+        runtime
+            .db()
+            .store()
+            .checkpoint_deferral_stats()
+            .retained_wal_bytes,
+        0
+    );
     assert_eq!(state(&runtime), expected(0));
 }
 
@@ -625,7 +708,9 @@ impl Scenario<'_> {
     }
 
     fn create(&mut self, table: &str) {
-        self.sql(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"));
+        self.sql(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
+        ));
         self.model.insert(table.into(), Default::default());
     }
 
@@ -647,7 +732,9 @@ impl Scenario<'_> {
                 .map(|id| format!("({id}, {}, 'p-{table}-{id}')", score(*id)))
                 .collect::<Vec<_>>()
                 .join(",");
-            self.sql(&format!("INSERT INTO {table} (id, score, payload) VALUES {values}"));
+            self.sql(&format!(
+                "INSERT INTO {table} (id, score, payload) VALUES {values}"
+            ));
             let rows = self.model.get_mut(table).expect("table");
             for id in chunk {
                 rows.insert(*id, (score(*id), format!("p-{table}-{id}")));
@@ -732,7 +819,9 @@ fn integer(value: Option<&reddb_types::Value>) -> i64 {
 fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
     for (table, rows) in model {
         let result = runtime
-            .execute_query(&format!("SELECT id, score, payload FROM {table} ORDER BY id"))
+            .execute_query(&format!(
+                "SELECT id, score, payload FROM {table} ORDER BY id"
+            ))
             .unwrap_or_else(|e| panic!("{context}: scan {table}: {e}"));
         let found: Vec<(i64, i64, String)> = result
             .result
@@ -749,7 +838,10 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
                 )
             })
             .collect();
-        let expected: Vec<(i64, i64, String)> = rows.iter().map(|(id, (s, p))| (*id, *s, p.clone())).collect();
+        let expected: Vec<(i64, i64, String)> = rows
+            .iter()
+            .map(|(id, (s, p))| (*id, *s, p.clone()))
+            .collect();
         if found != expected {
             let first = found.iter().zip(&expected).position(|(f, e)| f != e);
             panic!(
@@ -772,7 +864,11 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
             )
             .into_iter()
             .next();
-            assert_eq!(found, rows.get(&key).map(|r| r.0), "{context}: {table} key {key}");
+            assert_eq!(
+                found,
+                rows.get(&key).map(|r| r.0),
+                "{context}: {table} key {key}"
+            );
         }
     }
     if let Some(rows) = model.get("ratings") {
@@ -794,7 +890,11 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
                 context,
             );
             found.sort_unstable();
-            let expected: Vec<i64> = rows.iter().filter(|(_, r)| r.0 == score).map(|(id, _)| *id).collect();
+            let expected: Vec<i64> = rows
+                .iter()
+                .filter(|(_, r)| r.0 == score)
+                .map(|(id, _)| *id)
+                .collect();
             assert_eq!(found, expected, "{context}: ratings score {score}");
         }
     }
@@ -823,7 +923,9 @@ fn open_profile(path: &Path, profile: Profile) -> RedDBRuntime {
     }
     let mut runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
-            .with_storage_profile(crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .with_storage_profile(
+                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
             .expect("paged profile")
             .with_memory_budget(256 * 1024 * 1024),
     )
@@ -868,7 +970,10 @@ impl ConcurrentWriter {
                 .map(|t| t.lines().count() as u64)
                 .unwrap_or(0);
             while !s.load(Ordering::Acquire) {
-                exec(&runtime, &format!("INSERT INTO concurrent (id, score, payload) VALUES ({next}, 1, 'c')"));
+                exec(
+                    &runtime,
+                    &format!("INSERT INTO concurrent (id, score, payload) VALUES ({next}, 1, 'c')"),
+                );
                 writeln!(log, "{next}").expect("log");
                 log.flush().expect("flush");
                 next += 1;
@@ -888,7 +993,12 @@ fn verify_concurrent(runtime: &RedDBRuntime, directory: &Path, context: &str) {
     let returned = std::fs::read_to_string(directory.join("concurrent.log"))
         .map(|t| t.lines().count() as i64)
         .unwrap_or(0);
-    let found = query_i64_col(runtime, "SELECT id FROM concurrent ORDER BY id", "id", context);
+    let found = query_i64_col(
+        runtime,
+        "SELECT id FROM concurrent ORDER BY id",
+        "id",
+        context,
+    );
     let prefix = found.len() as i64;
     assert!(
         found.iter().copied().eq(0..prefix) && (returned..=returned + 1).contains(&prefix),
@@ -900,7 +1010,10 @@ fn verify_concurrent(runtime: &RedDBRuntime, directory: &Path, context: &str) {
 fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, deadline: &Deadline) {
     let scans_held = profile == Profile::Bounded;
     let runtime = open_profile(&directory.join("store.rdb"), profile);
-    let mut scenario = Scenario { runtime: &runtime, model: Model::new() };
+    let mut scenario = Scenario {
+        runtime: &runtime,
+        model: Model::new(),
+    };
     let checkpoint = |scenario: &Scenario, name: &str, deferring: bool| {
         deadline.step(format!("checkpoint {name}"));
         scenario.save(directory);
@@ -913,7 +1026,8 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
                 "cut" => "cut",
                 other => panic!("unknown kill point {other}"),
             });
-        let writer = (name != "baseline").then(|| ConcurrentWriter::start(scenario.runtime, directory));
+        let writer =
+            (name != "baseline").then(|| ConcurrentWriter::start(scenario.runtime, directory));
         arm_checkpoint_kill(point);
         let deferred = if deferring && profile != Profile::Control {
             defer_checkpoint(scenario.runtime)
@@ -927,7 +1041,11 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         }
         assert!(point.is_none(), "kill at {name}:{point:?} was not reached");
         if stage.is_none() && name != "first-deferral" {
-            check_invariants(scenario.runtime, &scenario.tables(), &format!("{profile:?} after {name}"));
+            check_invariants(
+                scenario.runtime,
+                &scenario.tables(),
+                &format!("{profile:?} after {name}"),
+            );
         }
         deferred
     };
@@ -938,7 +1056,11 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         }
     };
     let expect_deferred = |deferred: Vec<String>, expected: &[&str], context: &str| {
-        let exp: Vec<String> = if scans_held { expected.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
+        let exp: Vec<String> = if scans_held {
+            expected.iter().map(|s| s.to_string()).collect()
+        } else {
+            Vec::new()
+        };
         assert_eq!(deferred, exp, "{context}");
     };
 
@@ -992,7 +1114,11 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         scenario.add_score_model_only("ratings", 5_000..5_010, 7_000);
     }
     if stage.is_none() {
-        check_invariants(&runtime, &scenario.tables(), &format!("{profile:?} after first deferral"));
+        check_invariants(
+            &runtime,
+            &scenario.tables(),
+            &format!("{profile:?} after first deferral"),
+        );
     }
     scenario.add_score("ratings", 2_000..2_100, 1_000);
     scenario.delete("ratings", 3_000..3_050);
@@ -1015,11 +1141,19 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("late", 0..300, |id| id % 4);
     scenario.sql("CREATE INDEX late_score ON late (score)");
 
-    let scans = scans_held.then(|| (HeldScan::start_on(&runtime, "ratings", None), HeldScan::start_on(&runtime, "side", None)));
-    let late_scan = scans_held.then(|| HeldScan::start_resident(&runtime, "late", Duration::from_secs(120)));
+    let scans = scans_held.then(|| {
+        (
+            HeldScan::start_on(&runtime, "ratings", None),
+            HeldScan::start_on(&runtime, "side", None),
+        )
+    });
+    let late_scan =
+        scans_held.then(|| HeldScan::start_resident(&runtime, "late", Duration::from_secs(120)));
     if scans_held {
         let reader = runtime.clone();
-        set_checkpoint_hook(move || HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon());
+        set_checkpoint_hook(move || {
+            HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon()
+        });
     }
     let deferred = checkpoint(&scenario, "second-deferral", true);
     if let Some(s) = late_scan {
@@ -1042,7 +1176,11 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     });
     checkpoint(&scenario, "explicit", false);
     release.join().expect("release scans");
-    assert!(runtime.db().store().checkpoint_deferred_collections().is_empty());
+    assert!(runtime
+        .db()
+        .store()
+        .checkpoint_deferred_collections()
+        .is_empty());
     verify(&runtime, &scenario.model, "after the explicit checkpoint");
     verify_concurrent(&runtime, directory, "after the explicit checkpoint");
     scenario.save(directory);
@@ -1072,11 +1210,20 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
     } else {
         output.status.success()
     };
-    assert!(ok, "stage {stage:?}: {:?}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert!(
+        ok,
+        "stage {stage:?}: {:?}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     let model = load_model(directory.path());
     let path = directory.path().join("store.rdb");
     let context = format!("{profile:?} stage {stage:?}");
-    let tables: Vec<String> = model.keys().cloned().chain(std::iter::once("concurrent".into())).collect();
+    let tables: Vec<String> = model
+        .keys()
+        .cloned()
+        .chain(std::iter::once("concurrent".into()))
+        .collect();
     let check_all = |rt: &RedDBRuntime, label: &str| {
         let ctx = format!("{context}, {label}");
         verify(rt, &model, &ctx);
@@ -1085,11 +1232,17 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
     deadline.step("recover");
     let recovered = open_profile(&path, profile);
     check_all(&recovered, "recovered");
-    verify_concurrent(&recovered, directory.path(), &format!("{context}, recovered"));
+    verify_concurrent(
+        &recovered,
+        directory.path(),
+        &format!("{context}, recovered"),
+    );
     deadline.step("deferring checkpoint after recovery");
     let scan = (profile == Profile::Bounded)
         .then(|| HeldScan::start(&recovered, Some(Duration::from_millis(1_500))));
-    recovered.checkpoint_deferring_read_collections().expect("deferring checkpoint after recovery");
+    recovered
+        .checkpoint_deferring_read_collections()
+        .expect("deferring checkpoint after recovery");
     if let Some(s) = scan {
         s.release();
     }
@@ -1102,7 +1255,11 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
     drop(reopened);
     let reopened = open_profile(&path, profile);
     check_all(&reopened, "explicit checkpoint and reopen");
-    verify_concurrent(&reopened, directory.path(), &format!("{context}, at the end"));
+    verify_concurrent(
+        &reopened,
+        directory.path(),
+        &format!("{context}, at the end"),
+    );
 }
 
 macro_rules! kill_stage_tests {
@@ -1141,7 +1298,10 @@ fn fill_side(runtime: &RedDBRuntime, first: u64, count: u64) {
             .map(|id| format!("({id}, 1, '{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        exec(runtime, &format!("INSERT INTO side (id, score, payload) VALUES {values}"));
+        exec(
+            runtime,
+            &format!("INSERT INTO side (id, score, payload) VALUES {values}"),
+        );
     }
 }
 
@@ -1157,7 +1317,10 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         let store = runtime.db().store();
         let limit = store.config().resident_memory_bytes_max.expect("bounded");
         let cap = store.reader_deferral_wal_bytes_max();
-        assert!(cap <= limit / 4, "WAL bound {cap} ignores memory limit {limit}");
+        assert!(
+            cap <= limit / 4,
+            "WAL bound {cap} ignores memory limit {limit}"
+        );
         deadline.step("deferring checkpoint");
         let scan = HeldScan::start(&runtime, None);
         assert_eq!(defer_checkpoint(&runtime), vec!["ratings".to_string()]);
@@ -1169,7 +1332,8 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
             rows += 256;
         }
         assert!(
-            store.checkpoint_deferral_stats().retained_wal_bytes > 0 && store.wal_bytes() >= cap / 20 * 19,
+            store.checkpoint_deferral_stats().retained_wal_bytes > 0
+                && store.wal_bytes() >= cap / 20 * 19,
             "WAL cut early: {} of {cap}",
             store.wal_bytes()
         );
@@ -1185,8 +1349,16 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         None,
     );
     use std::os::unix::process::ExitStatusExt;
-    assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&output.stderr));
-    let rows: u64 = std::fs::read_to_string(directory.path().join("rows")).expect("rows").parse().expect("rows");
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: u64 = std::fs::read_to_string(directory.path().join("rows"))
+        .expect("rows")
+        .parse()
+        .expect("rows");
     deadline.step("recover under the memory limit");
     let path = directory.path().join("store.rdb");
     let runtime = open(&path);
@@ -1200,7 +1372,10 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         fill_side(&runtime, next, 256);
         next += 256;
     }
-    exec(&runtime, "UPDATE ratings SET score = score + 1 WHERE id < 10");
+    exec(
+        &runtime,
+        "UPDATE ratings SET score = score + 1 WHERE id < 10",
+    );
     let scan = HeldScan::start(&runtime, None);
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1_500));
@@ -1233,7 +1408,10 @@ fn assert_side_holds(runtime: &RedDBRuntime, rows: u64, context: &str) {
         assert_eq!(integer(row.get("score")), 1, "{context}: score of {exp}");
         match row.get("payload") {
             Some(reddb_types::Value::Text(t)) if **t == *payload => {}
-            other => panic!("{context}: payload of {exp}: {:?}", other.map(|v| v.display_string().len())),
+            other => panic!(
+                "{context}: payload of {exp}: {:?}",
+                other.map(|v| v.display_string().len())
+            ),
         }
     }
 }
@@ -1256,7 +1434,11 @@ fn measure_the_write_stall_with_200_mib_of_kept_wal() {
     let (mut rows, mut filled) = (0, 0);
     let mut measure = |label: &str, full: bool| {
         if full {
-            store.commit.as_ref().expect("WAL").forget_ownership_validation_for_test();
+            store
+                .commit
+                .as_ref()
+                .expect("WAL")
+                .forget_ownership_validation_for_test();
         }
         let writers = Writers::start(&runtime, 10_000_000 + rows);
         let started = Instant::now();
@@ -1287,14 +1469,20 @@ fn load_wide_rows(runtime: &RedDBRuntime, table: &str) {
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        exec(runtime, &format!("INSERT INTO {table} (id, grp) VALUES {values}"));
+        exec(
+            runtime,
+            &format!("INSERT INTO {table} (id, grp) VALUES {values}"),
+        );
     }
 }
 
 fn wide_store(directory: &Path) -> RedDBRuntime {
     let runtime = open_bounded(&directory.join("wide.rdb"), 256);
     for table in ["wide", "other"] {
-        exec(&runtime, &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"));
+        exec(
+            &runtime,
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"),
+        );
     }
     load_wide_rows(&runtime, "wide");
     runtime.checkpoint().expect("baseline");
@@ -1308,22 +1496,44 @@ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
     let checkpoints = || runtime.checkpoints_completed_for_test();
-    let deferrals = || runtime.db().store().checkpoint_deferral_stats().deferrals_total;
+    let deferrals = || {
+        runtime
+            .db()
+            .store()
+            .checkpoint_deferral_stats()
+            .deferrals_total
+    };
     let manager = runtime.db().store().get_collection("wide").expect("wide");
-    let mut cursor = manager.try_paged_physical_cursor().expect("cursor").expect("paged cursor");
+    let mut cursor = manager
+        .try_paged_physical_cursor()
+        .expect("cursor")
+        .expect("paged cursor");
     assert!(cursor.next().is_some());
-    assert_eq!(runtime.execute_query("UPDATE wide SET grp = 1 WHERE id < 2100").expect("update").affected_rows, 2_100);
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 2100")
+            .expect("update")
+            .affected_rows,
+        2_100
+    );
     let (cp0, def0) = (checkpoints(), deferrals());
     for id in 0..40 {
         std::thread::sleep(Duration::from_millis(10));
-        exec(&runtime, &format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"));
+        exec(
+            &runtime,
+            &format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"),
+        );
     }
     let (taken, deferred) = (checkpoints() - cp0, deferrals() - def0);
     drop(cursor);
     assert!(taken <= 2, "40 statements took {taken} checkpoints");
     assert!(deferred <= 1, "40 statements deferred {deferred} times");
     runtime.checkpoint().expect("checkpoint");
-    assert!(runtime.db().store().checkpoint_deferred_collections().is_empty());
+    assert!(runtime
+        .db()
+        .store()
+        .checkpoint_deferred_collections()
+        .is_empty());
 }
 
 #[test]
@@ -1331,7 +1541,13 @@ fn a_stale_staged_copy_is_not_taken_for_a_reader() {
     let _deadline = Deadline::new("stale staged copy", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = Arc::new(wide_store(directory.path()));
-    assert_eq!(runtime.execute_query("UPDATE wide SET grp = 1 WHERE id < 6000").expect("update").affected_rows, 6_000);
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
+            .expect("update")
+            .affected_rows,
+        6_000
+    );
     let mut written = 0;
     for round in 0..2u64 {
         let stop = Arc::new(AtomicBool::new(false));
@@ -1351,11 +1567,21 @@ fn a_stale_staged_copy_is_not_taken_for_a_reader() {
         stop.store(true, Ordering::Relaxed);
         written += writer.join().expect("writer");
         assert!(deferred.is_empty(), "round {round}: deferred {deferred:?}");
-        assert_eq!(runtime.db().store().checkpoint_deferral_stats().retained_wal_bytes, 0);
+        assert_eq!(
+            runtime
+                .db()
+                .store()
+                .checkpoint_deferral_stats()
+                .retained_wal_bytes,
+            0
+        );
     }
     let total = 2 * crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS + 500 + written;
     assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM wide"), total);
-    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"), 6_000);
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        6_000
+    );
 }
 
 #[test]
@@ -1363,7 +1589,13 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
     let _deadline = Deadline::new("reader during copy", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = Arc::new(wide_store(directory.path()));
-    assert_eq!(runtime.execute_query("UPDATE wide SET grp = 1 WHERE id < 6000").expect("update").affected_rows, 6_000);
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
+            .expect("update")
+            .affected_rows,
+        6_000
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let (rt1, s1) = (Arc::clone(&runtime), Arc::clone(&stop));
     let scanner = std::thread::spawn(move || {
@@ -1379,7 +1611,10 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
         let (mut longest, mut id) = (Duration::ZERO, 0);
         while !s2.load(Ordering::Relaxed) {
             let t0 = Instant::now();
-            exec(&rt2, &format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"));
+            exec(
+                &rt2,
+                &format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"),
+            );
             longest = longest.max(t0.elapsed());
             id += 1;
             std::thread::sleep(Duration::from_millis(5));
@@ -1393,16 +1628,32 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
     stop.store(true, Ordering::Relaxed);
     let _ = scanner.join().expect("scanner");
     let longest = writer.join().expect("writer");
-    assert!(longest < took + Duration::from_secs(1), "write waited {longest:?} > {took:?}");
-    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"), 6_000);
+    assert!(
+        longest < took + Duration::from_secs(1),
+        "write waited {longest:?} > {took:?}"
+    );
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        6_000
+    );
     runtime.checkpoint().expect("explicit");
-    assert!(runtime.db().store().checkpoint_deferred_collections().is_empty());
+    assert!(runtime
+        .db()
+        .store()
+        .checkpoint_deferred_collections()
+        .is_empty());
 }
 
 #[test]
 fn volume_checkpoint_deferral_is_off_unless_turned_on() {
     use crate::storage::unified::store::volume_deferral_setting;
-    for (input, exp) in [(None, false), (Some("false"), false), (Some(""), false), (Some("true"), true), (Some(" ON "), true)] {
+    for (input, exp) in [
+        (None, false),
+        (Some("false"), false),
+        (Some(""), false),
+        (Some("true"), true),
+        (Some(" ON "), true),
+    ] {
         assert_eq!(volume_deferral_setting(input), exp);
     }
 }
@@ -1413,14 +1664,20 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
     let directory = tempfile::tempdir().expect("temporary store");
     let path = directory.path().join("fresh.rdb");
     let runtime = open(&path);
-    exec(&runtime, "CREATE TABLE fresh (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    exec(
+        &runtime,
+        "CREATE TABLE fresh (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)",
+    );
     exec(&runtime, "CREATE INDEX fresh_score ON fresh (score)");
     let insert = |rt: &RedDBRuntime, ids: std::ops::Range<u64>, score: Option<u64>| {
         let values = ids
             .map(|id| format!("({id}, {}, 'p-{id}')", score.unwrap_or(id % 7)))
             .collect::<Vec<_>>()
             .join(",");
-        exec(rt, &format!("INSERT INTO fresh (id, score, payload) VALUES {values}"));
+        exec(
+            rt,
+            &format!("INSERT INTO fresh (id, score, payload) VALUES {values}"),
+        );
     };
     for start in (0..2_000).step_by(500) {
         insert(&runtime, start..start + 500, None);
@@ -1429,7 +1686,10 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
     let scan = HeldScan::start_resident(&runtime, "fresh", Duration::from_secs(120));
     let deferred = defer_checkpoint(&runtime);
     scan.release();
-    assert!(deferred.is_empty(), "never-published table deferred: {deferred:?}");
+    assert!(
+        deferred.is_empty(),
+        "never-published table deferred: {deferred:?}"
+    );
     check_invariants(&runtime, &tables, "after first publication under scan");
     insert(&runtime, 2_000..2_010, Some(9));
     exec(&runtime, "UPDATE fresh SET score = 100 WHERE id = 5");
@@ -1442,7 +1702,11 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
         ("SELECT id FROM fresh WHERE score = 100", 1),
         ("SELECT id FROM fresh WHERE score = 9", 10),
     ] {
-        assert_eq!(runtime.execute_query(sql).expect(sql).result.records.len(), rows, "{sql}");
+        assert_eq!(
+            runtime.execute_query(sql).expect(sql).result.records.len(),
+            rows,
+            "{sql}"
+        );
     }
     drop(runtime);
     let reopened = open(&path);
@@ -1455,7 +1719,13 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     let _deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = Arc::new(wide_store(directory.path()));
-    assert_eq!(runtime.execute_query("UPDATE wide SET grp = 1 WHERE id < 6000").expect("update").affected_rows, 6_000);
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
+            .expect("update")
+            .affected_rows,
+        6_000
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let spawn = |work: Box<dyn Fn(&RedDBRuntime) + Send>, pause: Duration| {
         let (rt, s) = (Arc::clone(&runtime), Arc::clone(&stop));
@@ -1472,11 +1742,25 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         })
     };
     let scans = spawn(
-        Box::new(|rt| assert_eq!(scalar(rt, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"), 6_000)),
+        Box::new(|rt| {
+            assert_eq!(
+                scalar(rt, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+                6_000
+            )
+        }),
         Duration::from_millis(20),
     );
     let lookups = spawn(
-        Box::new(|rt| assert_eq!(rt.execute_query("SELECT grp FROM wide WHERE id = 30001").expect("lookup").result.records.len(), 1)),
+        Box::new(|rt| {
+            assert_eq!(
+                rt.execute_query("SELECT grp FROM wide WHERE id = 30001")
+                    .expect("lookup")
+                    .result
+                    .records
+                    .len(),
+                1
+            )
+        }),
         Duration::from_millis(5),
     );
     let cursors = spawn(
@@ -1510,9 +1794,21 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     let _ = lookups.join().expect("lookups");
     let _ = cursors.join().expect("cursors");
     let (longest_write, _) = writes.join().expect("writes");
-    assert!(longest_scan <= took + Duration::from_secs(2), "scan waited {longest_scan:?}");
-    assert!(longest_write < took + Duration::from_secs(2), "write waited {longest_write:?}");
-    check_invariants_on(&runtime, &["wide".into(), "other".into()], "grp", false, "after copy");
+    assert!(
+        longest_scan <= took + Duration::from_secs(2),
+        "scan waited {longest_scan:?}"
+    );
+    assert!(
+        longest_write < took + Duration::from_secs(2),
+        "write waited {longest_write:?}"
+    );
+    check_invariants_on(
+        &runtime,
+        &["wide".into(), "other".into()],
+        "grp",
+        false,
+        "after copy",
+    );
 }
 
 #[test]
@@ -1523,9 +1819,15 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     load_wide_rows(&runtime, "other");
     runtime.checkpoint().expect("other on disk");
     for table in ["wide", "other"] {
-        exec(&runtime, &format!("UPDATE {table} SET grp = 1 WHERE id < 6000"));
+        exec(
+            &runtime,
+            &format!("UPDATE {table} SET grp = 1 WHERE id < 6000"),
+        );
     }
-    runtime.db().store().forget_checkpoint_version_for_test("other");
+    runtime
+        .db()
+        .store()
+        .forget_checkpoint_version_for_test("other");
     let wide = runtime.db().store().get_collection("wide").expect("wide");
     let other = runtime.db().store().get_collection("other").expect("other");
     assert!(wide.has_backing() && other.has_backing());
@@ -1547,7 +1849,8 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
                 let _ = go_rx.recv_timeout(Duration::from_secs(120));
                 std::thread::sleep(Duration::from_millis(300));
                 let t0 = Instant::now();
-                wide.try_for_each_entity(usize::MAX, |_| false).expect("read wide");
+                wide.try_for_each_entity(usize::MAX, |_| false)
+                    .expect("read wide");
                 waited = Some(t0.elapsed());
                 false
             })
@@ -1560,11 +1863,29 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     });
     let deferred = defer_checkpoint(&runtime);
     let waited = reader.join().expect("reader");
-    assert!(waited < Duration::from_secs(2), "reader waited {waited:?} for wide");
-    assert!(!deferred.contains(&"other".to_string()), "other cannot be deferred: {deferred:?}");
-    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM other WHERE grp = 1"), 6_000);
-    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"), 6_000);
-    check_invariants_on(&runtime, &["wide".into(), "other".into()], "grp", false, "after checkpoint");
+    assert!(
+        waited < Duration::from_secs(2),
+        "reader waited {waited:?} for wide"
+    );
+    assert!(
+        !deferred.contains(&"other".to_string()),
+        "other cannot be deferred: {deferred:?}"
+    );
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM other WHERE grp = 1"),
+        6_000
+    );
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        6_000
+    );
+    check_invariants_on(
+        &runtime,
+        &["wide".into(), "other".into()],
+        "grp",
+        false,
+        "after checkpoint",
+    );
 }
 
 #[test]
@@ -1575,18 +1896,27 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let runtime = open_bounded(&directory.path().join("held.rdb"), 1024);
     let tables: Vec<String> = (0..TABLES).map(|i| format!("held{i}")).collect();
     for table in &tables {
-        exec(&runtime, &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"));
+        exec(
+            &runtime,
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"),
+        );
         load(&runtime, table, 0, 10_000);
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let change = |round: u64| {
         let limit = if round == 0 { 9_000 } else { 10 + round };
         for table in &tables {
-            exec(&runtime, &format!("UPDATE {table} SET score = score + 1 WHERE id < {limit}"));
+            exec(
+                &runtime,
+                &format!("UPDATE {table} SET score = score + 1 WHERE id < {limit}"),
+            );
         }
     };
     change(0);
-    let scans: Vec<HeldScan> = tables.iter().map(|t| HeldScan::start_on(&runtime, t, None)).collect();
+    let scans: Vec<HeldScan> = tables
+        .iter()
+        .map(|t| HeldScan::start_on(&runtime, t, None))
+        .collect();
     let mut work = Duration::ZERO;
     for round in 1..=3 {
         let t0 = Instant::now();
@@ -1600,7 +1930,10 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let deferred = defer_checkpoint(&runtime);
     let took = t0.elapsed();
     assert_eq!(deferred.len(), TABLES, "{deferred:?}");
-    assert!(took < work + Duration::from_millis(3_800), "due took {took:?}, earlier {work:?}");
+    assert!(
+        took < work + Duration::from_millis(3_800),
+        "due took {took:?}, earlier {work:?}"
+    );
     for s in scans {
         s.release();
     }
@@ -1626,16 +1959,29 @@ fn unbounded_deferral() {
     if let Some(directory) = std::env::var_os(CHILD) {
         let _deadline = Deadline::new("unbounded deferral child", Duration::from_secs(300));
         let runtime = open_profile(&Path::new(&directory).join("store.rdb"), Profile::Unbounded);
-        exec(&runtime, "CREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+        exec(
+            &runtime,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)",
+        );
         exec(&runtime, "CREATE INDEX t_score ON t (score)");
         load(&runtime, "t", 0, 2_000);
         runtime.checkpoint().expect("baseline checkpoint");
         exec(&runtime, "UPDATE t SET score = score + 100 WHERE id < 50");
-        let pinned = runtime.db().store().btree_indices.read().get("t").cloned().expect("published data tree");
+        let pinned = runtime
+            .db()
+            .store()
+            .btree_indices
+            .read()
+            .get("t")
+            .cloned()
+            .expect("published data tree");
         assert_eq!(defer_checkpoint(&runtime), vec!["t".to_string()]);
         check_invariants(&runtime, &tables, "unbounded, deferred");
         load(&runtime, "t", 2_000, 2_100);
-        exec(&runtime, "UPDATE t SET score = 50 WHERE id >= 100 AND id < 110");
+        exec(
+            &runtime,
+            "UPDATE t SET score = 50 WHERE id >= 100 AND id < 110",
+        );
         drop(pinned);
         kill_now();
     }
@@ -1648,12 +1994,25 @@ fn unbounded_deferral() {
         None,
     );
     use std::os::unix::process::ExitStatusExt;
-    assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let path = directory.path().join("store.rdb");
     let expect = |rt: &RedDBRuntime, ctx: &str| {
         assert_eq!(scalar(rt, "SELECT COUNT(*) AS n FROM t"), 2_100, "{ctx}");
-        assert_eq!(scalar(rt, "SELECT COUNT(*) AS n FROM t WHERE score >= 100"), 50, "{ctx}");
-        assert_eq!(scalar(rt, "SELECT COUNT(*) AS n FROM t WHERE score = 50"), 10, "{ctx}");
+        assert_eq!(
+            scalar(rt, "SELECT COUNT(*) AS n FROM t WHERE score >= 100"),
+            50,
+            "{ctx}"
+        );
+        assert_eq!(
+            scalar(rt, "SELECT COUNT(*) AS n FROM t WHERE score = 50"),
+            10,
+            "{ctx}"
+        );
         check_invariants(rt, &tables, ctx);
     };
     let recovered = open_profile(&path, Profile::Unbounded);
@@ -1661,5 +2020,8 @@ fn unbounded_deferral() {
     assert!(defer_checkpoint(&recovered).is_empty());
     expect(&recovered, "unbounded, published after recovery");
     drop(recovered);
-    expect(&open_profile(&path, Profile::Unbounded), "unbounded, reopened");
+    expect(
+        &open_profile(&path, Profile::Unbounded),
+        "unbounded, reopened",
+    );
 }

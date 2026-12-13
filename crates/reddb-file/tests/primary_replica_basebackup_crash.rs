@@ -24,15 +24,23 @@ fn is_child() -> bool {
 
 fn spawn_crash_child(root: &Path, mode: Option<&str>, point: &str) {
     let mut cmd = Command::new(std::env::current_exe().expect("current test exe"));
-    cmd.args(["--exact", "primary_replica_basebackup_crash_child", "--nocapture"])
-        .env(CHILD_ENV, "1")
-        .env(ROOT_ENV, root)
-        .env(CRASH_ENV, point);
+    cmd.args([
+        "--exact",
+        "primary_replica_basebackup_crash_child",
+        "--nocapture",
+    ])
+    .env(CHILD_ENV, "1")
+    .env(ROOT_ENV, root)
+    .env(CRASH_ENV, point);
     if let Some(m) = mode {
         cmd.env(MODE_ENV, m);
     }
     let child = cmd.status().expect("run crash child");
-    assert_eq!(child.code(), Some(173), "child should crash at {point}, status={child:?}");
+    assert_eq!(
+        child.code(),
+        Some(173),
+        "child should crash at {point}, status={child:?}"
+    );
 }
 
 #[test]
@@ -40,14 +48,24 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
     if is_child() {
         return;
     }
-    for point in ATOMIC_POINTS.iter().copied().chain(std::iter::once("basebackup_after_parts_dir_rename")) {
+    for point in ATOMIC_POINTS
+        .iter()
+        .copied()
+        .chain(std::iter::once("basebackup_after_parts_dir_rename"))
+    {
         let root = temp_root(point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         let backup = backup_plan();
         spawn_crash_child(root.path(), None, point);
-        assert!(!plan.basebackup_path(&backup).exists(), "basebackup manifest must not be published after crash at {point}");
+        assert!(
+            !plan.basebackup_path(&backup).exists(),
+            "basebackup manifest must not be published after crash at {point}"
+        );
         if point != "basebackup_after_parts_dir_rename" {
-            assert!(!plan.basebackup_parts_dir(&backup).exists(), "final parts dir must not be visible before directory publish at {point}");
+            assert!(
+                !plan.basebackup_parts_dir(&backup).exists(),
+                "final parts dir must not be visible before directory publish at {point}"
+            );
         }
     }
 }
@@ -60,15 +78,31 @@ fn basebackup_retry_crash_preserves_existing_parts() {
     let root = temp_root("retry");
     let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
     let backup = backup_plan();
-    let manifest = plan.write_basebackup_snapshot_parts(backup.clone(), b"original-snapshot", 8).expect("write original parts");
-    manifest.write_to_path(plan.basebackup_path(&backup)).expect("write original manifest");
+    let manifest = plan
+        .write_basebackup_snapshot_parts(backup.clone(), b"original-snapshot", 8)
+        .expect("write original parts");
+    manifest
+        .write_to_path(plan.basebackup_path(&backup))
+        .expect("write original manifest");
 
-    let retried = plan.write_basebackup_snapshot_parts(backup, b"original-snapshot", 8).expect("retry with matching snapshot reuses existing parts");
+    let retried = plan
+        .write_basebackup_snapshot_parts(backup, b"original-snapshot", 8)
+        .expect("retry with matching snapshot reuses existing parts");
     assert_eq!(retried, manifest);
 
-    let mismatch = plan.write_basebackup_snapshot_parts(backup, b"replacement-snapshot", 8).expect_err("retry with mismatched snapshot must not replace published parts");
-    assert!(mismatch.to_string().contains("checksum") || mismatch.to_string().contains("base backup"), "mismatch should identify invalid existing parts, got {mismatch}");
-    assert_eq!(manifest.read_snapshot_parts(plan.basebackup_dir()).expect("existing parts still verify"), b"original-snapshot");
+    let mismatch = plan
+        .write_basebackup_snapshot_parts(backup, b"replacement-snapshot", 8)
+        .expect_err("retry with mismatched snapshot must not replace published parts");
+    assert!(
+        mismatch.to_string().contains("checksum") || mismatch.to_string().contains("base backup"),
+        "mismatch should identify invalid existing parts, got {mismatch}"
+    );
+    assert_eq!(
+        manifest
+            .read_snapshot_parts(plan.basebackup_dir())
+            .expect("existing parts still verify"),
+        b"original-snapshot"
+    );
 }
 
 #[test]
@@ -80,14 +114,22 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
         let root = temp_root(&format!("manifest-{point}"));
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         let backup = backup_plan();
-        let manifest = plan.write_basebackup_snapshot_parts(backup.clone(), b"manifest-snapshot", 8).expect("write parts before manifest crash");
+        let manifest = plan
+            .write_basebackup_snapshot_parts(backup.clone(), b"manifest-snapshot", 8)
+            .expect("write parts before manifest crash");
         spawn_crash_child(root.path(), Some("manifest"), point);
         if plan.basebackup_path(&backup).exists() {
-            let published = PrimaryReplicaBaseBackupManifest::read_from_path(plan.basebackup_path(&backup)).expect("published basebackup manifest decodes");
+            let published =
+                PrimaryReplicaBaseBackupManifest::read_from_path(plan.basebackup_path(&backup))
+                    .expect("published basebackup manifest decodes");
             assert_eq!(published, manifest);
-            published.verify_snapshot_parts(plan.basebackup_dir()).expect("published basebackup chunks verify");
+            published
+                .verify_snapshot_parts(plan.basebackup_dir())
+                .expect("published basebackup chunks verify");
         } else {
-            manifest.verify_snapshot_parts(plan.basebackup_dir()).expect("unpublished basebackup chunks remain valid");
+            manifest
+                .verify_snapshot_parts(plan.basebackup_dir())
+                .expect("unpublished basebackup chunks remain valid");
         }
     }
 }
@@ -101,7 +143,8 @@ fn primary_replica_basebackup_crash_child() -> ExitCode {
     let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1));
     match std::env::var(MODE_ENV).ok().as_deref() {
         Some("manifest") => {
-            let _ = expected_manifest(&plan, b"manifest-snapshot", 8).write_to_path(plan.basebackup_path(&backup_plan()));
+            let _ = expected_manifest(&plan, b"manifest-snapshot", 8)
+                .write_to_path(plan.basebackup_path(&backup_plan()));
         }
         _ => {
             let _ = plan.write_basebackup_snapshot_parts(backup_plan(), b"replacement-snapshot", 8);
@@ -114,7 +157,11 @@ fn backup_plan() -> BaseBackupPlan {
     BaseBackupPlan::new(TimelineId(1), 10, 50)
 }
 
-fn expected_manifest(plan: &PrimaryReplicaFilePlan, snapshot: &[u8], chunk_bytes: usize) -> PrimaryReplicaBaseBackupManifest {
+fn expected_manifest(
+    plan: &PrimaryReplicaFilePlan,
+    snapshot: &[u8],
+    chunk_bytes: usize,
+) -> PrimaryReplicaBaseBackupManifest {
     let backup = backup_plan();
     let chunk_bytes = chunk_bytes.max(1);
     let mut chunks: Vec<_> = snapshot
@@ -122,16 +169,42 @@ fn expected_manifest(plan: &PrimaryReplicaFilePlan, snapshot: &[u8], chunk_bytes
         .enumerate()
         .map(|(i, part)| {
             let ord = u32::try_from(i).expect("chunk ordinal");
-            BaseBackupChunkRef::new(ord, (i * chunk_bytes) as u64, part.len() as u64, crc32fast::hash(part), plan.basebackup_chunk_relative_path(&backup, ord))
+            BaseBackupChunkRef::new(
+                ord,
+                (i * chunk_bytes) as u64,
+                part.len() as u64,
+                crc32fast::hash(part),
+                plan.basebackup_chunk_relative_path(&backup, ord),
+            )
         })
         .collect();
     if chunks.is_empty() {
-        chunks.push(BaseBackupChunkRef::new(0, 0, 0, crc32fast::hash(&[]), plan.basebackup_chunk_relative_path(&backup, 0)));
+        chunks.push(BaseBackupChunkRef::new(
+            0,
+            0,
+            0,
+            crc32fast::hash(&[]),
+            plan.basebackup_chunk_relative_path(&backup, 0),
+        ));
     }
-    let snapshot_rel = PathBuf::from(format!("base-{:020}-{:020}", backup.start_lsn, backup.checkpoint_lsn)).with_extension("snapshot");
-    PrimaryReplicaBaseBackupManifest::incremental(backup, snapshot_rel, snapshot.len() as u64, crc32fast::hash(snapshot), chunks).expect("expected manifest")
+    let snapshot_rel = PathBuf::from(format!(
+        "base-{:020}-{:020}",
+        backup.start_lsn, backup.checkpoint_lsn
+    ))
+    .with_extension("snapshot");
+    PrimaryReplicaBaseBackupManifest::incremental(
+        backup,
+        snapshot_rel,
+        snapshot.len() as u64,
+        crc32fast::hash(snapshot),
+        chunks,
+    )
+    .expect("expected manifest")
 }
 
 fn temp_root(label: &str) -> tempfile::TempDir {
-    tempfile::Builder::new().prefix(&format!("reddb-test-primary-basebackup-crash-{label}-")).tempdir().expect("temp dir")
+    tempfile::Builder::new()
+        .prefix(&format!("reddb-test-primary-basebackup-crash-{label}-"))
+        .tempdir()
+        .expect("temp dir")
 }

@@ -1,11 +1,11 @@
 use crate::support::exec_ok as exec;
 
-use reddb::RedDBRuntime;
-use serde_json::Value as JsonValue;
 use crate::support::prometheus::{
     encode_query_value, get, get_with_headers, label, post_remote_write,
     post_remote_write_with_headers, sample, TimeSeries, WriteRequest,
 };
+use reddb::RedDBRuntime;
+use serde_json::Value as JsonValue;
 
 fn counter_series(service: &str, status: &str, values: &[(f64, i64)]) -> TimeSeries {
     TimeSeries {

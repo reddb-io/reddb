@@ -13,7 +13,11 @@ impl ServerlessBootIndexEntry {
         relative_path: impl Into<PathBuf>,
         required_first: bool,
     ) -> Self {
-        Self { kind, relative_path: relative_path.into(), required_first }
+        Self {
+            kind,
+            relative_path: relative_path.into(),
+            required_first,
+        }
     }
 }
 
@@ -29,7 +33,12 @@ impl ServerlessBootIndex {
             .cold_start_order()
             .into_iter()
             .map(|p| (p, true))
-            .chain(ServerlessBootPlan::cold(plan).lazy_after_open.into_iter().map(|p| (p, false)))
+            .chain(
+                ServerlessBootPlan::cold(plan)
+                    .lazy_after_open
+                    .into_iter()
+                    .map(|p| (p, false)),
+            )
             .map(|(path, required_first)| {
                 ServerlessBootIndexEntry::new(
                     kind_for_artifact_path(&path),
@@ -38,15 +47,26 @@ impl ServerlessBootIndex {
                 )
             })
             .collect();
-        Self { generation: plan.generation, entries }
+        Self {
+            generation: plan.generation,
+            entries,
+        }
     }
 
     pub fn required_first(&self) -> Vec<PathBuf> {
-        self.entries.iter().filter(|e| e.required_first).map(|e| e.relative_path.clone()).collect()
+        self.entries
+            .iter()
+            .filter(|e| e.required_first)
+            .map(|e| e.relative_path.clone())
+            .collect()
     }
 
     pub fn lazy_after_open(&self) -> Vec<PathBuf> {
-        self.entries.iter().filter(|e| !e.required_first).map(|e| e.relative_path.clone()).collect()
+        self.entries
+            .iter()
+            .filter(|e| !e.required_first)
+            .map(|e| e.relative_path.clone())
+            .collect()
     }
 
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
@@ -70,7 +90,8 @@ impl ServerlessBootIndex {
     }
 
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
-        let mut cursor = decode_frame_header(bytes, SERVERLESS_BOOT_INDEX_MAGIC, "serverless boot-index")?;
+        let mut cursor =
+            decode_frame_header(bytes, SERVERLESS_BOOT_INDEX_MAGIC, "serverless boot-index")?;
         let generation = take_u64(bytes, &mut cursor)?;
         let count = take_u32(bytes, &mut cursor)? as usize;
         let mut entries = Vec::with_capacity(count);
@@ -82,6 +103,9 @@ impl ServerlessBootIndex {
             });
         }
         reject_trailing_bytes(bytes, cursor)?;
-        Ok(Self { generation, entries })
+        Ok(Self {
+            generation,
+            entries,
+        })
     }
 }

@@ -352,9 +352,8 @@ pub(super) fn post_json_bearer(
             "{backend} {op} failed (exit {code}): {stderr}"
         )));
     }
-    String::from_utf8(output.stdout).map_err(|e| {
-        BackendError::Internal(format!("{backend} response is not valid UTF-8: {e}"))
-    })
+    String::from_utf8(output.stdout)
+        .map_err(|e| BackendError::Internal(format!("{backend} response is not valid UTF-8: {e}")))
 }
 
 #[cfg(any(feature = "backend-d1", feature = "backend-turso"))]

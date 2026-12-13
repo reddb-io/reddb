@@ -516,12 +516,20 @@ mod tests {
         let mut executor = SubqueryExecutor::new(1);
         let def = SubqueryDef::in_list(0, Var::new("x"), false);
         let result_var = Var::new("y");
-        assert!(executor.eval_in(&def, &Binding::empty(), &Value::Integer(2), &result_var, |_| {
-            int_rows("y", &[1, 2, 3])
-        }));
-        assert!(!executor.eval_in(&def, &Binding::empty(), &Value::Integer(5), &result_var, |_| {
-            panic!("Should use cache!")
-        }));
+        assert!(executor.eval_in(
+            &def,
+            &Binding::empty(),
+            &Value::Integer(2),
+            &result_var,
+            |_| { int_rows("y", &[1, 2, 3]) }
+        ));
+        assert!(!executor.eval_in(
+            &def,
+            &Binding::empty(),
+            &Value::Integer(5),
+            &result_var,
+            |_| { panic!("Should use cache!") }
+        ));
     }
 
     #[test]

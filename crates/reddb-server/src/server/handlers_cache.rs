@@ -457,7 +457,12 @@ mod tests {
     }
 
     fn value(response: HttpResponse) -> ::serde_json::Value {
-        assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
         ::serde_json::from_slice(&response.body).expect("JSON cache response")
     }
 
@@ -477,14 +482,26 @@ mod tests {
 
     fn put(server: &RedDBServer, namespace: &str, key: &str, bytes: &[u8], token: Option<&str>) {
         let body = ::serde_json::json!({ "value": STANDARD.encode(bytes), "ttl_ms": 600_000, "tags": ["daily"] }).to_string();
-        call_ok(server, "PUT", &format!("/cache/ns/{namespace}/{key}"), &body, token);
+        call_ok(
+            server,
+            "PUT",
+            &format!("/cache/ns/{namespace}/{key}"),
+            &body,
+            token,
+        );
     }
 
     #[test]
     fn native_cache_http_binary_roundtrip_ttl_and_reserved_key_names() {
         let server = server();
         let bytes = [0, 255, 128, 13, 10];
-        for key in ["tokens", "tags", "flush", "invalidate-tags", "a%2Fb%3Ac%25%20%E2%98%83"] {
+        for key in [
+            "tokens",
+            "tags",
+            "flush",
+            "invalidate-tags",
+            "a%2Fb%3Ac%25%20%E2%98%83",
+        ] {
             let path = format!("/cache/ns/bigquery/{key}");
             put(&server, "bigquery", key, &bytes, None);
             let resp = request(&server, "GET", &path, "", None);
@@ -496,10 +513,19 @@ mod tests {
             call_ok(&server, "DELETE", &path, "", None);
             assert!(get_val(&server, &path, None).is_null());
         }
-        call_ok(&server, "PUT", "/cache/ns/bigquery/short", r#"{"value":"YQ==","ttl_ms":1}"#, None);
+        call_ok(
+            &server,
+            "PUT",
+            "/cache/ns/bigquery/short",
+            r#"{"value":"YQ==","ttl_ms":1}"#,
+            None,
+        );
         std::thread::sleep(Duration::from_millis(10));
         assert!(get_val(&server, "/cache/ns/bigquery/short", None).is_null());
-        assert_eq!(call_ok(&server, "GET", "/cache/ns/bigquery/short/exists", "", None)["status"], "maybe");
+        assert_eq!(
+            call_ok(&server, "GET", "/cache/ns/bigquery/short/exists", "", None)["status"],
+            "maybe"
+        );
     }
 
     #[test]
@@ -512,15 +538,26 @@ mod tests {
             ]
         })
         .to_string();
-        assert_eq!(call_ok(&server, "POST", "/cache/ns/batched/mput", &body, None)["stored"], 2);
+        assert_eq!(
+            call_ok(&server, "POST", "/cache/ns/batched/mput", &body, None)["stored"],
+            2
+        );
 
-        let resp = call_ok(&server, "POST", "/cache/ns/batched/mget", r#"{"keys":["a","missing","b"]}"#, None);
+        let resp = call_ok(
+            &server,
+            "POST",
+            "/cache/ns/batched/mget",
+            r#"{"keys":["a","missing","b"]}"#,
+            None,
+        );
         let entries = resp["entries"].as_array().expect("batch entries");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0]["key"], "a");
         assert_eq!(entries[0]["value"], STANDARD.encode(b"one"));
         assert_eq!(entries[0]["size_bytes"], 3);
-        assert!(entries[0]["ttl_ms"].as_i64().is_some_and(|ttl| ttl <= 60_000));
+        assert!(entries[0]["ttl_ms"]
+            .as_i64()
+            .is_some_and(|ttl| ttl <= 60_000));
         assert!(entries[0]["expires_at_unix_ms"].as_i64().is_some());
         assert!(entries[1]["value"].is_null());
         assert_eq!(entries[2]["value"], STANDARD.encode([0, 255]));
@@ -531,16 +568,50 @@ mod tests {
         let server = server();
         put(&server, "sessions", "token", b"secret", None);
 
-        assert_eq!(call_ok(&server, "PATCH", "/cache/ns/sessions/token/ttl", r#"{"ttl_ms":25}"#, None)["updated"], true);
+        assert_eq!(
+            call_ok(
+                &server,
+                "PATCH",
+                "/cache/ns/sessions/token/ttl",
+                r#"{"ttl_ms":25}"#,
+                None
+            )["updated"],
+            true
+        );
         let expiring = call_ok(&server, "GET", "/cache/ns/sessions/token", "", None);
         assert_eq!(expiring["value"], STANDARD.encode(b"secret"));
         assert!(expiring["ttl_ms"].as_i64().is_some_and(|ttl| ttl <= 25));
 
-        assert_eq!(call_ok(&server, "PATCH", "/cache/ns/sessions/token/ttl", r#"{"persist":true}"#, None)["updated"], true);
+        assert_eq!(
+            call_ok(
+                &server,
+                "PATCH",
+                "/cache/ns/sessions/token/ttl",
+                r#"{"persist":true}"#,
+                None
+            )["updated"],
+            true
+        );
         assert!(call_ok(&server, "GET", "/cache/ns/sessions/token", "", None)["ttl_ms"].is_null());
-        assert_eq!(call_ok(&server, "PATCH", "/cache/ns/sessions/missing/ttl", r#"{"ttl_ms":10}"#, None)["updated"], false);
-        for body in [r#"{}"#, r#"{"persist":false}"#, r#"{"ttl_ms":1,"persist":true}"#] {
-            assert_eq!(request(&server, "PATCH", "/cache/ns/sessions/token/ttl", body, None).status, 400);
+        assert_eq!(
+            call_ok(
+                &server,
+                "PATCH",
+                "/cache/ns/sessions/missing/ttl",
+                r#"{"ttl_ms":10}"#,
+                None
+            )["updated"],
+            false
+        );
+        for body in [
+            r#"{}"#,
+            r#"{"persist":false}"#,
+            r#"{"ttl_ms":1,"persist":true}"#,
+        ] {
+            assert_eq!(
+                request(&server, "PATCH", "/cache/ns/sessions/token/ttl", body, None).status,
+                400
+            );
         }
     }
 
@@ -548,13 +619,34 @@ mod tests {
     fn native_cache_http_rejects_empty_and_oversized_batches() {
         let server = server();
         for (op, body) in [("mget", r#"{"keys":[]}"#), ("mput", r#"{"entries":[]}"#)] {
-            assert_eq!(request(&server, "POST", &format!("/cache/ns/batched/{op}"), body, None).status, 400);
+            assert_eq!(
+                request(
+                    &server,
+                    "POST",
+                    &format!("/cache/ns/batched/{op}"),
+                    body,
+                    None
+                )
+                .status,
+                400
+            );
         }
-        let keys = (0..=BATCH_ITEMS_MAX).map(|i| format!("k{i}")).collect::<Vec<_>>();
+        let keys = (0..=BATCH_ITEMS_MAX)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>();
         let body = ::serde_json::json!({ "keys": keys }).to_string();
-        assert_eq!(request(&server, "POST", "/cache/ns/batched/mget", &body, None).status, 400);
-        let oversized = format!(r#"{{"keys":["{}"]}}"#, "a".repeat(BATCH_KEYS_BODY_BYTES_MAX));
-        assert_eq!(request(&server, "POST", "/cache/ns/batched/mget", &oversized, None).status, 413);
+        assert_eq!(
+            request(&server, "POST", "/cache/ns/batched/mget", &body, None).status,
+            400
+        );
+        let oversized = format!(
+            r#"{{"keys":["{}"]}}"#,
+            "a".repeat(BATCH_KEYS_BODY_BYTES_MAX)
+        );
+        assert_eq!(
+            request(&server, "POST", "/cache/ns/batched/mget", &oversized, None).status,
+            413
+        );
     }
 
     #[test]
@@ -563,7 +655,11 @@ mod tests {
         server
             .runtime
             .result_blob_cache()
-            .put("runtime.result_cache", "secret", BlobCachePut::new(b"internal".to_vec()))
+            .put(
+                "runtime.result_cache",
+                "secret",
+                BlobCachePut::new(b"internal".to_vec()),
+            )
             .expect("internal cache value");
         assert!(get_val(&server, "/cache/ns/runtime.result_cache/secret", None).is_null());
         for namespace in ["reports", "other"] {
@@ -571,14 +667,38 @@ mod tests {
                 put(&server, namespace, key, b"ok", None);
             }
         }
-        assert_eq!(call_ok(&server, "DELETE", "/cache/ns/reports?prefix=daily%3A", "", None)["removed"], 2);
-        assert_eq!(call_ok(&server, "POST", "/cache/ns/reports/invalidate-tags", r#"{"tags":["daily"]}"#, None)["removed"], 1);
+        assert_eq!(
+            call_ok(
+                &server,
+                "DELETE",
+                "/cache/ns/reports?prefix=daily%3A",
+                "",
+                None
+            )["removed"],
+            2
+        );
+        assert_eq!(
+            call_ok(
+                &server,
+                "POST",
+                "/cache/ns/reports/invalidate-tags",
+                r#"{"tags":["daily"]}"#,
+                None
+            )["removed"],
+            1
+        );
         assert!(get_val(&server, "/cache/ns/reports/monthly", None).is_null());
         put(&server, "reports", "again", b"ok", None);
         call_ok(&server, "POST", "/cache/ns/reports/flush", "", None);
         assert!(get_val(&server, "/cache/ns/reports/again", None).is_null());
         assert_eq!(get_val(&server, "/cache/ns/other/monthly", None), "b2s=");
-        call_ok(&server, "POST", "/cache/ns/runtime.result_cache/flush", "", None);
+        call_ok(
+            &server,
+            "POST",
+            "/cache/ns/runtime.result_cache/flush",
+            "",
+            None,
+        );
         assert_eq!(
             server
                 .runtime
@@ -601,16 +721,44 @@ mod tests {
             r#"{"value":"YQ==","tags":["\u0000"]}"#,
             r#"{"value":"YQ==","policy":{"unknown":true}}"#,
         ] {
-            assert_eq!(request(&server, "PUT", "/cache/ns/reports/key", body, None).status, 400, "{body}");
+            assert_eq!(
+                request(&server, "PUT", "/cache/ns/reports/key", body, None).status,
+                400,
+                "{body}"
+            );
         }
-        for path in ["/cache/ns/bad%00/key", "/cache/ns/reports/%FF", "/cache/ns/reports/%0A"] {
-            assert_eq!(request(&server, "PUT", path, r#"{"value":"YQ=="}"#, None).status, 400);
+        for path in [
+            "/cache/ns/bad%00/key",
+            "/cache/ns/reports/%FF",
+            "/cache/ns/reports/%0A",
+        ] {
+            assert_eq!(
+                request(&server, "PUT", path, r#"{"value":"YQ=="}"#, None).status,
+                400
+            );
         }
-        let large = ::serde_json::json!({ "value": STANDARD.encode(vec![0; VALUE_BYTES_MAX + 1]) }).to_string();
-        assert_eq!(request(&server, "PUT", "/cache/ns/reports/large", &large, None).status, 413);
-        assert_eq!(request(&server, "DELETE", "/cache/ns/reports", "", None).status, 400);
+        let large = ::serde_json::json!({ "value": STANDARD.encode(vec![0; VALUE_BYTES_MAX + 1]) })
+            .to_string();
+        assert_eq!(
+            request(&server, "PUT", "/cache/ns/reports/large", &large, None).status,
+            413
+        );
+        assert_eq!(
+            request(&server, "DELETE", "/cache/ns/reports", "", None).status,
+            400
+        );
         for prefix in ["%FF", "%00", "%GG"] {
-            assert_eq!(request(&server, "DELETE", &format!("/cache/ns/reports?prefix={prefix}"), "", None).status, 400);
+            assert_eq!(
+                request(
+                    &server,
+                    "DELETE",
+                    &format!("/cache/ns/reports?prefix={prefix}"),
+                    "",
+                    None
+                )
+                .status,
+                400
+            );
         }
         assert!(get_val(&server, "/cache/ns/reports/key", None).is_null());
     }
@@ -630,41 +778,90 @@ mod tests {
         ]
         .into_iter()
         .map(|(tenant, role)| {
-            let username = if role == Role::Read { "reader" } else { "writer" };
-            store.create_user_in_tenant(tenant, username, "password", role).expect("user");
-            store.create_api_key_in_tenant(tenant, username, "test", role).expect("key").key
+            let username = if role == Role::Read {
+                "reader"
+            } else {
+                "writer"
+            };
+            store
+                .create_user_in_tenant(tenant, username, "password", role)
+                .expect("user");
+            store
+                .create_api_key_in_tenant(tenant, username, "test", role)
+                .expect("key")
+                .key
         })
         .collect();
 
         let server = server().with_auth(Arc::clone(&store));
-        assert_eq!(request(&server, "GET", "/cache/ns/reports/key", "", None).status, 401);
-        for (key, bytes) in keys.iter().take(3).zip([b"acme".as_slice(), b"globex".as_slice(), b"platform".as_slice()]) {
+        assert_eq!(
+            request(&server, "GET", "/cache/ns/reports/key", "", None).status,
+            401
+        );
+        for (key, bytes) in keys.iter().take(3).zip([
+            b"acme".as_slice(),
+            b"globex".as_slice(),
+            b"platform".as_slice(),
+        ]) {
             put(&server, "reports", "key", bytes, Some(key));
         }
-        for (idx, expected) in [(0, b"acme".as_slice()), (1, b"globex".as_slice()), (3, b"acme".as_slice())] {
-            assert_eq!(get_val(&server, "/cache/ns/reports/key", Some(&keys[idx])), STANDARD.encode(expected));
+        for (idx, expected) in [
+            (0, b"acme".as_slice()),
+            (1, b"globex".as_slice()),
+            (3, b"acme".as_slice()),
+        ] {
+            assert_eq!(
+                get_val(&server, "/cache/ns/reports/key", Some(&keys[idx])),
+                STANDARD.encode(expected)
+            );
         }
         assert!(matches!(
-            request(&server, "PUT", "/cache/ns/reports/key", r#"{"value":"YQ=="}"#, Some(&keys[3])).status,
+            request(
+                &server,
+                "PUT",
+                "/cache/ns/reports/key",
+                r#"{"value":"YQ=="}"#,
+                Some(&keys[3])
+            )
+            .status,
             401 | 403
         ));
-        call_ok(&server, "POST", "/cache/ns/reports/flush", "", Some(&keys[0]));
-        assert_eq!(get_val(&server, "/cache/ns/reports/key", Some(&keys[1])), STANDARD.encode(b"globex"));
+        call_ok(
+            &server,
+            "POST",
+            "/cache/ns/reports/flush",
+            "",
+            Some(&keys[0]),
+        );
+        assert_eq!(
+            get_val(&server, "/cache/ns/reports/key", Some(&keys[1])),
+            STANDARD.encode(b"globex")
+        );
 
         let policy = Policy::from_json_str(r#"{"id":"cache-deny","version":1,"statements":[{"effect":"deny","actions":["cache:read","cache:write","cache:invalidate"],"resources":["cache:reports"]}]}"#).expect("cache policy");
         store.put_policy(policy).expect("put policy");
         store
-            .attach_policy(PrincipalRef::User(UserId::from_parts(Some("globex"), "writer")), "cache-deny")
+            .attach_policy(
+                PrincipalRef::User(UserId::from_parts(Some("globex"), "writer")),
+                "cache-deny",
+            )
             .expect("attach policy");
         for (method, path, body) in [
             ("GET", "/cache/ns/reports/key", ""),
             ("PUT", "/cache/ns/reports/key", r#"{"value":"YQ=="}"#),
             ("POST", "/cache/ns/reports/mget", r#"{"keys":["key"]}"#),
-            ("POST", "/cache/ns/reports/mput", r#"{"entries":[{"key":"key","value":"YQ=="}]}"#),
+            (
+                "POST",
+                "/cache/ns/reports/mput",
+                r#"{"entries":[{"key":"key","value":"YQ=="}]}"#,
+            ),
             ("PATCH", "/cache/ns/reports/key/ttl", r#"{"ttl_ms":1000}"#),
             ("POST", "/cache/ns/reports/flush", ""),
         ] {
-            assert_eq!(request(&server, method, path, body, Some(&keys[1])).status, 403);
+            assert_eq!(
+                request(&server, method, path, body, Some(&keys[1])).status,
+                403
+            );
         }
     }
 }

@@ -122,18 +122,54 @@ const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
     cache_method("cache.invalidate_tags"),
     cache_method("cache.flush_namespace"),
     unsupported("checkpoint", "physical.checkpoint", "UNSUPPORTED_TRANSPORT"),
-    unsupported("tx.begin", "query.execute", error_code::TX_NOT_SUPPORTED_REMOTE),
-    unsupported("tx.commit", "query.execute", error_code::TX_NOT_SUPPORTED_REMOTE),
-    unsupported("query.open", "streams.query.output", error_code::CURSOR_NOT_SUPPORTED_REMOTE),
-    unsupported("query.next", "streams.query.output", error_code::CURSOR_NOT_SUPPORTED_REMOTE),
-    unsupported("query.close", "streams.query.cancel", error_code::CURSOR_NOT_SUPPORTED_REMOTE),
-    unsupported("tx.rollback", "query.execute", error_code::TX_NOT_SUPPORTED_REMOTE),
+    unsupported(
+        "tx.begin",
+        "query.execute",
+        error_code::TX_NOT_SUPPORTED_REMOTE,
+    ),
+    unsupported(
+        "tx.commit",
+        "query.execute",
+        error_code::TX_NOT_SUPPORTED_REMOTE,
+    ),
+    unsupported(
+        "query.open",
+        "streams.query.output",
+        error_code::CURSOR_NOT_SUPPORTED_REMOTE,
+    ),
+    unsupported(
+        "query.next",
+        "streams.query.output",
+        error_code::CURSOR_NOT_SUPPORTED_REMOTE,
+    ),
+    unsupported(
+        "query.close",
+        "streams.query.cancel",
+        error_code::CURSOR_NOT_SUPPORTED_REMOTE,
+    ),
+    unsupported(
+        "tx.rollback",
+        "query.execute",
+        error_code::TX_NOT_SUPPORTED_REMOTE,
+    ),
     served("version", "health.live"),
     served("health", "ops.health.aggregate"),
     served("query", "query.execute"),
-    unsupported(reddb_wire::sync::ROW_V1, "query.execute", "UNSUPPORTED_TRANSPORT"),
-    unsupported("prepare", "query.execute", error_code::PREPARED_NOT_SUPPORTED_REMOTE),
-    unsupported("execute_prepared", "query.execute", error_code::PREPARED_NOT_SUPPORTED_REMOTE),
+    unsupported(
+        reddb_wire::sync::ROW_V1,
+        "query.execute",
+        "UNSUPPORTED_TRANSPORT",
+    ),
+    unsupported(
+        "prepare",
+        "query.execute",
+        error_code::PREPARED_NOT_SUPPORTED_REMOTE,
+    ),
+    unsupported(
+        "execute_prepared",
+        "query.execute",
+        error_code::PREPARED_NOT_SUPPORTED_REMOTE,
+    ),
     served("insert", "collections.rows.create"),
     served("bulk_insert", "collections.bulk.rows"),
     served("get", "collections.entities.get"),
@@ -593,10 +629,12 @@ fn json_obj<const N: usize>(entries: [(&str, Value); N]) -> Value {
 }
 
 fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, (&'static str, String)> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| (error_code::INVALID_PARAMS, format!("missing '{key}' string")))
+    params.get(key).and_then(Value::as_str).ok_or_else(|| {
+        (
+            error_code::INVALID_PARAMS,
+            format!("missing '{key}' string"),
+        )
+    })
 }
 
 fn req_u64(params: &Value, key: &str, missing_msg: &str) -> Result<u64, (&'static str, String)> {
@@ -618,7 +656,10 @@ fn map_query_error(error: crate::api::RedDBError) -> (&'static str, String) {
 
 fn version_payload() -> Value {
     json_obj([
-        ("version", Value::String(env!("CARGO_PKG_VERSION").to_string())),
+        (
+            "version",
+            Value::String(env!("CARGO_PKG_VERSION").to_string()),
+        ),
         ("protocol", Value::String(PROTOCOL_VERSION.to_string())),
     ])
 }
@@ -639,7 +680,10 @@ fn dispatch_method(
             let tx_id = session.open_tx()?;
             Ok(json_obj([
                 ("tx_id", Value::Number(tx_id as f64)),
-                ("isolation", Value::String("read_committed_deferred".to_string())),
+                (
+                    "isolation",
+                    Value::String("read_committed_deferred".to_string()),
+                ),
             ]))
         }
 
@@ -716,7 +760,10 @@ fn dispatch_method(
 
             Ok(json_obj([
                 ("cursor_id", Value::Number(cursor_id as f64)),
-                ("columns", Value::Array(columns.into_iter().map(Value::String).collect())),
+                (
+                    "columns",
+                    Value::Array(columns.into_iter().map(Value::String).collect()),
+                ),
                 ("total_rows", Value::Number(total as f64)),
             ]))
         }
@@ -788,7 +835,10 @@ fn dispatch_method(
 
         "health" => Ok(json_obj([
             ("ok", Value::Bool(true)),
-            ("version", Value::String(env!("CARGO_PKG_VERSION").to_string())),
+            (
+                "version",
+                Value::String(env!("CARGO_PKG_VERSION").to_string()),
+            ),
         ])),
 
         "query" => {
@@ -832,7 +882,10 @@ fn dispatch_method(
                 .map_err(|error| (error_code::QUERY_ERROR, error.to_string()))?;
             Ok(json_obj([
                 ("prepared_id", Value::Number(prepared.id.into_raw() as f64)),
-                ("parameter_count", Value::Number(prepared.parameter_count as f64)),
+                (
+                    "parameter_count",
+                    Value::Number(prepared.parameter_count as f64),
+                ),
             ]))
         }
 
@@ -868,8 +921,10 @@ fn dispatch_method(
             ))?;
             if let Some(tx) = session.current_tx_mut() {
                 ensure_sql_collection(collection).map_err(|m| (error_code::INVALID_PARAMS, m))?;
-                tx.write_set
-                    .push(PendingSql::Insert(build_insert_sql(collection, payload_obj.iter())));
+                tx.write_set.push(PendingSql::Insert(build_insert_sql(
+                    collection,
+                    payload_obj.iter(),
+                )));
                 return Ok(pending_tx_response(tx.tx_id));
             }
 
@@ -979,7 +1034,10 @@ fn dispatch_method(
             let qr = runtime
                 .execute_query(&sql)
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
-            Ok(json_obj([("affected", Value::Number(qr.affected_rows as f64))]))
+            Ok(json_obj([(
+                "affected",
+                Value::Number(qr.affected_rows as f64),
+            )]))
         }
 
         "close" => {
@@ -1309,8 +1367,14 @@ fn dispatch_method_remote(
             Ok(json_obj([
                 ("ok", Value::Bool(status.healthy)),
                 ("state", Value::String(status.state)),
-                ("checked_at_unix_ms", Value::Number(status.checked_at_unix_ms as f64)),
-                ("version", Value::String(env!("CARGO_PKG_VERSION").to_string())),
+                (
+                    "checked_at_unix_ms",
+                    Value::Number(status.checked_at_unix_ms as f64),
+                ),
+                (
+                    "version",
+                    Value::String(env!("CARGO_PKG_VERSION").to_string()),
+                ),
             ]))
         }
 
@@ -1337,7 +1401,13 @@ fn dispatch_method_remote(
             }
             let payload_json = payload.to_string_compact();
             let reply = tokio_rt
-                .block_on(async { client.lock().await.create_row_entity(collection, &payload_json).await })
+                .block_on(async {
+                    client
+                        .lock()
+                        .await
+                        .create_row_entity(collection, &payload_json)
+                        .await
+                })
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
             Ok(json_obj([
                 ("affected", Value::Number(1.0)),
@@ -1362,7 +1432,13 @@ fn dispatch_method_remote(
                 encoded.push(entry.to_string_compact());
             }
             let status = tokio_rt
-                .block_on(async { client.lock().await.bulk_create_rows(collection, encoded).await })
+                .block_on(async {
+                    client
+                        .lock()
+                        .await
+                        .bulk_create_rows(collection, encoded)
+                        .await
+                })
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
             Ok(json_obj([
                 ("affected", Value::Number(status.count as f64)),
@@ -1437,7 +1513,9 @@ mod tests {
 
     fn create_graph_collection(rt: &RedDBRuntime, name: &str) {
         let db = rt.db();
-        db.store().create_collection(name).expect("create collection");
+        db.store()
+            .create_collection(name)
+            .expect("create collection");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1493,7 +1571,11 @@ mod tests {
     }
 
     fn query_request_with_params(id: u64, sql: &str, binds: Vec<Value>) -> String {
-        rpc(id, "query", json!({"sql": sql, "params": Value::Array(binds)}))
+        rpc(
+            id,
+            "query",
+            json!({"sql": sql, "params": Value::Array(binds)}),
+        )
     }
 
     fn run_sql(rt: &RedDBRuntime, sql: &str) -> String {
@@ -1522,8 +1604,14 @@ mod tests {
             .map(|row| {
                 let obj = row.as_object().expect("row object");
                 (
-                    obj.get("name").and_then(Value::as_str).expect("row name").to_string(),
-                    obj.get("kind").and_then(Value::as_str).expect("row kind").to_string(),
+                    obj.get("name")
+                        .and_then(Value::as_str)
+                        .expect("row name")
+                        .to_string(),
+                    obj.get("kind")
+                        .and_then(Value::as_str)
+                        .expect("row kind")
+                        .to_string(),
                 )
             })
             .collect()
@@ -1584,36 +1672,75 @@ mod tests {
                 "policy": json!({"ttl_ms": 30000})
             })
         };
-        assert_eq!(call("cache.put", put())["result"]["ok"].as_bool(), Some(true));
-        assert_eq!(call("cache.get", key())["result"]["value"].as_str(), Some("AP8="));
-        assert_eq!(call("cache.exists", key())["result"]["status"].as_str(), Some("present"));
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.get", key())["result"]["value"].as_str(),
+            Some("AP8=")
+        );
+        assert_eq!(
+            call("cache.exists", key())["result"]["status"].as_str(),
+            Some("present")
+        );
         assert!(rt.result_blob_cache().get("fare", "GIG-LHR").is_none());
         let invalid = json!({"namespace": "fare", "key": "GIG-LHR", "value": "", "ttl_ms": 100, "policy": json!({"ttl_ms": 200})});
-        assert_eq!(call("cache.put", invalid)["error"]["code"].as_str(), Some("INVALID_PARAMS"));
         assert_eq!(
-            call("cache.invalidate_tags", json!({"namespace": "fare", "tags": vec!["route"]}))["result"]["removed"].as_u64(),
+            call("cache.put", invalid)["error"]["code"].as_str(),
+            Some("INVALID_PARAMS")
+        );
+        assert_eq!(
+            call(
+                "cache.invalidate_tags",
+                json!({"namespace": "fare", "tags": vec!["route"]})
+            )["result"]["removed"]
+                .as_u64(),
             Some(1)
         );
         assert_eq!(call("cache.get", key())["result"]["value"], Value::Null);
-        assert_eq!(call("cache.put", put())["result"]["ok"].as_bool(), Some(true));
         assert_eq!(
-            call("cache.invalidate_prefix", json!({"namespace": "fare", "prefix": "GIG"}))["result"]["removed"].as_u64(),
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call(
+                "cache.invalidate_prefix",
+                json!({"namespace": "fare", "prefix": "GIG"})
+            )["result"]["removed"]
+                .as_u64(),
             Some(1)
         );
-        assert_eq!(call("cache.put", put())["result"]["ok"].as_bool(), Some(true));
-        assert_eq!(call("cache.flush_namespace", key())["result"]["ok"].as_bool(), Some(true));
-        assert_eq!(call("cache.exists", key())["result"]["status"].as_str(), Some("absent"));
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.flush_namespace", key())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.exists", key())["result"]["status"].as_str(),
+            Some("absent")
+        );
     }
 
     #[test]
     fn version_method_returns_version_and_protocol() {
         let resp = handle(&make_runtime(), &rpc(1, "version", json!({})));
-        assert!(resp.contains("\"id\":1") && resp.contains("\"protocol\":\"1.0\"") && resp.contains("\"version\""));
+        assert!(
+            resp.contains("\"id\":1")
+                && resp.contains("\"protocol\":\"1.0\"")
+                && resp.contains("\"version\"")
+        );
     }
 
     #[test]
     fn health_method_returns_ok_true() {
-        let resp = handle(&make_runtime(), r#"{"jsonrpc":"2.0","id":"abc","method":"health","params":{}}"#);
+        let resp = handle(
+            &make_runtime(),
+            r#"{"jsonrpc":"2.0","id":"abc","method":"health","params":{}}"#,
+        );
         assert!(resp.contains("\"ok\":true") && resp.contains("\"id\":\"abc\""));
     }
 
@@ -1648,7 +1775,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"SELECT $1","params":[{"$number":"1"}]}}"#,
         );
         assert!(resp.contains("\"code\":\"INVALID_PARAMS\""), "got: {resp}");
-        assert!(resp.contains("superseded exact-number envelope"), "got: {resp}");
+        assert!(
+            resp.contains("superseded exact-number envelope"),
+            "got: {resp}"
+        );
     }
 
     #[test]
@@ -1658,9 +1788,15 @@ mod tests {
         let mut b = EmbeddedRpcSession::new(rt);
         let (resp, closed) = a.handle(&rpc(1, "version", json!({})));
         assert!(resp.contains("\"result\"") && !closed, "got: {resp}");
-        let (resp, _) = a.handle(&query_request(2, "CREATE TABLE emb (id INTEGER, name TEXT)"));
+        let (resp, _) = a.handle(&query_request(
+            2,
+            "CREATE TABLE emb (id INTEGER, name TEXT)",
+        ));
         assert!(resp.contains("\"result\""), "got: {resp}");
-        let (resp, _) = a.handle(&query_request(3, "INSERT INTO emb (id, name) VALUES (1, 'x')"));
+        let (resp, _) = a.handle(&query_request(
+            3,
+            "INSERT INTO emb (id, name) VALUES (1, 'x')",
+        ));
         assert!(resp.contains("\"result\""), "got: {resp}");
         let (resp, _) = b.handle(&query_request(4, "SELECT id, name FROM emb"));
         assert!(resp.contains("\"x\""), "got: {resp}");
@@ -1696,9 +1832,16 @@ mod tests {
         let _ = run_sql(&rt, "INSERT INTO p (id, name) VALUES (2, 'Bob')");
         let resp = handle(
             &rt,
-            &query_request_with_params(4, "SELECT * FROM p WHERE id = $1 AND name = $2", vec![json!(1), json!("Alice")]),
+            &query_request_with_params(
+                4,
+                "SELECT * FROM p WHERE id = $1 AND name = $2",
+                vec![json!(1), json!("Alice")],
+            ),
         );
-        assert!(resp.contains("\"Alice\"") && !resp.contains("\"Bob\""), "got: {resp}");
+        assert!(
+            resp.contains("\"Alice\"") && !resp.contains("\"Bob\""),
+            "got: {resp}"
+        );
     }
 
     #[test]
@@ -1706,17 +1849,51 @@ mod tests {
         let rt = make_runtime();
         let create = run_sql(&rt, "CREATE TABLE qp (id INTEGER, name TEXT)");
         assert!(!create.contains("\"error\""), "got: {create}");
-        let inserted = handle(&rt, &query_request_with_params(2, "INSERT INTO qp (id, name) VALUES (?, ?)", vec![json!(1), json!("O'Reilly")]));
+        let inserted = handle(
+            &rt,
+            &query_request_with_params(
+                2,
+                "INSERT INTO qp (id, name) VALUES (?, ?)",
+                vec![json!(1), json!("O'Reilly")],
+            ),
+        );
         assert!(inserted.contains("\"affected\":1"), "got: {inserted}");
-        let selected = handle(&rt, &query_request_with_params(3, "SELECT name FROM qp WHERE id = ?", vec![json!(1)]));
+        let selected = handle(
+            &rt,
+            &query_request_with_params(3, "SELECT name FROM qp WHERE id = ?", vec![json!(1)]),
+        );
         let rows = result_rows(&selected);
         assert_eq!(rows.len(), 1, "got: {selected}");
-        assert_eq!(rows[0].get("name").and_then(Value::as_str), Some("O'Reilly"));
-        let selected_numbered = handle(&rt, &query_request_with_params(4, "SELECT name FROM qp WHERE name = ?1 AND id = ?2", vec![json!("O'Reilly"), json!(1)]));
-        assert_eq!(result_rows(&selected_numbered).len(), 1, "got: {selected_numbered}");
-        let updated = handle(&rt, &query_request_with_params(5, "UPDATE qp SET name = ? WHERE id = ?", vec![json!("Alice"), json!(1)]));
+        assert_eq!(
+            rows[0].get("name").and_then(Value::as_str),
+            Some("O'Reilly")
+        );
+        let selected_numbered = handle(
+            &rt,
+            &query_request_with_params(
+                4,
+                "SELECT name FROM qp WHERE name = ?1 AND id = ?2",
+                vec![json!("O'Reilly"), json!(1)],
+            ),
+        );
+        assert_eq!(
+            result_rows(&selected_numbered).len(),
+            1,
+            "got: {selected_numbered}"
+        );
+        let updated = handle(
+            &rt,
+            &query_request_with_params(
+                5,
+                "UPDATE qp SET name = ? WHERE id = ?",
+                vec![json!("Alice"), json!(1)],
+            ),
+        );
         assert!(updated.contains("\"affected\":1"), "got: {updated}");
-        let deleted = handle(&rt, &query_request_with_params(6, "DELETE FROM qp WHERE name = ?", vec![json!("Alice")]));
+        let deleted = handle(
+            &rt,
+            &query_request_with_params(6, "DELETE FROM qp WHERE name = ?", vec![json!("Alice")]),
+        );
         assert!(deleted.contains("\"affected\":1"), "got: {deleted}");
         let remaining = handle(&rt, &query_request(7, "SELECT * FROM qp"));
         assert!(result_rows(&remaining).is_empty(), "got: {remaining}");
@@ -1734,7 +1911,12 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SEARCH SIMILAR $1 COLLECTION bun_embeddings LIMIT 1","params":[[1.0,0.0]]}}"#,
         );
-        assert!(search.contains("\"rows\"") && search.contains("\"score\":1") && !search.contains("\"error\""), "got: {search}");
+        assert!(
+            search.contains("\"rows\"")
+                && search.contains("\"score\":1")
+                && !search.contains("\"error\""),
+            "got: {search}"
+        );
     }
 
     #[test]
@@ -1742,14 +1924,27 @@ mod tests {
         let rt = make_runtime();
         let insert = handle(
             &rt,
-            &query_request_with_params(1, "INSERT INTO question_embeddings VECTOR (dense, content) VALUES (?, ?)", vec![json!([1.0, 0.0]), json!("question vector")]),
+            &query_request_with_params(
+                1,
+                "INSERT INTO question_embeddings VECTOR (dense, content) VALUES (?, ?)",
+                vec![json!([1.0, 0.0]), json!("question vector")],
+            ),
         );
         assert!(insert.contains("\"affected\":1"), "got: {insert}");
         let search = handle(
             &rt,
-            &query_request_with_params(2, "SEARCH SIMILAR ? COLLECTION question_embeddings LIMIT 1", vec![json!([1.0, 0.0])]),
+            &query_request_with_params(
+                2,
+                "SEARCH SIMILAR ? COLLECTION question_embeddings LIMIT 1",
+                vec![json!([1.0, 0.0])],
+            ),
         );
-        assert!(search.contains("\"rows\"") && search.contains("\"score\":1") && !search.contains("\"error\""), "got: {search}");
+        assert!(
+            search.contains("\"rows\"")
+                && search.contains("\"score\":1")
+                && !search.contains("\"error\""),
+            "got: {search}"
+        );
     }
 
     #[test]
@@ -1779,11 +1974,17 @@ mod tests {
     fn select_timeseries_tags_decodes_json_payload() {
         let rt = make_runtime();
         assert!(!run_sql(&rt, "CREATE TIMESERIES ts1").contains("\"error\""));
-        let insert = run_sql(&rt, r#"INSERT INTO ts1 (metric, value, tags, timestamp) VALUES ('cpu', 85, '{"host":"a"}', 1000)"#);
+        let insert = run_sql(
+            &rt,
+            r#"INSERT INTO ts1 (metric, value, tags, timestamp) VALUES ('cpu', 85, '{"host":"a"}', 1000)"#,
+        );
         assert!(insert.contains("\"affected\":1"), "got: {insert}");
         let selected = run_sql(&rt, "SELECT tags FROM ts1");
         assert!(!selected.contains("<json"), "got: {selected}");
-        assert_eq!(result_rows(&selected)[0].get("tags"), Some(&json!({"host": "a"})));
+        assert_eq!(
+            result_rows(&selected)[0].get("tags"),
+            Some(&json!({"host": "a"}))
+        );
     }
 
     #[test]
@@ -1791,7 +1992,10 @@ mod tests {
         let rt = make_runtime();
         assert!(!run_sql(&rt, "CREATE TABLE docs (payload JSON)").contains("\"error\""));
         let original = r#"{"nested":{"items":[1,true,"x"],"object":{"k":"v"}}}"#;
-        let insert = run_sql(&rt, &format!("INSERT INTO docs (payload) VALUES ({original})"));
+        let insert = run_sql(
+            &rt,
+            &format!("INSERT INTO docs (payload) VALUES ({original})"),
+        );
         assert!(insert.contains("\"affected\":1"), "got: {insert}");
         let selected = run_sql(&rt, "SELECT payload FROM docs");
         assert!(!selected.contains("<json"), "got: {selected}");
@@ -1799,7 +2003,10 @@ mod tests {
         let payload = rows[0].get("payload").expect("payload field");
         let expected = json::from_str::<Value>(original).expect("expected json");
         assert_eq!(payload, &expected);
-        assert_eq!(json::from_str::<Value>(&payload.to_string_compact()).expect("single parse"), expected);
+        assert_eq!(
+            json::from_str::<Value>(&payload.to_string_compact()).expect("single parse"),
+            expected
+        );
     }
 
     #[test]
@@ -1808,32 +2015,80 @@ mod tests {
         let mut record = UnifiedRecord::new();
         record.set("payload", SchemaValue::Json(b"{not json".to_vec()));
         result.push(record);
-        let json = query_result_to_json(&fake_query_result("SELECT payload FROM docs", "select", "runtime-table", result));
+        let json = query_result_to_json(&fake_query_result(
+            "SELECT payload FROM docs",
+            "select",
+            "runtime-table",
+            result,
+        ));
         let payload = &json["rows"].as_array().unwrap()[0]["payload"];
-        assert_eq!(payload.get("code").and_then(Value::as_str), Some("INVALID_JSON"));
-        assert_eq!(payload.get("hex").and_then(Value::as_str), Some("7b6e6f74206a736f6e"));
+        assert_eq!(
+            payload.get("code").and_then(Value::as_str),
+            Some("INVALID_JSON")
+        );
+        assert_eq!(
+            payload.get("hex").and_then(Value::as_str),
+            Some("7b6e6f74206a736f6e")
+        );
     }
 
     #[test]
     fn query_result_json_preserves_exact_numbers() {
-        let mut result = UnifiedResult::with_columns(vec!["big".into(), "unsigned".into(), "decimal".into()]);
+        let mut result =
+            UnifiedResult::with_columns(vec!["big".into(), "unsigned".into(), "decimal".into()]);
         let mut record = UnifiedRecord::new();
         record.set("big", SchemaValue::Integer(9_007_199_254_740_993));
-        record.set("unsigned", SchemaValue::UnsignedInteger(i64::MAX as u64 + 1));
-        record.set("decimal", SchemaValue::DecimalText("3.14159265358979323846".to_string()));
+        record.set(
+            "unsigned",
+            SchemaValue::UnsignedInteger(i64::MAX as u64 + 1),
+        );
+        record.set(
+            "decimal",
+            SchemaValue::DecimalText("3.14159265358979323846".to_string()),
+        );
         result.push(record);
-        let json = query_result_to_json(&fake_query_result("SELECT exact", "select", "runtime-table", result));
+        let json = query_result_to_json(&fake_query_result(
+            "SELECT exact",
+            "select",
+            "runtime-table",
+            result,
+        ));
         let row = &json["rows"].as_array().unwrap()[0];
-        assert_eq!(row.get("big"), Some(&single_key_object("$int", Value::String("9007199254740993".to_string()))));
-        assert_eq!(row.get("unsigned"), Some(&single_key_object("$uint", Value::String("9223372036854775808".to_string()))));
-        assert_eq!(row.get("decimal"), Some(&single_key_object("$decimal", Value::String("3.14159265358979323846".to_string()))));
+        assert_eq!(
+            row.get("big"),
+            Some(&single_key_object(
+                "$int",
+                Value::String("9007199254740993".to_string())
+            ))
+        );
+        assert_eq!(
+            row.get("unsigned"),
+            Some(&single_key_object(
+                "$uint",
+                Value::String("9223372036854775808".to_string())
+            ))
+        );
+        assert_eq!(
+            row.get("decimal"),
+            Some(&single_key_object(
+                "$decimal",
+                Value::String("3.14159265358979323846".to_string())
+            ))
+        );
     }
 
     #[test]
     fn query_with_params_arity_mismatch_rejected() {
         let rt = make_runtime();
         let _ = run_sql(&rt, "CREATE TABLE pa (id INTEGER)");
-        let resp = handle(&rt, &query_request_with_params(2, "SELECT * FROM pa WHERE id = $1", vec![json!(1), json!(2)]));
+        let resp = handle(
+            &rt,
+            &query_request_with_params(
+                2,
+                "SELECT * FROM pa WHERE id = $1",
+                vec![json!(1), json!(2)],
+            ),
+        );
         assert!(resp.contains("\"INVALID_PARAMS\""), "got: {resp}");
     }
 
@@ -1841,15 +2096,32 @@ mod tests {
     fn query_with_question_params_arity_mismatch_rejected() {
         let rt = make_runtime();
         let _ = run_sql(&rt, "CREATE TABLE qpa (id INTEGER)");
-        let resp = handle(&rt, &query_request_with_params(2, "SELECT * FROM qpa WHERE id = ?", vec![json!(1), json!(2)]));
-        assert!(resp.contains("\"INVALID_PARAMS\"") && resp.contains("SQL expects 1, got 2"), "got: {resp}");
+        let resp = handle(
+            &rt,
+            &query_request_with_params(
+                2,
+                "SELECT * FROM qpa WHERE id = ?",
+                vec![json!(1), json!(2)],
+            ),
+        );
+        assert!(
+            resp.contains("\"INVALID_PARAMS\"") && resp.contains("SQL expects 1, got 2"),
+            "got: {resp}"
+        );
     }
 
     #[test]
     fn query_with_params_gap_rejected() {
         let rt = make_runtime();
         let _ = run_sql(&rt, "CREATE TABLE pg (a INTEGER, b INTEGER)");
-        let resp = handle(&rt, &query_request_with_params(2, "SELECT * FROM pg WHERE a = $1 AND b = $3", vec![json!(1), json!(2), json!(3)]));
+        let resp = handle(
+            &rt,
+            &query_request_with_params(
+                2,
+                "SELECT * FROM pg WHERE a = $1 AND b = $3",
+                vec![json!(1), json!(2), json!(3)],
+            ),
+        );
         assert!(resp.contains("\"INVALID_PARAMS\""), "got: {resp}");
     }
 
@@ -1857,16 +2129,36 @@ mod tests {
     fn query_with_question_numbered_gap_rejected() {
         let rt = make_runtime();
         let _ = run_sql(&rt, "CREATE TABLE qpg (id INTEGER)");
-        let resp = handle(&rt, &query_request_with_params(2, "SELECT * FROM qpg WHERE id = ?2", vec![json!(1), json!(2)]));
-        assert!(resp.contains("\"INVALID_PARAMS\"") && resp.contains("parameter $`1` is missing"), "got: {resp}");
+        let resp = handle(
+            &rt,
+            &query_request_with_params(
+                2,
+                "SELECT * FROM qpg WHERE id = ?2",
+                vec![json!(1), json!(2)],
+            ),
+        );
+        assert!(
+            resp.contains("\"INVALID_PARAMS\"") && resp.contains("parameter $`1` is missing"),
+            "got: {resp}"
+        );
     }
 
     #[test]
     fn query_with_question_params_type_mismatch_names_slot() {
         let rt = make_runtime();
         let _ = run_sql(&rt, "CREATE TABLE qpt (id INTEGER)");
-        let resp = handle(&rt, &query_request_with_params(2, "INSERT INTO qpt (id) VALUES (?)", vec![json!("not-an-integer")]));
-        assert!(resp.contains("\"QUERY_ERROR\"") && resp.contains("id") && resp.contains("integer"), "got: {resp}");
+        let resp = handle(
+            &rt,
+            &query_request_with_params(
+                2,
+                "INSERT INTO qpt (id) VALUES (?)",
+                vec![json!("not-an-integer")],
+            ),
+        );
+        assert!(
+            resp.contains("\"QUERY_ERROR\"") && resp.contains("id") && resp.contains("integer"),
+            "got: {resp}"
+        );
     }
 
     #[test]
@@ -1878,9 +2170,15 @@ mod tests {
     #[test]
     fn ask_query_result_uses_canonical_envelope() {
         let mut result = UnifiedResult::with_columns(vec![
-            "answer".into(), "provider".into(), "model".into(), "prompt_tokens".into(),
-            "completion_tokens".into(), "sources_count".into(), "sources_flat".into(),
-            "citations".into(), "validation".into(),
+            "answer".into(),
+            "provider".into(),
+            "model".into(),
+            "prompt_tokens".into(),
+            "completion_tokens".into(),
+            "sources_count".into(),
+            "sources_flat".into(),
+            "citations".into(),
+            "validation".into(),
         ]);
         let mut record = UnifiedRecord::new();
         record.set("answer", SchemaValue::text("Deploy failed [^1]."));
@@ -1889,23 +2187,53 @@ mod tests {
         record.set("prompt_tokens", SchemaValue::Integer(11));
         record.set("completion_tokens", SchemaValue::Integer(7));
         record.set("sources_flat", SchemaValue::Json(br#"[{"urn":"urn:reddb:row:deployments:1","kind":"row","collection":"deployments","id":"1"}]"#.to_vec()));
-        record.set("citations", SchemaValue::Json(br#"[{"marker":1,"urn":"urn:reddb:row:deployments:1"}]"#.to_vec()));
-        record.set("validation", SchemaValue::Json(br#"{"ok":true,"warnings":[],"errors":[]}"#.to_vec()));
+        record.set(
+            "citations",
+            SchemaValue::Json(br#"[{"marker":1,"urn":"urn:reddb:row:deployments:1"}]"#.to_vec()),
+        );
+        record.set(
+            "validation",
+            SchemaValue::Json(br#"{"ok":true,"warnings":[],"errors":[]}"#.to_vec()),
+        );
         result.push(record);
-        let json = query_result_to_json(&fake_query_result("ASK 'why did deploy fail?'", "ask", "runtime-ai", result));
-        assert_eq!(json.get("answer").and_then(Value::as_str), Some("Deploy failed [^1]."));
+        let json = query_result_to_json(&fake_query_result(
+            "ASK 'why did deploy fail?'",
+            "ask",
+            "runtime-ai",
+            result,
+        ));
+        assert_eq!(
+            json.get("answer").and_then(Value::as_str),
+            Some("Deploy failed [^1].")
+        );
         assert_eq!(json.get("cache_hit").and_then(Value::as_bool), Some(false));
         assert_eq!(json.get("cost_usd").and_then(Value::as_f64), Some(0.0));
         assert_eq!(json.get("mode").and_then(Value::as_str), Some("strict"));
         assert_eq!(json.get("retry_count").and_then(Value::as_u64), Some(0));
-        assert!(json.get("rows").is_none(), "ASK envelope must not be row-wrapped: {json}");
         assert!(
-            json.get("sources_flat").and_then(Value::as_array)
-                .is_some_and(|s| s.len() == 1 && s[0].get("payload").and_then(Value::as_str).is_some()),
+            json.get("rows").is_none(),
+            "ASK envelope must not be row-wrapped: {json}"
+        );
+        assert!(
+            json.get("sources_flat")
+                .and_then(Value::as_array)
+                .is_some_and(
+                    |s| s.len() == 1 && s[0].get("payload").and_then(Value::as_str).is_some()
+                ),
             "sources_flat must be a parsed array: {json}"
         );
-        assert!(json.get("citations").and_then(Value::as_array).is_some_and(|c| c.len() == 1), "citations must be a parsed array: {json}");
-        assert_eq!(json.get("validation").and_then(|v| v.get("ok")).and_then(Value::as_bool), Some(true));
+        assert!(
+            json.get("citations")
+                .and_then(Value::as_array)
+                .is_some_and(|c| c.len() == 1),
+            "citations must be a parsed array: {json}"
+        );
+        assert_eq!(
+            json.get("validation")
+                .and_then(|v| v.get("ok"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1916,7 +2244,11 @@ mod tests {
     fn tx_begin_returns_tx_id_and_isolation() {
         with_session(&make_runtime(), |call, _| {
             let resp = call(&rpc(1, "tx.begin", Value::Null));
-            assert!(resp.contains("\"tx_id\":1") && resp.contains("\"isolation\":\"read_committed_deferred\"") && !resp.contains("\"error\""));
+            assert!(
+                resp.contains("\"tx_id\":1")
+                    && resp.contains("\"isolation\":\"read_committed_deferred\"")
+                    && !resp.contains("\"error\"")
+            );
         });
     }
 
@@ -1948,8 +2280,16 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE users (name TEXT)");
         with_session(&rt, |call, _| {
             let _ = call(&rpc(1, "tx.begin", Value::Null));
-            let resp = call(&rpc(2, "insert", json!({"collection": "users", "payload": json!({"name": "alice"})})));
-            assert!(resp.contains("\"pending\":true") && resp.contains("\"tx_id\":1") && resp.contains("\"affected\":0"));
+            let resp = call(&rpc(
+                2,
+                "insert",
+                json!({"collection": "users", "payload": json!({"name": "alice"})}),
+            ));
+            assert!(
+                resp.contains("\"pending\":true")
+                    && resp.contains("\"tx_id\":1")
+                    && resp.contains("\"affected\":0")
+            );
         });
     }
 
@@ -1959,7 +2299,11 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE u (name TEXT)");
         with_session(&rt, |call, _| {
             let _ = call(&rpc(1, "tx.begin", Value::Null));
-            let _ = call(&rpc(2, "insert", json!({"collection": "u", "payload": json!({"name": "ghost"})})));
+            let _ = call(&rpc(
+                2,
+                "insert",
+                json!({"collection": "u", "payload": json!({"name": "ghost"})}),
+            ));
             let rollback = call(&rpc(3, "tx.rollback", Value::Null));
             assert!(rollback.contains("\"ops_discarded\":1") && rollback.contains("\"tx_id\":1"));
         });
@@ -1972,8 +2316,16 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE u2 (name TEXT)");
         with_session(&rt, |call, _| {
             let _ = call(&rpc(1, "tx.begin", Value::Null));
-            let _ = call(&rpc(2, "insert", json!({"collection": "u2", "payload": json!({"name": "alice"})})));
-            let _ = call(&rpc(3, "insert", json!({"collection": "u2", "payload": json!({"name": "bob"})})));
+            let _ = call(&rpc(
+                2,
+                "insert",
+                json!({"collection": "u2", "payload": json!({"name": "alice"})}),
+            ));
+            let _ = call(&rpc(
+                3,
+                "insert",
+                json!({"collection": "u2", "payload": json!({"name": "bob"})}),
+            ));
             let commit = call(&rpc(4, "tx.commit", Value::Null));
             assert!(commit.contains("\"ops_replayed\":2") && !commit.contains("\"error\""));
         });
@@ -1987,8 +2339,14 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE u3 (name TEXT)");
         with_session(&rt, |call, _| {
             let _ = call(&rpc(1, "tx.begin", Value::Null));
-            let resp = call(r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"u3","payloads":[{"name":"a"},{"name":"b"},{"name":"c"}]}}"#);
-            assert!(resp.contains("\"buffered\":3") && resp.contains("\"pending\":true") && resp.contains("\"affected\":0"));
+            let resp = call(
+                r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"u3","payloads":[{"name":"a"},{"name":"b"},{"name":"c"}]}}"#,
+            );
+            assert!(
+                resp.contains("\"buffered\":3")
+                    && resp.contains("\"pending\":true")
+                    && resp.contains("\"affected\":0")
+            );
             assert!(call(&rpc(3, "tx.commit", Value::Null)).contains("\"ops_replayed\":3"));
         });
     }
@@ -2036,25 +2394,57 @@ mod tests {
     fn bulk_insert_graph_nodes_accepts_flat_rows_and_returns_ids() {
         let rt = make_runtime();
         create_graph_collection(&rt, "social");
-        let resp = handle(&rt, r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","name":"alice"},{"label":"User","name":"bob"}]}}"#);
+        let resp = handle(
+            &rt,
+            r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","name":"alice"},{"label":"User","name":"bob"}]}}"#,
+        );
         let result = &json::from_str::<Value>(&resp).expect("json response")["result"];
         assert_eq!(result.get("affected").and_then(Value::as_u64), Some(2));
-        assert_eq!(result.get("ids").and_then(Value::as_array).map(|ids| ids.len()), Some(2));
+        assert_eq!(
+            result
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|ids| ids.len()),
+            Some(2)
+        );
         let query = run_sql(&rt, "MATCH (n:User) RETURN n.name");
-        assert!(query.contains("\"alice\"") && query.contains("\"bob\""), "got: {query}");
+        assert!(
+            query.contains("\"alice\"") && query.contains("\"bob\""),
+            "got: {query}"
+        );
     }
 
     #[test]
     fn bulk_insert_graph_edges_accepts_flat_rows_and_returns_ids() {
         let rt = make_runtime();
         create_graph_collection(&rt, "network");
-        let nodes = handle(&rt, r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"network","payloads":[{"label":"Host","name":"app"},{"label":"Host","name":"db"}]}}"#);
-        let ids = json::from_str::<Value>(&nodes).expect("node response")["result"]["ids"].as_array().expect("node ids").to_vec();
-        let (from, to) = (ids[0].as_u64().expect("from id"), ids[1].as_u64().expect("to id"));
-        let resp = handle(&rt, &format!(r#"{{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{{"collection":"network","payloads":[{{"label":"connects","from":{from},"to":{to},"weight":0.5,"role":"primary"}}]}}}}"#));
+        let nodes = handle(
+            &rt,
+            r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"network","payloads":[{"label":"Host","name":"app"},{"label":"Host","name":"db"}]}}"#,
+        );
+        let ids = json::from_str::<Value>(&nodes).expect("node response")["result"]["ids"]
+            .as_array()
+            .expect("node ids")
+            .to_vec();
+        let (from, to) = (
+            ids[0].as_u64().expect("from id"),
+            ids[1].as_u64().expect("to id"),
+        );
+        let resp = handle(
+            &rt,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{{"collection":"network","payloads":[{{"label":"connects","from":{from},"to":{to},"weight":0.5,"role":"primary"}}]}}}}"#
+            ),
+        );
         let result = &json::from_str::<Value>(&resp).expect("edge response")["result"];
         assert_eq!(result.get("affected").and_then(Value::as_u64), Some(1));
-        assert_eq!(result.get("ids").and_then(Value::as_array).map(|ids| ids.len()), Some(1));
+        assert_eq!(
+            result
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|ids| ids.len()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -2064,7 +2454,10 @@ mod tests {
         let _ = run_sql(&rt, "INSERT INTO u4 (name) VALUES ('keep')");
         with_session(&rt, |call, _| {
             let _ = call(&rpc(1, "tx.begin", Value::Null));
-            assert!(call(&rpc(2, "delete", json!({"collection": "u4", "id": "1"}))).contains("\"pending\":true"));
+            assert!(
+                call(&rpc(2, "delete", json!({"collection": "u4", "id": "1"})))
+                    .contains("\"pending\":true")
+            );
             let _ = call(&rpc(3, "tx.rollback", Value::Null));
         });
         assert!(run_sql(&rt, "SELECT * FROM u4").contains("\"keep\""));
@@ -2076,7 +2469,11 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE u5 (name TEXT)");
         with_session(&rt, |call, _| {
             let _ = call(&rpc(1, "tx.begin", Value::Null));
-            let _ = call(&rpc(2, "insert", json!({"collection": "u5", "payload": json!({"name": "ghost"})})));
+            let _ = call(&rpc(
+                2,
+                "insert",
+                json!({"collection": "u5", "payload": json!({"name": "ghost"})}),
+            ));
             let close = call(&rpc(3, "close", Value::Null));
             assert!(close.contains("\"__close__\":true") && !close.contains("\"error\""));
         });
@@ -2105,7 +2502,12 @@ mod tests {
         seed_numbers_table(&rt, "nums1", 3);
         with_session(&rt, |call, _| {
             let resp = open_nums_cursor(call, "nums1");
-            assert!(resp.contains("\"cursor_id\":1") && resp.contains("\"total_rows\":3") && resp.contains("\"columns\"") && !resp.contains("\"error\""));
+            assert!(
+                resp.contains("\"cursor_id\":1")
+                    && resp.contains("\"total_rows\":3")
+                    && resp.contains("\"columns\"")
+                    && !resp.contains("\"error\"")
+            );
         });
     }
 
@@ -2116,8 +2518,15 @@ mod tests {
         with_session(&rt, |call, _| {
             let _ = open_nums_cursor(call, "nums2");
             for (id, done, rem) in [(2, "false", 3), (3, "false", 1), (4, "true", 0)] {
-                let resp = call(&rpc(id, "query.next", json!({"cursor_id": 1, "batch_size": 2})));
-                assert!(resp.contains(&format!("\"done\":{done}")) && resp.contains(&format!("\"remaining\":{rem}")));
+                let resp = call(&rpc(
+                    id,
+                    "query.next",
+                    json!({"cursor_id": 1, "batch_size": 2}),
+                ));
+                assert!(
+                    resp.contains(&format!("\"done\":{done}"))
+                        && resp.contains(&format!("\"remaining\":{rem}"))
+                );
             }
         });
     }
@@ -2128,8 +2537,17 @@ mod tests {
         seed_numbers_table(&rt, "nums3", 2);
         with_session(&rt, |call, _| {
             let _ = open_nums_cursor(call, "nums3");
-            let _ = call(&rpc(2, "query.next", json!({"cursor_id": 1, "batch_size": 100})));
-            assert!(call(&rpc(3, "query.next", json!({"cursor_id": 1, "batch_size": 100}))).contains("\"code\":\"CURSOR_NOT_FOUND\""));
+            let _ = call(&rpc(
+                2,
+                "query.next",
+                json!({"cursor_id": 1, "batch_size": 100}),
+            ));
+            assert!(call(&rpc(
+                3,
+                "query.next",
+                json!({"cursor_id": 1, "batch_size": 100})
+            ))
+            .contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
 
@@ -2139,15 +2557,23 @@ mod tests {
         seed_numbers_table(&rt, "nums4", 3);
         with_session(&rt, |call, _| {
             let _ = open_nums_cursor(call, "nums4");
-            assert!(call(&rpc(2, "query.close", json!({"cursor_id": 1}))).contains("\"closed\":true"));
-            assert!(call(&rpc(3, "query.next", json!({"cursor_id": 1, "batch_size": 10}))).contains("\"code\":\"CURSOR_NOT_FOUND\""));
+            assert!(
+                call(&rpc(2, "query.close", json!({"cursor_id": 1}))).contains("\"closed\":true")
+            );
+            assert!(call(&rpc(
+                3,
+                "query.next",
+                json!({"cursor_id": 1, "batch_size": 10})
+            ))
+            .contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
 
     #[test]
     fn cursor_close_unknown_errors() {
         with_session(&make_runtime(), |call, _| {
-            assert!(call(&rpc(1, "query.close", json!({"cursor_id": 9999}))).contains("\"code\":\"CURSOR_NOT_FOUND\""));
+            assert!(call(&rpc(1, "query.close", json!({"cursor_id": 9999})))
+                .contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
 
@@ -2176,7 +2602,12 @@ mod tests {
         with_session(&rt, |call, _| {
             let _ = open_nums_cursor(call, "nums6");
             assert!(call(&rpc(2, "close", Value::Null)).contains("\"__close__\":true"));
-            assert!(call(&rpc(3, "query.next", json!({"cursor_id": 1, "batch_size": 10}))).contains("\"code\":\"CURSOR_NOT_FOUND\""));
+            assert!(call(&rpc(
+                3,
+                "query.next",
+                json!({"cursor_id": 1, "batch_size": 10})
+            ))
+            .contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
 
@@ -2188,7 +2619,11 @@ mod tests {
             let _ = open_nums_cursor(call, "nums7");
             let _ = call(&rpc(2, "tx.begin", Value::Null));
             let _ = call(&rpc(3, "tx.commit", Value::Null));
-            let resp = call(&rpc(4, "query.next", json!({"cursor_id": 1, "batch_size": 10})));
+            let resp = call(&rpc(
+                4,
+                "query.next",
+                json!({"cursor_id": 1, "batch_size": 10}),
+            ));
             assert!(resp.contains("\"done\":true") && !resp.contains("\"error\""));
         });
     }
@@ -2199,7 +2634,11 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE u6 (name TEXT)");
         with_session(&rt, |call, _| {
             assert!(call(&rpc(1, "tx.begin", Value::Null)).contains("\"tx_id\":1"));
-            let _ = call(&rpc(2, "insert", json!({"collection": "u6", "payload": json!({"name": "x"})})));
+            let _ = call(&rpc(
+                2,
+                "insert",
+                json!({"collection": "u6", "payload": json!({"name": "x"})}),
+            ));
             let _ = call(&rpc(3, "tx.commit", Value::Null));
             assert!(call(&rpc(4, "tx.begin", Value::Null)).contains("\"tx_id\":2"));
             let _ = call(&rpc(5, "tx.rollback", Value::Null));
@@ -2212,11 +2651,24 @@ mod tests {
         let _ = run_sql(&rt, "CREATE TABLE ps_test (n INTEGER)");
         let _ = run_sql(&rt, "INSERT INTO ps_test (n) VALUES (42)");
         with_session(&rt, |call, _| {
-            let prep = call(&rpc(3, "prepare", json!({"sql": "SELECT n FROM ps_test WHERE n = 42"})));
+            let prep = call(&rpc(
+                3,
+                "prepare",
+                json!({"sql": "SELECT n FROM ps_test WHERE n = 42"}),
+            ));
             assert!(prep.contains("\"prepared_id\""), "prepare response: {prep}");
-            let id = json::from_str::<Value>(&prep).expect("json")["result"]["prepared_id"].as_f64().expect("prepared_id") as u64;
-            let exec = call(&rpc(4, "execute_prepared", json!({"prepared_id": id, "binds": json!([42])})));
-            assert!(exec.contains("\"rows\""), "execute_prepared response: {exec}");
+            let id = json::from_str::<Value>(&prep).expect("json")["result"]["prepared_id"]
+                .as_f64()
+                .expect("prepared_id") as u64;
+            let exec = call(&rpc(
+                4,
+                "execute_prepared",
+                json!({"prepared_id": id, "binds": json!([42])}),
+            ));
+            assert!(
+                exec.contains("\"rows\""),
+                "execute_prepared response: {exec}"
+            );
             assert!(exec.contains("42"), "expected row with n=42 in: {exec}");
         });
     }
@@ -2224,11 +2676,24 @@ mod tests {
     #[test]
     fn prepare_with_explicit_placeholder_keeps_sql_literals() {
         with_session(&make_runtime(), |call, _| {
-            let prep: Value = json::from_str(&call(&rpc(1, "prepare", json!({"sql": "SELECT $1 + 1 AS n"})))).unwrap();
+            let prep: Value = json::from_str(&call(&rpc(
+                1,
+                "prepare",
+                json!({"sql": "SELECT $1 + 1 AS n"}),
+            )))
+            .unwrap();
             assert_eq!(prep["result"]["parameter_count"].as_f64(), Some(1.0));
             let id = prep["result"]["prepared_id"].as_f64().unwrap() as u64;
-            let exec: Value = json::from_str(&call(&rpc(2, "execute_prepared", json!({"prepared_id": id, "binds": json!([41])})))).unwrap();
-            let row = exec["result"]["rows"].as_array().and_then(|rows| rows.first()).expect("prepared SELECT returned a row");
+            let exec: Value = json::from_str(&call(&rpc(
+                2,
+                "execute_prepared",
+                json!({"prepared_id": id, "binds": json!([41])}),
+            )))
+            .unwrap();
+            let row = exec["result"]["rows"]
+                .as_array()
+                .and_then(|rows| rows.first())
+                .expect("prepared SELECT returned a row");
             assert_eq!(row["n"].as_f64(), Some(42.0));
         });
     }

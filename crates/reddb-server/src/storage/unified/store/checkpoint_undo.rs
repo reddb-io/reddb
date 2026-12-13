@@ -189,13 +189,21 @@ mod tests {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("recovery child");
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("recovery child");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while child.try_wait().expect("child status").is_none() {
             if std::time::Instant::now() >= deadline {
                 child.kill().expect("stop stuck recovery");
                 let out = child.wait_with_output().unwrap();
-                panic!("recovery child exceeded 60s\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                panic!(
+                    "recovery child exceeded 60s\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -219,7 +227,13 @@ mod tests {
         assert_eq!(store.get_collection("rows").expect("rows").count(), 32);
         for id in 1..=32 {
             assert_eq!(
-                store.get("rows", EntityId::new(id)).expect("row").data.as_row().unwrap().columns,
+                store
+                    .get("rows", EntityId::new(id))
+                    .expect("row")
+                    .data
+                    .as_row()
+                    .unwrap()
+                    .columns,
                 row(id, 2).data.as_row().unwrap().columns
             );
         }
@@ -229,8 +243,12 @@ mod tests {
     fn overflow_checkpoint_undo_survives_interrupted_recovery_and_publication() {
         let config = || UnifiedStoreConfig::default().with_page_cache_slots(4);
         if let Some(path) = std::env::var_os(CHILD) {
-            if std::env::var_os("REDDB_TEST_PAGE_UNDO_IO").is_some() || std::env::var_os("REDDB_TEST_PAGE_REPLAY_IO").is_some() {
-                let err = UnifiedStore::open_with_config(path, config()).err().expect("undo recovery must propagate I/O failure");
+            if std::env::var_os("REDDB_TEST_PAGE_UNDO_IO").is_some()
+                || std::env::var_os("REDDB_TEST_PAGE_REPLAY_IO").is_some()
+            {
+                let err = UnifiedStore::open_with_config(path, config())
+                    .err()
+                    .expect("undo recovery must propagate I/O failure");
                 assert!(err.to_string().contains("injected pager"), "{err}");
                 std::process::exit(196);
             }
@@ -247,9 +265,19 @@ mod tests {
             for id in 1..=32 {
                 manager.update(row(id, 2)).unwrap();
                 let entity = manager.get(EntityId::new(id)).unwrap();
-                actions.push(StoreWalAction::upsert_entity("rows", &entity, None, store.format_version()));
+                actions.push(StoreWalAction::upsert_entity(
+                    "rows",
+                    &entity,
+                    None,
+                    store.format_version(),
+                ));
             }
-            let refs = store.commit.as_ref().unwrap().append_checkpoint_actions(&actions).unwrap();
+            let refs = store
+                .commit
+                .as_ref()
+                .unwrap()
+                .append_checkpoint_actions(&actions)
+                .unwrap();
             store.remember_checkpoint_rows(actions, refs);
             std::env::set_var(std::env::var("REDDB_PAGE_UNDO_FAULT").unwrap(), "1");
             store.persist().unwrap();
@@ -263,24 +291,57 @@ mod tests {
             let path = dir.path().join("undo.rdb");
             let wal_path = reddb_file::layout::unified_wal_path(&path);
             let res = run_child(&path, &[("REDDB_PAGE_UNDO_FAULT", fault)]);
-            assert_eq!(res.status.code(), Some(exit_code), "{}", String::from_utf8_lossy(&res.stderr));
-            let images = WalReader::open(&wal_path).unwrap().iter().filter(|i| matches!(i, Ok((_, WalRecord::FullPageImage { .. })))).count();
+            assert_eq!(
+                res.status.code(),
+                Some(exit_code),
+                "{}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let images = WalReader::open(&wal_path)
+                .unwrap()
+                .iter()
+                .filter(|i| matches!(i, Ok((_, WalRecord::FullPageImage { .. }))))
+                .count();
             assert!(images > 0, "fixture must overwrite published pages");
-            let (original_wal, original_pages) = (std::fs::read(&wal_path).unwrap(), std::fs::read(&path).unwrap());
+            let (original_wal, original_pages) = (
+                std::fs::read(&wal_path).unwrap(),
+                std::fs::read(&path).unwrap(),
+            );
 
             for _ in 0..2 {
-                let reader = UnifiedStore::open_read_only_with_config(&path, UnifiedStoreConfig::default().with_page_cache_slots(512)).unwrap();
+                let reader = UnifiedStore::open_read_only_with_config(
+                    &path,
+                    UnifiedStoreConfig::default().with_page_cache_slots(512),
+                )
+                .unwrap();
                 assert_gen2_rows(&reader);
                 drop(reader);
-                assert_eq!((std::fs::read(&path).unwrap(), std::fs::read(&wal_path).unwrap()), (original_pages.clone(), original_wal.clone()));
+                assert_eq!(
+                    (
+                        std::fs::read(&path).unwrap(),
+                        std::fs::read(&wal_path).unwrap()
+                    ),
+                    (original_pages.clone(), original_wal.clone())
+                );
             }
             let isolated = dir.path().join("isolated-recovery");
             crate::storage::compact::recover_paged_wal(&path, &isolated).unwrap();
-            assert_eq!((std::fs::read(&path).unwrap(), std::fs::read(&wal_path).unwrap()), (original_pages.clone(), original_wal.clone()));
-            assert_gen2_rows(&UnifiedStore::open_with_config(isolated.join("undo.rdb"), config()).unwrap());
+            assert_eq!(
+                (
+                    std::fs::read(&path).unwrap(),
+                    std::fs::read(&wal_path).unwrap()
+                ),
+                (original_pages.clone(), original_wal.clone())
+            );
+            assert_gen2_rows(
+                &UnifiedStore::open_with_config(isolated.join("undo.rdb"), config()).unwrap(),
+            );
 
             if exit_code == 193 {
-                let (baseline_wal, baseline_pages) = (std::fs::read(&wal_path).unwrap(), std::fs::read(&path).unwrap());
+                let (baseline_wal, baseline_pages) = (
+                    std::fs::read(&wal_path).unwrap(),
+                    std::fs::read(&path).unwrap(),
+                );
                 let (image_offset, original_image) = WalReader::open(&wal_path)
                     .unwrap()
                     .iter()
@@ -292,12 +353,20 @@ mod tests {
                     .unwrap();
                 for corruption in 0..6 {
                     let mut image = original_image.clone();
-                    if let WalRecord::FullPageImage { tx_id, page_id, ckpt_epoch, data } = &mut image {
+                    if let WalRecord::FullPageImage {
+                        tx_id,
+                        page_id,
+                        ckpt_epoch,
+                        data,
+                    } = &mut image
+                    {
                         match corruption {
                             0 => *tx_id = 9,
                             1 => *page_id = 1,
                             2 => *ckpt_epoch += 1,
-                            3 => { data.pop(); }
+                            3 => {
+                                data.pop();
+                            }
                             4 => data[64] ^= 1,
                             5 => {}
                             _ => unreachable!(),
@@ -308,16 +377,27 @@ mod tests {
                         invalid_wal.extend(image.encode());
                     } else {
                         let off = usize::try_from(image_offset).unwrap();
-                        invalid_wal.splice(off..off + original_image.encode().len(), image.encode());
+                        invalid_wal
+                            .splice(off..off + original_image.encode().len(), image.encode());
                     }
                     std::fs::write(&wal_path, &invalid_wal).unwrap();
-                    assert!(UnifiedStore::open_read_only_with_config(&path, config()).is_err(), "ro corruption {corruption}");
+                    assert!(
+                        UnifiedStore::open_read_only_with_config(&path, config()).is_err(),
+                        "ro corruption {corruption}"
+                    );
                     assert_eq!(std::fs::read(&wal_path).unwrap(), invalid_wal);
-                    assert!(UnifiedStore::open_with_config(&path, config()).is_err(), "corruption {corruption}");
+                    assert!(
+                        UnifiedStore::open_with_config(&path, config()).is_err(),
+                        "corruption {corruption}"
+                    );
                     assert_eq!(std::fs::read(&path).unwrap(), baseline_pages);
                 }
                 let frame = original_image.encode();
-                let sql_frame = WalRecord::TxCommitBatch { tx_id: 8, actions: vec![] }.encode();
+                let sql_frame = WalRecord::TxCommitBatch {
+                    tx_id: 8,
+                    actions: vec![],
+                }
+                .encode();
                 for tail in [&frame[..frame.len() / 2], &sql_frame[..17]] {
                     let tdir = tempfile::tempdir().unwrap();
                     let tpath = tdir.path().join("torn.rdb");
@@ -335,10 +415,18 @@ mod tests {
                 for io_fault in ["empty", "partial", "sync"] {
                     let wal = std::fs::read(&wal_path).unwrap();
                     let out = run_child(&path, &[("REDDB_TEST_PAGE_UNDO_IO", io_fault)]);
-                    assert_eq!(out.status.code(), Some(196), "{io_fault}: {}", String::from_utf8_lossy(&out.stderr));
+                    assert_eq!(
+                        out.status.code(),
+                        Some(196),
+                        "{io_fault}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
                     assert_eq!(std::fs::read(&wal_path).unwrap(), wal);
                 }
-                let (replay_pages, replay_wal) = (std::fs::read(&path).unwrap(), std::fs::read(&wal_path).unwrap());
+                let (replay_pages, replay_wal) = (
+                    std::fs::read(&path).unwrap(),
+                    std::fs::read(&wal_path).unwrap(),
+                );
                 for io_fault in ["empty", "partial", "sync"] {
                     let rdir = tempfile::tempdir().unwrap();
                     let rpath = rdir.path().join("replay.rdb");
@@ -348,7 +436,12 @@ mod tests {
                     std::fs::write(&rwal, &replay_wal).unwrap();
                     for _ in 0..2 {
                         let out = run_child(&rpath, &[("REDDB_TEST_PAGE_REPLAY_IO", io_fault)]);
-                        assert_eq!(out.status.code(), Some(196), "replay/{io_fault}: {}", String::from_utf8_lossy(&out.stderr));
+                        assert_eq!(
+                            out.status.code(),
+                            Some(196),
+                            "replay/{io_fault}: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        );
                         assert!(std::fs::read(&rwal).unwrap().starts_with(&replay_wal));
                     }
                     for _ in 0..2 {
@@ -358,8 +451,19 @@ mod tests {
                     }
                 }
                 for _ in 0..2 {
-                    let out = run_child(&path, &[("REDDB_PAGE_UNDO_FAULT", fault), ("REDDB_TEST_EXIT_DURING_PAGE_UNDO", "1")]);
-                    assert_eq!(out.status.code(), Some(194), "{}", String::from_utf8_lossy(&out.stderr));
+                    let out = run_child(
+                        &path,
+                        &[
+                            ("REDDB_PAGE_UNDO_FAULT", fault),
+                            ("REDDB_TEST_EXIT_DURING_PAGE_UNDO", "1"),
+                        ],
+                    );
+                    assert_eq!(
+                        out.status.code(),
+                        Some(194),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
                 }
             }
             for _ in 0..3 {

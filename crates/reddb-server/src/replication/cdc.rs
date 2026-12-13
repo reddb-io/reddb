@@ -84,11 +84,23 @@ impl KvWatchEvent {
     pub fn to_json_value(&self) -> JsonValue {
         JsonValue::Object(Map::from([
             ("key".to_string(), JsonValue::String(self.key.clone())),
-            ("op".to_string(), JsonValue::String(self.op.as_str().to_string())),
-            ("before".to_string(), self.before.clone().unwrap_or(JsonValue::Null)),
-            ("after".to_string(), self.after.clone().unwrap_or(JsonValue::Null)),
+            (
+                "op".to_string(),
+                JsonValue::String(self.op.as_str().to_string()),
+            ),
+            (
+                "before".to_string(),
+                self.before.clone().unwrap_or(JsonValue::Null),
+            ),
+            (
+                "after".to_string(),
+                self.after.clone().unwrap_or(JsonValue::Null),
+            ),
             ("lsn".to_string(), JsonValue::Number(self.lsn as f64)),
-            ("committed_at".to_string(), JsonValue::Number(self.committed_at as f64)),
+            (
+                "committed_at".to_string(),
+                JsonValue::Number(self.committed_at as f64),
+            ),
             (
                 "dropped_event_count".to_string(),
                 JsonValue::Number(self.dropped_event_count as f64),
@@ -492,7 +504,10 @@ impl CdcBuffer {
         }
         let state = self.state.lock();
         if state.events.is_empty()
-            || state.events.back().is_some_and(|last| last.lsn <= since_lsn)
+            || state
+                .events
+                .back()
+                .is_some_and(|last| last.lsn <= since_lsn)
         {
             return Vec::new();
         }
@@ -566,14 +581,22 @@ mod tests {
     fn test_emit_poll_damage_cursor_eviction_and_stats() {
         // Basic emit + poll + default changed_columns = None.
         let buf = CdcBuffer::new(100);
-        for op in [ChangeOperation::Insert, ChangeOperation::Update, ChangeOperation::Delete] {
+        for op in [
+            ChangeOperation::Insert,
+            ChangeOperation::Update,
+            ChangeOperation::Delete,
+        ] {
             buf.emit(op, "users", 1, "table");
         }
         let events = buf.poll(0, 10);
         assert_eq!(events.len(), 3);
         assert_eq!(
             events.iter().map(|e| e.operation).collect::<Vec<_>>(),
-            vec![ChangeOperation::Insert, ChangeOperation::Update, ChangeOperation::Delete]
+            vec![
+                ChangeOperation::Insert,
+                ChangeOperation::Update,
+                ChangeOperation::Delete
+            ]
         );
         assert!(events[0].changed_columns.is_none() && events[1].changed_columns.is_none());
 
@@ -601,13 +624,27 @@ mod tests {
             buf.emit(ChangeOperation::Insert, c, id, "table");
         }
         let polled = buf.poll(1, 10);
-        assert_eq!(polled.iter().map(|e| e.collection.as_str()).collect::<Vec<_>>(), vec!["b", "c"]);
+        assert_eq!(
+            polled
+                .iter()
+                .map(|e| e.collection.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c"]
+        );
 
         let buf = CdcBuffer::new(100);
         buf.emit(ChangeOperation::Insert, "x", 1, "table");
         buf.emit(ChangeOperation::Insert, "y", 2, "table");
         let stats = buf.stats();
-        assert_eq!((stats.buffered_events, stats.current_lsn, stats.oldest_lsn, stats.newest_lsn), (2, 2, Some(1), Some(2)));
+        assert_eq!(
+            (
+                stats.buffered_events,
+                stats.current_lsn,
+                stats.oldest_lsn,
+                stats.newest_lsn
+            ),
+            (2, 2, Some(1), Some(2))
+        );
 
         // Circular eviction.
         let buf = CdcBuffer::new(3);
@@ -626,14 +663,28 @@ mod tests {
         buf.emit_batch_same_collection(ChangeOperation::Insert, "users", "table", [11, 12, 13]);
         let events = buf.poll(0, 10);
         assert_eq!(events.len(), 4);
-        assert_eq!(events[1..].iter().map(|e| e.lsn).collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!(
+            events[1..].iter().map(|e| e.lsn).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
         assert_eq!((events[3].entity_id, buf.current_lsn()), (13, 4));
 
         let small = CdcBuffer::new(3);
-        small.emit_batch_same_collection(ChangeOperation::Insert, "users", "table", [1, 2, 3, 4, 5]);
+        small.emit_batch_same_collection(
+            ChangeOperation::Insert,
+            "users",
+            "table",
+            [1, 2, 3, 4, 5],
+        );
         let events = small.poll(0, 10);
-        assert_eq!(events.iter().map(|e| e.entity_id).collect::<Vec<_>>(), vec![3, 4, 5]);
-        assert_eq!((events[0].lsn, events[2].lsn, small.current_lsn()), (3, 5, 5));
+        assert_eq!(
+            events.iter().map(|e| e.entity_id).collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            (events[0].lsn, events[2].lsn, small.current_lsn()),
+            (3, 5, 5)
+        );
     }
 
     #[test]
@@ -656,8 +707,20 @@ mod tests {
         };
         let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
         assert_eq!(
-            (decoded.term, decoded.lsn, decoded.collection, decoded.entity_id, decoded.entity_bytes),
-            (record.term, record.lsn, record.collection, record.entity_id, record.entity_bytes)
+            (
+                decoded.term,
+                decoded.lsn,
+                decoded.collection,
+                decoded.entity_id,
+                decoded.entity_bytes
+            ),
+            (
+                record.term,
+                record.lsn,
+                record.collection,
+                record.entity_id,
+                record.entity_bytes
+            )
         );
 
         let records = vec![vec![0x10, 0x20, 0x30], vec![0xAA, 0xBB], Vec::new()];
@@ -672,7 +735,10 @@ mod tests {
 
         let legacy = br#"{"lsn":9,"timestamp":1,"operation":"delete","collection":"users","rid":5,"kind":"row"}"#;
         let decoded = ChangeRecord::decode(legacy).expect("decode legacy record");
-        assert_eq!((decoded.term, decoded.lsn), (crate::replication::DEFAULT_REPLICATION_TERM, 9));
+        assert_eq!(
+            (decoded.term, decoded.lsn),
+            (crate::replication::DEFAULT_REPLICATION_TERM, 9)
+        );
     }
 
     #[test]
@@ -685,13 +751,19 @@ mod tests {
         assert_eq!(buf.current_lsn(), 25_000);
         assert!(buf.poll(25_000, 100).is_empty());
         assert_eq!(
-            buf.poll(24_995, 100).iter().map(|e| e.lsn).collect::<Vec<_>>(),
+            buf.poll(24_995, 100)
+                .iter()
+                .map(|e| e.lsn)
+                .collect::<Vec<_>>(),
             vec![24_996, 24_997, 24_998, 24_999, 25_000]
         );
         let oldest = buf.oldest_lsn().expect("oldest");
         assert_eq!(oldest, 25_000 - 4096 + 1);
         let head = buf.poll(oldest - 1, 10);
-        assert_eq!((head.len(), head[0].lsn, head[9].lsn), (10, oldest, oldest + 9));
+        assert_eq!(
+            (head.len(), head[0].lsn, head[9].lsn),
+            (10, oldest, oldest + 9)
+        );
 
         let conc = Arc::new(CdcBuffer::new(10_000));
         let handles: Vec<_> = (0..8u64)

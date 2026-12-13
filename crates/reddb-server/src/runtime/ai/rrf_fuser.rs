@@ -136,85 +136,176 @@ mod tests {
     use super::*;
 
     fn b<Id: Clone>(items: &[(Id, f64)], min_score: Option<f64>) -> Bucket<Id> {
-        Bucket { candidates: items.iter().cloned().map(|(id, score)| Candidate { id, score }).collect(), min_score }
+        Bucket {
+            candidates: items
+                .iter()
+                .cloned()
+                .map(|(id, score)| Candidate { id, score })
+                .collect(),
+            min_score,
+        }
     }
-    fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-12 }
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
 
     #[test]
     fn rrf_single_list_matches_reference() {
         let out = fuse(&[b(&[("a", 1.0), ("b", 0.5), ("c", 0.1)], None)], 60, 10);
-        assert_eq!(out.iter().map(|f| f.id).collect::<Vec<_>>(), vec!["a", "b", "c"]);
-        for (i, d) in [61.0, 62.0, 63.0].into_iter().enumerate() { assert!(near(out[i].rrf_score, 1.0 / d)); }
+        assert_eq!(
+            out.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        for (i, d) in [61.0, 62.0, 63.0].into_iter().enumerate() {
+            assert!(near(out[i].rrf_score, 1.0 / d));
+        }
     }
 
     #[test]
     fn rrf_two_lists_sums_contributions() {
-        let out = fuse(&[b(&[("a", 1.0), ("b", 0.9), ("c", 0.8)], None), b(&[("a", 0.95), ("b", 0.85), ("d", 0.7)], None)], 60, 10);
-        let by_id: std::collections::HashMap<_, _> = out.iter().map(|f| (f.id, f.rrf_score)).collect();
-        for (k, exp) in [("a", 2.0 / 61.0), ("b", 2.0 / 62.0), ("c", 1.0 / 63.0), ("d", 1.0 / 63.0)] { assert!(near(by_id[k], exp)); }
-        assert_eq!(out.iter().map(|f| f.id).collect::<Vec<_>>(), vec!["a", "b", "c", "d"]);
+        let out = fuse(
+            &[
+                b(&[("a", 1.0), ("b", 0.9), ("c", 0.8)], None),
+                b(&[("a", 0.95), ("b", 0.85), ("d", 0.7)], None),
+            ],
+            60,
+            10,
+        );
+        let by_id: std::collections::HashMap<_, _> =
+            out.iter().map(|f| (f.id, f.rrf_score)).collect();
+        for (k, exp) in [
+            ("a", 2.0 / 61.0),
+            ("b", 2.0 / 62.0),
+            ("c", 1.0 / 63.0),
+            ("d", 1.0 / 63.0),
+        ] {
+            assert!(near(by_id[k], exp));
+        }
+        assert_eq!(
+            out.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec!["a", "b", "c", "d"]
+        );
     }
 
     #[test]
-    fn rrf_k_default_is_60() { assert_eq!(RRF_K_DEFAULT, 60); }
+    fn rrf_k_default_is_60() {
+        assert_eq!(RRF_K_DEFAULT, 60);
+    }
 
     #[test]
     fn alternate_k_changes_scores() {
-        assert!(near(fuse(&[b(&[("a", 1.0)], None)], 1, 10)[0].rrf_score, 0.5));
+        assert!(near(
+            fuse(&[b(&[("a", 1.0)], None)], 1, 10)[0].rrf_score,
+            0.5
+        ));
     }
 
     #[test]
     fn total_k_caps_output() {
-        let out = fuse(&[b(&[("a", 1.0), ("b", 0.9), ("c", 0.8), ("d", 0.7)], None)], 60, 2);
+        let out = fuse(
+            &[b(&[("a", 1.0), ("b", 0.9), ("c", 0.8), ("d", 0.7)], None)],
+            60,
+            2,
+        );
         assert_eq!(out.iter().map(|f| f.id).collect::<Vec<_>>(), vec!["a", "b"]);
     }
 
     #[test]
-    fn total_k_zero_returns_empty() { assert!(fuse(&[b(&[("a", 1.0)], None)], 60, 0).is_empty()); }
+    fn total_k_zero_returns_empty() {
+        assert!(fuse(&[b(&[("a", 1.0)], None)], 60, 0).is_empty());
+    }
 
     #[test]
-    fn total_k_larger_than_candidates_returns_all() { assert_eq!(fuse(&[b(&[("a", 1.0), ("b", 0.5)], None)], 60, 100).len(), 2); }
+    fn total_k_larger_than_candidates_returns_all() {
+        assert_eq!(
+            fuse(&[b(&[("a", 1.0), ("b", 0.5)], None)], 60, 100).len(),
+            2
+        );
+    }
 
     #[test]
     fn min_score_drops_items_before_ranking() {
-        let out = fuse(&[b(&[("a", 0.9), ("b", 0.4), ("c", 0.6)], Some(0.5))], 60, 10);
+        let out = fuse(
+            &[b(&[("a", 0.9), ("b", 0.4), ("c", 0.6)], Some(0.5))],
+            60,
+            10,
+        );
         assert_eq!(out.iter().map(|f| f.id).collect::<Vec<_>>(), vec!["a", "c"]);
         assert!(near(out[0].rrf_score, 1.0 / 61.0) && near(out[1].rrf_score, 1.0 / 62.0));
     }
 
     #[test]
     fn min_score_independent_per_bucket() {
-        let out = fuse(&[b(&[("x", 0.5), ("y", 0.3)], Some(0.4)), b(&[("x", 0.85), ("y", 0.6)], Some(0.7))], 60, 10);
+        let out = fuse(
+            &[
+                b(&[("x", 0.5), ("y", 0.3)], Some(0.4)),
+                b(&[("x", 0.85), ("y", 0.6)], Some(0.7)),
+            ],
+            60,
+            10,
+        );
         assert_eq!((out.len(), out[0].id), (1, "x"));
         assert!(near(out[0].rrf_score, 2.0 / 61.0));
     }
 
     #[test]
-    fn min_score_none_keeps_everything() { assert_eq!(fuse(&[b(&[("a", -10.0), ("b", 0.0)], None)], 60, 10).len(), 2); }
+    fn min_score_none_keeps_everything() {
+        assert_eq!(
+            fuse(&[b(&[("a", -10.0), ("b", 0.0)], None)], 60, 10).len(),
+            2
+        );
+    }
 
     #[test]
     fn tie_break_is_id_ascending() {
-        let out = fuse(&[b(&[("zebra", 1.0)], None), b(&[("apple", 1.0)], None), b(&[("mango", 1.0)], None)], 60, 10);
-        assert_eq!(out.iter().map(|f| f.id).collect::<Vec<_>>(), vec!["apple", "mango", "zebra"]);
+        let out = fuse(
+            &[
+                b(&[("zebra", 1.0)], None),
+                b(&[("apple", 1.0)], None),
+                b(&[("mango", 1.0)], None),
+            ],
+            60,
+            10,
+        );
+        assert_eq!(
+            out.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec!["apple", "mango", "zebra"]
+        );
     }
 
     #[test]
     fn fuse_is_deterministic_across_calls() {
-        let (b1, b2) = (b(&[("a", 1.0), ("b", 0.5)], None), b(&[("b", 0.9), ("c", 0.4)], None));
-        assert_eq!(fuse(&[b1.clone(), b2.clone()], 60, 10), fuse(&[b1, b2], 60, 10));
+        let (b1, b2) = (
+            b(&[("a", 1.0), ("b", 0.5)], None),
+            b(&[("b", 0.9), ("c", 0.4)], None),
+        );
+        assert_eq!(
+            fuse(&[b1.clone(), b2.clone()], 60, 10),
+            fuse(&[b1, b2], 60, 10)
+        );
     }
 
     #[test]
     fn fuse_is_order_independent_across_buckets() {
-        let (b1, b2) = (b(&[("a", 1.0), ("b", 0.5)], None), b(&[("b", 0.9), ("c", 0.4)], None));
-        assert_eq!(fuse(&[b1.clone(), b2.clone()], 60, 10), fuse(&[b2, b1], 60, 10));
+        let (b1, b2) = (
+            b(&[("a", 1.0), ("b", 0.5)], None),
+            b(&[("b", 0.9), ("c", 0.4)], None),
+        );
+        assert_eq!(
+            fuse(&[b1.clone(), b2.clone()], 60, 10),
+            fuse(&[b2, b1], 60, 10)
+        );
     }
 
     #[test]
-    fn empty_buckets_returns_empty() { assert!(fuse::<&'static str>(&[], 60, 10).is_empty()); }
+    fn empty_buckets_returns_empty() {
+        assert!(fuse::<&'static str>(&[], 60, 10).is_empty());
+    }
 
     #[test]
-    fn all_empty_buckets_returns_empty() { assert!(fuse::<&'static str>(&[b(&[], None), b(&[], None)], 60, 10).is_empty()); }
+    fn all_empty_buckets_returns_empty() {
+        assert!(fuse::<&'static str>(&[b(&[], None), b(&[], None)], 60, 10).is_empty());
+    }
 
     #[test]
     fn duplicate_id_within_one_bucket_keeps_both_ranks() {
@@ -225,6 +316,17 @@ mod tests {
 
     #[test]
     fn integer_ids_supported() {
-        assert_eq!(fuse(&[b(&[(1u64, 1.0), (2, 0.5)], None), b(&[(2u64, 0.9), (3, 0.4)], None)], 60, 10)[0].id, 2);
+        assert_eq!(
+            fuse(
+                &[
+                    b(&[(1u64, 1.0), (2, 0.5)], None),
+                    b(&[(2u64, 0.9), (3, 0.4)], None)
+                ],
+                60,
+                10
+            )[0]
+            .id,
+            2
+        );
     }
 }

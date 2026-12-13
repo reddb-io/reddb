@@ -45,7 +45,9 @@ pub enum ParametricError {
     DecimalPrecisionOverflow { precision: u8, actual_digits: usize },
     /// Decimal scale doesn't match the declared scale (rounded
     /// would lose information).
-    #[error("decimal with {actual_fraction_digits} fractional digits exceeds DECIMAL scale {scale}")]
+    #[error(
+        "decimal with {actual_fraction_digits} fractional digits exceeds DECIMAL scale {scale}"
+    )]
     DecimalScaleOverflow {
         scale: u8,
         actual_fraction_digits: usize,

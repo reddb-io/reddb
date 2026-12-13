@@ -139,9 +139,9 @@ pub(crate) fn parse_create_vector_input(
     collection: String,
     payload: &JsonValue,
 ) -> RedDBResult<CreateVectorInput> {
-    let dense_value = payload.get("dense").ok_or_else(|| {
-        RedDBError::Query("vector create payload requires 'dense'".to_string())
-    })?;
+    let dense_value = payload
+        .get("dense")
+        .ok_or_else(|| RedDBError::Query("vector create payload requires 'dense'".to_string()))?;
     let dense = parse_f32_array_json_value(dense_value, "dense", false)?;
     let metadata = parse_metadata_entries(payload)?;
     let mut link_row = None;
@@ -179,7 +179,10 @@ fn required_payload_label(payload: &JsonValue) -> RedDBResult<&str> {
         })
 }
 
-fn require_object<'a>(value: &'a JsonValue, message: &str) -> RedDBResult<&'a Map<String, JsonValue>> {
+fn require_object<'a>(
+    value: &'a JsonValue,
+    message: &str,
+) -> RedDBResult<&'a Map<String, JsonValue>> {
     value
         .as_object()
         .ok_or_else(|| RedDBError::Query(message.to_string()))
@@ -304,13 +307,21 @@ mod tests {
     use super::*;
 
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
-        JsonValue::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
     }
 
     #[test]
     fn parse_create_row_input_promotes_top_level_ttl_to_metadata() {
         let payload = object(vec![
-            ("fields", object(vec![("name", JsonValue::String("alice".to_string()))])),
+            (
+                "fields",
+                object(vec![("name", JsonValue::String("alice".to_string()))]),
+            ),
             ("ttl", JsonValue::String("1.5s".to_string())),
         ]);
 

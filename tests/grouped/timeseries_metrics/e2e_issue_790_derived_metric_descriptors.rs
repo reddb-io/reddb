@@ -20,8 +20,8 @@
 
 use crate::support::{exec, in_memory_runtime as runtime, text_ref as text};
 
-use reddb_types::Value;
 use crate::support::{checkpoint_and_reopen, PersistentDbPath};
+use reddb_types::Value;
 
 fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
     match row.get(field) {

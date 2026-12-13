@@ -13,18 +13,37 @@ fn is_child() -> bool {
     std::env::var(CHILD_ENV).ok().as_deref() == Some("1")
 }
 
-fn setup_and_crash(point: &str) -> (tempfile::TempDir, ServerlessFilePlan, reddb_file::ServerlessGenerationPointer) {
-    let root = tempfile::Builder::new().prefix(&format!("reddb-test-serverless-current-crash-{point}-")).tempdir().expect("temp dir");
+fn setup_and_crash(
+    point: &str,
+) -> (
+    tempfile::TempDir,
+    ServerlessFilePlan,
+    reddb_file::ServerlessGenerationPointer,
+) {
+    let root = tempfile::Builder::new()
+        .prefix(&format!("reddb-test-serverless-current-crash-{point}-"))
+        .tempdir()
+        .expect("temp dir");
     let first = ServerlessFilePlan::new(root.path(), "db", 1);
-    let first_pointer = first.publish_core_generation(&extent_index(1, b"first"), b"first", b"secondary").expect("publish first generation");
+    let first_pointer = first
+        .publish_core_generation(&extent_index(1, b"first"), b"first", b"secondary")
+        .expect("publish first generation");
     let child = Command::new(std::env::current_exe().expect("current test exe"))
-        .args(["--exact", "serverless_current_pointer_crash_child", "--nocapture"])
+        .args([
+            "--exact",
+            "serverless_current_pointer_crash_child",
+            "--nocapture",
+        ])
         .env(CHILD_ENV, "1")
         .env(ROOT_ENV, root.path())
         .env(CRASH_ENV, point)
         .status()
         .expect("run crash child");
-    assert_eq!(child.code(), Some(173), "child should crash at {point}, status={child:?}");
+    assert_eq!(
+        child.code(),
+        Some(173),
+        "child should crash at {point}, status={child:?}"
+    );
     (root, first, first_pointer)
 }
 
@@ -40,14 +59,23 @@ fn current_pointer_publish_survives_crash_points() {
         "current_pointer_after_dir_sync",
     ] {
         let (root, first, first_pointer) = setup_and_crash(point);
-        let current = first.read_current_pointer().expect("current pointer decodes");
-        assert!(current.generation == 1 || current.generation == 2, "current pointer must be old or new, got generation {} after {point}", current.generation);
+        let current = first
+            .read_current_pointer()
+            .expect("current pointer decodes");
+        assert!(
+            current.generation == 1 || current.generation == 2,
+            "current pointer must be old or new, got generation {} after {point}",
+            current.generation
+        );
         if current.generation == 1 {
             assert_eq!(current, first_pointer);
         } else {
             let second = ServerlessFilePlan::new(root.path(), "db", 2);
-            let manifest = ServerlessManifest::read_from_path(second.manifest_path()).expect("read manifest");
-            second.validate_complete_generation(&manifest).expect("new generation is complete when pointer advanced");
+            let manifest =
+                ServerlessManifest::read_from_path(second.manifest_path()).expect("read manifest");
+            second
+                .validate_complete_generation(&manifest)
+                .expect("new generation is complete when pointer advanced");
         }
     }
 }
@@ -64,8 +92,13 @@ fn generation_pack_publish_does_not_advance_current_on_crash() {
         "serverless_pack_after_dir_sync",
     ] {
         let (_root, first, first_pointer) = setup_and_crash(point);
-        let current = first.read_current_pointer_verified().expect("current pointer remains verified");
-        assert_eq!(current, first_pointer, "pack crash at {point} must not advance CURRENT");
+        let current = first
+            .read_current_pointer_verified()
+            .expect("current pointer remains verified");
+        assert_eq!(
+            current, first_pointer,
+            "pack crash at {point} must not advance CURRENT"
+        );
     }
 }
 
@@ -82,6 +115,17 @@ fn serverless_current_pointer_crash_child() -> ExitCode {
 
 fn extent_index(generation: u64, payload: &[u8]) -> ServerlessExtentIndex {
     let mut index = ServerlessExtentIndex::new(generation);
-    index.push(ServerlessExtentRef::new("events", b"a".to_vec(), b"z".to_vec(), Path::new("collection-data.redpack"), 0, payload, true).expect("extent"));
+    index.push(
+        ServerlessExtentRef::new(
+            "events",
+            b"a".to_vec(),
+            b"z".to_vec(),
+            Path::new("collection-data.redpack"),
+            0,
+            payload,
+            true,
+        )
+        .expect("extent"),
+    );
     index
 }

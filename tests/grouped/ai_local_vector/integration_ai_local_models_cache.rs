@@ -4,15 +4,14 @@
 //! #678 registry. Artifact acquisition is fixture-based — these
 //! tests never reach out to HuggingFace.
 
-use crate::support::spawn_http_server_for as spawn_http_server;
 use crate::support;
+use crate::support::spawn_http_server_for as spawn_http_server;
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
-
 
 fn spawn_persistent_http_server(tag: &str) -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime(tag);

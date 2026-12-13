@@ -167,11 +167,14 @@ mod tests {
             assert!(err.involved.iter().any(|x| x == n));
         }
 
-        let self_err =
-            topological_sort(&names(&["a"]), &edges(&[("a", "a")])).unwrap_err();
+        let self_err = topological_sort(&names(&["a"]), &edges(&[("a", "a")])).unwrap_err();
         assert!(self_err.involved.iter().any(|x| x == "a"));
 
-        assert!(would_create_cycle(&edges(&[("a", "b"), ("b", "c")]), "c", "a"));
+        assert!(would_create_cycle(
+            &edges(&[("a", "b"), ("b", "c")]),
+            "c",
+            "a"
+        ));
         assert!(!would_create_cycle(&edges(&[("b", "a")]), "c", "b"));
     }
 }

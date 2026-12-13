@@ -476,7 +476,12 @@ mod tests {
             );
             let pager = Arc::new(Pager::open_default(&db_path).unwrap());
             let tm = Arc::new(TransactionManager::new(Arc::clone(&pager), &wal_path).unwrap());
-            Self { _dir: dir, wal_path, pager, tm }
+            Self {
+                _dir: dir,
+                wal_path,
+                pager,
+                tm,
+            }
         }
         fn alloc_page(&self, byte100: Option<u8>) -> u32 {
             let mut page = self.pager.allocate_page(PageType::BTreeLeaf).unwrap();
@@ -502,20 +507,27 @@ mod tests {
 
         let mut tx = f.tm.begin().unwrap();
         assert!(tx.is_active());
-        tx.write_page(p1, TxFixture::make_page(p1, 100, 0xAB)).unwrap();
+        tx.write_page(p1, TxFixture::make_page(p1, 100, 0xAB))
+            .unwrap();
         assert_eq!(tx.read_page(p1).unwrap().as_bytes()[100], 0xAB);
-        assert_eq!(f.pager.read_page(p1).unwrap().as_bytes()[100], 0x11, "uncommitted write must stay isolated");
+        assert_eq!(
+            f.pager.read_page(p1).unwrap().as_bytes()[100],
+            0x11,
+            "uncommitted write must stay isolated"
+        );
         tx.rollback().unwrap();
         assert_eq!(f.pager.read_page(p1).unwrap().as_bytes()[100], 0x11);
 
         let mut tx1 = f.tm.begin().unwrap();
-        tx1.write_page(p1, TxFixture::make_page(p1, 100, 0xCD)).unwrap();
+        tx1.write_page(p1, TxFixture::make_page(p1, 100, 0xCD))
+            .unwrap();
         assert_eq!(tx1.read_page(p1).unwrap().as_bytes()[100], 0xCD);
         tx1.commit().unwrap();
         assert_eq!(f.pager.read_page(p1).unwrap().as_bytes()[100], 0xCD);
 
         let mut tx2 = f.tm.begin().unwrap();
-        tx2.write_page(p2, TxFixture::make_page(p2, 100, 0x22)).unwrap();
+        tx2.write_page(p2, TxFixture::make_page(p2, 100, 0x22))
+            .unwrap();
         tx2.commit().unwrap();
         assert_eq!(f.pager.read_page(p1).unwrap().as_bytes()[100], 0xCD);
         assert_eq!(f.pager.read_page(p2).unwrap().as_bytes()[100], 0x22);
@@ -532,7 +544,10 @@ mod tests {
         let tx2_id = tx2.id();
         assert_eq!(f.tm.active_transactions().len(), 2);
         tx1.commit().unwrap();
-        assert!(!f.tm.active_transactions().contains(&tx1_id) && f.tm.active_transactions().contains(&tx2_id));
+        assert!(
+            !f.tm.active_transactions().contains(&tx1_id)
+                && f.tm.active_transactions().contains(&tx2_id)
+        );
         tx2.rollback().unwrap();
         assert!(!f.tm.has_active_transactions());
 
@@ -542,15 +557,26 @@ mod tests {
             panic!("would-poison std::sync::Mutex");
         })
         .join();
-        f.tm.begin().expect("parking_lot must not poison on panic").commit().unwrap();
+        f.tm.begin()
+            .expect("parking_lot must not poison on panic")
+            .commit()
+            .unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let pager = Arc::new(Pager::open_default(&dir.path().join("snap.db")).unwrap());
-        let wal_path = reddb_file::layout::wal_component_temp_path(dir.path(), "transaction", "snapshot-xid", std::process::id());
+        let wal_path = reddb_file::layout::wal_component_temp_path(
+            dir.path(),
+            "transaction",
+            "snapshot-xid",
+            std::process::id(),
+        );
         let sm = Arc::new(crate::storage::transaction::snapshot::SnapshotManager::new());
         let row_xid = sm.begin();
         sm.commit(row_xid);
-        let tm = Arc::new(TransactionManager::new_with_snapshot_manager(pager, &wal_path, Arc::clone(&sm)).unwrap());
+        let tm = Arc::new(
+            TransactionManager::new_with_snapshot_manager(pager, &wal_path, Arc::clone(&sm))
+                .unwrap(),
+        );
         let tx = tm.begin().unwrap();
         assert_eq!(tx.id(), row_xid + 1);
         tx.commit().unwrap();
@@ -571,11 +597,20 @@ mod tests {
             tx.commit().unwrap();
             assert!(!f.tm.active_transactions().contains(&id));
         }
-        assert_eq!(f.tm.wal_writer().unwrap().durable_lsn(), durable_before, "RO commit must not advance durable_lsn");
-        assert_eq!(std::fs::metadata(&f.wal_path).unwrap().len(), size_before, "RO commits must not grow WAL");
+        assert_eq!(
+            f.tm.wal_writer().unwrap().durable_lsn(),
+            durable_before,
+            "RO commit must not advance durable_lsn"
+        );
+        assert_eq!(
+            std::fs::metadata(&f.wal_path).unwrap().len(),
+            size_before,
+            "RO commits must not grow WAL"
+        );
 
         let mut rw = f.tm.begin().unwrap();
-        rw.write_page(page_id, TxFixture::make_page(page_id, 42, 0x77)).unwrap();
+        rw.write_page(page_id, TxFixture::make_page(page_id, 42, 0x77))
+            .unwrap();
         rw.commit().unwrap();
         assert!(std::fs::metadata(&f.wal_path).unwrap().len() > 8);
         assert_eq!(f.pager.read_page(page_id).unwrap().as_bytes()[42], 0x77);

@@ -29,8 +29,8 @@
 //! reconnects) and assert the replica's live row set matches the
 //! primary's and stays flat across repeated re-pulls.
 
-use crate::support::exec_ok as exec;
 use crate::support;
+use crate::support::exec_ok as exec;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

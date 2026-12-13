@@ -141,7 +141,8 @@ impl RedDBRuntime {
         let publication = store.vault_publication_lock.lock();
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .flush_local_only()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let deferred = store.checkpoint_deferred_rows();
@@ -822,14 +823,16 @@ impl RedDBRuntime {
         runtime.rehydrate_vcs_snapshot_pins()?;
         assert!(runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .runtime
             .set(super::WeakRuntime(Arc::downgrade(&runtime.inner)))
             .is_ok());
         assert!(
             runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .snapshot_manager
                 .set(runtime.snapshot_manager())
@@ -1361,7 +1364,8 @@ impl RedDBRuntime {
         // the allocator, leaving databases already past the floor untouched.
         runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .register_entity_id(crate::storage::EntityId::new(
                 crate::storage::FIRST_USER_ENTITY_ID - 1,
@@ -1450,7 +1454,8 @@ impl RedDBRuntime {
         }
         if self.inner.db.snapshot().collection_contract(name).is_none() {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(system_keyed_collection_contract(
                     name,
                     crate::catalog::CollectionModel::Table,
@@ -1460,7 +1465,8 @@ impl RedDBRuntime {
         }
         if changed {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1483,13 +1489,15 @@ impl RedDBRuntime {
         // — ignore "not found" errors by checking presence first.
         if self.inner.db.snapshot().collection_contract(name).is_some() {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .remove_collection_contract(name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
@@ -1509,14 +1517,28 @@ impl RedDBRuntime {
                 crate::catalog::CollectionModel::Config,
             ),
         ] {
-            if self.inner.db.snapshot().store().get_collection(name).is_none() {
-                self.inner.db.snapshot().store().get_or_create_collection(name);
+            if self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(name)
+                .is_none()
+            {
+                self.inner
+                    .db
+                    .snapshot()
+                    .store()
+                    .get_or_create_collection(name);
                 collections_created = true;
             }
             if self.inner.db.snapshot().collection_contract(name).is_none() {
                 let contract = system_keyed_collection_contract(name, model);
                 if self.inner.db.snapshot().options().read_only {
-                    self.inner.db.snapshot().cache_read_only_bootstrap_contract(contract);
+                    self.inner
+                        .db
+                        .snapshot()
+                        .cache_read_only_bootstrap_contract(contract);
                 } else {
                     missing_contracts.push(contract);
                 }
@@ -1525,15 +1547,22 @@ impl RedDBRuntime {
         let saved_contracts = !missing_contracts.is_empty();
         if saved_contracts {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contracts_batch(missing_contracts)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if (collections_created || saved_contracts)
-            && !(saved_contracts && self.inner.db.snapshot().contract_save_publishes_immediately())
+            && !(saved_contracts
+                && self
+                    .inner
+                    .db
+                    .snapshot()
+                    .contract_save_publishes_immediately())
         {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1722,10 +1751,7 @@ mod cache_boot_tests {
         let directory = tempfile::tempdir().expect("cache config fixture");
         let options = RedDBOptions::persistent(directory.path().join(filename));
         let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
-        runtime
-            .db()
-            .store()
-            .set_config_tree(key, &crate::json!(0));
+        runtime.db().store().set_config_tree(key, &crate::json!(0));
         runtime.flush().expect("persist cache config");
         drop(runtime);
         let error = match RedDBRuntime::with_options(options) {
@@ -1821,7 +1847,13 @@ mod cache_boot_tests {
         .take(64 * 1024)
         .collect();
         for id in 0..8 {
-            put_l2_only(&runtime, "reuse", format!("expired-{id}"), payload.clone(), Some(1));
+            put_l2_only(
+                &runtime,
+                "reuse",
+                format!("expired-{id}"),
+                payload.clone(),
+                Some(1),
+            );
         }
         runtime.checkpoint().expect("initial L2 checkpoint");
         let (initial_pages, initial_in_use) = {
@@ -1829,7 +1861,10 @@ mod cache_boot_tests {
             let store = db.store();
             let pager = store.pager().expect("pager");
             let pages = pager.page_count().expect("initial page count");
-            (pages, pages - pager.free_page_count().expect("initial free pages"))
+            (
+                pages,
+                pages - pager.free_page_count().expect("initial free pages"),
+            )
         };
         drop(runtime);
 

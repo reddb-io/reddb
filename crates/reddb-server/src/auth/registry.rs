@@ -244,9 +244,16 @@ impl ConfigRegistry {
         let id = draft.id.clone();
         let draft_for_event = draft.clone();
         let result = self.register(auth, actor, ctx, draft, now_ms);
-        self.finish_controlled(control, ACTION_REGISTER, &id, &draft_for_event, result, || {
-            self.rollback_register(&id);
-        })
+        self.finish_controlled(
+            control,
+            ACTION_REGISTER,
+            &id,
+            &draft_for_event,
+            result,
+            || {
+                self.rollback_register(&id);
+            },
+        )
     }
 
     /// Supersede the active entry for `id`. The previous version is
@@ -305,11 +312,18 @@ impl ConfigRegistry {
         let previous = self.get_active(&id);
         let history_len = self.history(&id).len();
         let result = self.supersede(auth, actor, ctx, draft, change_reason, now_ms);
-        self.finish_controlled(control, ACTION_SUPERSEDE, &id, &draft_for_event, result, || {
-            if let Some(previous) = previous {
-                self.rollback_supersede(previous, history_len);
-            }
-        })
+        self.finish_controlled(
+            control,
+            ACTION_SUPERSEDE,
+            &id,
+            &draft_for_event,
+            result,
+            || {
+                if let Some(previous) = previous {
+                    self.rollback_supersede(previous, history_len);
+                }
+            },
+        )
     }
 
     fn finish_controlled(
@@ -331,7 +345,14 @@ impl ConfigRegistry {
                     entry.schema.as_bytes(),
                     Some(entry.version),
                 );
-                match emit_registry_event(control, Outcome::Allowed, action, &entry.id, None, fields) {
+                match emit_registry_event(
+                    control,
+                    Outcome::Allowed,
+                    action,
+                    &entry.id,
+                    None,
+                    fields,
+                ) {
                     Ok(()) => Ok(entry),
                     Err(err) => {
                         rollback();
@@ -353,7 +374,14 @@ impl ConfigRegistry {
                     draft.schema.as_bytes(),
                     None,
                 );
-                let _ = emit_registry_event(control, outcome, action, id, Some(err.to_string()), fields);
+                let _ = emit_registry_event(
+                    control,
+                    outcome,
+                    action,
+                    id,
+                    Some(err.to_string()),
+                    fields,
+                );
                 Err(err)
             }
         }
@@ -462,13 +490,25 @@ fn registry_fields(
     };
     let mut fields = HashMap::from([
         ("id".to_string(), ControlSensitivity::raw(id)),
-        ("resource_type".to_string(), ControlSensitivity::raw(resource_type)),
-        ("managed".to_string(), ControlSensitivity::raw(managed.to_string())),
-        ("mutability".to_string(), ControlSensitivity::raw(mutability_str)),
+        (
+            "resource_type".to_string(),
+            ControlSensitivity::raw(resource_type),
+        ),
+        (
+            "managed".to_string(),
+            ControlSensitivity::raw(managed.to_string()),
+        ),
+        (
+            "mutability".to_string(),
+            ControlSensitivity::raw(mutability_str),
+        ),
         ("payload".to_string(), payload_val),
     ]);
     if let Some(v) = version {
-        fields.insert("version".to_string(), ControlSensitivity::raw(v.to_string()));
+        fields.insert(
+            "version".to_string(),
+            ControlSensitivity::raw(v.to_string()),
+        );
     }
     fields
 }
@@ -491,7 +531,11 @@ mod tests {
             let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
             store.create_user("ops", "p", Role::Admin).unwrap();
             let uid = UserId::platform("ops");
-            let f = Self { store, uid, reg: ConfigRegistry::new() };
+            let f = Self {
+                store,
+                uid,
+                reg: ConfigRegistry::new(),
+            };
             f.attach_registry_policy("p-allow", "allow");
             f
         }
@@ -500,8 +544,12 @@ mod tests {
             let json = format!(
                 r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}","actions":["red.registry:*"],"resources":["registry:*"]}}]}}"#
             );
-            self.store.put_policy(Policy::from_json_str(&json).unwrap()).unwrap();
-            self.store.attach_policy(PrincipalRef::User(self.uid.clone()), id).unwrap();
+            self.store
+                .put_policy(Policy::from_json_str(&json).unwrap())
+                .unwrap();
+            self.store
+                .attach_policy(PrincipalRef::User(self.uid.clone()), id)
+                .unwrap();
         }
     }
 
@@ -533,7 +581,13 @@ mod tests {
         let f = Fixture::allowed();
         let entry = f
             .reg
-            .register(&f.store, &f.uid, &ctx(), sample_draft("red.config.audit.enabled"), 1_000)
+            .register(
+                &f.store,
+                &f.uid,
+                &ctx(),
+                sample_draft("red.config.audit.enabled"),
+                1_000,
+            )
             .expect("register");
         assert_eq!(entry.version, 1);
         assert_eq!(f.reg.get_active("red.config.audit.enabled").unwrap(), entry);
@@ -543,7 +597,10 @@ mod tests {
     #[test]
     fn supersede_promotes_v2_and_records_history() {
         let f = Fixture::allowed();
-        let v1 = f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000).unwrap();
+        let v1 = f
+            .reg
+            .register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000)
+            .unwrap();
         let mut next = sample_draft("k");
         next.schema = "string-v2".into();
         let v2 = f
@@ -565,8 +622,14 @@ mod tests {
     fn explicit_deny_blocks_mutation_even_for_admin() {
         let f = Fixture::allowed();
         f.attach_registry_policy("p-deny", "deny");
-        let err = f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000).unwrap_err();
-        assert!(matches!(err, RegistryError::Unauthorized { .. }), "got {err:?}");
+        let err = f
+            .reg
+            .register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000)
+            .unwrap_err();
+        assert!(
+            matches!(err, RegistryError::Unauthorized { .. }),
+            "got {err:?}"
+        );
         assert!(f.reg.get_active("k").is_none());
     }
 
@@ -585,11 +648,17 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let c = EvalContext { principal_is_admin_role: false, ..ctx() };
+        let c = EvalContext {
+            principal_is_admin_role: false,
+            ..ctx()
+        };
         let err = ConfigRegistry::new()
             .register(&store, &uid, &c, sample_draft("k"), 1_000)
             .unwrap_err();
-        assert!(matches!(err, RegistryError::Unauthorized { .. }), "got {err:?}");
+        assert!(
+            matches!(err, RegistryError::Unauthorized { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -597,11 +666,20 @@ mod tests {
         let f = Fixture::allowed();
         let mut draft = sample_draft("k");
         draft.mutability = Mutability::Immutable;
-        f.reg.register(&f.store, &f.uid, &ctx(), draft, 1_000).unwrap();
+        f.reg
+            .register(&f.store, &f.uid, &ctx(), draft, 1_000)
+            .unwrap();
 
         let err = f
             .reg
-            .supersede(&f.store, &f.uid, &ctx(), sample_draft("k"), "should fail", 2_000)
+            .supersede(
+                &f.store,
+                &f.uid,
+                &ctx(),
+                sample_draft("k"),
+                "should fail",
+                2_000,
+            )
             .unwrap_err();
         assert!(matches!(err, RegistryError::Immutable(_)), "got {err:?}");
         assert_eq!(f.reg.get_active("k").unwrap().version, 1);
@@ -611,8 +689,16 @@ mod tests {
     #[test]
     fn register_twice_is_already_registered() {
         let f = Fixture::allowed();
-        f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000).unwrap();
-        let err = f.reg.register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_500).unwrap_err();
-        assert!(matches!(err, RegistryError::AlreadyRegistered(_)), "got {err:?}");
+        f.reg
+            .register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_000)
+            .unwrap();
+        let err = f
+            .reg
+            .register(&f.store, &f.uid, &ctx(), sample_draft("k"), 1_500)
+            .unwrap_err();
+        assert!(
+            matches!(err, RegistryError::AlreadyRegistered(_)),
+            "got {err:?}"
+        );
     }
 }

@@ -117,16 +117,40 @@ impl RedDB {
             "retention.exports" => self.options.export_retention,
         );
         if let Some(c) = attention_summary.top_collection.as_ref() {
-            push_top_attention(&mut report, "collection", &c.name, c.attention_score, &c.attention_reasons);
+            push_top_attention(
+                &mut report,
+                "collection",
+                &c.name,
+                c.attention_score,
+                &c.attention_reasons,
+            );
         }
         if let Some(i) = attention_summary.top_index.as_ref() {
-            push_top_attention(&mut report, "index", &i.name, i.attention_score, &i.attention_reasons);
+            push_top_attention(
+                &mut report,
+                "index",
+                &i.name,
+                i.attention_score,
+                &i.attention_reasons,
+            );
         }
         if let Some(p) = attention_summary.top_graph_projection.as_ref() {
-            push_top_attention(&mut report, "graph_projection", &p.name, p.attention_score, &p.attention_reasons);
+            push_top_attention(
+                &mut report,
+                "graph_projection",
+                &p.name,
+                p.attention_score,
+                &p.attention_reasons,
+            );
         }
         if let Some(j) = attention_summary.top_analytics_job.as_ref() {
-            push_top_attention(&mut report, "analytics_job", &j.id, j.attention_score, &j.attention_reasons);
+            push_top_attention(
+                &mut report,
+                "analytics_job",
+                &j.id,
+                j.attention_score,
+                &j.attention_reasons,
+            );
         }
         for c in &collection_attention {
             let prefix = format!("catalog.collection.{}", c.name);

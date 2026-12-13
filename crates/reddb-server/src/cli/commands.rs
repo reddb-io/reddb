@@ -77,8 +77,18 @@ macro_rules! flag_defs {
     }};
 }
 
-fn cmd(name: &'static str, summary: &'static str, usage: &'static str, flags: Vec<FlagSchema>) -> CommandDef {
-    CommandDef { name, summary, usage, flags }
+fn cmd(
+    name: &'static str,
+    summary: &'static str,
+    usage: &'static str,
+    flags: Vec<FlagSchema>,
+) -> CommandDef {
+    CommandDef {
+        name,
+        summary,
+        usage,
+        flags,
+    }
 }
 
 /// Return all RedDB commands.
@@ -389,7 +399,10 @@ pub fn main_help_text() -> String {
 pub fn command_help_text(name: &str) -> Option<String> {
     let cmds = all_commands();
     let cmd = cmds.iter().find(|c| c.name == name)?;
-    let mut out = format!("red {} -- {}\n\nUsage: {}\n\n", cmd.name, cmd.summary, cmd.usage);
+    let mut out = format!(
+        "red {} -- {}\n\nUsage: {}\n\n",
+        cmd.name, cmd.summary, cmd.usage
+    );
     if !cmd.flags.is_empty() {
         out.push_str("Flags:\n");
         for flag in &cmd.flags {
@@ -403,12 +416,21 @@ pub fn command_help_text(name: &str) -> Option<String> {
                 String::new()
             };
             let label = format!("{short_part}--{}{value_part}", flag.long);
-            let padding = if label.len() < 24 { 24 - label.len() } else { 2 };
+            let padding = if label.len() < 24 {
+                24 - label.len()
+            } else {
+                2
+            };
             let default_text = match &flag.default {
                 Some(d) => format!(" (default: {d})"),
                 None => String::new(),
             };
-            let _ = writeln!(out, "  {label}{}{}{default_text}", " ".repeat(padding), flag.description);
+            let _ = writeln!(
+                out,
+                "  {label}{}{}{default_text}",
+                " ".repeat(padding),
+                flag.description
+            );
         }
         out.push('\n');
     }
@@ -659,7 +681,8 @@ fn pitr_prefix_flags() -> Vec<FlagSchema> {
 }
 
 fn data_target_flags(path_short: Option<char>) -> Vec<FlagSchema> {
-    let mut path = FlagSchema::new("path").with_description("Open a local .rdb file in embedded mode");
+    let mut path =
+        FlagSchema::new("path").with_description("Open a local .rdb file in embedded mode");
     if let Some(short) = path_short {
         path = path.with_short(short);
     }
@@ -675,16 +698,39 @@ fn data_target_flags(path_short: Option<char>) -> Vec<FlagSchema> {
 /// Return domain data for completion scripts.
 pub fn completion_domains() -> Vec<(String, Vec<String>)> {
     let defs: &[(&str, &[&str])] = &[
-        ("server", &[]), ("service", &[]), ("replica", &[]), ("tick", &[]), ("rest", &[]),
-        ("query", &["q"]), ("insert", &["i"]), ("get", &[]), ("delete", &["del"]),
-        ("health", &[]), ("status", &[]), ("inspect", &[]), ("migrate-from-redis", &[]),
-        ("salvage", &[]), ("compact", &[]), ("recover-paged-wal", &[]),
-        ("scrub-paged-trees", &[]), ("scrub-paged", &[]), ("salvage-paged-indexes", &[]),
-        ("salvage-paged-collections", &[]), ("mcp", &[]), ("acp", &[]),
-        ("auth", &[]), ("connect", &[]), ("version", &[]),
+        ("server", &[]),
+        ("service", &[]),
+        ("replica", &[]),
+        ("tick", &[]),
+        ("rest", &[]),
+        ("query", &["q"]),
+        ("insert", &["i"]),
+        ("get", &[]),
+        ("delete", &["del"]),
+        ("health", &[]),
+        ("status", &[]),
+        ("inspect", &[]),
+        ("migrate-from-redis", &[]),
+        ("salvage", &[]),
+        ("compact", &[]),
+        ("recover-paged-wal", &[]),
+        ("scrub-paged-trees", &[]),
+        ("scrub-paged", &[]),
+        ("salvage-paged-indexes", &[]),
+        ("salvage-paged-collections", &[]),
+        ("mcp", &[]),
+        ("acp", &[]),
+        ("auth", &[]),
+        ("connect", &[]),
+        ("version", &[]),
     ];
     defs.iter()
-        .map(|(name, aliases)| ((*name).to_string(), aliases.iter().map(|a| (*a).to_string()).collect()))
+        .map(|(name, aliases)| {
+            (
+                (*name).to_string(),
+                aliases.iter().map(|a| (*a).to_string()).collect(),
+            )
+        })
         .collect()
 }
 
@@ -709,8 +755,19 @@ mod tests {
         let cmds = all_commands();
         let names: Vec<&str> = cmds.iter().map(|c| c.name).collect();
         for expected in [
-            "server", "query", "insert", "get", "delete", "health", "tick",
-            "migrate-from-redis", "salvage", "status", "inspect", "connect", "version",
+            "server",
+            "query",
+            "insert",
+            "get",
+            "delete",
+            "health",
+            "tick",
+            "migrate-from-redis",
+            "salvage",
+            "status",
+            "inspect",
+            "connect",
+            "version",
         ] {
             assert!(names.contains(&expected), "missing command {expected}");
         }
@@ -720,8 +777,12 @@ mod tests {
             (
                 "server",
                 &[
-                    "path", "bind", "http-max-handlers", "http-execution-workers",
-                    "http-handler-timeout-ms", "http-retry-after-secs",
+                    "path",
+                    "bind",
+                    "http-max-handlers",
+                    "http-execution-workers",
+                    "http-handler-timeout-ms",
+                    "http-retry-after-secs",
                 ][..],
             ),
             ("replica", &["primary-addr", "path", "bind"][..]),
@@ -734,7 +795,16 @@ mod tests {
         }
 
         let main_help = main_help_text();
-        for needle in ["reddb", "Usage: red", "Commands:", "server", "query", "Global flags:", "--help", "Examples:"] {
+        for needle in [
+            "reddb",
+            "Usage: red",
+            "Commands:",
+            "server",
+            "query",
+            "Global flags:",
+            "--help",
+            "Examples:",
+        ] {
             assert!(main_help.contains(needle), "main_help missing {needle:?}");
         }
 
@@ -742,16 +812,26 @@ mod tests {
             (
                 "server",
                 &[
-                    "red server", "--path", "--bind", "--http-max-handlers",
-                    "--http-execution-workers", "--http-handler-timeout-ms",
-                    "--http-retry-after-secs", "REDDB_HTTP_MAX_HANDLERS",
+                    "red server",
+                    "--path",
+                    "--bind",
+                    "--http-max-handlers",
+                    "--http-execution-workers",
+                    "--http-handler-timeout-ms",
+                    "--http-retry-after-secs",
+                    "REDDB_HTTP_MAX_HANDLERS",
                     "REDDB_HTTP_EXECUTION_WORKERS",
                 ][..],
             ),
             ("replica", &["red replica", "--primary-addr"][..]),
             (
                 "migrate-from-redis",
-                &["red migrate-from-redis", "--dry-run", "--redis-url", "application-owned helper"][..],
+                &[
+                    "red migrate-from-redis",
+                    "--dry-run",
+                    "--redis-url",
+                    "application-owned helper",
+                ][..],
             ),
             (
                 "migrate-pager-zone",
@@ -785,7 +865,12 @@ mod tests {
         }
 
         let gflags = completion_global_flags();
-        for entry in [("help", Some('h')), ("json", Some('j')), ("verbose", Some('v')), ("no-color", None)] {
+        for entry in [
+            ("help", Some('h')),
+            ("json", Some('j')),
+            ("verbose", Some('v')),
+            ("no-color", None),
+        ] {
             assert!(gflags.contains(&entry));
         }
     }

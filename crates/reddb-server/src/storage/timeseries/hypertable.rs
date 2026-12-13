@@ -855,7 +855,13 @@ mod tests {
     }
 
     fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta {
-        let mut meta = ChunkMeta::new(ChunkId { hypertable: hypertable.into(), start_ns }, start_ns + DAY_NS);
+        let mut meta = ChunkMeta::new(
+            ChunkId {
+                hypertable: hypertable.into(),
+                start_ns,
+            },
+            start_ns + DAY_NS,
+        );
         meta.row_count = 1;
         meta.min_ts_ns = max_ts_ns;
         meta.max_ts_ns = max_ts_ns;
@@ -864,15 +870,27 @@ mod tests {
         meta
     }
 
-    fn seal_columnar_chunk_into(reg: &HypertableRegistry, hypertable: &str, start_ns: u64, end_ns_exclusive: u64, points: &[(u64, f64)], schema_ref: u64) -> ChunkId {
+    fn seal_columnar_chunk_into(
+        reg: &HypertableRegistry,
+        hypertable: &str,
+        start_ns: u64,
+        end_ns_exclusive: u64,
+        points: &[(u64, f64)],
+        schema_ref: u64,
+    ) -> ChunkId {
         use super::super::chunk::TimeSeriesChunk;
         use std::collections::HashMap;
-        let id = ChunkId { hypertable: hypertable.to_string(), start_ns };
+        let id = ChunkId {
+            hypertable: hypertable.to_string(),
+            start_ns,
+        };
         let mut chunk = TimeSeriesChunk::new("m", HashMap::new());
         for &(ts, v) in points {
             chunk.append(ts, v);
         }
-        let block = chunk.seal_columnar(start_ns, schema_ref).expect("seal_columnar");
+        let block = chunk
+            .seal_columnar(start_ns, schema_ref)
+            .expect("seal_columnar");
         let mut meta = ChunkMeta::new(id.clone(), end_ns_exclusive);
         meta.sealed = true;
         meta.columnar_page = Some(PageLocation::new(0, 0, block.len() as u32));
@@ -884,24 +902,51 @@ mod tests {
             meta.max_ts_ns = max_ts;
         }
         let mut guard = reg.inner.lock().unwrap();
-        guard.chunks.insert((hypertable.to_string(), start_ns), meta);
-        guard.columnar_blocks.insert((hypertable.to_string(), start_ns), block);
+        guard
+            .chunks
+            .insert((hypertable.to_string(), start_ns), meta);
+        guard
+            .columnar_blocks
+            .insert((hypertable.to_string(), start_ns), block);
         id
     }
 
     #[test]
     fn spec_alignment_interval_and_ttl_parsing() {
         let spec = HypertableSpec::new("m", "ts", DAY_NS);
-        for (ts, expected) in [(0, 0), (DAY_NS - 1, 0), (DAY_NS, DAY_NS), (3 * DAY_NS + 123, 3 * DAY_NS)] {
+        for (ts, expected) in [
+            (0, 0),
+            (DAY_NS - 1, 0),
+            (DAY_NS, DAY_NS),
+            (3 * DAY_NS + 123, 3 * DAY_NS),
+        ] {
             assert_eq!(spec.chunk_start(ts), expected);
         }
-        assert_eq!(HypertableSpec::from_interval_string("m", "ts", "1d").unwrap().chunk_interval_ns, DAY_NS);
-        assert_eq!(HypertableSpec::from_interval_string("m", "ts", "1h").unwrap().chunk_interval_ns, HOUR_NS);
+        assert_eq!(
+            HypertableSpec::from_interval_string("m", "ts", "1d")
+                .unwrap()
+                .chunk_interval_ns,
+            DAY_NS
+        );
+        assert_eq!(
+            HypertableSpec::from_interval_string("m", "ts", "1h")
+                .unwrap()
+                .chunk_interval_ns,
+            HOUR_NS
+        );
         for bad in ["raw", "garbage"] {
             assert!(HypertableSpec::from_interval_string("m", "ts", bad).is_none());
-            assert!(HypertableSpec::new("m", "ts", DAY_NS).with_ttl(bad).is_none());
+            assert!(HypertableSpec::new("m", "ts", DAY_NS)
+                .with_ttl(bad)
+                .is_none());
         }
-        assert_eq!(HypertableSpec::new("m", "ts", DAY_NS).with_ttl("7d").unwrap().default_ttl_ns, Some(7 * DAY_NS));
+        assert_eq!(
+            HypertableSpec::new("m", "ts", DAY_NS)
+                .with_ttl("7d")
+                .unwrap()
+                .default_ttl_ns,
+            Some(7 * DAY_NS)
+        );
     }
 
     #[test]
@@ -911,7 +956,10 @@ mod tests {
         let id = reg.route("metrics", DAY_NS + 100).unwrap();
         assert_eq!((id.hypertable.as_str(), id.start_ns), ("metrics", DAY_NS));
         let c = &reg.show_chunks("metrics")[0];
-        assert_eq!((c.row_count, c.min_ts_ns, c.max_ts_ns, c.end_ns_exclusive), (1, DAY_NS + 100, DAY_NS + 100, 2 * DAY_NS));
+        assert_eq!(
+            (c.row_count, c.min_ts_ns, c.max_ts_ns, c.end_ns_exclusive),
+            (1, DAY_NS + 100, DAY_NS + 100, 2 * DAY_NS)
+        );
 
         let reg = reg_day("m", None);
         for offset in [10u64, 100, 1_000, DAY_NS - 1] {
@@ -929,7 +977,13 @@ mod tests {
         for ts in [5 * DAY_NS, 2 * DAY_NS, 7 * DAY_NS, DAY_NS] {
             reg.route("m", ts).unwrap();
         }
-        assert_eq!(reg.show_chunks("m").iter().map(|c| c.id.start_ns).collect::<Vec<_>>(), vec![DAY_NS, 2 * DAY_NS, 5 * DAY_NS, 7 * DAY_NS]);
+        assert_eq!(
+            reg.show_chunks("m")
+                .iter()
+                .map(|c| c.id.start_ns)
+                .collect::<Vec<_>>(),
+            vec![DAY_NS, 2 * DAY_NS, 5 * DAY_NS, 7 * DAY_NS]
+        );
         let first = reg.route("m", 0).unwrap();
         assert!(reg.seal_chunk(&first) && reg.show_chunks("m")[0].sealed);
         assert_eq!(reg.drop_hypertable("m"), 5);
@@ -948,7 +1002,13 @@ mod tests {
 
     #[test]
     fn partition_ttl_expiry_override_and_sweeps() {
-        let mut meta = ChunkMeta::new(ChunkId { hypertable: "m".into(), start_ns: 0 }, DAY_NS);
+        let mut meta = ChunkMeta::new(
+            ChunkId {
+                hypertable: "m".into(),
+                start_ns: 0,
+            },
+            DAY_NS,
+        );
         assert!(!meta.is_expired_at(u64::MAX, Some(1)));
         meta.observe(500);
         assert!(!meta.is_expired_at(1000, Some(1000)));
@@ -961,7 +1021,11 @@ mod tests {
         for t in [0, DAY_NS, 2 * DAY_NS] {
             reg.route("m", t).unwrap();
         }
-        let mut starts: Vec<u64> = reg.sweep_expired("m", 3 * DAY_NS + 1).iter().map(|m| m.id.start_ns).collect();
+        let mut starts: Vec<u64> = reg
+            .sweep_expired("m", 3 * DAY_NS + 1)
+            .iter()
+            .map(|m| m.id.start_ns)
+            .collect();
         starts.sort();
         assert_eq!(starts, vec![0, DAY_NS]);
         assert_eq!(reg.show_chunks("m")[0].id.start_ns, 2 * DAY_NS);
@@ -970,7 +1034,10 @@ mod tests {
         for t in [0, DAY_NS, 2 * DAY_NS] {
             no_ttl.route("m", t).unwrap();
         }
-        assert!(no_ttl.sweep_expired("m", 10_000 * DAY_NS).is_empty() && no_ttl.show_chunks("m").len() == 3);
+        assert!(
+            no_ttl.sweep_expired("m", 10_000 * DAY_NS).is_empty()
+                && no_ttl.show_chunks("m").len() == 3
+        );
 
         let multi = HypertableRegistry::new();
         multi.register(HypertableSpec::new("fast", "ts", HOUR_NS).with_ttl_ns(HOUR_NS));
@@ -993,7 +1060,11 @@ mod tests {
         for t in [0, DAY_NS, 2 * DAY_NS] {
             prev.route("m", t).unwrap();
         }
-        assert_eq!(prev.chunks_expiring_within("m", 0, DAY_NS + DAY_NS / 2).len(), 1);
+        assert_eq!(
+            prev.chunks_expiring_within("m", 0, DAY_NS + DAY_NS / 2)
+                .len(),
+            1
+        );
         assert_eq!(prev.chunks_expiring_within("m", 0, 2 * DAY_NS).len(), 2);
         assert_eq!(prev.show_chunks("m").len(), 3);
     }
@@ -1018,16 +1089,48 @@ mod tests {
         for chunk in reg.snapshot_chunks() {
             restored.restore_chunk(chunk);
         }
-        let (before, after) = (reg.get("metrics").unwrap(), restored.get("metrics").unwrap());
-        assert_eq!((after.chunk_interval_ns, &after.time_column, after.default_ttl_ns), (before.chunk_interval_ns, &before.time_column, before.default_ttl_ns));
+        let (before, after) = (
+            reg.get("metrics").unwrap(),
+            restored.get("metrics").unwrap(),
+        );
+        assert_eq!(
+            (
+                after.chunk_interval_ns,
+                &after.time_column,
+                after.default_ttl_ns
+            ),
+            (
+                before.chunk_interval_ns,
+                &before.time_column,
+                before.default_ttl_ns
+            )
+        );
         let (m_before, m_after) = (reg.show_chunks("metrics"), restored.show_chunks("metrics"));
         assert_eq!(m_after.len(), m_before.len());
         for (a, b) in m_after.iter().zip(&m_before) {
-            assert_eq!((a.id.start_ns, a.end_ns_exclusive, a.row_count, a.min_ts_ns, a.max_ts_ns), (b.id.start_ns, b.end_ns_exclusive, b.row_count, b.min_ts_ns, b.max_ts_ns));
+            assert_eq!(
+                (
+                    a.id.start_ns,
+                    a.end_ns_exclusive,
+                    a.row_count,
+                    a.min_ts_ns,
+                    a.max_ts_ns
+                ),
+                (
+                    b.id.start_ns,
+                    b.end_ns_exclusive,
+                    b.row_count,
+                    b.min_ts_ns,
+                    b.max_ts_ns
+                )
+            );
         }
         let e = &restored.show_chunks("events")[0];
         assert!(e.sealed && e.ttl_override_ns == Some(3 * HOUR_NS));
-        assert_eq!(restored.route("metrics", DAY_NS + 1).unwrap().start_ns, DAY_NS);
+        assert_eq!(
+            restored.route("metrics", DAY_NS + 1).unwrap().start_ns,
+            DAY_NS
+        );
         assert_eq!(restored.show_chunks("metrics").len(), m_before.len());
     }
 
@@ -1038,7 +1141,10 @@ mod tests {
         assert!(reg.show_chunks("metrics")[0].columnar_page.is_some());
         let dropped = reg.sweep_expired("metrics", 3 * DAY_NS);
         assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].columnar_page, Some(PageLocation::new(7, 0, 1234)));
+        assert_eq!(
+            dropped[0].columnar_page,
+            Some(PageLocation::new(7, 0, 1234))
+        );
         assert!(reg.show_chunks("metrics").is_empty());
 
         let reg2 = reg_day("metrics", None);
@@ -1061,7 +1167,11 @@ mod tests {
         reg3.restore_chunk(columnar_chunk("m", 0, 0));
         reg3.restore_chunk(columnar_chunk("m", 2 * DAY_NS, 2 * DAY_NS));
         let chunks = reg3.show_chunks("m");
-        let overlapping: Vec<u64> = chunks.iter().filter(|c| c.id.start_ns < 3 * DAY_NS && c.end_ns_exclusive > 2 * DAY_NS).map(|c| c.id.start_ns).collect();
+        let overlapping: Vec<u64> = chunks
+            .iter()
+            .filter(|c| c.id.start_ns < 3 * DAY_NS && c.end_ns_exclusive > 2 * DAY_NS)
+            .map(|c| c.id.start_ns)
+            .collect();
         assert_eq!(overlapping, vec![2 * DAY_NS]);
         assert!(chunks.iter().all(|c| c.columnar_page.is_some()));
 
@@ -1072,18 +1182,47 @@ mod tests {
         let row = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
         let col = chunks.iter().find(|c| c.id.start_ns == DAY_NS).unwrap();
         assert_eq!((row.format(), row.is_columnar()), (ChunkFormat::Row, false));
-        assert_eq!((col.format(), col.is_columnar()), (ChunkFormat::ColumnarV1, true));
+        assert_eq!(
+            (col.format(), col.is_columnar()),
+            (ChunkFormat::ColumnarV1, true)
+        );
     }
 
     #[test]
     fn compact_merges_recompresses_and_handles_torn_merge() {
         let reg = reg_day("m", None);
-        let pts: Vec<Vec<(u64, f64)>> = [0..10u64, 10..20, 20..30].into_iter().map(|r| r.map(|i| (i * 1_000, i as f64)).collect()).collect();
-        let ids: Vec<_> = pts.iter().enumerate().map(|(i, p)| seal_columnar_chunk_into(&reg, "m", i as u64 * DAY_NS, (i as u64 + 1) * DAY_NS, p, 1)).collect();
-        let merged_id = reg.compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE).expect("compaction");
+        let pts: Vec<Vec<(u64, f64)>> = [0..10u64, 10..20, 20..30]
+            .into_iter()
+            .map(|r| r.map(|i| (i * 1_000, i as f64)).collect())
+            .collect();
+        let ids: Vec<_> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                seal_columnar_chunk_into(
+                    &reg,
+                    "m",
+                    i as u64 * DAY_NS,
+                    (i as u64 + 1) * DAY_NS,
+                    p,
+                    1,
+                )
+            })
+            .collect();
+        let merged_id = reg
+            .compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE)
+            .expect("compaction");
         let chunks = reg.show_chunks("m");
         assert_eq!(chunks.len(), 1);
-        assert_eq!((chunks[0].id.start_ns, chunks[0].row_count, chunks[0].sealed, chunks[0].is_columnar()), (merged_id.start_ns, 30, true, true));
+        assert_eq!(
+            (
+                chunks[0].id.start_ns,
+                chunks[0].row_count,
+                chunks[0].sealed,
+                chunks[0].is_columnar()
+            ),
+            (merged_id.start_ns, 30, true, true)
+        );
         let got = points_from_column_block(&reg.columnar_block(&merged_id).unwrap()).unwrap();
         let mut expected: Vec<_> = pts.iter().flatten().copied().collect();
         expected.sort_by_key(|(ts, _)| *ts);
@@ -1096,13 +1235,23 @@ mod tests {
         let reg2 = reg_day("m", None);
         let ids2: Vec<_> = (0..5u64)
             .map(|i| {
-                let p: Vec<_> = (0..50u64).map(|j| (i * DAY_NS + j * 1_000, 1.0 + j as f64 * 0.01)).collect();
+                let p: Vec<_> = (0..50u64)
+                    .map(|j| (i * DAY_NS + j * 1_000, 1.0 + j as f64 * 0.01))
+                    .collect();
                 seal_columnar_chunk_into(&reg2, "m", i * DAY_NS, (i + 1) * DAY_NS, &p, 1)
             })
             .collect();
         assert_eq!(reg2.show_chunks("m").len(), 5);
-        let merged2 = reg2.compact_columnar_chunks("m", &ids2, 0, 1, DEFAULT_GRANULE_SIZE).unwrap();
-        assert_eq!((reg2.show_chunks("m").len(), reg2.show_chunks("m")[0].row_count), (1, 250));
+        let merged2 = reg2
+            .compact_columnar_chunks("m", &ids2, 0, 1, DEFAULT_GRANULE_SIZE)
+            .unwrap();
+        assert_eq!(
+            (
+                reg2.show_chunks("m").len(),
+                reg2.show_chunks("m")[0].row_count
+            ),
+            (1, 250)
+        );
         let block2 = reg2.columnar_block(&merged2).unwrap();
         assert_eq!(points_from_column_block(&block2).unwrap().len(), 250);
         assert!(block2.len() < 250 * 16);
@@ -1114,26 +1263,63 @@ mod tests {
         let id_b = seal_columnar_chunk_into(&reg3, "m", DAY_NS, 2 * DAY_NS, &pb, 1);
         {
             let guard = reg3.inner.lock().unwrap();
-            assert_eq!(points_from_column_block(guard.columnar_blocks.get(&("m".to_string(), 0)).unwrap()).unwrap().len(), 20);
-            assert_eq!(points_from_column_block(guard.columnar_blocks.get(&("m".to_string(), DAY_NS)).unwrap()).unwrap().len(), 20);
-            assert!(guard.chunks.contains_key(&("m".to_string(), 0)) && guard.chunks.contains_key(&("m".to_string(), DAY_NS)));
+            assert_eq!(
+                points_from_column_block(guard.columnar_blocks.get(&("m".to_string(), 0)).unwrap())
+                    .unwrap()
+                    .len(),
+                20
+            );
+            assert_eq!(
+                points_from_column_block(
+                    guard
+                        .columnar_blocks
+                        .get(&("m".to_string(), DAY_NS))
+                        .unwrap()
+                )
+                .unwrap()
+                .len(),
+                20
+            );
+            assert!(
+                guard.chunks.contains_key(&("m".to_string(), 0))
+                    && guard.chunks.contains_key(&("m".to_string(), DAY_NS))
+            );
         }
-        let merged3 = reg3.compact_columnar_chunks("m", &[id_a, id_b], 0, 1, DEFAULT_GRANULE_SIZE).unwrap();
+        let merged3 = reg3
+            .compact_columnar_chunks("m", &[id_a, id_b], 0, 1, DEFAULT_GRANULE_SIZE)
+            .unwrap();
         assert_eq!(reg3.show_chunks("m").len(), 1);
-        assert_eq!(points_from_column_block(&reg3.columnar_block(&merged3).unwrap()).unwrap().len(), 40);
+        assert_eq!(
+            points_from_column_block(&reg3.columnar_block(&merged3).unwrap())
+                .unwrap()
+                .len(),
+            40
+        );
     }
 
     #[test]
     fn compact_guards_and_candidate_selection() {
         let reg = reg_day("m", None);
         let id = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &[(1_000, 1.0)], 1);
-        assert_eq!(reg.compact_columnar_chunks("m", &[id], 0, 1, DEFAULT_GRANULE_SIZE).unwrap_err(), CompactionError::InsufficientSources);
+        assert_eq!(
+            reg.compact_columnar_chunks("m", &[id], 0, 1, DEFAULT_GRANULE_SIZE)
+                .unwrap_err(),
+            CompactionError::InsufficientSources
+        );
 
         let reg2 = reg_day("m", None);
-        let open_id = ChunkId { hypertable: "m".to_string(), start_ns: 0 };
+        let open_id = ChunkId {
+            hypertable: "m".to_string(),
+            start_ns: 0,
+        };
         reg2.restore_chunk(ChunkMeta::new(open_id.clone(), DAY_NS));
-        let sealed_id = seal_columnar_chunk_into(&reg2, "m", DAY_NS, 2 * DAY_NS, &[(DAY_NS + 1, 1.0)], 1);
-        assert!(matches!(reg2.compact_columnar_chunks("m", &[open_id, sealed_id], 0, 1, DEFAULT_GRANULE_SIZE).unwrap_err(), CompactionError::ChunkNotSealed(_)));
+        let sealed_id =
+            seal_columnar_chunk_into(&reg2, "m", DAY_NS, 2 * DAY_NS, &[(DAY_NS + 1, 1.0)], 1);
+        assert!(matches!(
+            reg2.compact_columnar_chunks("m", &[open_id, sealed_id], 0, 1, DEFAULT_GRANULE_SIZE)
+                .unwrap_err(),
+            CompactionError::ChunkNotSealed(_)
+        ));
 
         let reg3 = reg_day("m", None);
         for i in 0..5u64 {
@@ -1145,7 +1331,15 @@ mod tests {
         let all = reg3.show_chunks("m");
         for group in &groups {
             assert!(group.len() >= 2);
-            let total: u64 = group.iter().map(|id| all.iter().find(|c| c.id.start_ns == id.start_ns).map(|c| c.row_count).unwrap_or(0)).sum();
+            let total: u64 = group
+                .iter()
+                .map(|id| {
+                    all.iter()
+                        .find(|c| c.id.start_ns == id.start_ns)
+                        .map(|c| c.row_count)
+                        .unwrap_or(0)
+                })
+                .sum();
             assert!(total <= 250);
         }
         assert!(reg3.select_compaction_candidates("m", 250, 10).is_empty());

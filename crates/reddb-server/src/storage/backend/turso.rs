@@ -96,7 +96,13 @@ impl TursoBackend {
     /// Execute a pipeline request via curl. Returns the raw JSON response body.
     fn exec_pipeline(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.pipeline_url();
-        post_json_bearer("turso", "pipeline", &url, &self.config.auth_token, json_body)
+        post_json_bearer(
+            "turso",
+            "pipeline",
+            &url,
+            &self.config.auth_token,
+            json_body,
+        )
     }
 
     /// Ensure the snapshot table exists.
@@ -338,7 +344,10 @@ mod tests {
                 .table_name,
             "custom_snapshots"
         );
-        for url in ["https://mydb-myorg.turso.io", "https://mydb-myorg.turso.io/"] {
+        for url in [
+            "https://mydb-myorg.turso.io",
+            "https://mydb-myorg.turso.io/",
+        ] {
             let backend = TursoBackend::new(TursoConfig::new(url, "tok"));
             assert_eq!(
                 backend.pipeline_url(),

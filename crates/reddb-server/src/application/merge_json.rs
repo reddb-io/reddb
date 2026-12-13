@@ -224,15 +224,69 @@ mod tests {
     #[test]
     fn clean_merge_cases() {
         let cases = [
-            ("identical", json!({"a": 1}), json!({"a": 1}), json!({"a": 1}), json!({"a": 1})),
-            ("one_sided_ours", json!({"a": 1}), json!({"a": 2}), json!({"a": 1}), json!({"a": 2})),
-            ("one_sided_theirs", json!({"a": 1}), json!({"a": 1}), json!({"a": 9}), json!({"a": 9})),
-            ("disjoint_object", json!({"a": 1, "b": 2}), json!({"a": 10, "b": 2}), json!({"a": 1, "b": 20}), json!({"a": 10, "b": 20})),
-            ("nested_disjoint", json!({"user": json!({"name": "a", "age": 30})}), json!({"user": json!({"name": "b", "age": 30})}), json!({"user": json!({"name": "a", "age": 31})}), json!({"user": json!({"name": "b", "age": 31})})),
-            ("both_added_equal", json!({}), json!({"x": 1}), json!({"x": 1}), json!({"x": 1})),
-            ("array_elementwise_disjoint", json!([1, 2, 3]), json!([10, 2, 3]), json!([1, 2, 30]), json!([10, 2, 30])),
-            ("array_one_sided_len", json!([1, 2]), json!([1, 2, 3]), json!([1, 2]), json!([1, 2, 3])),
-            ("deletion_both_sides", json!({"a": 1, "b": 2}), json!({"a": 1}), json!({"a": 1}), json!({"a": 1})),
+            (
+                "identical",
+                json!({"a": 1}),
+                json!({"a": 1}),
+                json!({"a": 1}),
+                json!({"a": 1}),
+            ),
+            (
+                "one_sided_ours",
+                json!({"a": 1}),
+                json!({"a": 2}),
+                json!({"a": 1}),
+                json!({"a": 2}),
+            ),
+            (
+                "one_sided_theirs",
+                json!({"a": 1}),
+                json!({"a": 1}),
+                json!({"a": 9}),
+                json!({"a": 9}),
+            ),
+            (
+                "disjoint_object",
+                json!({"a": 1, "b": 2}),
+                json!({"a": 10, "b": 2}),
+                json!({"a": 1, "b": 20}),
+                json!({"a": 10, "b": 20}),
+            ),
+            (
+                "nested_disjoint",
+                json!({"user": json!({"name": "a", "age": 30})}),
+                json!({"user": json!({"name": "b", "age": 30})}),
+                json!({"user": json!({"name": "a", "age": 31})}),
+                json!({"user": json!({"name": "b", "age": 31})}),
+            ),
+            (
+                "both_added_equal",
+                json!({}),
+                json!({"x": 1}),
+                json!({"x": 1}),
+                json!({"x": 1}),
+            ),
+            (
+                "array_elementwise_disjoint",
+                json!([1, 2, 3]),
+                json!([10, 2, 3]),
+                json!([1, 2, 30]),
+                json!([10, 2, 30]),
+            ),
+            (
+                "array_one_sided_len",
+                json!([1, 2]),
+                json!([1, 2, 3]),
+                json!([1, 2]),
+                json!([1, 2, 3]),
+            ),
+            (
+                "deletion_both_sides",
+                json!({"a": 1, "b": 2}),
+                json!({"a": 1}),
+                json!({"a": 1}),
+                json!({"a": 1}),
+            ),
         ];
         for (label, base, ours, theirs, expected) in cases {
             let r = three_way_merge(&base, &ours, &theirs);
@@ -244,12 +298,48 @@ mod tests {
     #[test]
     fn conflict_merge_cases() {
         let cases: [(&str, Value, Value, Value, Option<&str>); 6] = [
-            ("object_value", json!({"a": 1}), json!({"a": 2}), json!({"a": 3}), Some("a")),
-            ("both_added_diff", json!({}), json!({"x": 1}), json!({"x": 2}), Some("x")),
-            ("array_element", json!([1]), json!([2]), json!([3]), Some("[0]")),
-            ("array_both_extended", json!([1]), json!([1, 2]), json!([1, 3]), None),
-            ("deletion_vs_mod", json!({"a": 1, "b": 2}), json!({"a": 1}), json!({"a": 1, "b": 99}), Some("b")),
-            ("type_mismatch", json!(null), json!({"a": 1}), json!([1, 2]), None),
+            (
+                "object_value",
+                json!({"a": 1}),
+                json!({"a": 2}),
+                json!({"a": 3}),
+                Some("a"),
+            ),
+            (
+                "both_added_diff",
+                json!({}),
+                json!({"x": 1}),
+                json!({"x": 2}),
+                Some("x"),
+            ),
+            (
+                "array_element",
+                json!([1]),
+                json!([2]),
+                json!([3]),
+                Some("[0]"),
+            ),
+            (
+                "array_both_extended",
+                json!([1]),
+                json!([1, 2]),
+                json!([1, 3]),
+                None,
+            ),
+            (
+                "deletion_vs_mod",
+                json!({"a": 1, "b": 2}),
+                json!({"a": 1}),
+                json!({"a": 1, "b": 99}),
+                Some("b"),
+            ),
+            (
+                "type_mismatch",
+                json!(null),
+                json!({"a": 1}),
+                json!([1, 2]),
+                None,
+            ),
         ];
         for (label, base, ours, theirs, expected_path) in cases {
             let r = three_way_merge(&base, &ours, &theirs);

@@ -5,18 +5,28 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin + Send>(r: &mut R) -> Fr
 }
 
 async fn write_frame(client: &mut tokio::io::DuplexStream, frame: &Frame) {
-    client.write_all(&encode_frame(frame)).await.expect("write frame");
+    client
+        .write_all(&encode_frame(frame))
+        .await
+        .expect("write frame");
 }
 
 async fn spawn_anon_session(
     runtime: Arc<RedDBRuntime>,
     client_name: Option<&str>,
-) -> (tokio::task::JoinHandle<io::Result<()>>, tokio::io::DuplexStream) {
+) -> (
+    tokio::task::JoinHandle<io::Result<()>>,
+    tokio::io::DuplexStream,
+) {
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
-    let server_task = tokio::spawn(async move { handle_session(server_io, runtime, None, None).await });
+    let server_task =
+        tokio::spawn(async move { handle_session(server_io, runtime, None, None).await });
     client.write_all(&[1u8]).await.expect("write minor");
     write_frame(&mut client, &hello_frame(1, client_name)).await;
-    assert_eq!(read_one_frame(&mut client).await.kind, MessageKind::HelloAck);
+    assert_eq!(
+        read_one_frame(&mut client).await.kind,
+        MessageKind::HelloAck
+    );
     write_frame(&mut client, &anonymous_auth_response_frame(2)).await;
     assert_eq!(read_one_frame(&mut client).await.kind, MessageKind::AuthOk);
     (server_task, client)
@@ -67,7 +77,8 @@ impl Drop for TestBlockingGate {
 }
 
 fn request_frame(correlation_id: u64, kind: MessageKind, payload: Vec<u8>) -> Frame {
-    reddb_wire::redwire::build_request_frame(correlation_id, kind, payload).expect("build request frame")
+    reddb_wire::redwire::build_request_frame(correlation_id, kind, payload)
+        .expect("build request frame")
 }
 
 fn hello_frame(correlation_id: u64, client_name: Option<&str>) -> Frame {
@@ -106,20 +117,50 @@ fn stream_rows_payload(rows: &[(i64, &str)]) -> Vec<u8> {
 #[tokio::test]
 async fn bulk_stream_rows_success_emits_no_response_frame() {
     let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-    runtime.execute_query("CREATE TABLE target (id INT, name TEXT)").expect("create table");
+    runtime
+        .execute_query("CREATE TABLE target (id INT, name TEXT)")
+        .expect("create table");
     let (server_task, mut client) = spawn_anon_session(runtime, Some("test")).await;
 
-    write_frame(&mut client, &request_frame(3, MessageKind::BulkStreamStart, stream_start_payload("target", &["id", "name"]))).await;
+    write_frame(
+        &mut client,
+        &request_frame(
+            3,
+            MessageKind::BulkStreamStart,
+            stream_start_payload("target", &["id", "name"]),
+        ),
+    )
+    .await;
     let start_ack = read_one_frame(&mut client).await;
     assert_eq!(start_ack.kind, MessageKind::BulkStreamAck);
     assert_eq!(start_ack.correlation_id, 3);
 
-    write_frame(&mut client, &request_frame(4, MessageKind::BulkStreamRows, stream_rows_payload(&[(1, "a"), (2, "b")]))).await;
-    write_frame(&mut client, &request_frame(5, MessageKind::BulkStreamCommit, vec![])).await;
+    write_frame(
+        &mut client,
+        &request_frame(
+            4,
+            MessageKind::BulkStreamRows,
+            stream_rows_payload(&[(1, "a"), (2, "b")]),
+        ),
+    )
+    .await;
+    write_frame(
+        &mut client,
+        &request_frame(5, MessageKind::BulkStreamCommit, vec![]),
+    )
+    .await;
 
     let next = read_one_frame(&mut client).await;
-    assert_eq!(next.kind, MessageKind::BulkOk, "BulkStreamRows leaked an ack frame: {:?}", next.kind);
-    assert_eq!(next.correlation_id, 5, "commit response must carry the commit's correlation id");
+    assert_eq!(
+        next.kind,
+        MessageKind::BulkOk,
+        "BulkStreamRows leaked an ack frame: {:?}",
+        next.kind
+    );
+    assert_eq!(
+        next.correlation_id, 5,
+        "commit response must carry the commit's correlation id"
+    );
 
     write_frame(&mut client, &request_frame(6, MessageKind::Bye, vec![])).await;
     let _ = read_one_frame(&mut client).await;
@@ -133,7 +174,15 @@ async fn bulk_stream_rows_error_still_emits_error_frame() {
     let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     let (server_task, mut client) = spawn_anon_session(runtime, None).await;
 
-    write_frame(&mut client, &request_frame(7, MessageKind::BulkStreamRows, stream_rows_payload(&[(1, "a")]))).await;
+    write_frame(
+        &mut client,
+        &request_frame(
+            7,
+            MessageKind::BulkStreamRows,
+            stream_rows_payload(&[(1, "a")]),
+        ),
+    )
+    .await;
     let resp = read_one_frame(&mut client).await;
     assert_eq!(resp.kind, MessageKind::Error);
     assert_eq!(resp.correlation_id, 7);
@@ -150,16 +199,23 @@ async fn disconnected_session_cancels_blocking_query_and_releases_execution_perm
     let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime.configure_execution_admission(1, 0, 1_000);
     let admission = runtime.execution_admission();
-    let (mut server_task, mut client) = spawn_anon_session(Arc::clone(&runtime), Some("test")).await;
+    let (mut server_task, mut client) =
+        spawn_anon_session(Arc::clone(&runtime), Some("test")).await;
 
     let mut gate = TestBlockingGate::install(CORRELATION_ID);
-    let query = reddb_wire::redwire::build_query_frame(CORRELATION_ID, "SELECT 1 AS healthy").expect("query");
+    let query = reddb_wire::redwire::build_query_frame(CORRELATION_ID, "SELECT 1 AS healthy")
+        .expect("query");
     write_frame(&mut client, &query).await;
     wait_for_gate(CORRELATION_ID).await;
-    assert_eq!(admission.active(), 1, "blocked query must retain the execution permit before disconnect");
+    assert_eq!(
+        admission.active(),
+        1,
+        "blocked query must retain the execution permit before disconnect"
+    );
     drop(client);
 
-    let disconnected = tokio::time::timeout(std::time::Duration::from_millis(250), &mut server_task).await;
+    let disconnected =
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut server_task).await;
     gate.release();
     if disconnected.is_err() {
         tokio::time::timeout(std::time::Duration::from_secs(1), server_task)
@@ -169,8 +225,15 @@ async fn disconnected_session_cancels_blocking_query_and_releases_execution_perm
             .expect("clean disconnect after test cleanup");
         panic!("disconnected session left the blocking query and its permit running");
     }
-    disconnected.expect("checked above").expect("session task").expect("clean disconnect");
-    assert_eq!(admission.active(), 0, "disconnect must return the shared execution permit");
+    disconnected
+        .expect("checked above")
+        .expect("session task")
+        .expect("clean disconnect");
+    assert_eq!(
+        admission.active(),
+        0,
+        "disconnect must return the shared execution permit"
+    );
 }
 
 /// Staging incident 2026-11-19: time spent parked in QUEUE READ WAIT must not
@@ -182,11 +245,16 @@ async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
 
     let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime.configure_execution_admission(4, 4, DEADLINE_MS);
-    runtime.execute_query("CREATE QUEUE idle_jobs").expect("create queue");
+    runtime
+        .execute_query("CREATE QUEUE idle_jobs")
+        .expect("create queue");
     let (server_task, mut client) = spawn_anon_session(Arc::clone(&runtime), Some("test")).await;
 
-    let query = reddb_wire::redwire::build_query_frame(10, &format!("QUEUE READ idle_jobs CONSUMER w1 WAIT {WAIT_MS}ms"))
-        .expect("build queue read");
+    let query = reddb_wire::redwire::build_query_frame(
+        10,
+        &format!("QUEUE READ idle_jobs CONSUMER w1 WAIT {WAIT_MS}ms"),
+    )
+    .expect("build queue read");
     let started = std::time::Instant::now();
     write_frame(&mut client, &query).await;
 
@@ -206,7 +274,11 @@ async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
             }
         }
     };
-    assert_eq!(response.kind, MessageKind::Result, "empty WAIT times out cleanly");
+    assert_eq!(
+        response.kind,
+        MessageKind::Result,
+        "empty WAIT times out cleanly"
+    );
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(WAIT_MS),
         "the read must have parked past the {DEADLINE_MS}ms execution deadline"
@@ -229,7 +301,8 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     let (server_task, mut client) = spawn_anon_session(Arc::clone(&runtime), Some("test")).await;
 
     let mut gate = TestBlockingGate::install(CORRELATION_ID);
-    let query = reddb_wire::redwire::build_query_frame(CORRELATION_ID, "SELECT 1 AS stuck").expect("query");
+    let query =
+        reddb_wire::redwire::build_query_frame(CORRELATION_ID, "SELECT 1 AS stuck").expect("query");
     write_frame(&mut client, &query).await;
     wait_for_gate(CORRELATION_ID).await;
 
@@ -242,11 +315,17 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     .expect("a wedged execution must degrade readiness after the deadline");
 
     gate.release();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(2), read_one_frame(&mut client))
-        .await
-        .expect("released query replies");
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_one_frame(&mut client),
+    )
+    .await
+    .expect("released query replies");
     assert_eq!(response.kind, MessageKind::Result);
-    assert!(runtime.execution_watchdog().is_ready(), "readiness recovers once the stuck worker completes");
+    assert!(
+        runtime.execution_watchdog().is_ready(),
+        "readiness recovers once the stuck worker completes"
+    );
 
     drop(client);
     let _ = server_task.await;
@@ -260,20 +339,37 @@ async fn live_queue_wait_times_out_on_schedule_beside_a_ticketed_sql_wait() {
 
     let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime.configure_execution_admission(4, 4, 100);
-    runtime.execute_query("CREATE QUEUE shared_jobs").expect("create queue");
+    runtime
+        .execute_query("CREATE QUEUE shared_jobs")
+        .expect("create queue");
     let (server_task, mut client) = spawn_anon_session(Arc::clone(&runtime), Some("test")).await;
-    let sql_wait = reddb_wire::redwire::build_query_frame(11, "QUEUE READ shared_jobs CONSUMER sql_worker WAIT 1500ms")
-        .expect("build queue read");
+    let sql_wait = reddb_wire::redwire::build_query_frame(
+        11,
+        "QUEUE READ shared_jobs CONSUMER sql_worker WAIT 1500ms",
+    )
+    .expect("build queue read");
     write_frame(&mut client, &sql_wait).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let started = std::time::Instant::now();
     let outcome = runtime
-        .redwire_queue_wait_json("shared_jobs", None, "live_worker", 1, LIVE_WAIT_MS, None, None, None)
+        .redwire_queue_wait_json(
+            "shared_jobs",
+            None,
+            "live_worker",
+            1,
+            LIVE_WAIT_MS,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("live wait");
     let elapsed = started.elapsed();
-    assert!(matches!(outcome, crate::runtime::RedwireWaitOutcome::TimedOut));
+    assert!(matches!(
+        outcome,
+        crate::runtime::RedwireWaitOutcome::TimedOut
+    ));
     assert!(
         elapsed >= std::time::Duration::from_millis(LIVE_WAIT_MS)
             && elapsed < std::time::Duration::from_millis(LIVE_WAIT_MS + 400),

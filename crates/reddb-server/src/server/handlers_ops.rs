@@ -560,8 +560,14 @@ impl RedDBServer {
                     unreachable!()
                 };
                 if let Some(default_ttl_ms) = self.runtime.db().collection_default_ttl_ms(name) {
-                    object.insert("default_ttl_ms".to_string(), JsonValue::Number(default_ttl_ms as f64));
-                    object.insert("default_ttl".to_string(), JsonValue::String(format_ttl_ms(default_ttl_ms)));
+                    object.insert(
+                        "default_ttl_ms".to_string(),
+                        JsonValue::Number(default_ttl_ms as f64),
+                    );
+                    object.insert(
+                        "default_ttl".to_string(),
+                        JsonValue::String(format_ttl_ms(default_ttl_ms)),
+                    );
                 }
                 if let Some(contract) = contract {
                     object.insert(

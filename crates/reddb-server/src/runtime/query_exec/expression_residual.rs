@@ -221,9 +221,17 @@ mod tests {
     const BASE: &str = "environment = 'stg' AND park_id = 'p1' AND completed_at IS NULL AND streamed_at IS NOT NULL";
 
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Path { Indexed, Old, Any }
+    enum Path {
+        Indexed,
+        Old,
+        Any,
+    }
 
-    struct Case { sql: String, params: Vec<Value>, path: Path }
+    struct Case {
+        sql: String,
+        params: Vec<Value>,
+        path: Path,
+    }
 
     fn cases() -> Vec<Case> {
         use Path::{Any, Indexed, Old};
@@ -269,13 +277,23 @@ mod tests {
         out
     }
 
-    fn reads() -> u64 { EXPRESSION_RESIDUAL_READS.with(|r| r.get()) }
-    fn exec(rt: &RedDBRuntime, sql: &str) { rt.execute_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")); }
+    fn reads() -> u64 {
+        EXPRESSION_RESIDUAL_READS.with(|r| r.get())
+    }
+    fn exec(rt: &RedDBRuntime, sql: &str) {
+        rt.execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
 
-    fn operators(mut node: Option<&crate::storage::query::planner::CanonicalLogicalNode>) -> Vec<String> {
+    fn operators(
+        mut node: Option<&crate::storage::query::planner::CanonicalLogicalNode>,
+    ) -> Vec<String> {
         let mut ops = Vec::new();
         while let Some(cur) = node {
-            ops.push(match cur.operator.as_str() { "table_scan" | "index_seek" => "scan".into(), other => other.into() });
+            ops.push(match cur.operator.as_str() {
+                "table_scan" | "index_seek" => "scan".into(),
+                other => other.into(),
+            });
             node = cur.children.first();
         }
         ops
@@ -288,22 +306,51 @@ mod tests {
         let planner = CanonicalPlanner::new(&db);
         for c in cases {
             let sql = c.sql.replace("{t}", "jobs");
-            let QueryExpr::Table(q) = reddb_rql::parser::parse(&sql).expect("parse").query else { panic!("{sql}") };
-            assert_eq!(operators(Some(&planner.build_over_candidates(&q, 1).root)), operators(Some(&planner.build(&QueryExpr::Table(q.clone())).root)), "{sql}");
+            let QueryExpr::Table(q) = reddb_rql::parser::parse(&sql).expect("parse").query else {
+                panic!("{sql}")
+            };
+            assert_eq!(
+                operators(Some(&planner.build_over_candidates(&q, 1).root)),
+                operators(Some(&planner.build(&QueryExpr::Table(q.clone())).root)),
+                "{sql}"
+            );
         }
     }
 
-    fn observe(rt: &RedDBRuntime, sql: &str, params: &[Value]) -> Result<(Vec<String>, Vec<String>), String> {
+    fn observe(
+        rt: &RedDBRuntime,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         rt.invalidate_result_cache();
-        let res = rt.execute_query_with_params(sql, params).map_err(|e| e.to_string())?.result;
-        let mut rows: Vec<_> = res.records.iter().map(|rec| {
-            let mut vals: Vec<_> = rec.iter_fields().map(|(k, v)| format!("{k}={v:?}")).collect();
-            vals.sort();
-            vals.join(", ")
-        }).collect();
+        let res = rt
+            .execute_query_with_params(sql, params)
+            .map_err(|e| e.to_string())?
+            .result;
+        let mut rows: Vec<_> = res
+            .records
+            .iter()
+            .map(|rec| {
+                let mut vals: Vec<_> = rec
+                    .iter_fields()
+                    .map(|(k, v)| format!("{k}={v:?}"))
+                    .collect();
+                vals.sort();
+                vals.join(", ")
+            })
+            .collect();
         let ordered = sql.contains("ORDER BY");
-        if !ordered { rows.sort(); }
-        Ok((if ordered || !sql.starts_with("SELECT * ") { res.columns } else { Vec::new() }, rows))
+        if !ordered {
+            rows.sort();
+        }
+        Ok((
+            if ordered || !sql.starts_with("SELECT * ") {
+                res.columns
+            } else {
+                Vec::new()
+            },
+            rows,
+        ))
     }
 
     fn observe_indexed(rt: &RedDBRuntime, c: &Case) -> Result<(Vec<String>, Vec<String>), String> {
@@ -321,17 +368,41 @@ mod tests {
 
     fn create_and_fill(rt: &RedDBRuntime, table: &str) {
         exec(rt, &format!("CREATE TABLE {table} (id TEXT PRIMARY KEY, environment TEXT, park_id TEXT, completed_at TEXT, streamed_at TEXT, window_start TEXT, reconcile_after TEXT, attempts INTEGER, note TEXT)"));
-        let rows: Vec<_> = (0..400).map(|i| {
-            let opt_s = |v: Option<&str>| v.map_or_else(|| "NULL".into(), |s| format!("'{s}'"));
-            let env = if i % 7 == 0 { "prd" } else { "stg" };
-            let comp = (i % 3 != 0).then(|| format!("2026-11-{:02}T00:00:00Z", 1 + i % 28));
-            let strm = (i % 4 != 1).then(|| format!("2026-11-{:02}T01:00:00Z", 1 + i % 27));
-            let win = format!("2026-11-{:02}T{:02}:00:00Z", 1 + i % 28, i % 24);
-            let rec = match (i / 5) % 5 { 0 => None, 1 => Some(""), 2 => Some("2026-10-01T00:00:00Z"), 3 => Some("2026-12-31T00:00:00Z"), _ => Some("2026-11-15T00:00:00Z") };
-            let att = if i % 6 == 0 { "NULL".into() } else { (i % 4).to_string() };
-            let note = match (i / 25) % 4 { 0 => None, 1 => Some("hello"), 2 => Some("HeLLo"), _ => Some("other") };
-            format!("('job-{i:04}','{env}','p{}',{},{},'{win}',{},{att},{})", i % 5, opt_s(comp.as_deref()), opt_s(strm.as_deref()), opt_s(rec), opt_s(note))
-        }).collect();
+        let rows: Vec<_> = (0..400)
+            .map(|i| {
+                let opt_s = |v: Option<&str>| v.map_or_else(|| "NULL".into(), |s| format!("'{s}'"));
+                let env = if i % 7 == 0 { "prd" } else { "stg" };
+                let comp = (i % 3 != 0).then(|| format!("2026-11-{:02}T00:00:00Z", 1 + i % 28));
+                let strm = (i % 4 != 1).then(|| format!("2026-11-{:02}T01:00:00Z", 1 + i % 27));
+                let win = format!("2026-11-{:02}T{:02}:00:00Z", 1 + i % 28, i % 24);
+                let rec = match (i / 5) % 5 {
+                    0 => None,
+                    1 => Some(""),
+                    2 => Some("2026-10-01T00:00:00Z"),
+                    3 => Some("2026-12-31T00:00:00Z"),
+                    _ => Some("2026-11-15T00:00:00Z"),
+                };
+                let att = if i % 6 == 0 {
+                    "NULL".into()
+                } else {
+                    (i % 4).to_string()
+                };
+                let note = match (i / 25) % 4 {
+                    0 => None,
+                    1 => Some("hello"),
+                    2 => Some("HeLLo"),
+                    _ => Some("other"),
+                };
+                format!(
+                    "('job-{i:04}','{env}','p{}',{},{},'{win}',{},{att},{})",
+                    i % 5,
+                    opt_s(comp.as_deref()),
+                    opt_s(strm.as_deref()),
+                    opt_s(rec),
+                    opt_s(note)
+                )
+            })
+            .collect();
         for batch in rows.chunks(100) {
             exec(rt, &format!("INSERT INTO {table} (id, environment, park_id, completed_at, streamed_at, window_start, reconcile_after, attempts, note) VALUES {}", batch.join(", ")));
         }
@@ -339,20 +410,34 @@ mod tests {
 
     fn differential(rt: &RedDBRuntime, indexes: &[&str], checkpoint: bool) {
         create_and_fill(rt, "jobs");
-        if checkpoint { rt.checkpoint().expect("rows on disk"); }
+        if checkpoint {
+            rt.checkpoint().expect("rows on disk");
+        }
         let cases = cases();
-        let scanned: Vec<_> = cases.iter().map(|c| {
-            let before = reads();
-            let obs = observe(rt, &c.sql.replace("{t}", "jobs"), &c.params);
-            assert_eq!(reads(), before, "no index yet: {}", c.sql);
-            obs
-        }).collect();
-        assert!(scanned.iter().filter_map(|o| o.as_ref().ok()).any(|(_, r)| r.len() > 1));
+        let scanned: Vec<_> = cases
+            .iter()
+            .map(|c| {
+                let before = reads();
+                let obs = observe(rt, &c.sql.replace("{t}", "jobs"), &c.params);
+                assert_eq!(reads(), before, "no index yet: {}", c.sql);
+                obs
+            })
+            .collect();
+        assert!(scanned
+            .iter()
+            .filter_map(|o| o.as_ref().ok())
+            .any(|(_, r)| r.len() > 1));
         assert!(scanned.iter().any(Result::is_err));
-        for idx in indexes { exec(rt, idx); }
-        if checkpoint { rt.checkpoint().expect("indexes on disk"); }
+        for idx in indexes {
+            exec(rt, idx);
+        }
+        if checkpoint {
+            rt.checkpoint().expect("indexes on disk");
+        }
         assert_plans_match(rt, &cases);
-        for (c, exp) in cases.iter().zip(&scanned) { assert_eq!(&observe_indexed(rt, c), exp, "{}", c.sql); }
+        for (c, exp) in cases.iter().zip(&scanned) {
+            assert_eq!(&observe_indexed(rt, c), exp, "{}", c.sql);
+        }
         for stmt in [
             "INSERT INTO jobs (id, environment, park_id, completed_at, streamed_at, window_start, reconcile_after, attempts, note) VALUES ('job-late','stg','p1',NULL,'2026-11-02T00:00:00Z','2026-11-30T00:00:00Z',NULL,2,'Hello')",
             "UPDATE jobs SET reconcile_after = '2026-12-31T00:00:00Z' WHERE id = 'job-0006'",
@@ -360,31 +445,54 @@ mod tests {
             "DELETE FROM jobs WHERE id = 'job-0036'",
         ] { exec(rt, stmt); }
         let indexed: Vec<_> = cases.iter().map(|c| observe_indexed(rt, c)).collect();
-        for idx in indexes { exec(rt, &format!("DROP INDEX {} ON jobs", idx.split_whitespace().nth(2).expect("name"))); }
-        let mismatches: Vec<_> = cases.iter().zip(&indexed).filter_map(|(c, act)| {
-            let before = reads();
-            let exp = observe(rt, &c.sql.replace("{t}", "jobs"), &c.params);
-            assert_eq!(reads(), before);
-            (*act != exp).then(|| format!("{}\n  indexed: {act:?}\n  scanned: {exp:?}", c.sql))
-        }).collect();
-        assert!(mismatches.is_empty(), "after changes:\n{}", mismatches.join("\n"));
+        for idx in indexes {
+            exec(
+                rt,
+                &format!(
+                    "DROP INDEX {} ON jobs",
+                    idx.split_whitespace().nth(2).expect("name")
+                ),
+            );
+        }
+        let mismatches: Vec<_> = cases
+            .iter()
+            .zip(&indexed)
+            .filter_map(|(c, act)| {
+                let before = reads();
+                let exp = observe(rt, &c.sql.replace("{t}", "jobs"), &c.params);
+                assert_eq!(reads(), before);
+                (*act != exp).then(|| format!("{}\n  indexed: {act:?}\n  scanned: {exp:?}", c.sql))
+            })
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "after changes:\n{}",
+            mismatches.join("\n")
+        );
     }
 
     #[test]
     fn expression_residual_matches_the_scan_over_resident_indexes() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
-        differential(&rt, &[
-            "CREATE INDEX jobs_environment ON jobs (environment) USING HASH",
-            "CREATE INDEX jobs_window_start ON jobs (window_start) USING BTREE",
-        ], false);
+        differential(
+            &rt,
+            &[
+                "CREATE INDEX jobs_environment ON jobs (environment) USING HASH",
+                "CREATE INDEX jobs_window_start ON jobs (window_start) USING BTREE",
+            ],
+            false,
+        );
     }
 
     #[test]
     fn expression_residual_matches_the_scan_over_paged_composite_indexes() {
         let dir = tempfile::tempdir().expect("dir");
         let mut rt = RedDBRuntime::with_options(
-            RedDBOptions::persistent(dir.path().join("jobs.rdb")).with_memory_budget(256 * 1024 * 1024).with_bounded_disk_residency(true),
-        ).expect("rt");
+            RedDBOptions::persistent(dir.path().join("jobs.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("rt");
         drop(rt.background_tasks.take());
         differential(&rt, &[
             "CREATE INDEX jobs_window ON jobs (environment, park_id, completed_at, streamed_at, window_start, id)",
@@ -400,17 +508,35 @@ mod tests {
         exec(&rt, "CREATE INDEX t_a ON t (a) USING HASH");
         let store = rt.index_store_ref();
         let lookup = |pred: &str| {
-            let QueryExpr::Table(q) = reddb_rql::parser::parse(&format!("SELECT a FROM t WHERE {pred}")).expect("parse").query else { panic!("table") };
+            let QueryExpr::Table(q) =
+                reddb_rql::parser::parse(&format!("SELECT a FROM t WHERE {pred}"))
+                    .expect("parse")
+                    .query
+            else {
+                panic!("table")
+            };
             let filter = reddb_rql::sql_lowering::effective_table_filter(&q).expect("filter");
             super::lookup_filter(&filter, "t", store).map(|l| format!("{l:?}"))
         };
         assert_eq!(lookup("a = 'x' AND c > 1").map(|_| ()), None);
-        let admitted = lookup("a = 'x' AND c > 1 AND UPPER(b) = 'Y' AND COALESCE(c, 0) + 1 > 2").expect("pure");
-        assert!(!admitted.contains("CompareExpr") && admitted.contains("\"a\"") && admitted.contains("\"c\""), "{admitted}");
+        let admitted = lookup("a = 'x' AND c > 1 AND UPPER(b) = 'Y' AND COALESCE(c, 0) + 1 > 2")
+            .expect("pure");
+        assert!(
+            !admitted.contains("CompareExpr")
+                && admitted.contains("\"a\"")
+                && admitted.contains("\"c\""),
+            "{admitted}"
+        );
         for rej in [
-            "UPPER(b) = 'Y' AND a = 'x'", "a = 'x' AND (UPPER(b) = 'Y' OR c = 1)",
-            "a = 'x' AND NOT (UPPER(b) = 'Y')", "a = 'x' AND UPPER(b) = 'Y' AND c > 1",
-            "c > 1 AND UPPER(b) = 'Y'", "a = 'x' AND EMBED(b) IS NOT NULL", "a = 'x' AND PG_TRY_ADVISORY_LOCK(c) = true",
-        ] { assert_eq!(lookup(rej), None, "{rej}"); }
+            "UPPER(b) = 'Y' AND a = 'x'",
+            "a = 'x' AND (UPPER(b) = 'Y' OR c = 1)",
+            "a = 'x' AND NOT (UPPER(b) = 'Y')",
+            "a = 'x' AND UPPER(b) = 'Y' AND c > 1",
+            "c > 1 AND UPPER(b) = 'Y'",
+            "a = 'x' AND EMBED(b) IS NOT NULL",
+            "a = 'x' AND PG_TRY_ADVISORY_LOCK(c) = true",
+        ] {
+            assert_eq!(lookup(rej), None, "{rej}");
+        }
     }
 }

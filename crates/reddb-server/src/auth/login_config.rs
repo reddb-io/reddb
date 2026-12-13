@@ -93,15 +93,26 @@ const fn setting_def(
     kind: Kind,
     default: &'static str,
 ) -> Setting {
-    Setting { key, env, kind, default }
+    Setting {
+        key,
+        env,
+        kind,
+        default,
+    }
 }
 
 const fn count(max: u64) -> Kind {
     Kind::Count { min: 0, max }
 }
 
-const SECS: Kind = Kind::Secs { min: 0, max: MAX_DURATION_SECS };
-const MAX_KEYS: Kind = Kind::Count { min: 1, max: 10_000_000 };
+const SECS: Kind = Kind::Secs {
+    min: 0,
+    max: MAX_DURATION_SECS,
+};
+const MAX_KEYS: Kind = Kind::Count {
+    min: 1,
+    max: 10_000_000,
+};
 
 use super::login_guard as g;
 use super::login_rate_limit as r;
@@ -109,37 +120,175 @@ use super::login_rate_limit as r;
 /// Every setting. The defaults mirror the constants of the two modules; a
 /// test checks that resolving them yields the built-in defaults.
 pub const SETTINGS: &[Setting] = &[
-    setting_def("auth.login.principal.burst", r::ENV_PRINCIPAL_BURST, count(1_000_000), "10"),
-    setting_def("auth.login.principal.refill_per_sec", r::ENV_PRINCIPAL_REFILL_PER_SEC, Kind::Rate, "1"),
-    setting_def("auth.login.source.burst", r::ENV_SOURCE_BURST, count(1_000_000), "0"),
-    setting_def("auth.login.source.refill_per_sec", r::ENV_SOURCE_REFILL_PER_SEC, Kind::Rate, "2"),
-    setting_def("auth.login.scram.burst", r::ENV_SCRAM_BURST, count(1_000_000), "100"),
-    setting_def("auth.login.scram.refill_per_sec", r::ENV_SCRAM_REFILL_PER_SEC, Kind::Rate, "1"),
-    setting_def("auth.login.max_keys", r::ENV_MAX_TRACKED_KEYS, MAX_KEYS, "10000"),
-    setting_def("auth.login.ban.source", g::ENV_SOURCE_BAN, Kind::Switch, "off"),
-    setting_def("auth.login.ban.max_retry", g::ENV_SOURCE_MAX_RETRY, count(1_000), "5"),
-    setting_def("auth.login.ban.find_time_secs", g::ENV_SOURCE_FIND_TIME_SECS, SECS, "600"),
-    setting_def("auth.login.ban.ban_time_secs", g::ENV_SOURCE_BAN_TIME_SECS, SECS, "600"),
-    setting_def("auth.login.ban.factor", g::ENV_SOURCE_BAN_FACTOR, Kind::Factor, "1"),
-    setting_def("auth.login.ban.max_time_secs", g::ENV_SOURCE_MAX_TIME_SECS, SECS, "86400"),
-    setting_def("auth.login.ban.recidive.max_bans", g::ENV_RECIDIVE_MAX_BANS, count(64), "5"),
-    setting_def("auth.login.ban.recidive.find_time_secs", g::ENV_RECIDIVE_FIND_TIME_SECS, SECS, "86400"),
-    setting_def("auth.login.ban.recidive.ban_time_secs", g::ENV_RECIDIVE_BAN_TIME_SECS, SECS, ""),
-    setting_def("auth.login.ban.ignore_cidrs", g::ENV_IGNORE_CIDRS, Kind::Cidrs, g::DEFAULT_IGNORE_CIDRS),
-    setting_def("auth.login.account_delay.mode", g::ENV_ACCOUNT_DELAY, Kind::DelayMode, "auto"),
-    setting_def("auth.login.account_delay.threshold", g::ENV_ACCOUNT_DELAY_THRESHOLD, count(1_000_000), "5"),
-    setting_def("auth.login.account_delay.min_ms", g::ENV_ACCOUNT_MIN_DELAY_MS, Kind::Millis, "1000"),
-    setting_def("auth.login.account_delay.max_ms", g::ENV_ACCOUNT_MAX_DELAY_MS, Kind::Millis, "30000"),
-    setting_def("auth.login.account_delay.failure_reset_secs", g::ENV_ACCOUNT_FAILURE_RESET_SECS, SECS, "900"),
-    setting_def("auth.login.account_delay.all_sources_threshold", g::ENV_ALL_SOURCES_THRESHOLD, count(1_000_000), "50"),
-    setting_def("auth.login.known_source_ttl_secs", g::ENV_KNOWN_SOURCE_TTL_SECS, SECS, "2592000"),
-    setting_def("auth.login.account_lock.failures", g::ENV_ACCOUNT_LOCK_FAILURES, count(1_000_000), "0"),
-    setting_def("auth.login.account_lock.secs", g::ENV_ACCOUNT_LOCK_SECS, SECS, "900"),
-    setting_def("auth.login.guard.max_keys", g::ENV_MAX_TRACKED_KEYS, MAX_KEYS, "10000"),
+    setting_def(
+        "auth.login.principal.burst",
+        r::ENV_PRINCIPAL_BURST,
+        count(1_000_000),
+        "10",
+    ),
+    setting_def(
+        "auth.login.principal.refill_per_sec",
+        r::ENV_PRINCIPAL_REFILL_PER_SEC,
+        Kind::Rate,
+        "1",
+    ),
+    setting_def(
+        "auth.login.source.burst",
+        r::ENV_SOURCE_BURST,
+        count(1_000_000),
+        "0",
+    ),
+    setting_def(
+        "auth.login.source.refill_per_sec",
+        r::ENV_SOURCE_REFILL_PER_SEC,
+        Kind::Rate,
+        "2",
+    ),
+    setting_def(
+        "auth.login.scram.burst",
+        r::ENV_SCRAM_BURST,
+        count(1_000_000),
+        "100",
+    ),
+    setting_def(
+        "auth.login.scram.refill_per_sec",
+        r::ENV_SCRAM_REFILL_PER_SEC,
+        Kind::Rate,
+        "1",
+    ),
+    setting_def(
+        "auth.login.max_keys",
+        r::ENV_MAX_TRACKED_KEYS,
+        MAX_KEYS,
+        "10000",
+    ),
+    setting_def(
+        "auth.login.ban.source",
+        g::ENV_SOURCE_BAN,
+        Kind::Switch,
+        "off",
+    ),
+    setting_def(
+        "auth.login.ban.max_retry",
+        g::ENV_SOURCE_MAX_RETRY,
+        count(1_000),
+        "5",
+    ),
+    setting_def(
+        "auth.login.ban.find_time_secs",
+        g::ENV_SOURCE_FIND_TIME_SECS,
+        SECS,
+        "600",
+    ),
+    setting_def(
+        "auth.login.ban.ban_time_secs",
+        g::ENV_SOURCE_BAN_TIME_SECS,
+        SECS,
+        "600",
+    ),
+    setting_def(
+        "auth.login.ban.factor",
+        g::ENV_SOURCE_BAN_FACTOR,
+        Kind::Factor,
+        "1",
+    ),
+    setting_def(
+        "auth.login.ban.max_time_secs",
+        g::ENV_SOURCE_MAX_TIME_SECS,
+        SECS,
+        "86400",
+    ),
+    setting_def(
+        "auth.login.ban.recidive.max_bans",
+        g::ENV_RECIDIVE_MAX_BANS,
+        count(64),
+        "5",
+    ),
+    setting_def(
+        "auth.login.ban.recidive.find_time_secs",
+        g::ENV_RECIDIVE_FIND_TIME_SECS,
+        SECS,
+        "86400",
+    ),
+    setting_def(
+        "auth.login.ban.recidive.ban_time_secs",
+        g::ENV_RECIDIVE_BAN_TIME_SECS,
+        SECS,
+        "",
+    ),
+    setting_def(
+        "auth.login.ban.ignore_cidrs",
+        g::ENV_IGNORE_CIDRS,
+        Kind::Cidrs,
+        g::DEFAULT_IGNORE_CIDRS,
+    ),
+    setting_def(
+        "auth.login.account_delay.mode",
+        g::ENV_ACCOUNT_DELAY,
+        Kind::DelayMode,
+        "auto",
+    ),
+    setting_def(
+        "auth.login.account_delay.threshold",
+        g::ENV_ACCOUNT_DELAY_THRESHOLD,
+        count(1_000_000),
+        "5",
+    ),
+    setting_def(
+        "auth.login.account_delay.min_ms",
+        g::ENV_ACCOUNT_MIN_DELAY_MS,
+        Kind::Millis,
+        "1000",
+    ),
+    setting_def(
+        "auth.login.account_delay.max_ms",
+        g::ENV_ACCOUNT_MAX_DELAY_MS,
+        Kind::Millis,
+        "30000",
+    ),
+    setting_def(
+        "auth.login.account_delay.failure_reset_secs",
+        g::ENV_ACCOUNT_FAILURE_RESET_SECS,
+        SECS,
+        "900",
+    ),
+    setting_def(
+        "auth.login.account_delay.all_sources_threshold",
+        g::ENV_ALL_SOURCES_THRESHOLD,
+        count(1_000_000),
+        "50",
+    ),
+    setting_def(
+        "auth.login.known_source_ttl_secs",
+        g::ENV_KNOWN_SOURCE_TTL_SECS,
+        SECS,
+        "2592000",
+    ),
+    setting_def(
+        "auth.login.account_lock.failures",
+        g::ENV_ACCOUNT_LOCK_FAILURES,
+        count(1_000_000),
+        "0",
+    ),
+    setting_def(
+        "auth.login.account_lock.secs",
+        g::ENV_ACCOUNT_LOCK_SECS,
+        SECS,
+        "900",
+    ),
+    setting_def(
+        "auth.login.guard.max_keys",
+        g::ENV_MAX_TRACKED_KEYS,
+        MAX_KEYS,
+        "10000",
+    ),
     setting_def(
         SESSION_TTL_KEY,
         ENV_SESSION_TTL_SECS,
-        Kind::Secs { min: SESSION_TTL_MIN_SECS, max: SESSION_TTL_MAX_SECS },
+        Kind::Secs {
+            min: SESSION_TTL_MIN_SECS,
+            max: SESSION_TTL_MAX_SECS,
+        },
         "3600",
     ),
 ];
@@ -308,7 +457,11 @@ pub fn resolve(
         if override_env {
             chosen.push((setting.env, value.clone()));
         }
-        effective.push(Effective { key: setting.key, value, source });
+        effective.push(Effective {
+            key: setting.key,
+            value,
+            source,
+        });
     }
     let lookup = |name: &str| {
         chosen
@@ -474,10 +627,16 @@ mod tests {
         for (key, value) in [
             ("auth.login.principal.burst", Value::Integer(0)),
             ("auth.login.principal.refill_per_sec", Value::Float(0.5)),
-            ("auth.login.ban.ban_time_secs", Value::Integer(MAX_DURATION_SECS as i64)),
+            (
+                "auth.login.ban.ban_time_secs",
+                Value::Integer(MAX_DURATION_SECS as i64),
+            ),
             ("auth.login.ban.source", Value::Boolean(true)),
             ("auth.login.account_delay.mode", Value::text("auto")),
-            ("auth.login.ban.ignore_cidrs", Value::text("10.0.0.0/8, ::1/128")),
+            (
+                "auth.login.ban.ignore_cidrs",
+                Value::text("10.0.0.0/8, ::1/128"),
+            ),
             (SESSION_TTL_KEY, Value::Integer(60)),
             ("durability.mode", Value::text("anything")),
         ] {
@@ -486,13 +645,22 @@ mod tests {
         for (key, value) in [
             ("auth.login.principal.burst", Value::Integer(-1)),
             ("auth.login.principal.burst", Value::text("ten")),
-            ("auth.login.principal.refill_per_sec", Value::Float(f64::NAN)),
+            (
+                "auth.login.principal.refill_per_sec",
+                Value::Float(f64::NAN),
+            ),
             ("auth.login.ban.max_retry", Value::Integer(1_001)),
-            ("auth.login.ban.ban_time_secs", Value::Integer(MAX_DURATION_SECS as i64 + 1)),
+            (
+                "auth.login.ban.ban_time_secs",
+                Value::Integer(MAX_DURATION_SECS as i64 + 1),
+            ),
             ("auth.login.ban.factor", Value::Integer(0)),
             ("auth.login.ban.source", Value::text("maybe")),
             ("auth.login.account_delay.mode", Value::text("sometimes")),
-            ("auth.login.ban.ignore_cidrs", Value::text("10.0.0.0/8, nope")),
+            (
+                "auth.login.ban.ignore_cidrs",
+                Value::text("10.0.0.0/8, nope"),
+            ),
             (SESSION_TTL_KEY, Value::Integer(59)),
             (SESSION_TTL_KEY, Value::Integer(30 * 24 * 3600 + 1)),
             ("auth.login.max_keys", Value::Integer(0)),
@@ -500,7 +668,12 @@ mod tests {
             ("AUTH.LOGIN.PRINCIPAL.BURST", Value::text("x")),
         ] {
             let error = validate(key, &value).expect_err(key);
-            assert!(error.to_ascii_lowercase().contains(&key.to_ascii_lowercase()), "{error}");
+            assert!(
+                error
+                    .to_ascii_lowercase()
+                    .contains(&key.to_ascii_lowercase()),
+                "{error}"
+            );
         }
     }
 

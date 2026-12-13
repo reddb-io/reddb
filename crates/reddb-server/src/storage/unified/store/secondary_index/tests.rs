@@ -13,7 +13,9 @@ impl SecondaryIndexProjector for IdentityProjection {
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError> {
         if self.visits.fetch_add(1, Ordering::SeqCst) == self.fail_at {
-            return Err(StoreError::Io(std::io::Error::other("injected projection failure")));
+            return Err(StoreError::Io(std::io::Error::other(
+                "injected projection failure",
+            )));
         }
         key[..8].copy_from_slice(&(entity.id.raw() % 3).to_be_bytes());
         Ok(Some(8))
@@ -29,7 +31,10 @@ fn config() -> UnifiedStoreConfig {
 }
 
 fn identity() -> SecondaryIndexIdentity {
-    SecondaryIndexIdentity { codec_version: 1, definition: [42; 32] }
+    SecondaryIndexIdentity {
+        codec_version: 1,
+        definition: [42; 32],
+    }
 }
 
 fn open_fixture(name: &str) -> (tempfile::TempDir, PathBuf, Arc<AtomicUsize>, UnifiedStore) {
@@ -44,13 +49,22 @@ fn reopen(path: &Path) -> UnifiedStore {
     UnifiedStore::open_with_config(path, config()).expect("reopen")
 }
 
-fn register_on(store: &UnifiedStore, collection: &str, id: SecondaryIndexIdentity, visits: &Arc<AtomicUsize>, fail_at: usize) {
+fn register_on(
+    store: &UnifiedStore,
+    collection: &str,
+    id: SecondaryIndexIdentity,
+    visits: &Arc<AtomicUsize>,
+    fail_at: usize,
+) {
     store
         .register_secondary_index(
             collection,
             "by_remainder",
             id,
-            Arc::new(IdentityProjection { visits: Arc::clone(visits), fail_at }),
+            Arc::new(IdentityProjection {
+                visits: Arc::clone(visits),
+                fail_at,
+            }),
         )
         .expect("register secondary");
 }
@@ -60,7 +74,12 @@ fn register(store: &UnifiedStore, visits: &Arc<AtomicUsize>, fail_at: usize) {
 }
 
 fn insert(store: &UnifiedStore, id: u64) {
-    store.insert("rows", UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![])).expect("insert");
+    store
+        .insert(
+            "rows",
+            UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]),
+        )
+        .expect("insert");
 }
 
 fn insert_range(store: &UnifiedStore, end: u64) {
@@ -70,7 +89,9 @@ fn insert_range(store: &UnifiedStore, end: u64) {
 }
 
 fn get_index(store: &UnifiedStore) -> SecondaryIndexRead {
-    store.secondary_index("rows", "by_remainder", &identity()).expect("index")
+    store
+        .secondary_index("rows", "by_remainder", &identity())
+        .expect("index")
 }
 
 fn postings(tree: &SecondaryIndexRead) -> Vec<(u64, u64)> {
@@ -102,23 +123,38 @@ fn cold_versioned_update_projects_only_changed_rows_and_recovers_count() {
     let store = reopen(&path);
     register(&store, &visits, usize::MAX);
     store.register_count_index("rows").unwrap();
-    let mut old = store.try_get("rows", EntityId::new(3), 65536).unwrap().unwrap();
+    let mut old = store
+        .try_get("rows", EntityId::new(3), 65536)
+        .unwrap()
+        .unwrap();
     old.set_xmax(7);
     let mut new = UnifiedEntity::table_row(EntityId::new(257), "rows", 3, vec![]);
     new.set_xmin(7);
-    store.install_versioned_table_row_update("rows", old, new, None).unwrap();
+    store
+        .install_versioned_table_row_update("rows", old, new, None)
+        .unwrap();
     let before = visits.load(Ordering::SeqCst);
     store.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 3);
     drop(store);
 
     let reopened = reopen(&path);
-    assert_eq!(reopened.try_count_from_index("rows", None).unwrap(), Some(256));
+    assert_eq!(
+        reopened.try_count_from_index("rows", None).unwrap(),
+        Some(256)
+    );
     let index = get_index(&reopened);
     let entries = postings(&index);
     assert_eq!(entries.len(), 257);
     assert!(entries.contains(&(0, 3)) && entries.contains(&(2, 257)));
-    assert_eq!(reopened.try_get("rows", EntityId::new(3), 65536).unwrap().unwrap().xmax, 7);
+    assert_eq!(
+        reopened
+            .try_get("rows", EntityId::new(3), 65536)
+            .unwrap()
+            .unwrap()
+            .xmax,
+        7
+    );
     drop(index);
     register(&reopened, &visits, usize::MAX);
     reopened.register_count_index("rows").unwrap();
@@ -129,11 +165,17 @@ fn cold_versioned_update_projects_only_changed_rows_and_recovers_count() {
     drop(reopened);
 
     let collected = reopen(&path);
-    assert_eq!(collected.try_count_from_index("rows", None).unwrap(), Some(256));
+    assert_eq!(
+        collected.try_count_from_index("rows", None).unwrap(),
+        Some(256)
+    );
     let entries = postings(&get_index(&collected));
     assert_eq!(entries.len(), 256);
     assert!(!entries.contains(&(0, 3)) && entries.contains(&(2, 257)));
-    assert!(collected.try_get("rows", EntityId::new(3), 65536).unwrap().is_none());
+    assert!(collected
+        .try_get("rows", EntityId::new(3), 65536)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -145,7 +187,13 @@ fn cold_logged_removal_batch_projects_only_the_removed_keys() {
     store.persist().unwrap();
 
     let removed: Vec<_> = (1..=256).map(EntityId::new).collect();
-    assert_eq!(store.delete_batch_between_walks("rows", &removed).unwrap().len(), 256);
+    assert_eq!(
+        store
+            .delete_batch_between_walks("rows", &removed)
+            .unwrap()
+            .len(),
+        256
+    );
     let before = visits.load(Ordering::SeqCst);
     store.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 256);
@@ -154,9 +202,17 @@ fn cold_logged_removal_batch_projects_only_the_removed_keys() {
     let reopened = reopen(&path);
     register(&reopened, &visits, usize::MAX);
     reopened.register_count_index("rows").unwrap();
-    assert_eq!(reopened.try_count_from_index("rows", None).unwrap(), Some(768));
+    assert_eq!(
+        reopened.try_count_from_index("rows", None).unwrap(),
+        Some(768)
+    );
     let expected: std::collections::BTreeSet<_> = (257..=1024).map(|id| (id % 3, id)).collect();
-    assert_eq!(postings(&get_index(&reopened)).into_iter().collect::<std::collections::BTreeSet<_>>(), expected);
+    assert_eq!(
+        postings(&get_index(&reopened))
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
 }
 
 #[test]
@@ -169,7 +225,9 @@ fn cold_logged_removal_recovers_before_and_after_catalog_publication() {
         register(&store, &visits, usize::MAX);
         store.register_count_index("rows").unwrap();
         store.delete_batch("rows", &[EntityId::new(3)]).unwrap();
-        store.try_set_config_tree("app.color", &crate::serde_json::json!("blue")).unwrap();
+        store
+            .try_set_config_tree("app.color", &crate::serde_json::json!("blue"))
+            .unwrap();
         std::env::set_var(std::env::var(HOOK).unwrap(), "1");
         store.persist().unwrap();
         panic!("checkpoint did not reach the selected publication phase");
@@ -182,7 +240,9 @@ fn cold_logged_removal_recovers_before_and_after_catalog_publication() {
         register(&store, &visits, usize::MAX);
         store.register_count_index("rows").unwrap();
         insert_range(&store, 64);
-        store.try_set_config_tree("app.color", &crate::serde_json::json!("red")).unwrap();
+        store
+            .try_set_config_tree("app.color", &crate::serde_json::json!("red"))
+            .unwrap();
         store.persist().unwrap();
         drop(store);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -193,12 +253,22 @@ fn cold_logged_removal_recovers_before_and_after_catalog_publication() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{hook}");
         let reopened = reopen(&path);
-        assert_eq!(reopened.try_get_config("app.color").unwrap(), Some(reddb_types::Value::text("blue")), "{hook}");
-        assert!(reopened.try_get("rows", EntityId::new(3), 65536).unwrap().is_none());
+        assert_eq!(
+            reopened.try_get_config("app.color").unwrap(),
+            Some(reddb_types::Value::text("blue")),
+            "{hook}"
+        );
+        assert!(reopened
+            .try_get("rows", EntityId::new(3), 65536)
+            .unwrap()
+            .is_none());
         register(&reopened, &visits, usize::MAX);
         reopened.register_count_index("rows").unwrap();
         reopened.persist().unwrap();
-        assert_eq!(reopened.try_count_from_index("rows", None).unwrap(), Some(63));
+        assert_eq!(
+            reopened.try_count_from_index("rows", None).unwrap(),
+            Some(63)
+        );
         let entries = postings(&get_index(&reopened));
         assert_eq!(entries.len(), 63);
         assert!(!entries.contains(&(0, 3)));
@@ -213,9 +283,13 @@ fn sparse_keyed_checkpoint_reuses_trees_and_replaces_physical_candidates() {
     let visits = Arc::new(AtomicUsize::new(0));
     let key = "app.color";
     for n in 0..128 {
-        store.try_set_config_tree(&format!("app.key{n}"), &crate::serde_json::json!(n)).unwrap();
+        store
+            .try_set_config_tree(&format!("app.key{n}"), &crate::serde_json::json!(n))
+            .unwrap();
     }
-    store.try_set_config_tree(key, &crate::serde_json::json!("red")).unwrap();
+    store
+        .try_set_config_tree(key, &crate::serde_json::json!("red"))
+        .unwrap();
     register_on(&store, "red.config", identity(), &visits, usize::MAX);
     store.persist().unwrap();
     drop(store);
@@ -225,18 +299,25 @@ fn sparse_keyed_checkpoint_reuses_trees_and_replaces_physical_candidates() {
     let old = store.try_get_config_entity(key).unwrap().unwrap().id;
     let primary = Arc::downgrade(&store.btree_indices.read()["red.config"]);
     let candidates = Arc::downgrade(&store.key_indices.read()["red.config"].tree);
-    store.try_set_config_tree(key, &crate::serde_json::json!("blue")).unwrap();
+    store
+        .try_set_config_tree(key, &crate::serde_json::json!("blue"))
+        .unwrap();
     let new = store.try_get_config_entity(key).unwrap().unwrap().id;
     assert_ne!(old, new);
     let before = visits.load(Ordering::SeqCst);
     store.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 2);
     assert!(primary.ptr_eq(&Arc::downgrade(&store.btree_indices.read()["red.config"])));
-    assert!(candidates.ptr_eq(&Arc::downgrade(&store.key_indices.read()["red.config"].tree)));
+    assert!(candidates.ptr_eq(&Arc::downgrade(
+        &store.key_indices.read()["red.config"].tree
+    )));
     drop(store);
 
     let store = reopen(&path);
-    assert_eq!(store.try_get_config(key).unwrap(), Some(reddb_types::Value::text("blue")));
+    assert_eq!(
+        store.try_get_config(key).unwrap(),
+        Some(reddb_types::Value::text("blue"))
+    );
     let keys = store.key_indices.read();
     let tree = &keys["red.config"].tree;
     let fingerprint = reddb_file::native_key_index::fingerprint(key);
@@ -247,13 +328,19 @@ fn sparse_keyed_checkpoint_reuses_trees_and_replaces_physical_candidates() {
     let pinned = Arc::clone(tree);
     drop(keys);
     register_on(&store, "red.config", identity(), &visits, usize::MAX);
-    store.try_set_config_tree(key, &crate::serde_json::json!("green")).unwrap();
+    store
+        .try_set_config_tree(key, &crate::serde_json::json!("green"))
+        .unwrap();
     let before = visits.load(Ordering::SeqCst);
     store.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 129);
     let blue = reddb_file::native_key_index::encode_candidate(&fingerprint, new.raw());
     assert!(pinned.get(&blue).unwrap().is_some());
-    assert!(store.key_indices.read()["red.config"].tree.get(&blue).unwrap().is_none());
+    assert!(store.key_indices.read()["red.config"]
+        .tree
+        .get(&blue)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -318,7 +405,11 @@ fn secondary_rebuild_larger_than_one_run_merges_its_sorted_runs() {
     assert_eq!(postings(&get_index(&store)), expected);
     drop(store);
     let scrub = crate::storage::compact::scrub_paged(&path).expect("offline verification");
-    assert!(scrub.trees.findings.is_empty(), "{:?}", scrub.trees.findings);
+    assert!(
+        scrub.trees.findings.is_empty(),
+        "{:?}",
+        scrub.trees.findings
+    );
     assert_eq!(scrub.unclassified_pages, 0, "the run trees leaked pages");
 }
 
@@ -342,7 +433,9 @@ fn secondary_cold_reopen_keeps_postings_without_backfill() {
         assert_eq!(postings(&index), expected);
         let mut different = identity();
         different.definition[0] ^= 1;
-        assert!(store.secondary_index("rows", "by_remainder", &different).is_none());
+        assert!(store
+            .secondary_index("rows", "by_remainder", &different)
+            .is_none());
         store.persist().expect("no-op checkpoint");
         assert_eq!(visits.load(Ordering::SeqCst), 513);
     }
@@ -365,7 +458,12 @@ fn secondary_generation_replacement_preserves_pinned_reader_and_invalidates_with
     let store = reopen(&path);
     insert(&store, 9);
     store.persist().expect("changed data without projector");
-    assert!(store.secondary_index("rows", "by_remainder", &identity()).is_none(), "old generation cannot be trusted for new data");
+    assert!(
+        store
+            .secondary_index("rows", "by_remainder", &identity())
+            .is_none(),
+        "old generation cannot be trusted for new data"
+    );
     register(&store, &visits, usize::MAX);
     store.persist().expect("prepare missing index");
     assert_eq!(postings(&get_index(&store)).len(), 9);
@@ -404,19 +502,33 @@ fn secondary_empty_reopen_drop_and_definition_change_are_not_stale_hits() {
     let mut replacement = identity();
     replacement.definition[1] ^= 1;
     register_on(&store, "rows", replacement.clone(), &visits, usize::MAX);
-    assert!(store.secondary_index("rows", "by_remainder", &replacement).is_none());
+    assert!(store
+        .secondary_index("rows", "by_remainder", &replacement)
+        .is_none());
     store.persist().expect("publish new definition");
     let indexed_version = store.pager().unwrap().header().unwrap().version;
     assert!(indexed_version >= reddb_file::file_format::PAGE_SECONDARY_INDEX_FILE_VERSION);
-    assert!(store.secondary_index("rows", "by_remainder", &identity()).is_none());
+    assert!(store
+        .secondary_index("rows", "by_remainder", &identity())
+        .is_none());
     assert_eq!(postings(&old), vec![(1, 1)]);
     store.unregister_secondary_index("rows", "by_remainder");
     store.persist().expect("publish drop");
     assert_eq!(postings(&old), vec![(1, 1)]);
     drop((old, store));
     let store = reopen(&path);
-    assert!(store.secondary_index("rows", "by_remainder", &replacement).is_none());
-    assert_eq!(store.pager().expect("pager").header().expect("header").version, indexed_version);
+    assert!(store
+        .secondary_index("rows", "by_remainder", &replacement)
+        .is_none());
+    assert_eq!(
+        store
+            .pager()
+            .expect("pager")
+            .header()
+            .expect("header")
+            .version,
+        indexed_version
+    );
 }
 
 #[test]
@@ -444,7 +556,12 @@ fn secondary_crash_before_and_after_catalog_recovers_complete_generations() {
             .env(hook, "1")
             .output()
             .expect("child process");
-        assert_eq!(output.status.code(), Some(code), "{hook}: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{hook}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let store = reopen(&path);
         if code == 195 {
             assert_eq!(postings(&get_index(&store)).len(), 21);
@@ -465,27 +582,39 @@ fn secondary_cursor_pins_pages_and_corruption_is_not_an_empty_lookup() {
     insert(&store, 1);
     register(&store, &visits, usize::MAX);
     store.persist().expect("initial");
-    let mut cursor = get_index(&store).candidates(&1u64.to_be_bytes()).expect("pinned cursor");
+    let mut cursor = get_index(&store)
+        .candidates(&1u64.to_be_bytes())
+        .expect("pinned cursor");
     for id in 2..=5 {
         insert(&store, id);
         store.persist().expect("replace");
     }
-    assert_eq!(cursor.next_id().expect("old reader"), Some(EntityId::new(1)));
+    assert_eq!(
+        cursor.next_id().expect("old reader"),
+        Some(EntityId::new(1))
+    );
     assert_eq!(cursor.next_id().expect("old reader end"), None);
     drop(cursor);
 
     let current = get_index(&store);
-    assert!(current.candidates(&vec![0; SECONDARY_KEY_BYTES_MAX + 1]).is_err());
+    assert!(current
+        .candidates(&vec![0; SECONDARY_KEY_BYTES_MAX + 1])
+        .is_err());
     let root = current.root_page_id();
     let pager = store.pager().expect("pager");
     let original = pager.read_page(root).expect("original leaf");
-    pager.write_page(root, Page::new(PageType::Overflow, root)).expect("inject wrong page kind");
+    pager
+        .write_page(root, Page::new(PageType::Overflow, root))
+        .expect("inject wrong page kind");
     let failed = match current.candidates(&1u64.to_be_bytes()) {
         Err(_) => true,
         Ok(mut c) => c.next_id().is_err(),
     };
     pager.write_page(root, original).expect("restore fixture");
-    assert!(failed, "unreadable index must not produce a successful empty lookup");
+    assert!(
+        failed,
+        "unreadable index must not produce a successful empty lookup"
+    );
 }
 
 #[test]
@@ -496,18 +625,27 @@ fn secondary_constant_live_data_churn_reuses_pages() {
     for cycle in 0..120 {
         for id in 1..=10 {
             if cycle > 0 {
-                assert!(store.delete("rows", EntityId::new((cycle - 1) * 10 + id)).expect("delete prior row"));
+                assert!(store
+                    .delete("rows", EntityId::new((cycle - 1) * 10 + id))
+                    .expect("delete prior row"));
             }
             insert(&store, cycle * 10 + id);
         }
         store.persist().expect("churn checkpoint");
         assert_eq!(postings(&get_index(&store)).len(), 10);
-        let pages = store.pager().expect("pager").page_count().expect("page count");
+        let pages = store
+            .pager()
+            .expect("pager")
+            .page_count()
+            .expect("page count");
         if cycle == 19 {
             warmed_pages = pages;
         }
         if cycle >= 20 {
-            assert!(pages <= warmed_pages + 4, "constant live data grew: {warmed_pages} -> {pages} pages at cycle {cycle}");
+            assert!(
+                pages <= warmed_pages + 4,
+                "constant live data grew: {warmed_pages} -> {pages} pages at cycle {cycle}"
+            );
         }
     }
 }

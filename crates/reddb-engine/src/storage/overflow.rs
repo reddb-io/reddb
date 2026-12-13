@@ -45,11 +45,17 @@ pub enum OverflowError {
     /// A page declared a payload longer than the per-page capacity.
     #[error(
         "overflow page {} declares payload_len {} (max {})",
-        page_id, len, OVERFLOW_PAYLOAD_PER_PAGE
+        page_id,
+        len,
+        OVERFLOW_PAYLOAD_PER_PAGE
     )]
     PayloadTooLarge { page_id: u32, len: u32 },
     /// The advertised `total_len` disagrees with what the chain actually holds.
-    #[error("overflow chain length mismatch: expected {} bytes, chain holds {}", expected, actual)]
+    #[error(
+        "overflow chain length mismatch: expected {} bytes, chain holds {}",
+        expected,
+        actual
+    )]
     LengthMismatch { expected: u64, actual: u64 },
     /// Caller asked to free a non-overflow page as a chain head.
     #[error("free called with non-overflow head page {page_id}")]

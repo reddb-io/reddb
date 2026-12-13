@@ -106,7 +106,9 @@ pub fn encode_ui_bundle_manifest_json(m: &UiBundleManifest) -> io::Result<Vec<u8
 pub fn decode_ui_bundle_manifest_json(bytes: &[u8]) -> io::Result<UiBundleManifest> {
     let value: JsonValue = serde_json::from_slice(bytes)
         .map_err(|err| invalid(format!("UI bundle manifest is not valid JSON: {err}")))?;
-    let obj = value.as_object().ok_or_else(|| invalid("manifest is not an object"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid("manifest is not an object"))?;
     Ok(UiBundleManifest {
         version: required_str(obj, "version")?,
         sha256_hex: required_str(obj, "sha256")?,
@@ -146,7 +148,9 @@ mod tests {
         };
         let bytes = encode_ui_bundle_manifest_json(&m).expect("encode");
         assert_eq!(decode_ui_bundle_manifest_json(&bytes).expect("decode"), m);
-        assert!(String::from_utf8(bytes).unwrap().contains("\"sha256\":\"deadbeef\""));
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .contains("\"sha256\":\"deadbeef\""));
     }
 
     #[test]
@@ -154,9 +158,18 @@ mod tests {
         let root = Path::new("/tmp/reddb");
         let cache = ui_bundle_cache_root(root);
         assert_eq!(cache, root.join("ui"));
-        assert_eq!(ui_bundle_version_dir(&cache, "1.2.3"), Path::new("/tmp/reddb/ui/1.2.3"));
-        assert_eq!(ui_bundle_staging_dir(&cache, "1.2.3", "abc"), Path::new("/tmp/reddb/ui/.staging/1.2.3-abc"));
-        assert_eq!(ui_bundle_purge_dir(&cache, "1.2.3", "abc"), Path::new("/tmp/reddb/ui/.purge/1.2.3-abc"));
+        assert_eq!(
+            ui_bundle_version_dir(&cache, "1.2.3"),
+            Path::new("/tmp/reddb/ui/1.2.3")
+        );
+        assert_eq!(
+            ui_bundle_staging_dir(&cache, "1.2.3", "abc"),
+            Path::new("/tmp/reddb/ui/.staging/1.2.3-abc")
+        );
+        assert_eq!(
+            ui_bundle_purge_dir(&cache, "1.2.3", "abc"),
+            Path::new("/tmp/reddb/ui/.purge/1.2.3-abc")
+        );
     }
 
     #[test]
@@ -180,7 +193,10 @@ mod tests {
         fs::create_dir_all(&ver).unwrap();
 
         write_ui_bundle_manifest(&ver, br#"{"ok":true}"#).unwrap();
-        assert_eq!(fs::read(ui_bundle_manifest_path(&ver)).unwrap(), br#"{"ok":true}"#);
+        assert_eq!(
+            fs::read(ui_bundle_manifest_path(&ver)).unwrap(),
+            br#"{"ok":true}"#
+        );
         assert!(!ui_bundle_manifest_temp_path(&ver).exists());
 
         let staging = ui_bundle_staging_dir(&cache, "1.2.3", "new");

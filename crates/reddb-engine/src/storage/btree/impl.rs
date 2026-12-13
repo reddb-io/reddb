@@ -38,11 +38,9 @@ impl<P: PageStore> BTree<P> {
     }
 
     fn set_root(&self, root_id: u32, context: &str) -> BTreeResult<()> {
-        *self
-            .root_page_id
-            .write()
-            .map_err(|e| BTreeError::LockPoisoned(format!("{context}: root_page_id write lock: {e}")))? =
-            root_id;
+        *self.root_page_id.write().map_err(|e| {
+            BTreeError::LockPoisoned(format!("{context}: root_page_id write lock: {e}"))
+        })? = root_id;
         Ok(())
     }
 
@@ -1249,7 +1247,12 @@ impl<P: PageStore> BTree<P> {
             let Some(parent_id) = path.pop() else {
                 let new_root = self.pager.allocate_page(PageType::BTreeInterior)?;
                 let new_root_id = new_root.page_id();
-                self.save_interior(new_root_id, new_root, &[key.to_vec()], &[left_child, right_child])?;
+                self.save_interior(
+                    new_root_id,
+                    new_root,
+                    &[key.to_vec()],
+                    &[left_child, right_child],
+                )?;
                 return self.set_root(new_root_id, "insert_into_parent");
             };
             let mut parent = self.pager.read_page(parent_id)?;
@@ -1294,7 +1297,12 @@ impl<P: PageStore> BTree<P> {
         let new_page = self.pager.allocate_page(PageType::BTreeInterior)?;
         let new_page_id = new_page.page_id();
         write_interior_entries(page, &keys[..mid], &children[..mid + 1])?;
-        self.save_interior(new_page_id, new_page, &keys[mid + 1..], &children[mid + 1..])?;
+        self.save_interior(
+            new_page_id,
+            new_page,
+            &keys[mid + 1..],
+            &children[mid + 1..],
+        )?;
 
         Ok((new_page_id, separator))
     }

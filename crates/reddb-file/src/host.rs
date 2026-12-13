@@ -343,9 +343,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&dir).expect("mode").permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(&dir).expect("mode").permissions().mode() & 0o777,
+                0o700
+            );
         }
-        assert_eq!(ScratchDir::claim(&dir, &data, None).expect_err("second owner").kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            ScratchDir::claim(&dir, &data, None)
+                .expect_err("second owner")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         drop(claimed);
         assert_ne!(scratch_dir(), dir);
     }
@@ -359,8 +367,18 @@ mod tests {
         fs::create_dir_all(data.parent().unwrap()).expect("store dir");
         fs::write(&data, b"database").expect("database");
         let support = crate::layout::support_dir_for(&data);
-        for dir in [data.parent().unwrap().to_path_buf(), volume, support.clone(), support.join("logs")] {
-            assert_eq!(ScratchDir::claim(&dir, &data, None).expect_err("db dir").kind(), io::ErrorKind::InvalidInput);
+        for dir in [
+            data.parent().unwrap().to_path_buf(),
+            volume,
+            support.clone(),
+            support.join("logs"),
+        ] {
+            assert_eq!(
+                ScratchDir::claim(&dir, &data, None)
+                    .expect_err("db dir")
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
         assert_eq!(fs::read(&data).expect("database kept"), b"database");
     }
@@ -373,7 +391,12 @@ mod tests {
         let shared = root.path().join("shared");
         fs::create_dir_all(&shared).expect("shared");
         fs::write(shared.join("reddb-other-tool.sock"), b"x").expect("foreign");
-        assert_eq!(ScratchDir::claim(&shared, &data, None).expect_err("foreign dir").kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            ScratchDir::claim(&shared, &data, None)
+                .expect_err("foreign dir")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert_eq!(names(&shared), ["reddb-other-tool.sock"]);
     }
 
@@ -389,14 +412,21 @@ mod tests {
         fs::write(target.join("reddb-agg-x"), b"x").expect("victim");
         let link = root.path().join("scratch-link");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        assert_eq!(ScratchDir::claim(&link, &data, None).expect_err("symlink").kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            ScratchDir::claim(&link, &data, None)
+                .expect_err("symlink")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert!(target.join("reddb-agg-x").exists());
     }
 
     #[test]
     fn a_directory_owned_by_another_user_is_refused() {
         assert_eq!(owner_mismatch(1000, 1000), None);
-        assert!(owner_mismatch(0, 1000).expect("foreign owner").contains("uid 0"));
+        assert!(owner_mismatch(0, 1000)
+            .expect("foreign owner")
+            .contains("uid 0"));
     }
 
     #[test]
@@ -407,7 +437,12 @@ mod tests {
         assert_ne!(a, b);
         for dir in [&a, &b] {
             assert_eq!(dir.parent(), Some(root));
-            assert!(dir.file_name().unwrap().to_str().unwrap().starts_with(SCRATCH_ENTRY_PREFIX));
+            assert!(dir
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(SCRATCH_ENTRY_PREFIX));
         }
     }
 

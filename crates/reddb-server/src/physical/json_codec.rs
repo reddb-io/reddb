@@ -201,9 +201,11 @@ pub(super) use reddb_engine::catalog::codec::*;
 macro_rules! file_json_codec {
     ($to_fn:ident, $from_fn:ident, $ty:ty, $encode:path, $decode:path, $label:literal) => {
         pub(super) fn $to_fn(value: &$ty) -> JsonValue {
-            file_json_to_server_json(
-                $encode(value).expect(concat!("reddb-file must encode ", $label, " JSON")),
-            )
+            file_json_to_server_json($encode(value).expect(concat!(
+                "reddb-file must encode ",
+                $label,
+                " JSON"
+            )))
         }
 
         pub(super) fn $from_fn(value: &JsonValue) -> io::Result<$ty> {

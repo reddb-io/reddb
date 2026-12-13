@@ -76,10 +76,7 @@ pub(crate) fn runtime_ivf_json(result: &RuntimeIvfSearchResult) -> JsonValue {
     }
 }
 
-pub(crate) fn dsl_query_result_json(
-    result: &DslQueryResult,
-    selection: JsonValue,
-) -> JsonValue {
+pub(crate) fn dsl_query_result_json(result: &DslQueryResult, selection: JsonValue) -> JsonValue {
     let mut matches: Vec<&ScoredMatch> = result.matches.iter().collect();
     matches.sort_by(|left, right| {
         let left_score = left
@@ -275,9 +272,11 @@ pub(crate) fn context_search_result_json(
                 "edge_type",
                 JsonValue::String(edge_type.clone()),
             ),
-            ContextConnectionType::VectorSimilarity(sim) => {
-                ("vector_similarity", "similarity", JsonValue::Number(*sim as f64))
-            }
+            ContextConnectionType::VectorSimilarity(sim) => (
+                "vector_similarity",
+                "similarity",
+                JsonValue::Number(*sim as f64),
+            ),
         };
         obj.insert("type".to_string(), JsonValue::String(kind.to_string()));
         obj.insert(extra_key.to_string(), extra_val);

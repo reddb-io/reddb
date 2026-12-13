@@ -5,8 +5,9 @@ pub(crate) use crate::application::json_input::{
 };
 pub(crate) use crate::application::{
     AdminUseCases, CreateDocumentInput, CreateRowInput, CreateVectorInput, DeleteEntityInput,
-    EntityUseCases, ExecuteQueryInput, ExplainQueryInput, GraphUseCases, InspectNativeArtifactInput,
-    NativeUseCases, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType, TreeUseCases,
+    EntityUseCases, ExecuteQueryInput, ExplainQueryInput, GraphUseCases,
+    InspectNativeArtifactInput, NativeUseCases, PatchEntityInput, PatchEntityOperation,
+    PatchEntityOperationType, TreeUseCases,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -16,9 +17,9 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use std::time::Instant;
+use std::time::{Duration, SystemTime};
 
 use crate::api::{RedDBError, RedDBOptions, RedDBResult};
 use crate::auth::store::AuthStore;
@@ -191,12 +192,10 @@ pub fn command_coverage_matrix() -> String {
 use self::handlers_query::*;
 #[cfg(test)]
 use self::http_connection_limiter::HandlerDeadline;
-use self::http_connection_limiter::{
-    HttpConnectionLimiter, MonotonicClock, SystemMonotonicClock,
-};
-use self::http_handler_metrics::{HttpHandlerMetrics, HttpTransport};
+use self::http_connection_limiter::{HttpConnectionLimiter, MonotonicClock, SystemMonotonicClock};
 #[cfg(test)]
 use self::http_handler_metrics::HttpRejectReason;
+use self::http_handler_metrics::{HttpHandlerMetrics, HttpTransport};
 pub use self::http_limits::{
     HttpLimitsCliInput, HttpLimitsResolved, DEFAULT_HANDLER_TIMEOUT_MS, DEFAULT_RETRY_AFTER_SECS,
 };

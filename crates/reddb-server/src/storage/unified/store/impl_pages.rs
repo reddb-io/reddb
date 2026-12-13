@@ -4245,7 +4245,10 @@ mod checkpoint_work_tests {
         {
             let pager = Pager::open(
                 path,
-                PagerConfig { disk_residency: true, ..PagerConfig::default() },
+                PagerConfig {
+                    disk_residency: true,
+                    ..PagerConfig::default()
+                },
             )
             .expect("open pager");
             let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
@@ -4294,7 +4297,10 @@ mod checkpoint_work_tests {
         UnifiedStore::begin_deferred_store_wal_capture();
         store.delete_batch("rows", &[EntityId::new(2)]).unwrap();
         let _staged = UnifiedStore::take_deferred_store_wal_capture();
-        assert!(store.btree_indices.read()["rows"].get(&2_u64.to_be_bytes()).unwrap().is_some());
+        assert!(store.btree_indices.read()["rows"]
+            .get(&2_u64.to_be_bytes())
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -4308,7 +4314,10 @@ mod checkpoint_work_tests {
                 store.insert_auto("rows", row(id, 1)).unwrap();
             }
             store.persist().unwrap();
-            std::env::set_var(std::env::var("REDDB_TEST_GC_PUBLICATION_POINT").unwrap(), "1");
+            std::env::set_var(
+                std::env::var("REDDB_TEST_GC_PUBLICATION_POINT").unwrap(),
+                "1",
+            );
             store.delete_batch("rows", &[EntityId::new(2)]).unwrap();
             panic!("GC did not publish its verified tree");
         }
@@ -4317,7 +4326,10 @@ mod checkpoint_work_tests {
             let path = dir.path().join("gc.rdb");
             let out = run_self_test(
                 "interrupted_gc_registry_publication_recovers_logged_removals",
-                &[(CHILD, path.as_os_str()), ("REDDB_TEST_GC_PUBLICATION_POINT", hook.as_ref())],
+                &[
+                    (CHILD, path.as_os_str()),
+                    ("REDDB_TEST_GC_PUBLICATION_POINT", hook.as_ref()),
+                ],
             );
             assert_eq!(out.status.code(), Some(code));
             let recovered = UnifiedStore::open(&path).unwrap();
@@ -4342,7 +4354,11 @@ mod checkpoint_work_tests {
             }
             store.persist().unwrap();
             let manager = store.get_collection("rows").unwrap();
-            let ids: Vec<u64> = if multi { (1..=initial_count).collect() } else { vec![if insert { 2 } else { 1 }] };
+            let ids: Vec<u64> = if multi {
+                (1..=initial_count).collect()
+            } else {
+                vec![if insert { 2 } else { 1 }]
+            };
             let mut actions = Vec::new();
             for id in ids {
                 if insert {
@@ -4361,7 +4377,12 @@ mod checkpoint_work_tests {
                     ),
                 });
             }
-            let refs = store.commit.as_ref().unwrap().append_checkpoint_actions(&actions).unwrap();
+            let refs = store
+                .commit
+                .as_ref()
+                .unwrap()
+                .append_checkpoint_actions(&actions)
+                .unwrap();
             store.remember_checkpoint_rows(actions, refs);
             store.persist().expect("exit after sparse write");
             panic!("inline sparse crash hook was not reached");
@@ -4379,14 +4400,35 @@ mod checkpoint_work_tests {
             if multi {
                 envs.push(("REDDB_TEST_INLINE_SPARSE_MULTI", "1".as_ref()));
             }
-            let output = run_self_test("interrupted_inline_sparse_checkpoint_replays_durable_rows", &envs);
-            assert_eq!(output.status.code(), Some(190), "insert={insert} multi={multi}: {}", String::from_utf8_lossy(&output.stderr));
+            let output = run_self_test(
+                "interrupted_inline_sparse_checkpoint_replays_durable_rows",
+                &envs,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(190),
+                "insert={insert} multi={multi}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let recovered = UnifiedStore::open(&path).unwrap();
-            let ids: Vec<u64> = if multi { (1..=600).collect() } else { vec![if insert { 2 } else { 1 }] };
+            let ids: Vec<u64> = if multi {
+                (1..=600).collect()
+            } else {
+                vec![if insert { 2 } else { 1 }]
+            };
             for id in ids {
                 assert_eq!(row_cols(&recovered, "rows", id), vec![Value::Integer(9)]);
             }
-            assert_eq!(recovered.get_collection("rows").unwrap().count(), if multi { 600 } else if insert { 2 } else { 1 });
+            assert_eq!(
+                recovered.get_collection("rows").unwrap().count(),
+                if multi {
+                    600
+                } else if insert {
+                    2
+                } else {
+                    1
+                }
+            );
         }
     }
 
@@ -4401,7 +4443,13 @@ mod checkpoint_work_tests {
             assert_eq!(store.ownership_catalog_epoch.load(Ordering::Acquire), 1);
             store.persist().unwrap();
         }
-        assert_eq!(UnifiedStore::open(&path).unwrap().ownership_catalog_epoch.load(Ordering::Acquire), 2);
+        assert_eq!(
+            UnifiedStore::open(&path)
+                .unwrap()
+                .ownership_catalog_epoch
+                .load(Ordering::Acquire),
+            2
+        );
     }
 
     #[test]
@@ -4430,7 +4478,10 @@ mod checkpoint_work_tests {
             pager.write_page(1, manifest).unwrap();
         };
 
-        write_manifest(META_PAGE_CONTENT_CAP as u32 + 1, pager.page_count().unwrap() + 100);
+        write_manifest(
+            META_PAGE_CONTENT_CAP as u32 + 1,
+            pager.page_count().unwrap() + 100,
+        );
         assert!(existing_overflow_chain(pager).is_err());
 
         let wrong_type = pager.allocate_page(PageType::BTreeLeaf).unwrap();
@@ -4474,7 +4525,8 @@ mod checkpoint_work_tests {
         }
         let mut count = 0;
         while let Some((_, bytes)) = cursor.next().unwrap() {
-            let (entity, _) = UnifiedStore::deserialize_entity_record(&bytes, store.format_version()).unwrap();
+            let (entity, _) =
+                UnifiedStore::deserialize_entity_record(&bytes, store.format_version()).unwrap();
             assert_eq!(entity.data.as_row().unwrap().columns, [Value::Integer(1)]);
             count += 1;
         }
@@ -4492,7 +4544,12 @@ mod checkpoint_work_tests {
         let manager = store.get_collection("rows").unwrap();
         for id in (1..=1200).rev() {
             manager
-                .insert(UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::text("x".repeat(4096))]))
+                .insert(UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "rows",
+                    id,
+                    vec![Value::text("x".repeat(4096))],
+                ))
                 .unwrap();
         }
         CHECKPOINT_BUFFERED_BYTES.with(|p| p.set(0));
@@ -4532,34 +4589,76 @@ mod checkpoint_work_tests {
             .with_auto_checkpoint(0);
         let make_rows = |range: std::ops::RangeInclusive<u64>, ch: &str| {
             range
-                .map(|id| UnifiedEntity::table_row(EntityId::new(id), "payloads", id, vec![Value::text(ch.repeat(PAYLOAD_BYTES))]))
+                .map(|id| {
+                    UnifiedEntity::table_row(
+                        EntityId::new(id),
+                        "payloads",
+                        id,
+                        vec![Value::text(ch.repeat(PAYLOAD_BYTES))],
+                    )
+                })
                 .collect()
         };
         {
             let rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
-            rt.execute_query("CREATE TABLE payloads (value TEXT)").unwrap();
+            rt.execute_query("CREATE TABLE payloads (value TEXT)")
+                .unwrap();
             let store = rt.db().store();
-            store.bulk_insert("payloads", make_rows(1..=BASE_ROWS, "b")).unwrap();
+            store
+                .bulk_insert("payloads", make_rows(1..=BASE_ROWS, "b"))
+                .unwrap();
             rt.checkpoint().unwrap();
-            store.bulk_insert("payloads", make_rows(BASE_ROWS + 1..=BASE_ROWS + WAL_ROWS, "w")).unwrap();
-            assert!(std::fs::metadata(reddb_file::layout::unified_wal_path(&path)).unwrap().len() > 8 * 1024 * 1024);
+            store
+                .bulk_insert(
+                    "payloads",
+                    make_rows(BASE_ROWS + 1..=BASE_ROWS + WAL_ROWS, "w"),
+                )
+                .unwrap();
+            assert!(
+                std::fs::metadata(reddb_file::layout::unified_wal_path(&path))
+                    .unwrap()
+                    .len()
+                    > 8 * 1024 * 1024
+            );
         }
 
         let rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
-        rt.execute_query("CREATE TABLE ddl_probe (id INTEGER)").unwrap();
+        rt.execute_query("CREATE TABLE ddl_probe (id INTEGER)")
+            .unwrap();
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()), 0);
         assert!(rt.db().store().startup_xid_high_water_mark().is_some());
         let expected_count = usize::try_from(BASE_ROWS + WAL_ROWS).unwrap();
-        assert_eq!(rt.db().store().get_collection("payloads").unwrap().count(), expected_count);
-        assert!(std::fs::metadata(reddb_file::layout::unified_wal_path(&path)).unwrap().len() > 8 * 1024 * 1024);
+        assert_eq!(
+            rt.db().store().get_collection("payloads").unwrap().count(),
+            expected_count
+        );
+        assert!(
+            std::fs::metadata(reddb_file::layout::unified_wal_path(&path))
+                .unwrap()
+                .len()
+                > 8 * 1024 * 1024
+        );
         drop(rt);
 
         let reopened = crate::RedDBRuntime::with_options(options).unwrap();
         assert!(reopened.db().store().get_collection("ddl_probe").is_some());
-        assert_eq!(reopened.db().store().get_collection("payloads").unwrap().count(), expected_count);
-        assert_eq!(row_cols(&reopened.db().store(), "payloads", BASE_ROWS + WAL_ROWS), vec![Value::text("w".repeat(PAYLOAD_BYTES))]);
-        reopened.execute_query("INSERT INTO ddl_probe (id) VALUES (1)").unwrap();
+        assert_eq!(
+            reopened
+                .db()
+                .store()
+                .get_collection("payloads")
+                .unwrap()
+                .count(),
+            expected_count
+        );
+        assert_eq!(
+            row_cols(&reopened.db().store(), "payloads", BASE_ROWS + WAL_ROWS),
+            vec![Value::text("w".repeat(PAYLOAD_BYTES))]
+        );
+        reopened
+            .execute_query("INSERT INTO ddl_probe (id) VALUES (1)")
+            .unwrap();
     }
 
     #[test]
@@ -4571,13 +4670,26 @@ mod checkpoint_work_tests {
             store.create_collection(name).unwrap();
             for id in first..first + 128 {
                 store
-                    .insert(name, UnifiedEntity::table_row(EntityId::new(id), name, id, vec![Value::text(format!("{id}:{}", "x".repeat(8192)))]))
+                    .insert(
+                        name,
+                        UnifiedEntity::table_row(
+                            EntityId::new(id),
+                            name,
+                            id,
+                            vec![Value::text(format!("{id}:{}", "x".repeat(8192)))],
+                        ),
+                    )
                     .unwrap();
             }
         }
         store.persist().unwrap();
         let action = StoreWalAction::upsert_entity("rows", &row(1, 42), None, STORE_VERSION_V11);
-        store.commit.as_ref().unwrap().append_actions(&[action]).unwrap();
+        store
+            .commit
+            .as_ref()
+            .unwrap()
+            .append_actions(&[action])
+            .unwrap();
         drop(store);
 
         REPLAY_SERIALIZED_ROWS.with(|c| c.set(0));
@@ -4589,11 +4701,17 @@ mod checkpoint_work_tests {
         assert_eq!(REPLAY_SERIALIZED_ROWS.with(|c| c.get()), 0);
         for (name, range) in [("rows", 2..129), ("cold", 129..257)] {
             for id in range {
-                assert_eq!(row_cols(&recovered, name, id), vec![Value::text(format!("{id}:{}", "x".repeat(8192)))]);
+                assert_eq!(
+                    row_cols(&recovered, name, id),
+                    vec![Value::text(format!("{id}:{}", "x".repeat(8192)))]
+                );
             }
         }
         drop(recovered);
-        assert_eq!(row_cols(&UnifiedStore::open(&path).unwrap(), "rows", 1), vec![Value::Integer(42)]);
+        assert_eq!(
+            row_cols(&UnifiedStore::open(&path).unwrap(), "rows", 1),
+            vec![Value::Integer(42)]
+        );
     }
 
     fn replay_test_payload(bytes: usize) -> String {
@@ -4618,19 +4736,35 @@ mod checkpoint_work_tests {
             store.insert_auto("rows", row(id, 1)).unwrap();
         }
         store.persist().unwrap();
-        let changed = UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::text(replay_test_payload(64 * 1024))]);
+        let changed = UnifiedEntity::table_row(
+            EntityId::new(1),
+            "rows",
+            1,
+            vec![Value::text(replay_test_payload(64 * 1024))],
+        );
         let action = StoreWalAction::upsert_entity("rows", &changed, None, store.format_version());
-        store.commit.as_ref().unwrap().append_actions(&[action]).unwrap();
+        store
+            .commit
+            .as_ref()
+            .unwrap()
+            .append_actions(&[action])
+            .unwrap();
         drop(store);
 
         REPLAY_SERIALIZED_ROWS.with(|c| c.set(0));
         let recovered = UnifiedStore::open_with_config(&path, config()).unwrap();
         assert!(REPLAY_SERIALIZED_ROWS.with(|c| c.get()) >= 16);
-        assert_eq!(row_cols(&recovered, "rows", 1), changed.data.as_row().unwrap().columns);
+        assert_eq!(
+            row_cols(&recovered, "rows", 1),
+            changed.data.as_row().unwrap().columns
+        );
         drop(recovered);
         let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
         assert_eq!(reopened.get_collection("rows").unwrap().count(), 16);
-        assert_eq!(row_cols(&reopened, "rows", 1), changed.data.as_row().unwrap().columns);
+        assert_eq!(
+            row_cols(&reopened, "rows", 1),
+            changed.data.as_row().unwrap().columns
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -4654,12 +4788,23 @@ mod checkpoint_work_tests {
                 }
                 store.persist().unwrap();
                 let changed = if overflow {
-                    UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::text(replay_test_payload(16 * 1024))])
+                    UnifiedEntity::table_row(
+                        EntityId::new(1),
+                        "rows",
+                        1,
+                        vec![Value::text(replay_test_payload(16 * 1024))],
+                    )
                 } else {
                     row(1, 42)
                 };
-                let action = StoreWalAction::upsert_entity("rows", &changed, None, store.format_version());
-                store.commit.as_ref().unwrap().append_actions(&[action]).unwrap();
+                let action =
+                    StoreWalAction::upsert_entity("rows", &changed, None, store.format_version());
+                store
+                    .commit
+                    .as_ref()
+                    .unwrap()
+                    .append_actions(&[action])
+                    .unwrap();
                 drop(store);
                 let mut first_size = 0;
                 for cycle in 0..12 {
@@ -4667,19 +4812,30 @@ mod checkpoint_work_tests {
                         "interrupted_sparse_replay_preserves_rows_and_bounds_growth",
                         &[(CHILD, path.as_os_str()), (hook, "1".as_ref())],
                     );
-                    assert_eq!(output.status.code(), Some(code), "overflow={overflow} hook={hook} cycle={cycle}: {}", String::from_utf8_lossy(&output.stderr));
+                    assert_eq!(
+                        output.status.code(),
+                        Some(code),
+                        "overflow={overflow} hook={hook} cycle={cycle}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
                     let size = std::fs::metadata(&path).unwrap().len();
                     if cycle == 0 {
                         first_size = size;
                     }
-                    assert!(size <= first_size + 2 * crate::storage::engine::PAGE_SIZE as u64, "{first_size} -> {size}");
+                    assert!(
+                        size <= first_size + 2 * crate::storage::engine::PAGE_SIZE as u64,
+                        "{first_size} -> {size}"
+                    );
                 }
                 for _ in 0..2 {
                     let recovered = UnifiedStore::open(&path).unwrap();
                     assert_eq!(recovered.get_collection("rows").unwrap().count(), 128);
                     for id in 1..=128 {
                         let expected = if id == 1 { changed.clone() } else { row(id, 1) };
-                        assert_eq!(row_cols(&recovered, "rows", id), expected.data.as_row().unwrap().columns);
+                        assert_eq!(
+                            row_cols(&recovered, "rows", id),
+                            expected.data.as_row().unwrap().columns
+                        );
                     }
                 }
             }
@@ -4696,10 +4852,14 @@ mod checkpoint_work_tests {
             store.insert("rows", row(id, id as i64)).unwrap();
         }
         store.persist().unwrap();
-        let sequences = [10, 20, 30].map(|id| store.get("rows", EntityId::new(id)).unwrap().sequence_id);
+        let sequences =
+            [10, 20, 30].map(|id| store.get("rows", EntityId::new(id)).unwrap().sequence_id);
         drop(store);
         let reopened = UnifiedStore::open(&path).unwrap();
-        assert_eq!([10, 20, 30].map(|id| reopened.get("rows", EntityId::new(id)).unwrap().sequence_id), sequences);
+        assert_eq!(
+            [10, 20, 30].map(|id| reopened.get("rows", EntityId::new(id)).unwrap().sequence_id),
+            sequences
+        );
 
         let dir2 = tempfile::tempdir().unwrap();
         let store2 = UnifiedStore::open(&dir2.path().join("data.rdb")).unwrap();
@@ -4710,8 +4870,12 @@ mod checkpoint_work_tests {
         let tree = store2.btree_indices.read().get("rows").cloned().unwrap();
         for id in 1u64..=3 {
             let bytes = tree.get(&id.to_be_bytes()).unwrap().unwrap();
-            let (persisted, _) = UnifiedStore::deserialize_entity_record(&bytes, store2.format_version()).unwrap();
-            assert_eq!(persisted.sequence_id, manager.get(EntityId::new(id)).unwrap().sequence_id);
+            let (persisted, _) =
+                UnifiedStore::deserialize_entity_record(&bytes, store2.format_version()).unwrap();
+            assert_eq!(
+                persisted.sequence_id,
+                manager.get(EntityId::new(id)).unwrap().sequence_id
+            );
         }
     }
 
@@ -4721,9 +4885,19 @@ mod checkpoint_work_tests {
         for id in ids {
             manager.update(row(id, value)).unwrap();
             let entity = manager.get(EntityId::new(id)).unwrap();
-            actions.push(StoreWalAction::upsert_entity("rows", &entity, None, store.format_version()));
+            actions.push(StoreWalAction::upsert_entity(
+                "rows",
+                &entity,
+                None,
+                store.format_version(),
+            ));
         }
-        let refs = store.commit.as_ref().unwrap().append_checkpoint_actions(&actions).unwrap();
+        let refs = store
+            .commit
+            .as_ref()
+            .unwrap()
+            .append_checkpoint_actions(&actions)
+            .unwrap();
         store.remember_checkpoint_rows(actions, refs);
     }
 
@@ -4739,7 +4913,12 @@ mod checkpoint_work_tests {
 
         change(&store, 1..=1_000, 9);
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
-        assert_eq!(persist_and_count_serialized(&store), 0, "{:?}", CHECKPOINT_REPUBLISHED.with(|l| l.borrow().clone()));
+        assert_eq!(
+            persist_and_count_serialized(&store),
+            0,
+            "{:?}",
+            CHECKPOINT_REPUBLISHED.with(|l| l.borrow().clone())
+        );
 
         change(&store, 1..=9_000, 7);
         assert!(persist_and_count_serialized(&store) > 0);
@@ -4762,36 +4941,58 @@ mod checkpoint_work_tests {
         let config = bounded_config(None);
         let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
         let ids: Vec<_> = (1..=2_000)
-            .map(|id| store.write_keyed_row("rows", row(id, 1), None, None).unwrap())
+            .map(|id| {
+                store
+                    .write_keyed_row("rows", row(id, 1), None, None)
+                    .unwrap()
+            })
             .collect();
         store.persist().unwrap();
 
-        let replacement = store.write_keyed_row("rows", row(1, 2), None, Some(ids[0])).unwrap();
+        let replacement = store
+            .write_keyed_row("rows", row(1, 2), None, Some(ids[0]))
+            .unwrap();
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
         store.persist().unwrap();
         let republished = CHECKPOINT_REPUBLISHED.with(|l| l.borrow().clone());
-        assert!(!republished.contains(&"rows were removed without a WAL record"), "{republished:?}");
+        assert!(
+            !republished.contains(&"rows were removed without a WAL record"),
+            "{republished:?}"
+        );
         drop(store);
         let reopened = UnifiedStore::open_with_config(&path, config).unwrap();
         assert!(reopened.get("rows", ids[0]).is_none());
-        assert_eq!(row_cols(&reopened, "rows", replacement.raw()), vec![Value::Integer(2)]);
+        assert_eq!(
+            row_cols(&reopened, "rows", replacement.raw()),
+            vec![Value::Integer(2)]
+        );
         assert!(reopened.get("rows", ids[1]).is_some());
     }
 
     #[test]
     fn a_republished_collection_takes_its_count_projection_with_it() {
         let dir = tempfile::tempdir().unwrap();
-        let store = UnifiedStore::open_with_config(dir.path().join("data.rdb"), bounded_config(None)).unwrap();
+        let store =
+            UnifiedStore::open_with_config(dir.path().join("data.rdb"), bounded_config(None))
+                .unwrap();
         for id in 1..=2_000 {
-            store.write_keyed_row("rows", row(id, 1), None, None).unwrap();
+            store
+                .write_keyed_row("rows", row(id, 1), None, None)
+                .unwrap();
         }
         store.persist().unwrap();
         store.register_count_index_deferred("rows").unwrap();
         let identity = super::super::count_index::identity(None);
-        let published = || store.secondary_index("rows", super::super::count_index::NAME, &identity).is_some();
+        let published = || {
+            store
+                .secondary_index("rows", super::super::count_index::NAME, &identity)
+                .is_some()
+        };
         assert!(!published());
 
-        store.write_keyed_row("rows", row(2_001, 1), None, None).unwrap();
+        store
+            .write_keyed_row("rows", row(2_001, 1), None, None)
+            .unwrap();
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
         store.persist().unwrap();
         assert_eq!(
@@ -4800,10 +5001,14 @@ mod checkpoint_work_tests {
         );
         assert!(published());
 
-        store.write_keyed_row("rows", row(2_002, 1), None, None).unwrap();
+        store
+            .write_keyed_row("rows", row(2_002, 1), None, None)
+            .unwrap();
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
         store.persist().unwrap();
-        assert!(!CHECKPOINT_REPUBLISHED.with(|l| l.borrow().clone()).contains(&"an index of the collection is still being built"));
+        assert!(!CHECKPOINT_REPUBLISHED
+            .with(|l| l.borrow().clone())
+            .contains(&"an index of the collection is still being built"));
         assert!(published());
     }
 
@@ -4813,12 +5018,22 @@ mod checkpoint_work_tests {
         let path = dir.path().join("config.rdb");
         let cfg = bounded_config(None);
         let store = UnifiedStore::open_with_config(&path, cfg.clone()).unwrap();
-        store.try_set_config_tree("repro.setting", &crate::serde_json::Value::String("abc".into())).unwrap();
+        store
+            .try_set_config_tree(
+                "repro.setting",
+                &crate::serde_json::Value::String("abc".into()),
+            )
+            .unwrap();
         assert_eq!(store.get_config("repro.setting"), Some(Value::text("abc")));
         store.persist().unwrap();
         assert_eq!(store.get_config("repro.setting"), Some(Value::text("abc")));
         drop(store);
-        assert_eq!(UnifiedStore::open_with_config(&path, cfg).unwrap().get_config("repro.setting"), Some(Value::text("abc")));
+        assert_eq!(
+            UnifiedStore::open_with_config(&path, cfg)
+                .unwrap()
+                .get_config("repro.setting"),
+            Some(Value::text("abc"))
+        );
 
         let path2 = dir.path().join("inline.rdb");
         let s2 = UnifiedStore::open(&path2).unwrap();
@@ -4826,11 +5041,17 @@ mod checkpoint_work_tests {
         s2.persist().unwrap();
         s2.insert_auto("rows", row(2, 2)).unwrap();
         assert_eq!(persist_and_count_serialized(&s2), 0);
-        s2.get_collection("rows").unwrap().update(row(1, 99)).unwrap();
+        s2.get_collection("rows")
+            .unwrap()
+            .update(row(1, 99))
+            .unwrap();
         s2.insert_auto("rows", row(3, 3)).unwrap();
         assert!(persist_and_count_serialized(&s2) > 0);
         drop(s2);
-        assert_eq!(row_cols(&UnifiedStore::open(&path2).unwrap(), "rows", 1), vec![Value::Integer(99)]);
+        assert_eq!(
+            row_cols(&UnifiedStore::open(&path2).unwrap(), "rows", 1),
+            vec![Value::Integer(99)]
+        );
 
         let path3 = dir.path().join("replayed.rdb");
         let s3 = UnifiedStore::open(&path3).unwrap();
@@ -4849,58 +5070,122 @@ mod checkpoint_work_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.rdb");
         let config = bounded_config(Some(32));
-        let index_identity = super::super::secondary_index::SecondaryIndexIdentity { codec_version: 1, definition: [91; 32] };
+        let index_identity = super::super::secondary_index::SecondaryIndexIdentity {
+            codec_version: 1,
+            definition: [91; 32],
+        };
         let baseline_index_root = {
             let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
             store.create_collection("red_queue_meta").unwrap();
             store
-                .insert_auto("red_queue_meta", UnifiedEntity::table_row(EntityId::new(1), "red_queue_meta", 1, vec![Value::text("checkpoint")]))
+                .insert_auto(
+                    "red_queue_meta",
+                    UnifiedEntity::table_row(
+                        EntityId::new(1),
+                        "red_queue_meta",
+                        1,
+                        vec![Value::text("checkpoint")],
+                    ),
+                )
                 .unwrap();
-            store.register_secondary_index("red_queue_meta", "by_id", index_identity.clone(), Arc::new(SystemNameProjection)).unwrap();
+            store
+                .register_secondary_index(
+                    "red_queue_meta",
+                    "by_id",
+                    index_identity.clone(),
+                    Arc::new(SystemNameProjection),
+                )
+                .unwrap();
             store.persist().unwrap();
-            store.secondary_index("red.queue.meta", "by_id", &index_identity).unwrap().root_page_id()
+            store
+                .secondary_index("red.queue.meta", "by_id", &index_identity)
+                .unwrap()
+                .root_page_id()
         };
 
         rewrite_catalog_names(&path, &[("red.queue.meta", "red_queue_meta")], false);
 
-        let wal_upsert = reddb_file::encode_store_wal_action_frame(&reddb_file::StoreWalActionFrame::UpsertEntityRecord {
-            collection: "red_queue_meta".into(),
-            record: UnifiedStore::serialize_entity_record(
-                &UnifiedEntity::table_row(EntityId::new(2), "red_queue_meta", 2, vec![Value::text("legacy WAL")]),
-                None,
-                STORE_VERSION_CURRENT,
-            ),
-        })
+        let wal_upsert = reddb_file::encode_store_wal_action_frame(
+            &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
+                collection: "red_queue_meta".into(),
+                record: UnifiedStore::serialize_entity_record(
+                    &UnifiedEntity::table_row(
+                        EntityId::new(2),
+                        "red_queue_meta",
+                        2,
+                        vec![Value::text("legacy WAL")],
+                    ),
+                    None,
+                    STORE_VERSION_CURRENT,
+                ),
+            },
+        )
         .unwrap();
-        let wal_delete = reddb_file::encode_store_wal_action_frame(&reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-            collection: "red_queue_meta".into(),
-            entity_id: EntityId::new(1).raw(),
-        })
+        let wal_delete = reddb_file::encode_store_wal_action_frame(
+            &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
+                collection: "red_queue_meta".into(),
+                entity_id: EntityId::new(1).raw(),
+            },
+        )
         .unwrap();
         {
             let mut writer = WalWriter::open(&reddb_file::layout::unified_wal_path(&path)).unwrap();
-            writer.append(&WalRecord::TxCommitBatch { tx_id: 77, actions: vec![wal_upsert, wal_delete] }).unwrap();
+            writer
+                .append(&WalRecord::TxCommitBatch {
+                    tx_id: 77,
+                    actions: vec![wal_upsert, wal_delete],
+                })
+                .unwrap();
             writer.sync().unwrap();
         }
 
         let (root_after, pages_after) = {
             let recovered = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
-            assert_eq!(recovered.list_collections(), vec!["red.queue.meta".to_string()]);
+            assert_eq!(
+                recovered.list_collections(),
+                vec!["red.queue.meta".to_string()]
+            );
             assert!(recovered.get("red.queue.meta", EntityId::new(1)).is_none());
-            assert_eq!(recovered.get("red.queue.meta", EntityId::new(2)).unwrap().kind.collection(), "red.queue.meta");
+            assert_eq!(
+                recovered
+                    .get("red.queue.meta", EntityId::new(2))
+                    .unwrap()
+                    .kind
+                    .collection(),
+                "red.queue.meta"
+            );
             let root = recovered.collection_root_page("red.queue.meta").unwrap();
-            assert_eq!(recovered.secondary_index("red.queue.meta", "by_id", &index_identity).unwrap().root_page_id(), baseline_index_root);
+            assert_eq!(
+                recovered
+                    .secondary_index("red.queue.meta", "by_id", &index_identity)
+                    .unwrap()
+                    .root_page_id(),
+                baseline_index_root
+            );
             (root, recovered.pager().unwrap().page_count().unwrap())
         };
 
-        OperationalManifest::for_db_path(&path).rename_collections(&[("red.queue.meta", "red_queue_meta")]).unwrap();
+        OperationalManifest::for_db_path(&path)
+            .rename_collections(&[("red.queue.meta", "red_queue_meta")])
+            .unwrap();
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         let cold = UnifiedStore::open_with_config(&path, config).unwrap();
-        assert_eq!(cold.collection_root_page("red.queue.meta"), Some(root_after));
+        assert_eq!(
+            cold.collection_root_page("red.queue.meta"),
+            Some(root_after)
+        );
         assert_eq!(cold.pager().unwrap().page_count().unwrap(), pages_after);
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()), 0);
-        assert_eq!(cold.secondary_index("red.queue.meta", "by_id", &index_identity).unwrap().root_page_id(), baseline_index_root);
-        assert!(OperationalManifest::for_db_path(&path).recover_or_bootstrap(&["red.queue.meta".into()]).unwrap().is_empty());
+        assert_eq!(
+            cold.secondary_index("red.queue.meta", "by_id", &index_identity)
+                .unwrap()
+                .root_page_id(),
+            baseline_index_root
+        );
+        assert!(OperationalManifest::for_db_path(&path)
+            .recover_or_bootstrap(&["red.queue.meta".into()])
+            .unwrap()
+            .is_empty());
     }
 
     struct DuplicateSystemCatalogFixture {
@@ -4927,19 +5212,49 @@ mod checkpoint_work_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.rdb");
         let config = bounded_config(Some(32));
-        let index_identity = super::super::secondary_index::SecondaryIndexIdentity { codec_version: 1, definition: [73; 32] };
+        let index_identity = super::super::secondary_index::SecondaryIndexIdentity {
+            codec_version: 1,
+            definition: [73; 32],
+        };
         let (legacy_root, legacy_key_root, legacy_secondary_root) = {
             let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
             store.create_collection(FIXTURE_LEGACY_SOURCE).unwrap();
             if legacy_populated {
-                store.insert_auto(FIXTURE_LEGACY_SOURCE, UnifiedEntity::table_row(EntityId::new(1), FIXTURE_LEGACY, 1, vec![Value::text("legacy")])).unwrap();
+                store
+                    .insert_auto(
+                        FIXTURE_LEGACY_SOURCE,
+                        UnifiedEntity::table_row(
+                            EntityId::new(1),
+                            FIXTURE_LEGACY,
+                            1,
+                            vec![Value::text("legacy")],
+                        ),
+                    )
+                    .unwrap();
             }
             store.create_collection(FIXTURE_CANONICAL_SOURCE).unwrap();
             if canonical_populated {
-                store.insert_auto(FIXTURE_CANONICAL_SOURCE, UnifiedEntity::table_row(EntityId::new(2), FIXTURE_CANONICAL, 2, vec![Value::text("canonical")])).unwrap();
+                store
+                    .insert_auto(
+                        FIXTURE_CANONICAL_SOURCE,
+                        UnifiedEntity::table_row(
+                            EntityId::new(2),
+                            FIXTURE_CANONICAL,
+                            2,
+                            vec![Value::text("canonical")],
+                        ),
+                    )
+                    .unwrap();
             }
             if index_legacy {
-                store.register_secondary_index(FIXTURE_LEGACY_SOURCE, "by_id", index_identity.clone(), Arc::new(SystemNameProjection)).unwrap();
+                store
+                    .register_secondary_index(
+                        FIXTURE_LEGACY_SOURCE,
+                        "by_id",
+                        index_identity.clone(),
+                        Arc::new(SystemNameProjection),
+                    )
+                    .unwrap();
             }
             store.persist().unwrap();
             let key_root = store
@@ -4950,51 +5265,153 @@ mod checkpoint_work_tests {
             (
                 store.collection_root_page(FIXTURE_LEGACY_SOURCE),
                 key_root,
-                index_legacy.then(|| store.secondary_index(FIXTURE_LEGACY_SOURCE, "by_id", &index_identity).unwrap().root_page_id()),
+                index_legacy.then(|| {
+                    store
+                        .secondary_index(FIXTURE_LEGACY_SOURCE, "by_id", &index_identity)
+                        .unwrap()
+                        .root_page_id()
+                }),
             )
         };
-        rewrite_catalog_names(&path, &[(FIXTURE_LEGACY_SOURCE, FIXTURE_LEGACY), (FIXTURE_CANONICAL_SOURCE, FIXTURE_CANONICAL)], false);
-        let pages_before = Pager::open(&path, PagerConfig { disk_residency: true, ..PagerConfig::default() })
-            .unwrap()
-            .page_count()
-            .unwrap();
-        DuplicateSystemCatalogFixture { _directory: dir, path, config, pages_before, legacy_root, legacy_key_root, legacy_secondary_root, index_identity }
+        rewrite_catalog_names(
+            &path,
+            &[
+                (FIXTURE_LEGACY_SOURCE, FIXTURE_LEGACY),
+                (FIXTURE_CANONICAL_SOURCE, FIXTURE_CANONICAL),
+            ],
+            false,
+        );
+        let pages_before = Pager::open(
+            &path,
+            PagerConfig {
+                disk_residency: true,
+                ..PagerConfig::default()
+            },
+        )
+        .unwrap()
+        .page_count()
+        .unwrap();
+        DuplicateSystemCatalogFixture {
+            _directory: dir,
+            path,
+            config,
+            pages_before,
+            legacy_root,
+            legacy_key_root,
+            legacy_secondary_root,
+            index_identity,
+        }
     }
 
     const RUNTIME_CATALOG_PAIRS: [(&str, &str, &str, &str); 4] = [
-        ("old_stats", "new.query.stats_catalog", "red_stats", "red.query.stats_catalog"),
-        ("old_index_registry", "new.index.registry", "red_index_registry", "red.index.registry"),
-        ("old_queue_meta", "new.queue.meta", "red_queue_meta", "red.queue.meta"),
-        ("old_materialized_view_defs", "new.materialized_view.definitions", "red_materialized_view_defs", "red.materialized_view.definitions"),
+        (
+            "old_stats",
+            "new.query.stats_catalog",
+            "red_stats",
+            "red.query.stats_catalog",
+        ),
+        (
+            "old_index_registry",
+            "new.index.registry",
+            "red_index_registry",
+            "red.index.registry",
+        ),
+        (
+            "old_queue_meta",
+            "new.queue.meta",
+            "red_queue_meta",
+            "red.queue.meta",
+        ),
+        (
+            "old_materialized_view_defs",
+            "new.materialized_view.definitions",
+            "red_materialized_view_defs",
+            "red.materialized_view.definitions",
+        ),
     ];
 
-    fn legacy_runtime_catalog_fixture(case: &str) -> (tempfile::TempDir, std::path::PathBuf, UnifiedStoreConfig) {
+    fn legacy_runtime_catalog_fixture(
+        case: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, UnifiedStoreConfig) {
         use crate::storage::{EntityData, RowData};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.rdb");
         let config = bounded_config(Some(32));
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
-            for (pair_index, &(old, new, legacy, canonical)) in RUNTIME_CATALOG_PAIRS.iter().enumerate() {
+            for (pair_index, &(old, new, legacy, canonical)) in
+                RUNTIME_CATALOG_PAIRS.iter().enumerate()
+            {
                 for (is_old, name, table) in [(true, old, legacy), (false, new, canonical)] {
                     store.create_collection(name).unwrap();
                     let t = |s: &str| Value::text(s);
                     let mut fields = match pair_index {
-                        0 => vec![("kind", t("table")), ("table", t("users")), ("row_count", Value::Integer(if is_old { 1 } else { 2 })), ("avg_row_size", Value::Integer(20)), ("page_count", Value::Integer(1))],
-                        1 => vec![("collection", t("users")), ("name", t(if is_old { "legacy_only" } else { "canonical_only" })), ("columns", t("id")), ("method", t("hash")), ("resolution", Value::Integer(0)), ("unique", Value::Boolean(false)), ("dropped", Value::Boolean(false))],
-                        2 => vec![("kind", t("queue_group")), ("queue", t("jobs")), ("group", t("workers")), ("created_at_ns", Value::UnsignedInteger(if is_old { 1 } else { 2 }))],
-                        _ => vec![("name", t("view")), ("refresh_every_ms", Value::UnsignedInteger(1000)), ("retention_duration_ms", Value::UnsignedInteger(0)), ("source_collections", t("users")), ("source_sql", t(if case == "view-conflict" && !is_old { "SELECT 2" } else { "SELECT 1" }))],
+                        0 => vec![
+                            ("kind", t("table")),
+                            ("table", t("users")),
+                            ("row_count", Value::Integer(if is_old { 1 } else { 2 })),
+                            ("avg_row_size", Value::Integer(20)),
+                            ("page_count", Value::Integer(1)),
+                        ],
+                        1 => vec![
+                            ("collection", t("users")),
+                            (
+                                "name",
+                                t(if is_old {
+                                    "legacy_only"
+                                } else {
+                                    "canonical_only"
+                                }),
+                            ),
+                            ("columns", t("id")),
+                            ("method", t("hash")),
+                            ("resolution", Value::Integer(0)),
+                            ("unique", Value::Boolean(false)),
+                            ("dropped", Value::Boolean(false)),
+                        ],
+                        2 => vec![
+                            ("kind", t("queue_group")),
+                            ("queue", t("jobs")),
+                            ("group", t("workers")),
+                            (
+                                "created_at_ns",
+                                Value::UnsignedInteger(if is_old { 1 } else { 2 }),
+                            ),
+                        ],
+                        _ => vec![
+                            ("name", t("view")),
+                            ("refresh_every_ms", Value::UnsignedInteger(1000)),
+                            ("retention_duration_ms", Value::UnsignedInteger(0)),
+                            ("source_collections", t("users")),
+                            (
+                                "source_sql",
+                                t(if case == "view-conflict" && !is_old {
+                                    "SELECT 2"
+                                } else {
+                                    "SELECT 1"
+                                }),
+                            ),
+                        ],
                     };
                     if case == "queue-delivery" && pair_index == 2 && is_old {
                         fields[0].1 = t("queue_pending");
                     }
-                    let id = if is_old { 10000 + pair_index as u64 } else { 100 + pair_index as u64 };
+                    let id = if is_old {
+                        10000 + pair_index as u64
+                    } else {
+                        100 + pair_index as u64
+                    };
                     let entity = UnifiedEntity::new(
                         EntityId::new(id),
-                        EntityKind::TableRow { table: Arc::from(table), row_id: id },
+                        EntityKind::TableRow {
+                            table: Arc::from(table),
+                            row_id: id,
+                        },
                         EntityData::Row(RowData {
                             columns: vec![],
-                            named: Some(Box::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())),
+                            named: Some(Box::new(
+                                fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            )),
                             schema: None,
                         }),
                     );
@@ -5014,7 +5431,14 @@ mod checkpoint_work_tests {
     #[test]
     fn legacy_runtime_catalog_recovery_reconciles_all_pairs_and_keeps_missing_index() {
         use crate::storage::wal::{WalRecord, WalWriter};
-        for case in ["valid", "valid-without-wal", "view-conflict", "queue-delivery", "legacy-wal", "canonical-wal"] {
+        for case in [
+            "valid",
+            "valid-without-wal",
+            "view-conflict",
+            "queue-delivery",
+            "legacy-wal",
+            "canonical-wal",
+        ] {
             let (dir, path, config) = legacy_runtime_catalog_fixture(case);
             let wal = reddb_file::unified_wal_path(&path);
             if case != "valid-without-wal" {
@@ -5028,23 +5452,36 @@ mod checkpoint_work_tests {
                     .append(&WalRecord::TxCommitBatch {
                         tx_id: 1001,
                         actions: vec![reddb_file::encode_store_wal_action_frame(
-                            &reddb_file::StoreWalActionFrame::CreateCollection { name: name.into() },
+                            &reddb_file::StoreWalActionFrame::CreateCollection {
+                                name: name.into(),
+                            },
                         )
                         .unwrap()],
                     })
                     .unwrap();
                 writer.sync().unwrap();
             }
-            let (original, original_wal) = (std::fs::read(&path).unwrap(), std::fs::read(&wal).ok());
-            let baseline = UnifiedStore::open_with_config_for_recovery(&path, config.clone(), None).err().unwrap();
+            let (original, original_wal) =
+                (std::fs::read(&path).unwrap(), std::fs::read(&wal).ok());
+            let baseline = UnifiedStore::open_with_config_for_recovery(&path, config.clone(), None)
+                .err()
+                .unwrap();
             assert!(baseline.to_string().contains("red_stats"), "{baseline}");
             assert_eq!(std::fs::read(&path).unwrap(), original);
             if case == "valid-without-wal" {
-                let err = crate::storage::compact::recover_paged_wal(&path, &dir.path().join("plain-recovered")).unwrap_err();
+                let err = crate::storage::compact::recover_paged_wal(
+                    &path,
+                    &dir.path().join("plain-recovered"),
+                )
+                .unwrap_err();
                 assert!(err.to_string().contains("no pending recovery"), "{err}");
             }
             let destination = dir.path().join("catalog-recovered");
-            let result = crate::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(&path, &destination);
+            let result =
+                crate::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(
+                    &path,
+                    &destination,
+                );
             assert_eq!(std::fs::read(&path).unwrap(), original);
             assert_eq!(std::fs::read(&wal).ok(), original_wal);
             if !case.starts_with("valid") {
@@ -5058,10 +5495,21 @@ mod checkpoint_work_tests {
                 continue;
             }
             let report = result.unwrap();
-            assert_eq!((report.reconciled_system_collections, report.imported_system_records), (4, 1));
+            assert_eq!(
+                (
+                    report.reconciled_system_collections,
+                    report.imported_system_records
+                ),
+                (4, 1)
+            );
             for _ in 0..2 {
-                let store = UnifiedStore::open_with_config(destination.join("data.rdb"), config.clone()).unwrap();
-                assert_eq!(store.get_collection("durable_rows").is_some(), case == "valid");
+                let store =
+                    UnifiedStore::open_with_config(destination.join("data.rdb"), config.clone())
+                        .unwrap();
+                assert_eq!(
+                    store.get_collection("durable_rows").is_some(),
+                    case == "valid"
+                );
                 for (_, _, legacy, _) in RUNTIME_CATALOG_PAIRS {
                     assert!(!store.list_collections().iter().any(|n| n == legacy));
                 }
@@ -5070,7 +5518,9 @@ mod checkpoint_work_tests {
                     .get_collection("red.index.registry")
                     .unwrap()
                     .try_for_each_entity(4 * 1024 * 1024, |e| {
-                        if e.data.as_row().and_then(|r| r.get_field("name")) == Some(&Value::text("legacy_only")) {
+                        if e.data.as_row().and_then(|r| r.get_field("name"))
+                            == Some(&Value::text("legacy_only"))
+                        {
                             imported.push(e.clone());
                         }
                         true
@@ -5078,46 +5528,96 @@ mod checkpoint_work_tests {
                     .unwrap();
                 assert_eq!(imported.len(), 1);
                 assert!(imported[0].id.raw() > 10003);
-                assert!(matches!(imported[0].kind, EntityKind::TableRow { row_id, .. } if row_id > 10001));
+                assert!(
+                    matches!(imported[0].kind, EntityKind::TableRow { row_id, .. } if row_id > 10001)
+                );
                 assert_eq!(imported[0].logical_id(), imported[0].id);
-                assert!(store.get("red.index.registry", EntityId::new(10001)).is_none());
-                assert!(store.get("red.index.registry", EntityId::new(101)).is_some());
-                assert!(store.get("red.query.stats_catalog", EntityId::new(100)).is_some());
-                assert!(store.get("red.query.stats_catalog", EntityId::new(10000)).is_none());
+                assert!(store
+                    .get("red.index.registry", EntityId::new(10001))
+                    .is_none());
+                assert!(store
+                    .get("red.index.registry", EntityId::new(101))
+                    .is_some());
+                assert!(store
+                    .get("red.query.stats_catalog", EntityId::new(100))
+                    .is_some());
+                assert!(store
+                    .get("red.query.stats_catalog", EntityId::new(10000))
+                    .is_none());
                 assert_eq!(store.get_collection("red.queue.meta").unwrap().count(), 1);
-                assert_eq!(store.get_collection("red.materialized_view.definitions").unwrap().count(), 1);
-                assert!(store.get_collection("red.index.registry").unwrap().identity_counters().0 > 10001);
+                assert_eq!(
+                    store
+                        .get_collection("red.materialized_view.definitions")
+                        .unwrap()
+                        .count(),
+                    1
+                );
+                assert!(
+                    store
+                        .get_collection("red.index.registry")
+                        .unwrap()
+                        .identity_counters()
+                        .0
+                        > 10001
+                );
             }
         }
     }
 
     fn remove_fixture_catalog_resume(fixture: &DuplicateSystemCatalogFixture) {
-        let pager = Pager::open(&fixture.path, PagerConfig { disk_residency: true, ..PagerConfig::default() }).unwrap();
+        let pager = Pager::open(
+            &fixture.path,
+            PagerConfig {
+                disk_residency: true,
+                ..PagerConfig::default()
+            },
+        )
+        .unwrap();
         let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
-        assert!(reddb_file::native_resume::decode_catalog_resume(&metadata).unwrap().is_some());
+        assert!(reddb_file::native_resume::decode_catalog_resume(&metadata)
+            .unwrap()
+            .is_some());
         let trailer = metadata.windows(4).rposition(|b| b == b"RDRS").unwrap();
         metadata.truncate(trailer);
         publish_paged_metadata(&pager, &metadata).unwrap();
         pager.sync().unwrap();
-        assert!(reddb_file::native_resume::decode_catalog_resume(&read_meta_payload(&pager).unwrap().unwrap()).unwrap().is_none());
+        assert!(reddb_file::native_resume::decode_catalog_resume(
+            &read_meta_payload(&pager).unwrap().unwrap()
+        )
+        .unwrap()
+        .is_none());
     }
 
     fn alias_duplicate_system_catalog_state_with(
         fixture: &DuplicateSystemCatalogFixture,
         mutate_canonical: impl FnOnce(&mut reddb_file::native_resume::CollectionResume),
     ) {
-        let pager = Pager::open(&fixture.path, PagerConfig { disk_residency: true, ..PagerConfig::default() }).unwrap();
+        let pager = Pager::open(
+            &fixture.path,
+            PagerConfig {
+                disk_residency: true,
+                ..PagerConfig::default()
+            },
+        )
+        .unwrap();
         let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
-        let mut resume = reddb_file::native_resume::decode_catalog_resume(&metadata).unwrap().unwrap();
+        let mut resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
+            .unwrap()
+            .unwrap();
         let legacy_state = resume.collections.get(FIXTURE_LEGACY).unwrap().clone();
         let mut canonical_state = legacy_state.clone();
         mutate_canonical(&mut canonical_state);
-        resume.collections.insert(FIXTURE_CANONICAL.into(), canonical_state);
+        resume
+            .collections
+            .insert(FIXTURE_CANONICAL.into(), canonical_state);
 
-        let header = reddb_file::decode_native_paged_metadata_header(&metadata).unwrap().unwrap();
+        let header = reddb_file::decode_native_paged_metadata_header(&metadata)
+            .unwrap()
+            .unwrap();
         let (mut pos, mut replaced) = (reddb_file::METADATA_HEADER_BYTES, false);
         for _ in 0..header.collection_count {
-            let root = reddb_file::decode_native_paged_collection_root(&metadata, &mut pos).unwrap();
+            let root =
+                reddb_file::decode_native_paged_collection_root(&metadata, &mut pos).unwrap();
             if root.collection == FIXTURE_CANONICAL {
                 metadata[pos - 4..pos].copy_from_slice(&legacy_state.root_page.to_le_bytes());
                 replaced = true;
@@ -5135,23 +5635,43 @@ mod checkpoint_work_tests {
         for (legacy_pop, canon_pop) in [(true, false), (false, true), (false, false)] {
             let fixture = duplicate_system_catalog_fixture(legacy_pop, canon_pop, false);
             remove_fixture_catalog_resume(&fixture);
-            let store = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone()).unwrap();
+            let store =
+                UnifiedStore::open_with_config(&fixture.path, fixture.config.clone()).unwrap();
             assert_eq!(store.list_collections(), vec![FIXTURE_CANONICAL.to_owned()]);
-            assert_eq!(store.get(FIXTURE_CANONICAL, EntityId::new(1)).is_some(), legacy_pop);
-            assert_eq!(store.get(FIXTURE_CANONICAL, EntityId::new(2)).is_some(), canon_pop);
+            assert_eq!(
+                store.get(FIXTURE_CANONICAL, EntityId::new(1)).is_some(),
+                legacy_pop
+            );
+            assert_eq!(
+                store.get(FIXTURE_CANONICAL, EntityId::new(2)).is_some(),
+                canon_pop
+            );
             if legacy_pop {
-                assert_eq!(store.collection_root_page(FIXTURE_CANONICAL), fixture.legacy_root);
+                assert_eq!(
+                    store.collection_root_page(FIXTURE_CANONICAL),
+                    fixture.legacy_root
+                );
             }
             store.persist().unwrap();
             drop(store);
             let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config).unwrap();
             assert_eq!(cold.list_collections(), vec![FIXTURE_CANONICAL.to_owned()]);
-            assert_eq!(cold.get(FIXTURE_CANONICAL, EntityId::new(1)).is_some(), legacy_pop);
-            assert_eq!(cold.get(FIXTURE_CANONICAL, EntityId::new(2)).is_some(), canon_pop);
+            assert_eq!(
+                cold.get(FIXTURE_CANONICAL, EntityId::new(1)).is_some(),
+                legacy_pop
+            );
+            assert_eq!(
+                cold.get(FIXTURE_CANONICAL, EntityId::new(2)).is_some(),
+                canon_pop
+            );
         }
         let both = duplicate_system_catalog_fixture(true, true, false);
         remove_fixture_catalog_resume(&both);
-        assert!(UnifiedStore::open_with_config(&both.path, both.config).err().unwrap().to_string().contains("both legacy collection"));
+        assert!(UnifiedStore::open_with_config(&both.path, both.config)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("both legacy collection"));
     }
 
     #[test]
@@ -5161,33 +5681,78 @@ mod checkpoint_work_tests {
             if alias {
                 alias_duplicate_system_catalog_state_with(&fixture, |_| {});
             }
-            let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone()).unwrap();
-            assert_eq!(recovered.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
-            assert_eq!(recovered.get(FIXTURE_CANONICAL, EntityId::new(1)).unwrap().kind.collection(), FIXTURE_CANONICAL);
-            assert_eq!(recovered.collection_root_page(FIXTURE_CANONICAL), fixture.legacy_root);
-            assert_eq!(recovered.key_indices.read().get(FIXTURE_CANONICAL).map(|i| i.tree.root_page_id()), fixture.legacy_key_root);
-            assert_eq!(recovered.secondary_index(FIXTURE_CANONICAL, "by_id", &fixture.index_identity).unwrap().root_page_id(), fixture.legacy_secondary_root.unwrap());
+            let recovered =
+                UnifiedStore::open_with_config(&fixture.path, fixture.config.clone()).unwrap();
+            assert_eq!(
+                recovered.list_collections(),
+                vec![FIXTURE_CANONICAL.to_string()]
+            );
+            assert_eq!(
+                recovered
+                    .get(FIXTURE_CANONICAL, EntityId::new(1))
+                    .unwrap()
+                    .kind
+                    .collection(),
+                FIXTURE_CANONICAL
+            );
+            assert_eq!(
+                recovered.collection_root_page(FIXTURE_CANONICAL),
+                fixture.legacy_root
+            );
+            assert_eq!(
+                recovered
+                    .key_indices
+                    .read()
+                    .get(FIXTURE_CANONICAL)
+                    .map(|i| i.tree.root_page_id()),
+                fixture.legacy_key_root
+            );
+            assert_eq!(
+                recovered
+                    .secondary_index(FIXTURE_CANONICAL, "by_id", &fixture.index_identity)
+                    .unwrap()
+                    .root_page_id(),
+                fixture.legacy_secondary_root.unwrap()
+            );
             drop(recovered);
             CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
             let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config).unwrap();
             assert_eq!(cold.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
             assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()), 0);
-            assert_eq!(cold.pager().unwrap().page_count().unwrap(), fixture.pages_before);
+            assert_eq!(
+                cold.pager().unwrap().page_count().unwrap(),
+                fixture.pages_before
+            );
         }
 
         let canon = duplicate_system_catalog_fixture(false, true, false);
         let rec = UnifiedStore::open_with_config(&canon.path, canon.config).unwrap();
         assert_eq!(rec.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
-        assert_eq!(rec.get(FIXTURE_CANONICAL, EntityId::new(2)).unwrap().kind.collection(), FIXTURE_CANONICAL);
+        assert_eq!(
+            rec.get(FIXTURE_CANONICAL, EntityId::new(2))
+                .unwrap()
+                .kind
+                .collection(),
+            FIXTURE_CANONICAL
+        );
         assert!(rec.get(FIXTURE_CANONICAL, EntityId::new(1)).is_none());
 
         let empty = duplicate_system_catalog_fixture(false, false, false);
         let rec_empty = UnifiedStore::open_with_config(&empty.path, empty.config).unwrap();
-        assert_eq!(rec_empty.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
-        assert_eq!(rec_empty.get_collection(FIXTURE_CANONICAL).unwrap().count(), 0);
+        assert_eq!(
+            rec_empty.list_collections(),
+            vec![FIXTURE_CANONICAL.to_string()]
+        );
+        assert_eq!(
+            rec_empty.get_collection(FIXTURE_CANONICAL).unwrap().count(),
+            0
+        );
 
         let both = duplicate_system_catalog_fixture(true, true, false);
-        let err = UnifiedStore::open_with_config(&both.path, both.config).err().unwrap().to_string();
+        let err = UnifiedStore::open_with_config(&both.path, both.config)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains(&format!("both populated legacy collection '{FIXTURE_LEGACY}' and canonical collection '{FIXTURE_CANONICAL}'")), "{err}");
         assert!(err.contains("data_root_match=false, key_index_root_match=true, secondary_index_state_match=true"), "{err}");
 
@@ -5200,14 +5765,26 @@ mod checkpoint_work_tests {
         });
         let rec_drift = UnifiedStore::open_with_config(&drift.path, drift.config.clone()).unwrap();
         let mgr = rec_drift.get_collection(FIXTURE_CANONICAL).unwrap();
-        assert_eq!((mgr.count(), mgr.identity_counters(), mgr.sequence_id_next()), (1, (102, 202), 301));
-        assert_eq!(rec_drift.collection_root_page(FIXTURE_CANONICAL), drift.legacy_root);
+        assert_eq!(
+            (mgr.count(), mgr.identity_counters(), mgr.sequence_id_next()),
+            (1, (102, 202), 301)
+        );
+        assert_eq!(
+            rec_drift.collection_root_page(FIXTURE_CANONICAL),
+            drift.legacy_root
+        );
         drop((mgr, rec_drift));
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         let cold_drift = UnifiedStore::open_with_config(&drift.path, drift.config).unwrap();
-        assert_eq!(cold_drift.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
+        assert_eq!(
+            cold_drift.list_collections(),
+            vec![FIXTURE_CANONICAL.to_string()]
+        );
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()), 0);
-        assert_eq!(cold_drift.pager().unwrap().page_count().unwrap(), drift.pages_before);
+        assert_eq!(
+            cold_drift.pager().unwrap().page_count().unwrap(),
+            drift.pages_before
+        );
     }
 
     #[test]
@@ -5217,8 +5794,25 @@ mod checkpoint_work_tests {
         {
             let (store, snapshots) = open_with_snapshots(&path1);
             store.create_collection("graph").unwrap();
-            store.insert("graph", UnifiedEntity::graph_node(EntityId::new(1), "a", "person", HashMap::new())).unwrap();
-            store.insert("graph", UnifiedEntity::graph_edge(EntityId::new(2), "knows", "1", "1", 1.0, HashMap::new())).unwrap();
+            store
+                .insert(
+                    "graph",
+                    UnifiedEntity::graph_node(EntityId::new(1), "a", "person", HashMap::new()),
+                )
+                .unwrap();
+            store
+                .insert(
+                    "graph",
+                    UnifiedEntity::graph_edge(
+                        EntityId::new(2),
+                        "knows",
+                        "1",
+                        "1",
+                        1.0,
+                        HashMap::new(),
+                    ),
+                )
+                .unwrap();
             store.persist().unwrap();
 
             let xid = snapshots.begin();
@@ -5228,43 +5822,91 @@ mod checkpoint_work_tests {
                 e.xmax = xid;
                 manager.update(e).unwrap();
             }
-            let mut node = UnifiedEntity::graph_node(EntityId::new(3), "b", "person", HashMap::new());
-            let mut edge = UnifiedEntity::graph_edge(EntityId::new(4), "knows", "1", "3", 1.0, HashMap::new());
+            let mut node =
+                UnifiedEntity::graph_node(EntityId::new(3), "b", "person", HashMap::new());
+            let mut edge =
+                UnifiedEntity::graph_edge(EntityId::new(4), "knows", "1", "3", 1.0, HashMap::new());
             node.xmin = xid;
             edge.xmin = xid;
             store.insert("graph", node).unwrap();
             store.insert("graph", edge).unwrap();
-            store.add_cross_ref("graph", EntityId::new(1), "graph", EntityId::new(4), RefType::RelatedTo, 1.0).unwrap();
+            store
+                .add_cross_ref(
+                    "graph",
+                    EntityId::new(1),
+                    "graph",
+                    EntityId::new(4),
+                    RefType::RelatedTo,
+                    1.0,
+                )
+                .unwrap();
             store.persist().unwrap();
             snapshots.rollback(xid);
             store.persist().unwrap();
         }
         let rec1 = UnifiedStore::open(&path1).unwrap();
         let mgr1 = rec1.get_collection("graph").unwrap();
-        assert_eq!((mgr1.get(EntityId::new(1)).unwrap().xmax, mgr1.get(EntityId::new(2)).unwrap().xmax), (0, 0));
+        assert_eq!(
+            (
+                mgr1.get(EntityId::new(1)).unwrap().xmax,
+                mgr1.get(EntityId::new(2)).unwrap().xmax
+            ),
+            (0, 0)
+        );
         assert!(mgr1.get(EntityId::new(3)).is_none() && mgr1.get(EntityId::new(4)).is_none());
-        assert!(!mgr1.get(EntityId::new(1)).unwrap().cross_refs().iter().any(|r| r.target == EntityId::new(4)));
-        assert!(!rec1.get_refs_from(EntityId::new(1)).iter().any(|(t, _, _)| *t == EntityId::new(4)));
+        assert!(!mgr1
+            .get(EntityId::new(1))
+            .unwrap()
+            .cross_refs()
+            .iter()
+            .any(|r| r.target == EntityId::new(4)));
+        assert!(!rec1
+            .get_refs_from(EntityId::new(1))
+            .iter()
+            .any(|(t, _, _)| *t == EntityId::new(4)));
 
         let path2 = dir.path().join("graph_commit.rdb");
         {
             let (store, snapshots) = open_with_snapshots(&path2);
             store.create_collection("graph").unwrap();
-            store.insert("graph", UnifiedEntity::graph_node(EntityId::new(1), "a", "person", HashMap::new())).unwrap();
+            store
+                .insert(
+                    "graph",
+                    UnifiedEntity::graph_node(EntityId::new(1), "a", "person", HashMap::new()),
+                )
+                .unwrap();
             store.persist().unwrap();
             let xid = snapshots.begin();
-            let mut edge = UnifiedEntity::graph_edge(EntityId::new(2), "knows", "1", "1", 1.0, HashMap::new());
+            let mut edge =
+                UnifiedEntity::graph_edge(EntityId::new(2), "knows", "1", "1", 1.0, HashMap::new());
             edge.xmin = xid;
             store.insert("graph", edge).unwrap();
-            store.add_cross_ref("graph", EntityId::new(1), "graph", EntityId::new(2), RefType::RelatedTo, 1.0).unwrap();
+            store
+                .add_cross_ref(
+                    "graph",
+                    EntityId::new(1),
+                    "graph",
+                    EntityId::new(2),
+                    RefType::RelatedTo,
+                    1.0,
+                )
+                .unwrap();
             store.persist().unwrap();
             snapshots.commit(xid);
             store.persist().unwrap();
         }
         let rec2 = UnifiedStore::open(&path2).unwrap();
         assert!(rec2.get("graph", EntityId::new(2)).is_some());
-        assert!(rec2.get("graph", EntityId::new(1)).unwrap().cross_refs().iter().any(|r| r.target == EntityId::new(2)));
-        assert!(rec2.get_refs_from(EntityId::new(1)).iter().any(|(t, _, _)| *t == EntityId::new(2)));
+        assert!(rec2
+            .get("graph", EntityId::new(1))
+            .unwrap()
+            .cross_refs()
+            .iter()
+            .any(|r| r.target == EntityId::new(2)));
+        assert!(rec2
+            .get_refs_from(EntityId::new(1))
+            .iter()
+            .any(|(t, _, _)| *t == EntityId::new(2)));
     }
 
     #[test]
@@ -5289,9 +5931,16 @@ mod checkpoint_work_tests {
         drop((manager, store));
         let rec = UnifiedStore::open(&path).unwrap();
         let mgr = rec.get_collection("rows").unwrap();
-        assert_eq!((mgr.count(), row_cols(&rec, "rows", 1)), (2, vec![Value::Integer(2)]));
+        assert_eq!(
+            (mgr.count(), row_cols(&rec, "rows", 1)),
+            (2, vec![Value::Integer(2)])
+        );
         assert!(mgr.get(EntityId::new(2)).is_none());
-        assert!(mgr.get_metadata(EntityId::new(1)).unwrap().get("verified").is_some());
+        assert!(mgr
+            .get_metadata(EntityId::new(1))
+            .unwrap()
+            .get("verified")
+            .is_some());
 
         let (vis_store, vis_snaps) = open_with_snapshots(&dir.path().join("unrelated.rdb"));
         vis_store.create_collection("rows").unwrap();
@@ -5302,7 +5951,10 @@ mod checkpoint_work_tests {
         let unrelated = vis_snaps.begin();
         vis_snaps.rollback(unrelated);
         assert_eq!(persist_and_count_serialized(&vis_store), 0);
-        vis_store.pending_vault_versions.write().insert(EntityId::new(100));
+        vis_store
+            .pending_vault_versions
+            .write()
+            .insert(EntityId::new(100));
         assert_eq!(persist_and_count_serialized(&vis_store), 0);
         vis_store.pending_vault_versions.write().clear();
         assert_eq!(persist_and_count_serialized(&vis_store), 0);
@@ -5320,7 +5972,14 @@ mod checkpoint_work_tests {
             snaps.rollback(xid);
             s.persist().unwrap();
         }
-        assert_eq!(UnifiedStore::open(&p_rb1).unwrap().get_collection("rows").unwrap().count(), 0);
+        assert_eq!(
+            UnifiedStore::open(&p_rb1)
+                .unwrap()
+                .get_collection("rows")
+                .unwrap()
+                .count(),
+            0
+        );
 
         let p_exh = dir.path().join("exhausted_defer.rdb");
         {
@@ -5337,7 +5996,14 @@ mod checkpoint_work_tests {
             snaps.commit(xid);
             s.persist().unwrap();
         }
-        assert_eq!(UnifiedStore::open(&p_exh).unwrap().get_collection("rows").unwrap().count(), 1025);
+        assert_eq!(
+            UnifiedStore::open(&p_exh)
+                .unwrap()
+                .get_collection("rows")
+                .unwrap()
+                .count(),
+            1025
+        );
 
         let p_rb2 = dir.path().join("rb_no_seg.rdb");
         {
@@ -5351,7 +6017,14 @@ mod checkpoint_work_tests {
             snaps.rollback(xid);
             s.persist().unwrap();
         }
-        assert_eq!(UnifiedStore::open(&p_rb2).unwrap().get_collection("rows").unwrap().count(), 0);
+        assert_eq!(
+            UnifiedStore::open(&p_rb2)
+                .unwrap()
+                .get_collection("rows")
+                .unwrap()
+                .count(),
+            0
+        );
 
         let p_del = dir.path().join("rb_delete.rdb");
         {
@@ -5365,7 +6038,16 @@ mod checkpoint_work_tests {
             snaps.rollback(xid);
             s.persist().unwrap();
         }
-        assert_eq!(UnifiedStore::open(&p_del).unwrap().get_collection("rows").unwrap().get(EntityId::new(1)).unwrap().xmax, 0);
+        assert_eq!(
+            UnifiedStore::open(&p_del)
+                .unwrap()
+                .get_collection("rows")
+                .unwrap()
+                .get(EntityId::new(1))
+                .unwrap()
+                .xmax,
+            0
+        );
 
         let p_vault = dir.path().join("pending_vault.rdb");
         {
@@ -5377,6 +6059,13 @@ mod checkpoint_work_tests {
             s.pending_vault_versions.write().remove(&EntityId::new(1));
             s.persist().unwrap();
         }
-        assert_eq!(UnifiedStore::open(&p_vault).unwrap().get_collection("rows").unwrap().count(), 1);
+        assert_eq!(
+            UnifiedStore::open(&p_vault)
+                .unwrap()
+                .get_collection("rows")
+                .unwrap()
+                .count(),
+            1
+        );
     }
 }

@@ -513,9 +513,10 @@ impl RedDBRuntime {
         let auth_store = self.require_auth_store()?;
         let tenant = current_tenant();
         let p = match principal {
-            PolicyPrincipalRef::User(u) => {
-                PrincipalRef::User(UserId::from_parts(u.tenant.as_deref().or(tenant.as_deref()), &u.username))
-            }
+            PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
+                u.tenant.as_deref().or(tenant.as_deref()),
+                &u.username,
+            )),
             PolicyPrincipalRef::Group(g) => PrincipalRef::Group(g.clone()),
         };
         if let (Some(actor_tenant), PrincipalRef::User(user)) = (&tenant, &p) {
@@ -737,7 +738,11 @@ impl RedDBRuntime {
         }
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = records;
-        Ok(iam_select_result(query, "show_effective_permissions", result))
+        Ok(iam_select_result(
+            query,
+            "show_effective_permissions",
+            result,
+        ))
     }
 
     pub(crate) fn execute_lint_policy(

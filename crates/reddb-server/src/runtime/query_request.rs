@@ -553,7 +553,10 @@ impl Default for PreparedRegistry {
 
 #[derive(Debug, Clone)]
 enum BoundStatement {
-    Sql { sql: String, params: Vec<Value> },
+    Sql {
+        sql: String,
+        params: Vec<Value>,
+    },
     // Boxed: a bound `QueryExpr` dwarfs the text variant.
     Prepared {
         sql: String,
@@ -607,7 +610,8 @@ impl<'a> QueryRequestExecutor<'a> {
             QuerySource::Sql(sql) => {
                 let kind = commit_statement_kind(&sql, None)?;
                 if kind.0 {
-                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                    self.runtime
+                        .validated_request_commit_policy(commit_policy)?;
                 }
                 (BoundStatement::Sql { sql, params }, kind)
             }
@@ -635,7 +639,8 @@ impl<'a> QueryRequestExecutor<'a> {
                 };
                 let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
                 if kind.0 {
-                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                    self.runtime
+                        .validated_request_commit_policy(commit_policy)?;
                 }
                 (
                     BoundStatement::Prepared {

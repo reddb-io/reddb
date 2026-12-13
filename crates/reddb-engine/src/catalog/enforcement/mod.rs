@@ -558,8 +558,7 @@ pub fn normalize_row_fields_for_contract_with_default_time(
         reject_managed_timestamps_on_insert(contract, collection, &fields)?;
     }
 
-    let mut provided: std::collections::BTreeMap<String, Value> =
-        fields.iter().cloned().collect();
+    let mut provided: std::collections::BTreeMap<String, Value> = fields.iter().cloned().collect();
     let resolved_columns = resolved_contract_columns(contract)?;
     let declared_names: std::collections::BTreeSet<&str> = resolved_columns
         .iter()

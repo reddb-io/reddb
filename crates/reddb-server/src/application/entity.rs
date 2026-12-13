@@ -594,12 +594,7 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
             ),
             (
                 "value".to_string(),
-                JsonValue::Array(
-                    value
-                        .iter()
-                        .map(|v| JsonValue::Number(*v as f64))
-                        .collect(),
-                ),
+                JsonValue::Array(value.iter().map(|v| JsonValue::Number(*v as f64)).collect()),
             ),
         ])),
         MetadataValue::Array(values) => {
@@ -952,7 +947,10 @@ mod damage_vector_tests {
     use super::*;
 
     fn row(fields: &[(&str, Value)]) -> Vec<(String, Value)> {
-        fields.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+        fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
     }
 
     #[test]
@@ -976,8 +974,14 @@ mod damage_vector_tests {
 
     #[test]
     fn detects_added_and_removed_columns() {
-        let old = row(&[("name", Value::text("alice")), ("nickname", Value::text("al"))]);
-        let new = row(&[("name", Value::text("alice")), ("email", Value::text("a@x.com"))]);
+        let old = row(&[
+            ("name", Value::text("alice")),
+            ("nickname", Value::text("al")),
+        ]);
+        let new = row(&[
+            ("name", Value::text("alice")),
+            ("email", Value::text("a@x.com")),
+        ]);
         let dv = row_damage_vector(&old, &new);
         assert!(dv.changed.is_empty());
         assert_eq!(dv.added.len(), 1);
@@ -995,10 +999,21 @@ mod damage_vector_tests {
 
     #[test]
     fn mixed_changed_added_removed() {
-        let old = row(&[("a", Value::Integer(1)), ("b", Value::Integer(2)), ("gone", Value::text("x"))]);
-        let new = row(&[("a", Value::Integer(10)), ("b", Value::Integer(2)), ("new", Value::Boolean(true))]);
+        let old = row(&[
+            ("a", Value::Integer(1)),
+            ("b", Value::Integer(2)),
+            ("gone", Value::text("x")),
+        ]);
+        let new = row(&[
+            ("a", Value::Integer(10)),
+            ("b", Value::Integer(2)),
+            ("new", Value::Boolean(true)),
+        ]);
         let dv = row_damage_vector(&old, &new);
-        assert_eq!((dv.changed.len(), dv.added.len(), dv.removed.len()), (1, 1, 1));
+        assert_eq!(
+            (dv.changed.len(), dv.added.len(), dv.removed.len()),
+            (1, 1, 1)
+        );
         let mut touched: Vec<&str> = dv.touched_columns();
         touched.sort();
         assert_eq!(touched, vec!["a", "gone", "new"]);

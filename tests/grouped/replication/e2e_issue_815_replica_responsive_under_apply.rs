@@ -28,8 +28,8 @@
 //! a timeout. A store-lock wedge would blow the per-call budget; the
 //! decoupled scans keep it fast.
 
-use crate::support::exec_ok as exec;
 use crate::support;
+use crate::support::exec_ok as exec;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

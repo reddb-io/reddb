@@ -54,7 +54,12 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
         &["crates/reddb-server/src/storage/embedded.rs"],
         "#2113",
     ),
-    concept("EntityType", "crates/reddb-rql/src/modes/natural.rs", &[], "#2165"),
+    concept(
+        "EntityType",
+        "crates/reddb-rql/src/modes/natural.rs",
+        &[],
+        "#2165",
+    ),
     concept(
         "EscapeError",
         "crates/reddb-wire/src/sanitizer.rs",

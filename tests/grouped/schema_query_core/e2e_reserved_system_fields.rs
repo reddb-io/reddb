@@ -126,7 +126,11 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
         })
         .expect_err("reserved document patch field should fail");
 
-    assert_reserved_error(&err.to_string(), "rtenant", "document 'patch_reserved_docs'");
+    assert_reserved_error(
+        &err.to_string(),
+        "rtenant",
+        "document 'patch_reserved_docs'",
+    );
 }
 
 #[test]
@@ -139,8 +143,10 @@ fn graph_payloads_reject_reserved_top_level_properties() {
     assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
 
     // Unprefixed `kind` is now free as a user node property.
-    rt.execute_query("INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')")
-        .expect("source node with user kind property should be created");
+    rt.execute_query(
+        "INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')",
+    )
+    .expect("source node with user kind property should be created");
     rt.execute_query("INSERT INTO reserved_graph NODE (label, name) VALUES ('b', 'B')")
         .expect("target node should be created");
     let edge_err = rt
@@ -149,7 +155,11 @@ fn graph_payloads_reject_reserved_top_level_properties() {
              VALUES ('connects', 'a', 'b', 123)",
         )
         .expect_err("reserved edge property should fail");
-    assert_reserved_error(&edge_err.to_string(), "rupdated_at", "edge 'reserved_graph'");
+    assert_reserved_error(
+        &edge_err.to_string(),
+        "rupdated_at",
+        "edge 'reserved_graph'",
+    );
 }
 
 #[test]

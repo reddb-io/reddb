@@ -218,7 +218,12 @@ mod tests {
     use crate::auth::{AuthConfig, Role};
     use std::sync::Arc;
 
-    const ALL_OPS: [PolicyOp; 4] = [PolicyOp::Put, PolicyOp::Drop, PolicyOp::Attach, PolicyOp::Detach];
+    const ALL_OPS: [PolicyOp; 4] = [
+        PolicyOp::Put,
+        PolicyOp::Drop,
+        PolicyOp::Attach,
+        PolicyOp::Detach,
+    ];
 
     fn platform_ctx(is_admin: bool, now_ms: u128) -> EvalContext {
         EvalContext {
@@ -250,20 +255,35 @@ mod tests {
             let store = Arc::new(AuthStore::new(AuthConfig::default()));
             store.create_user("seeder", "p", Role::Admin).unwrap();
             let seeder = UserId::platform("seeder");
-            let fx = Self { store, seeder, reg: ConfigRegistry::new() };
-            fx.attach(&fx.seeder, policy("p-reg-allow", "allow", "red.registry:*", "registry:*"));
+            let fx = Self {
+                store,
+                seeder,
+                reg: ConfigRegistry::new(),
+            };
+            fx.attach(
+                &fx.seeder,
+                policy("p-reg-allow", "allow", "red.registry:*", "registry:*"),
+            );
             fx
         }
 
         fn attach(&self, uid: &UserId, p: Policy) {
             let id = p.id.clone();
             self.store.put_policy(p).unwrap();
-            self.store.attach_policy(PrincipalRef::User(uid.clone()), &id).unwrap();
+            self.store
+                .attach_policy(PrincipalRef::User(uid.clone()), &id)
+                .unwrap();
         }
 
         fn register(&self, draft: ConfigRegistryDraft) -> ConfigRegistryEntry {
             self.reg
-                .register(&self.store, &self.seeder, &platform_ctx(true, 1_700_000_000_000), draft, 1_000)
+                .register(
+                    &self.store,
+                    &self.seeder,
+                    &platform_ctx(true, 1_700_000_000_000),
+                    draft,
+                    1_000,
+                )
                 .unwrap()
         }
 
@@ -303,7 +323,9 @@ mod tests {
         fx.register(policy_draft("p-baseline-readonly", true));
         let ctx = platform_ctx(true, 1_700_000_000_001);
         for op in ALL_OPS {
-            let decision = fx.gate().check_mutation(&fx.store, &alice, &ctx, "p-baseline-readonly", op);
+            let decision =
+                fx.gate()
+                    .check_mutation(&fx.store, &alice, &ctx, "p-baseline-readonly", op);
             assert!(
                 matches!(decision, ManagedPolicyDecision::Allow { op: got_op, .. } if got_op == op),
                 "op={op:?} got {decision:?}"
@@ -320,7 +342,13 @@ mod tests {
         fx.register(policy_draft("p-baseline-readonly", true));
         let ctx = platform_ctx(true, 1_700_000_000_002);
         for _ in 0..2 {
-            let d = fx.gate().check_mutation(&fx.store, &alice, &ctx, "p-baseline-readonly", PolicyOp::Put);
+            let d = fx.gate().check_mutation(
+                &fx.store,
+                &alice,
+                &ctx,
+                "p-baseline-readonly",
+                PolicyOp::Put,
+            );
             assert!(matches!(d, ManagedPolicyDecision::Allow { .. }), "{d:?}");
         }
         let active = fx.reg.get_active("p-baseline-readonly").unwrap();
@@ -331,41 +359,97 @@ mod tests {
     #[test]
     fn caller_with_matching_policy_is_allowed() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Admin, None).expect("create user");
+        fx.store
+            .create_admin_user("ops", "p", Role::Admin, None)
+            .expect("create user");
         let ops = UserId::platform("ops");
-        fx.attach(&ops, policy("p-ops-policy", "allow", "policy:*", "policy:p-baseline-readonly"));
+        fx.attach(
+            &ops,
+            policy(
+                "p-ops-policy",
+                "allow",
+                "policy:*",
+                "policy:p-baseline-readonly",
+            ),
+        );
         fx.register(policy_draft("p-baseline-readonly", true));
         let ctx = platform_ctx(true, 1_700_000_000_003);
         for op in ALL_OPS {
-            let decision = fx.gate().check_mutation(&fx.store, &ops, &ctx, "p-baseline-readonly", op);
-            assert!(matches!(decision, ManagedPolicyDecision::Allow { .. }) && decision.permitted(), "op={op:?} got {decision:?}");
+            let decision =
+                fx.gate()
+                    .check_mutation(&fx.store, &ops, &ctx, "p-baseline-readonly", op);
+            assert!(
+                matches!(decision, ManagedPolicyDecision::Allow { .. }) && decision.permitted(),
+                "op={op:?} got {decision:?}"
+            );
         }
     }
 
     #[test]
     fn caller_without_matching_policy_is_policy_denied() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Write, None).unwrap();
+        fx.store
+            .create_admin_user("ops", "p", Role::Write, None)
+            .unwrap();
         let ops = UserId::platform("ops");
-        fx.attach(&ops, policy("p-unrelated", "allow", "select", "table:public.x"));
+        fx.attach(
+            &ops,
+            policy("p-unrelated", "allow", "select", "table:public.x"),
+        );
         fx.register(policy_draft("p-baseline-readonly", true));
-        let decision = fx.gate().check_mutation(&fx.store, &ops, &platform_ctx(false, 1_700_000_000_004), "p-baseline-readonly", PolicyOp::Put);
-        assert!(matches!(decision, ManagedPolicyDecision::Deny { reason: DenyReason::PolicyDenied, .. }), "got {decision:?}");
+        let decision = fx.gate().check_mutation(
+            &fx.store,
+            &ops,
+            &platform_ctx(false, 1_700_000_000_004),
+            "p-baseline-readonly",
+            PolicyOp::Put,
+        );
+        assert!(
+            matches!(
+                decision,
+                ManagedPolicyDecision::Deny {
+                    reason: DenyReason::PolicyDenied,
+                    ..
+                }
+            ),
+            "got {decision:?}"
+        );
     }
 
     #[test]
     fn explicit_deny_overrides_allow() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Admin, None).unwrap();
+        fx.store
+            .create_admin_user("ops", "p", Role::Admin, None)
+            .unwrap();
         let ops = UserId::platform("ops");
         fx.attach(&ops, policy("p-allow", "allow", "policy:*", "*"));
-        fx.attach(&ops, policy("p-deny", "deny", "policy:put", "policy:p-baseline-readonly"));
+        fx.attach(
+            &ops,
+            policy("p-deny", "deny", "policy:put", "policy:p-baseline-readonly"),
+        );
         fx.register(policy_draft("p-baseline-readonly", true));
         let ctx = platform_ctx(true, 1_700_000_000_005);
-        let decision = fx.gate().check_mutation(&fx.store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Put);
-        assert!(matches!(decision, ManagedPolicyDecision::Deny { reason: DenyReason::PolicyDenied, .. }), "got {decision:?}");
-        let drop_decision = fx.gate().check_mutation(&fx.store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Drop);
-        assert!(matches!(drop_decision, ManagedPolicyDecision::Allow { .. }), "got {drop_decision:?}");
+        let decision =
+            fx.gate()
+                .check_mutation(&fx.store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Put);
+        assert!(
+            matches!(
+                decision,
+                ManagedPolicyDecision::Deny {
+                    reason: DenyReason::PolicyDenied,
+                    ..
+                }
+            ),
+            "got {decision:?}"
+        );
+        let drop_decision =
+            fx.gate()
+                .check_mutation(&fx.store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Drop);
+        assert!(
+            matches!(drop_decision, ManagedPolicyDecision::Allow { .. }),
+            "got {drop_decision:?}"
+        );
     }
 
     #[test]
@@ -376,14 +460,33 @@ mod tests {
         let mut draft = policy_draft("p-tenant-isolation", true);
         draft.evidence_requirement = EvidenceRequirement::Full;
         fx.register(draft);
-        let decision = fx.gate().check_mutation(&fx.store, &alice, &platform_ctx(true, 1_700_000_000_006), "p-tenant-isolation", PolicyOp::Attach);
+        let decision = fx.gate().check_mutation(
+            &fx.store,
+            &alice,
+            &platform_ctx(true, 1_700_000_000_006),
+            "p-tenant-isolation",
+            PolicyOp::Attach,
+        );
         match decision {
-            ManagedPolicyDecision::Deny { entry_id, entry_version, op, matched_action, matched_resource, reason } => {
-                assert_eq!((entry_id.as_str(), entry_version, op), ("p-tenant-isolation", 1, PolicyOp::Attach));
+            ManagedPolicyDecision::Deny {
+                entry_id,
+                entry_version,
+                op,
+                matched_action,
+                matched_resource,
+                reason,
+            } => {
+                assert_eq!(
+                    (entry_id.as_str(), entry_version, op),
+                    ("p-tenant-isolation", 1, PolicyOp::Attach)
+                );
                 assert_eq!(matched_action, "policy:attach");
                 assert_eq!(matched_resource, "policy:p-tenant-isolation");
                 let rendered = reason.to_string();
-                assert!(rendered.contains("IAM permission"), "reason should be audit-renderable: {rendered}");
+                assert!(
+                    rendered.contains("IAM permission"),
+                    "reason should be audit-renderable: {rendered}"
+                );
             }
             other => panic!("expected Deny, got {other:?}"),
         }
@@ -393,14 +496,26 @@ mod tests {
     fn unmanaged_policy_passes_through() {
         let fx = Fixture::new();
         fx.register(policy_draft("p-tenant-custom", false));
-        let d = fx.gate().check_mutation(&fx.store, &UserId::platform("alice"), &EvalContext::default(), "p-tenant-custom", PolicyOp::Put);
+        let d = fx.gate().check_mutation(
+            &fx.store,
+            &UserId::platform("alice"),
+            &EvalContext::default(),
+            "p-tenant-custom",
+            PolicyOp::Put,
+        );
         assert!(matches!(d, ManagedPolicyDecision::PassThrough { .. }) && d.permitted());
     }
 
     #[test]
     fn unknown_policy_passes_through() {
         let fx = Fixture::new();
-        let d = fx.gate().check_mutation(&fx.store, &UserId::platform("alice"), &EvalContext::default(), "p-anything", PolicyOp::Drop);
+        let d = fx.gate().check_mutation(
+            &fx.store,
+            &UserId::platform("alice"),
+            &EvalContext::default(),
+            "p-anything",
+            PolicyOp::Drop,
+        );
         assert!(matches!(d, ManagedPolicyDecision::PassThrough { .. }));
     }
 
@@ -410,16 +525,30 @@ mod tests {
         let mut d = policy_draft("p-baseline-readonly", true);
         d.resource_type = "config_key".into();
         fx.register(d);
-        let dec = fx.gate().check_mutation(&fx.store, &UserId::platform("alice"), &EvalContext::default(), "p-baseline-readonly", PolicyOp::Put);
-        assert!(matches!(dec, ManagedPolicyDecision::PassThrough { .. }), "got {dec:?}");
+        let dec = fx.gate().check_mutation(
+            &fx.store,
+            &UserId::platform("alice"),
+            &EvalContext::default(),
+            "p-baseline-readonly",
+            PolicyOp::Put,
+        );
+        assert!(
+            matches!(dec, ManagedPolicyDecision::PassThrough { .. }),
+            "got {dec:?}"
+        );
     }
 
     #[test]
     fn tenant_scoped_user_with_matching_policy_can_mutate_managed_policy() {
         let fx = Fixture::new();
-        fx.store.create_admin_user("ops", "p", Role::Admin, Some("acme")).expect("create tenant-scoped user");
+        fx.store
+            .create_admin_user("ops", "p", Role::Admin, Some("acme"))
+            .expect("create tenant-scoped user");
         let ops_acme = UserId::scoped("acme", "ops");
-        fx.attach(&ops_acme, policy("p-ops-acme-allow", "allow", "policy:*", "*"));
+        fx.attach(
+            &ops_acme,
+            policy("p-ops-acme-allow", "allow", "policy:*", "*"),
+        );
         fx.register(policy_draft("p-baseline-readonly", true));
         let ctx = EvalContext {
             principal_tenant: Some("acme".into()),
@@ -431,7 +560,9 @@ mod tests {
             principal_is_platform_scoped: false,
         };
         for op in ALL_OPS {
-            let decision = fx.gate().check_mutation(&fx.store, &ops_acme, &ctx, "p-baseline-readonly", op);
+            let decision =
+                fx.gate()
+                    .check_mutation(&fx.store, &ops_acme, &ctx, "p-baseline-readonly", op);
             assert!(
                 matches!(decision, ManagedPolicyDecision::Allow { op: got_op, .. } if got_op == op),
                 "op={op:?} got {decision:?}"
@@ -441,7 +572,13 @@ mod tests {
 
     #[test]
     fn split_required_resource_handles_bare_string() {
-        assert_eq!(split_required_resource("policy:p-baseline", "p-baseline"), ("policy", "p-baseline"));
-        assert_eq!(split_required_resource("p-anything-else", "p-baseline"), ("policy", "p-baseline"));
+        assert_eq!(
+            split_required_resource("policy:p-baseline", "p-baseline"),
+            ("policy", "p-baseline")
+        );
+        assert_eq!(
+            split_required_resource("p-anything-else", "p-baseline"),
+            ("policy", "p-baseline")
+        );
     }
 }

@@ -610,9 +610,11 @@ impl<'a> JoinGroupOutput<'a> {
                     output.order_aggregates.push((projection, input));
                     JoinGroupOrder::Projection(index)
                 }
-                _ => return Err(query_error!(
+                _ => {
+                    return Err(query_error!(
                     "ORDER BY on grouped joins requires a group column, SELECT alias, or position"
-                )),
+                ))
+                }
             };
             output.order.push(key);
         }
@@ -2322,7 +2324,10 @@ fn try_execute_direct_table_join_aggregate(
                 let func = base_function_name(name);
                 // Guard against complex expressions in return_items (e.g. SUM(a + b)).
                 if let Some(SelectItem::Expr {
-                    expr: Expr::FunctionCall { args: expr_args, .. },
+                    expr:
+                        Expr::FunctionCall {
+                            args: expr_args, ..
+                        },
                     ..
                 }) = item
                 {

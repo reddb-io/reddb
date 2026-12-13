@@ -322,23 +322,56 @@ mod tests {
     fn single_node_control_plane_leader_append_ordering_and_follower_refusal() {
         let id = voter("CN=node-a");
         let mut cp = SingleNodeControlPlane::bootstrap_leader(id.clone());
-        assert_eq!((cp.current_term(), cp.is_leader(), cp.leader(), cp.commit_index()), (ControlPlaneTerm(1), true, Some(id.clone()), None));
-        assert_eq!(cp.durable_vote(), DurableVoteState { term: ControlPlaneTerm(1), voted_for: Some(id.clone()) });
+        assert_eq!(
+            (
+                cp.current_term(),
+                cp.is_leader(),
+                cp.leader(),
+                cp.commit_index()
+            ),
+            (ControlPlaneTerm(1), true, Some(id.clone()), None)
+        );
+        assert_eq!(
+            cp.durable_vote(),
+            DurableVoteState {
+                term: ControlPlaneTerm(1),
+                voted_for: Some(id.clone())
+            }
+        );
 
-        let idx0 = cp.append(ControlPlaneEntry::OwnershipTransition(OwnershipTransition {
-            range: "users:[0,1000)".to_string(),
-            new_owner: voter("CN=node-b"),
-            ownership_epoch: 7,
-        })).expect("leader may append");
-        assert_eq!((idx0, cp.commit_index(), cp.entries().len()), (ControlPlaneIndex(0), Some(ControlPlaneIndex(0)), 1));
+        let idx0 = cp
+            .append(ControlPlaneEntry::OwnershipTransition(
+                OwnershipTransition {
+                    range: "users:[0,1000)".to_string(),
+                    new_owner: voter("CN=node-b"),
+                    ownership_epoch: 7,
+                },
+            ))
+            .expect("leader may append");
+        assert_eq!(
+            (idx0, cp.commit_index(), cp.entries().len()),
+            (ControlPlaneIndex(0), Some(ControlPlaneIndex(0)), 1)
+        );
 
-        let idx1 = cp.append(ControlPlaneEntry::LeaderConfiguration { term: ControlPlaneTerm(1), leader: id }).unwrap();
-        let idx2 = cp.append(ControlPlaneEntry::MembershipChange(MembershipChange::Admit(voter("CN=node-b")))).unwrap();
+        let idx1 = cp
+            .append(ControlPlaneEntry::LeaderConfiguration {
+                term: ControlPlaneTerm(1),
+                leader: id,
+            })
+            .unwrap();
+        let idx2 = cp
+            .append(ControlPlaneEntry::MembershipChange(
+                MembershipChange::Admit(voter("CN=node-b")),
+            ))
+            .unwrap();
         assert!(idx2 > idx1 && cp.commit_index() == Some(idx2));
 
         cp.is_leader = false;
         assert_eq!(
-            cp.append(ControlPlaneEntry::MembershipChange(MembershipChange::Remove(voter("CN=node-b")))).unwrap_err(),
+            cp.append(ControlPlaneEntry::MembershipChange(
+                MembershipChange::Remove(voter("CN=node-b"))
+            ))
+            .unwrap_err(),
             ControlPlaneError::NotLeader { leader: None }
         );
     }

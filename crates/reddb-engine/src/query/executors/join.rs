@@ -726,8 +726,14 @@ mod tests {
 
     #[test]
     fn test_inner_join() {
-        let left = rows(("id", "name"), &[("1", "Alice"), ("2", "Bob"), ("3", "Charlie")]);
-        let right = rows(("user_id", "score"), &[("1", "100"), ("2", "90"), ("4", "80")]);
+        let left = rows(
+            ("id", "name"),
+            &[("1", "Alice"), ("2", "Bob"), ("3", "Charlie")],
+        );
+        let right = rows(
+            ("user_id", "score"),
+            &[("1", "100"), ("2", "90"), ("4", "80")],
+        );
         let results = execute_join(left, right, eq_cond("id", "user_id"), JoinType::Inner, None);
         assert_eq!(results.len(), 2);
         assert!(has_str(&results, "name", "Alice"));
@@ -736,7 +742,10 @@ mod tests {
 
     #[test]
     fn test_left_join() {
-        let left = rows(("id", "name"), &[("1", "Alice"), ("2", "Bob"), ("3", "Charlie")]);
+        let left = rows(
+            ("id", "name"),
+            &[("1", "Alice"), ("2", "Bob"), ("3", "Charlie")],
+        );
         let right = rows(("user_id", "score"), &[("1", "100")]);
         let results = execute_join(left, right, eq_cond("id", "user_id"), JoinType::Left, None);
         assert_eq!(results.len(), 3);
@@ -746,7 +755,10 @@ mod tests {
     #[test]
     fn test_right_join() {
         let left = rows(("id", "name"), &[("1", "Alice")]);
-        let right = rows(("user_id", "score"), &[("1", "100"), ("2", "90"), ("3", "80")]);
+        let right = rows(
+            ("user_id", "score"),
+            &[("1", "100"), ("2", "90"), ("3", "80")],
+        );
         let results = execute_join(left, right, eq_cond("id", "user_id"), JoinType::Right, None);
         assert_eq!(results.len(), 3);
     }
@@ -832,9 +844,21 @@ mod tests {
             key_hash(&state, &absent_row, &keys),
             "NULL and an absent column are expected to share a hash bucket"
         );
-        assert!(key_matches(&extract_key(&null_row, &keys), &null_row, &keys));
-        assert!(!key_matches(&extract_key(&null_row, &keys), &absent_row, &keys));
-        assert!(!key_matches(&extract_key(&absent_row, &keys), &null_row, &keys));
+        assert!(key_matches(
+            &extract_key(&null_row, &keys),
+            &null_row,
+            &keys
+        ));
+        assert!(!key_matches(
+            &extract_key(&null_row, &keys),
+            &absent_row,
+            &keys
+        ));
+        assert!(!key_matches(
+            &extract_key(&absent_row, &keys),
+            &null_row,
+            &keys
+        ));
     }
 
     #[test]
@@ -867,7 +891,10 @@ mod tests {
                 .map(fingerprint)
                 .collect();
             actual.sort();
-            assert_eq!(actual, expected, "hash join diverged from the owned-key reference");
+            assert_eq!(
+                actual, expected,
+                "hash join diverged from the owned-key reference"
+            );
         }
     }
 }

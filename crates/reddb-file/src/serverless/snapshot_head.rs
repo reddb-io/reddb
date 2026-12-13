@@ -102,7 +102,10 @@ mod tests {
             snapshot_key: "databases/main.rdb.serverless/snapshots/7/11.rdb".to_string(),
             generation: None,
         };
-        let decoded = decode_serverless_snapshot_head_json(&encode_serverless_snapshot_head_json(&head).unwrap()).unwrap();
+        let decoded = decode_serverless_snapshot_head_json(
+            &encode_serverless_snapshot_head_json(&head).unwrap(),
+        )
+        .unwrap();
         assert_eq!(decoded, head);
         assert_eq!(decoded.fencing_token(), (3, 7));
 
@@ -116,8 +119,14 @@ mod tests {
                 manifest_key: "databases/main.rdb.serverless/generations/x/MANIFEST.json".into(),
                 wal_lsn: 40,
                 wal_epochs: vec![
-                    ServerlessWalEpoch { epoch: 1, start_lsn: 1 },
-                    ServerlessWalEpoch { epoch: 5, start_lsn: 41 },
+                    ServerlessWalEpoch {
+                        epoch: 1,
+                        start_lsn: 1,
+                    },
+                    ServerlessWalEpoch {
+                        epoch: 5,
+                        start_lsn: 41,
+                    },
                 ],
             }),
             ..head
@@ -125,6 +134,9 @@ mod tests {
         let bytes = encode_serverless_snapshot_head_json(&gen_head).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.contains("\"format_version\":2"), "{text}");
-        assert_eq!(decode_serverless_snapshot_head_json(&bytes).unwrap(), gen_head);
+        assert_eq!(
+            decode_serverless_snapshot_head_json(&bytes).unwrap(),
+            gen_head
+        );
     }
 }

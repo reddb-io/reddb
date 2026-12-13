@@ -42,10 +42,7 @@ pub enum FrameError {
     #[error("frame length field invalid: {0}")]
     InvalidLength(u32),
     #[error("frame payload truncated: expected {expected} bytes, got {available}")]
-    PayloadTruncated {
-        expected: u32,
-        available: u32,
-    },
+    PayloadTruncated { expected: u32, available: u32 },
     #[error("unknown message kind 0x{0:02x}")]
     UnknownKind(u8),
     #[error("unknown flag bits 0x{0:02x}")]
@@ -56,14 +53,9 @@ pub enum FrameError {
     /// may carry — see `frame.rs::MessageKind::allowed_flags`.
     /// A COMPRESSED payload inflated past [`MAX_DECOMPRESSED_PAYLOAD`].
     #[error("compressed payload inflates past the {limit}-byte limit")]
-    DecompressedTooLarge {
-        limit: u32,
-    },
+    DecompressedTooLarge { limit: u32 },
     #[error("flag bits 0x{flags:02x} not allowed on kind 0x{kind:02x}")]
-    FlagsNotAllowedForKind {
-        kind: u8,
-        flags: u8,
-    },
+    FlagsNotAllowedForKind { kind: u8, flags: u8 },
 }
 
 pub fn frame_len_from_header(header: &[u8; FRAME_HEADER_SIZE]) -> Result<usize, FrameError> {

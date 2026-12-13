@@ -4,8 +4,7 @@ impl RedDBServer {
     pub(crate) fn handle_graph_neighborhood(&self, body: Vec<u8>) -> HttpResponse {
         let payload = try_response!(parse_json_body(&body));
         let projection = try_response!(self.resolve_projection_payload(&payload));
-        let input =
-            try_response!(
+        let input = try_response!(
                 crate::application::graph_payload::parse_graph_neighborhood_input(
                     &payload, projection,
                 )
@@ -124,7 +123,8 @@ impl RedDBServer {
                     payload, projection,
                 );
                 let metadata = crate::application::graph_payload::graph_centrality_metadata(&input);
-                let kind = crate::application::graph_payload::graph_centrality_kind(input.algorithm);
+                let kind =
+                    crate::application::graph_payload::graph_centrality_kind(input.algorithm);
                 Ok((input, kind, metadata))
             },
             |input| self.graph_use_cases().centrality(input),
@@ -140,7 +140,8 @@ impl RedDBServer {
                 let input = crate::application::graph_payload::parse_graph_communities_input(
                     payload, projection,
                 );
-                let metadata = crate::application::graph_payload::graph_communities_metadata(&input);
+                let metadata =
+                    crate::application::graph_payload::graph_communities_metadata(&input);
                 let kind =
                     crate::application::graph_payload::graph_communities_kind(input.algorithm);
                 Ok((input, kind, metadata))
@@ -221,10 +222,9 @@ impl RedDBServer {
             body,
             true,
             |_, projection| {
-                let input =
-                    crate::application::graph_payload::parse_graph_topological_sort_input(
-                        projection,
-                    );
+                let input = crate::application::graph_payload::parse_graph_topological_sort_input(
+                    projection,
+                );
                 Ok((input, "graph.topological_sort".to_string(), BTreeMap::new()))
             },
             |input| self.graph_use_cases().topological_sort(input),

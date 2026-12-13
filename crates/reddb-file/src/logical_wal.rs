@@ -80,10 +80,15 @@ pub fn encode_logical_wal_v3(
     if data.len() > u32::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("logical WAL payload of {} bytes exceeds 4 GiB framing limit", data.len()),
+            format!(
+                "logical WAL payload of {} bytes exceeds 4 GiB framing limit",
+                data.len()
+            ),
         ));
     }
-    let mut frame = Vec::with_capacity(LOGICAL_WAL_V3_HEADER_LEN as usize + data.len() + LOGICAL_WAL_CRC_LEN as usize);
+    let mut frame = Vec::with_capacity(
+        LOGICAL_WAL_V3_HEADER_LEN as usize + data.len() + LOGICAL_WAL_CRC_LEN as usize,
+    );
     frame.extend_from_slice(LOGICAL_WAL_SPOOL_MAGIC);
     frame.push(LOGICAL_WAL_SPOOL_VERSION_CURRENT);
     write_u64(&mut frame, term);
@@ -97,7 +102,11 @@ pub fn encode_logical_wal_v3(
     Ok(frame)
 }
 
-pub fn encode_logical_wal_v2_for_compat(lsn: u64, timestamp_ms: u64, data: &[u8]) -> io::Result<Vec<u8>> {
+pub fn encode_logical_wal_v2_for_compat(
+    lsn: u64,
+    timestamp_ms: u64,
+    data: &[u8],
+) -> io::Result<Vec<u8>> {
     if data.len() > u32::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -179,7 +188,10 @@ pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<Logica
     Ok(entries)
 }
 
-pub fn read_logical_wal_entries_from(path: &Path, start_offset: u64) -> io::Result<Vec<LogicalWalEntry>> {
+pub fn read_logical_wal_entries_from(
+    path: &Path,
+    start_offset: u64,
+) -> io::Result<Vec<LogicalWalEntry>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -270,7 +282,13 @@ pub fn rewrite_logical_wal_entries(
     let mut temp = File::create(temp_path)?;
     let mut current_lsn = 0;
     for e in entries {
-        temp.write_all(&encode_logical_wal_v3(e.term, e.ownership_epoch, e.lsn, e.timestamp_ms, &e.data)?)?;
+        temp.write_all(&encode_logical_wal_v3(
+            e.term,
+            e.ownership_epoch,
+            e.lsn,
+            e.timestamp_ms,
+            &e.data,
+        )?)?;
         current_lsn = current_lsn.max(e.lsn);
     }
     temp.sync_all()?;
@@ -278,10 +296,21 @@ pub fn rewrite_logical_wal_entries(
     Ok(current_lsn)
 }
 
-fn read_one_v2_or_v3(file: &mut File, record_start: u64, is_v3: bool) -> Result<LogicalWalEntry, String> {
-    let version = if is_v3 { LOGICAL_WAL_SPOOL_VERSION_V3 } else { LOGICAL_WAL_SPOOL_VERSION_V2 };
+fn read_one_v2_or_v3(
+    file: &mut File,
+    record_start: u64,
+    is_v3: bool,
+) -> Result<LogicalWalEntry, String> {
+    let version = if is_v3 {
+        LOGICAL_WAL_SPOOL_VERSION_V3
+    } else {
+        LOGICAL_WAL_SPOOL_VERSION_V2
+    };
     let (term, raw_epoch) = if is_v3 {
-        (read_u64(file, "term", record_start)?, read_u64(file, "ownership epoch", record_start)?)
+        (
+            read_u64(file, "term", record_start)?,
+            read_u64(file, "ownership epoch", record_start)?,
+        )
     } else {
         (0, 0)
     };
@@ -330,23 +359,28 @@ fn read_one_v1(file: &mut File, record_start: u64) -> Result<LogicalWalEntry, St
 
 fn read_u64(file: &mut File, field: &'static str, record_start: u64) -> Result<u64, String> {
     let mut bytes = [0u8; 8];
-    file.read_exact(&mut bytes).map_err(|err| format!("torn {field} at offset {record_start}: {err}"))?;
+    file.read_exact(&mut bytes)
+        .map_err(|err| format!("torn {field} at offset {record_start}: {err}"))?;
     Ok(u64::from_le_bytes(bytes))
 }
 
 fn read_u32(file: &mut File, field: &'static str, record_start: u64) -> Result<u32, String> {
     let mut bytes = [0u8; 4];
-    file.read_exact(&mut bytes).map_err(|err| format!("torn {field} at offset {record_start}: {err}"))?;
+    file.read_exact(&mut bytes)
+        .map_err(|err| format!("torn {field} at offset {record_start}: {err}"))?;
     Ok(u32::from_le_bytes(bytes))
 }
 
 fn read_payload(file: &mut File, payload_len: usize, record_start: u64) -> Result<Vec<u8>, String> {
     if payload_len > MAX_PLAUSIBLE_PAYLOAD {
-        return Err(format!("implausible payload_len {payload_len} at offset {record_start}"));
+        return Err(format!(
+            "implausible payload_len {payload_len} at offset {record_start}"
+        ));
     }
     let mut payload = vec![0u8; payload_len];
-    file.read_exact(&mut payload)
-        .map_err(|err| format!("torn payload at offset {record_start} (expected {payload_len} bytes): {err}"))?;
+    file.read_exact(&mut payload).map_err(|err| {
+        format!("torn payload at offset {record_start} (expected {payload_len} bytes): {err}")
+    })?;
     Ok(payload)
 }
 
@@ -363,10 +397,19 @@ mod tests {
 
     #[test]
     fn v3_roundtrip_preserves_framing_term_and_timestamp() {
-        let (_dir, path) = write_temp(&encode_logical_wal_v3(7, None, 42, 99, b"payload").expect("encode"));
+        let (_dir, path) =
+            write_temp(&encode_logical_wal_v3(7, None, 42, 99, b"payload").expect("encode"));
         let entries = read_and_repair_logical_wal_entries(&path).expect("read");
         assert_eq!(entries.len(), 1);
-        assert_eq!((entries[0].term, entries[0].lsn, entries[0].timestamp_ms, entries[0].version), (7, 42, 99, LOGICAL_WAL_SPOOL_VERSION_V3));
+        assert_eq!(
+            (
+                entries[0].term,
+                entries[0].lsn,
+                entries[0].timestamp_ms,
+                entries[0].version
+            ),
+            (7, 42, 99, LOGICAL_WAL_SPOOL_VERSION_V3)
+        );
         assert_eq!(entries[0].data, b"payload");
     }
 
@@ -374,13 +417,16 @@ mod tests {
     fn bounded_reader_stops_at_payload_budget_and_surfaces_oversized_first_record() {
         let mut bytes = Vec::new();
         for lsn in 1..=3 {
-            bytes.extend_from_slice(&encode_logical_wal_v3(1, None, lsn, lsn, &vec![lsn as u8; 600]).expect("encode"));
+            bytes.extend_from_slice(
+                &encode_logical_wal_v3(1, None, lsn, lsn, &vec![lsn as u8; 600]).expect("encode"),
+            );
         }
         let (_dir, path) = write_temp(&bytes);
         let first = read_logical_wal_entries_from_bounded(&path, 0, 0, 10, 1000).expect("bounded");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].lsn, 1);
-        let second = read_logical_wal_entries_from_bounded(&path, 0, 1, 10, 500).expect("oversized");
+        let second =
+            read_logical_wal_entries_from_bounded(&path, 0, 1, 10, 500).expect("oversized");
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].lsn, 2);
         assert!(second[0].data.len() > 500);
@@ -390,31 +436,61 @@ mod tests {
     fn repair_truncates_torn_tail_to_last_valid_record() {
         let first = encode_logical_wal_v3(1, None, 1, 10, b"ok").expect("first");
         let mut bytes = first.clone();
-        bytes.extend_from_slice(&encode_logical_wal_v3(1, None, 2, 11, b"torn").expect("second")[..12]);
+        bytes.extend_from_slice(
+            &encode_logical_wal_v3(1, None, 2, 11, b"torn").expect("second")[..12],
+        );
         let (_dir, path) = write_temp(&bytes);
         let entries = read_and_repair_logical_wal_entries(&path).expect("repair");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].lsn, 1);
-        assert_eq!(std::fs::metadata(&path).expect("meta").len(), first.len() as u64);
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").len(),
+            first.len() as u64
+        );
     }
 
     #[test]
     fn v2_compat_roundtrip_marks_missing_framing_term() {
-        let (_dir, path) = write_temp(&encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("encode"));
+        let (_dir, path) =
+            write_temp(&encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("encode"));
         let entries = read_and_repair_logical_wal_entries(&path).expect("read");
         assert_eq!(entries.len(), 1);
-        assert_eq!((entries[0].term, entries[0].lsn, entries[0].timestamp_ms, entries[0].version), (0, 3, 44, LOGICAL_WAL_SPOOL_VERSION_V2));
+        assert_eq!(
+            (
+                entries[0].term,
+                entries[0].lsn,
+                entries[0].timestamp_ms,
+                entries[0].version
+            ),
+            (0, 3, 44, LOGICAL_WAL_SPOOL_VERSION_V2)
+        );
     }
 
     #[test]
     fn mixed_v2_v3_readback_surfaces_framing_term_and_epoch() {
         let mut frames = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("v2");
-        frames.extend_from_slice(&encode_logical_wal_v3(7, Some(11), 4, 45, b"current").expect("v3"));
+        frames
+            .extend_from_slice(&encode_logical_wal_v3(7, Some(11), 4, 45, b"current").expect("v3"));
         let (_dir, path) = write_temp(&frames);
         let entries = read_and_repair_logical_wal_entries(&path).expect("read");
         assert_eq!(entries.len(), 2);
-        assert_eq!((entries[0].term, entries[0].ownership_epoch, entries[0].version), (0, None, LOGICAL_WAL_SPOOL_VERSION_V2));
-        assert_eq!((entries[1].term, entries[1].ownership_epoch, entries[1].lsn, entries[1].version), (7, Some(11), 4, LOGICAL_WAL_SPOOL_VERSION_V3));
+        assert_eq!(
+            (
+                entries[0].term,
+                entries[0].ownership_epoch,
+                entries[0].version
+            ),
+            (0, None, LOGICAL_WAL_SPOOL_VERSION_V2)
+        );
+        assert_eq!(
+            (
+                entries[1].term,
+                entries[1].ownership_epoch,
+                entries[1].lsn,
+                entries[1].version
+            ),
+            (7, Some(11), 4, LOGICAL_WAL_SPOOL_VERSION_V3)
+        );
         assert_eq!(entries[1].data, b"current");
     }
 
@@ -422,9 +498,14 @@ mod tests {
     fn missing_paths_read_as_empty_wal() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("missing.wal");
-        assert!(read_and_repair_logical_wal_entries(&path).unwrap().is_empty());
+        assert!(read_and_repair_logical_wal_entries(&path)
+            .unwrap()
+            .is_empty());
         assert!(read_logical_wal_entries_from(&path, 0).unwrap().is_empty());
-        assert_eq!(build_logical_wal_seek_index(&path).unwrap(), (Vec::new(), 0, 0));
+        assert_eq!(
+            build_logical_wal_seek_index(&path).unwrap(),
+            (Vec::new(), 0, 0)
+        );
     }
 
     #[test]
@@ -432,19 +513,30 @@ mod tests {
         let mut bytes = Vec::new();
         let mut offset_64 = 0u64;
         for lsn in 1..=70u64 {
-            if lsn == 65 { offset_64 = bytes.len() as u64; }
-            bytes.extend_from_slice(&encode_logical_wal_v3(2, None, lsn, 1_000 + lsn, format!("p{lsn}").as_bytes()).unwrap());
+            if lsn == 65 {
+                offset_64 = bytes.len() as u64;
+            }
+            bytes.extend_from_slice(
+                &encode_logical_wal_v3(2, None, lsn, 1_000 + lsn, format!("p{lsn}").as_bytes())
+                    .unwrap(),
+            );
         }
         let (dir, path) = write_temp(&bytes);
         let (index, write_offset, ordinal) = build_logical_wal_seek_index(&path).unwrap();
-        assert_eq!((ordinal, write_offset), (70, std::fs::metadata(&path).unwrap().len()));
+        assert_eq!(
+            (ordinal, write_offset),
+            (70, std::fs::metadata(&path).unwrap().len())
+        );
         assert_eq!(index, vec![(1, 0), (65, offset_64)]);
 
         let tail = read_logical_wal_entries_from(&path, offset_64).unwrap();
         assert_eq!((tail.first().unwrap().lsn, tail.len()), (65, 6));
 
         let rewritten = dir.path().join("rewrite.wal");
-        assert_eq!(rewrite_logical_wal_entries(&path, &rewritten, &tail).unwrap(), 70);
+        assert_eq!(
+            rewrite_logical_wal_entries(&path, &rewritten, &tail).unwrap(),
+            70
+        );
         assert!(!rewritten.exists());
         assert_eq!(read_and_repair_logical_wal_entries(&path).unwrap(), tail);
     }
@@ -459,7 +551,15 @@ mod tests {
         let (_dir, path) = write_temp(&frame);
         let entries = read_and_repair_logical_wal_entries(&path).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!((entries[0].term, entries[0].timestamp_ms, entries[0].lsn, entries[0].version), (0, 0, 42, LOGICAL_WAL_SPOOL_VERSION_V1));
+        assert_eq!(
+            (
+                entries[0].term,
+                entries[0].timestamp_ms,
+                entries[0].lsn,
+                entries[0].version
+            ),
+            (0, 0, 42, LOGICAL_WAL_SPOOL_VERSION_V1)
+        );
         assert_eq!(entries[0].data, b"old");
     }
 
@@ -468,13 +568,20 @@ mod tests {
         let valid = encode_logical_wal_v3(1, None, 1, 1, b"ok").unwrap();
         for (name, tail) in [
             ("bad-magic", b"NOPE".to_vec()),
-            ("unknown-version", [LOGICAL_WAL_SPOOL_MAGIC.as_slice(), &[99]].concat()),
+            (
+                "unknown-version",
+                [LOGICAL_WAL_SPOOL_MAGIC.as_slice(), &[99]].concat(),
+            ),
             ("torn-version", LOGICAL_WAL_SPOOL_MAGIC.to_vec()),
         ] {
             let mut bytes = valid.clone();
             bytes.extend_from_slice(&tail);
             let (_dir, path) = write_temp(&bytes);
-            assert_eq!(read_and_repair_logical_wal_entries(&path).unwrap().len(), 1, "{name}");
+            assert_eq!(
+                read_and_repair_logical_wal_entries(&path).unwrap().len(),
+                1,
+                "{name}"
+            );
             assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
         }
     }
@@ -486,7 +593,9 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 0xff;
         let mut implausible = LOGICAL_WAL_SPOOL_MAGIC.to_vec();
         implausible.push(LOGICAL_WAL_SPOOL_VERSION_V3);
-        for v in [1u64, 0, 2, 3] { write_u64(&mut implausible, v); }
+        for v in [1u64, 0, 2, 3] {
+            write_u64(&mut implausible, v);
+        }
         implausible.extend_from_slice(&(MAX_PLAUSIBLE_PAYLOAD as u32 + 1).to_le_bytes());
 
         for tail in [corrupt, implausible] {

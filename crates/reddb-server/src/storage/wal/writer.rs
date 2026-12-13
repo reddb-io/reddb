@@ -957,16 +957,25 @@ mod tests {
     }
 
     fn file_len(path: &Path) -> u64 {
-        std::fs::metadata(path).expect("metadata() should succeed").len()
+        std::fs::metadata(path)
+            .expect("metadata() should succeed")
+            .len()
     }
 
     fn allocated_bytes(path: &Path) -> u64 {
         use fs2::FileExt;
-        std::fs::File::open(path).expect("open").allocated_size().expect("allocated_size")
+        std::fs::File::open(path)
+            .expect("open")
+            .allocated_size()
+            .expect("allocated_size")
     }
 
     fn read_records(path: &Path) -> Vec<WalRecord> {
-        WalReader::open(path).expect("reader").iter().map(|r| r.expect("valid record").1).collect()
+        WalReader::open(path)
+            .expect("reader")
+            .iter()
+            .map(|r| r.expect("valid record").1)
+            .collect()
     }
 
     #[test]
@@ -986,7 +995,15 @@ mod tests {
         let (_g3, p3) = temp_wal("pagewrite");
         let mut w = WalWriter::open(&p3).unwrap();
         assert_eq!(w.append(&WalRecord::Begin { tx_id: 1 }).unwrap(), 8);
-        assert_eq!(w.append(&WalRecord::PageWrite { tx_id: 1, page_id: 100, data: vec![1, 2, 3, 4, 5] }).unwrap(), 8 + 29);
+        assert_eq!(
+            w.append(&WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 100,
+                data: vec![1, 2, 3, 4, 5]
+            })
+            .unwrap(),
+            8 + 29
+        );
         assert_eq!(w.current_lsn(), 8 + 29 + 42);
 
         let (_g4, p4) = temp_wal("checkpoint");
@@ -999,7 +1016,12 @@ mod tests {
         {
             let mut w = WalWriter::open(&p5).unwrap();
             w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
-            w.append(&WalRecord::PageWrite { tx_id: 1, page_id: 0, data: vec![0; 100] }).unwrap();
+            w.append(&WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 0,
+                data: vec![0; 100],
+            })
+            .unwrap();
             w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
             assert!(w.current_lsn() > 8);
             w.sync().unwrap();
@@ -1012,7 +1034,10 @@ mod tests {
             lsn_after = w.current_lsn();
         }
         let reopened = WalWriter::open(&p5).unwrap();
-        assert_eq!((reopened.current_lsn(), reopened.durable_lsn()), (lsn_after, lsn_after));
+        assert_eq!(
+            (reopened.current_lsn(), reopened.durable_lsn()),
+            (lsn_after, lsn_after)
+        );
     }
 
     #[test]
@@ -1089,7 +1114,11 @@ mod tests {
             w.append(&WalRecord::Begin { tx_id: tx }).unwrap();
         }
         assert_eq!(w.current_lsn(), 8 + 100 * 29);
-        assert_eq!(file_len(&p1), 8, "BufWriter leaked bytes to disk before sync");
+        assert_eq!(
+            file_len(&p1),
+            8,
+            "BufWriter leaked bytes to disk before sync"
+        );
         w.sync().unwrap();
         assert_eq!(file_len(&p1), w.current_lsn());
         assert_eq!(w.durable_lsn(), w.current_lsn());
@@ -1132,7 +1161,13 @@ mod tests {
     #[test]
     fn segment_preallocation_bounds_logical_len_truncate_and_recovery() {
         let seg = reddb_file::MAIN_WAL_SEGMENT_BYTES;
-        for (input, expected) in [(0, seg), (8, seg), (seg - 1, seg), (seg, 2 * seg), (seg + 1, 2 * seg)] {
+        for (input, expected) in [
+            (0, seg),
+            (8, seg),
+            (seg - 1, seg),
+            (seg, 2 * seg),
+            (seg + 1, 2 * seg),
+        ] {
             assert_eq!(reddb_file::next_main_wal_segment_boundary(input), expected);
         }
 
@@ -1161,7 +1196,12 @@ mod tests {
         {
             let mut w = WalWriter::open(&p2).unwrap();
             w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
-            w.append(&WalRecord::PageWrite { tx_id: 1, page_id: 7, data: vec![1, 2, 3, 4] }).unwrap();
+            w.append(&WalRecord::PageWrite {
+                tx_id: 1,
+                page_id: 7,
+                data: vec![1, 2, 3, 4],
+            })
+            .unwrap();
             w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
             w.sync().unwrap();
         }
@@ -1180,19 +1220,29 @@ mod tests {
             assert!(w.preallocated_v4);
             assert_eq!(file_len(&path), reddb_file::PREALLOC_WAL_INITIAL_BYTES);
             for i in 0..90u64 {
-                let rec = WalRecord::TxCommitBatch { tx_id: i + 1, actions: vec![vec![(i % 251) as u8; 3_500]] };
+                let rec = WalRecord::TxCommitBatch {
+                    tx_id: i + 1,
+                    actions: vec![vec![(i % 251) as u8; 3_500]],
+                };
                 w.append(&rec).unwrap();
                 expected.push(rec);
             }
             w.sync().unwrap();
             #[cfg(any(windows, target_os = "linux"))]
-            assert_eq!(w.last_sync_method, Some(WalSyncMethod::WriteThrough), "V4 preallocated WAL must use OS write-through inside synced VDL");
+            assert_eq!(
+                w.last_sync_method,
+                Some(WalSyncMethod::WriteThrough),
+                "V4 preallocated WAL must use OS write-through inside synced VDL"
+            );
             assert_eq!(file_len(&path), 512 * 1024);
         }
         {
             let mut w = WalWriter::open_preallocated(&path).expect("reopen v4");
             assert!(w.current_lsn() < 400_000);
-            let extra = WalRecord::TxCommitBatch { tx_id: 999, actions: vec![b"post-reopen-payload".to_vec()] };
+            let extra = WalRecord::TxCommitBatch {
+                tx_id: 999,
+                actions: vec![b"post-reopen-payload".to_vec()],
+            };
             w.append(&extra).unwrap();
             w.sync().unwrap();
             expected.push(extra);
@@ -1206,7 +1256,10 @@ mod tests {
             assert_eq!(WalReader::open(&path).unwrap().iter().count(), 0);
             let raw = std::fs::read(&path).unwrap();
             assert_eq!(&raw[..8], &reddb_file::encode_wal_file_header_v4());
-            assert!(raw[8..].iter().all(|&b| b == 0), "truncate must zero every byte past header");
+            assert!(
+                raw[8..].iter().all(|&b| b == 0),
+                "truncate must zero every byte past header"
+            );
             w.append(&WalRecord::Begin { tx_id: 42 }).unwrap();
             w.sync().unwrap();
         }
@@ -1220,7 +1273,11 @@ mod tests {
         let valid_lsn = {
             let mut w = WalWriter::open_preallocated(&path).unwrap();
             for tx in 1..=5u64 {
-                w.append(&WalRecord::TxCommitBatch { tx_id: tx, actions: vec![format!("committed-batch-{tx}").into_bytes()] }).unwrap();
+                w.append(&WalRecord::TxCommitBatch {
+                    tx_id: tx,
+                    actions: vec![format!("committed-batch-{tx}").into_bytes()],
+                })
+                .unwrap();
             }
             w.sync().unwrap();
             w.current_lsn()
@@ -1232,7 +1289,11 @@ mod tests {
         }
         .encode();
         {
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             f.seek(SeekFrom::Start(valid_lsn)).unwrap();
             f.write_all(&full_6[..full_6.len() / 2]).unwrap();
             f.sync_all().unwrap();
@@ -1251,15 +1312,27 @@ mod tests {
             let mut w = WalWriter::open_preallocated(&path).unwrap();
             assert_eq!(w.current_lsn(), valid_lsn);
             w.truncate_incomplete_tail(valid_lsn).unwrap();
-            w.append(&WalRecord::TxCommitBatch { tx_id: 6, actions: vec![b"clean-sixth-commit".to_vec()] }).unwrap();
+            w.append(&WalRecord::TxCommitBatch {
+                tx_id: 6,
+                actions: vec![b"clean-sixth-commit".to_vec()],
+            })
+            .unwrap();
             w.sync().unwrap();
         }
-        let recovered: Vec<_> = WalReader::open(&path).unwrap().iter().collect::<Result<_, _>>().unwrap();
+        let recovered: Vec<_> = WalReader::open(&path)
+            .unwrap()
+            .iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(recovered.len(), 6);
 
         let rec6_pos = recovered[5].0;
         {
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             let mut byte = [0u8; 1];
             f.seek(SeekFrom::Start(rec6_pos + 20)).unwrap();
             io::Read::read_exact(&mut f, &mut byte).unwrap();
@@ -1268,7 +1341,11 @@ mod tests {
             f.write_all(&byte).unwrap();
             f.sync_all().unwrap();
         }
-        let err = WalReader::open(&path).unwrap().iter().collect::<Result<Vec<_>, _>>().expect_err("bitrot must fail closed");
+        let err = WalReader::open(&path)
+            .unwrap()
+            .iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect_err("bitrot must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -1286,7 +1363,13 @@ mod tests {
             reopened.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
             reopened.sync().unwrap();
         }
-        assert_eq!(read_records(&path), vec![WalRecord::Begin { tx_id: 1 }, WalRecord::Commit { tx_id: 1 }]);
+        assert_eq!(
+            read_records(&path),
+            vec![
+                WalRecord::Begin { tx_id: 1 },
+                WalRecord::Commit { tx_id: 1 }
+            ]
+        );
     }
 
     #[test]
@@ -1295,31 +1378,68 @@ mod tests {
         struct ProfiledVfs(reddb_file::FsProfile);
         impl Vfs for ProfiledVfs {
             type File = reddb_file::vfs::StdFile;
-            fn open(&self, p: &Path, m: OpenMode) -> io::Result<Self::File> { StdVfs.open(p, m) }
-            fn rename(&self, a: &Path, b: &Path) -> io::Result<()> { StdVfs.rename(a, b) }
-            fn sync_dir(&self, d: &Path) -> io::Result<()> { StdVfs.sync_dir(d) }
-            fn create_dir_all(&self, d: &Path) -> io::Result<()> { StdVfs.create_dir_all(d) }
-            fn read_dir(&self, d: &Path) -> io::Result<Vec<reddb_file::vfs::VfsDirEntry>> { StdVfs.read_dir(d) }
-            fn remove_file(&self, p: &Path) -> io::Result<()> { StdVfs.remove_file(p) }
-            fn remove_dir_all(&self, p: &Path) -> io::Result<()> { StdVfs.remove_dir_all(p) }
-            fn exists(&self, p: &Path) -> bool { StdVfs.exists(p) }
-            fn is_file(&self, p: &Path) -> bool { StdVfs.is_file(p) }
-            fn fs_profile(&self, _: &Path) -> reddb_file::FsProfile { self.0.clone() }
+            fn open(&self, p: &Path, m: OpenMode) -> io::Result<Self::File> {
+                StdVfs.open(p, m)
+            }
+            fn rename(&self, a: &Path, b: &Path) -> io::Result<()> {
+                StdVfs.rename(a, b)
+            }
+            fn sync_dir(&self, d: &Path) -> io::Result<()> {
+                StdVfs.sync_dir(d)
+            }
+            fn create_dir_all(&self, d: &Path) -> io::Result<()> {
+                StdVfs.create_dir_all(d)
+            }
+            fn read_dir(&self, d: &Path) -> io::Result<Vec<reddb_file::vfs::VfsDirEntry>> {
+                StdVfs.read_dir(d)
+            }
+            fn remove_file(&self, p: &Path) -> io::Result<()> {
+                StdVfs.remove_file(p)
+            }
+            fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+                StdVfs.remove_dir_all(p)
+            }
+            fn exists(&self, p: &Path) -> bool {
+                StdVfs.exists(p)
+            }
+            fn is_file(&self, p: &Path) -> bool {
+                StdVfs.is_file(p)
+            }
+            fn fs_profile(&self, _: &Path) -> reddb_file::FsProfile {
+                self.0.clone()
+            }
         }
 
         let (_g, path) = temp_wal("fs_fat32");
-        let vfs = ProfiledVfs(reddb_file::FsProfile::from_kind(reddb_file::FsKind::Fat32, "FAT32", 4096));
+        let vfs = ProfiledVfs(reddb_file::FsProfile::from_kind(
+            reddb_file::FsKind::Fat32,
+            "FAT32",
+            4096,
+        ));
         let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).unwrap();
         assert!(!w.fua_effective, "FAT32 must not enable FUA write-through");
-        w.append(&WalRecord::TxCommitBatch { tx_id: 1, actions: vec![vec![0xAB; 300 * 1024]] }).unwrap();
+        w.append(&WalRecord::TxCommitBatch {
+            tx_id: 1,
+            actions: vec![vec![0xAB; 300 * 1024]],
+        })
+        .unwrap();
         w.sync().unwrap();
         assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
-        assert_eq!(file_len(&path), 512 * 1024, "FAT32 growth must use 256 KiB steps");
+        assert_eq!(
+            file_len(&path),
+            512 * 1024,
+            "FAT32 growth must use 256 KiB steps"
+        );
 
         for (tag, kind, expected_sync, expect_no_fua) in [
             ("fs_nfs", reddb_file::FsKind::Nfs, WalSyncMethod::Data, true),
             ("fs_zfs", reddb_file::FsKind::Zfs, WalSyncMethod::Data, true),
-            ("fs_tmpfs", reddb_file::FsKind::Tmpfs, WalSyncMethod::WriteThrough, false),
+            (
+                "fs_tmpfs",
+                reddb_file::FsKind::Tmpfs,
+                WalSyncMethod::WriteThrough,
+                false,
+            ),
         ] {
             let (_g, path) = temp_wal(tag);
             let vfs = ProfiledVfs(reddb_file::FsProfile::from_kind(kind, kind.as_str(), 4096));

@@ -5,6 +5,9 @@ fn main() {
         .build_server(true)
         .build_client(true)
         .bytes(".reddb.v1.WalStreamRecord.data")
-        .compile_protos(&["proto/reddb.proto", "proto/reddb_supervisor.proto"], &["proto"])
+        .compile_protos(
+            &["proto/reddb.proto", "proto/reddb_supervisor.proto"],
+            &["proto"],
+        )
         .expect("failed to compile reddb gRPC protobufs");
 }

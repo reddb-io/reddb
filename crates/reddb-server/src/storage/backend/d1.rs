@@ -385,7 +385,10 @@ mod tests {
 
     #[test]
     fn test_build_query_variants() {
-        assert_eq!(D1Backend::build_query("SELECT 1", &[]), r#"{"sql":"SELECT 1"}"#);
+        assert_eq!(
+            D1Backend::build_query("SELECT 1", &[]),
+            r#"{"sql":"SELECT 1"}"#
+        );
         let q = D1Backend::build_query("SELECT data FROM t WHERE key = ?1", &[r#""mykey""#]);
         assert!(q.contains(r#""sql":"SELECT data FROM t WHERE key = ?1""#));
         assert!(q.contains(r#""params":["mykey"]"#));
@@ -394,10 +397,26 @@ mod tests {
     #[test]
     fn test_extract_first_value_and_has_results() {
         for (resp, col, expected) in [
-            (r#"{"result":[{"results":[{"data":"SGVsbG8="}],"success":true,"meta":{}}],"success":true}"#, "data", Some("SGVsbG8=")),
-            (r#"{"result":[{"results":[],"success":true,"meta":{}}],"success":true}"#, "data", None),
-            (r#"{"result":[{"results":[{"size":12345}],"success":true}],"success":true}"#, "size", Some("12345")),
-            (r#"{"result":[{"results":[{"data":null}],"success":true}],"success":true}"#, "data", None),
+            (
+                r#"{"result":[{"results":[{"data":"SGVsbG8="}],"success":true,"meta":{}}],"success":true}"#,
+                "data",
+                Some("SGVsbG8="),
+            ),
+            (
+                r#"{"result":[{"results":[],"success":true,"meta":{}}],"success":true}"#,
+                "data",
+                None,
+            ),
+            (
+                r#"{"result":[{"results":[{"size":12345}],"success":true}],"success":true}"#,
+                "size",
+                Some("12345"),
+            ),
+            (
+                r#"{"result":[{"results":[{"data":null}],"success":true}],"success":true}"#,
+                "data",
+                None,
+            ),
         ] {
             assert_eq!(
                 D1Backend::extract_first_value(resp, col).unwrap(),

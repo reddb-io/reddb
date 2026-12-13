@@ -65,11 +65,26 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
     for (prefix, expected) in [
         ("reddb_replica_lag_records{replica_id=\"replica_a\"} ", 1),
         ("reddb_replica_lag_records{replica_id=\"replica_b\"} ", 0),
-        ("reddb_replica_applied_lsn{replica_id=\"replica_a\"} ", applied_lsn),
-        ("reddb_replica_durable_lsn{replica_id=\"replica_a\"} ", durable_lsn),
-        ("reddb_replica_apply_errors_total{replica_id=\"replica_a\"} ", 4),
-        ("reddb_replica_divergence_total{replica_id=\"replica_a\"} ", 2),
-        ("reddb_replica_apply_errors_total{replica_id=\"replica_b\"} ", 0),
+        (
+            "reddb_replica_applied_lsn{replica_id=\"replica_a\"} ",
+            applied_lsn,
+        ),
+        (
+            "reddb_replica_durable_lsn{replica_id=\"replica_a\"} ",
+            durable_lsn,
+        ),
+        (
+            "reddb_replica_apply_errors_total{replica_id=\"replica_a\"} ",
+            4,
+        ),
+        (
+            "reddb_replica_divergence_total{replica_id=\"replica_a\"} ",
+            2,
+        ),
+        (
+            "reddb_replica_apply_errors_total{replica_id=\"replica_b\"} ",
+            0,
+        ),
     ] {
         assert_eq!(metric_value(&metrics, prefix), expected, "{prefix}");
     }

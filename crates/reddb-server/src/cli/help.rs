@@ -197,7 +197,10 @@ mod tests {
 
     fn assert_contains_all(haystack: &str, needles: &[&str]) {
         for needle in needles {
-            assert!(haystack.contains(needle), "missing {needle:?} in:\n{haystack}");
+            assert!(
+                haystack.contains(needle),
+                "missing {needle:?} in:\n{haystack}"
+            );
         }
     }
 
@@ -210,9 +213,17 @@ mod tests {
         assert_contains_all(
             &format_global_help(&domains),
             &[
-                "reddb", "Usage: red <command>", "Commands:", "server",
-                "Start database server", "[q]", "query", "Global flags:",
-                "-h, --help", "-j, --json", "Run 'red <command> help'",
+                "reddb",
+                "Usage: red <command>",
+                "Commands:",
+                "server",
+                "Start database server",
+                "[q]",
+                "query",
+                "Global flags:",
+                "-h, --help",
+                "-j, --json",
+                "Run 'red <command> help'",
             ],
         );
         assert_contains_all(&format_global_help(&[]), &["Commands:", "Global flags:"]);
@@ -229,8 +240,13 @@ mod tests {
         assert_contains_all(
             &format_domain_help("data", &resources),
             &[
-                "red data", "Resources:", "collection", "Collection operations",
-                "list", "List all collections", "Run 'red data <resource> help'",
+                "red data",
+                "Resources:",
+                "collection",
+                "Collection operations",
+                "list",
+                "List all collections",
+                "Run 'red data <resource> help'",
             ],
         );
     }
@@ -249,8 +265,13 @@ mod tests {
         assert_contains_all(
             &format_command_help("data", "collection", std::slice::from_ref(&route), &flags),
             &[
-                "red data collection", "Verbs:", "list", "Flags:",
-                "-f, --format FORMAT", "Output format", "Examples:",
+                "red data collection",
+                "Verbs:",
+                "list",
+                "Flags:",
+                "-f, --format FORMAT",
+                "Output format",
+                "Examples:",
                 "red data collection list --output json",
             ],
         );
@@ -259,7 +280,10 @@ mod tests {
             &[
                 "red data collection list -- List all collections",
                 "Usage: red data collection list <target>",
-                "Flags:", "-f, --format FORMAT", "Global flags:", "-h, --help",
+                "Flags:",
+                "-f, --format FORMAT",
+                "Global flags:",
+                "-h, --help",
             ],
         );
         let start_routes = [Route {
@@ -275,7 +299,11 @@ mod tests {
 
     #[test]
     fn format_flag_variants() {
-        let with_arg = format_flag(&Flag::new("type", "Record type").with_short('t').with_arg("TYPE"));
+        let with_arg = format_flag(
+            &Flag::new("type", "Record type")
+                .with_short('t')
+                .with_arg("TYPE"),
+        );
         assert_contains_all(&with_arg, &["-t, --type TYPE", "Record type"]);
 
         let boolean = format_flag(&Flag::new("verbose", "Enable verbose output"));
@@ -288,7 +316,10 @@ mod tests {
                 .with_arg("FORMAT")
                 .with_default("text"),
         );
-        assert_contains_all(&with_def, &["-f, --format FORMAT", "Output format", "(default: text)"]);
+        assert_contains_all(
+            &with_def,
+            &["-f, --format FORMAT", "Output format", "(default: text)"],
+        );
 
         let long_only = format_flag(&Flag::new("no-color", "Disable colors"));
         assert_contains_all(&long_only, &["    --no-color", "Disable colors"]);

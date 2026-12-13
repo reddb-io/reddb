@@ -53,7 +53,9 @@ impl PageStore for Pages {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if self.fail_reads.load(Ordering::Relaxed) {
-            return Err(PagerError::Io(std::io::Error::other("injected page read failure")));
+            return Err(PagerError::Io(std::io::Error::other(
+                "injected page read failure",
+            )));
         }
         let page = self.pages.lock().expect("fixture lock")[&id].clone();
         if page.page_type().expect("fixture page type") == PageType::Overflow {
@@ -101,7 +103,10 @@ fn insert_posting(tree: &BTree<Pages>, key: &[u8], id: u64) {
 fn snapshot_at(xid: u64) -> SnapshotContext {
     SnapshotContext {
         branch: None,
-        snapshot: Snapshot { xid, in_progress: HashSet::new() },
+        snapshot: Snapshot {
+            xid,
+            in_progress: HashSet::new(),
+        },
         manager: Arc::new(SnapshotManager::new()),
         own_xids: HashSet::new(),
         requires_index_fallback: false,
@@ -113,7 +118,10 @@ fn snapshot_at(xid: u64) -> SnapshotContext {
 fn keyed_entity(id: u64, key: &str, value: Option<Value>, xmin: u64, xmax: u64) -> UnifiedEntity {
     let mut entity = UnifiedEntity::table_row(EntityId::new(id), "keys", id, vec![]);
     let (values, names) = match value {
-        Some(v) => (vec![Value::text(key), v], vec!["key".into(), "value".into()]),
+        Some(v) => (
+            vec![Value::text(key), v],
+            vec!["key".into(), "value".into()],
+        ),
         None => (vec![Value::text(key)], vec!["key".into()]),
     };
     entity.data = EntityData::Row(RowData::with_names(values, names));
@@ -129,7 +137,9 @@ fn keyed_entity(id: u64, key: &str, value: Option<Value>, xmin: u64, xmax: u64) 
 fn collect_ids(
     cursor: impl Iterator<Item = Result<(UnifiedEntity, Option<Metadata>), StoreError>>,
 ) -> Vec<u64> {
-    cursor.map(|record| record.expect("row").0.id.raw()).collect()
+    cursor
+        .map(|record| record.expect("row").0.id.raw())
+        .collect()
 }
 
 #[test]
@@ -147,7 +157,10 @@ fn checkpoint_reuses_only_identical_clean_paged_sources() {
             128 * 1024,
             0,
         );
-        manager.current_backing_overlay().expect("installed backing overlay").0
+        manager
+            .current_backing_overlay()
+            .expect("installed backing overlay")
+            .0
     };
     let initial = install(&keys);
     assert!(Arc::ptr_eq(&initial, &install(&keys)));
@@ -161,21 +174,48 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
     let keys = Arc::new(BTree::new(pages.clone()));
     let manager = SegmentManager::new("cut");
     let row = |id: u64| UnifiedEntity::table_row(EntityId::new(id), "cut", id, vec![]);
-    tree.insert(&1u64.to_be_bytes(), &serialize_entity_record(&row(1), None, 11))
-        .expect("seed the cold row");
+    tree.insert(
+        &1u64.to_be_bytes(),
+        &serialize_entity_record(&row(1), None, 11),
+    )
+    .expect("seed the cold row");
     let root = tree.root_page_id();
-    manager.install_paged_backing(PagedCollection::with_key_index(tree.clone(), keys), root, 11, 128 * 1024, 1);
-    let initial = manager.current_backing_overlay().expect("installed backing overlay").0;
-    let cut = manager.clean_backing_cut().expect("clean backing before mutation");
+    manager.install_paged_backing(
+        PagedCollection::with_key_index(tree.clone(), keys),
+        root,
+        11,
+        128 * 1024,
+        1,
+    );
+    let initial = manager
+        .current_backing_overlay()
+        .expect("installed backing overlay")
+        .0;
+    let cut = manager
+        .clean_backing_cut()
+        .expect("clean backing before mutation");
     manager.insert(row(2)).expect("insert the later row");
-    assert!(manager.delete(EntityId::new(1)).expect("delete the cold row"));
+    assert!(manager
+        .delete(EntityId::new(1))
+        .expect("delete the cold row"));
     assert!(manager.clean_backing_cut().is_none());
     let next = PagedCollection::with_key_index(tree.clone(), Arc::new(BTree::new(pages)));
-    assert!(manager.publish_checkpoint_backing(Some(&cut), next, root, 11, 128 * 1024).is_none());
-    assert!(!Arc::ptr_eq(&initial, &manager.current_backing_overlay().expect("installed").0));
+    assert!(manager
+        .publish_checkpoint_backing(Some(&cut), next, root, 11, 128 * 1024)
+        .is_none());
+    assert!(!Arc::ptr_eq(
+        &initial,
+        &manager.current_backing_overlay().expect("installed").0
+    ));
     assert_eq!(manager.count(), 1);
-    assert!(manager.try_get(EntityId::new(1), usize::MAX).expect("read deleted row").is_none());
-    assert!(manager.try_get(EntityId::new(2), usize::MAX).expect("read preserved row").is_some());
+    assert!(manager
+        .try_get(EntityId::new(1), usize::MAX)
+        .expect("read deleted row")
+        .is_none());
+    assert!(manager
+        .try_get(EntityId::new(2), usize::MAX)
+        .expect("read preserved row")
+        .is_some());
 }
 
 #[test]
@@ -193,12 +233,18 @@ fn secondary_postings_cursor_is_lazy_and_pins_immutable_leaves() {
     drop(index);
     assert_eq!(Arc::strong_count(&source), 2, "cursor pins paired data");
     assert_eq!(cursor.next_id().expect("first"), Some(EntityId::new(1)));
-    assert!(pages.reads() <= 8, "first result must not scan 5000 postings");
+    assert!(
+        pages.reads() <= 8,
+        "first result must not scan 5000 postings"
+    );
     for id in 2..=5000u64 {
         assert_eq!(cursor.next_id().expect("posting"), Some(EntityId::new(id)));
     }
     assert_eq!(cursor.next_id().expect("end"), None);
-    assert!(pages.reads() < 100, "immutable leaves must be retained between postings");
+    assert!(
+        pages.reads() < 100,
+        "immutable leaves must be retained between postings"
+    );
     drop(cursor);
     assert_eq!(Arc::strong_count(&source), 1);
     assert!(!tree.has_retirement_readers());
@@ -217,8 +263,14 @@ fn secondary_exact_lookup_separates_prefix_keys_and_bounds_input() {
     let index = SecondaryIndexRead::new(tree);
     for (ordinal, key) in keys.iter().enumerate() {
         let mut cursor = index.candidates(key).expect("seek");
-        assert_eq!(cursor.next_id().expect("first"), Some(EntityId::new(ordinal as u64 + 1)));
-        assert_eq!(cursor.next_id().expect("second"), Some(EntityId::new(u64::MAX - ordinal as u64)));
+        assert_eq!(
+            cursor.next_id().expect("first"),
+            Some(EntityId::new(ordinal as u64 + 1))
+        );
+        assert_eq!(
+            cursor.next_id().expect("second"),
+            Some(EntityId::new(u64::MAX - ordinal as u64))
+        );
         assert_eq!(cursor.next_id().expect("end"), None);
     }
     let before = pages.reads();
@@ -299,26 +351,48 @@ fn secondary_ordered_range_is_lazy_pins_generation_and_rejects_invalid_bounds_be
     let index = SecondaryIndexRead::with_source(Arc::clone(&tree), Arc::clone(&source));
     pages.reset_reads();
     let oversized = [0; SECONDARY_KEY_BYTES_MAX + 1];
-    assert!(matches!(index.ordered_range(Included(&oversized), Unbounded), Err(StoreError::ReadLimitExceeded { .. })));
-    assert!(matches!(index.ordered_range(Unbounded, Excluded(&oversized)), Err(StoreError::ReadLimitExceeded { .. })));
+    assert!(matches!(
+        index.ordered_range(Included(&oversized), Unbounded),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        index.ordered_range(Unbounded, Excluded(&oversized)),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
     let key = 2000u64.to_be_bytes();
     let mut buffer = [0; SECONDARY_KEY_BYTES_MAX];
-    let mut empty = index.ordered_range(Excluded(&key), Included(&key)).expect("empty");
+    let mut empty = index
+        .ordered_range(Excluded(&key), Included(&key))
+        .expect("empty");
     assert!(empty.next_posting(&mut buffer).expect("empty").is_none());
     drop(empty);
     assert_eq!(pages.reads(), 0);
-    let mut cursor = index.ordered_range(Included(&key), Unbounded).expect("range");
+    let mut cursor = index
+        .ordered_range(Included(&key), Unbounded)
+        .expect("range");
     drop(index);
     assert!(tree.has_retirement_readers());
     assert_eq!(Arc::strong_count(&source), 2);
-    assert_eq!(cursor.next_posting(&mut buffer).expect("first"), Some((8, EntityId::new(2000))));
+    assert_eq!(
+        cursor.next_posting(&mut buffer).expect("first"),
+        Some((8, EntityId::new(2000)))
+    );
     assert_eq!(&buffer[..8], &key);
-    assert!(pages.reads() <= 8, "seek must not scan the preceding 2000 keys");
+    assert!(
+        pages.reads() <= 8,
+        "seek must not scan the preceding 2000 keys"
+    );
     for id in 2001..5000u64 {
-        assert_eq!(cursor.next_posting(&mut buffer).expect("next"), Some((8, EntityId::new(id))));
+        assert_eq!(
+            cursor.next_posting(&mut buffer).expect("next"),
+            Some((8, EntityId::new(id)))
+        );
     }
     assert_eq!(cursor.next_posting(&mut buffer).expect("end"), None);
-    assert!(pages.reads() < 100, "one retained leaf, not a read per posting");
+    assert!(
+        pages.reads() < 100,
+        "one retained leaf, not a read per posting"
+    );
     drop(cursor);
     assert!(!tree.has_retirement_readers());
     assert_eq!(Arc::strong_count(&source), 1);
@@ -332,10 +406,15 @@ fn secondary_ordered_range_reports_corrupt_postings_and_pages() {
     let index = SecondaryIndexRead::new(Arc::clone(&tree));
     let mut buffer = [0; 1016];
     let mut cursor = index.ordered_range(Unbounded, Unbounded).expect("seek");
-    assert!(cursor.next_posting(&mut buffer).is_err(), "corruption must not become an empty range");
+    assert!(
+        cursor.next_posting(&mut buffer).is_err(),
+        "corruption must not become an empty range"
+    );
     drop(cursor);
     let root = tree.root_page_id();
-    pages.write_page(root, Page::new(PageType::Overflow, root)).expect("corrupt page");
+    pages
+        .write_page(root, Page::new(PageType::Overflow, root))
+        .expect("corrupt page");
     assert!(index.ordered_range(Unbounded, Unbounded).is_err());
 }
 
@@ -349,7 +428,10 @@ fn secondary_ordered_range_reports_io_failure_after_delivering_a_leaf() {
     let index = SecondaryIndexRead::new(tree);
     let mut cursor = index.ordered_range(Unbounded, Unbounded).expect("seek");
     let mut output = [0; 1016];
-    assert_eq!(cursor.next_posting(&mut output).expect("first"), Some((8, EntityId::new(0))));
+    assert_eq!(
+        cursor.next_posting(&mut output).expect("first"),
+        Some((8, EntityId::new(0)))
+    );
     pages.fail_reads.store(true, Ordering::Relaxed);
     let mut delivered = 1;
     loop {
@@ -357,12 +439,18 @@ fn secondary_ordered_range_reports_io_failure_after_delivering_a_leaf() {
             Ok(Some(_)) => delivered += 1,
             Ok(None) => panic!("partial range must not become a successful end"),
             Err(error) => {
-                assert!(error.to_string().contains("injected page read failure"), "{error}");
+                assert!(
+                    error.to_string().contains("injected page read failure"),
+                    "{error}"
+                );
                 break;
             }
         }
     }
-    assert!(delivered < 5000, "the cursor must not prefetch the full range");
+    assert!(
+        delivered < 5000,
+        "the cursor must not prefetch the full range"
+    );
 }
 
 #[test]
@@ -373,13 +461,17 @@ fn medium_values_pack_into_native_leaves_without_dedicated_overflow_pages() {
         let tree = BTree::new(Arc::clone(&pages));
         let value = noise(length);
         for id in 0..ROWS {
-            tree.insert(&id.to_be_bytes(), &value).expect("medium value");
+            tree.insert(&id.to_be_bytes(), &value)
+                .expect("medium value");
         }
         let overflow_pages = pages.overflow_page_count();
         let physical_bytes = pages.pages.lock().expect("fixture lock").len() * PAGE_SIZE;
         let payload_bytes = usize::try_from(ROWS).expect("fixture row count") * length;
         eprintln!("medium values: length={length} physical_bytes={physical_bytes} payload_bytes={payload_bytes} overflow_pages={overflow_pages}");
-        assert_eq!(overflow_pages, 0, "medium values must share the 16-KiB leaves");
+        assert_eq!(
+            overflow_pages, 0,
+            "medium values must share the 16-KiB leaves"
+        );
         assert!(
             physical_bytes <= payload_bytes * 3 + 4 * PAGE_SIZE,
             "splits and interior pages must not turn medium records into page-per-row storage"
@@ -403,12 +495,18 @@ fn medium_compressible_values_keep_the_existing_compression_policy() {
         assert!(
             matches!(
                 reddb_file::decode_btree_value_cell(&encoded).expect("cell framing"),
-                reddb_file::BTreeValueCell::Inline { is_compressed: true, .. }
+                reddb_file::BTreeValueCell::Inline {
+                    is_compressed: true,
+                    ..
+                }
             ),
             "packing more raw values inline must not disable compression"
         );
         assert!(encoded.len() < value.len() / 4);
-        assert_eq!(value_layout::decode(&pages, &encoded).expect("readback"), value);
+        assert_eq!(
+            value_layout::decode(&pages, &encoded).expect("readback"),
+            value
+        );
     }
 }
 
@@ -424,19 +522,32 @@ fn medium_inline_values_keep_large_keys_and_overflow_replacements_intact() {
     let limit = reddb_engine::storage::btree::value_layout::OVERFLOW_THRESHOLD;
     let value = noise(limit);
     for id in 0..128 {
-        tree.insert(&key(id), &value).expect("maximum key and medium value");
+        tree.insert(&key(id), &value)
+            .expect("maximum key and medium value");
     }
     assert_eq!(pages.overflow_page_count(), 0);
     for _ in 0..6 {
         let overflow = noise(limit + 1);
-        tree.upsert(&key(64), &overflow).expect("grow beyond inline capacity");
-        assert_eq!(tree.get(&key(64)).expect("overflow readback"), Some(overflow));
+        tree.upsert(&key(64), &overflow)
+            .expect("grow beyond inline capacity");
+        assert_eq!(
+            tree.get(&key(64)).expect("overflow readback"),
+            Some(overflow)
+        );
         assert_eq!(pages.overflow_page_count(), 1);
-        tree.upsert(&key(64), &value).expect("shrink back into shared leaf");
-        assert_eq!(pages.overflow_page_count(), 0, "replaced chain must be reclaimed");
+        tree.upsert(&key(64), &value)
+            .expect("shrink back into shared leaf");
+        assert_eq!(
+            pages.overflow_page_count(),
+            0,
+            "replaced chain must be reclaimed"
+        );
     }
     for id in 0..128 {
-        assert_eq!(tree.get(&key(id)).expect("unchanged row"), Some(value.clone()));
+        assert_eq!(
+            tree.get(&key(id)).expect("unchanged row"),
+            Some(value.clone())
+        );
     }
 }
 
@@ -476,10 +587,16 @@ fn mutable_tree_cursor_keeps_observing_in_place_updates() {
     }
     let mut cursor = tree.cursor_first().expect("mutable cursor");
     for (id, updated) in [(1_u64, b"new".as_slice()), (2_u64, b"changed")] {
-        assert_eq!(cursor.peek_key().expect("peek"), Some(id.to_be_bytes().to_vec()));
-        tree.upsert(&id.to_be_bytes(), updated).expect("in-place update");
         assert_eq!(
-            cursor.next_with_budget(updated.len()).expect("updated entry"),
+            cursor.peek_key().expect("peek"),
+            Some(id.to_be_bytes().to_vec())
+        );
+        tree.upsert(&id.to_be_bytes(), updated)
+            .expect("in-place update");
+        assert_eq!(
+            cursor
+                .next_with_budget(updated.len())
+                .expect("updated entry"),
             Some((id.to_be_bytes().to_vec(), updated.to_vec()))
         );
     }
@@ -489,19 +606,33 @@ fn mutable_tree_cursor_keeps_observing_in_place_updates() {
 fn immutable_cursor_preserves_budget_retry_after_crossing_leaves() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
     for id in 0_u64..32 {
-        tree.insert(&id.to_be_bytes(), &noise(1000)).expect("fixture");
+        tree.insert(&id.to_be_bytes(), &noise(1000))
+            .expect("fixture");
     }
     let large = vec![b'x'; 256 * 1024];
-    tree.insert(&32_u64.to_be_bytes(), &large).expect("large final row");
+    tree.insert(&32_u64.to_be_bytes(), &large)
+        .expect("large final row");
     let base = PagedCollection::new(tree);
     let mut cursor = base.scan().expect("immutable cursor");
     for id in 0_u64..32 {
         assert_eq!(cursor.peek_id().expect("peek"), Some(EntityId::new(id)));
-        assert_eq!(cursor.next_record(2048).expect("entry").expect("row").id, EntityId::new(id));
+        assert_eq!(
+            cursor.next_record(2048).expect("entry").expect("row").id,
+            EntityId::new(id)
+        );
     }
-    assert!(matches!(cursor.next_record(2048), Err(StoreError::ReadLimitExceeded { .. })));
-    assert_eq!(cursor.peek_id().expect("same oversized row"), Some(EntityId::new(32)));
-    let record = cursor.next_record(1024 * 1024).expect("retry").expect("row");
+    assert!(matches!(
+        cursor.next_record(2048),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
+    assert_eq!(
+        cursor.peek_id().expect("same oversized row"),
+        Some(EntityId::new(32))
+    );
+    let record = cursor
+        .next_record(1024 * 1024)
+        .expect("retry")
+        .expect("row");
     assert_eq!(record.id, EntityId::new(32));
     assert_eq!(record.bytes, large);
     assert!(cursor.next_record(0).expect("end").is_none());
@@ -534,7 +665,10 @@ fn immutable_cursor_rejects_corruption_when_entering_another_leaf() {
             Err(error) => panic!("unexpected failure: {error}"),
         }
     }
-    assert!(rows > 0 && rows < 2000, "valid prefix followed by corrupt leaf");
+    assert!(
+        rows > 0 && rows < 2000,
+        "valid prefix followed by corrupt leaf"
+    );
 }
 
 #[test]
@@ -546,11 +680,21 @@ fn raw_overflow_is_refused_before_reading_its_chain() {
     pages.overflow_reads.store(0, Ordering::Relaxed);
     assert!(matches!(
         tree.get_with_budget(b"large", 1024),
-        Err(BTreeError::ReadLimitExceeded { limit_bytes: 1024, .. })
+        Err(BTreeError::ReadLimitExceeded {
+            limit_bytes: 1024,
+            ..
+        })
     ));
     assert_eq!(pages.overflow_reads.load(Ordering::Relaxed), 0);
-    assert_eq!(tree.get_with_budget(b"large", value.len()).expect("admitted read"), Some(value));
-    assert_eq!(tree.get_with_budget(b"absent", 0).expect("missing key"), None);
+    assert_eq!(
+        tree.get_with_budget(b"large", value.len())
+            .expect("admitted read"),
+        Some(value)
+    );
+    assert_eq!(
+        tree.get_with_budget(b"absent", 0).expect("missing key"),
+        None
+    );
 }
 
 #[test]
@@ -561,8 +705,15 @@ fn compressed_values_are_charged_for_expansion_before_decoding() {
         (b"spilled".as_slice(), noise(64 * 1024).repeat(4)),
     ] {
         tree.insert(key, &value).expect("fixture insert");
-        assert!(matches!(tree.get_with_budget(key, 128 * 1024), Err(BTreeError::ReadLimitExceeded { .. })));
-        assert_eq!(tree.get_with_budget(key, 1024 * 1024).expect("admitted read"), Some(value));
+        assert!(matches!(
+            tree.get_with_budget(key, 128 * 1024),
+            Err(BTreeError::ReadLimitExceeded { .. })
+        ));
+        assert_eq!(
+            tree.get_with_budget(key, 1024 * 1024)
+                .expect("admitted read"),
+            Some(value)
+        );
     }
 }
 
@@ -570,16 +721,31 @@ fn compressed_values_are_charged_for_expansion_before_decoding() {
 fn cursor_limit_failure_does_not_skip_the_entry() {
     let tree = BTree::new(Arc::new(Pages::default()));
     for id in 0_u64..32 {
-        tree.insert(&id.to_be_bytes(), &noise(1000)).expect("fixture insert");
+        tree.insert(&id.to_be_bytes(), &noise(1000))
+            .expect("fixture insert");
     }
     let large = vec![b'x'; 256 * 1024];
-    tree.insert(&32_u64.to_be_bytes(), &large).expect("fixture insert");
+    tree.insert(&32_u64.to_be_bytes(), &large)
+        .expect("fixture insert");
     let mut cursor = tree.cursor_first().expect("fixture cursor");
     for id in 0_u64..32 {
-        assert_eq!(cursor.next_with_budget(2048).expect("small entry").expect("entry").0, id.to_be_bytes());
+        assert_eq!(
+            cursor
+                .next_with_budget(2048)
+                .expect("small entry")
+                .expect("entry")
+                .0,
+            id.to_be_bytes()
+        );
     }
-    assert!(matches!(cursor.next_with_budget(2048), Err(BTreeError::ReadLimitExceeded { .. })));
-    assert_eq!(cursor.next_with_budget(1024 * 1024).expect("retry entry"), Some((32_u64.to_be_bytes().to_vec(), large)));
+    assert!(matches!(
+        cursor.next_with_budget(2048),
+        Err(BTreeError::ReadLimitExceeded { .. })
+    ));
+    assert_eq!(
+        cursor.next_with_budget(1024 * 1024).expect("retry entry"),
+        Some((32_u64.to_be_bytes().to_vec(), large))
+    );
     assert!(cursor.next_with_budget(0).expect("end of tree").is_none());
 }
 
@@ -588,10 +754,12 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
     for id in 1_u64..=40 {
-        tree.insert(&id.to_be_bytes(), &noise(1000)).expect("base record");
+        tree.insert(&id.to_be_bytes(), &noise(1000))
+            .expect("base record");
     }
     // Removing an oversized cold record must not materialize its payload.
-    tree.insert(&41_u64.to_be_bytes(), &noise(256 * 1024)).expect("base overflow");
+    tree.insert(&41_u64.to_be_bytes(), &noise(256 * 1024))
+        .expect("base overflow");
     let base = PagedCollection::new(tree);
     let changes = FrozenOverlay::from([
         (EntityId::new(2), Some(Arc::from(b"replacement".as_slice()))),
@@ -600,8 +768,18 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
         (EntityId::new(42), Some(Arc::from(b"new".as_slice()))),
     ]);
     let merged = MergedCollection::new(&base, Arc::new(changes));
-    assert!(merged.get_record(EntityId::new(7), 0).expect("removed record").is_none());
-    assert_eq!(merged.get_record(EntityId::new(2), 64).expect("replacement").expect("record").bytes, b"replacement");
+    assert!(merged
+        .get_record(EntityId::new(7), 0)
+        .expect("removed record")
+        .is_none());
+    assert_eq!(
+        merged
+            .get_record(EntityId::new(2), 64)
+            .expect("replacement")
+            .expect("record")
+            .bytes,
+        b"replacement"
+    );
     pages.overflow_reads.store(0, Ordering::Relaxed);
     let mut cursor = merged.cursor().expect("merged cursor");
     let mut ids = Vec::new();
@@ -611,22 +789,51 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
     let expected: Vec<_> = (1..=40).filter(|id| *id != 7).chain([42]).collect();
     assert_eq!(ids, expected);
     assert_eq!(pages.overflow_reads.load(Ordering::Relaxed), 0);
-    assert_eq!(base.get_record(EntityId::new(2), 2048).expect("unchanged base").expect("record").bytes, noise(1000));
+    assert_eq!(
+        base.get_record(EntityId::new(2), 2048)
+            .expect("unchanged base")
+            .expect("record")
+            .bytes,
+        noise(1000)
+    );
 }
 
 #[test]
 fn merged_cursor_preserves_its_position_after_budget_denial() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
-    tree.insert(&1_u64.to_be_bytes(), b"base").expect("base record");
-    tree.insert(&2_u64.to_be_bytes(), b"cold").expect("base record");
+    tree.insert(&1_u64.to_be_bytes(), b"base")
+        .expect("base record");
+    tree.insert(&2_u64.to_be_bytes(), b"cold")
+        .expect("base record");
     let base = PagedCollection::new(tree);
     let changes = FrozenOverlay::from([(EntityId::new(1), Some(Arc::from(vec![b'x'; 16384])))]);
     let merged = MergedCollection::new(&base, Arc::new(changes));
     let mut cursor = merged.cursor().expect("merged cursor");
-    assert!(matches!(cursor.next_record(1024), Err(StoreError::ReadLimitExceeded { .. })));
-    assert_eq!(cursor.peek_id().expect("same position"), Some(EntityId::new(1)));
-    assert_eq!(cursor.next_record(16384).expect("retry").expect("record").bytes.len(), 16384);
-    assert_eq!(cursor.next_record(4).expect("cold record").expect("record").bytes, b"cold");
+    assert!(matches!(
+        cursor.next_record(1024),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
+    assert_eq!(
+        cursor.peek_id().expect("same position"),
+        Some(EntityId::new(1))
+    );
+    assert_eq!(
+        cursor
+            .next_record(16384)
+            .expect("retry")
+            .expect("record")
+            .bytes
+            .len(),
+        16384
+    );
+    assert_eq!(
+        cursor
+            .next_record(4)
+            .expect("cold record")
+            .expect("record")
+            .bytes,
+        b"cold"
+    );
     assert!(cursor.next_record(0).expect("end").is_none());
 }
 
@@ -635,32 +842,58 @@ fn native_record_identity_and_corrupt_keys_are_not_missing_data() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
     let row = UnifiedEntity::table_row(EntityId::new(3), "rows", 1, vec![]);
     let record = serialize_entity_record(&row, None, STORE_VERSION_V11);
-    tree.insert(&3_u64.to_be_bytes(), &record).expect("native row");
-    tree.insert(&4_u64.to_be_bytes(), &record).expect("inconsistent identity fixture");
+    tree.insert(&3_u64.to_be_bytes(), &record)
+        .expect("native row");
+    tree.insert(&4_u64.to_be_bytes(), &record)
+        .expect("inconsistent identity fixture");
     let base = PagedCollection::new(Arc::clone(&tree));
-    let good = base.get_record(row.id, 4096).expect("native record").expect("record");
-    assert_eq!(good.decode(STORE_VERSION_V11).expect("typed record").0.id, row.id);
-    let inconsistent = base.get_record(EntityId::new(4), 4096).expect("encoded record").expect("record");
-    assert!(matches!(inconsistent.decode(STORE_VERSION_V11), Err(StoreError::StorageIntegrity(_))));
-    tree.insert(b"invalid-key", &record).expect("bad-key fixture");
+    let good = base
+        .get_record(row.id, 4096)
+        .expect("native record")
+        .expect("record");
+    assert_eq!(
+        good.decode(STORE_VERSION_V11).expect("typed record").0.id,
+        row.id
+    );
+    let inconsistent = base
+        .get_record(EntityId::new(4), 4096)
+        .expect("encoded record")
+        .expect("record");
+    assert!(matches!(
+        inconsistent.decode(STORE_VERSION_V11),
+        Err(StoreError::StorageIntegrity(_))
+    ));
+    tree.insert(b"invalid-key", &record)
+        .expect("bad-key fixture");
     let mut cursor = base.scan().expect("cursor");
     assert!(cursor.skip_record().expect("first"));
     assert!(cursor.skip_record().expect("second"));
-    assert!(matches!(cursor.peek_id(), Err(StoreError::StorageIntegrity(_))));
+    assert!(matches!(
+        cursor.peek_id(),
+        Err(StoreError::StorageIntegrity(_))
+    ));
 }
 
 #[test]
 fn paged_cursor_outlives_the_read_handle_without_hydrating_the_collection() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
     for id in 1_u64..=1000 {
-        tree.insert(&id.to_be_bytes(), b"cold").expect("base record");
+        tree.insert(&id.to_be_bytes(), b"cold")
+            .expect("base record");
     }
     let base = PagedCollection::new(tree);
     let mut cursor = base.scan().expect("cursor");
     drop(base);
     for id in 1..=1000 {
         assert_eq!(cursor.peek_id().expect("key"), Some(EntityId::new(id)));
-        assert_eq!(cursor.next_record(4).expect("bounded record").expect("record").id, EntityId::new(id));
+        assert_eq!(
+            cursor
+                .next_record(4)
+                .expect("bounded record")
+                .expect("record")
+                .id,
+            EntityId::new(id)
+        );
     }
     assert!(cursor.next_record(0).expect("end").is_none());
 }
@@ -669,10 +902,18 @@ fn paged_cursor_outlives_the_read_handle_without_hydrating_the_collection() {
 fn typed_record_budget_includes_native_expansion_and_metadata_containers() {
     let id = EntityId::new(7);
     let entity = UnifiedEntity::table_row(id, "rows", 7, vec![Value::text("x".repeat(32 * 1024))]);
-    let record = EncodedRecord { id, bytes: serialize_entity_record(&entity, None, 11) };
+    let record = EncodedRecord {
+        id,
+        bytes: serialize_entity_record(&entity, None, 11),
+    };
     assert!(record.bytes.len() < 4096);
-    assert!(matches!(record.decode_with_budget(11, 4096), Err(StoreError::ReadLimitExceeded { .. })));
-    let (decoded, _) = record.decode_with_budget(11, 128 * 1024).expect("admitted expanded value");
+    assert!(matches!(
+        record.decode_with_budget(11, 4096),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
+    let (decoded, _) = record
+        .decode_with_budget(11, 128 * 1024)
+        .expect("admitted expanded value");
     assert_eq!(
         decoded.data.as_row().expect("decoded row").columns,
         entity.data.as_row().expect("original row").columns
@@ -680,12 +921,26 @@ fn typed_record_budget_includes_native_expansion_and_metadata_containers() {
 
     let entity = UnifiedEntity::table_row(id, "rows", 7, vec![Value::Null]);
     let mut metadata = Metadata::new();
-    metadata.set("items", MetadataValue::Array(vec![MetadataValue::Null; 1024]));
-    let record = EncodedRecord { id, bytes: serialize_entity_record(&entity, Some(&metadata), 11) };
+    metadata.set(
+        "items",
+        MetadataValue::Array(vec![MetadataValue::Null; 1024]),
+    );
+    let record = EncodedRecord {
+        id,
+        bytes: serialize_entity_record(&entity, Some(&metadata), 11),
+    };
     assert!(record.bytes.len() < 4096);
-    assert!(matches!(record.decode_with_budget(11, 4096), Err(StoreError::ReadLimitExceeded { .. })));
+    assert!(matches!(
+        record.decode_with_budget(11, 4096),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
     assert_eq!(
-        record.decode_with_budget(11, 256 * 1024).expect("admitted metadata").1.expect("metadata").fields,
+        record
+            .decode_with_budget(11, 256 * 1024)
+            .expect("admitted metadata")
+            .1
+            .expect("metadata")
+            .fields,
         metadata.fields
     );
 }
@@ -699,10 +954,16 @@ fn typed_record_budget_is_shared_across_all_columns() {
         1,
         vec![Value::text("a".repeat(2048)), Value::text("b".repeat(2048))],
     );
-    let record = EncodedRecord { id, bytes: serialize_entity_record(&entity, None, 11) };
+    let record = EncodedRecord {
+        id,
+        bytes: serialize_entity_record(&entity, None, 11),
+    };
     assert!(record.bytes.len() < 1024);
     assert!(
-        matches!(record.decode_with_budget(11, 6000), Err(StoreError::ReadLimitExceeded { .. })),
+        matches!(
+            record.decode_with_budget(11, 6000),
+            Err(StoreError::ReadLimitExceeded { .. })
+        ),
         "columns cannot each spend the complete decoder allowance"
     );
     assert!(record.decode_with_budget(11, 16 * 1024).is_ok());
@@ -715,7 +976,8 @@ fn owned_merged_cursor_survives_its_views_and_preserves_retry_position() {
     for id in 1_u64..=4 {
         tree.insert(&id.to_be_bytes(), b"base").expect("base");
     }
-    tree.insert(&5_u64.to_be_bytes(), &noise(256 * 1024)).expect("cold overflow");
+    tree.insert(&5_u64.to_be_bytes(), &noise(256 * 1024))
+        .expect("cold overflow");
     let base = PagedCollection::new(tree);
     let changes = FrozenOverlay::from([
         (EntityId::new(1), Some(Arc::from(vec![b'x'; 16384]))),
@@ -728,9 +990,23 @@ fn owned_merged_cursor_survives_its_views_and_preserves_retry_position() {
     drop(merged);
     drop(base);
     pages.overflow_reads.store(0, Ordering::Relaxed);
-    assert!(matches!(cursor.next_record(1024), Err(StoreError::ReadLimitExceeded { .. })));
-    assert_eq!(cursor.peek_id().expect("same position"), Some(EntityId::new(1)));
-    assert_eq!(cursor.next_record(16384).expect("retry").expect("replacement").bytes.len(), 16384);
+    assert!(matches!(
+        cursor.next_record(1024),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
+    assert_eq!(
+        cursor.peek_id().expect("same position"),
+        Some(EntityId::new(1))
+    );
+    assert_eq!(
+        cursor
+            .next_record(16384)
+            .expect("retry")
+            .expect("replacement")
+            .bytes
+            .len(),
+        16384
+    );
     let mut ids = Vec::new();
     while let Some(record) = cursor.next_record(4).expect("remaining bounded rows") {
         ids.push(record.id.raw());
@@ -749,8 +1025,11 @@ fn cold_key_projection_keeps_snapshot_history_and_masks_replaced_base_rows() {
         keyed_entity(4, "renamed", None, 3, 0),
         keyed_entity(5, "removed", None, 3, 0),
     ] {
-        tree.insert(&entity.id.raw().to_be_bytes(), &serialize_entity_record(&entity, None, 11))
-            .expect("base version");
+        tree.insert(
+            &entity.id.raw().to_be_bytes(),
+            &serialize_entity_record(&entity, None, 11),
+        )
+        .expect("base version");
     }
     let manager = SegmentManager::new("keys");
     manager.install_backing(Arc::new(PagedCollection::new(tree)), 0, 11, 128 * 1024, 5);
@@ -763,7 +1042,9 @@ fn cold_key_projection_keeps_snapshot_history_and_masks_replaced_base_rows() {
     assert_eq!(lookup("history", Some(&snapshot)), Some(EntityId::new(1)));
     assert_eq!(lookup("history", None), Some(EntityId::new(2)));
     assert_eq!(lookup("deleted", None), None);
-    manager.update(keyed_entity(4, "replacement", None, 3, 0)).expect("rename key in overlay");
+    manager
+        .update(keyed_entity(4, "replacement", None, 3, 0))
+        .expect("rename key in overlay");
     manager.delete(EntityId::new(5)).expect("physical delete");
     assert_eq!(lookup("renamed", None), None);
     assert_eq!(lookup("replacement", None), Some(EntityId::new(4)));
@@ -791,7 +1072,9 @@ fn cold_key_projection_propagates_failed_base_io_even_with_a_resident_version() 
     }
     let manager = SegmentManager::new("keys");
     manager.install_backing(Arc::new(Unreadable), 0, 11, 128 * 1024, 1);
-    manager.insert(keyed_entity(2, "key", None, 0, 0)).expect("resident candidate");
+    manager
+        .insert(keyed_entity(2, "key", None, 0, 0))
+        .expect("resident candidate");
     assert!(matches!(
         manager.try_project_key_entity("key", None, true, 128 * 1024, |entity| entity.id),
         Err(StoreError::Io(_))
@@ -810,12 +1093,23 @@ fn cold_physical_cursor_keeps_hidden_versions_and_their_metadata() {
         entity.set_xmax(if id == 1 { 7 } else { 0 });
         let mut metadata = Metadata::new();
         metadata.set("version", MetadataValue::Int(id as i64));
-        tree.insert(&id.to_be_bytes(), &serialize_entity_record(&entity, Some(&metadata), 11))
-            .expect("version");
+        tree.insert(
+            &id.to_be_bytes(),
+            &serialize_entity_record(&entity, Some(&metadata), 11),
+        )
+        .expect("version");
     }
     let manager = SegmentManager::new("rows");
     manager.install_backing(Arc::new(PagedCollection::new(tree)), 0, 11, 128 * 1024, 2);
-    assert_eq!(collect_ids(manager.try_paged_entity_cursor(None).expect("visible").expect("cold")), vec![2]);
+    assert_eq!(
+        collect_ids(
+            manager
+                .try_paged_entity_cursor(None)
+                .expect("visible")
+                .expect("cold")
+        ),
+        vec![2]
+    );
     let physical: Vec<_> = manager
         .try_paged_physical_cursor()
         .expect("physical cursor")
@@ -839,31 +1133,70 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
     let keys = Arc::new(BTree::new(Arc::clone(&pages)));
     let wanted = native_key_index::fingerprint("wanted");
     for id in 1_u64..=2048 {
-        let key = if (2..=4).contains(&id) { "wanted".to_string() } else { format!("other-{id}") };
-        let value = if id == 1 { Value::text("x".repeat(32 * 1024)) } else { Value::Integer(id as i64) };
-        let xmin = match id { 3 => 3, 4 => 12, 5 => 99, _ => 1 };
+        let key = if (2..=4).contains(&id) {
+            "wanted".to_string()
+        } else {
+            format!("other-{id}")
+        };
+        let value = if id == 1 {
+            Value::text("x".repeat(32 * 1024))
+        } else {
+            Value::Integer(id as i64)
+        };
+        let xmin = match id {
+            3 => 3,
+            4 => 12,
+            5 => 99,
+            _ => 1,
+        };
         let xmax = if id == 3 { 12 } else { 0 };
         let entity = keyed_entity(id, &key, Some(value), xmin, xmax);
-        data.insert(&id.to_be_bytes(), &serialize_entity_record(&entity, None, 11)).expect("record");
+        data.insert(
+            &id.to_be_bytes(),
+            &serialize_entity_record(&entity, None, 11),
+        )
+        .expect("record");
         // ID 5 simulates a fingerprint collision: it must not become a key match.
-        let fingerprint = if id == 5 { wanted } else { native_key_index::fingerprint(&key) };
-        keys.insert(&native_key_index::encode_candidate(&fingerprint, id), &[]).expect("candidate");
+        let fingerprint = if id == 5 {
+            wanted
+        } else {
+            native_key_index::fingerprint(&key)
+        };
+        keys.insert(&native_key_index::encode_candidate(&fingerprint, id), &[])
+            .expect("candidate");
     }
     let manager = SegmentManager::new("keys");
-    manager.install_backing(Arc::new(PagedCollection::with_key_index(Arc::clone(&data), Arc::clone(&keys))), 0, 11, 128 * 1024, 2048);
+    manager.install_backing(
+        Arc::new(PagedCollection::with_key_index(
+            Arc::clone(&data),
+            Arc::clone(&keys),
+        )),
+        0,
+        11,
+        128 * 1024,
+        2048,
+    );
     pages.reset_reads();
     assert_eq!(
-        manager.try_project_key_entity("wanted", None, true, 4096, |entity| entity.id).expect("indexed key"),
+        manager
+            .try_project_key_entity("wanted", None, true, 4096, |entity| entity.id)
+            .expect("indexed key"),
         Some(EntityId::new(4))
     );
-    assert!(pages.reads() < 100, "an indexed probe must not walk unrelated collection pages");
+    assert!(
+        pages.reads() < 100,
+        "an indexed probe must not walk unrelated collection pages"
+    );
     let snapshot = snapshot_at(10);
     assert_eq!(
-        manager.try_project_key_entity("wanted", Some(&snapshot), true, 4096, |entity| entity.id).expect("historical candidate"),
+        manager
+            .try_project_key_entity("wanted", Some(&snapshot), true, 4096, |entity| entity.id)
+            .expect("historical candidate"),
         Some(EntityId::new(3))
     );
     // A candidate referencing a missing physical row is corruption, not absence.
-    data.delete(&4_u64.to_be_bytes()).expect("injected broken index reference");
+    data.delete(&4_u64.to_be_bytes())
+        .expect("injected broken index reference");
     assert!(matches!(
         manager.try_project_key_entity("wanted", None, true, 4096, |_| ()),
         Err(StoreError::StorageIntegrity(_))
@@ -876,49 +1209,137 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     let data = Arc::new(BTree::new(Arc::clone(&pages)));
     let keys = Arc::new(BTree::new(pages));
     for id in 1_u64..=5 {
-        let key = if id == 1 || id == 4 { "other" } else { "wanted" };
-        let value = if id == 1 { Value::text("x".repeat(32 * 1024)) } else { Value::Integer(id as i64) };
+        let key = if id == 1 || id == 4 {
+            "other"
+        } else {
+            "wanted"
+        };
+        let value = if id == 1 {
+            Value::text("x".repeat(32 * 1024))
+        } else {
+            Value::Integer(id as i64)
+        };
         let row = keyed_entity(id, key, Some(value), 0, if id == 2 { 7 } else { 0 });
-        data.insert(&id.to_be_bytes(), &serialize_entity_record(&row, None, 11)).expect("base");
+        data.insert(&id.to_be_bytes(), &serialize_entity_record(&row, None, 11))
+            .expect("base");
         // Include a deliberately colliding fingerprint for a different key.
         let fingerprint = native_key_index::fingerprint(if id == 4 { "wanted" } else { key });
-        keys.insert(&native_key_index::encode_candidate(&fingerprint, id), &[]).expect("key");
+        keys.insert(&native_key_index::encode_candidate(&fingerprint, id), &[])
+            .expect("key");
     }
     let manager = SegmentManager::new("keys");
-    manager.install_backing(Arc::new(PagedCollection::with_key_index(Arc::clone(&data), keys)), 0, 11, 4096, 5);
-    manager.update(keyed_entity(3, "renamed", Some(Value::text("x".repeat(32 * 1024))), 0, 0)).expect("renamed base row");
+    manager.install_backing(
+        Arc::new(PagedCollection::with_key_index(Arc::clone(&data), keys)),
+        0,
+        11,
+        4096,
+        5,
+    );
+    manager
+        .update(keyed_entity(
+            3,
+            "renamed",
+            Some(Value::text("x".repeat(32 * 1024))),
+            0,
+            0,
+        ))
+        .expect("renamed base row");
     manager.delete(EntityId::new(5)).expect("deleted base row");
-    manager.insert(keyed_entity(7, "wanted", Some(Value::Integer(7)), 0, 0)).expect("matching overlay");
-    manager.insert(keyed_entity(8, "unrelated", Some(Value::text("x".repeat(32 * 1024))), 0, 0)).expect("large dirty row");
+    manager
+        .insert(keyed_entity(7, "wanted", Some(Value::Integer(7)), 0, 0))
+        .expect("matching overlay");
+    manager
+        .insert(keyed_entity(
+            8,
+            "unrelated",
+            Some(Value::text("x".repeat(32 * 1024))),
+            0,
+            0,
+        ))
+        .expect("large dirty row");
     manager.set_column_schema_if_empty(vec!["key".into(), "value".into()]);
     manager
-        .insert(UnifiedEntity::table_row(EntityId::new(10), "keys", 10, vec![Value::text("wanted"), Value::Integer(10)]))
+        .insert(UnifiedEntity::table_row(
+            EntityId::new(10),
+            "keys",
+            10,
+            vec![Value::text("wanted"), Value::Integer(10)],
+        ))
         .expect("positional dirty row");
     let mut metadata = Metadata::new();
     metadata.set("version", MetadataValue::Int(1));
-    manager.set_metadata(EntityId::new(7), metadata.clone()).expect("metadata");
+    manager
+        .set_metadata(EntityId::new(7), metadata.clone())
+        .expect("metadata");
 
-    let frozen = manager.try_paged_key_physical_cursor("wanted").expect("key cursor").expect("cold");
-    assert_eq!(collect_ids(manager.try_paged_key_entity_cursor("wanted", None).expect("visible").expect("cold")), vec![7, 10]);
-    assert_eq!(collect_ids(manager.try_paged_key_entity_cursor("wanted", Some(snapshot_at(5))).expect("snapshot").expect("cold")), vec![2, 7, 10]);
+    let frozen = manager
+        .try_paged_key_physical_cursor("wanted")
+        .expect("key cursor")
+        .expect("cold");
+    assert_eq!(
+        collect_ids(
+            manager
+                .try_paged_key_entity_cursor("wanted", None)
+                .expect("visible")
+                .expect("cold")
+        ),
+        vec![7, 10]
+    );
+    assert_eq!(
+        collect_ids(
+            manager
+                .try_paged_key_entity_cursor("wanted", Some(snapshot_at(5)))
+                .expect("snapshot")
+                .expect("cold")
+        ),
+        vec![2, 7, 10]
+    );
     metadata.set("version", MetadataValue::Int(2));
-    manager.set_metadata(EntityId::new(7), metadata).expect("new metadata");
-    manager.delete(EntityId::new(7)).expect("delete after capture");
-    manager.insert(keyed_entity(9, "wanted", Some(Value::Integer(9)), 0, 0)).expect("new version");
+    manager
+        .set_metadata(EntityId::new(7), metadata)
+        .expect("new metadata");
+    manager
+        .delete(EntityId::new(7))
+        .expect("delete after capture");
+    manager
+        .insert(keyed_entity(9, "wanted", Some(Value::Integer(9)), 0, 0))
+        .expect("new version");
     let old: Vec<_> = frozen
         .map(|record| {
             let (entity, metadata) = record.expect("frozen physical history");
             if entity.id.raw() == 7 {
-                assert_eq!(metadata.expect("frozen metadata").get("version"), Some(&MetadataValue::Int(1)));
+                assert_eq!(
+                    metadata.expect("frozen metadata").get("version"),
+                    Some(&MetadataValue::Int(1))
+                );
             }
             entity.id.raw()
         })
         .collect();
     assert_eq!(old, vec![2, 7, 10]);
-    assert_eq!(collect_ids(manager.try_paged_key_physical_cursor("wanted").expect("new").expect("cold")), vec![2, 9, 10]);
-    assert!(matches!(manager.try_paged_key_physical_cursor("unrelated"), Err(StoreError::ReadLimitExceeded { .. })));
+    assert_eq!(
+        collect_ids(
+            manager
+                .try_paged_key_physical_cursor("wanted")
+                .expect("new")
+                .expect("cold")
+        ),
+        vec![2, 9, 10]
+    );
+    assert!(matches!(
+        manager.try_paged_key_physical_cursor("unrelated"),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
 
     let legacy = SegmentManager::new("keys");
     legacy.install_backing(Arc::new(PagedCollection::new(data)), 0, 11, 128 * 1024, 5);
-    assert_eq!(collect_ids(legacy.try_paged_key_physical_cursor("wanted").expect("legacy").expect("cold")), vec![2, 3, 5]);
+    assert_eq!(
+        collect_ids(
+            legacy
+                .try_paged_key_physical_cursor("wanted")
+                .expect("legacy")
+                .expect("cold")
+        ),
+        vec![2, 3, 5]
+    );
 }

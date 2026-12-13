@@ -224,11 +224,21 @@ impl TieredLayoutPaths {
             wal_file,
             logical_wal_file,
             temp_file,
-            snapshot_dir: toggles.dedicated_snapshot_dir.then(|| support_dir.join("snapshots")),
-            index_dir: toggles.dedicated_index_dir.then(|| support_dir.join("indexes")),
-            cache_dir: toggles.dedicated_cache_dir.then(|| support_dir.join("cache")),
-            blob_dir: toggles.dedicated_blob_dir.then(|| support_dir.join("blobs")),
-            metrics_dir: toggles.dedicated_metrics_dir.then(|| support_dir.join("metrics")),
+            snapshot_dir: toggles
+                .dedicated_snapshot_dir
+                .then(|| support_dir.join("snapshots")),
+            index_dir: toggles
+                .dedicated_index_dir
+                .then(|| support_dir.join("indexes")),
+            cache_dir: toggles
+                .dedicated_cache_dir
+                .then(|| support_dir.join("cache")),
+            blob_dir: toggles
+                .dedicated_blob_dir
+                .then(|| support_dir.join("blobs")),
+            metrics_dir: toggles
+                .dedicated_metrics_dir
+                .then(|| support_dir.join("metrics")),
             logs_dir,
             audit_log_destination,
             slow_log_destination,
@@ -238,7 +248,12 @@ impl TieredLayoutPaths {
 
     pub fn dirs_to_create(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        for p in [&self.data_file, &self.wal_file, &self.logical_wal_file, &self.temp_file] {
+        for p in [
+            &self.data_file,
+            &self.wal_file,
+            &self.logical_wal_file,
+            &self.temp_file,
+        ] {
             push_parent(&mut dirs, p);
         }
         for opt in [
@@ -279,7 +294,10 @@ impl TieredLayoutPaths {
             return Some(dir.join(format!("{collection}.tv")));
         }
         let stem = data_file_name(&self.data_file);
-        Some(sibling_path(&self.data_file, &format!("{stem}.{collection}.tv")))
+        Some(sibling_path(
+            &self.data_file,
+            &format!("{stem}.{collection}.tv"),
+        ))
     }
 }
 
@@ -327,7 +345,10 @@ pub fn audit_log_path_in(support_dir: &Path) -> PathBuf {
 }
 
 pub fn support_dir_for(data_path: &Path) -> PathBuf {
-    sibling_path(data_path, &format!("{}.{SUPPORT_DIR_SUFFIX}", data_file_name(data_path)))
+    sibling_path(
+        data_path,
+        &format!("{}.{SUPPORT_DIR_SUFFIX}", data_file_name(data_path)),
+    )
 }
 
 /// Live bearer grants are private control state, isolated from SQL and data snapshots.
@@ -340,18 +361,32 @@ pub fn unified_wal_path(data_path: &Path) -> PathBuf {
 }
 
 pub fn unified_wal_path_in(support_dir: &Path, data_path: &Path) -> PathBuf {
-    support_dir.join("wal").join(sidecar_file_name(data_path, UNIFIED_WAL_EXTENSION))
+    support_dir
+        .join("wal")
+        .join(sidecar_file_name(data_path, UNIFIED_WAL_EXTENSION))
 }
 
-pub fn store_commit_coord_temp_wal_path(temp_dir: &Path, name: &str, process_id: u32, nanos: u128) -> PathBuf {
-    temp_dir.join(store_commit_coord_temp_wal_file_name(name, process_id, nanos))
+pub fn store_commit_coord_temp_wal_path(
+    temp_dir: &Path,
+    name: &str,
+    process_id: u32,
+    nanos: u128,
+) -> PathBuf {
+    temp_dir.join(store_commit_coord_temp_wal_file_name(
+        name, process_id, nanos,
+    ))
 }
 
 pub fn store_commit_coord_temp_wal_file_name(name: &str, process_id: u32, nanos: u128) -> String {
     format!("rb_commit_coord_{name}_{process_id}_{nanos}.wal")
 }
 
-pub fn group_commit_temp_wal_path(temp_dir: &Path, name: &str, process_id: u32, nanos: u128) -> PathBuf {
+pub fn group_commit_temp_wal_path(
+    temp_dir: &Path,
+    name: &str,
+    process_id: u32,
+    nanos: u128,
+) -> PathBuf {
     temp_dir.join(group_commit_temp_wal_file_name(name, process_id, nanos))
 }
 
@@ -359,7 +394,12 @@ pub fn group_commit_temp_wal_file_name(name: &str, process_id: u32, nanos: u128)
     format!("rb_group_commit_{name}_{process_id}_{nanos}.wal")
 }
 
-pub fn wal_component_temp_path(temp_dir: &Path, component: &str, name: &str, process_id: u32) -> PathBuf {
+pub fn wal_component_temp_path(
+    temp_dir: &Path,
+    component: &str,
+    name: &str,
+    process_id: u32,
+) -> PathBuf {
     temp_dir.join(wal_component_temp_file_name(component, name, process_id))
 }
 
@@ -374,7 +414,9 @@ pub fn wal_component_unique_temp_path(
     process_id: u32,
     nanos: u128,
 ) -> PathBuf {
-    temp_dir.join(wal_component_unique_temp_file_name(component, name, process_id, nanos))
+    temp_dir.join(wal_component_unique_temp_file_name(
+        component, name, process_id, nanos,
+    ))
 }
 
 pub fn wal_component_unique_temp_file_name(
@@ -417,7 +459,10 @@ pub fn backup_temp_json_file_name(
 }
 
 pub fn logical_wal_path(data_path: &Path) -> PathBuf {
-    sibling_path(data_path, &format!("{}.{LOGICAL_WAL_SUFFIX}", data_file_name(data_path)))
+    sibling_path(
+        data_path,
+        &format!("{}.{LOGICAL_WAL_SUFFIX}", data_file_name(data_path)),
+    )
 }
 
 pub fn logical_wal_temp_path(logical_wal_path: &Path) -> PathBuf {
@@ -425,9 +470,10 @@ pub fn logical_wal_temp_path(logical_wal_path: &Path) -> PathBuf {
 }
 
 pub fn logical_wal_path_in(support_dir: &Path, data_path: &Path) -> PathBuf {
-    support_dir
-        .join("wal")
-        .join(format!("{}.{LOGICAL_WAL_SUFFIX}", data_file_name(data_path)))
+    support_dir.join("wal").join(format!(
+        "{}.{LOGICAL_WAL_SUFFIX}",
+        data_file_name(data_path)
+    ))
 }
 
 pub fn temp_path(data_path: &Path) -> PathBuf {
@@ -443,7 +489,9 @@ pub fn result_cache_l2_path(data_path: &Path) -> PathBuf {
 }
 
 pub fn temp_path_in(support_dir: &Path, data_path: &Path) -> PathBuf {
-    support_dir.join("tmp").join(sidecar_file_name(data_path, TEMP_EXTENSION))
+    support_dir
+        .join("tmp")
+        .join(sidecar_file_name(data_path, TEMP_EXTENSION))
 }
 
 pub fn primary_wal_segment_file_name(segment_index: u64) -> String {
@@ -451,7 +499,9 @@ pub fn primary_wal_segment_file_name(segment_index: u64) -> String {
 }
 
 pub fn relay_segment_relative_path(start_lsn: u64, end_lsn: u64) -> PathBuf {
-    PathBuf::from(format!("relay-{start_lsn:020}-{end_lsn:020}.{PRIMARY_WAL_EXTENSION}"))
+    PathBuf::from(format!(
+        "relay-{start_lsn:020}-{end_lsn:020}.{PRIMARY_WAL_EXTENSION}"
+    ))
 }
 
 pub fn pager_legacy_wal_path(data_path: &Path) -> PathBuf {
@@ -526,33 +576,49 @@ pub mod retired {
     }
 
     pub fn first_present_phase1_sidecar(data_path: &Path) -> Option<PathBuf> {
-        phase1_sidecar_paths(data_path).into_iter().find(|p| p.exists())
+        phase1_sidecar_paths(data_path)
+            .into_iter()
+            .find(|p| p.exists())
     }
 
     pub fn phase3_dwb_sidecar_paths(data_path: &Path) -> [PathBuf; 2] {
-        [pager_dwb_path_v0(data_path), pager_dwb_shadow_path_v0(data_path)]
+        [
+            pager_dwb_path_v0(data_path),
+            pager_dwb_shadow_path_v0(data_path),
+        ]
     }
 
     pub fn first_present_phase3_dwb_sidecar(data_path: &Path) -> Option<PathBuf> {
-        phase3_dwb_sidecar_paths(data_path).into_iter().find(|p| p.exists())
+        phase3_dwb_sidecar_paths(data_path)
+            .into_iter()
+            .find(|p| p.exists())
     }
 }
 
 pub fn shm_path(data_path: &Path) -> PathBuf {
-    sibling_path(data_path, &format!("{}-{SHM_FILE_SUFFIX}", data_file_name(data_path)))
+    sibling_path(
+        data_path,
+        &format!("{}-{SHM_FILE_SUFFIX}", data_file_name(data_path)),
+    )
 }
 
 pub fn physical_metadata_json_path(data_path: &Path) -> PathBuf {
     sibling_path(
         data_path,
-        &format!("{}.{PHYSICAL_METADATA_JSON_SUFFIX}", data_file_name(data_path)),
+        &format!(
+            "{}.{PHYSICAL_METADATA_JSON_SUFFIX}",
+            data_file_name(data_path)
+        ),
     )
 }
 
 pub fn physical_metadata_binary_path(data_path: &Path) -> PathBuf {
     sibling_path(
         data_path,
-        &format!("{}.{PHYSICAL_METADATA_BINARY_EXTENSION}", data_file_name(data_path)),
+        &format!(
+            "{}.{PHYSICAL_METADATA_BINARY_EXTENSION}",
+            data_file_name(data_path)
+        ),
     )
 }
 
@@ -567,13 +633,19 @@ pub fn physical_metadata_journal_path(data_path: &Path, sequence: u64) -> PathBu
 }
 
 pub fn physical_metadata_journal_prefix(data_path: &Path) -> String {
-    format!("{}.{PHYSICAL_METADATA_BINARY_EXTENSION}.seq-", data_file_name(data_path))
+    format!(
+        "{}.{PHYSICAL_METADATA_BINARY_EXTENSION}.seq-",
+        data_file_name(data_path)
+    )
 }
 
 pub fn physical_export_data_path(data_path: &Path, name: &str) -> PathBuf {
     let file_name = data_file_name(data_path);
     let stem = file_name.strip_suffix(".rdb").unwrap_or(&file_name);
-    sibling_path(data_path, &format!("{stem}.export.{}.rdb", sanitize_export_name(name)))
+    sibling_path(
+        data_path,
+        &format!("{stem}.export.{}.rdb", sanitize_export_name(name)),
+    )
 }
 
 pub fn local_cas_lock_path(dest: &Path) -> PathBuf {
@@ -652,7 +724,10 @@ pub fn legacy_logical_slots_path(data_path: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("reddb.rdb");
-    sibling_path(data_path, &format!("{file_name}.{LEGACY_LOGICAL_SLOTS_SUFFIX}"))
+    sibling_path(
+        data_path,
+        &format!("{file_name}.{LEGACY_LOGICAL_SLOTS_SUFFIX}"),
+    )
 }
 
 pub fn legacy_logical_slots_temp_path(path: &Path) -> PathBuf {
@@ -739,7 +814,11 @@ fn sanitize_export_name(name: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() { "export".to_string() } else { out }
+    if out.is_empty() {
+        "export".to_string()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -754,50 +833,136 @@ mod tests {
         for (actual, expected) in [
             (support_dir_for(path), "/var/lib/reddb/main.rdb.red"),
             (unified_wal_path(path), "/var/lib/reddb/main.rdb-uwal"),
-            (store_commit_coord_temp_wal_path(tmp, "burst", 7, 99), "/tmp/rb_commit_coord_burst_7_99.wal"),
-            (group_commit_temp_wal_path(tmp, "batch", 7, 99), "/tmp/rb_group_commit_batch_7_99.wal"),
-            (wal_component_temp_path(tmp, "writer", "create", 7), "/tmp/rb_wal_writer_create_7.wal"),
-            (wal_component_temp_path(tmp, "reader", "empty", 7), "/tmp/rb_wal_reader_empty_7.wal"),
-            (wal_component_unique_temp_path(tmp, "coord", "single", 7, 99), "/tmp/rb_wal_coord_single_7_99.wal"),
             (
-                backup_temp_json_path(tmp, "reddb-archived-change-records", 7, 99, 3, Some(10), Some(20)),
+                store_commit_coord_temp_wal_path(tmp, "burst", 7, 99),
+                "/tmp/rb_commit_coord_burst_7_99.wal",
+            ),
+            (
+                group_commit_temp_wal_path(tmp, "batch", 7, 99),
+                "/tmp/rb_group_commit_batch_7_99.wal",
+            ),
+            (
+                wal_component_temp_path(tmp, "writer", "create", 7),
+                "/tmp/rb_wal_writer_create_7.wal",
+            ),
+            (
+                wal_component_temp_path(tmp, "reader", "empty", 7),
+                "/tmp/rb_wal_reader_empty_7.wal",
+            ),
+            (
+                wal_component_unique_temp_path(tmp, "coord", "single", 7, 99),
+                "/tmp/rb_wal_coord_single_7_99.wal",
+            ),
+            (
+                backup_temp_json_path(
+                    tmp,
+                    "reddb-archived-change-records",
+                    7,
+                    99,
+                    3,
+                    Some(10),
+                    Some(20),
+                ),
                 "/tmp/reddb-archived-change-records-7-10-20-99-3.json",
             ),
             (
                 backup_temp_json_path(tmp, "reddb-json-object", 7, 99, 3, None, None),
                 "/tmp/reddb-json-object-7-99-3.json",
             ),
-            (logical_wal_path(path), "/var/lib/reddb/main.rdb.logical.wal"),
-            (logical_wal_temp_path(&logical_wal_path(path)), "/var/lib/reddb/main.rdb.logical.logical.wal.tmp"),
+            (
+                logical_wal_path(path),
+                "/var/lib/reddb/main.rdb.logical.wal",
+            ),
+            (
+                logical_wal_temp_path(&logical_wal_path(path)),
+                "/var/lib/reddb/main.rdb.logical.logical.wal.tmp",
+            ),
             (temp_path(path), "/var/lib/reddb/main.rdb-tmp"),
-            (atomic_temp_path(&pager_dwb_path(path)), "/var/lib/reddb/main.tmp"),
-            (result_cache_l2_path(path), "/var/lib/reddb/main.result-cache.l2"),
+            (
+                atomic_temp_path(&pager_dwb_path(path)),
+                "/var/lib/reddb/main.tmp",
+            ),
+            (
+                result_cache_l2_path(path),
+                "/var/lib/reddb/main.result-cache.l2",
+            ),
             (engine_wal_path(path), "/var/lib/reddb/main.rdb-wal"),
             (pager_legacy_wal_path(path), "/var/lib/reddb/main.wal"),
             (pager_dwb_shadow_path(path), "/var/lib/reddb/main.rdb-dwb"),
             (shm_path(path), "/var/lib/reddb/main.rdb-shm"),
-            (physical_metadata_json_path(path), "/var/lib/reddb/main.rdb.meta.json"),
-            (physical_metadata_binary_path(path), "/var/lib/reddb/main.rdb.meta.rdbx"),
-            (physical_metadata_journal_path(path, 7), "/var/lib/reddb/main.rdb.meta.rdbx.seq-00000000000000000007"),
-            (physical_export_data_path(path, "nightly backup"), "/var/lib/reddb/main.export.nightly_backup.rdb"),
-            (local_cas_lock_path(path), "/var/lib/reddb/.main.rdb.cas.lock"),
-            (embedded_writer_lock_path(path), "/var/lib/reddb/.main.rdb.writer.lock"),
-            (local_upload_temp_path(path, 123, 7), "/var/lib/reddb/.main.rdb.tmp-123-7"),
-            (rebootstrap_staging_root(path), "/var/lib/reddb/main.rebootstrap.redbase"),
-            (rebootstrap_pending_path(path), "/var/lib/reddb/main.rebootstrap.pending.rdb"),
-            (rebootstrap_ready_marker_path(path), "/var/lib/reddb/main.rebootstrap.ready"),
-            (rebootstrap_intent_log_path(path), "/var/lib/reddb/main.rebootstrap.intent.jsonl"),
-            (rebootstrap_previous_path(path), "/var/lib/reddb/main.rebootstrap.previous.rdb"),
-            (primary_replica_root(path), "/var/lib/reddb/main.primary-replica"),
-            (legacy_logical_slots_path(path), "/var/lib/reddb/main.rdb.logical.slots.json"),
+            (
+                physical_metadata_json_path(path),
+                "/var/lib/reddb/main.rdb.meta.json",
+            ),
+            (
+                physical_metadata_binary_path(path),
+                "/var/lib/reddb/main.rdb.meta.rdbx",
+            ),
+            (
+                physical_metadata_journal_path(path, 7),
+                "/var/lib/reddb/main.rdb.meta.rdbx.seq-00000000000000000007",
+            ),
+            (
+                physical_export_data_path(path, "nightly backup"),
+                "/var/lib/reddb/main.export.nightly_backup.rdb",
+            ),
+            (
+                local_cas_lock_path(path),
+                "/var/lib/reddb/.main.rdb.cas.lock",
+            ),
+            (
+                embedded_writer_lock_path(path),
+                "/var/lib/reddb/.main.rdb.writer.lock",
+            ),
+            (
+                local_upload_temp_path(path, 123, 7),
+                "/var/lib/reddb/.main.rdb.tmp-123-7",
+            ),
+            (
+                rebootstrap_staging_root(path),
+                "/var/lib/reddb/main.rebootstrap.redbase",
+            ),
+            (
+                rebootstrap_pending_path(path),
+                "/var/lib/reddb/main.rebootstrap.pending.rdb",
+            ),
+            (
+                rebootstrap_ready_marker_path(path),
+                "/var/lib/reddb/main.rebootstrap.ready",
+            ),
+            (
+                rebootstrap_intent_log_path(path),
+                "/var/lib/reddb/main.rebootstrap.intent.jsonl",
+            ),
+            (
+                rebootstrap_previous_path(path),
+                "/var/lib/reddb/main.rebootstrap.previous.rdb",
+            ),
+            (
+                primary_replica_root(path),
+                "/var/lib/reddb/main.primary-replica",
+            ),
+            (
+                legacy_logical_slots_path(path),
+                "/var/lib/reddb/main.rdb.logical.slots.json",
+            ),
             (
                 legacy_logical_slots_temp_path(&legacy_logical_slots_path(path)),
                 "/var/lib/reddb/main.rdb.logical.slots.logical.slots.tmp",
             ),
             (audit.clone(), "/var/lib/reddb/.audit.log"),
-            (audit_log_rotated_plain_path(&audit, 42), "/var/lib/reddb/.audit.log.42"),
-            (audit_log_rotated_compressed_path(&audit, 42), "/var/lib/reddb/.audit.log.42.zst"),
-            (legacy_slow_query_log_path(Path::new("/var/log/reddb")), "/var/log/reddb/red-slow.log"),
+            (
+                audit_log_rotated_plain_path(&audit, 42),
+                "/var/lib/reddb/.audit.log.42",
+            ),
+            (
+                audit_log_rotated_compressed_path(&audit, 42),
+                "/var/lib/reddb/.audit.log.42.zst",
+            ),
+            (
+                legacy_slow_query_log_path(Path::new("/var/log/reddb")),
+                "/var/log/reddb/red-slow.log",
+            ),
             (serverless_root(path), "/var/lib/reddb/main.serverless"),
             (
                 serverless_cache_root(&serverless_root(path), &serverless_namespace(path)),
@@ -806,10 +971,22 @@ mod tests {
         ] {
             assert_eq!(actual, PathBuf::from(expected));
         }
-        assert_eq!(physical_metadata_journal_prefix(path), "main.rdb.meta.rdbx.seq-");
-        assert_eq!(parse_audit_log_rotated_timestamp(&audit, ".audit.log.42"), Some(42));
-        assert_eq!(parse_audit_log_rotated_timestamp(&audit, ".audit.log.42.zst"), Some(42));
-        assert_eq!(parse_audit_log_rotated_timestamp(&audit, "other.42.zst"), None);
+        assert_eq!(
+            physical_metadata_journal_prefix(path),
+            "main.rdb.meta.rdbx.seq-"
+        );
+        assert_eq!(
+            parse_audit_log_rotated_timestamp(&audit, ".audit.log.42"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_audit_log_rotated_timestamp(&audit, ".audit.log.42.zst"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_audit_log_rotated_timestamp(&audit, "other.42.zst"),
+            None
+        );
         assert_eq!(serverless_namespace(path), "main");
     }
 
@@ -817,14 +994,26 @@ mod tests {
     fn derives_dedicated_support_sidecars() {
         let path = Path::new("/var/lib/reddb/main.rdb");
         let support = support_dir_for(path);
-        assert_eq!(unified_wal_path_in(&support, path), PathBuf::from("/var/lib/reddb/main.rdb.red/wal/main.rdb-uwal"));
-        assert_eq!(logical_wal_path_in(&support, path), PathBuf::from("/var/lib/reddb/main.rdb.red/wal/main.rdb.logical.wal"));
-        assert_eq!(temp_path_in(&support, path), PathBuf::from("/var/lib/reddb/main.rdb.red/tmp/main.rdb-tmp"));
+        assert_eq!(
+            unified_wal_path_in(&support, path),
+            PathBuf::from("/var/lib/reddb/main.rdb.red/wal/main.rdb-uwal")
+        );
+        assert_eq!(
+            logical_wal_path_in(&support, path),
+            PathBuf::from("/var/lib/reddb/main.rdb.red/wal/main.rdb.logical.wal")
+        );
+        assert_eq!(
+            temp_path_in(&support, path),
+            PathBuf::from("/var/lib/reddb/main.rdb.red/tmp/main.rdb-tmp")
+        );
     }
 
     #[test]
     fn derives_primary_replica_segment_names() {
-        assert_eq!(primary_wal_segment_file_name(2), "00000000000000000002.redwal");
+        assert_eq!(
+            primary_wal_segment_file_name(2),
+            "00000000000000000002.redwal"
+        );
         assert_eq!(
             relay_segment_relative_path(10, 20),
             PathBuf::from("relay-00000000000000000010-00000000000000000020.redwal")
@@ -834,7 +1023,10 @@ mod tests {
     #[test]
     fn the_live_pager_sidecar_set_is_empty_after_phase3() {
         let expected: [PathBuf; 0] = [];
-        assert_eq!(pager_shadow_sidecar_paths(Path::new("/var/lib/reddb/main.rdb")), expected);
+        assert_eq!(
+            pager_shadow_sidecar_paths(Path::new("/var/lib/reddb/main.rdb")),
+            expected
+        );
     }
 
     #[test]
@@ -857,7 +1049,13 @@ mod tests {
             ]
         );
         let l2 = Path::new("/var/lib/reddb/main.result-cache.l2");
-        assert_eq!(retired::pager_header_path_v0(l2), PathBuf::from("/var/lib/reddb/main.result-cache.rdb-hdr"));
-        assert_eq!(retired::pager_header_shadow_path_v0(l2), PathBuf::from("/var/lib/reddb/main.result-cache.l2-hdr"));
+        assert_eq!(
+            retired::pager_header_path_v0(l2),
+            PathBuf::from("/var/lib/reddb/main.result-cache.rdb-hdr")
+        );
+        assert_eq!(
+            retired::pager_header_shadow_path_v0(l2),
+            PathBuf::from("/var/lib/reddb/main.result-cache.l2-hdr")
+        );
     }
 }

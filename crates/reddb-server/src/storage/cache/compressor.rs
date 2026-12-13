@@ -22,7 +22,6 @@
 //! Wiring into [`BlobCache`] L2 `put`/`get` is performed in a follow-up slice;
 //! this module is additive and has no callers in this commit.
 
-
 /// Default `zstd` compression level — favours encode speed over ratio. The L2
 /// tier is meant to amplify capacity, not to be the smallest possible store.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 1;

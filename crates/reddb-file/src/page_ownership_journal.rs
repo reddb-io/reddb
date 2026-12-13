@@ -257,9 +257,18 @@ mod tests {
     fn records_round_trip_and_reject_every_truncated_prefix() {
         for record in [
             R::Begin { epoch: 7 },
-            R::Reserve { epoch: 7, page_id: 67 },
-            R::Retire { epoch: 7, page_id: u32::MAX },
-            R::DetachFree { epoch: 7, page_id: 68 },
+            R::Reserve {
+                epoch: 7,
+                page_id: 67,
+            },
+            R::Retire {
+                epoch: 7,
+                page_id: u32::MAX,
+            },
+            R::DetachFree {
+                epoch: 7,
+                page_id: 68,
+            },
             R::Finish { epoch: 7 },
         ] {
             let bytes = encode(record).expect("encode");
@@ -279,9 +288,18 @@ mod tests {
     fn invalid_epochs_and_reserved_page_zero_are_rejected() {
         for bad in [
             R::Begin { epoch: 0 },
-            R::Reserve { epoch: 1, page_id: 0 },
-            R::Retire { epoch: 1, page_id: 0 },
-            R::DetachFree { epoch: 1, page_id: 0 },
+            R::Reserve {
+                epoch: 1,
+                page_id: 0,
+            },
+            R::Retire {
+                epoch: 1,
+                page_id: 0,
+            },
+            R::DetachFree {
+                epoch: 1,
+                page_id: 0,
+            },
         ] {
             assert!(encode(bad).is_err());
         }
@@ -289,20 +307,41 @@ mod tests {
 
     #[test]
     fn journal_recovers_unfinished_epoch_and_rejects_invalid_sequence() {
-        let bytes = |recs: &[R]| recs.iter().flat_map(|r| encode(*r).expect("encode")).collect::<Vec<_>>();
+        let bytes = |recs: &[R]| {
+            recs.iter()
+                .flat_map(|r| encode(*r).expect("encode"))
+                .collect::<Vec<_>>()
+        };
         let (begin, reserve, retire, finish, detach) = (
             R::Begin { epoch: 7 },
-            R::Reserve { epoch: 7, page_id: 67 },
-            R::Retire { epoch: 7, page_id: 68 },
+            R::Reserve {
+                epoch: 7,
+                page_id: 67,
+            },
+            R::Retire {
+                epoch: 7,
+                page_id: 68,
+            },
             R::Finish { epoch: 7 },
-            R::DetachFree { epoch: 7, page_id: 69 },
+            R::DetachFree {
+                epoch: 7,
+                page_id: 69,
+            },
         );
-        let pending = pending_epoch(&bytes(&[begin, reserve, reserve, retire, detach])).expect("pending").expect("active");
+        let pending = pending_epoch(&bytes(&[begin, reserve, reserve, retire, detach]))
+            .expect("pending")
+            .expect("active");
         assert_eq!(pending.epoch, 7);
         assert_eq!(pending.reserved_pages.into_iter().collect::<Vec<_>>(), [67]);
         assert_eq!(pending.retired_pages.into_iter().collect::<Vec<_>>(), [68]);
-        assert_eq!(pending.detached_free_pages.into_iter().collect::<Vec<_>>(), [69]);
-        assert_eq!(pending_epoch(&bytes(&[begin, reserve, finish])).expect("finished"), None);
+        assert_eq!(
+            pending.detached_free_pages.into_iter().collect::<Vec<_>>(),
+            [69]
+        );
+        assert_eq!(
+            pending_epoch(&bytes(&[begin, reserve, finish])).expect("finished"),
+            None
+        );
         for bad in [
             vec![reserve],
             vec![begin, begin],
@@ -327,14 +366,26 @@ mod tests {
         let before = recovery_plan(&pending, 6, 67, 100).expect("unpublished plan");
         assert_eq!(before.release, [70, 71, 72]);
         assert!(before.preserve.is_empty());
-        assert!(recovery_plan(&pending, 7, 67, 100).is_err(), "published page is outside the file");
+        assert!(
+            recovery_plan(&pending, 7, 67, 100).is_err(),
+            "published page is outside the file"
+        );
 
         let mut published = pending.clone();
         published.reserved_pages.remove(&120);
         let after = recovery_plan(&published, 7, 67, 100).expect("published plan");
-        assert_eq!((after.preserve, after.release), (vec![70, 71], vec![72, 80]));
+        assert_eq!(
+            (after.preserve, after.release),
+            (vec![70, 71], vec![72, 80])
+        );
         published.retired_pages.insert(70);
-        assert!(recovery_plan(&published, 7, 67, 100).is_err(), "ambiguous live page must not be freed");
-        assert!(recovery_plan(&pending, 8, 67, 100).is_err(), "catalog must not outrun the journal");
+        assert!(
+            recovery_plan(&published, 7, 67, 100).is_err(),
+            "ambiguous live page must not be freed"
+        );
+        assert!(
+            recovery_plan(&pending, 8, 67, 100).is_err(),
+            "catalog must not outrun the journal"
+        );
     }
 }

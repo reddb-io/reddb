@@ -1,5 +1,5 @@
-use crate::support::{as_user, text};
 use crate::support;
+use crate::support::{as_user, text};
 
 use std::sync::Arc;
 

@@ -1,5 +1,7 @@
-use crate::support::{exec, in_memory_runtime as runtime, post_query_json as post_query, text_ref as text};
 use crate::support;
+use crate::support::{
+    exec, in_memory_runtime as runtime, post_query_json as post_query, text_ref as text,
+};
 
 use std::net::TcpListener;
 

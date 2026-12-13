@@ -1,10 +1,10 @@
 use crate::support::{exec_ok as exec, prometheus::query_range};
 
-use reddb::RedDBRuntime;
-use serde_json::Value as JsonValue;
 use crate::support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
+use reddb::RedDBRuntime;
+use serde_json::Value as JsonValue;
 
 fn ingest_counter_reset_fixture(rt: &RedDBRuntime) {
     exec(rt, "CREATE METRICS sre RETENTION 30 d");

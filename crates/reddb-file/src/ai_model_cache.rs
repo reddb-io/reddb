@@ -101,12 +101,19 @@ pub fn promote_ai_model_cache_staging(
     Ok(())
 }
 
-pub fn drop_ai_model_cache_dir(cache_root: &Path, model_dir: &Path, unique: &str) -> io::Result<bool> {
+pub fn drop_ai_model_cache_dir(
+    cache_root: &Path,
+    model_dir: &Path,
+    unique: &str,
+) -> io::Result<bool> {
     if !model_dir.exists() {
         return Ok(false);
     }
     fs::create_dir_all(ai_model_cache_purge_root(cache_root))?;
-    let model_name = model_dir.file_name().and_then(|s| s.to_str()).unwrap_or("model");
+    let model_name = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
     let purge_dir = ai_model_cache_purge_dir(cache_root, model_name, unique);
     fs::rename(model_dir, &purge_dir)?;
     let _ = fs::remove_dir_all(&purge_dir);
@@ -130,20 +137,25 @@ pub fn encode_ai_model_cache_manifest_json(manifest: &AiModelCacheManifest) -> i
         "total_size_bytes": manifest.total_size_bytes,
         "files": files,
     });
-    serde_json::to_vec(&doc).map_err(|err| invalid(format!("encode AI model cache manifest: {err}")))
+    serde_json::to_vec(&doc)
+        .map_err(|err| invalid(format!("encode AI model cache manifest: {err}")))
 }
 
 pub fn decode_ai_model_cache_manifest_json(bytes: &[u8]) -> io::Result<AiModelCacheManifest> {
     let value: JsonValue = serde_json::from_slice(bytes)
         .map_err(|err| invalid(format!("AI model cache manifest is not valid JSON: {err}")))?;
-    let object = value.as_object().ok_or_else(|| invalid("manifest is not an object"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("manifest is not an object"))?;
     let files_raw = object
         .get("files")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| invalid("manifest field 'files' must be an array"))?;
     let mut files = Vec::with_capacity(files_raw.len());
     for (idx, raw) in files_raw.iter().enumerate() {
-        let entry = raw.as_object().ok_or_else(|| invalid(format!("manifest files[{idx}] is not an object")))?;
+        let entry = raw
+            .as_object()
+            .ok_or_else(|| invalid(format!("manifest files[{idx}] is not an object")))?;
         files.push(AiModelCacheManifestFile {
             path: req_str(entry, "path", Some(idx))?,
             sha256_hex: req_str(entry, "sha256", Some(idx))?,
@@ -163,18 +175,33 @@ pub fn decode_ai_model_cache_manifest_json(bytes: &[u8]) -> io::Result<AiModelCa
     })
 }
 
-fn req_str(object: &serde_json::Map<String, JsonValue>, key: &str, idx: Option<usize>) -> io::Result<String> {
-    object.get(key).and_then(JsonValue::as_str).map(str::to_string).ok_or_else(|| match idx {
-        Some(i) => invalid(format!("manifest files[{i}].{key} missing")),
-        None => invalid(format!("manifest field '{key}' missing or not a string")),
-    })
+fn req_str(
+    object: &serde_json::Map<String, JsonValue>,
+    key: &str,
+    idx: Option<usize>,
+) -> io::Result<String> {
+    object
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| match idx {
+            Some(i) => invalid(format!("manifest files[{i}].{key} missing")),
+            None => invalid(format!("manifest field '{key}' missing or not a string")),
+        })
 }
 
-fn req_u64(object: &serde_json::Map<String, JsonValue>, key: &str, idx: Option<usize>) -> io::Result<u64> {
-    object.get(key).and_then(JsonValue::as_u64).ok_or_else(|| match idx {
-        Some(i) => invalid(format!("manifest files[{i}].{key} missing")),
-        None => invalid(format!("manifest field '{key}' missing or not a number")),
-    })
+fn req_u64(
+    object: &serde_json::Map<String, JsonValue>,
+    key: &str,
+    idx: Option<usize>,
+) -> io::Result<u64> {
+    object
+        .get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| match idx {
+            Some(i) => invalid(format!("manifest files[{i}].{key} missing")),
+            None => invalid(format!("manifest field '{key}' missing or not a number")),
+        })
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -203,16 +230,30 @@ mod tests {
             }],
         };
         let bytes = encode_ai_model_cache_manifest_json(&manifest).expect("encode");
-        assert_eq!(decode_ai_model_cache_manifest_json(&bytes).expect("decode"), manifest);
-        assert!(String::from_utf8(bytes).unwrap().contains("\"sha256\":\"00ff\""));
+        assert_eq!(
+            decode_ai_model_cache_manifest_json(&bytes).expect("decode"),
+            manifest
+        );
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .contains("\"sha256\":\"00ff\""));
     }
 
     #[test]
     fn ai_model_cache_paths_are_canonical() {
         let root = Path::new("/tmp/reddb");
         assert_eq!(ai_model_cache_root(root), root.join("ai_models_cache"));
-        assert_eq!(ai_model_cache_staging_dir(root, "m", "u"), root.join(".staging").join("m-u"));
-        assert_eq!(ai_model_cache_purge_dir(root, "m", "u"), root.join(".purge").join("m-u"));
-        assert_eq!(ai_model_cache_manifest_temp_path(root), root.join("manifest.json.tmp"));
+        assert_eq!(
+            ai_model_cache_staging_dir(root, "m", "u"),
+            root.join(".staging").join("m-u")
+        );
+        assert_eq!(
+            ai_model_cache_purge_dir(root, "m", "u"),
+            root.join(".purge").join("m-u")
+        );
+        assert_eq!(
+            ai_model_cache_manifest_temp_path(root),
+            root.join("manifest.json.tmp")
+        );
     }
 }

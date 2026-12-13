@@ -72,7 +72,8 @@ impl RedDBRuntime {
 
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .tree_definition(&query.collection, &query.name)
             .is_some()
         {
@@ -114,11 +115,13 @@ impl RedDBRuntime {
             updated_at_unix_ms: now,
         };
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_tree_definition(definition)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.note_table_write(&query.collection);
@@ -159,7 +162,8 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let Some(definition) = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .tree_definition(&query.collection, &query.name)
         else {
             if query.if_exists {
@@ -190,11 +194,13 @@ impl RedDBRuntime {
         }
 
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .remove_tree_definition(&query.collection, &query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.note_table_write(&query.collection);
@@ -798,7 +804,8 @@ impl RedDBRuntime {
         tree_name: &str,
     ) -> RedDBResult<crate::physical::PhysicalTreeDefinition> {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .tree_definition(collection, tree_name)
             .ok_or_else(|| {
                 RedDBError::NotFound(format!("tree '{}.{}' not found", collection, tree_name))
@@ -812,11 +819,13 @@ impl RedDBRuntime {
         let mut updated = definition.clone();
         updated.updated_at_unix_ms = current_tree_unix_ms();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_tree_definition(updated)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())

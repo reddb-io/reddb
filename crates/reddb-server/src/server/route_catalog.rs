@@ -776,9 +776,7 @@ pub(crate) struct RouteMatch<'a> {
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum RouteCatalogError {
     #[error("command {id} has no authorization decision")]
-    UndeclaredCommandAuth {
-        id: &'static str,
-    },
+    UndeclaredCommandAuth { id: &'static str },
     #[error("route {route_id} has invalid pattern {pattern}: {reason}")]
     InvalidPattern {
         route_id: &'static str,
@@ -786,9 +784,7 @@ pub(crate) enum RouteCatalogError {
         reason: String,
     },
     #[error("duplicate route id {id}")]
-    DuplicateRouteId {
-        id: &'static str,
-    },
+    DuplicateRouteId { id: &'static str },
     #[error("duplicate route {method} {pattern}: {first_id} conflicts with {second_id}")]
     DuplicateRoute {
         method: RouteMethod,

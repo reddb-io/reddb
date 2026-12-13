@@ -831,12 +831,11 @@ impl<'a> KvAtomicOps<'a> {
         else {
             return Ok(None);
         };
-        let Some(metadata) =
-            self.runtime
-                .inner
-                .db.snapshot()
-                .store()
-                .try_get_metadata(collection, entity.id, usize::MAX)?
+        let Some(metadata) = self.runtime.inner.db.snapshot().store().try_get_metadata(
+            collection,
+            entity.id,
+            usize::MAX,
+        )?
         else {
             return Ok(None);
         };
@@ -862,7 +861,8 @@ impl<'a> KvAtomicOps<'a> {
             None => self
                 .runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .try_get_metadata(collection, id, usize::MAX)?
                 .as_ref()
@@ -960,7 +960,14 @@ impl<'a> KvAtomicOps<'a> {
         // INCR silently made an expiring key permanent and cleared its tags.
         // Carry both forward unless the caller asked to change them.
         let resident_id = existing.as_ref().map(|(_, id)| *id).filter(|_| {
-            !self.runtime.inner.db.snapshot().options().mode.is_persistent()
+            !self
+                .runtime
+                .inner
+                .db
+                .snapshot()
+                .options()
+                .mode
+                .is_persistent()
                 && !versioned
                 && !history_store
                     .get_collection(collection)
@@ -1352,7 +1359,8 @@ impl<'a> KvAtomicOps<'a> {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(kv_collection_contract(collection))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
@@ -1918,7 +1926,14 @@ impl RedDBRuntime {
         self.provision_default_vault_key()?;
         let lock = self.inner.rmw_locks.lock_for("red.vault", "initialize");
         let _guard = lock.lock();
-        if self.inner.db.snapshot().store().get_collection("red.vault").is_none() {
+        if self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection("red.vault")
+            .is_none()
+        {
             self.ensure_vault_collection_contract("red.vault")?;
         }
         Ok(())
@@ -2070,7 +2085,8 @@ impl RedDBRuntime {
         for collection in self.inner.db.snapshot().store().list_collections() {
             let model = self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .collection_contract(&collection)
                 .map(|contract| contract.declared_model);
             if model != Some(CollectionModel::Vault) {
@@ -2484,7 +2500,9 @@ impl RedDBRuntime {
             .map(|principal| crate::auth::UserId::from_parts(tenant.as_deref(), principal));
         let request_id = Self::vault_request_id();
         let ctx = ControlEventCtx {
-            actor: actor_user.as_ref().map_or(ActorRef::Anonymous, ActorRef::User),
+            actor: actor_user
+                .as_ref()
+                .map_or(ActorRef::Anonymous, ActorRef::User),
             scope: tenant.as_ref().map(|scope| Cow::Borrowed(scope.as_str())),
             request_id: Some(Cow::Borrowed(request_id.as_str())),
             trace_id: None,
@@ -2502,11 +2520,23 @@ impl RedDBRuntime {
         ]);
         if let Some(entry) = entry {
             fields.extend([
-                ("entity_id".into(), Sensitivity::raw(entry.id.raw().to_string())),
-                ("sequence_id".into(), Sensitivity::raw(entry.sequence_id.to_string())),
-                ("version".into(), Sensitivity::raw(entry.version.to_string())),
+                (
+                    "entity_id".into(),
+                    Sensitivity::raw(entry.id.raw().to_string()),
+                ),
+                (
+                    "sequence_id".into(),
+                    Sensitivity::raw(entry.sequence_id.to_string()),
+                ),
+                (
+                    "version".into(),
+                    Sensitivity::raw(entry.version.to_string()),
+                ),
                 ("op".into(), Sensitivity::raw(entry.op.clone())),
-                ("tombstone".into(), Sensitivity::raw(entry.tombstone.to_string())),
+                (
+                    "tombstone".into(),
+                    Sensitivity::raw(entry.tombstone.to_string()),
+                ),
                 (
                     "tags".into(),
                     Sensitivity::raw(format!("{:?}", vault_tags_value(&entry.metadata))),
@@ -2563,7 +2593,12 @@ impl RedDBRuntime {
             )
         };
         if let Err(reason) = self.check_vault_capability(action, collection, key) {
-            record(AuditOutcome::Denied, CtrlOutcome::Denied, &reason, entry.as_ref())?;
+            record(
+                AuditOutcome::Denied,
+                CtrlOutcome::Denied,
+                &reason,
+                entry.as_ref(),
+            )?;
             return Err(RedDBError::Query(reason));
         }
         let Some(entry) = entry else {
@@ -2573,19 +2608,34 @@ impl RedDBRuntime {
             )));
         };
         if entry.tombstone {
-            record(AuditOutcome::Denied, CtrlOutcome::Denied, "deleted", Some(&entry))?;
+            record(
+                AuditOutcome::Denied,
+                CtrlOutcome::Denied,
+                "deleted",
+                Some(&entry),
+            )?;
             return Err(RedDBError::NotFound(format!(
                 "vault secret '{collection}.{key}' is deleted"
             )));
         }
         match self.unseal_vault_value(collection, &entry.value) {
             Ok(value) => {
-                record(AuditOutcome::Success, CtrlOutcome::Allowed, "ok", Some(&entry))?;
+                record(
+                    AuditOutcome::Success,
+                    CtrlOutcome::Allowed,
+                    "ok",
+                    Some(&entry),
+                )?;
                 Ok(value)
             }
             Err(err) => {
                 let reason = err.to_string();
-                record(AuditOutcome::Error, CtrlOutcome::Error, &reason, Some(&entry))?;
+                record(
+                    AuditOutcome::Error,
+                    CtrlOutcome::Error,
+                    &reason,
+                    Some(&entry),
+                )?;
                 Err(err)
             }
         }
@@ -2789,7 +2839,14 @@ impl RedDBRuntime {
                     {
                         push_vault_metadata_record(&mut result, collection, &entry.key, &entry);
                     }
-                    Ok(kv_query_result(raw_query, "vault_list", "vault", "select", 0, result))
+                    Ok(kv_query_result(
+                        raw_query,
+                        "vault_list",
+                        "vault",
+                        "select",
+                        0,
+                        result,
+                    ))
                 } else {
                     let entries_max = match limit {
                         Some(0) => 0,
@@ -2830,11 +2887,19 @@ impl RedDBRuntime {
                                 ("created_at", Value::UnsignedInteger(entity.created_at)),
                                 ("updated_at", Value::UnsignedInteger(entity.updated_at)),
                                 ("key", Value::text(key.clone())),
-                                ("value", kv_value_from_entity(&entity).unwrap_or(Value::Null)),
-                                ("tags", kv_tags_value(&ops.try_tags_for_key(collection, &key)?)),
+                                (
+                                    "value",
+                                    kv_value_from_entity(&entity).unwrap_or(Value::Null),
+                                ),
+                                (
+                                    "tags",
+                                    kv_tags_value(&ops.try_tags_for_key(collection, &key)?),
+                                ),
                             ]));
                         }
-                        Ok(kv_query_result(raw_query, "kv_list", "kv", "select", 0, result))
+                        Ok(kv_query_result(
+                            raw_query, "kv_list", "kv", "select", 0, result,
+                        ))
                     }
                 }
             }
@@ -2953,7 +3018,12 @@ impl RedDBRuntime {
                         entry.as_ref(),
                     )?;
                     return Ok(kv_query_result(
-                        raw_query, "vault_get", "vault", "select", 0, result,
+                        raw_query,
+                        "vault_get",
+                        "vault",
+                        "select",
+                        0,
+                        result,
                     ));
                 }
 
@@ -2987,7 +3057,9 @@ impl RedDBRuntime {
                     ("value", entry.and_then(|e| e.value).unwrap_or(Value::Null)),
                     ("tags", kv_tags_value(&tags)),
                 ]);
-                Ok(kv_query_result(raw_query, "kv_get", "kv", "select", 0, result))
+                Ok(kv_query_result(
+                    raw_query, "kv_get", "kv", "select", 0, result,
+                ))
             }
             KvCommand::Watch {
                 model,
@@ -3190,7 +3262,9 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.visible_vault_events(self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count))
+        self.visible_vault_events(
+            self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count),
+        )
     }
 
     fn visible_vault_events(
@@ -3752,17 +3826,33 @@ mod tests {
     }
 
     fn kv_incr(rt: &RedDBRuntime, key: &str, by: i64) -> i64 {
-        ops(rt).incr(CollectionModel::Kv, "kv_default", key, by, None).unwrap()
+        ops(rt)
+            .incr(CollectionModel::Kv, "kv_default", key, by, None)
+            .unwrap()
     }
 
-    fn kv_cas(rt: &RedDBRuntime, key: &str, expected: Option<&Value>, new_val: Value) -> (bool, Option<Value>) {
+    fn kv_cas(
+        rt: &RedDBRuntime,
+        key: &str,
+        expected: Option<&Value>,
+        new_val: Value,
+    ) -> (bool, Option<Value>) {
         ops(rt)
-            .cas(CollectionModel::Kv, "kv_default", key, expected, new_val, None)
+            .cas(
+                CollectionModel::Kv,
+                "kv_default",
+                key,
+                expected,
+                new_val,
+                None,
+            )
             .unwrap()
     }
 
     fn sql_col(rt: &RedDBRuntime, sql: &str, col: &str) -> Option<Value> {
-        rt.execute_query(sql).unwrap().result.records[0].get(col).cloned()
+        rt.execute_query(sql).unwrap().result.records[0]
+            .get(col)
+            .cloned()
     }
 
     fn run_concurrent<F>(rt: &Arc<RedDBRuntime>, threads: usize, f: F)
@@ -3824,9 +3914,18 @@ mod tests {
     fn limited_kv_lists_match_full_version_selection_across_segments() {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         let runtime = rt();
-        runtime.execute_query("CREATE KV bounded_keys").expect("collection");
-        let manager = runtime.db().store().get_collection("bounded_keys").expect("manager");
-        for (index, key) in ["z", "app.z", "a", "m", "a", "c", "app.a", "b"].iter().enumerate() {
+        runtime
+            .execute_query("CREATE KV bounded_keys")
+            .expect("collection");
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection("bounded_keys")
+            .expect("manager");
+        for (index, key) in ["z", "app.z", "a", "m", "a", "c", "app.a", "b"]
+            .iter()
+            .enumerate()
+        {
             let mut entity = UnifiedEntity::table_row(
                 EntityId::new(1_000_000 + index as u64),
                 "bounded_keys",
@@ -3843,23 +3942,43 @@ mod tests {
             }
         }
         let summarize = |entries: Vec<(String, UnifiedEntity)>| {
-            entries.into_iter().map(|(k, e)| (k, e.id)).collect::<Vec<_>>()
+            entries
+                .into_iter()
+                .map(|(k, e)| (k, e.id))
+                .collect::<Vec<_>>()
         };
         for versioned in [false, true] {
-            runtime.vcs_set_versioned("bounded_keys", versioned).expect("versioning");
+            runtime
+                .vcs_set_versioned("bounded_keys", versioned)
+                .expect("versioning");
             let kv = ops(&runtime);
             for prefix in [None, Some("app."), Some("missing")] {
-                let expected = summarize(kv.latest_kv_entries("bounded_keys", prefix, usize::MAX).expect("full"));
+                let expected = summarize(
+                    kv.latest_kv_entries("bounded_keys", prefix, usize::MAX)
+                        .expect("full"),
+                );
                 for count in [0, 1, 3, 100] {
-                    let actual = summarize(kv.latest_kv_entries("bounded_keys", prefix, count).expect("bounded"));
-                    assert_eq!(actual, expected.iter().take(count).cloned().collect::<Vec<_>>());
+                    let actual = summarize(
+                        kv.latest_kv_entries("bounded_keys", prefix, count)
+                            .expect("bounded"),
+                    );
+                    assert_eq!(
+                        actual,
+                        expected.iter().take(count).cloned().collect::<Vec<_>>()
+                    );
                 }
             }
         }
-        let full = runtime.execute_query("KV LIST bounded_keys").expect("SQL full");
-        let page = runtime.execute_query("KV LIST bounded_keys LIMIT 2 OFFSET 1").expect("SQL page");
+        let full = runtime
+            .execute_query("KV LIST bounded_keys")
+            .expect("SQL full");
+        let page = runtime
+            .execute_query("KV LIST bounded_keys LIMIT 2 OFFSET 1")
+            .expect("SQL page");
         let keys = |rows: &[crate::storage::query::unified::UnifiedRecord]| {
-            rows.iter().map(|r| r.get("key").cloned()).collect::<Vec<_>>()
+            rows.iter()
+                .map(|r| r.get("key").cloned())
+                .collect::<Vec<_>>()
         };
         assert_eq!(keys(&page.result.records), keys(&full.result.records[1..3]));
     }
@@ -3869,8 +3988,14 @@ mod tests {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         let runtime = rt();
-        runtime.execute_query("CREATE KV payload_keys").expect("collection");
-        let manager = runtime.db().store().get_collection("payload_keys").expect("manager");
+        runtime
+            .execute_query("CREATE KV payload_keys")
+            .expect("collection");
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection("payload_keys")
+            .expect("manager");
         for id in 0..128 {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(1_000_000 + id), "payload_keys", id, vec![]);
@@ -3885,13 +4010,20 @@ mod tests {
             manager.insert(entity).expect("key");
         }
         let kv = ops(&runtime);
-        let (full, all_allocs) =
-            measure_allocations(|| kv.latest_kv_entries("payload_keys", None, usize::MAX).expect("full"));
-        let (bounded, allocs) =
-            measure_allocations(|| kv.latest_kv_entries("payload_keys", None, 3).expect("bounded"));
+        let (full, all_allocs) = measure_allocations(|| {
+            kv.latest_kv_entries("payload_keys", None, usize::MAX)
+                .expect("full")
+        });
+        let (bounded, allocs) = measure_allocations(|| {
+            kv.latest_kv_entries("payload_keys", None, 3)
+                .expect("bounded")
+        });
         assert_eq!(
             bounded.iter().map(|(k, e)| (k, e.id)).collect::<Vec<_>>(),
-            full.iter().take(3).map(|(k, e)| (k, e.id)).collect::<Vec<_>>()
+            full.iter()
+                .take(3)
+                .map(|(k, e)| (k, e.id))
+                .collect::<Vec<_>>()
         );
         assert!(
             allocs.peak_live_bytes < all_allocs.peak_live_bytes / 8,
@@ -3920,9 +4052,18 @@ mod tests {
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
                 let kv = ops(&runtime);
                 if generation > 0 {
-                    assert_eq!(kv_get(&runtime, "keys", "item"), Some(Value::Integer(generation - 1)));
-                    assert_eq!(kv.existing_ttl_ms("keys", "item").expect("TTL"), Some(600_000));
-                    assert_eq!(runtime.inner.kv_tag_index.tags_for_key("keys", "item"), vec!["daily"]);
+                    assert_eq!(
+                        kv_get(&runtime, "keys", "item"),
+                        Some(Value::Integer(generation - 1))
+                    );
+                    assert_eq!(
+                        kv.existing_ttl_ms("keys", "item").expect("TTL"),
+                        Some(600_000)
+                    );
+                    assert_eq!(
+                        runtime.inner.kv_tag_index.tags_for_key("keys", "item"),
+                        vec!["daily"]
+                    );
                 }
                 let batches = || {
                     crate::storage::wal::WalReader::open(reddb_file::unified_wal_path(
@@ -3957,7 +4098,10 @@ mod tests {
                 }
                 assert!(runtime.db().store().pager().is_some());
                 assert!(super::super::kv_write::atomic_available(&runtime, "keys").expect("atomic"));
-                assert_eq!(kv_get(&runtime, "keys", "item"), Some(Value::Integer(generation)));
+                assert_eq!(
+                    kv_get(&runtime, "keys", "item"),
+                    Some(Value::Integer(generation))
+                );
                 runtime.checkpoint().expect("checkpoint");
             }
         }
@@ -3990,11 +4134,17 @@ mod tests {
                 after.selected_superblock.generation,
                 before.selected_superblock.generation + 1
             );
-            assert_eq!(runtime.db().store().get_collection("keys").unwrap().count(), 1);
+            assert_eq!(
+                runtime.db().store().get_collection("keys").unwrap().count(),
+                1
+            );
         }
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
         assert_eq!(kv_get(&runtime, "keys", "item"), Some(Value::Integer(2)));
-        assert_eq!(ops(&runtime).existing_ttl_ms("keys", "item").expect("TTL"), Some(600_000));
+        assert_eq!(
+            ops(&runtime).existing_ttl_ms("keys", "item").expect("TTL"),
+            Some(600_000)
+        );
         assert_eq!(
             runtime.inner.kv_tag_index.tags_for_key("keys", "item"),
             vec!["daily".to_string()]
@@ -4006,7 +4156,14 @@ mod tests {
         let runtime = rt();
         let value = Value::Array(vec![Value::Integer(7)]);
         let (_, id) = ops(&runtime)
-            .set_with_tags("projected", "item", value.clone(), None, &["daily".into()], false)
+            .set_with_tags(
+                "projected",
+                "item",
+                value.clone(),
+                None,
+                &["daily".into()],
+                false,
+            )
             .expect("seed");
         let db = runtime.db();
         let store = db.store();
@@ -4029,7 +4186,9 @@ mod tests {
         ] {
             assert_eq!(record.get(field), Some(&expected), "{field}");
         }
-        let missing = runtime.execute_query("KV GET projected.absent").expect("missing GET");
+        let missing = runtime
+            .execute_query("KV GET projected.absent")
+            .expect("missing GET");
         let record = &missing.result.records[0];
         for field in ["rid", "created_at", "updated_at", "value", "tenant"] {
             assert_eq!(record.get(field), Some(&Value::Null), "{field}");
@@ -4042,7 +4201,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary database");
         let path = dir.path().join("keys.rdb");
         {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+            let runtime =
+                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
             for stmt in [
                 "KV PUT indexed.alpha = 'first'",
                 "KV PUT indexed.beta = 'second'",
@@ -4063,7 +4223,10 @@ mod tests {
             assert_eq!(kv_get(&runtime, "indexed", key), expected.map(Value::text));
         }
         kv_set(&runtime, "indexed", "beta", Value::text("reused"));
-        assert_eq!(kv_get(&runtime, "indexed", "beta"), Some(Value::text("reused")));
+        assert_eq!(
+            kv_get(&runtime, "indexed", "beta"),
+            Some(Value::text("reused"))
+        );
     }
 
     #[test]
@@ -4108,14 +4271,28 @@ mod tests {
         let r = rt();
         kv_set(&r, "kv_default", "profile", Value::text("alice"));
         let _ = kv_get(&r, "kv_default", "profile");
-        ops(&r).delete(CollectionModel::Kv, "kv_default", "profile").unwrap();
+        ops(&r)
+            .delete(CollectionModel::Kv, "kv_default", "profile")
+            .unwrap();
         kv_incr(&r, "hits", 1);
         kv_cas(&r, "profile", None, Value::text("created"));
-        kv_cas(&r, "profile", Some(&Value::text("different")), Value::text("ignored"));
+        kv_cas(
+            &r,
+            "profile",
+            Some(&Value::text("different")),
+            Value::text("ignored"),
+        );
 
         let stats = r.stats().kv;
         assert_eq!(
-            (stats.puts, stats.gets, stats.deletes, stats.incrs, stats.cas_success, stats.cas_conflict),
+            (
+                stats.puts,
+                stats.gets,
+                stats.deletes,
+                stats.incrs,
+                stats.cas_success,
+                stats.cas_conflict
+            ),
             (1, 1, 1, 1, 1, 1)
         );
     }
@@ -4123,11 +4300,28 @@ mod tests {
     #[test]
     fn kv_invalidate_tags_removes_matching_entries_only() {
         let r = rt();
-        r.execute_query("KV PUT sessions.blob = 'payload' TAGS [user:42, org:7]").unwrap();
-        assert_eq!(r.execute_query("INVALIDATE TAGS [org:99] FROM sessions").unwrap().affected_rows, 0);
-        assert_eq!(sql_col(&r, "KV GET sessions.blob", "value"), Some(Value::text("payload")));
-        assert_eq!(r.execute_query("INVALIDATE TAGS [user:42] FROM sessions").unwrap().affected_rows, 1);
-        assert_eq!(sql_col(&r, "KV GET sessions.blob", "value"), Some(Value::Null));
+        r.execute_query("KV PUT sessions.blob = 'payload' TAGS [user:42, org:7]")
+            .unwrap();
+        assert_eq!(
+            r.execute_query("INVALIDATE TAGS [org:99] FROM sessions")
+                .unwrap()
+                .affected_rows,
+            0
+        );
+        assert_eq!(
+            sql_col(&r, "KV GET sessions.blob", "value"),
+            Some(Value::text("payload"))
+        );
+        assert_eq!(
+            r.execute_query("INVALIDATE TAGS [user:42] FROM sessions")
+                .unwrap()
+                .affected_rows,
+            1
+        );
+        assert_eq!(
+            sql_col(&r, "KV GET sessions.blob", "value"),
+            Some(Value::Null)
+        );
     }
 
     #[test]
@@ -4135,8 +4329,15 @@ mod tests {
         let runtime = rt();
         let kv = ops(&runtime);
         for key in ["visible", "hidden"] {
-            kv.set_with_tags("guarded_cache", key, Value::text(key), None, &["shared".to_string()], false)
-                .expect("seed key");
+            kv.set_with_tags(
+                "guarded_cache",
+                key,
+                Value::text(key),
+                None,
+                &["shared".to_string()],
+                false,
+            )
+            .expect("seed key");
         }
         for sql in [
             "CREATE POLICY watch_visible ON guarded_cache FOR SELECT USING (key='visible')",
@@ -4155,14 +4356,20 @@ mod tests {
         with_snapshot_bundle(&bundle, || {
             let events = runtime.kv_watch_events_since_prefix("guarded_cache", "", 0, 100);
             assert!(!events.is_empty() && events.iter().all(|e| e.key == "visible"));
-            assert!(!runtime.delete_kv("guarded_cache", "hidden").expect("hidden delete"));
+            assert!(!runtime
+                .delete_kv("guarded_cache", "hidden")
+                .expect("hidden delete"));
             assert_eq!(
-                kv.invalidate_tags("guarded_cache", &["shared".to_string()]).expect("invalidate"),
+                kv.invalidate_tags("guarded_cache", &["shared".to_string()])
+                    .expect("invalidate"),
                 1
             );
         });
         assert_eq!(kv_get(&runtime, "guarded_cache", "visible"), None);
-        assert_eq!(kv_get(&runtime, "guarded_cache", "hidden"), Some(Value::text("hidden")));
+        assert_eq!(
+            kv_get(&runtime, "guarded_cache", "hidden"),
+            Some(Value::text("hidden"))
+        );
     }
 
     #[test]
@@ -4187,7 +4394,14 @@ mod tests {
         let runtime = RedDBRuntime::memory_only().expect("resident counters");
         let kv = ops(&runtime);
         let (_, id) = kv
-            .set_with_tags("rate", "user:minute", Value::Integer(1), Some(60_000), &["daily".into()], false)
+            .set_with_tags(
+                "rate",
+                "user:minute",
+                Value::Integer(1),
+                Some(60_000),
+                &["daily".into()],
+                false,
+            )
             .expect("seed counter");
         let (expected, repeated) = measure_allocations(|| {
             (
@@ -4200,7 +4414,10 @@ mod tests {
                 .expect("counter metadata")
         });
         assert_eq!(expected, actual);
-        assert!(reused.allocs < repeated.allocs, "{reused:?} vs {repeated:?}");
+        assert!(
+            reused.allocs < repeated.allocs,
+            "{reused:?} vs {repeated:?}"
+        );
         eprintln!("counter metadata, repeated key lookup {repeated:?}, selected RID {reused:?}");
     }
 
@@ -4208,19 +4425,50 @@ mod tests {
     fn counter_reads_tags_and_expiry_from_the_selected_version() {
         let runtime = rt();
         let kv = ops(&runtime);
-        runtime.execute_query("CREATE KV inventory").expect("collection");
-        runtime.vcs_set_versioned("inventory", true).expect("version history");
+        runtime
+            .execute_query("CREATE KV inventory")
+            .expect("collection");
+        runtime
+            .vcs_set_versioned("inventory", true)
+            .expect("version history");
         for (value, tag) in [(12, "old"), (7, "current")] {
-            kv.set_with_tags("inventory", "stock", Value::Integer(value), Some(60_000), &[tag.into()], false)
-                .expect("seed version");
+            kv.set_with_tags(
+                "inventory",
+                "stock",
+                Value::Integer(value),
+                Some(60_000),
+                &[tag.into()],
+                false,
+            )
+            .expect("seed version");
         }
         runtime.inner.kv_tag_index.remove("inventory", "stock");
-        assert_eq!(kv.incr(CollectionModel::Kv, "inventory", "stock", -2, None).expect("dec"), 5);
-        assert_eq!(kv.existing_ttl_ms("inventory", "stock").expect("TTL"), Some(60_000));
-        assert_eq!(kv.try_tags_for_key("inventory", "stock").expect("tags"), ["current"]);
-        assert_eq!(kv.incr(CollectionModel::Kv, "inventory", "stock", 3, Some(120_000)).expect("inc"), 8);
-        assert_eq!(kv.existing_ttl_ms("inventory", "stock").expect("new TTL"), Some(120_000));
-        assert_eq!(kv.try_tags_for_key("inventory", "stock").expect("tags"), ["current"]);
+        assert_eq!(
+            kv.incr(CollectionModel::Kv, "inventory", "stock", -2, None)
+                .expect("dec"),
+            5
+        );
+        assert_eq!(
+            kv.existing_ttl_ms("inventory", "stock").expect("TTL"),
+            Some(60_000)
+        );
+        assert_eq!(
+            kv.try_tags_for_key("inventory", "stock").expect("tags"),
+            ["current"]
+        );
+        assert_eq!(
+            kv.incr(CollectionModel::Kv, "inventory", "stock", 3, Some(120_000))
+                .expect("inc"),
+            8
+        );
+        assert_eq!(
+            kv.existing_ttl_ms("inventory", "stock").expect("new TTL"),
+            Some(120_000)
+        );
+        assert_eq!(
+            kv.try_tags_for_key("inventory", "stock").expect("tags"),
+            ["current"]
+        );
     }
 
     #[test]
@@ -4266,14 +4514,19 @@ mod tests {
                 kv_incr(runtime, "counter", 1);
             }
         });
-        assert_eq!(kv_get(&runtime, "kv_default", "counter"), Some(Value::Integer((THREADS * ITERS) as i64)));
+        assert_eq!(
+            kv_get(&runtime, "kv_default", "counter"),
+            Some(Value::Integer((THREADS * ITERS) as i64))
+        );
     }
 
     #[test]
     fn incr_on_string_value_returns_error() {
         let r = rt();
         kv_set(&r, "kv_default", "name", Value::text("alice"));
-        let err = ops(&r).incr(CollectionModel::Kv, "kv_default", "name", 1, None).unwrap_err();
+        let err = ops(&r)
+            .incr(CollectionModel::Kv, "kv_default", "name", 1, None)
+            .unwrap_err();
         assert!(err.to_string().contains("non-integer"));
     }
 
@@ -4314,7 +4567,10 @@ mod tests {
             }
         });
         assert_eq!(successes.load(Ordering::SeqCst), ROUNDS);
-        assert_eq!(kv_get(&runtime, "kv_default", "cas_counter"), Some(Value::Integer(ROUNDS as i64)));
+        assert_eq!(
+            kv_get(&runtime, "kv_default", "cas_counter"),
+            Some(Value::Integer(ROUNDS as i64))
+        );
     }
 
     #[test]
@@ -4322,7 +4578,12 @@ mod tests {
         let r = rt();
         kv_set(&r, "kv_default", "lock", Value::text("free"));
         assert_eq!(
-            kv_cas(&r, "lock", Some(&Value::text("held")), Value::text("worker-7")),
+            kv_cas(
+                &r,
+                "lock",
+                Some(&Value::text("held")),
+                Value::text("worker-7")
+            ),
             (false, Some(Value::text("free")))
         );
         assert_eq!(kv_get(&r, "kv_default", "lock"), Some(Value::text("free")));
@@ -4331,8 +4592,14 @@ mod tests {
     #[test]
     fn cas_expect_null_on_missing_key_creates() {
         let r = rt();
-        assert_eq!(kv_cas(&r, "new_key", None, Value::text("created")), (true, None));
-        assert_eq!(kv_get(&r, "kv_default", "new_key"), Some(Value::text("created")));
+        assert_eq!(
+            kv_cas(&r, "new_key", None, Value::text("created")),
+            (true, None)
+        );
+        assert_eq!(
+            kv_get(&r, "kv_default", "new_key"),
+            Some(Value::text("created"))
+        );
     }
 
     #[test]
@@ -4349,22 +4616,40 @@ mod tests {
     fn cas_via_sql_roundtrip() {
         let r = rt();
         r.execute_query("KV PUT lock = 'free'").unwrap();
-        assert_eq!(sql_col(&r, "KV CAS lock EXPECT 'free' SET 'held'", "ok"), Some(Value::Boolean(true)));
-        assert_eq!(sql_col(&r, "KV CAS lock EXPECT 'free' SET 'held'", "ok"), Some(Value::Boolean(false)));
+        assert_eq!(
+            sql_col(&r, "KV CAS lock EXPECT 'free' SET 'held'", "ok"),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(
+            sql_col(&r, "KV CAS lock EXPECT 'free' SET 'held'", "ok"),
+            Some(Value::Boolean(false))
+        );
     }
 
     #[test]
     fn cas_expect_null_via_sql() {
         let r = rt();
-        assert_eq!(sql_col(&r, "KV CAS singleton EXPECT NULL SET 'first'", "ok"), Some(Value::Boolean(true)));
-        assert_eq!(sql_col(&r, "KV CAS singleton EXPECT NULL SET 'second'", "ok"), Some(Value::Boolean(false)));
+        assert_eq!(
+            sql_col(&r, "KV CAS singleton EXPECT NULL SET 'first'", "ok"),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(
+            sql_col(&r, "KV CAS singleton EXPECT NULL SET 'second'", "ok"),
+            Some(Value::Boolean(false))
+        );
     }
 
     #[test]
     fn incr_via_sql_roundtrip() {
         let r = rt();
-        assert_eq!(sql_col(&r, "KV INCR hits", "value"), Some(Value::Integer(1)));
-        assert_eq!(sql_col(&r, "KV INCR hits BY 4", "value"), Some(Value::Integer(5)));
+        assert_eq!(
+            sql_col(&r, "KV INCR hits", "value"),
+            Some(Value::Integer(1))
+        );
+        assert_eq!(
+            sql_col(&r, "KV INCR hits BY 4", "value"),
+            Some(Value::Integer(5))
+        );
     }
 
     #[test]
@@ -4372,12 +4657,18 @@ mod tests {
         const THREADS: usize = 8;
         const ITERS: usize = 100;
         let runtime = Arc::new(rt());
-        runtime.execute_query("CREATE TABLE counters (id INT, n INT)").unwrap();
-        runtime.execute_query("INSERT INTO counters (id, n) VALUES (1, 0)").unwrap();
+        runtime
+            .execute_query("CREATE TABLE counters (id INT, n INT)")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO counters (id, n) VALUES (1, 0)")
+            .unwrap();
         run_concurrent(&runtime, THREADS, |_, runtime, barrier| {
             barrier.wait();
             for _ in 0..ITERS {
-                runtime.execute_query("UPDATE counters SET n = n + 1 WHERE id = 1").unwrap();
+                runtime
+                    .execute_query("UPDATE counters SET n = n + 1 WHERE id = 1")
+                    .unwrap();
             }
         });
         assert_eq!(
@@ -4393,7 +4684,8 @@ mod tests {
         let kv = ops(&r);
         let mut stream = r.kv_watch_subscribe("kv_default", "seq", None);
         kv_set(&r, "kv_default", "seq", Value::Integer(1));
-        kv.incr(CollectionModel::Kv, "kv_default", "seq", 1, None).unwrap();
+        kv.incr(CollectionModel::Kv, "kv_default", "seq", 1, None)
+            .unwrap();
         kv.delete(CollectionModel::Kv, "kv_default", "seq").unwrap();
         kv_set(&r, "kv_default", "seq", Value::Integer(9));
         let mut events = Vec::new();
@@ -4476,7 +4768,8 @@ mod tests {
     #[test]
     fn watch_stream_idle_timeout_closes_subscription() {
         let r = rt();
-        r.execute_query("SET CONFIG kv.watch.idle_timeout_ms = 1").unwrap();
+        r.execute_query("SET CONFIG kv.watch.idle_timeout_ms = 1")
+            .unwrap();
         let mut stream = r.kv_watch_subscribe("kv_default", "idle", None);
         assert_eq!(r.stats().kv.watch_streams_active, 1);
         std::thread::sleep(std::time::Duration::from_millis(5));

@@ -415,59 +415,143 @@ mod tests {
     use super::*;
 
     fn t(name: &str) -> Resource {
-        Resource::Table { schema: None, table: name.into() }
+        Resource::Table {
+            schema: None,
+            table: name.into(),
+        }
     }
 
     fn grant_for(user: &str, res: Resource, action: Action) -> Grant {
-        Grant::single(GrantPrincipal::User(UserId::platform(user)), res, action, "admin".into(), 0, None)
+        Grant::single(
+            GrantPrincipal::User(UserId::platform(user)),
+            res,
+            action,
+            "admin".into(),
+            0,
+            None,
+        )
     }
 
     fn ctx<'a>(user: &'a str, role: Role) -> AuthzContext<'a> {
-        AuthzContext { principal: user, effective_role: role, tenant: None }
+        AuthzContext {
+            principal: user,
+            effective_role: role,
+            tenant: None,
+        }
     }
 
     fn user_view(g: &Grant) -> GrantsView<'_> {
-        GrantsView { user_grants: std::slice::from_ref(g), public_grants: &[] }
+        GrantsView {
+            user_grants: std::slice::from_ref(g),
+            public_grants: &[],
+        }
     }
 
-    const EMPTY_VIEW: GrantsView<'static> = GrantsView { user_grants: &[], public_grants: &[] };
+    const EMPTY_VIEW: GrantsView<'static> = GrantsView {
+        user_grants: &[],
+        public_grants: &[],
+    };
 
     #[test]
     fn admin_bypasses_every_check() {
-        assert!(check_grant(&ctx("root", Role::Admin), Action::Delete, &t("anything"), &EMPTY_VIEW).is_ok());
+        assert!(check_grant(
+            &ctx("root", Role::Admin),
+            Action::Delete,
+            &t("anything"),
+            &EMPTY_VIEW
+        )
+        .is_ok());
     }
 
     #[test]
     fn legacy_fallback_when_no_grants_exist() {
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("u"), &EMPTY_VIEW).is_ok());
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("u"), &EMPTY_VIEW).is_err());
-        assert!(check_grant(&ctx("bob", Role::Write), Action::Insert, &t("u"), &EMPTY_VIEW).is_ok());
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Select,
+            &t("u"),
+            &EMPTY_VIEW
+        )
+        .is_ok());
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Insert,
+            &t("u"),
+            &EMPTY_VIEW
+        )
+        .is_err());
+        assert!(check_grant(
+            &ctx("bob", Role::Write),
+            Action::Insert,
+            &t("u"),
+            &EMPTY_VIEW
+        )
+        .is_ok());
     }
 
     #[test]
     fn user_grant_allows_action() {
         let g = grant_for("alice", t("orders"), Action::Select);
         let view = user_view(&g);
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("orders"), &view).is_ok());
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("hosts"), &view).is_err());
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("orders"), &view).is_err());
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Select,
+            &t("orders"),
+            &view
+        )
+        .is_ok());
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Select,
+            &t("hosts"),
+            &view
+        )
+        .is_err());
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Insert,
+            &t("orders"),
+            &view
+        )
+        .is_err());
     }
 
     #[test]
     fn schema_grant_covers_tables_in_schema() {
         let g = grant_for("alice", Resource::Schema("acme".into()), Action::Select);
         let view = user_view(&g);
-        let ok = Resource::Table { schema: Some("acme".into()), table: "x".into() };
-        let bad = Resource::Table { schema: Some("public".into()), table: "x".into() };
+        let ok = Resource::Table {
+            schema: Some("acme".into()),
+            table: "x".into(),
+        };
+        let bad = Resource::Table {
+            schema: Some("public".into()),
+            table: "x".into(),
+        };
         assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &ok, &view).is_ok());
         assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &bad, &view).is_err());
     }
 
     #[test]
     fn public_grant_applies_to_everyone() {
-        let g = Grant::single(GrantPrincipal::Public, t("welcome"), Action::Select, "admin".into(), 0, None);
-        let view = GrantsView { user_grants: &[], public_grants: std::slice::from_ref(&g) };
-        assert!(check_grant(&ctx("anyone", Role::Read), Action::Select, &t("welcome"), &view).is_ok());
+        let g = Grant::single(
+            GrantPrincipal::Public,
+            t("welcome"),
+            Action::Select,
+            "admin".into(),
+            0,
+            None,
+        );
+        let view = GrantsView {
+            user_grants: &[],
+            public_grants: std::slice::from_ref(&g),
+        };
+        assert!(check_grant(
+            &ctx("anyone", Role::Read),
+            Action::Select,
+            &t("welcome"),
+            &view
+        )
+        .is_ok());
     }
 
     #[test]
@@ -475,14 +559,27 @@ mod tests {
         let mut g = grant_for("alice", t("orders"), Action::All);
         g.with_grant_option = true;
         let view = user_view(&g);
-        for a in [Action::Select, Action::Insert, Action::Update, Action::Delete, Action::Truncate] {
+        for a in [
+            Action::Select,
+            Action::Insert,
+            Action::Update,
+            Action::Delete,
+            Action::Truncate,
+        ] {
             assert!(check_grant(&ctx("alice", Role::Read), a, &t("orders"), &view).is_ok());
         }
     }
 
     #[test]
     fn cross_tenant_grant_does_not_match() {
-        let g = Grant::single(GrantPrincipal::User(UserId::platform("alice")), t("orders"), Action::Select, "admin".into(), 0, Some("acme".into()));
+        let g = Grant::single(
+            GrantPrincipal::User(UserId::platform("alice")),
+            t("orders"),
+            Action::Select,
+            "admin".into(),
+            0,
+            Some("acme".into()),
+        );
         let view = user_view(&g);
         let mut c = ctx("alice", Role::Read);
         c.tenant = Some("globex");
@@ -495,19 +592,41 @@ mod tests {
     fn permission_cache_expands_all() {
         let g = grant_for("alice", t("orders"), Action::All);
         let cache = PermissionCache::build(std::slice::from_ref(&g), &[]);
-        assert!(cache.allows(&t("orders"), Action::Select) && cache.allows(&t("orders"), Action::Insert) && cache.allows(&t("orders"), Action::Delete));
+        assert!(
+            cache.allows(&t("orders"), Action::Select)
+                && cache.allows(&t("orders"), Action::Insert)
+                && cache.allows(&t("orders"), Action::Delete)
+        );
         assert!(!cache.allows(&t("nope"), Action::Select));
     }
 
     #[test]
     fn resource_table_from_dotted_name() {
-        assert_eq!(Resource::table_from_name("public.users"), Resource::Table { schema: Some("public".into()), table: "users".into() });
-        assert_eq!(Resource::table_from_name("users"), Resource::Table { schema: None, table: "users".into() });
+        assert_eq!(
+            Resource::table_from_name("public.users"),
+            Resource::Table {
+                schema: Some("public".into()),
+                table: "users".into()
+            }
+        );
+        assert_eq!(
+            Resource::table_from_name("users"),
+            Resource::Table {
+                schema: None,
+                table: "users".into()
+            }
+        );
     }
 
     #[test]
     fn database_grant_covers_anything() {
         let g = grant_for("alice", Resource::Database, Action::Select);
-        assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("anything"), &user_view(&g)).is_ok());
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Select,
+            &t("anything"),
+            &user_view(&g)
+        )
+        .is_ok());
     }
 }

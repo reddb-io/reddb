@@ -2,7 +2,6 @@
 //!
 //! Error handling for DevX operations.
 
-
 /// Error type for DevX operations
 #[derive(Debug, thiserror::Error)]
 pub enum DevXError {

@@ -68,8 +68,11 @@ fn physical_metadata_journal_paths_are_listed_and_pruned_by_file_contract() {
     let dir = tempfile::tempdir().unwrap();
     let data_path = dir.path().join("main.rdb");
     for sequence in [1, 2, 3] {
-        fs::write(crate::layout::physical_metadata_journal_path(&data_path, sequence), b"{}")
-            .unwrap();
+        fs::write(
+            crate::layout::physical_metadata_journal_path(&data_path, sequence),
+            b"{}",
+        )
+        .unwrap();
     }
     let ignored = dir.path().join("main.rdb.meta.rdbx.not-a-journal");
     fs::write(&ignored, b"{}").unwrap();
@@ -123,7 +126,10 @@ fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
         write_physical_metadata_json_document(&json_path, document).unwrap();
     }
     stop.store(true, Ordering::Release);
-    let torn_reads: usize = readers.into_iter().map(|r| r.join().expect("reader thread")).sum();
+    let torn_reads: usize = readers
+        .into_iter()
+        .map(|r| r.join().expect("reader thread"))
+        .sum();
     assert_eq!(torn_reads, 0, "readers observed a torn metadata document");
 
     let mut leftovers: Vec<_> = fs::read_dir(dir.path())
@@ -162,7 +168,11 @@ fn physical_metadata_document_root_envelope_round_trips() {
     };
 
     let json = encode_physical_metadata_document_root_json(&document, false).unwrap();
-    for key in ["\"protocol_version\"", "\"manifest_events\"", "\"collection_ttl_defaults_ms\""] {
+    for key in [
+        "\"protocol_version\"",
+        "\"manifest_events\"",
+        "\"collection_ttl_defaults_ms\"",
+    ] {
         assert!(json.contains(key));
     }
     let decoded = decode_physical_metadata_document_root_json(&json).unwrap();
@@ -171,7 +181,10 @@ fn physical_metadata_document_root_envelope_round_trips() {
     assert_eq!(decoded.last_loaded_from.as_deref(), Some("binary"));
     assert_eq!(decoded.last_healed_at_unix_ms, Some(456));
     assert_eq!(decoded.manifest_events_json.len(), 1);
-    assert_eq!(decoded.collection_ttl_defaults_ms.get("events"), Some(&86_400_000));
+    assert_eq!(
+        decoded.collection_ttl_defaults_ms.get("events"),
+        Some(&86_400_000)
+    );
     assert_eq!(decoded.snapshots_json.len(), 1);
 }
 
@@ -215,7 +228,11 @@ fn physical_schema_catalog_storage_subscription_and_view_round_trip() {
         updated_at_unix_ms: 123,
         stats_by_collection: BTreeMap::from([(
             s("events"),
-            PhysicalCatalogCollectionStats { entities: 10, cross_refs: 2, segments: 1 },
+            PhysicalCatalogCollectionStats {
+                entities: 10,
+                cross_refs: 2,
+                segments: 1,
+            },
         )]),
     };
     assert_json_roundtrip(
@@ -339,7 +356,10 @@ fn physical_column_and_collection_contracts_round_trip() {
             description: Some(s("Order identifier")),
             description_generated: true,
             data_type: s("UUID"),
-            sql_type: Some(PhysicalSqlTypeName { name: s("UUID"), modifiers: Vec::new() }),
+            sql_type: Some(PhysicalSqlTypeName {
+                name: s("UUID"),
+                modifiers: Vec::new(),
+            }),
             not_null: true,
             unique: true,
             primary_key: true,
@@ -455,97 +475,222 @@ fn physical_metadata_core_contracts_round_trip() {
         sequence: u64::MAX,
         copies: 4,
         manifest: ManifestPointers {
-            oldest: BlockReference { index: 1, checksum: u128::MAX },
-            newest: BlockReference { index: 2, checksum: 99 },
+            oldest: BlockReference {
+                index: 1,
+                checksum: u128::MAX,
+            },
+            newest: BlockReference {
+                index: 2,
+                checksum: 99,
+            },
         },
-        free_set: BlockReference { index: 3, checksum: 100 },
+        free_set: BlockReference {
+            index: 3,
+            checksum: 100,
+        },
         collection_roots: BTreeMap::from([(s("docs"), 42)]),
     };
     let json = encode_physical_superblock_json(&superblock).unwrap();
     assert!(json.contains(&format!("\"sequence\":\"{}\"", u64::MAX)));
     assert!(json.contains(&format!("\"checksum\":\"{}\"", u128::MAX)));
-    assert_eq!(decode_physical_superblock_json(&json).unwrap().manifest.oldest.checksum, u128::MAX);
+    assert_eq!(
+        decode_physical_superblock_json(&json)
+            .unwrap()
+            .manifest
+            .oldest
+            .checksum,
+        u128::MAX
+    );
 
     let event = ManifestEvent {
         collection: s("docs"),
         object_key: s("a"),
         kind: ManifestEventKind::Checkpoint,
-        block: BlockReference { index: 7, checksum: 8 },
+        block: BlockReference {
+            index: 7,
+            checksum: 8,
+        },
         snapshot_min: 9,
         snapshot_max: Some(10),
     };
-    let decoded = decode_physical_manifest_event_json(&encode_physical_manifest_event_json(&event).unwrap()).unwrap();
-    assert_eq!((decoded.collection.as_str(), decoded.kind, decoded.snapshot_max), ("docs", ManifestEventKind::Checkpoint, Some(10)));
+    let decoded =
+        decode_physical_manifest_event_json(&encode_physical_manifest_event_json(&event).unwrap())
+            .unwrap();
+    assert_eq!(
+        (
+            decoded.collection.as_str(),
+            decoded.kind,
+            decoded.snapshot_max
+        ),
+        ("docs", ManifestEventKind::Checkpoint, Some(10))
+    );
 
     let reference = physical_manifest_block_reference(7, 9);
-    assert_eq!((reference.index, reference.checksum), (7, ((7u128) << 64) | 9u128));
+    assert_eq!(
+        (reference.index, reference.checksum),
+        (7, ((7u128) << 64) | 9u128)
+    );
     assert_eq!(physical_superblock_object_key(9), "superblock:9");
     let checkpoint = physical_superblock_checkpoint_event(9);
     assert_eq!(
-        (checkpoint.collection.as_str(), checkpoint.object_key.as_str(), checkpoint.kind, checkpoint.block),
-        (PHYSICAL_SYSTEM_COLLECTION, "superblock:9", ManifestEventKind::Checkpoint, physical_manifest_block_reference(9, 9))
+        (
+            checkpoint.collection.as_str(),
+            checkpoint.object_key.as_str(),
+            checkpoint.kind,
+            checkpoint.block
+        ),
+        (
+            PHYSICAL_SYSTEM_COLLECTION,
+            "superblock:9",
+            ManifestEventKind::Checkpoint,
+            physical_manifest_block_reference(9, 9)
+        )
     );
 
     let snapshot = SnapshotDescriptor {
-        snapshot_id: 11, created_at_unix_ms: 12, superblock_sequence: 13,
-        collection_count: 14, total_entities: 15,
+        snapshot_id: 11,
+        created_at_unix_ms: 12,
+        superblock_sequence: 13,
+        collection_count: 14,
+        total_entities: 15,
     };
-    assert_eq!(decode_physical_snapshot_descriptor_json(&encode_physical_snapshot_descriptor_json(&snapshot).unwrap()).unwrap().snapshot_id, 11);
+    assert_eq!(
+        decode_physical_snapshot_descriptor_json(
+            &encode_physical_snapshot_descriptor_json(&snapshot).unwrap()
+        )
+        .unwrap()
+        .snapshot_id,
+        11
+    );
 
     let export = ExportDescriptor {
-        name: s("daily"), created_at_unix_ms: 16, snapshot_id: Some(17), superblock_sequence: 18,
-        data_path: s("data.rdb"), metadata_path: s("data.meta.rdbx"),
-        collection_count: 19, total_entities: 20,
+        name: s("daily"),
+        created_at_unix_ms: 16,
+        snapshot_id: Some(17),
+        superblock_sequence: 18,
+        data_path: s("data.rdb"),
+        metadata_path: s("data.meta.rdbx"),
+        collection_count: 19,
+        total_entities: 20,
     };
-    let decoded_export = decode_physical_export_descriptor_json(&encode_physical_export_descriptor_json(&export).unwrap()).unwrap();
-    assert_eq!((decoded_export.name.as_str(), decoded_export.snapshot_id), ("daily", Some(17)));
+    let decoded_export = decode_physical_export_descriptor_json(
+        &encode_physical_export_descriptor_json(&export).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (decoded_export.name.as_str(), decoded_export.snapshot_id),
+        ("daily", Some(17))
+    );
 
     let projection = PhysicalGraphProjection {
-        name: s("g"), created_at_unix_ms: 21, updated_at_unix_ms: 22, state: s("ready"),
-        source: s("docs"), node_labels: vec![s("Person")], node_types: vec![s("person")],
-        edge_labels: vec![s("KNOWS")], last_materialized_sequence: Some(23),
+        name: s("g"),
+        created_at_unix_ms: 21,
+        updated_at_unix_ms: 22,
+        state: s("ready"),
+        source: s("docs"),
+        node_labels: vec![s("Person")],
+        node_types: vec![s("person")],
+        edge_labels: vec![s("KNOWS")],
+        last_materialized_sequence: Some(23),
     };
-    let decoded_proj = decode_physical_graph_projection_json(&encode_physical_graph_projection_json(&projection).unwrap()).unwrap();
+    let decoded_proj = decode_physical_graph_projection_json(
+        &encode_physical_graph_projection_json(&projection).unwrap(),
+    )
+    .unwrap();
     assert_eq!(decoded_proj.node_labels, vec!["Person"]);
     assert_eq!(decoded_proj.last_materialized_sequence, Some(23));
 
     let job = PhysicalAnalyticsJob {
-        id: s("job"), kind: s("materialize"), state: s("queued"), projection: Some(s("g")),
-        created_at_unix_ms: 24, updated_at_unix_ms: 25, last_run_sequence: Some(26),
+        id: s("job"),
+        kind: s("materialize"),
+        state: s("queued"),
+        projection: Some(s("g")),
+        created_at_unix_ms: 24,
+        updated_at_unix_ms: 25,
+        last_run_sequence: Some(26),
         metadata: BTreeMap::from([(s("k"), s("v"))]),
     };
-    let decoded_job = decode_physical_analytics_job_json(&encode_physical_analytics_job_json(&job).unwrap()).unwrap();
+    let decoded_job =
+        decode_physical_analytics_job_json(&encode_physical_analytics_job_json(&job).unwrap())
+            .unwrap();
     assert_eq!(decoded_job.projection.as_deref(), Some("g"));
     assert_eq!(decoded_job.metadata.get("k").map(String::as_str), Some("v"));
 
     let tree = PhysicalTreeDefinition {
-        collection: s("docs"), name: s("comments"), root_id: 27, default_max_children: 28,
-        ordered_children: true, ownership: s("owned"), auto_fix_mode: s("conservative"),
-        created_at_unix_ms: 29, updated_at_unix_ms: 30,
+        collection: s("docs"),
+        name: s("comments"),
+        root_id: 27,
+        default_max_children: 28,
+        ordered_children: true,
+        ownership: s("owned"),
+        auto_fix_mode: s("conservative"),
+        created_at_unix_ms: 29,
+        updated_at_unix_ms: 30,
     };
-    let decoded_tree = decode_physical_tree_definition_json(&encode_physical_tree_definition_json(&tree).unwrap()).unwrap();
-    assert_eq!((decoded_tree.root_id, decoded_tree.ordered_children), (27, true));
+    let decoded_tree =
+        decode_physical_tree_definition_json(&encode_physical_tree_definition_json(&tree).unwrap())
+            .unwrap();
+    assert_eq!(
+        (decoded_tree.root_id, decoded_tree.ordered_children),
+        (27, true)
+    );
 
     let index = PersistedPhysicalIndexState {
-        name: s("idx_docs"), kind: s("btree"), collection: Some(s("docs")), enabled: true,
-        entries: 31, estimated_memory_bytes: 32, last_refresh_ms: Some(33), backend: s("native"),
-        artifact_kind: Some(s("btree")), artifact_root_page: Some(34),
-        artifact_checksum: Some(35), build_state: s("ready"),
+        name: s("idx_docs"),
+        kind: s("btree"),
+        collection: Some(s("docs")),
+        enabled: true,
+        entries: 31,
+        estimated_memory_bytes: 32,
+        last_refresh_ms: Some(33),
+        backend: s("native"),
+        artifact_kind: Some(s("btree")),
+        artifact_root_page: Some(34),
+        artifact_checksum: Some(35),
+        build_state: s("ready"),
     };
-    let decoded_idx = decode_persisted_physical_index_state_json(&encode_persisted_physical_index_state_json(&index).unwrap()).unwrap();
-    assert_eq!((decoded_idx.kind.as_str(), decoded_idx.artifact_checksum), ("btree", Some(35)));
+    let decoded_idx = decode_persisted_physical_index_state_json(
+        &encode_persisted_physical_index_state_json(&index).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (decoded_idx.kind.as_str(), decoded_idx.artifact_checksum),
+        ("btree", Some(35))
+    );
 
     let hypertable = PersistedPhysicalHypertable {
-        name: s("metrics"), time_column: s("ts"), chunk_interval_ns: 36, default_ttl_ns: Some(37),
+        name: s("metrics"),
+        time_column: s("ts"),
+        chunk_interval_ns: 36,
+        default_ttl_ns: Some(37),
         chunks: vec![PersistedPhysicalHypertableChunk {
-            start_ns: 38, end_ns_exclusive: 39, row_count: 40, min_ts_ns: 41, max_ts_ns: 42,
-            sealed: true, ttl_override_ns: Some(43),
-            columnar_page: Some(PhysicalPageLocation { page_id: 44, offset: 45, length: 46 }),
+            start_ns: 38,
+            end_ns_exclusive: 39,
+            row_count: 40,
+            min_ts_ns: 41,
+            max_ts_ns: 42,
+            sealed: true,
+            ttl_override_ns: Some(43),
+            columnar_page: Some(PhysicalPageLocation {
+                page_id: 44,
+                offset: 45,
+                length: 46,
+            }),
             columnar_derived: true,
         }],
     };
-    let decoded_ht = decode_persisted_physical_hypertable_json(&encode_persisted_physical_hypertable_json(&hypertable).unwrap()).unwrap();
+    let decoded_ht = decode_persisted_physical_hypertable_json(
+        &encode_persisted_physical_hypertable_json(&hypertable).unwrap(),
+    )
+    .unwrap();
     assert_eq!(decoded_ht.name, "metrics");
-    assert_eq!(decoded_ht.chunks[0].columnar_page, Some(PhysicalPageLocation { page_id: 44, offset: 45, length: 46 }));
+    assert_eq!(
+        decoded_ht.chunks[0].columnar_page,
+        Some(PhysicalPageLocation {
+            page_id: 44,
+            offset: 45,
+            length: 46
+        })
+    );
     assert!(decoded_ht.chunks[0].columnar_derived);
 }

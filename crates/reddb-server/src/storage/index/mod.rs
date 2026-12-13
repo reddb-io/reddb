@@ -34,7 +34,6 @@ pub use registry::{IndexRegistry, IndexScope, SharedIndex};
 pub use stats::{IndexKind, IndexStats};
 pub use zone_map::{ZoneDecision, ZoneMap, ZonePredicate};
 
-
 /// Error type emitted by index operations.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum IndexError {

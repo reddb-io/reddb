@@ -251,7 +251,10 @@ impl PrimaryReplicaFilePlan {
                         .all(|&(lsn, _)| open.last_lsn.map_or(lsn >= start_lsn, |last| lsn > last));
                 if strictly_newer {
                     let mut encoded = Vec::with_capacity(
-                        group.iter().map(|(_, p)| WAL_RECORD_HEADER_BYTES + p.len()).sum(),
+                        group
+                            .iter()
+                            .map(|(_, p)| WAL_RECORD_HEADER_BYTES + p.len())
+                            .sum(),
                     );
                     let (mut seq, mut prev_crc, mut last_lsn) =
                         (open.next_sequence, open.previous_frame_crc, open.last_lsn);
@@ -326,7 +329,13 @@ impl PrimaryReplicaFilePlan {
                             continue;
                         }
                         segment.push(PrimaryReplicaWalRecord::new(seq, lsn, payload))?;
-                        append_encoded_frame(&mut to_append, &mut seq, &mut prev_crc, lsn, payload)?;
+                        append_encoded_frame(
+                            &mut to_append,
+                            &mut seq,
+                            &mut prev_crc,
+                            lsn,
+                            payload,
+                        )?;
                     }
                     let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
                     if valid_len < existing_bytes.len() {
@@ -376,7 +385,10 @@ impl PrimaryReplicaFilePlan {
     }
 
     pub fn catchup_mode(&self, available_from_lsn: u64, replica_lsn: u64) -> ReplicaCatchupMode {
-        if self.retention.should_offer_wal_only(available_from_lsn, replica_lsn) {
+        if self
+            .retention
+            .should_offer_wal_only(available_from_lsn, replica_lsn)
+        {
             ReplicaCatchupMode::WalOnly
         } else {
             ReplicaCatchupMode::BaseBackupThenWal
@@ -389,7 +401,10 @@ impl PrimaryReplicaFilePlan {
         replica_lsn: u64,
         basebackups: &[PrimaryReplicaBaseBackupManifest],
     ) -> ReplicaCatchupMode {
-        if self.retention.should_offer_wal_only(available_from_lsn, replica_lsn) {
+        if self
+            .retention
+            .should_offer_wal_only(available_from_lsn, replica_lsn)
+        {
             ReplicaCatchupMode::WalOnly
         } else if self
             .select_basebackup_for_catchup(available_from_lsn, basebackups)
@@ -461,7 +476,9 @@ impl PrimaryReplicaFilePlan {
                     break;
                 }
                 if *segment_index >= current_segment
-                    || removable_segments.iter().any(|(idx, _, _)| idx == segment_index)
+                    || removable_segments
+                        .iter()
+                        .any(|(idx, _, _)| idx == segment_index)
                     || !self.wal_segment_released(*segment_index, replica_floor_lsn, fork_floor_lsn)
                 {
                     continue;
@@ -864,7 +881,13 @@ mod tests {
             .expect("plan retention");
 
         assert_eq!(retention.oldest_required_lsn, Some(2 * seg));
-        assert_eq!((retention.retained_bytes_before_prune, retention.retained_bytes_after_prune), (5, 3));
+        assert_eq!(
+            (
+                retention.retained_bytes_before_prune,
+                retention.retained_bytes_after_prune
+            ),
+            (5, 3)
+        );
         assert_eq!(
             retention.removable_segments,
             vec![plan.wal_segment_path(0), plan.wal_segment_path(seg)]
@@ -887,13 +910,15 @@ mod tests {
             .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
             .collect();
         let path = plan.wal_segment_path(1);
-        plan.append_wal_records(&batch_refs).expect("append 64-record batch");
+        plan.append_wal_records(&batch_refs)
+            .expect("append 64-record batch");
         for lsn in 65..=80u64 {
             plan.append_wal_record(lsn, format!("single-payload-{lsn}").as_bytes())
                 .expect("append incremental record");
         }
 
-        plan.append_wal_records(&batch_refs[..10]).expect("idempotent prefix retry");
+        plan.append_wal_records(&batch_refs[..10])
+            .expect("idempotent prefix retry");
         assert!(
             plan.append_wal_record(10, b"tampered-payload").is_err(),
             "conflicting payload at existing LSN must fail"
@@ -937,7 +962,11 @@ mod tests {
         let path = plan.wal_segment_path(1);
         let mut legacy = PrimaryReplicaWalSegment::new(TimelineId(1), 0, 0);
         legacy
-            .push(PrimaryReplicaWalRecord::new(1, 1, b"legacy-v1-rec".to_vec()))
+            .push(PrimaryReplicaWalRecord::new(
+                1,
+                1,
+                b"legacy-v1-rec".to_vec(),
+            ))
             .expect("push v1 record");
         legacy.write_to_path(&path).expect("write v1 segment");
 
@@ -946,7 +975,8 @@ mod tests {
             u16::from_le_bytes(raw[8..10].try_into().unwrap()),
             PRIMARY_REPLICA_ARTIFACT_VERSION
         );
-        plan.append_wal_record(2, b"new-rec-2").expect("append on top of v1 segment");
+        plan.append_wal_record(2, b"new-rec-2")
+            .expect("append on top of v1 segment");
         let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("decode upgraded");
         assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[0].payload, b"legacy-v1-rec");

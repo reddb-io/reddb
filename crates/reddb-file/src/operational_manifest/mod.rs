@@ -271,7 +271,9 @@ impl<V: Vfs> OperationalManifest<V> {
     /// Validate the published view without bootstrap, rename, quarantine or
     /// cleanup. Pending drops are applied only to the reader's resident view.
     pub fn read_only_pending_drops(&self) -> io::Result<Vec<String>> {
-        Ok(self.read_only_pending_drops_if_present()?.unwrap_or_default())
+        Ok(self
+            .read_only_pending_drops_if_present()?
+            .unwrap_or_default())
     }
 
     /// Distinguish an absent manifest from an imported manifest with no drops.
@@ -441,8 +443,13 @@ impl<V: Vfs> OperationalManifest<V> {
         let Some(entry) = manifest.collections.remove(name) else {
             return Ok(());
         };
-        if !self.fork_referenced_collection_paths()?.contains(&entry.path) {
-            let _ = self.vfs.remove_file(&self.collections_dir().join(entry.path));
+        if !self
+            .fork_referenced_collection_paths()?
+            .contains(&entry.path)
+        {
+            let _ = self
+                .vfs
+                .remove_file(&self.collections_dir().join(entry.path));
         }
         manifest.generation += 1;
         self.publish(&manifest)
@@ -728,7 +735,11 @@ fn is_active_collection(manifest: &Manifest, name: &str) -> bool {
 }
 
 fn check_collection_path_available(manifest: &Manifest, name: &str, path: &str) -> io::Result<()> {
-    if manifest.collections.values().any(|entry| entry.path == path) {
+    if manifest
+        .collections
+        .values()
+        .any(|entry| entry.path == path)
+    {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("collection artifact already belongs to another collection: {name}"),
@@ -739,14 +750,19 @@ fn check_collection_path_available(manifest: &Manifest, name: &str, path: &str) 
 
 fn manifest_has_identity(manifest: &Manifest, name: &str) -> bool {
     manifest.collections.contains_key(name)
-        || manifest.append_only_segments.iter().any(|s| s.collection == name)
+        || manifest
+            .append_only_segments
+            .iter()
+            .any(|s| s.collection == name)
         || manifest.append_only_retired.contains_key(name)
 }
 
 fn manifest_remove_identity(manifest: &mut Manifest, name: &str) -> bool {
     let mut changed = manifest.collections.remove(name).is_some();
     let before = manifest.append_only_segments.len();
-    manifest.append_only_segments.retain(|s| s.collection != name);
+    manifest
+        .append_only_segments
+        .retain(|s| s.collection != name);
     changed |= before != manifest.append_only_segments.len();
     changed |= manifest.append_only_retired.remove(name).is_some();
     changed
@@ -855,7 +871,10 @@ fn checksum_manifest_body(body: &Map<String, Value>) -> io::Result<u32> {
 fn write_manifest(writer: impl io::Write, manifest: &Manifest) -> io::Result<()> {
     let mut object = manifest_body_json(manifest);
     let checksum = checksum_manifest_body(&object)?;
-    object.insert("checksum".to_string(), Value::String(format!("{checksum:08x}")));
+    object.insert(
+        "checksum".to_string(),
+        Value::String(format!("{checksum:08x}")),
+    );
     serde_json::to_writer_pretty(writer, &object).map_err(manifest_json_error)
 }
 
@@ -921,7 +940,11 @@ fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, value: Op
 }
 
 fn manifest_from_object(object: &Map<String, Value>) -> io::Result<Manifest> {
-    let format_version = req_u64(object, "format_version", "manifest format_version is missing")?;
+    let format_version = req_u64(
+        object,
+        "format_version",
+        "manifest format_version is missing",
+    )?;
     if format_version != FORMAT_VERSION as u64 {
         return Err(invalid_data(format!(
             "unsupported manifest format version: {format_version}"
@@ -954,7 +977,11 @@ fn manifest_from_object(object: &Map<String, Value>) -> io::Result<Manifest> {
             .map(append_only_segment_from_value)
             .collect::<io::Result<Vec<_>>>()?,
         Some(Value::Null) | None => Vec::new(),
-        Some(_) => return Err(invalid_data("manifest append_only_segments must be an array")),
+        Some(_) => {
+            return Err(invalid_data(
+                "manifest append_only_segments must be an array",
+            ))
+        }
     };
     let mut append_only_retired = match object.get("append_only_retired") {
         Some(Value::Object(entries)) => entries
@@ -962,7 +989,11 @@ fn manifest_from_object(object: &Map<String, Value>) -> io::Result<Manifest> {
             .map(|(c, v)| append_only_retired_from_value(v).map(|s| (c.clone(), s)))
             .collect::<io::Result<BTreeMap<_, _>>>()?,
         Some(Value::Null) | None => BTreeMap::new(),
-        Some(_) => return Err(invalid_data("manifest append_only_retired must be an object")),
+        Some(_) => {
+            return Err(invalid_data(
+                "manifest append_only_retired must be an object",
+            ))
+        }
     };
     for entry in &append_only_segments {
         let retired = append_only_retired
@@ -989,7 +1020,11 @@ fn append_only_segment_from_value(value: &Value) -> io::Result<AppendOnlySegment
     let codec = match req_str(object, "codec", "append-only segment codec is missing")? {
         "zstd" => AppendOnlySegmentCodec::Zstd,
         "none" => AppendOnlySegmentCodec::None,
-        other => return Err(invalid_data(format!("unknown append-only segment codec: {other}"))),
+        other => {
+            return Err(invalid_data(format!(
+                "unknown append-only segment codec: {other}"
+            )))
+        }
     };
     let state = object
         .get("state")
@@ -1013,8 +1048,12 @@ fn append_only_segment_from_value(value: &Value) -> io::Result<AppendOnlySegment
         .map(chunk_checksum_from_value)
         .collect::<io::Result<Vec<_>>>()?;
     Ok(AppendOnlySegmentManifestEntry {
-        collection: req_str(object, "collection", "append-only segment collection is missing")?
-            .to_string(),
+        collection: req_str(
+            object,
+            "collection",
+            "append-only segment collection is missing",
+        )?
+        .to_string(),
         segment_id: req_u64(object, "segment_id", "append-only segment id is missing")?,
         state,
         path: req_str(object, "path", "append-only segment path is missing")?.to_string(),
@@ -1024,7 +1063,11 @@ fn append_only_segment_from_value(value: &Value) -> io::Result<AppendOnlySegment
             "chunk_size",
             "append-only segment chunk_size is missing",
         )?)?,
-        row_count: req_u64(object, "row_count", "append-only segment row_count is missing")?,
+        row_count: req_u64(
+            object,
+            "row_count",
+            "append-only segment row_count is missing",
+        )?,
         retention_min_ms: object.get("retention_min_ms").and_then(Value::as_i64),
         retention_max_ms: object.get("retention_max_ms").and_then(Value::as_i64),
         retention_timestamp_column,
@@ -1041,10 +1084,27 @@ fn append_only_segment_from_value(value: &Value) -> io::Result<AppendOnlySegment
 fn append_only_segment_bloom_from_value(value: &Value) -> io::Result<AppendOnlySegmentBloom> {
     let o = req_obj(value, "append-only segment bloom must be an object")?;
     Ok(AppendOnlySegmentBloom {
-        num_hashes: u8_from_u64(req_u64(o, "num_hashes", "append-only segment bloom num_hashes is missing")?)?,
-        bit_size: u32_from_u64(req_u64(o, "bit_size", "append-only segment bloom bit_size is missing")?)?,
-        inserted: u32_from_u64(req_u64(o, "inserted", "append-only segment bloom inserted is missing")?)?,
-        bits_hex: req_str(o, "bits_hex", "append-only segment bloom bits_hex is missing")?.to_string(),
+        num_hashes: u8_from_u64(req_u64(
+            o,
+            "num_hashes",
+            "append-only segment bloom num_hashes is missing",
+        )?)?,
+        bit_size: u32_from_u64(req_u64(
+            o,
+            "bit_size",
+            "append-only segment bloom bit_size is missing",
+        )?)?,
+        inserted: u32_from_u64(req_u64(
+            o,
+            "inserted",
+            "append-only segment bloom inserted is missing",
+        )?)?,
+        bits_hex: req_str(
+            o,
+            "bits_hex",
+            "append-only segment bloom bits_hex is missing",
+        )?
+        .to_string(),
     })
 }
 
@@ -1061,19 +1121,35 @@ fn append_only_retired_from_value(value: &Value) -> io::Result<AppendOnlyRetired
 }
 
 fn chunk_checksum_from_value(value: &Value) -> io::Result<AppendOnlySegmentChunkChecksum> {
-    let o = req_obj(value, "append-only segment chunk checksum must be an object")?;
+    let o = req_obj(
+        value,
+        "append-only segment chunk checksum must be an object",
+    )?;
     Ok(AppendOnlySegmentChunkChecksum {
         offset: req_u64(o, "offset", "append-only segment chunk offset is missing")?,
-        len: u32_from_u64(req_u64(o, "len", "append-only segment chunk len is missing")?)?,
-        checksum: req_str(o, "checksum", "append-only segment chunk checksum is missing")?.to_string(),
+        len: u32_from_u64(req_u64(
+            o,
+            "len",
+            "append-only segment chunk len is missing",
+        )?)?,
+        checksum: req_str(
+            o,
+            "checksum",
+            "append-only segment chunk checksum is missing",
+        )?
+        .to_string(),
     })
 }
 
 fn fork_origin_from_object(o: &Map<String, Value>) -> io::Result<ForkOrigin> {
     Ok(ForkOrigin {
         name: req_str(o, "name", "manifest fork_origin name is missing")?.to_string(),
-        parent_store: req_str(o, "parent_store", "manifest fork_origin parent_store is missing")?
-            .to_string(),
+        parent_store: req_str(
+            o,
+            "parent_store",
+            "manifest fork_origin parent_store is missing",
+        )?
+        .to_string(),
         fork_lsn: req_u64(o, "fork_lsn", "manifest fork_origin fork_lsn is missing")?,
     })
 }
@@ -1102,7 +1178,10 @@ fn manifest_body_json(manifest: &Manifest) -> Map<String, Value> {
         "collections" => collections,
     );
     if !append_only_segments.is_empty() {
-        object.insert("append_only_segments".to_string(), Value::Array(append_only_segments));
+        object.insert(
+            "append_only_segments".to_string(),
+            Value::Array(append_only_segments),
+        );
     }
     if !manifest.append_only_retired.is_empty() {
         let retired: Map<String, Value> = manifest
@@ -1157,7 +1236,11 @@ fn append_only_segment_to_value(entry: &AppendOnlySegmentManifestEntry) -> Value
     );
     insert_opt(&mut object, "retention_min_ms", entry.retention_min_ms);
     insert_opt(&mut object, "retention_max_ms", entry.retention_max_ms);
-    insert_opt(&mut object, "retention_timestamp_column", entry.retention_timestamp_column.clone());
+    insert_opt(
+        &mut object,
+        "retention_timestamp_column",
+        entry.retention_timestamp_column.clone(),
+    );
     insert_opt(&mut object, "primary_min", entry.primary_min.clone());
     insert_opt(&mut object, "primary_max", entry.primary_max.clone());
     insert_opt(

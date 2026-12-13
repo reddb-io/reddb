@@ -7,8 +7,8 @@
 //! Both binaries are reached through Cargo's `CARGO_BIN_EXE_*`
 //! env vars so the test never duplicates path knowledge.
 
-use crate::support::pick_port;
 use crate::support;
+use crate::support::pick_port;
 
 use std::io::{ErrorKind, Read};
 use std::net::TcpStream;

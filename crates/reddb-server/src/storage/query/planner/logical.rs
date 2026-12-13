@@ -357,10 +357,8 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                     vector_weight,
                 } => format!("union({structured_weight},{vector_weight})"),
             };
-            let details = btree_details([
-                ("fusion", fusion),
-                ("limit", opt_to_string(query.limit)),
-            ]);
+            let details =
+                btree_details([("fusion", fusion), ("limit", opt_to_string(query.limit))]);
             let node = make_plan_node(
                 "hybrid_fusion",
                 None,

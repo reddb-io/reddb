@@ -136,8 +136,27 @@ mod tests {
         let cases: &[(&[&str], u64)] = &[
             (&["connecting", "healthy"], 0),
             (&["connecting", "healthy", "connecting", "healthy"], 1),
-            (&["healthy", "connecting", "connecting", "connecting", "healthy"], 1),
-            (&["healthy", "apply_error", "divergence", "relay_error", "ack_error", "healthy"], 0),
+            (
+                &[
+                    "healthy",
+                    "connecting",
+                    "connecting",
+                    "connecting",
+                    "healthy",
+                ],
+                1,
+            ),
+            (
+                &[
+                    "healthy",
+                    "apply_error",
+                    "divergence",
+                    "relay_error",
+                    "ack_error",
+                    "healthy",
+                ],
+                0,
+            ),
             (&["healthy", "connecting", "apply_error", "healthy"], 1),
         ];
         for (states, expected) in cases {

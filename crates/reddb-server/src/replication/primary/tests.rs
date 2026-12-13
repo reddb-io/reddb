@@ -145,7 +145,10 @@ fn failed_internal_slot_publication_blocks_wal_pruning_until_durable_retry() {
         primary.ack_replica_lsn("replica-a", 100, 80);
         assert!(primary.ensure_slot_metadata_durable().is_err());
         assert_eq!(primary.retention_floor_lsn(), Some(0));
-        assert_eq!(primary.prune_retained_wal_through(100).expect("no prune"), 0);
+        assert_eq!(
+            primary.prune_retained_wal_through(100).expect("no prune"),
+            0
+        );
     }
     let bytes = crate::replication::metadata::read(&store, crate::replication::metadata::SLOTS)
         .expect("durable slots")
@@ -153,7 +156,9 @@ fn failed_internal_slot_publication_blocks_wal_pruning_until_durable_retry() {
     let catalog = reddb_file::ReplicationSlotCatalog::decode(&bytes).expect("decode");
     assert_eq!(catalog.slots[0].confirmed_flush_lsn, 8);
     primary.ack_replica_lsn("replica-a", 100, 80);
-    primary.ensure_slot_metadata_durable().expect("durable retry");
+    primary
+        .ensure_slot_metadata_durable()
+        .expect("durable retry");
     assert_eq!(primary.retention_floor_lsn(), Some(80));
 }
 
@@ -314,7 +319,11 @@ fn register_replica_is_idempotent_on_reconnect() {
     primary.ack_replica_lsn("r1", 40, 40);
     let before = replica_for(&primary, "r1");
     assert_eq!(
-        (before.last_sent_lsn, before.last_acked_lsn, before.last_durable_lsn),
+        (
+            before.last_sent_lsn,
+            before.last_acked_lsn,
+            before.last_durable_lsn
+        ),
         (42, 40, 40)
     );
 
@@ -323,7 +332,12 @@ fn register_replica_is_idempotent_on_reconnect() {
     assert_eq!(primary.topology_epoch(), epoch_after_first);
     let after = replica_for(&primary, "r1");
     assert_eq!(
-        (after.last_sent_lsn, after.last_acked_lsn, after.last_durable_lsn, resume_lsn),
+        (
+            after.last_sent_lsn,
+            after.last_acked_lsn,
+            after.last_durable_lsn,
+            resume_lsn
+        ),
         (42, 40, 40, 40)
     );
 }
@@ -530,7 +544,14 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
             repaired.confirmed_flush_lsn,
             repaired.confirmed_apply_lsn,
         ),
-        (None, true, snapshot_lsn, snapshot_lsn, snapshot_lsn, snapshot_lsn)
+        (
+            None,
+            true,
+            snapshot_lsn,
+            snapshot_lsn,
+            snapshot_lsn,
+            snapshot_lsn
+        )
     );
 }
 
@@ -617,7 +638,10 @@ fn spool_seek_index_resume_is_sublinear() {
     drop(spool);
     let reopened = LogicalWalSpool::open(tmp.path()).expect("reopen spool");
     assert!(reopened.seek_floor_offset(130) > 0);
-    assert_eq!(reopened.read_since(130, usize::MAX).expect("reopen").len(), 70);
+    assert_eq!(
+        reopened.read_since(130, usize::MAX).expect("reopen").len(),
+        70
+    );
 }
 
 #[test]
@@ -630,7 +654,10 @@ fn plan_replica_resume_partial_within_window_full_past_cap() {
         within.plan_replica_resume("blip", 2, within.wal_buffer.oldest_lsn()),
         ResumeMode::PartialResync { resume_lsn: 2 }
     );
-    assert_eq!((within.partial_resync_count(), within.full_resync_count()), (before + 1, 0));
+    assert_eq!(
+        (within.partial_resync_count(), within.full_resync_count()),
+        (before + 1, 0)
+    );
 
     let past_cap = PrimaryReplication::new_with_config(
         None,
@@ -639,7 +666,10 @@ fn plan_replica_resume_partial_within_window_full_past_cap() {
     past_cap.register_replica("slow".into());
     append_dummy_wal(&past_cap, 1..=6);
     past_cap.enforce_retention_limits(0);
-    let (before_partial, before_full) = (past_cap.partial_resync_count(), past_cap.full_resync_count());
+    let (before_partial, before_full) = (
+        past_cap.partial_resync_count(),
+        past_cap.full_resync_count(),
+    );
     assert_eq!(
         past_cap.plan_replica_resume("slow", 0, past_cap.wal_buffer.oldest_lsn()),
         ResumeMode::FullRebootstrap {
@@ -647,7 +677,10 @@ fn plan_replica_resume_partial_within_window_full_past_cap() {
         }
     );
     assert_eq!(
-        (past_cap.partial_resync_count(), past_cap.full_resync_count()),
+        (
+            past_cap.partial_resync_count(),
+            past_cap.full_resync_count()
+        ),
         (before_partial, before_full + 1)
     );
 }
@@ -732,7 +765,10 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
 
     let reopened = LogicalWalSpool::open(tmp.path()).expect("reopen spool");
     assert_eq!(
-        (reopened.current_lsn(), reopened.oldest_lsn().expect("oldest")),
+        (
+            reopened.current_lsn(),
+            reopened.oldest_lsn().expect("oldest")
+        ),
         (33, Some(21))
     );
 }
@@ -779,9 +815,15 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     primary.ack_replica_lsn("r1", 3_500, 3_500);
 
     // Fork pinned at LSN 1500 caps pruning (target = 1500 - 1024 = 476 < 1 + 2048 -> None).
-    assert_eq!(primary.maybe_prune_logical_wal_spool(&[1_500]).unwrap(), None);
+    assert_eq!(
+        primary.maybe_prune_logical_wal_spool(&[1_500]).unwrap(),
+        None
+    );
     // Without fork pin, floor=3500 -> target=2476 >= 1+2048 -> prunes through 2476.
-    assert_eq!(primary.maybe_prune_logical_wal_spool(&[]).unwrap(), Some(2_476));
+    assert_eq!(
+        primary.maybe_prune_logical_wal_spool(&[]).unwrap(),
+        Some(2_476)
+    );
     assert_eq!(
         primary
             .logical_wal_spool

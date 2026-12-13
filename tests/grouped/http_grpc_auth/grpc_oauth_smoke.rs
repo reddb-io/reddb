@@ -33,7 +33,11 @@ fn validator_for(issuer: &str, audience: &str) -> Arc<OAuthValidator> {
         ..OAuthConfig::default()
     };
     let v = OAuthValidator::with_verifier(cfg, Box::new(|_, _, _| Ok(())));
-    v.set_jwks(vec![Jwk { kid: "k1".into(), alg: "RS256".into(), key_bytes: Vec::new() }]);
+    v.set_jwks(vec![Jwk {
+        kid: "k1".into(),
+        alg: "RS256".into(),
+        key_bytes: Vec::new(),
+    }]);
     Arc::new(v)
 }
 
@@ -44,7 +48,10 @@ fn decoded_jwt(iss: &str, aud: &str, exp_off: i64, nbf_off: i64, role: Option<&s
         extra.insert("role".into(), r.into());
     }
     DecodedJwt {
-        header: JwtHeader { alg: "RS256".into(), kid: Some("k1".into()) },
+        header: JwtHeader {
+            alg: "RS256".into(),
+            kid: Some("k1".into()),
+        },
         claims: JwtClaims {
             iss: Some(iss.into()),
             sub: Some("alice".into()),
@@ -67,7 +74,9 @@ fn encode_jwt(claims: &serde_json::Value) -> String {
     format!("{h}.{p}.{s}")
 }
 
-async fn spawn_oauth_grpc(require_auth: bool) -> (support::TempDbFile, String, tokio::task::JoinHandle<()>) {
+async fn spawn_oauth_grpc(
+    require_auth: bool,
+) -> (support::TempDbFile, String, tokio::task::JoinHandle<()>) {
     let port = pick_port();
     let addr = format!("127.0.0.1:{port}");
     let mut auth_cfg = AuthConfig::default();
@@ -80,17 +89,24 @@ async fn spawn_oauth_grpc(require_auth: bool) -> (support::TempDbFile, String, t
     let (db, runtime) = support::persistent_runtime("grpc-oauth");
     let server = RedDBGrpcServer::with_options(
         runtime,
-        GrpcServerOptions { bind_addr: addr.clone(), tls: None },
+        GrpcServerOptions {
+            bind_addr: addr.clone(),
+            tls: None,
+        },
         Arc::new(AuthStore::new(auth_cfg)),
     )
     .with_oauth_validator(validator_for(ISSUER, AUDIENCE));
-    let handle = tokio::spawn(async move { let _ = server.serve().await; });
+    let handle = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
     wait_for_port(port, 5000).await;
     (db, addr, handle)
 }
 
 async fn call_health_with_bearer(addr: &str, bearer: &str) -> Result<(), tonic::Status> {
-    let mut client = RedDbClient::connect(format!("http://{addr}")).await.expect("connect");
+    let mut client = RedDbClient::connect(format!("http://{addr}"))
+        .await
+        .expect("connect");
     let mut req = tonic::Request::new(Empty {});
     let val: MetadataValue<_> = format!("Bearer {bearer}").parse().expect("bearer metadata");
     req.metadata_mut().insert("authorization", val);
@@ -101,36 +117,50 @@ async fn call_health_with_bearer(addr: &str, bearer: &str) -> Result<(), tonic::
 async fn oauth_validator_unit_accepts_valid_token() {
     let v = validator_for(ISSUER, AUDIENCE);
     let token = decoded_jwt(ISSUER, AUDIENCE, 3600, -60, Some("write"));
-    let id = v.validate(&token, now_secs(), |_| None).expect("valid token");
+    let id = v
+        .validate(&token, now_secs(), |_| None)
+        .expect("valid token");
     assert_eq!(id.username, "alice");
     assert_eq!(id.role, Role::Write);
 }
 
 #[tokio::test]
 async fn oauth_validator_rejects_expired() {
-    let res = validator_for(ISSUER, AUDIENCE)
-        .validate(&decoded_jwt(ISSUER, AUDIENCE, -60, -3600, None), now_secs(), |_| None);
+    let res = validator_for(ISSUER, AUDIENCE).validate(
+        &decoded_jwt(ISSUER, AUDIENCE, -60, -3600, None),
+        now_secs(),
+        |_| None,
+    );
     assert!(matches!(res, Err(OAuthError::Expired { .. })));
 }
 
 #[tokio::test]
 async fn oauth_validator_rejects_wrong_issuer() {
-    let res = validator_for(ISSUER, AUDIENCE)
-        .validate(&decoded_jwt("https://evil.example.com", AUDIENCE, 3600, -60, None), now_secs(), |_| None);
+    let res = validator_for(ISSUER, AUDIENCE).validate(
+        &decoded_jwt("https://evil.example.com", AUDIENCE, 3600, -60, None),
+        now_secs(),
+        |_| None,
+    );
     assert!(matches!(res, Err(OAuthError::WrongIssuer { .. })));
 }
 
 #[tokio::test]
 async fn oauth_validator_rejects_wrong_audience() {
-    let res = validator_for(ISSUER, AUDIENCE)
-        .validate(&decoded_jwt(ISSUER, "other-service", 3600, -60, None), now_secs(), |_| None);
+    let res = validator_for(ISSUER, AUDIENCE).validate(
+        &decoded_jwt(ISSUER, "other-service", 3600, -60, None),
+        now_secs(),
+        |_| None,
+    );
     assert!(matches!(res, Err(OAuthError::WrongAudience { .. })));
 }
 
 #[tokio::test]
 async fn oauth_validator_rejects_not_yet_valid() {
-    let res = validator_for(ISSUER, AUDIENCE)
-        .validate(&decoded_jwt(ISSUER, AUDIENCE, 7200, 3600, None), now_secs(), |_| None);
+    let res = validator_for(ISSUER, AUDIENCE).validate(
+        &decoded_jwt(ISSUER, AUDIENCE, 7200, 3600, None),
+        now_secs(),
+        |_| None,
+    );
     assert!(matches!(res, Err(OAuthError::NotYetValid { .. })));
 }
 

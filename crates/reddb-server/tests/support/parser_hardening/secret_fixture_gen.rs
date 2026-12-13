@@ -13,7 +13,6 @@
 //! tests stay reproducible. Each call site should pass a fixed
 //! seed.
 
-
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Deterministic alphanumeric body of length `len`. Tiny LCG keyed

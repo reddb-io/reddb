@@ -371,13 +371,25 @@ mod tests {
     #[test]
     fn data_model_partition_local_ack_ha_parse_and_labels() {
         for m in DURABLE {
-            assert!(m.is_durable() && !m.allows_ephemeral_local(), "{}", m.label());
+            assert!(
+                m.is_durable() && !m.allows_ephemeral_local(),
+                "{}",
+                m.label()
+            );
         }
         for m in LOCAL_ELIGIBLE {
-            assert!(!m.is_durable() && m.allows_ephemeral_local(), "{}", m.label());
+            assert!(
+                !m.is_durable() && m.allows_ephemeral_local(),
+                "{}",
+                m.label()
+            );
         }
         assert!(is_local_ack(CommitPolicy::Local) && is_local_ack(CommitPolicy::AckN(0)));
-        for p in [CommitPolicy::AckN(1), CommitPolicy::Quorum, CommitPolicy::RemoteWal] {
+        for p in [
+            CommitPolicy::AckN(1),
+            CommitPolicy::Quorum,
+            CommitPolicy::RemoteWal,
+        ] {
             assert!(!is_local_ack(p));
         }
         for s in ["true", "1", "YES", "declared"] {
@@ -388,61 +400,162 @@ mod tests {
         }
         assert_eq!(HaIntent::default(), HaIntent::None);
         assert_eq!(ResolutionSource::ClusterDefault.label(), "cluster_default");
-        assert_eq!(ResolutionSource::CollectionOverride.label(), "collection_override");
+        assert_eq!(
+            ResolutionSource::CollectionOverride.label(),
+            "collection_override"
+        );
     }
 
     #[test]
     fn commit_policy_resolution_guardrails_overrides_and_failover_implications() {
         // Cluster default, collection override, determinism, and failover eligibility.
-        let def = resolve_commit_policy(CommitPolicy::Quorum, None, CollectionDataModel::Transactional, HaIntent::Declared).unwrap();
+        let def = resolve_commit_policy(
+            CommitPolicy::Quorum,
+            None,
+            CollectionDataModel::Transactional,
+            HaIntent::Declared,
+        )
+        .unwrap();
         assert_eq!(
-            (def.effective, def.source, def.guardrail, def.failover_eligibility()),
-            (CommitPolicy::Quorum, ResolutionSource::ClusterDefault, GuardrailDisposition::Satisfied, FailoverEligibility::RequiresWatermarkCoverage)
+            (
+                def.effective,
+                def.source,
+                def.guardrail,
+                def.failover_eligibility()
+            ),
+            (
+                CommitPolicy::Quorum,
+                ResolutionSource::ClusterDefault,
+                GuardrailDisposition::Satisfied,
+                FailoverEligibility::RequiresWatermarkCoverage
+            )
         );
-        let ov = resolve_commit_policy(CommitPolicy::AckN(1), Some(CommitPolicy::Quorum), CollectionDataModel::Audit, HaIntent::Declared).unwrap();
-        assert_eq!((ov.effective, ov.source, ov.guardrail), (CommitPolicy::Quorum, ResolutionSource::CollectionOverride, GuardrailDisposition::Satisfied));
+        let ov = resolve_commit_policy(
+            CommitPolicy::AckN(1),
+            Some(CommitPolicy::Quorum),
+            CollectionDataModel::Audit,
+            HaIntent::Declared,
+        )
+        .unwrap();
         assert_eq!(
-            resolve_commit_policy(CommitPolicy::AckN(1), Some(CommitPolicy::Quorum), CollectionDataModel::Vault, HaIntent::Declared),
-            resolve_commit_policy(CommitPolicy::AckN(1), Some(CommitPolicy::Quorum), CollectionDataModel::Vault, HaIntent::Declared)
+            (ov.effective, ov.source, ov.guardrail),
+            (
+                CommitPolicy::Quorum,
+                ResolutionSource::CollectionOverride,
+                GuardrailDisposition::Satisfied
+            )
+        );
+        assert_eq!(
+            resolve_commit_policy(
+                CommitPolicy::AckN(1),
+                Some(CommitPolicy::Quorum),
+                CollectionDataModel::Vault,
+                HaIntent::Declared
+            ),
+            resolve_commit_policy(
+                CommitPolicy::AckN(1),
+                Some(CommitPolicy::Quorum),
+                CollectionDataModel::Vault,
+                HaIntent::Declared
+            )
         );
 
-        let durable = resolve_commit_policy(CommitPolicy::AckN(2), None, CollectionDataModel::Queue, HaIntent::Declared).unwrap();
-        assert!(durable.requires_durable_watermark() && durable.failover_eligibility() == FailoverEligibility::RequiresWatermarkCoverage);
+        let durable = resolve_commit_policy(
+            CommitPolicy::AckN(2),
+            None,
+            CollectionDataModel::Queue,
+            HaIntent::Declared,
+        )
+        .unwrap();
+        assert!(
+            durable.requires_durable_watermark()
+                && durable.failover_eligibility() == FailoverEligibility::RequiresWatermarkCoverage
+        );
 
         // Request override may strengthen floor but rejects weakening.
-        let local_floor = resolve_commit_policy(CommitPolicy::Local, None, CollectionDataModel::Transactional, HaIntent::None).unwrap();
-        let strengthened = resolve_request_commit_policy(local_floor, Some(CommitPolicy::Quorum)).unwrap();
-        assert_eq!((strengthened.effective, strengthened.source), (CommitPolicy::Quorum, ResolutionSource::RequestOverride));
+        let local_floor = resolve_commit_policy(
+            CommitPolicy::Local,
+            None,
+            CollectionDataModel::Transactional,
+            HaIntent::None,
+        )
+        .unwrap();
+        let strengthened =
+            resolve_request_commit_policy(local_floor, Some(CommitPolicy::Quorum)).unwrap();
+        assert_eq!(
+            (strengthened.effective, strengthened.source),
+            (CommitPolicy::Quorum, ResolutionSource::RequestOverride)
+        );
 
         let weak_err = resolve_request_commit_policy(def, Some(CommitPolicy::AckN(1))).unwrap_err();
         assert_eq!(
             weak_err,
-            CommitPolicyViolation::RequestBelowResolvedFloor { floor: CommitPolicy::Quorum, requested: CommitPolicy::AckN(1) }
+            CommitPolicyViolation::RequestBelowResolvedFloor {
+                floor: CommitPolicy::Quorum,
+                requested: CommitPolicy::AckN(1)
+            }
         );
         assert_eq!(weak_err.code(), "COMMIT_POLICY_BELOW_FLOOR");
 
         // Ephemeral/cache models allow Local & AckN(0) under HA with documented loss window.
         for m in LOCAL_ELIGIBLE {
-            let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared).unwrap();
+            let r =
+                resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared).unwrap();
             assert_eq!(
-                (r.effective, r.guardrail, r.failover_eligibility(), r.requires_durable_watermark()),
-                (CommitPolicy::Local, GuardrailDisposition::EphemeralLocalAllowed, FailoverEligibility::LocalAckDataLossWindow, false)
+                (
+                    r.effective,
+                    r.guardrail,
+                    r.failover_eligibility(),
+                    r.requires_durable_watermark()
+                ),
+                (
+                    CommitPolicy::Local,
+                    GuardrailDisposition::EphemeralLocalAllowed,
+                    FailoverEligibility::LocalAckDataLossWindow,
+                    false
+                )
             );
-            let r0 = resolve_commit_policy(CommitPolicy::Quorum, Some(CommitPolicy::AckN(0)), m, HaIntent::Declared).unwrap();
+            let r0 = resolve_commit_policy(
+                CommitPolicy::Quorum,
+                Some(CommitPolicy::AckN(0)),
+                m,
+                HaIntent::Declared,
+            )
+            .unwrap();
             assert_eq!(r0.guardrail, GuardrailDisposition::EphemeralLocalAllowed);
         }
 
         // Durable models reject Local & AckN(0) under HA, but allow them when HA is not declared.
         for m in DURABLE {
-            let e_def = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared).unwrap_err();
-            assert_eq!(e_def, CommitPolicyViolation::DurableLocalUnderHa { model: m, source: ResolutionSource::ClusterDefault });
+            let e_def = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared)
+                .unwrap_err();
+            assert_eq!(
+                e_def,
+                CommitPolicyViolation::DurableLocalUnderHa {
+                    model: m,
+                    source: ResolutionSource::ClusterDefault
+                }
+            );
             assert!(e_def.message().contains(m.label()));
             assert_eq!(
-                resolve_commit_policy(CommitPolicy::Quorum, Some(CommitPolicy::AckN(0)), m, HaIntent::Declared).unwrap_err(),
-                CommitPolicyViolation::DurableLocalUnderHa { model: m, source: ResolutionSource::CollectionOverride }
+                resolve_commit_policy(
+                    CommitPolicy::Quorum,
+                    Some(CommitPolicy::AckN(0)),
+                    m,
+                    HaIntent::Declared
+                )
+                .unwrap_err(),
+                CommitPolicyViolation::DurableLocalUnderHa {
+                    model: m,
+                    source: ResolutionSource::CollectionOverride
+                }
             );
-            let non_ha = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::None).unwrap();
-            assert_eq!((non_ha.effective, non_ha.guardrail), (CommitPolicy::Local, GuardrailDisposition::NotApplicable));
+            let non_ha =
+                resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::None).unwrap();
+            assert_eq!(
+                (non_ha.effective, non_ha.guardrail),
+                (CommitPolicy::Local, GuardrailDisposition::NotApplicable)
+            );
         }
     }
 }

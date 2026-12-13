@@ -42,7 +42,8 @@ fn rot_bit(path: &Path, offset: u64) {
     let mut byte = [0u8; 1];
     file.read_exact(&mut byte).expect("read byte");
     file.seek(SeekFrom::Start(offset)).expect("seek");
-    file.write_all(&[byte[0] ^ 0x01]).expect("write flipped byte");
+    file.write_all(&[byte[0] ^ 0x01])
+        .expect("write flipped byte");
     file.sync_all().expect("sync_all");
 }
 
@@ -65,7 +66,13 @@ fn read_snap(open: &EmbeddedRdbOpen) -> Option<Vec<u8>> {
 fn artifact_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("read_dir")
-        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().to_string())
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
         .collect();
     names.sort();
     names
@@ -99,7 +106,10 @@ fn embedded_combined_open_supports_empty_snapshot() {
     let (_dir, path) = temp_rdb("combined-empty");
     let expected = EmbeddedRdbArtifact::create(&path).expect("create empty database");
     let (open, snapshot) = EmbeddedRdbArtifact::open_with_snapshot(&path).expect("open");
-    assert_eq!(open.selected_superblock.generation, expected.selected_superblock.generation);
+    assert_eq!(
+        open.selected_superblock.generation,
+        expected.selected_superblock.generation
+    );
     assert_eq!(snapshot, None);
 }
 
@@ -107,7 +117,11 @@ fn embedded_combined_open_supports_empty_snapshot() {
 fn nonblocking_format_probes_reject_active_writer_and_reopen_after_release() {
     let (_dir, path) = temp_rdb("nonblocking-probe");
     EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-committed snapshot").expect("create");
-    let writer = OpenOptions::new().read(true).write(true).open(&path).expect("writer");
+    let writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("writer");
     fs2::FileExt::try_lock_exclusive(&writer).expect("writer lock");
     assert!(EmbeddedRdbArtifact::try_open(&path).is_err());
     assert!(EmbeddedRdbArtifact::try_open_with_snapshot(&path).is_err());
@@ -115,8 +129,12 @@ fn nonblocking_format_probes_reject_active_writer_and_reopen_after_release() {
     drop(writer);
     EmbeddedRdbArtifact::try_open(&path).expect("unlocked probe");
     EmbeddedRdbArtifact::try_open_strict_manifest(&path).expect("unlocked manifest");
-    let (_, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(&path).expect("unlocked snapshot");
-    assert_eq!(snapshot.as_deref(), Some(b"RDST-committed snapshot".as_slice()));
+    let (_, snapshot) =
+        EmbeddedRdbArtifact::try_open_with_snapshot(&path).expect("unlocked snapshot");
+    assert_eq!(
+        snapshot.as_deref(),
+        Some(b"RDST-committed snapshot".as_slice())
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -137,9 +155,13 @@ fn warm_append_reads_bounded_metadata_for_large_snapshot() {
     EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot).expect("create snapshot");
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("warm cache");
     let before = bytes_read();
-    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"second".to_vec()]).expect("warm append");
+    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"second".to_vec()])
+        .expect("warm append");
     let read_bytes = bytes_read() - before;
-    assert!(read_bytes < 128 * 1024, "warm append read {read_bytes} bytes");
+    assert!(
+        read_bytes < 128 * 1024,
+        "warm append read {read_bytes} bytes"
+    );
     assert_eq!(read_snap(&open), Some(snapshot));
     assert_eq!(read_wal(&open), [b"first".to_vec(), b"second".to_vec()]);
 }
@@ -148,7 +170,8 @@ fn warm_append_reads_bounded_metadata_for_large_snapshot() {
 fn append_revalidates_snapshot_after_external_corruption() {
     let (_dir, path) = temp_rdb("append-snapshot-corruption");
     EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-original").expect("create");
-    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("populate cache");
+    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()])
+        .expect("populate cache");
     rot_bit(&path, open.manifest.snapshot_offset + 5);
     let error = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"second".to_vec()])
         .expect_err("changed file must trigger snapshot checksum validation");
@@ -167,7 +190,8 @@ fn append_revalidates_replacement_snapshot_with_identical_roots() {
     let (dir, path) = temp_rdb("append-replacement-snapshot");
     let replacement = dir.path().join("replacement.rdb");
     EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-original").expect("create");
-    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("populate cache");
+    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()])
+        .expect("populate cache");
     fs::copy(&path, &replacement).expect("copy identical roots");
     rot_bit(&replacement, open.manifest.snapshot_offset + 5);
     fs::rename(&replacement, &path).expect("replace inode");
@@ -186,9 +210,11 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
         let point = std::env::var_os("REDDB_EMBEDDED_RDB_CRASH_AT").expect("crash point");
         std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
         let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("writer fence");
-        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"warm".to_vec()]).expect("warm child cache");
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"warm".to_vec()])
+            .expect("warm child cache");
         std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", point);
-        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"crash".to_vec()]).expect("crash append");
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"crash".to_vec()])
+            .expect("crash append");
         panic!("crash injection did not exit");
     }
     let dir = temp_dir("warm-append-crash");
@@ -210,7 +236,9 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
         );
         match point {
             "wal_after_frame_write" | "wal_after_frame_sync" => assert_eq!(recovered, [b"warm"]),
-            "wal_after_superblock_sync" => assert_eq!(recovered, [b"warm".to_vec(), b"crash".to_vec()]),
+            "wal_after_superblock_sync" => {
+                assert_eq!(recovered, [b"warm".to_vec(), b"crash".to_vec()])
+            }
             _ => {}
         }
         let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"after".to_vec()])
@@ -225,21 +253,28 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
 fn append_tail_survives_external_writer_checkpoint_and_replacement() {
     const CHILD_PATH: &str = "REDDB_APPEND_TAIL_CHILD_PATH";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
-        EmbeddedRdbArtifact::append_wal_payloads(path, &[b"external".to_vec()]).expect("external append");
+        EmbeddedRdbArtifact::append_wal_payloads(path, &[b"external".to_vec()])
+            .expect("external append");
         return;
     }
     let (dir, path) = temp_rdb("append-tail");
     EmbeddedRdbArtifact::create(&path).expect("create");
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("append");
     let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", "append_tail_survives_external_writer_checkpoint_and_replacement"])
+        .args([
+            "--exact",
+            "append_tail_survives_external_writer_checkpoint_and_replacement",
+        ])
         .env(CHILD_PATH, &path)
         .output()
         .expect("external writer");
     assert!(child.status.success(), "{child:?}");
     let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"last".to_vec()])
         .expect("append after external writer");
-    assert_eq!(read_wal(&open), [b"first".to_vec(), b"external".to_vec(), b"last".to_vec()]);
+    assert_eq!(
+        read_wal(&open),
+        [b"first".to_vec(), b"external".to_vec(), b"last".to_vec()]
+    );
 
     EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-snapshot").expect("checkpoint");
     let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"after checkpoint".to_vec()])
@@ -253,14 +288,18 @@ fn append_tail_survives_external_writer_checkpoint_and_replacement() {
     fs::rename(&replacement, &path).expect("replace file");
     let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"final".to_vec()])
         .expect("append after replacement");
-    assert_eq!(read_wal(&open), [b"replacement".to_vec(), b"final".to_vec()]);
+    assert_eq!(
+        read_wal(&open),
+        [b"replacement".to_vec(), b"final".to_vec()]
+    );
 }
 
 #[test]
 fn append_refuses_an_externally_corrupted_published_tail() {
     let (_dir, path) = temp_rdb("append-corrupt-tail");
     EmbeddedRdbArtifact::create(&path).expect("create");
-    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"durable".to_vec()]).expect("append");
+    let open =
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"durable".to_vec()]).expect("append");
     let offset = open.manifest.wal_recovery_boundary - 1;
     rot_bit(&path, offset);
     let error = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"unreachable".to_vec()])
@@ -269,7 +308,10 @@ fn append_refuses_an_externally_corrupted_published_tail() {
     rot_bit(&path, offset);
     let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"after repair".to_vec()])
         .expect("append after repair");
-    assert_eq!(read_wal(&open), [b"durable".to_vec(), b"after repair".to_vec()]);
+    assert_eq!(
+        read_wal(&open),
+        [b"durable".to_vec(), b"after repair".to_vec()]
+    );
 }
 
 #[test]
@@ -278,23 +320,32 @@ fn append_invalidates_replacement_with_identical_superblocks() {
     let replacement = dir.path().join("replacement.rdb");
     let donor = dir.path().join("donor.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create");
-    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"original".to_vec()]).expect("original");
+    let open =
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"original".to_vec()]).expect("original");
     fs::copy(&path, &replacement).expect("copy original headers");
     EmbeddedRdbArtifact::create(&donor).expect("create donor");
-    let donor_open = EmbeddedRdbArtifact::append_wal_payloads(&donor, &[b"replaced".to_vec()]).expect("donor");
-    assert_eq!(open.manifest.wal_live_bytes, donor_open.manifest.wal_live_bytes);
+    let donor_open =
+        EmbeddedRdbArtifact::append_wal_payloads(&donor, &[b"replaced".to_vec()]).expect("donor");
+    assert_eq!(
+        open.manifest.wal_live_bytes,
+        donor_open.manifest.wal_live_bytes
+    );
 
     let mut frame = vec![0; usize::try_from(open.manifest.wal_live_bytes).expect("frame length")];
     let mut file = fs::File::open(&donor).expect("read donor");
-    file.seek(SeekFrom::Start(donor_open.manifest.wal_region_offset)).expect("seek");
+    file.seek(SeekFrom::Start(donor_open.manifest.wal_region_offset))
+        .expect("seek");
     file.read_exact(&mut frame).expect("read donor frame");
     write_at(&replacement, open.manifest.wal_region_offset, &frame);
     assert_eq!(
-        EmbeddedRdbArtifact::open(&replacement).expect("open replacement").selected_superblock,
+        EmbeddedRdbArtifact::open(&replacement)
+            .expect("open replacement")
+            .selected_superblock,
         open.selected_superblock
     );
     fs::rename(&replacement, &path).expect("replace pathname");
-    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"last".to_vec()]).expect("extend CRC");
+    let open =
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"last".to_vec()]).expect("extend CRC");
     assert_eq!(read_wal(&open), [b"replaced".to_vec(), b"last".to_vec()]);
 }
 
@@ -302,12 +353,30 @@ fn append_invalidates_replacement_with_identical_superblocks() {
 fn create_open_embedded_rdb_uses_one_required_artifact() {
     let (dir, path) = temp_rdb("create_open");
     let created = EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-    assert_eq!((created.selected_superblock.copy_index, created.selected_superblock.generation), (1, 2));
-    assert_eq!(created.selected_superblock.manifest_offset, EMBEDDED_RDB_MANIFEST_0_OFFSET);
-    assert_eq!(created.manifest.wal_recovery_boundary, created.manifest.wal_region_offset);
+    assert_eq!(
+        (
+            created.selected_superblock.copy_index,
+            created.selected_superblock.generation
+        ),
+        (1, 2)
+    );
+    assert_eq!(
+        created.selected_superblock.manifest_offset,
+        EMBEDDED_RDB_MANIFEST_0_OFFSET
+    );
+    assert_eq!(
+        created.manifest.wal_recovery_boundary,
+        created.manifest.wal_region_offset
+    );
 
     let reopened = EmbeddedRdbArtifact::open(&path).expect("open embedded rdb");
-    assert_eq!((reopened.selected_superblock.copy_index, reopened.selected_superblock.generation), (1, 2));
+    assert_eq!(
+        (
+            reopened.selected_superblock.copy_index,
+            reopened.selected_superblock.generation
+        ),
+        (1, 2)
+    );
     assert_eq!(reopened.manifest.checksum, created.manifest.checksum);
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
 }
@@ -318,32 +387,50 @@ fn open_falls_back_to_older_superblock_when_newer_copy_is_invalid() {
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
     write_at(&path, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET + 64, &[0xA5]);
     let reopened = EmbeddedRdbArtifact::open(&path).expect("open falls back");
-    assert_eq!((reopened.selected_superblock.copy_index, reopened.selected_superblock.generation), (0, 1));
+    assert_eq!(
+        (
+            reopened.selected_superblock.copy_index,
+            reopened.selected_superblock.generation
+        ),
+        (0, 1)
+    );
 }
 
 #[test]
 fn manifest_bit_rot_fails_the_open_didactically_instead_of_falling_back() {
     let (_dir, path) = temp_rdb("manifest_checksum");
     let created = EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-    assert_eq!(created.selected_superblock.manifest_offset, EMBEDDED_RDB_MANIFEST_0_OFFSET);
+    assert_eq!(
+        created.selected_superblock.manifest_offset,
+        EMBEDDED_RDB_MANIFEST_0_OFFSET
+    );
     rot_bit(&path, EMBEDDED_RDB_MANIFEST_0_OFFSET + 20);
 
     let strict_msg = EmbeddedRdbArtifact::open_strict_manifest(&path)
         .expect_err("manifest corruption fails")
         .to_string();
-    assert!(strict_msg.contains("manifest checksum mismatch"), "{strict_msg}");
+    assert!(
+        strict_msg.contains("manifest checksum mismatch"),
+        "{strict_msg}"
+    );
 
     let open_msg = EmbeddedRdbArtifact::open(&path)
         .expect_err("open must not paper over bit rot")
         .to_string();
-    assert!(open_msg.contains("manifest zone") && open_msg.contains("salvage"), "{open_msg}");
+    assert!(
+        open_msg.contains("manifest zone") && open_msg.contains("salvage"),
+        "{open_msg}"
+    );
 }
 
 #[test]
 fn a_checkpoint_publishes_the_manifest_into_the_inactive_slot() {
     let (_dir, path) = temp_rdb("manifest_pingpong");
     let created = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("create");
-    assert_eq!(created.selected_superblock.manifest_offset, EMBEDDED_RDB_MANIFEST_0_OFFSET);
+    assert_eq!(
+        created.selected_superblock.manifest_offset,
+        EMBEDDED_RDB_MANIFEST_0_OFFSET
+    );
 
     let checkpointed = EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2").expect("checkpoint");
     assert_eq!(
@@ -353,7 +440,8 @@ fn a_checkpoint_publishes_the_manifest_into_the_inactive_slot() {
 
     let mut file = OpenOptions::new().read(true).open(&path).expect("open");
     let mut slot0 = vec![0u8; 32];
-    file.seek(SeekFrom::Start(EMBEDDED_RDB_MANIFEST_0_OFFSET)).expect("seek");
+    file.seek(SeekFrom::Start(EMBEDDED_RDB_MANIFEST_0_OFFSET))
+        .expect("seek");
     file.read_exact(&mut slot0).expect("read_exact");
     assert_eq!(&slot0[0..8], b"RDBMNFS1");
 
@@ -368,8 +456,15 @@ fn a_checkpoint_publishes_the_manifest_into_the_inactive_slot() {
 fn a_superblock_naming_a_manifest_outside_the_zone_is_refused() {
     let (_dir, path) = temp_rdb("manifest_misdirected");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-    for offset in [EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET] {
-        write_at(&path, offset + 25, &EMBEDDED_RDB_MANIFEST_ZONE_END.to_le_bytes());
+    for offset in [
+        EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
+        EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
+    ] {
+        write_at(
+            &path,
+            offset + 25,
+            &EMBEDDED_RDB_MANIFEST_ZONE_END.to_le_bytes(),
+        );
     }
     let msg = EmbeddedRdbArtifact::open(&path)
         .expect_err("a forged pointer must not be chased")
@@ -386,8 +481,13 @@ fn embedded_wal_frames_are_versioned_ordered_and_chained() {
     let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
     assert_eq!(read_wal(&artifact), initial);
 
-    let first_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(&[b"first".to_vec()]).expect("len");
-    write_at(&path, artifact.manifest.wal_region_offset + first_len + 28, &[0xFF]);
+    let first_len =
+        EmbeddedRdbArtifact::wal_payloads_encoded_len(&[b"first".to_vec()]).expect("len");
+    write_at(
+        &path,
+        artifact.manifest.wal_region_offset + first_len + 28,
+        &[0xFF],
+    );
 
     let artifact = EmbeddedRdbArtifact::open(&path).expect("open corrupted artifact");
     assert_eq!(read_wal(&artifact), vec![b"first".to_vec()]);
@@ -398,28 +498,50 @@ fn embedded_wal_recovery_ignores_corrupt_or_truncated_tail_frame() {
     let dir = temp_dir("wal_tail");
     let corrupt_path = dir.path().join("corrupt.rdb");
     EmbeddedRdbArtifact::create(&corrupt_path).expect("create corrupt artifact");
-    EmbeddedRdbArtifact::append_wal_payloads(&corrupt_path, &[b"durable".to_vec(), b"tail".to_vec()])
-        .expect("append wal frames");
+    EmbeddedRdbArtifact::append_wal_payloads(
+        &corrupt_path,
+        &[b"durable".to_vec(), b"tail".to_vec()],
+    )
+    .expect("append wal frames");
     let artifact = EmbeddedRdbArtifact::open(&corrupt_path).expect("open artifact");
-    write_at(&corrupt_path, artifact.manifest.wal_recovery_boundary - 1, &[0x00]);
-    assert_eq!(read_wal(&EmbeddedRdbArtifact::open(&corrupt_path).expect("open")), vec![b"durable".to_vec()]);
+    write_at(
+        &corrupt_path,
+        artifact.manifest.wal_recovery_boundary - 1,
+        &[0x00],
+    );
+    assert_eq!(
+        read_wal(&EmbeddedRdbArtifact::open(&corrupt_path).expect("open")),
+        vec![b"durable".to_vec()]
+    );
 
     let truncated_path = dir.path().join("truncated.rdb");
     EmbeddedRdbArtifact::create(&truncated_path).expect("create truncated artifact");
-    EmbeddedRdbArtifact::append_wal_payloads(&truncated_path, &[b"durable".to_vec(), b"tail".to_vec()])
-        .expect("append wal frames");
+    EmbeddedRdbArtifact::append_wal_payloads(
+        &truncated_path,
+        &[b"durable".to_vec(), b"tail".to_vec()],
+    )
+    .expect("append wal frames");
     let artifact = EmbeddedRdbArtifact::open(&truncated_path).expect("open artifact");
-    let file = OpenOptions::new().read(true).write(true).open(&truncated_path).expect("open");
-    file.set_len(artifact.manifest.wal_recovery_boundary - 2).expect("set_len");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&truncated_path)
+        .expect("open");
+    file.set_len(artifact.manifest.wal_recovery_boundary - 2)
+        .expect("set_len");
     file.sync_all().expect("sync_all");
-    assert_eq!(read_wal(&EmbeddedRdbArtifact::open(&truncated_path).expect("open")), vec![b"durable".to_vec()]);
+    assert_eq!(
+        read_wal(&EmbeddedRdbArtifact::open(&truncated_path).expect("open")),
+        vec![b"durable".to_vec()]
+    );
 }
 
 #[test]
 fn embedded_wal_checkpoint_fence_allows_wrap_after_quiescing_region() {
     let (_dir, path) = temp_rdb("wal_wrap_after_checkpoint");
     let created = EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-    let empty_frame_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(&[Vec::new()]).expect("len");
+    let empty_frame_len =
+        EmbeddedRdbArtifact::wal_payloads_encoded_len(&[Vec::new()]).expect("len");
     let prefill = vec![0xA5; (created.manifest.wal_region_bytes - empty_frame_len - 8) as usize];
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[prefill]).expect("append prefill frame");
 
@@ -429,7 +551,8 @@ fn embedded_wal_checkpoint_fence_allows_wrap_after_quiescing_region() {
         pre_checkpoint.manifest.wal_region_offset + pre_checkpoint.manifest.wal_region_bytes - 8
     );
 
-    let checkpointed = EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-checkpoint").expect("checkpoint");
+    let checkpointed =
+        EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-checkpoint").expect("checkpoint");
     assert_eq!(
         checkpointed.manifest.wal_recovery_boundary, pre_checkpoint.manifest.wal_recovery_boundary,
         "checkpointing proves the old frames reclaimable but keeps the append fence at the tail"
@@ -454,13 +577,22 @@ fn embedded_wal_checkpoint_fence_allows_wrap_after_quiescing_region() {
 #[test]
 fn embedded_wal_crash_injection_preserves_last_published_prefix() {
     const TEST_NAME: &str = "embedded_wal_crash_injection_preserves_last_published_prefix";
-    if std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_OP").ok().as_deref() == Some("wal") {
-        let path = PathBuf::from(std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("path"));
+    if std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_OP")
+        .ok()
+        .as_deref()
+        == Some("wal")
+    {
+        let path =
+            PathBuf::from(std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("path"));
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"crash".to_vec()]).expect("crash frame");
         std::process::exit(0);
     }
     let dir = temp_dir("wal_crash_inject");
-    for point in ["wal_after_frame_write", "wal_after_frame_sync", "wal_after_superblock_write"] {
+    for point in [
+        "wal_after_frame_write",
+        "wal_after_frame_sync",
+        "wal_after_superblock_write",
+    ] {
         let path = dir.path().join(format!("{point}.rdb"));
         EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"base".to_vec()]).expect("append base");
@@ -468,13 +600,17 @@ fn embedded_wal_crash_injection_preserves_last_published_prefix() {
 
         let payloads = read_wal(&EmbeddedRdbArtifact::open(&path).expect("open after crash"));
         assert!(
-            payloads == vec![b"base".to_vec()] || payloads == vec![b"base".to_vec(), b"crash".to_vec()],
+            payloads == vec![b"base".to_vec()]
+                || payloads == vec![b"base".to_vec(), b"crash".to_vec()],
             "unexpected payloads after {point}: {payloads:?}"
         );
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"after".to_vec()]).expect("follow-up");
         let payloads = read_wal(&EmbeddedRdbArtifact::open(&path).expect("open follow-up"));
         assert_eq!(payloads.last(), Some(&b"after".to_vec()));
-        assert!(payloads.starts_with(&[b"base".to_vec()]), "base frame lost after {point}: {payloads:?}");
+        assert!(
+            payloads.starts_with(&[b"base".to_vec()]),
+            "base frame lost after {point}: {payloads:?}"
+        );
     }
 }
 
@@ -509,10 +645,17 @@ fn embedded_snapshot_checkpoint_is_copy_on_write_until_superblock_publish() {
     let (v1, v2) = (b"RDST-v1", b"RDST-v2-new-checkpoint");
     let created = EmbeddedRdbArtifact::create_with_snapshot(&path, v1).expect("create snapshot");
     let checkpointed = EmbeddedRdbArtifact::write_snapshot(&path, v2).expect("write checkpoint");
-    assert_ne!(checkpointed.manifest.snapshot_offset, created.manifest.snapshot_offset);
+    assert_ne!(
+        checkpointed.manifest.snapshot_offset,
+        created.manifest.snapshot_offset
+    );
     assert_eq!(read_snap(&checkpointed).as_deref(), Some(v2.as_slice()));
 
-    write_at(&path, copy_offset(checkpointed.selected_superblock.copy_index) + 64, &[0xA5]);
+    write_at(
+        &path,
+        copy_offset(checkpointed.selected_superblock.copy_index) + 64,
+        &[0xA5],
+    );
     let recovered = EmbeddedRdbArtifact::open(&path).expect("fallback to prior superblock");
     assert_eq!(read_snap(&recovered).as_deref(), Some(v1.as_slice()));
 }
@@ -527,17 +670,27 @@ fn embedded_open_skips_newer_superblock_when_snapshot_checksum_fails() {
 
     let recovered = EmbeddedRdbArtifact::open(&path).expect("fallback to prior snapshot");
     assert_eq!(read_snap(&recovered).as_deref(), Some(v1.as_slice()));
-    let (combined, snapshot) = EmbeddedRdbArtifact::open_with_snapshot(&path).expect("combined fallback");
-    assert_eq!(combined.selected_superblock.generation, recovered.selected_superblock.generation);
+    let (combined, snapshot) =
+        EmbeddedRdbArtifact::open_with_snapshot(&path).expect("combined fallback");
+    assert_eq!(
+        combined.selected_superblock.generation,
+        recovered.selected_superblock.generation
+    );
     assert_eq!(snapshot.as_deref(), Some(v1.as_slice()));
 }
 
 #[test]
 fn embedded_snapshot_crash_injection_preserves_published_snapshot() {
     const TEST_NAME: &str = "embedded_snapshot_crash_injection_preserves_published_snapshot";
-    if std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_OP").ok().as_deref() == Some("snapshot") {
-        let path = PathBuf::from(std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("path"));
-        EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-crash-checkpoint").expect("crash snapshot");
+    if std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_OP")
+        .ok()
+        .as_deref()
+        == Some("snapshot")
+    {
+        let path =
+            PathBuf::from(std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("path"));
+        EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-crash-checkpoint")
+            .expect("crash snapshot");
         std::process::exit(0);
     }
     let dir = temp_dir("snapshot_crash_inject");
@@ -552,7 +705,8 @@ fn embedded_snapshot_crash_injection_preserves_published_snapshot() {
         EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-base").expect("create base");
         run_crash_child(TEST_NAME, &path, "snapshot", point);
 
-        let snapshot = read_snap(&EmbeddedRdbArtifact::open(&path).expect("open")).expect("snapshot");
+        let snapshot =
+            read_snap(&EmbeddedRdbArtifact::open(&path).expect("open")).expect("snapshot");
         assert!(
             snapshot == b"RDST-base" || snapshot == b"RDST-crash-checkpoint",
             "unexpected snapshot after {point}: {snapshot:?}"
@@ -571,7 +725,8 @@ fn embedded_wal_growth_crash_preserves_acknowledged_prefix() {
     const IMAGE: &[u8] = b"RDST-base plus acknowledged write";
     let operation = std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_OP").ok();
     if matches!(operation.as_deref(), Some("grow" | "grown_append")) {
-        let path = PathBuf::from(std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("path"));
+        let path =
+            PathBuf::from(std::env::var("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("path"));
         if operation.as_deref() == Some("grow") {
             EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, IMAGE, 1024 * 1024)
                 .expect("child grows at checkpoint fence");
@@ -595,13 +750,18 @@ fn embedded_wal_growth_crash_preserves_acknowledged_prefix() {
         ),
         (
             "grown_append",
-            &["wal_after_frame_write", "wal_after_frame_sync", "wal_after_superblock_write"][..],
+            &[
+                "wal_after_frame_write",
+                "wal_after_frame_sync",
+                "wal_after_superblock_write",
+            ][..],
         ),
     ] {
         for point in points {
             let path = directory.path().join(format!("{op}-{point}.rdb"));
             EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-base").expect("base");
-            EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"acknowledged".to_vec()]).expect("ack");
+            EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"acknowledged".to_vec()])
+                .expect("ack");
             if op == "grown_append" {
                 EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, IMAGE, 1024 * 1024)
                     .expect("grown checkpoint");
@@ -623,8 +783,9 @@ fn embedded_wal_growth_crash_preserves_acknowledged_prefix() {
             }
             EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, IMAGE, 1024 * 1024)
                 .expect("retry checkpoint after crash");
-            let appended = EmbeddedRdbArtifact::append_wal_payloads(&path, &[vec![0x73; 128 * 1024]])
-                .expect("append into enlarged reservation");
+            let appended =
+                EmbeddedRdbArtifact::append_wal_payloads(&path, &[vec![0x73; 128 * 1024]])
+                    .expect("append into enlarged reservation");
             assert_eq!(read_snap(&appended), Some(IMAGE.to_vec()));
             assert_eq!(read_wal(&appended), vec![vec![0x73; 128 * 1024]]);
         }
@@ -650,36 +811,56 @@ fn embedded_writes_use_a_single_handle_and_leave_one_file() {
 fn unreadable_superblock_bytes_report_io_not_corruption() {
     let (_dir, path) = temp_rdb("superblock_unreadable");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-    OpenOptions::new().write(true).open(&path).expect("open").set_len(16).expect("truncate");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_len(16)
+        .expect("truncate");
     let msg = EmbeddedRdbArtifact::open(&path)
         .expect_err("a truncated read must fail the open")
         .to_string();
-    assert!(msg.contains("io error") && !msg.contains("failed validation"), "{msg}");
+    assert!(
+        msg.contains("io error") && !msg.contains("failed validation"),
+        "{msg}"
+    );
 }
 
 #[test]
 fn zone_failure_guidance_names_real_commands() {
     let (_dir, path) = temp_rdb("zone_guidance");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-    for offset in [EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET] {
+    for offset in [
+        EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
+        EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
+    ] {
         write_at(&path, offset, &[0xAA; 64]);
     }
     let msg = EmbeddedRdbArtifact::open(&path)
         .expect_err("a corrupted superblock zone must fail the open")
         .to_string();
     assert!(msg.contains("failed validation"), "{msg}");
-    assert!(msg.contains("`SCRUB` statement") && msg.contains("red salvage"), "{msg}");
+    assert!(
+        msg.contains("`SCRUB` statement") && msg.contains("red salvage"),
+        "{msg}"
+    );
     assert!(!msg.contains("Run scrub "), "{msg}");
 }
 
 #[test]
 fn writer_paths_open_the_data_file_exactly_once_under_the_lock() {
-    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/embedded/native.rs"))
-        .expect("read native embedded opening/locking");
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/embedded/native.rs"))
+            .expect("read native embedded opening/locking");
     let source = source.split("#[cfg(test)]").next().unwrap_or(&source);
 
-    for function in ["pub fn write_snapshot_with_wal_capacity(", "pub fn append_wal_payloads("] {
-        let start = source.find(function).unwrap_or_else(|| panic!("{function} must exist"));
+    for function in [
+        "pub fn write_snapshot_with_wal_capacity(",
+        "pub fn append_wal_payloads(",
+    ] {
+        let start = source
+            .find(function)
+            .unwrap_or_else(|| panic!("{function} must exist"));
         let body = &source[start..];
         let end = body[1..]
             .find("\n    pub fn ")
@@ -689,7 +870,10 @@ fn writer_paths_open_the_data_file_exactly_once_under_the_lock() {
         let body = &body[..end];
         let opens = body.matches("open(path)?").count();
         assert_eq!(opens, 1, "{function} opens the data path {opens} times");
-        assert!(!body.contains("File::open("), "{function} must not take a second read handle");
+        assert!(
+            !body.contains("File::open("),
+            "{function} must not take a second read handle"
+        );
         assert!(
             body.contains("checkpoint_file(")
                 || (body.contains("open_inner_with_file(") && body.contains("scan_wal_with_file(")),
@@ -706,7 +890,8 @@ fn writer_paths_open_the_data_file_exactly_once_under_the_lock() {
 fn repeated_checkpoints_reuse_space_instead_of_growing_the_file() {
     let (_dir, path) = temp_rdb("checkpoint_reuse");
     const IMAGE: usize = 256 * 1024;
-    let created = EmbeddedRdbArtifact::create_with_snapshot(&path, &rdst_image(0, IMAGE)).expect("create");
+    let created =
+        EmbeddedRdbArtifact::create_with_snapshot(&path, &rdst_image(0, IMAGE)).expect("create");
     let base = created.manifest.wal_region_offset + created.manifest.wal_region_bytes;
     for round in 1..=40u8 {
         let image = rdst_image(round, IMAGE);
@@ -716,7 +901,10 @@ fn repeated_checkpoints_reuse_space_instead_of_growing_the_file() {
             EmbeddedRdbArtifact::append_wal_payloads(&path, &[vec![round]]).expect("append");
         }
         let len = fs::metadata(&path).expect("metadata").len();
-        assert!(len <= base + 3 * IMAGE as u64 + 3 * 4096, "round {round}: file is {len} bytes");
+        assert!(
+            len <= base + 3 * IMAGE as u64 + 3 * 4096,
+            "round {round}: file is {len} bytes"
+        );
     }
     assert_eq!(
         read_snap(&EmbeddedRdbArtifact::open(&path).expect("reopen")),
@@ -730,8 +918,12 @@ fn a_reused_checkpoint_slot_keeps_the_fallback_image_intact() {
     const IMAGE: usize = 64 * 1024;
     EmbeddedRdbArtifact::create_with_snapshot(&path, &rdst_image(1, IMAGE)).expect("create");
     EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(2, IMAGE)).expect("checkpoint 2");
-    let latest = EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(3, IMAGE)).expect("checkpoint 3");
-    rot_bit(&path, copy_offset(latest.selected_superblock.copy_index) + 64);
+    let latest =
+        EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(3, IMAGE)).expect("checkpoint 3");
+    rot_bit(
+        &path,
+        copy_offset(latest.selected_superblock.copy_index) + 64,
+    );
     assert_eq!(
         read_snap(&EmbeddedRdbArtifact::open(&path).expect("fallback")),
         Some(rdst_image(2, IMAGE))
@@ -762,7 +954,10 @@ fn checkpointing_an_unchanged_image_over_an_empty_wal_writes_nothing() {
     let bytes_before = fs::read(&path).expect("read artifact");
 
     let again = EmbeddedRdbArtifact::write_snapshot(&path, &image).expect("same checkpoint");
-    assert_eq!(again.selected_superblock.generation, published.selected_superblock.generation);
+    assert_eq!(
+        again.selected_superblock.generation,
+        published.selected_superblock.generation
+    );
     assert_eq!(fs::read(&path).expect("read artifact"), bytes_before);
 
     let mut changed = image;
@@ -782,10 +977,15 @@ fn readers_wait_for_an_exclusive_publication_on_another_handle() {
     use fs2::FileExt;
     let (_dir, path) = temp_rdb("read-publication");
     EmbeddedRdbArtifact::create(&path).expect("artifact");
-    let writer = OpenOptions::new().read(true).write(true).open(&path).expect("writer");
+    let writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("writer");
     writer.lock_exclusive().expect("publication lock");
     let (sent, received) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || sent.send(EmbeddedRdbArtifact::open(path)).expect("send"));
+    let thread =
+        std::thread::spawn(move || sent.send(EmbeddedRdbArtifact::open(path)).expect("send"));
     let early = received.recv_timeout(std::time::Duration::from_millis(100));
     FileExt::unlock(&writer).expect("unlock");
     thread.join().expect("reader completes after unlock");
@@ -793,7 +993,10 @@ fn readers_wait_for_an_exclusive_publication_on_another_handle() {
         matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
         "read must wait for publication: {early:?}"
     );
-    received.recv_timeout(std::time::Duration::from_secs(5)).expect("result").expect("coherent");
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("result")
+        .expect("coherent");
 }
 
 #[cfg(windows)]
@@ -801,7 +1004,8 @@ fn readers_wait_for_an_exclusive_publication_on_another_handle() {
 fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
     let (dir, path) = temp_rdb("win-guarded-snapshot");
     let alias = dir.path().join("alias.rdb");
-    let initial = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-original").expect("create");
+    let initial =
+        EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-original").expect("create");
     fs::hard_link(&path, &alias).expect("hardlink");
     let writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("writer");
     let append = || EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"commit".to_vec()]);
@@ -811,30 +1015,55 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
     let external = write().expect("external write handle");
     let first = append().expect("full validation");
     rot_bit(&alias, offset);
-    assert!(append().expect_err("corrupt cold append").to_string().contains("snapshot zone"));
-    assert_eq!(EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"), first);
+    assert!(append()
+        .expect_err("corrupt cold append")
+        .to_string()
+        .contains("snapshot zone"));
+    assert_eq!(
+        EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"),
+        first
+    );
     rot_bit(&alias, offset);
     drop(external);
     let warm = append().expect("establish protected validation");
-    assert_eq!(write().expect_err("protected file").raw_os_error(), Some(32));
+    assert_eq!(
+        write().expect_err("protected file").raw_os_error(),
+        Some(32)
+    );
     assert_eq!(read_wal(&warm).len(), 2);
 
     let too_large = vec![0; warm.manifest.wal_region_bytes as usize + 1];
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[too_large]).expect_err("WAL full");
     // Capacity rejection precedes I/O, so the reservation must still exclude writes.
-    assert_eq!(write().expect_err("protected after WAL full").raw_os_error(), Some(32));
-    assert_eq!(EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"), warm);
+    assert_eq!(
+        write()
+            .expect_err("protected after WAL full")
+            .raw_os_error(),
+        Some(32)
+    );
+    assert_eq!(
+        EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"),
+        warm
+    );
     drop(writer);
     rot_bit(&alias, offset);
     let writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("reacquire");
     assert!(append().is_err());
-    assert_eq!(EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"), warm);
+    assert_eq!(
+        EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"),
+        warm
+    );
     rot_bit(&alias, offset);
     append().expect("establish new proof");
     EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-checkpoint").expect("checkpoint");
     let after = append().expect("post-checkpoint revalidation");
     assert_eq!(read_snap(&after).as_deref(), Some(&b"RDST-checkpoint"[..]));
-    assert_eq!(write().expect_err("reservation re-established").raw_os_error(), Some(32));
+    assert_eq!(
+        write()
+            .expect_err("reservation re-established")
+            .raw_os_error(),
+        Some(32)
+    );
     drop(writer);
     rot_bit(&path, after.manifest.snapshot_offset + 5);
     EmbeddedRdbArtifact::open(&path).expect_err("reopen still checks snapshot");
@@ -850,9 +1079,13 @@ fn windows_writer_rejects_a_replaced_path_with_identical_roots() {
     let warm = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"ack".to_vec()]).expect("warm");
     fs::copy(&path, &replacement).expect("same roots");
     fs::rename(&replacement, &path).expect("replace");
-    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"wrong".to_vec()]).expect_err("different file");
+    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"wrong".to_vec()])
+        .expect_err("different file");
     EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-wrong").expect_err("different file");
-    assert_eq!(EmbeddedRdbArtifact::open(&path).expect("unmodified replacement"), warm);
+    assert_eq!(
+        EmbeddedRdbArtifact::open(&path).expect("unmodified replacement"),
+        warm
+    );
 }
 
 #[cfg(windows)]
@@ -866,24 +1099,51 @@ fn writable_mapped_view_prevents_snapshot_reuse_after_its_handles_close() {
     let (_dir, path) = temp_rdb("win-mapped-snapshot");
     let open = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-mapped").expect("create");
     let _guard = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("writer");
-    let source = OpenOptions::new().read(true).write(true).open(&path).expect("map source");
+    let source = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("map source");
     // SAFETY: source is an open read/write file. Zero size maps its current length.
     let mapping = unsafe {
-        CreateFileMappingW(source.as_raw_handle(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null())
+        CreateFileMappingW(
+            source.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0,
+            std::ptr::null(),
+        )
     };
     assert!(!mapping.is_null());
     // SAFETY: the mapping is writable and stays live while constructing the view.
     let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0) };
     assert!(!view.Value.is_null());
     // SAFETY: the view holds a section reference independently of these handles.
-    unsafe { CloseHandle(mapping); }
+    unsafe {
+        CloseHandle(mapping);
+    }
     drop(source);
-    let first = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("cold append");
+    let first =
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("cold append");
     // SAFETY: single-threaded corruption injection on the still-live mapped view.
-    unsafe { *view.Value.cast::<u8>().add(open.manifest.snapshot_offset as usize + 5) ^= 1; }
+    unsafe {
+        *view
+            .Value
+            .cast::<u8>()
+            .add(open.manifest.snapshot_offset as usize + 5) ^= 1;
+    }
     let result = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"bad".to_vec()]);
     // SAFETY: same still-live view; never accessed again.
-    unsafe { UnmapViewOfFile(view); }
-    assert!(result.expect_err("mapping must prevent reuse").to_string().contains("snapshot zone"));
-    assert_eq!(EmbeddedRdbArtifact::open_strict_manifest(&path).expect("unchanged root"), first);
+    unsafe {
+        UnmapViewOfFile(view);
+    }
+    assert!(result
+        .expect_err("mapping must prevent reuse")
+        .to_string()
+        .contains("snapshot zone"));
+    assert_eq!(
+        EmbeddedRdbArtifact::open_strict_manifest(&path).expect("unchanged root"),
+        first
+    );
 }

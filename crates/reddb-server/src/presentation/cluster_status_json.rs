@@ -224,10 +224,7 @@ pub(crate) fn unavailable_json(reason: &str) -> JsonValue {
 }
 
 fn opt_u64_or_unavailable(value: Option<u64>, reason: &str) -> JsonValue {
-    value.map_or_else(
-        || unavailable_json(reason),
-        |n| JsonValue::Number(n as f64),
-    )
+    value.map_or_else(|| unavailable_json(reason), |n| JsonValue::Number(n as f64))
 }
 
 fn process_role_json(role: ProcessRoleView) -> JsonValue {
@@ -605,7 +602,10 @@ mod tests {
         let dep = &json["deployment"];
         assert_eq!(s(&dep["shape"]), "server");
         assert_eq!(s(&dep["process_role"]), "standalone");
-        assert_eq!(unavail_reason(&dep["container"]), "container_metadata_not_probed");
+        assert_eq!(
+            unavail_reason(&dep["container"]),
+            "container_metadata_not_probed"
+        );
 
         // Transports.
         let active = json["transports"]["active"].as_array().unwrap();
@@ -642,9 +642,15 @@ mod tests {
         assert_eq!(unavail_reason(&sys["ram_usage"]), "ram_usage_not_sampled");
 
         // Throughput / latency / last_error are honest "unavailable".
-        assert_eq!(unavail_reason(&json["throughput"]), "throughput_not_sampled");
+        assert_eq!(
+            unavail_reason(&json["throughput"]),
+            "throughput_not_sampled"
+        );
         assert_eq!(unavail_reason(&json["latency"]), "latency_not_sampled");
-        assert_eq!(unavail_reason(&json["last_error"]), "last_error_not_tracked");
+        assert_eq!(
+            unavail_reason(&json["last_error"]),
+            "last_error_not_tracked"
+        );
 
         // Replication — standalone, zero replicas, apply_health "not_applicable", degraded=false.
         let repl = &json["replication"];

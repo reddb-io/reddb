@@ -1,6 +1,5 @@
 //! Various utilities used throughout tonic.
 
-
 pub(crate) mod base64 {
     use base64::{
         alphabet,

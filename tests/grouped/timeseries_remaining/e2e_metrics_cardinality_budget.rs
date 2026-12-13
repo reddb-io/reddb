@@ -1,11 +1,11 @@
 use crate::support::exec_ok as exec;
 
-use reddb::RedDBRuntime;
-use serde_json::Value as JsonValue;
 use crate::support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
 use crate::support::{checkpoint_and_reopen, PersistentDbPath};
+use reddb::RedDBRuntime;
+use serde_json::Value as JsonValue;
 
 fn series(instance: &str, value: f64) -> TimeSeries {
     TimeSeries {

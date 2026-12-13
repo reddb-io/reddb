@@ -159,13 +159,18 @@ impl CommitWaiter {
     /// budget.
     pub fn await_acks(&self, target_lsn: u64, required: u32, timeout: Duration) -> AwaitOutcome {
         if required == 0 {
-            self.metrics.not_required_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .not_required_total
+                .fetch_add(1, Ordering::Relaxed);
             return AwaitOutcome::NotRequired;
         }
         let started = Instant::now();
-        let (reached, observed) = self.wait_for_state(Some(timeout), true, |state| {
-            commit_watermark(&state.durable_lsn, required) >= target_lsn
-        }, |state| count_at_or_past(&state.durable_lsn, target_lsn));
+        let (reached, observed) = self.wait_for_state(
+            Some(timeout),
+            true,
+            |state| commit_watermark(&state.durable_lsn, required) >= target_lsn,
+            |state| count_at_or_past(&state.durable_lsn, target_lsn),
+        );
         self.record_outcome_metrics(reached, started);
         if reached {
             AwaitOutcome::Reached(observed)
@@ -180,7 +185,8 @@ impl CommitWaiter {
     where
         F: FnMut() -> bool,
     {
-        self.wait_for_state(timeout, true, |_| is_satisfied(), |_| ()).0
+        self.wait_for_state(timeout, true, |_| is_satisfied(), |_| ())
+            .0
     }
 
     /// Wait until the named commit watermark reaches `target_lsn`.
@@ -280,10 +286,16 @@ mod tests {
     fn await_acks_threshold_watermark_idempotence_drop_and_metrics() {
         // required=0 -> immediate no-op; existing acks reach immediately.
         let w = CommitWaiter::new();
-        assert_eq!(w.await_acks(100, 0, Duration::from_secs(60)), AwaitOutcome::NotRequired);
+        assert_eq!(
+            w.await_acks(100, 0, Duration::from_secs(60)),
+            AwaitOutcome::NotRequired
+        );
         w.record_replica_ack("a", 200);
         w.record_replica_ack("b", 200);
-        assert_eq!(w.await_acks(150, 2, Duration::from_millis(10)), AwaitOutcome::Reached(2));
+        assert_eq!(
+            w.await_acks(150, 2, Duration::from_millis(10)),
+            AwaitOutcome::Reached(2)
+        );
 
         // Watermark is Nth-highest durable LSN and never regresses on older ack.
         let w = CommitWaiter::new();
@@ -291,7 +303,12 @@ mod tests {
             w.record_replica_ack(id, lsn);
         }
         assert_eq!(
-            (w.commit_watermark(1), w.commit_watermark(2), w.commit_watermark(3), w.commit_watermark(4)),
+            (
+                w.commit_watermark(1),
+                w.commit_watermark(2),
+                w.commit_watermark(3),
+                w.commit_watermark(4)
+            ),
             (30, 20, 10, 0)
         );
         w.record_replica_ack("b", 15);
@@ -302,18 +319,39 @@ mod tests {
         w.record_replica_ack("a", 200);
         w.record_replica_ack("a", 100);
         assert_eq!(w.snapshot(), vec![("a".to_string(), 200)]);
-        assert_eq!(w.await_acks(500, 1, Duration::from_millis(20)), AwaitOutcome::TimedOut { observed: 0, required: 1 });
+        assert_eq!(
+            w.await_acks(500, 1, Duration::from_millis(20)),
+            AwaitOutcome::TimedOut {
+                observed: 0,
+                required: 1
+            }
+        );
 
         let w = CommitWaiter::new();
         for _ in 0..3 {
             w.record_replica_ack("a", 50);
         }
-        assert_eq!(w.await_acks(50, 1, Duration::from_millis(5)), AwaitOutcome::Reached(1));
-        assert_eq!(w.await_acks(50, 2, Duration::from_millis(20)), AwaitOutcome::TimedOut { observed: 1, required: 2 });
+        assert_eq!(
+            w.await_acks(50, 1, Duration::from_millis(5)),
+            AwaitOutcome::Reached(1)
+        );
+        assert_eq!(
+            w.await_acks(50, 2, Duration::from_millis(20)),
+            AwaitOutcome::TimedOut {
+                observed: 1,
+                required: 2
+            }
+        );
 
         w.record_replica_ack("b", 50);
         w.drop_replica("a");
-        assert_eq!(w.await_acks(50, 2, Duration::from_millis(20)), AwaitOutcome::TimedOut { observed: 1, required: 2 });
+        assert_eq!(
+            w.await_acks(50, 2, Duration::from_millis(20)),
+            AwaitOutcome::TimedOut {
+                observed: 1,
+                required: 2
+            }
+        );
 
         // Metrics count each outcome kind and record last_wait_micros > 0.
         let w = CommitWaiter::new();
@@ -333,6 +371,9 @@ mod tests {
         let handle = thread::spawn(move || waiter.await_acks(1000, 1, Duration::from_secs(2)));
         thread::sleep(Duration::from_millis(50));
         w.record_replica_ack("late", 1000);
-        assert_eq!(handle.join().expect("waiter thread"), AwaitOutcome::Reached(1));
+        assert_eq!(
+            handle.join().expect("waiter thread"),
+            AwaitOutcome::Reached(1)
+        );
     }
 }

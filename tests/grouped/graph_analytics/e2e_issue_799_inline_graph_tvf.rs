@@ -7,11 +7,10 @@
 //! `components`, `louvain`, and `degree_centrality` — plus the wrong-shape
 //! error path and the source-collection-scoped result cache.
 
-
+use crate::support::PersistentDbPath;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use crate::support::PersistentDbPath;
 
 /// Create the two plain source tables used by the inline form.
 fn setup_tables(rt: &RedDBRuntime) {

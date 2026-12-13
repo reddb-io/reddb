@@ -11,7 +11,15 @@ fn pb(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn toggles(wal: bool, idx: bool, cache: bool, snap: bool, blob: bool, tmp: bool, metrics: bool) -> LayoutToggles {
+fn toggles(
+    wal: bool,
+    idx: bool,
+    cache: bool,
+    snap: bool,
+    blob: bool,
+    tmp: bool,
+    metrics: bool,
+) -> LayoutToggles {
     LayoutToggles {
         dedicated_wal_dir: wal,
         dedicated_index_dir: idx,
@@ -34,7 +42,10 @@ fn standard_layout_is_default_and_derives_stable_sidecar_paths() {
     assert_eq!(paths.data_file, Path::new("data/main.rdb"));
     assert_eq!(paths.support_dir, Path::new("data/main.rdb.red"));
     assert_eq!(paths.wal_file, Path::new("data/main.rdb-uwal"));
-    assert_eq!(paths.logical_wal_file, Path::new("data/main.rdb.logical.wal"));
+    assert_eq!(
+        paths.logical_wal_file,
+        Path::new("data/main.rdb.logical.wal")
+    );
     assert_eq!(paths.snapshot_dir, Some(pb("data/main.rdb.red/snapshots")));
     assert_eq!(paths.index_dir, Some(pb("data/main.rdb.red/indexes")));
     assert_eq!((paths.cache_dir, paths.logs_dir), (None, None));
@@ -45,10 +56,22 @@ fn standard_layout_is_default_and_derives_stable_sidecar_paths() {
 #[test]
 fn layout_presets_expand_to_deterministic_toggles() {
     for (layout, expected) in [
-        (StorageLayout::Minimal, toggles(false, false, false, false, false, false, false)),
-        (StorageLayout::Standard, toggles(false, true, false, true, false, false, false)),
-        (StorageLayout::Performance, toggles(true, true, true, true, true, false, false)),
-        (StorageLayout::Max, toggles(true, true, true, true, true, true, true)),
+        (
+            StorageLayout::Minimal,
+            toggles(false, false, false, false, false, false, false),
+        ),
+        (
+            StorageLayout::Standard,
+            toggles(false, true, false, true, false, false, false),
+        ),
+        (
+            StorageLayout::Performance,
+            toggles(true, true, true, true, true, false, false),
+        ),
+        (
+            StorageLayout::Max,
+            toggles(true, true, true, true, true, true, true),
+        ),
     ] {
         assert_eq!(layout.expand(&LayoutOverrides::default()), expected);
     }
@@ -74,13 +97,24 @@ fn overrides_apply_after_preset_expansion() {
 
 #[test]
 fn minimal_layout_keeps_optional_tier_dirs_disabled() {
-    let paths = TieredLayoutPaths::new(Path::new("main"), StorageLayout::Minimal, LayoutOverrides::default());
+    let paths = TieredLayoutPaths::new(
+        Path::new("main"),
+        StorageLayout::Minimal,
+        LayoutOverrides::default(),
+    );
     assert_eq!(paths.support_dir, Path::new("main.red"));
     assert_eq!(paths.wal_file, Path::new("main.rdb-uwal"));
     assert_eq!(paths.logical_wal_file, Path::new("main.logical.wal"));
     assert_eq!(paths.temp_file, Path::new("main.rdb-tmp"));
     assert_eq!(
-        (&paths.snapshot_dir, &paths.index_dir, &paths.cache_dir, &paths.blob_dir, &paths.metrics_dir, &paths.logs_dir),
+        (
+            &paths.snapshot_dir,
+            &paths.index_dir,
+            &paths.cache_dir,
+            &paths.blob_dir,
+            &paths.metrics_dir,
+            &paths.logs_dir
+        ),
         (&None, &None, &None, &None, &None, &None)
     );
     assert_eq!(paths.audit_log_destination, LogDestination::Stderr);
@@ -95,17 +129,47 @@ fn max_layout_places_every_tier_under_support_dir() {
         StorageLayout::Max,
         LayoutOverrides::default(),
     );
-    assert_eq!(paths.wal_file, Path::new("/var/lib/reddb/main.rdb.red/wal/main.rdb-uwal"));
-    assert_eq!(paths.logical_wal_file, Path::new("/var/lib/reddb/main.rdb.red/wal/main.rdb.logical.wal"));
-    assert_eq!(paths.temp_file, Path::new("/var/lib/reddb/main.rdb.red/tmp/main.rdb-tmp"));
-    assert_eq!(paths.snapshot_dir, Some(pb("/var/lib/reddb/main.rdb.red/snapshots")));
-    assert_eq!(paths.index_dir, Some(pb("/var/lib/reddb/main.rdb.red/indexes")));
-    assert_eq!(paths.cache_dir, Some(pb("/var/lib/reddb/main.rdb.red/cache")));
-    assert_eq!(paths.blob_dir, Some(pb("/var/lib/reddb/main.rdb.red/blobs")));
-    assert_eq!(paths.metrics_dir, Some(pb("/var/lib/reddb/main.rdb.red/metrics")));
+    assert_eq!(
+        paths.wal_file,
+        Path::new("/var/lib/reddb/main.rdb.red/wal/main.rdb-uwal")
+    );
+    assert_eq!(
+        paths.logical_wal_file,
+        Path::new("/var/lib/reddb/main.rdb.red/wal/main.rdb.logical.wal")
+    );
+    assert_eq!(
+        paths.temp_file,
+        Path::new("/var/lib/reddb/main.rdb.red/tmp/main.rdb-tmp")
+    );
+    assert_eq!(
+        paths.snapshot_dir,
+        Some(pb("/var/lib/reddb/main.rdb.red/snapshots"))
+    );
+    assert_eq!(
+        paths.index_dir,
+        Some(pb("/var/lib/reddb/main.rdb.red/indexes"))
+    );
+    assert_eq!(
+        paths.cache_dir,
+        Some(pb("/var/lib/reddb/main.rdb.red/cache"))
+    );
+    assert_eq!(
+        paths.blob_dir,
+        Some(pb("/var/lib/reddb/main.rdb.red/blobs"))
+    );
+    assert_eq!(
+        paths.metrics_dir,
+        Some(pb("/var/lib/reddb/main.rdb.red/metrics"))
+    );
     assert_eq!(paths.logs_dir, Some(pb("/var/lib/reddb/main.rdb.red/logs")));
-    assert_eq!(paths.audit_log_destination, LogDestination::File(pb("/var/lib/reddb/main.rdb.red/logs/audit.log")));
-    assert_eq!(paths.slow_log_destination, LogDestination::File(pb("/var/lib/reddb/main.rdb.red/logs/slow.log")));
+    assert_eq!(
+        paths.audit_log_destination,
+        LogDestination::File(pb("/var/lib/reddb/main.rdb.red/logs/audit.log"))
+    );
+    assert_eq!(
+        paths.slow_log_destination,
+        LogDestination::File(pb("/var/lib/reddb/main.rdb.red/logs/slow.log"))
+    );
     assert_eq!(
         paths.dirs_to_create(),
         [
@@ -132,10 +196,18 @@ fn performance_layout_routes_audit_and_slow_logs_under_support_dir() {
         StorageLayout::Performance,
         LayoutOverrides::default(),
     );
-    assert_eq!(paths.audit_log_destination, LogDestination::File(pb("/srv/main.rdb.red/logs/audit.log")));
-    assert_eq!(paths.slow_log_destination, LogDestination::File(pb("/srv/main.rdb.red/logs/slow.log")));
+    assert_eq!(
+        paths.audit_log_destination,
+        LogDestination::File(pb("/srv/main.rdb.red/logs/audit.log"))
+    );
+    assert_eq!(
+        paths.slow_log_destination,
+        LogDestination::File(pb("/srv/main.rdb.red/logs/slow.log"))
+    );
     assert_eq!(paths.logs_dir, Some(pb("/srv/main.rdb.red/logs")));
-    assert!(paths.dirs_to_create().contains(&pb("/srv/main.rdb.red/logs")));
+    assert!(paths
+        .dirs_to_create()
+        .contains(&pb("/srv/main.rdb.red/logs")));
 }
 
 #[test]
@@ -160,8 +232,15 @@ fn log_routing_overrides_replace_tier_defaults() {
         },
         ..Default::default()
     };
-    let paths = TieredLayoutPaths::new(Path::new("/srv/main.rdb"), StorageLayout::Standard, overrides);
-    assert_eq!(paths.audit_log_destination, LogDestination::File(pb("/var/log/reddb/audit.log")));
+    let paths = TieredLayoutPaths::new(
+        Path::new("/srv/main.rdb"),
+        StorageLayout::Standard,
+        overrides,
+    );
+    assert_eq!(
+        paths.audit_log_destination,
+        LogDestination::File(pb("/var/log/reddb/audit.log"))
+    );
     assert_eq!(paths.slow_log_destination, LogDestination::Syslog);
     assert_eq!(paths.logs_dir, Some(pb("/srv/main.rdb.red/logs")));
     assert!(paths.dirs_to_create().contains(&pb("/var/log/reddb")));
@@ -176,7 +255,11 @@ fn override_can_force_stderr_on_performance_tier() {
         },
         ..Default::default()
     };
-    let paths = TieredLayoutPaths::new(Path::new("/srv/main.rdb"), StorageLayout::Performance, overrides);
+    let paths = TieredLayoutPaths::new(
+        Path::new("/srv/main.rdb"),
+        StorageLayout::Performance,
+        overrides,
+    );
     assert_eq!(paths.audit_log_destination, LogDestination::Stderr);
     assert_eq!(paths.slow_log_destination, LogDestination::Stderr);
     assert_eq!(paths.logs_dir, None);
@@ -192,12 +275,17 @@ fn serde_config_defaults_to_standard_and_accepts_overrides() {
         overrides: LayoutOverrides,
     }
     let default_cfg: Config = toml::from_str("").expect("empty config uses defaults");
-    assert_eq!((default_cfg.layout, default_cfg.overrides), (StorageLayout::Standard, LayoutOverrides::default()));
+    assert_eq!(
+        (default_cfg.layout, default_cfg.overrides),
+        (StorageLayout::Standard, LayoutOverrides::default())
+    );
 
     let cfg: Config = toml::from_str(
         "layout = \"performance\"\n\n[overrides]\ndedicated_wal_dir = false\ndedicated_metrics_dir = true\n",
     )
     .expect("layout config parses");
     let toggles = cfg.layout.expand(&cfg.overrides);
-    assert!(!toggles.dedicated_wal_dir && toggles.dedicated_metrics_dir && toggles.dedicated_cache_dir);
+    assert!(
+        !toggles.dedicated_wal_dir && toggles.dedicated_metrics_dir && toggles.dedicated_cache_dir
+    );
 }

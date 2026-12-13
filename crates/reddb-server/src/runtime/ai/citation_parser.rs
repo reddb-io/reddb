@@ -318,18 +318,35 @@ fn count_preceding_backslashes(bytes: &[u8], i: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn parse(text: &str, n_sources: usize) -> CitationParseResult { parse_citations(text, n_sources) }
-    fn markers(r: &CitationParseResult) -> Vec<u32> { r.citations.iter().map(|c| c.marker).collect() }
+    fn parse(text: &str, n_sources: usize) -> CitationParseResult {
+        parse_citations(text, n_sources)
+    }
+    fn markers(r: &CitationParseResult) -> Vec<u32> {
+        r.citations.iter().map(|c| c.marker).collect()
+    }
     fn assert_malformed(text: &str, n: usize) {
         let r = parse(text, n);
-        assert!(r.citations.is_empty() && r.warnings.len() == 1 && matches!(r.warnings[0].kind, CitationWarningKind::Malformed));
+        assert!(
+            r.citations.is_empty()
+                && r.warnings.len() == 1
+                && matches!(r.warnings[0].kind, CitationWarningKind::Malformed)
+        );
     }
 
     #[test]
     fn well_formed_single_marker() {
         let t = "Churn was driven by pricing[^1].";
         let r = parse(t, 1);
-        assert_eq!((r.citations.len(), r.warnings.is_empty(), r.citations[0].marker, r.citations[0].source_index, &t[r.citations[0].span.clone()]), (1, true, 1, 0, "[^1]"));
+        assert_eq!(
+            (
+                r.citations.len(),
+                r.warnings.is_empty(),
+                r.citations[0].marker,
+                r.citations[0].source_index,
+                &t[r.citations[0].span.clone()]
+            ),
+            (1, true, 1, 0, "[^1]")
+        );
     }
 
     #[test]
@@ -345,16 +362,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_marker_body_is_malformed() { assert_malformed("a[^] b", 0); }
+    fn empty_marker_body_is_malformed() {
+        assert_malformed("a[^] b", 0);
+    }
 
     #[test]
-    fn non_digit_marker_is_malformed() { assert_malformed("see [^abc] for context", 0); }
+    fn non_digit_marker_is_malformed() {
+        assert_malformed("see [^abc] for context", 0);
+    }
 
     #[test]
-    fn negative_looking_marker_is_malformed() { assert_malformed("nope[^-1]nope", 0); }
+    fn negative_looking_marker_is_malformed() {
+        assert_malformed("nope[^-1]nope", 0);
+    }
 
     #[test]
-    fn leading_zero_marker_is_malformed() { assert_malformed("nope[^01]nope", 5); }
+    fn leading_zero_marker_is_malformed() {
+        assert_malformed("nope[^01]nope", 5);
+    }
 
     #[test]
     fn lone_zero_marker_is_malformed() {
@@ -365,12 +390,20 @@ mod tests {
     #[test]
     fn very_large_marker_within_u32() {
         let r = parse("see [^4294967295]", 1);
-        assert_eq!((r.citations.len(), r.citations[0].marker, r.warnings.len()), (1, u32::MAX, 1));
-        assert!(matches!(r.warnings[0].kind, CitationWarningKind::OutOfRange));
+        assert_eq!(
+            (r.citations.len(), r.citations[0].marker, r.warnings.len()),
+            (1, u32::MAX, 1)
+        );
+        assert!(matches!(
+            r.warnings[0].kind,
+            CitationWarningKind::OutOfRange
+        ));
     }
 
     #[test]
-    fn marker_over_u32_is_malformed() { assert_malformed("see [^9999999999999]", 0); }
+    fn marker_over_u32_is_malformed() {
+        assert_malformed("see [^9999999999999]", 0);
+    }
 
     #[test]
     fn escaped_marker_is_not_parsed() {
@@ -379,30 +412,53 @@ mod tests {
     }
 
     #[test]
-    fn double_backslash_does_not_escape() { assert_eq!(parse(r"path\\[^1] continues", 1).citations.len(), 1); }
+    fn double_backslash_does_not_escape() {
+        assert_eq!(parse(r"path\\[^1] continues", 1).citations.len(), 1);
+    }
 
     #[test]
     fn marker_inside_code_fence_is_ignored() {
-        let r = parse("before[^1]\n```\nthe code uses [^2] internally\n```\nafter[^3]", 3);
+        let r = parse(
+            "before[^1]\n```\nthe code uses [^2] internally\n```\nafter[^3]",
+            3,
+        );
         assert_eq!((markers(&r), r.warnings.is_empty()), (vec![1, 3], true));
     }
 
     #[test]
     fn fenced_with_info_string_still_ignored() {
-        assert_eq!(markers(&parse("head[^1]\n```rust\nlet x = [^99];\n```\ntail[^2]", 2)), vec![1, 2]);
+        assert_eq!(
+            markers(&parse(
+                "head[^1]\n```rust\nlet x = [^99];\n```\ntail[^2]",
+                2
+            )),
+            vec![1, 2]
+        );
     }
 
     #[test]
     fn unicode_neighbors_are_safe() {
         let text = "感谢[^1]谢谢";
         let r = parse(text, 1);
-        assert_eq!((r.citations.len(), &text[r.citations[0].span.clone()]), (1, "[^1]"));
+        assert_eq!(
+            (r.citations.len(), &text[r.citations[0].span.clone()]),
+            (1, "[^1]")
+        );
     }
 
     #[test]
     fn out_of_range_emits_citation_and_warning() {
         let r = parse("see [^5] and [^1]", 2);
-        assert_eq!((r.citations.len(), r.warnings.len(), &r.warnings[0].kind, r.citations[0].marker, r.citations[0].source_index), (2, 1, &CitationWarningKind::OutOfRange, 5, 4));
+        assert_eq!(
+            (
+                r.citations.len(),
+                r.warnings.len(),
+                &r.warnings[0].kind,
+                r.citations[0].marker,
+                r.citations[0].source_index
+            ),
+            (2, 1, &CitationWarningKind::OutOfRange, 5, 4)
+        );
     }
 
     #[test]
@@ -413,7 +469,9 @@ mod tests {
 
     #[test]
     fn no_panics_on_truncated_markers() {
-        for bad in ["[", "[^", "[^1", "[^123", "[^abc", "[^\n1]", "[^99"] { let _ = parse(bad, 0); }
+        for bad in ["[", "[^", "[^1", "[^123", "[^abc", "[^\n1]", "[^99"] {
+            let _ = parse(bad, 0);
+        }
     }
 
     #[test]

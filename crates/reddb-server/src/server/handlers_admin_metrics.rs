@@ -299,7 +299,10 @@ impl RedDBServer {
                 let lag_secs =
                     ((now_ms as u128).saturating_sub(r.last_seen_at_unix_ms) as f64) / 1000.0;
                 let id = sanitize_label(&r.id);
-                let _ = writeln!(body, "reddb_replica_lag_seconds{{replica_id=\"{id}\"}} {lag_secs}");
+                let _ = writeln!(
+                    body,
+                    "reddb_replica_lag_seconds{{replica_id=\"{id}\"}} {lag_secs}"
+                );
                 let _ = writeln!(
                     body,
                     "reddb_slo_lag_budget_remaining_seconds{{replica_id=\"{id}\"}} {}",
@@ -404,8 +407,14 @@ impl RedDBServer {
                 "Password logins refused by the login rate limit, by bucket scope.",
                 "scope",
                 &[
-                    (LoginRateScope::Principal.as_str(), limiter.rejected_total(LoginRateScope::Principal)),
-                    (LoginRateScope::Source.as_str(), limiter.rejected_total(LoginRateScope::Source)),
+                    (
+                        LoginRateScope::Principal.as_str(),
+                        limiter.rejected_total(LoginRateScope::Principal),
+                    ),
+                    (
+                        LoginRateScope::Source.as_str(),
+                        limiter.rejected_total(LoginRateScope::Source),
+                    ),
                 ],
             );
             let guard = auth_store.login_guard();
@@ -449,7 +458,10 @@ impl RedDBServer {
                 "gauge",
                 "Bans in force now, by scope.",
                 "scope",
-                &[("source", banned_sources as u64), ("account", locked_accounts as u64)],
+                &[
+                    ("source", banned_sources as u64),
+                    ("account", locked_accounts as u64),
+                ],
             );
             prom_series_table(
                 &mut body,
@@ -457,7 +469,10 @@ impl RedDBServer {
                 "gauge",
                 "Entries held by the failed-login guard, by scope.",
                 "scope",
-                &[("source", tracked_sources as u64), ("account", tracked_accounts as u64)],
+                &[
+                    ("source", tracked_sources as u64),
+                    ("account", tracked_accounts as u64),
+                ],
             );
             metric!(gauge "reddb_auth_login_settings_invalid_env",
                 "Login-protection environment variables with an invalid value (key locked at its default), by key.");
@@ -493,7 +508,11 @@ impl RedDBServer {
             "counter",
             "Commit-wait outcomes by kind.",
             "outcome",
-            &[("reached", reached), ("timed_out", timed_out), ("not_required", not_required)],
+            &[
+                ("reached", reached),
+                ("timed_out", timed_out),
+                ("not_required", not_required),
+            ],
         );
         metric!(gauge "reddb_commit_wait_last_seconds",
             "Wall-clock seconds of the most recent commit wait.",
@@ -602,7 +621,10 @@ impl RedDBServer {
             "counter",
             "Normal-KV CAS outcomes since process start.",
             "outcome",
-            &[("success", kv_stats.cas_success), ("conflict", kv_stats.cas_conflict)],
+            &[
+                ("success", kv_stats.cas_success),
+                ("conflict", kv_stats.cas_conflict),
+            ],
         );
         metric!(gauge "reddb_kv_watch_streams_active",
             "Active normal-KV WATCH streams.", kv_stats.watch_streams_active);
@@ -629,9 +651,17 @@ impl RedDBServer {
 
         // TTL sweeper telemetry.
         let retention = self.runtime.retention_sweeper_snapshot();
-        let ttl_rows_swept = retention.iter().fold(0u64, |t, (_, s)| t.saturating_add(s.ttl_rows_swept_total));
-        let ttl_pending = retention.iter().fold(0u64, |t, (_, s)| t.saturating_add(s.ttl_pending_estimate));
-        let ttl_last_duration_ms = retention.iter().map(|(_, s)| s.ttl_last_sweep_duration_ms).max().unwrap_or(0);
+        let ttl_rows_swept = retention
+            .iter()
+            .fold(0u64, |t, (_, s)| t.saturating_add(s.ttl_rows_swept_total));
+        let ttl_pending = retention
+            .iter()
+            .fold(0u64, |t, (_, s)| t.saturating_add(s.ttl_pending_estimate));
+        let ttl_last_duration_ms = retention
+            .iter()
+            .map(|(_, s)| s.ttl_last_sweep_duration_ms)
+            .max()
+            .unwrap_or(0);
         metric!(counter "reddb_ttl_rows_swept_total",
             "Individual-TTL rows reclaimed since process start.", ttl_rows_swept);
         metric!(gauge "reddb_ttl_pending_sweep_estimate",
@@ -663,9 +693,15 @@ impl RedDBServer {
                 "Operator-pinned cap on the primary DB file size.", v);
         }
         for (name, val) in [
-            ("reddb_limit_connections", limits.max_connections.map(|v| v as u64)),
+            (
+                "reddb_limit_connections",
+                limits.max_connections.map(|v| v as u64),
+            ),
             ("reddb_limit_qps", limits.max_qps.map(|v| v as u64)),
-            ("reddb_limit_batch_size", limits.max_batch_size.map(|v| v as u64)),
+            (
+                "reddb_limit_batch_size",
+                limits.max_batch_size.map(|v| v as u64),
+            ),
             ("reddb_limit_memory_bytes", limits.max_memory_bytes),
         ] {
             if let Some(v) = val {
@@ -775,9 +811,21 @@ impl RedDBServer {
                     let count = hist.bucket_counts.get(i).copied().unwrap_or(0);
                     let _ = writeln!(body, "queue_wait_duration_ms_bucket{{queue=\"{q}\",scope=\"{s}\",le=\"{upper}\"}} {count}");
                 }
-                let _ = writeln!(body, "queue_wait_duration_ms_bucket{{queue=\"{q}\",scope=\"{s}\",le=\"+Inf\"}} {}", hist.count);
-                let _ = writeln!(body, "queue_wait_duration_ms_sum{{queue=\"{q}\",scope=\"{s}\"}} {}", hist.sum_ms);
-                let _ = writeln!(body, "queue_wait_duration_ms_count{{queue=\"{q}\",scope=\"{s}\"}} {}", hist.count);
+                let _ = writeln!(
+                    body,
+                    "queue_wait_duration_ms_bucket{{queue=\"{q}\",scope=\"{s}\",le=\"+Inf\"}} {}",
+                    hist.count
+                );
+                let _ = writeln!(
+                    body,
+                    "queue_wait_duration_ms_sum{{queue=\"{q}\",scope=\"{s}\"}} {}",
+                    hist.sum_ms
+                );
+                let _ = writeln!(
+                    body,
+                    "queue_wait_duration_ms_count{{queue=\"{q}\",scope=\"{s}\"}} {}",
+                    hist.count
+                );
             }
         }
 
@@ -834,9 +882,21 @@ impl RedDBServer {
                         let count = hist.bucket_counts.get(i).copied().unwrap_or(0);
                         let _ = writeln!(body, "reddb_query_duration_seconds_bucket{{kind=\"{kind}\",le=\"{le}\"}} {count}");
                     }
-                    let _ = writeln!(body, "reddb_query_duration_seconds_bucket{{kind=\"{kind}\",le=\"+Inf\"}} {}", hist.count);
-                    let _ = writeln!(body, "reddb_query_duration_seconds_sum{{kind=\"{kind}\"}} {}", hist.sum_seconds);
-                    let _ = writeln!(body, "reddb_query_duration_seconds_count{{kind=\"{kind}\"}} {}", hist.count);
+                    let _ = writeln!(
+                        body,
+                        "reddb_query_duration_seconds_bucket{{kind=\"{kind}\",le=\"+Inf\"}} {}",
+                        hist.count
+                    );
+                    let _ = writeln!(
+                        body,
+                        "reddb_query_duration_seconds_sum{{kind=\"{kind}\"}} {}",
+                        hist.sum_seconds
+                    );
+                    let _ = writeln!(
+                        body,
+                        "reddb_query_duration_seconds_count{{kind=\"{kind}\"}} {}",
+                        hist.count
+                    );
                 }
             }
         }
@@ -844,7 +904,10 @@ impl RedDBServer {
         // Per-node load telemetry (#1245).
         {
             let load = self.runtime.node_load_snapshot();
-            let node_label = format!("node_id=\"{}\"", sanitize_label(&runtime_stats.system.hostname));
+            let node_label = format!(
+                "node_id=\"{}\"",
+                sanitize_label(&runtime_stats.system.hostname)
+            );
             metric!(gauge "reddb_node_active_queries",
                 "Current number of queries executing on this node.",
                 &node_label, load.active_queries.max(0));
@@ -856,7 +919,9 @@ impl RedDBServer {
                 &node_label, load.disconnects_total);
         }
 
-        self.runtime.node_load_telemetry().render_ingress_metrics(&mut body);
+        self.runtime
+            .node_load_telemetry()
+            .render_ingress_metrics(&mut body);
 
         // Events outbox metrics (#299).
         {
@@ -953,24 +1018,58 @@ fn write_serverless_archive_metrics(
         (
             "reddb_serverless_generation_wal_lsn",
             "Archive-stream LSN included in the current generation.",
-            metrics.generation_wal_lsn.load(Ordering::Acquire).to_string(),
+            metrics
+                .generation_wal_lsn
+                .load(Ordering::Acquire)
+                .to_string(),
         ),
         (
             "reddb_serverless_restore_duration_seconds",
             "Duration of the generation restore at boot.",
-            format!("{:.3}", metrics.restore_duration_ms.load(Ordering::Acquire) as f64 / 1000.0),
+            format!(
+                "{:.3}",
+                metrics.restore_duration_ms.load(Ordering::Acquire) as f64 / 1000.0
+            ),
         ),
     ] {
         prom_gauge(body, name, help, value);
     }
     for (name, help, value) in [
-        ("reddb_serverless_wal_archive_segments_total", "WAL segments uploaded.", &metrics.segments_uploaded_total),
-        ("reddb_serverless_wal_archive_bytes_total", "WAL segment bytes uploaded.", &metrics.bytes_uploaded_total),
-        ("reddb_serverless_object_put_requests_total", "Object-store PUT requests (R2 Class A) issued by archive and generations.", &metrics.put_requests_total),
-        ("reddb_serverless_wal_archive_upload_errors_total", "Failed WAL segment uploads (retried).", &metrics.upload_errors_total),
-        ("reddb_serverless_wal_archive_lag_over_bound_total", "Times the archive lag crossed the RPO bound.", &metrics.lag_over_bound_total),
-        ("reddb_serverless_generations_published_total", "Physical generations made current.", &metrics.generations_published_total),
-        ("reddb_serverless_generation_errors_total", "Failed generation publications.", &metrics.generation_errors_total),
+        (
+            "reddb_serverless_wal_archive_segments_total",
+            "WAL segments uploaded.",
+            &metrics.segments_uploaded_total,
+        ),
+        (
+            "reddb_serverless_wal_archive_bytes_total",
+            "WAL segment bytes uploaded.",
+            &metrics.bytes_uploaded_total,
+        ),
+        (
+            "reddb_serverless_object_put_requests_total",
+            "Object-store PUT requests (R2 Class A) issued by archive and generations.",
+            &metrics.put_requests_total,
+        ),
+        (
+            "reddb_serverless_wal_archive_upload_errors_total",
+            "Failed WAL segment uploads (retried).",
+            &metrics.upload_errors_total,
+        ),
+        (
+            "reddb_serverless_wal_archive_lag_over_bound_total",
+            "Times the archive lag crossed the RPO bound.",
+            &metrics.lag_over_bound_total,
+        ),
+        (
+            "reddb_serverless_generations_published_total",
+            "Physical generations made current.",
+            &metrics.generations_published_total,
+        ),
+        (
+            "reddb_serverless_generation_errors_total",
+            "Failed generation publications.",
+            &metrics.generation_errors_total,
+        ),
     ] {
         prom_counter(body, name, help, value.load(Ordering::Acquire));
     }

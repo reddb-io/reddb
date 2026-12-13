@@ -16,7 +16,10 @@ impl ServerlessGenerationPointer {
         Self {
             namespace: plan.namespace.clone(),
             generation: manifest.generation,
-            manifest_relative_path: PathBuf::from(format!("g{:020}/manifest.redpack", manifest.generation)),
+            manifest_relative_path: PathBuf::from(format!(
+                "g{:020}/manifest.redpack",
+                manifest.generation
+            )),
             manifest_bytes: manifest_bytes.len() as u64,
             manifest_checksum: crc32(&manifest_bytes),
             manifest_content_hash: ServerlessContentHash::from_bytes(&manifest_bytes),

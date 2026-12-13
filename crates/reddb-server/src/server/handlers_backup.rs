@@ -28,8 +28,7 @@ impl RedDBServer {
                 })
             })
             .collect();
-        let JsonValue::Object(mut object) =
-            crate::json!({ "ok": true, "next_lsn": next_lsn })
+        let JsonValue::Object(mut object) = crate::json!({ "ok": true, "next_lsn": next_lsn })
         else {
             unreachable!()
         };

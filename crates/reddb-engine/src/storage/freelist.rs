@@ -547,12 +547,18 @@ mod tests {
         assert_eq!(trunk.len(), 1);
         assert_eq!(list.total_free(), 3);
         list.load_from_trunk(&trunk[0]).expect("load own trunk");
-        assert_eq!(list.total_free(), 4, "only the consumed trunk becomes newly free");
+        assert_eq!(
+            list.total_free(),
+            4,
+            "only the consumed trunk becomes newly free"
+        );
         assert_eq!(drain_all(&mut list).len(), 4);
         assert_eq!(list.total_free(), 0);
 
         let mut reopened = FreeList::from_header(trunk[0].page_id(), 0);
-        reopened.load_from_trunk(&trunk[0]).expect("learn reopened IDs");
+        reopened
+            .load_from_trunk(&trunk[0])
+            .expect("learn reopened IDs");
         assert_eq!(reopened.total_free(), 4);
     }
 
@@ -569,7 +575,8 @@ mod tests {
             list.merge_all_trunks(|id| trunks.iter().find(|page| page.page_id() == id).cloned())
                 .expect("merge all trunks");
             assert_eq!(list.total_free(), ids.len() as u32);
-            let allocated: std::collections::BTreeSet<_> = drain_all(&mut list).into_iter().collect();
+            let allocated: std::collections::BTreeSet<_> =
+                drain_all(&mut list).into_iter().collect();
             assert_eq!(allocated, ids.into_iter().collect());
             assert_eq!(list.total_free(), 0);
         }

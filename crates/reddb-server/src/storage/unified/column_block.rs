@@ -715,16 +715,36 @@ mod tests {
         }
         out
     }
-    fn col(column_id: u32, logical_type: u8, semantics: ColumnSemantics, data: &[u8]) -> ColumnInput<'_> {
-        ColumnInput { column_id, logical_type, semantics, data }
+    fn col(
+        column_id: u32,
+        logical_type: u8,
+        semantics: ColumnSemantics,
+        data: &[u8],
+    ) -> ColumnInput<'_> {
+        ColumnInput {
+            column_id,
+            logical_type,
+            semantics,
+            data,
+        }
     }
     fn sample_ts_val_block() -> (Vec<u64>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let ts: Vec<u64> = (0..500).map(|i| 1_700_000_000_000 + i * 1_000_000).collect();
+        let ts: Vec<u64> = (0..500)
+            .map(|i| 1_700_000_000_000 + i * 1_000_000)
+            .collect();
         let vals: Vec<f64> = (0..500).map(|i| 95.0 + (i % 7) as f64 * 0.25).collect();
         let (ts_raw, val_raw) = (u64_stream(&ts), f64_stream(&vals));
         let block = write_column_block(
-            42, 7, ts.len() as u64, *ts.first().unwrap(), *ts.last().unwrap(), 128,
-            &[col(0, 2, ColumnSemantics::Timestamp, &ts_raw), col(1, 3, ColumnSemantics::Gauge, &val_raw)],
+            42,
+            7,
+            ts.len() as u64,
+            *ts.first().unwrap(),
+            *ts.last().unwrap(),
+            128,
+            &[
+                col(0, 2, ColumnSemantics::Timestamp, &ts_raw),
+                col(1, 3, ColumnSemantics::Gauge, &val_raw),
+            ],
         )
         .unwrap();
         (ts, ts_raw, val_raw, block)
@@ -734,55 +754,142 @@ mod tests {
     fn round_trip_projection_codecs_and_header_validation() {
         let (ts, ts_raw, val_raw, block) = sample_ts_val_block();
         let decoded = read_column_block(&block).unwrap();
-        assert_eq!((decoded.chunk_id, decoded.schema_ref, decoded.row_count, decoded.min_ts_ns, decoded.max_ts_ns), (42, 7, 500, *ts.first().unwrap(), *ts.last().unwrap()));
+        assert_eq!(
+            (
+                decoded.chunk_id,
+                decoded.schema_ref,
+                decoded.row_count,
+                decoded.min_ts_ns,
+                decoded.max_ts_ns
+            ),
+            (42, 7, 500, *ts.first().unwrap(), *ts.last().unwrap())
+        );
         assert_eq!(decoded.columns.len(), 2);
-        assert_eq!((decoded.columns[0].column_id, decoded.columns[0].logical_type, decoded.columns[0].codec_tag), (0, 2, ColumnCodec::DoubleDelta.tag()));
+        assert_eq!(
+            (
+                decoded.columns[0].column_id,
+                decoded.columns[0].logical_type,
+                decoded.columns[0].codec_tag
+            ),
+            (0, 2, ColumnCodec::DoubleDelta.tag())
+        );
         assert_eq!(decoded.columns[1].codec_tag, ColumnCodec::Xor.tag());
-        assert_eq!((&decoded.columns[0].data, &decoded.columns[1].data), (&ts_raw, &val_raw));
+        assert_eq!(
+            (&decoded.columns[0].data, &decoded.columns[1].data),
+            (&ts_raw, &val_raw)
+        );
         for c in &decoded.columns {
             let gi = c.granule_index.as_ref().expect("numeric granule index");
-            assert_eq!((gi.granule_size, gi.value_width, gi.granule_count()), (128, 8, 4));
+            assert_eq!(
+                (gi.granule_size, gi.value_width, gi.granule_count()),
+                (128, 8, 4)
+            );
         }
         let ts_gi = decoded.columns[0].granule_index.as_ref().unwrap();
-        assert_eq!(u64::from_le_bytes(ts_gi.granules[0].min.clone().try_into().unwrap()), *ts.first().unwrap());
-        assert_eq!(u64::from_le_bytes(ts_gi.granules[3].max.clone().try_into().unwrap()), *ts.last().unwrap());
+        assert_eq!(
+            u64::from_le_bytes(ts_gi.granules[0].min.clone().try_into().unwrap()),
+            *ts.first().unwrap()
+        );
+        assert_eq!(
+            u64::from_le_bytes(ts_gi.granules[3].max.clone().try_into().unwrap()),
+            *ts.last().unwrap()
+        );
 
         let projected = read_column_block_projected(&block, &[1]).unwrap();
-        assert_eq!((projected.columns.len(), projected.columns[0].column_id, projected.row_count), (1, 1, 500));
+        assert_eq!(
+            (
+                projected.columns.len(),
+                projected.columns[0].column_id,
+                projected.row_count
+            ),
+            (1, 1, 500)
+        );
         assert_eq!(projected.columns[0].data, val_raw);
-        assert_eq!(read_column_block_projected(&block, &[0, 1]).unwrap(), decoded);
-        assert!(read_column_block_projected(&block, &[99]).unwrap().columns.is_empty());
+        assert_eq!(
+            read_column_block_projected(&block, &[0, 1]).unwrap(),
+            decoded
+        );
+        assert!(read_column_block_projected(&block, &[99])
+            .unwrap()
+            .columns
+            .is_empty());
 
         let counter = u64_stream(&(0..300u64).map(|i| i * 5).collect::<Vec<_>>());
         let labels_raw = str_stream(&(0..300).map(|i| ["a", "b", "c"][i % 3]).collect::<Vec<_>>());
-        let cb = write_column_block(9, 1, 300, 0, 0, 64, &[col(10, 2, ColumnSemantics::Counter, &counter), col(11, 4, ColumnSemantics::LowCardinality, &labels_raw)]).unwrap();
+        let cb = write_column_block(
+            9,
+            1,
+            300,
+            0,
+            0,
+            64,
+            &[
+                col(10, 2, ColumnSemantics::Counter, &counter),
+                col(11, 4, ColumnSemantics::LowCardinality, &labels_raw),
+            ],
+        )
+        .unwrap();
         let cd = read_column_block(&cb).unwrap();
-        assert_eq!((cd.columns[0].codec_tag, cd.columns[1].codec_tag), (ColumnCodec::Delta.tag(), ColumnCodec::Dict.tag()));
-        assert_eq!((&cd.columns[0].data, &cd.columns[1].data), (&counter, &labels_raw));
-        assert!(cd.columns[0].granule_index.is_some() && cd.columns[1].granule_index.is_none() && cd.columns[1].granule_bloom.is_none());
+        assert_eq!(
+            (cd.columns[0].codec_tag, cd.columns[1].codec_tag),
+            (ColumnCodec::Delta.tag(), ColumnCodec::Dict.tag())
+        );
+        assert_eq!(
+            (&cd.columns[0].data, &cd.columns[1].data),
+            (&counter, &labels_raw)
+        );
+        assert!(
+            cd.columns[0].granule_index.is_some()
+                && cd.columns[1].granule_index.is_none()
+                && cd.columns[1].granule_bloom.is_none()
+        );
 
         let empty = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
-        assert_eq!((&empty[0..4], &empty[empty.len() - 4..]), (&COLUMN_BLOCK_MAGIC[..], &COLUMN_BLOCK_MAGIC[..]));
-        assert_eq!(u16::from_le_bytes([empty[4], empty[5]]), COLUMN_BLOCK_VERSION_V1);
+        assert_eq!(
+            (&empty[0..4], &empty[empty.len() - 4..]),
+            (&COLUMN_BLOCK_MAGIC[..], &COLUMN_BLOCK_MAGIC[..])
+        );
+        assert_eq!(
+            u16::from_le_bytes([empty[4], empty[5]]),
+            COLUMN_BLOCK_VERSION_V1
+        );
         assert!(read_column_block(&empty).unwrap().columns.is_empty());
-        assert_eq!(peek_column_block_version(&empty), Some(COLUMN_BLOCK_VERSION_V1));
+        assert_eq!(
+            peek_column_block_version(&empty),
+            Some(COLUMN_BLOCK_VERSION_V1)
+        );
         assert_eq!(peek_column_block_version(b"row-stored bytes"), None);
         assert_eq!(peek_column_block_version(&[]), None);
 
         let mut bad_magic = empty.clone();
         bad_magic[0] = b'X';
         assert_eq!(peek_column_block_version(&bad_magic), None);
-        assert!(matches!(read_column_block(&bad_magic), Err(ColumnBlockError::BadMagic(_))));
+        assert!(matches!(
+            read_column_block(&bad_magic),
+            Err(ColumnBlockError::BadMagic(_))
+        ));
 
         let mut future = block.clone();
         future[4..6].copy_from_slice(&(COLUMN_BLOCK_VERSION_V1 + 7).to_le_bytes());
-        assert_eq!(peek_column_block_version(&future), Some(COLUMN_BLOCK_VERSION_V1 + 7));
-        assert!(matches!(read_column_block(&future), Err(ColumnBlockError::UnsupportedVersion(_))));
+        assert_eq!(
+            peek_column_block_version(&future),
+            Some(COLUMN_BLOCK_VERSION_V1 + 7)
+        );
+        assert!(matches!(
+            read_column_block(&future),
+            Err(ColumnBlockError::UnsupportedVersion(_))
+        ));
 
         let mut corrupt = block;
         corrupt[HEADER_LEN + DIR_ENTRY_LEN] ^= 0xFF;
-        assert!(matches!(read_column_block(&corrupt), Err(ColumnBlockError::ChecksumMismatch { .. })));
-        assert!(matches!(read_column_block(&[0u8; 8]), Err(ColumnBlockError::Truncated)));
+        assert!(matches!(
+            read_column_block(&corrupt),
+            Err(ColumnBlockError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            read_column_block(&[0u8; 8]),
+            Err(ColumnBlockError::Truncated)
+        ));
     }
 
     #[test]
@@ -790,41 +897,117 @@ mod tests {
         let as_u64 = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
         let ts: Vec<u64> = (0..250).map(|i| 1_000 + i * 10).collect();
         let raw_ts = u64_stream(&ts);
-        let b_ts = write_column_block(1, 0, 250, ts[0], ts[249], 100, &[col(0, 2, ColumnSemantics::Timestamp, &raw_ts)]).unwrap();
-        let gi = read_column_block(&b_ts).unwrap().columns[0].granule_index.clone().unwrap();
+        let b_ts = write_column_block(
+            1,
+            0,
+            250,
+            ts[0],
+            ts[249],
+            100,
+            &[col(0, 2, ColumnSemantics::Timestamp, &raw_ts)],
+        )
+        .unwrap();
+        let gi = read_column_block(&b_ts).unwrap().columns[0]
+            .granule_index
+            .clone()
+            .unwrap();
         assert_eq!(gi.granule_count(), 3);
-        assert_eq!((as_u64(&gi.granules[0].min), as_u64(&gi.granules[0].max)), (1_000, 1_990));
-        assert_eq!((as_u64(&gi.granules[2].min), as_u64(&gi.granules[2].max)), (3_000, 3_490));
-        assert_eq!(gi.surviving_granules(|min, max| as_u64(min) <= 2_200 && as_u64(max) >= 2_100), vec![1]);
+        assert_eq!(
+            (as_u64(&gi.granules[0].min), as_u64(&gi.granules[0].max)),
+            (1_000, 1_990)
+        );
+        assert_eq!(
+            (as_u64(&gi.granules[2].min), as_u64(&gi.granules[2].max)),
+            (3_000, 3_490)
+        );
+        assert_eq!(
+            gi.surviving_granules(|min, max| as_u64(min) <= 2_200 && as_u64(max) >= 2_100),
+            vec![1]
+        );
         assert_eq!(gi.row_range(1, ts.len()), (100, 200));
 
         let keys: Vec<u64> = (0..250).map(|i| i * 7 + 3).collect();
         let raw_keys = u64_stream(&keys);
-        let b_k = write_column_block(1, 0, 250, keys[0], keys[249], 100, &[col(0, 2, ColumnSemantics::Timestamp, &raw_keys)]).unwrap();
-        let gb = read_column_block(&b_k).unwrap().columns[0].granule_bloom.clone().unwrap();
-        assert_eq!((gb.granule_count(), gb.granule_size, gb.row_range(1, keys.len())), (3, 100, (100, 200)));
+        let b_k = write_column_block(
+            1,
+            0,
+            250,
+            keys[0],
+            keys[249],
+            100,
+            &[col(0, 2, ColumnSemantics::Timestamp, &raw_keys)],
+        )
+        .unwrap();
+        let gb = read_column_block(&b_k).unwrap().columns[0]
+            .granule_bloom
+            .clone()
+            .unwrap();
+        assert_eq!(
+            (
+                gb.granule_count(),
+                gb.granule_size,
+                gb.row_range(1, keys.len())
+            ),
+            (3, 100, (100, 200))
+        );
         assert!(gb.surviving_granules(&keys[150].to_le_bytes()).contains(&1));
         for (row, &k) in keys.iter().enumerate() {
-            assert!(gb.surviving_granules(&k.to_le_bytes()).contains(&(row / 100)));
+            assert!(gb
+                .surviving_granules(&k.to_le_bytes())
+                .contains(&(row / 100)));
         }
 
         let low_raw = u64_stream(&(0..8192u64).map(|i| i % 4).collect::<Vec<_>>());
-        let b_low = write_column_block(1, 0, 8192, 0, 0, 8192, &[col(0, 2, ColumnSemantics::Generic, &low_raw)]).unwrap();
+        let b_low = write_column_block(
+            1,
+            0,
+            8192,
+            0,
+            0,
+            8192,
+            &[col(0, 2, ColumnSemantics::Generic, &low_raw)],
+        )
+        .unwrap();
         let frame = reddb_file::decode_column_block_frame(&b_low).unwrap();
         assert!(frame.columns[0].granule_bloom.unwrap().len() <= 44);
-        let bloom_low = read_column_block(&b_low).unwrap().columns[0].granule_bloom.clone().unwrap();
+        let bloom_low = read_column_block(&b_low).unwrap().columns[0]
+            .granule_bloom
+            .clone()
+            .unwrap();
         for v in 0u64..4 {
             assert_eq!(bloom_low.surviving_granules(&v.to_le_bytes()), vec![0]);
         }
 
-        let mixed: Vec<u64> = (0..16_384).map(|i| if i < 8192 { i % 4 } else { i }).collect();
+        let mixed: Vec<u64> = (0..16_384)
+            .map(|i| if i < 8192 { i % 4 } else { i })
+            .collect();
         let mixed_raw = u64_stream(&mixed);
-        let b_mix = write_column_block(1, 0, 16_384, 0, 0, 8192, &[col(0, 2, ColumnSemantics::Generic, &mixed_raw)]).unwrap();
-        let mix_bloom = read_column_block(&b_mix).unwrap().columns[0].granule_bloom.clone().unwrap();
-        assert_eq!((mix_bloom.blooms.len(), mix_bloom.blooms[0].byte_size()), (2, 32));
-        assert_eq!(mix_bloom.blooms[1].byte_size(), SplitBlockBloom::with_capacity(8192).byte_size());
+        let b_mix = write_column_block(
+            1,
+            0,
+            16_384,
+            0,
+            0,
+            8192,
+            &[col(0, 2, ColumnSemantics::Generic, &mixed_raw)],
+        )
+        .unwrap();
+        let mix_bloom = read_column_block(&b_mix).unwrap().columns[0]
+            .granule_bloom
+            .clone()
+            .unwrap();
+        assert_eq!(
+            (mix_bloom.blooms.len(), mix_bloom.blooms[0].byte_size()),
+            (2, 32)
+        );
+        assert_eq!(
+            mix_bloom.blooms[1].byte_size(),
+            SplitBlockBloom::with_capacity(8192).byte_size()
+        );
         for (row, v) in mixed.iter().enumerate() {
-            assert!(mix_bloom.surviving_granules(&v.to_le_bytes()).contains(&(row / 8192)));
+            assert!(mix_bloom
+                .surviving_granules(&v.to_le_bytes())
+                .contains(&(row / 8192)));
         }
 
         let mut late: Vec<u64> = (0..8192).map(|v| v % 255).collect();
@@ -835,9 +1018,16 @@ mod tests {
             assert!(late_idx.blooms[0].probe(hash_bytes_u32(&v.to_le_bytes())));
         }
 
-        let compact_idx = build_granule_bloom(2, 8192, &u64_stream(&(0..8192u64).map(|i| i % 200).collect::<Vec<_>>())).unwrap();
+        let compact_idx = build_granule_bloom(
+            2,
+            8192,
+            &u64_stream(&(0..8192u64).map(|i| i % 200).collect::<Vec<_>>()),
+        )
+        .unwrap();
         assert!(compact_idx.blooms[0].byte_size() <= 1024);
-        let fps = (10_000u64..20_000).filter(|v| !compact_idx.surviving_granules(&v.to_le_bytes()).is_empty()).count();
+        let fps = (10_000u64..20_000)
+            .filter(|v| !compact_idx.surviving_granules(&v.to_le_bytes()).is_empty())
+            .count();
         assert!(fps < 500, "{fps} false positives in 10,000 absent values");
     }
 
