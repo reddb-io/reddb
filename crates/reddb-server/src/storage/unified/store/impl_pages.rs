@@ -3520,6 +3520,17 @@ impl UnifiedStore {
                     .get(name)
                     .is_none_or(|tree| tree.root_page_id() == 0)
             {
+                // Secondary index generations are bound to a data tree, even for zero rows.
+                if let Some(tree) = btree_indices.get(name) {
+                    rebuilt_indices.insert(name.clone(), Arc::clone(tree));
+                } else if self
+                    .secondary_index_specs
+                    .read()
+                    .get(name)
+                    .is_some_and(|specs| !specs.is_empty())
+                {
+                    rebuilt_indices.insert(name.clone(), Self::new_derived_btree(pager)?);
+                }
                 collection_roots.push((name.clone(), 0));
                 checkpoint_versions.insert(name.clone(), version);
                 continue;
