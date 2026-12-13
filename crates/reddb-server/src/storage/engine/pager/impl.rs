@@ -251,7 +251,9 @@ impl Pager {
                 config.double_write = true;
             }
         }
-        let dwb_enabled = config.double_write && !config.read_only && !fold_dwb;
+        // WAL images protect rewritten data pages. Catalog publication still
+        // requires a guarded frame in the file, even with WAL folding enabled.
+        let dwb_enabled = !config.read_only && (config.double_write || fold_dwb);
 
         let core = SharedPager::open_owned(
             file,
