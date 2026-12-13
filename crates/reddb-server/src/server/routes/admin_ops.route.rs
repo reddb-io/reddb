@@ -8,6 +8,12 @@ use crate::server::routes::common::{
 };
 use crate::server::*;
 
+const CLUSTER_TOPOLOGY_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/cluster/topology",
+    "canonical v1 cluster topology path",
+)];
+
 const ADMIN_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public, ListenerSurface::Admin];
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::CorsPreflight,
@@ -225,10 +231,11 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
                 "/v1/topology",
                 client_topology,
             ),
-            RouteEntry::new(
+            RouteEntry::with_aliases(
                 "client.cluster.topology",
                 RouteMethod::Get,
                 "/cluster/topology",
+                CLUSTER_TOPOLOGY_ALIASES,
                 client_cluster_topology,
             ),
         ],
@@ -322,7 +329,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let node_id = body
         .get("node_id")
@@ -365,7 +372,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     };
     match coord.join_member_with_options_blocking(peer, auto_rebalance) {
         Ok(_) => Some(json_response(200, coord.topology_json(""))),
-        Err(err) => Some(json_error(500, &err.to_string())),
+        Err(err) => Some(json_error(500, err.to_string())),
     }
 }
 
@@ -378,7 +385,7 @@ fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let collection = body
         .get("collection")
@@ -410,7 +417,7 @@ fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -426,7 +433,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     } else {
         match serde_json::from_slice(req.body) {
             Ok(v) => v,
-            Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+            Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
         }
     };
     let collection = body.get("collection").and_then(serde_json::Value::as_str);
@@ -445,7 +452,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
                     crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
                 ))
             }
-            Err(err) => Some(json_error(400, &err.to_string())),
+            Err(err) => Some(json_error(400, err.to_string())),
         };
     }
 
@@ -461,11 +468,14 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(500, &err.to_string())),
+        Err(err) => Some(json_error(500, err.to_string())),
     }
 }
 
-fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+fn admin_cluster_range_backup(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
     let Some(coord) = server.runtime.cluster_coordinator() else {
         return Some(json_error(
             400,
@@ -474,7 +484,7 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let collection = body
         .get("collection")
@@ -499,7 +509,11 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
     let mode = body
         .get("mode")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(if path_opt.is_some() { "file" } else { "erasure" });
+        .unwrap_or(if path_opt.is_some() {
+            "file"
+        } else {
+            "erasure"
+        });
 
     if mode.eq_ignore_ascii_case("file") {
         let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
@@ -525,7 +539,7 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
                     crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
                 ))
             }
-            Err(err) => Some(json_error(400, &err.to_string())),
+            Err(err) => Some(json_error(400, err.to_string())),
         };
     }
 
@@ -565,7 +579,7 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -581,7 +595,7 @@ fn admin_cluster_range_restore(
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let target_node_id = body
         .get("target_node_id")
@@ -644,7 +658,7 @@ fn admin_cluster_range_restore(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -660,7 +674,12 @@ fn admin_cluster_tiering_policy(
     };
     let policy: crate::cluster::WireTieringPolicy = match serde_json::from_slice(req.body) {
         Ok(p) => p,
-        Err(err) => return Some(json_error(400, &format!("invalid tiering policy JSON: {err}"))),
+        Err(err) => {
+            return Some(json_error(
+                400,
+                format!("invalid tiering policy JSON: {err}"),
+            ))
+        }
     };
     match coord.set_tiering_policy_blocking(policy) {
         Ok(saved) => {
@@ -673,7 +692,7 @@ fn admin_cluster_tiering_policy(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
