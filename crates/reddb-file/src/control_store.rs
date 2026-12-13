@@ -1,12 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use serde_json::Value as JsonValue;
 
 use crate::embedded::{RdbFileError, RdbFileResult};
+use crate::AtomicU64;
 
 pub const DEFAULT_FILE_TERM: u64 = 1;
 pub const LAST_VOTE_TEMP_EXTENSION: &str = "lastvote.tmp";
