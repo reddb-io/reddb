@@ -7,7 +7,7 @@
 //! - **Parse helpers** — `strip_explain_prefix`, `parse_vcs_author`,
 //!   `looks_like_commit_hash`, `strip_keyword_ci`, `parse_vcs_quoted`,
 //!   `parse_vcs_atom`, `expect_vcs_end`, `parse_runtime_vcs_command`,
-//!   `peek_top_level_as_of`, `walk_collections`, plus the private
+//!   `walk_collections`, plus the private
 //!   `RuntimeVcsCommand` / `RuntimeVcsResetMode` /
 //!   `RuntimeVcsConflictResolution` intermediate enums.
 //! - **Execute methods** — `execute_vcs_command`, `execute_vcs_diff_tvf`.
