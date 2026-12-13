@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, firefox, webkit } from 'playwright'
+import { controlWorkerClock } from './worker-clock.mjs'
 
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const root = resolve(process.env.REDDB_BROWSER_DIST || resolve(workspace, 'packages/browser'))
@@ -723,34 +724,32 @@ for (const name of selected) test(`${name}: edited fares reopen offline and the 
     page = await context.newPage()
     const before = requests
     await page.goto(origin)
-    const sourceReads = []
-    page.on('console', message => {
-      if (message.text().startsWith('GET GIG-LHR ')) sourceReads.push(message.text())
-    })
     await page.evaluate(async prefix => {
       const { connect } = await import(prefix + 'index.js')
-      window.fares = await connect('file:///fare-lab.rdb')
+      // Firefox reports the supplied worker's relative URL to Playwright.
+      const worker = new Worker(prefix + 'worker.js', { type: 'module' })
+      window.fares = await connect('file:///fare-lab.rdb', { worker })
       const cache = fares.cache('fares')
       window.getFare = async () => {
         const hit = await cache.get('GIG-LHR')
-        console.info('GET GIG-LHR ' + (hit ? 'HIT' : 'MISS'))
-        if (hit) return JSON.parse(new TextDecoder().decode(hit))
+        if (hit) return ['HIT', JSON.parse(new TextDecoder().decode(hit))]
         const time = 1780790400000000000n
         const { rows } = await fares.query('SELECT * FROM fare_ticks WHERE metric = $1 AND timestamp >= $2 AND timestamp <= $3 ORDER BY timestamp DESC', 'GIG-LHR', time, time)
         const result = rows.map(p => [p.metric, p.value, p.timestamp.toString(), p.tags.source])
         await cache.put('GIG-LHR', JSON.stringify(result), { ttl_ms: 30_000 })
-        return result
+        return ['MISS', result]
       }
     }, prefix)
     const expected = [['GIG-LHR', 90000, '1780790400000000000', 'edited']]
-    assert.deepEqual(await page.evaluate(() => getFare()), expected)
-    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    const advance = await controlWorkerClock(page, 'worker.js')
+    assert.deepEqual(await page.evaluate(() => getFare()), ['MISS', expected])
+    await advance(29_999)
+    assert.deepEqual(await page.evaluate(() => getFare()), ['HIT', expected])
     const cdp = name === 'chromium' ? await context.newCDPSession(page) : null
     if (cdp) await cdp.send('Page.setWebLifecycleState', { state: 'frozen' })
-    await new Promise(resolve => setTimeout(resolve, 30_100))
     if (cdp) await cdp.send('Page.setWebLifecycleState', { state: 'active' })
-    assert.deepEqual(await page.evaluate(() => getFare()), expected)
-    assert.deepEqual(sourceReads, ['GET GIG-LHR MISS', 'GET GIG-LHR HIT', 'GET GIG-LHR MISS'])
+    await advance(1)
+    assert.deepEqual(await page.evaluate(() => getFare()), ['MISS', expected])
     const afterInvalidation = await page.evaluate(async () => {
       const cache = fares.cache('fares')
       await cache.invalidate('GIG-LHR')

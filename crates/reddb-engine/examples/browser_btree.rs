@@ -23,5 +23,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..OpenMode::create_keep()
         },
     )?;
-    fixture::run(file, phase)
+    // Debug builds of the page fixture exceed the default Windows main stack.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || fixture::run(file, phase).map_err(|error| error.to_string()))?
+        .join()
+        .expect("B-tree fixture thread panicked")?;
+    Ok(())
 }
