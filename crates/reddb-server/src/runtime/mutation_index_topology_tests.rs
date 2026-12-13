@@ -481,7 +481,7 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
         }
         let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
-        seed(&rt, "table");
+        let original = seed(&rt, "table");
         create_index(&rt, COLLECTION, "mutation_lookup", true).expect("index");
         rt.checkpoint().expect("checkpoint preimage");
         let update = || {
@@ -511,6 +511,8 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
                 .unwrap_err()
                 .to_string()
                 .contains("injected row publication failure"));
+            let row = rt.db().store().get(COLLECTION, original).expect("preimage");
+            assert_eq!(row.xmax, 0, "failed update left the original row retired");
             assert_preimage_retained(&rt);
         }
         drop(rt);

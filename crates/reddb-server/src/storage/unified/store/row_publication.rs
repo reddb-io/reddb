@@ -517,7 +517,10 @@ impl UnifiedStore {
                         )));
                     }
                     let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
-                    before.push((collection.clone(), id, update.previous.clone(), metadata));
+                    // The installer receives the retiring version, already stamped by this writer.
+                    let mut preimage = update.previous.clone();
+                    preimage.set_xmax(cur_xmax);
+                    before.push((collection.clone(), id, preimage, metadata));
                     continue;
                 }
                 let entity = self
