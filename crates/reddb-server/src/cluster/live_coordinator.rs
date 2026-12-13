@@ -1044,7 +1044,9 @@ impl LiveClusterCoordinator {
                 current.runtime_flavor(),
                 tokio::runtime::RuntimeFlavor::MultiThread
             ) {
-                return Ok(tokio::task::block_in_place(|| current.block_on(fut)));
+                // Cached peer channels must outlive a short-lived HTTP listener.
+                let handle = self.tokio_handle.get().unwrap_or(&current);
+                return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
             }
         }
         let handle = self.tokio_handle.get().ok_or_else(|| {
