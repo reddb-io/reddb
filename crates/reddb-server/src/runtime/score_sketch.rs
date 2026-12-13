@@ -36,6 +36,7 @@
 //! [`ScoreSketch::max_bucket_count`] for the live bound and the unit tests
 //! for the empirical check against a uniform distribution.
 
+#[cfg(test)]
 use crate::utils::json::{parse_json, JsonValue};
 
 /// Default number of histogram buckets. 256 keeps the error band at
@@ -123,12 +124,14 @@ impl ScoreSketch {
     }
 
     /// Total scores folded into the sketch.
+    #[cfg(test)]
     pub fn total(&self) -> u64 {
         self.total
     }
 
     /// The largest single-bucket population — the live absolute rank-error
     /// bound (see the module-level error-band note).
+    #[cfg(test)]
     pub fn max_bucket_count(&self) -> u64 {
         self.counts.iter().copied().max().unwrap_or(0)
     }
@@ -221,6 +224,7 @@ impl ScoreSketch {
     /// Parse a sketch from its persisted JSON string. Returns `None` for
     /// malformed input so a corrupt record degrades to "no sketch" rather
     /// than poisoning a read.
+    #[cfg(test)]
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let parsed = parse_json(raw).ok()?;
         let obj = parsed.as_object()?;

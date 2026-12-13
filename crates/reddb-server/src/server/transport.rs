@@ -29,6 +29,7 @@ pub(crate) struct HttpRequest {
 }
 
 impl HttpRequest {
+    #[cfg(test)]
     pub(crate) fn read_from<S: Read>(stream: &mut S, max_body_bytes: usize) -> io::Result<Self> {
         let mut buffer = Vec::with_capacity(4096);
         let mut chunk = [0_u8; 2048];
@@ -693,6 +694,7 @@ mod transport_tests {
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
 }
+#[cfg(test)]
 pub(crate) fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
     match target.split_once('?') {
         Some((path, raw_query)) => (path.to_string(), query_for_path(path, raw_query)),

@@ -48,7 +48,6 @@ fn restore_published_tree(
 struct SystemCollectionCollision {
     survivor: String,
     loser: String,
-    canonical: String,
     shared_physical_state: bool,
     resume_counter_drift: bool,
     merged_resume: Option<reddb_file::native_resume::CollectionResume>,
@@ -2299,7 +2298,6 @@ impl UnifiedStore {
                     outcome.collisions.push(SystemCollectionCollision {
                         survivor: survivor.to_string(),
                         loser: loser.to_string(),
-                        canonical: canonical.to_string(),
                         shared_physical_state,
                         resume_counter_drift,
                         merged_resume,
@@ -2481,7 +2479,6 @@ impl UnifiedStore {
                         outcome.collisions.push(SystemCollectionCollision {
                             survivor: survivor.to_owned(),
                             loser: loser.to_owned(),
-                            canonical: canonical.to_owned(),
                             shared_physical_state: false,
                             resume_counter_drift: false,
                             merged_resume: None,
@@ -4909,19 +4906,15 @@ mod checkpoint_work_tests {
 
         let dir2 = tempfile::tempdir().unwrap();
         let store2 = UnifiedStore::open(&dir2.path().join("data.rdb")).unwrap();
-        for id in 1u64..=3 {
-            store2.insert_auto("rows", row(id, id as i64)).unwrap();
-        }
+        let ids = [1, 2, 3].map(|id| store2.insert_auto("rows", row(id, id as i64)).unwrap());
+        store2.persist().unwrap();
         let manager = store2.get_collection("rows").unwrap();
         let tree = store2.btree_indices.read().get("rows").cloned().unwrap();
-        for id in 1u64..=3 {
-            let bytes = tree.get(&id.to_be_bytes()).unwrap().unwrap();
+        for id in ids {
+            let bytes = tree.get(&id.raw().to_be_bytes()).unwrap().unwrap();
             let (persisted, _) =
                 UnifiedStore::deserialize_entity_record(&bytes, store2.format_version()).unwrap();
-            assert_eq!(
-                persisted.sequence_id,
-                manager.get(EntityId::new(id)).unwrap().sequence_id
-            );
+            assert_eq!(persisted.sequence_id, manager.get(id).unwrap().sequence_id);
         }
     }
 

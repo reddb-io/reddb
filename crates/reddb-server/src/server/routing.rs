@@ -754,18 +754,6 @@ impl RedDBServer {
         }
     }
 
-    /// Pre-IAM HTTP authorization: the catalog supplies the route's auth
-    /// class and the decision is made from the presented HTTP credentials
-    /// alone. `CommandAuthorizer` / `IamCommandPolicyEngine` are deliberately
-    /// *not* engaged here — routing HTTP through the policy engine is a
-    /// behavior change owned by a later slice of Spec #2109, and wiring it in
-    /// nominally would only cost a per-request principal hash and context
-    /// build whose result is discarded.
-    fn is_authorized(&self, method: &str, path: &str, headers: &BTreeMap<String, String>) -> bool {
-        self.authorize_and_resolve_caller(method, path, headers)
-            .is_ok()
-    }
-
     /// Authorize an HTTP request and return the resolved `AuthCaller` in a
     /// single pass, avoiding duplicate JWT signature verification or
     /// `AuthStore` lookups on every authenticated request.

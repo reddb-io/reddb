@@ -586,8 +586,6 @@ pub struct GraphStore {
     current_node_page: AtomicU32,
     /// Current edge page for inserts
     current_edge_page: AtomicU32,
-    /// Statistics
-    stats: GraphStats,
     node_count: AtomicU64,
     edge_count: AtomicU64,
 }

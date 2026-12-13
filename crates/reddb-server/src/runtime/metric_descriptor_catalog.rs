@@ -41,15 +41,6 @@ pub struct DerivedSpec {
     pub time_field: Option<String>,
 }
 
-impl DerivedSpec {
-    pub fn is_empty(&self) -> bool {
-        self.source.is_none()
-            && self.query.is_none()
-            && self.window_ms.is_none()
-            && self.time_field.is_none()
-    }
-}
-
 /// Build the standard "metric output reads are not yet implemented" error.
 ///
 /// Analytics v0 ships descriptor state only — there is no execution engine

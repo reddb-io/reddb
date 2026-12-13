@@ -740,6 +740,7 @@ impl BlobCache {
 
     /// Detach the internal store L2 backend and clear L1 entries before an
     /// online rebootstrap database swap so the old `UnifiedStore` can drop.
+    #[cfg(windows)]
     pub(crate) fn detach_internal_l2(&self) {
         *self.l2.write() = None;
         *self.internal_store.write() = None;

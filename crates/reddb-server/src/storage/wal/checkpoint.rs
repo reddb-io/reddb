@@ -94,7 +94,6 @@ struct PendingWrite {
     tx_id: u64,
     page_id: u32,
     data: Vec<u8>,
-    lsn: u64,
 }
 
 fn result_observe_tx_id(max_transaction_id: &mut u64, tx_id: u64) {
@@ -187,7 +186,6 @@ impl Checkpointer {
                         tx_id,
                         page_id,
                         data,
-                        lsn,
                     });
                 }
                 WalRecord::Checkpoint {

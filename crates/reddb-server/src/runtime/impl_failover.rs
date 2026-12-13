@@ -11,7 +11,9 @@ use crate::replication::quorum::QuorumCoordinator;
 use crate::replication::swap_db::ExclusiveSwapError;
 use crate::replication::ReplicationRole;
 
+#[cfg(windows)]
 const ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
 const ONLINE_REBOOTSTRAP_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 pub(super) struct ReplicaLoopHandle {

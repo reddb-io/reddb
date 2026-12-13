@@ -10,7 +10,9 @@ pub(crate) use crate::application::{
     PatchEntityOperationType, TreeUseCases,
 };
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::{self, Write};
 use std::net::TcpListener;
 #[cfg(test)]
 use std::net::TcpStream;

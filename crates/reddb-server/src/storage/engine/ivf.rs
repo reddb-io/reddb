@@ -106,10 +106,6 @@ impl IvfList {
     fn len(&self) -> usize {
         self.ids.len()
     }
-
-    fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
 }
 
 /// IVF Index for approximate nearest neighbor search
