@@ -882,6 +882,7 @@ mod checkpoint_cut_test {
         .unwrap()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit() {
         use crate::storage::unified::store::{take_republished_collections, DELTA_CHECKPOINT_ROWS};

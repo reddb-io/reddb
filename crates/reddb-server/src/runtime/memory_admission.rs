@@ -417,6 +417,7 @@ impl crate::RedDBRuntime {
 
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn checkpoint_cluster_delta(&self) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready

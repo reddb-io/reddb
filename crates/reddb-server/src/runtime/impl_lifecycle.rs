@@ -1207,6 +1207,7 @@ impl RedDBRuntime {
         {
             let work_interval = std::time::Duration::from_secs(60);
             let mut last_work = std::time::Instant::now();
+            #[cfg(not(target_family = "wasm"))]
             let mut retry_checkpoint = std::time::Instant::now();
             let mut allocator_pressure = super::allocator_pressure::AllocatorPressure::default();
             runtime.spawn_weak_ticker(
@@ -1218,6 +1219,7 @@ impl RedDBRuntime {
                         last_work = std::time::Instant::now();
                     }
                     rt.try_reclaim_history_tick();
+                    #[cfg(not(target_family = "wasm"))]
                     if rt
                         .inner
                         .has_cluster_coordinator

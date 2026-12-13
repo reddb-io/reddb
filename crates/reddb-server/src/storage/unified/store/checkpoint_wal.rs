@@ -165,6 +165,7 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn row_count(&self) -> usize {
         self.rows.len()
     }
