@@ -34,7 +34,7 @@ test('length and payload decode across single-byte chunks', async () => {
   }
 })
 
-test('fragmented frame accumulation copies at most one frame plus its header', async () => {
+test('a large fragmented frame copies the payload once into its own buffer', async () => {
   const { socket, reader } = await openFrameReader(core)
   const bytes = frame(1, 1024 * 1024 - 16)
   const pending = reader.next()
@@ -43,8 +43,41 @@ test('fragmented frame accumulation copies at most one frame plus its header', a
       socket.emit('data', bytes.subarray(offset, offset + 1024))
     }
   })
-  assert.deepEqual(await pending, core.decodeFrame(bytes))
-  assert.ok(copiedBytes <= bytes.length + 16, `copied ${copiedBytes} bytes for ${bytes.length} bytes`)
+  const received = await pending
+  const expected = core.decodeFrame(bytes)
+  bytes.fill(0)
+  assert.deepEqual(received, expected)
+  assert.equal(received.payload.buffer.byteLength, received.payload.length)
+  assert.ok(copiedBytes <= bytes.length, `copied ${copiedBytes} bytes for ${bytes.length} bytes`)
+})
+
+test('a split header and an empty payload leave the next coalesced frame intact', async () => {
+  const { socket, reader } = await openFrameReader(core)
+  const empty = frame(2, 0)
+  const next = frame(3)
+  const pending = [reader.next(), reader.next()]
+  socket.emit('data', empty.subarray(0, 3))
+  socket.emit('data', Buffer.concat([empty.subarray(3), next]))
+  assert.deepEqual(await Promise.all(pending), [core.decodeFrame(empty), core.decodeFrame(next)])
+})
+
+test('a maximum-size fragmented frame consumes exactly its bytes before the next frame', async () => {
+  const { socket, reader } = await openFrameReader(core)
+  const size = 16 * 1024 * 1024
+  const bytes = frame(4, size - 16)
+  const next = frame(5)
+  const tail = Buffer.concat([bytes.subarray(-1), next])
+  const pending = [reader.next(), reader.next()]
+  const copied = countFrameCopies(() => {
+    socket.emit('data', bytes.subarray(0, 1))
+    socket.emit('data', bytes.subarray(1, -1))
+    socket.emit('data', tail)
+  })
+  const [first, second] = await Promise.all(pending)
+  assert.equal(first.consumed, size)
+  assert.deepEqual(first.payload, bytes.subarray(16))
+  assert.deepEqual(second, core.decodeFrame(next))
+  assert.ok(copied <= size + next.length - 16)
 })
 
 test('coalesced Buffer frames retain payload ownership and an incomplete trailing frame', async () => {

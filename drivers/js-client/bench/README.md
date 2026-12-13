@@ -53,7 +53,8 @@ WASM. It exercises contiguous, fragmented, coalesced and single-byte input in
 Node, Chromium, Firefox and WebKit. Twenty paired samples alternate implementation
 order, with at least 20 ms per sample. Input creation, anonymous handshake and full
 byte comparisons are outside the timer; accumulation, payload decoding and Promise
-delivery are inside. It counts accumulator `Uint8Array.set` writes separately,
-excluding the decoder's final payload slice. These counts are cumulative memory
-traffic, not peak RAM. Socket events are scripted; this is not a network, WebSocket
-delivery or end-to-end database benchmark. WebKit is Playwright's Linux port.
+delivery are inside. A separate pass records `receiveCopiedBytes` from
+`Uint8Array.set` and `Uint8Array.slice`, including the decoder's payload copy.
+Older `accumulatorCopiedBytes` results counted only `set`. The measurements
+exclude peak RAM, network transport, WebSocket delivery and database execution.
+WebKit is Playwright's Linux port.
