@@ -165,12 +165,11 @@ impl CommitWaiter {
             return AwaitOutcome::NotRequired;
         }
         let started = Instant::now();
-        let (reached, observed) = self.wait_for_state(
-            Some(timeout),
-            true,
-            |state| commit_watermark(&state.durable_lsn, required) >= target_lsn,
-            |state| count_at_or_past(&state.durable_lsn, target_lsn),
-        );
+        let mut observed = 0;
+        let reached = self.wait_for_state(Some(timeout), true, |state| {
+            observed = count_at_or_past(&state.durable_lsn, target_lsn);
+            target_lsn == 0 || observed >= required
+        });
         self.record_outcome_metrics(reached, started);
         if reached {
             AwaitOutcome::Reached(observed)
@@ -185,8 +184,7 @@ impl CommitWaiter {
     where
         F: FnMut() -> bool,
     {
-        self.wait_for_state(timeout, true, |_| is_satisfied(), |_| ())
-            .0
+        self.wait_for_state(timeout, true, |_| is_satisfied())
     }
 
     /// Wait until the named commit watermark reaches `target_lsn`.
@@ -199,30 +197,25 @@ impl CommitWaiter {
         if required == 0 {
             return true;
         }
-        self.wait_for_state(
-            timeout,
-            false,
-            |state| commit_watermark(&state.durable_lsn, required) >= target_lsn,
-            |_| (),
-        )
-        .0
+        self.wait_for_state(timeout, false, |state| {
+            target_lsn == 0 || count_at_or_past(&state.durable_lsn, target_lsn) >= required
+        })
     }
 
-    fn wait_for_state<R>(
+    fn wait_for_state(
         &self,
         timeout: Option<Duration>,
         stop_on_cancel: bool,
         mut is_satisfied: impl FnMut(&State) -> bool,
-        observe: impl FnOnce(&State) -> R,
-    ) -> (bool, R) {
+    ) -> bool {
         let started = Instant::now();
         let mut state = self.state.lock().expect("commit waiter mutex");
         loop {
             if is_satisfied(&state) {
-                return (true, observe(&state));
+                return true;
             }
             if stop_on_cancel && state.cancelled {
-                return (false, observe(&state));
+                return false;
             }
             let Some(limit) = timeout else {
                 state = self.cond.wait(state).expect("commit waiter condvar");
@@ -230,13 +223,18 @@ impl CommitWaiter {
             };
             let elapsed = started.elapsed();
             if elapsed >= limit {
-                return (false, observe(&state));
+                return false;
             }
-            state = self
+            let (next, status) = self
                 .cond
                 .wait_timeout(state, limit - elapsed)
-                .expect("commit waiter condvar")
-                .0;
+                .expect("commit waiter condvar");
+            // A late ACK may already be visible when we reacquire the mutex.
+            // Keep the last count we observed while the wait was active.
+            if status.timed_out() {
+                return false;
+            }
+            state = next;
         }
     }
 
@@ -281,6 +279,30 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn expired_wait_does_not_accept_a_change_while_reacquiring_the_mutex() {
+        let waiter = CommitWaiter::new();
+        let (ready, entered) = std::sync::mpsc::channel();
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                waiter.wait_for_change_until(Some(Duration::from_millis(20)), || {
+                    ready.send(()).unwrap();
+                    changed.load(Ordering::Acquire)
+                })
+            });
+            entered.recv().unwrap();
+            let guard = waiter.state.lock().unwrap();
+            thread::sleep(Duration::from_millis(40));
+            changed.store(true, Ordering::Release);
+            drop(guard);
+            assert!(!worker.join().unwrap());
+        });
+        assert!(
+            waiter.wait_for_change_until(Some(Duration::ZERO), || changed.load(Ordering::Acquire))
+        );
+    }
 
     #[test]
     fn await_acks_threshold_watermark_idempotence_drop_and_metrics() {

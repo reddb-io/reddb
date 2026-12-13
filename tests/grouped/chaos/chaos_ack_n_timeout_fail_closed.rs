@@ -17,7 +17,6 @@
 //! meaningless.
 
 use reddb::replication::commit_waiter::{AwaitOutcome, CommitWaiter};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
@@ -42,19 +41,15 @@ fn ack_n_times_out_when_no_replica_acks() {
 
 #[test]
 fn late_ack_does_not_retroactively_unblock_prior_waiter() {
-    let w = Arc::new(CommitWaiter::new());
+    let w = CommitWaiter::new();
 
-    // First waiter — deadline 20ms, no ack arrives in window.
-    let w1 = Arc::clone(&w);
-    let r1 = std::thread::spawn(move || w1.await_acks(50, 1, Duration::from_millis(20)));
-
-    // Sleep past the first waiter's deadline before recording the ack.
-    std::thread::sleep(Duration::from_millis(40));
+    // Establish the timeout before the late ACK even on a busy runner.
+    let timeout = Duration::from_millis(20);
+    let start = std::time::Instant::now();
+    let outcome1 = w.await_acks(50, 1, timeout);
+    assert!(start.elapsed() >= timeout);
     w.record_replica_ack("late-replica", 50);
 
-    // First waiter must have already returned TimedOut — late ack
-    // does not retroactively change that.
-    let outcome1 = r1.join().expect("waiter thread");
     assert!(
         matches!(
             outcome1,
