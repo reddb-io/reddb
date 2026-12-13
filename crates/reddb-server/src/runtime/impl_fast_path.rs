@@ -56,8 +56,7 @@ pub(super) struct FastRangeLimitPlan {
     /// `ORDER BY score DESC, id ASC`.
     tie_break: Option<(usize, bool)>,
     out_columns: Vec<String>,
-    out_schema: Arc<Vec<Arc<str>>>,
-    out_col_indices: Vec<usize>,
+    projection: FastProjection,
     expected_row_schema: Arc<Vec<String>>,
     limit: usize,
     offset: usize,
@@ -70,8 +69,7 @@ pub(super) struct FastPointLookupPlan {
     filter_col_idx: usize,
     filter_col_type: Option<DataType>,
     out_columns: Vec<String>,
-    out_schema: Arc<Vec<Arc<str>>>,
-    out_col_indices: Vec<usize>,
+    projection: FastProjection,
     expected_row_schema: Arc<Vec<String>>,
     limit: Option<usize>,
 }
@@ -332,21 +330,34 @@ fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
     }
 }
 
-#[inline]
-fn project_fast_row(
-    row: &crate::storage::unified::RowData,
-    expected_schema: &Arc<Vec<String>>,
-    out_col_indices: &[usize],
-    out_schema: &Arc<Vec<Arc<str>>>,
-) -> Option<crate::storage::query::unified::UnifiedRecord> {
-    let mut values = Vec::with_capacity(out_col_indices.len());
-    for &ci in out_col_indices {
-        values.push(row_col_val(row, expected_schema, ci)?.clone());
+enum FastProjection {
+    All,
+    Columns {
+        indices: Vec<usize>,
+        schema: Arc<Vec<Arc<str>>>,
+    },
+}
+
+impl FastProjection {
+    #[inline]
+    fn project(
+        &self,
+        entity: &crate::storage::UnifiedEntity,
+        expected_schema: &Arc<Vec<String>>,
+    ) -> Option<crate::storage::query::unified::UnifiedRecord> {
+        let row = entity.data.as_row()?;
+        let Self::Columns { indices, schema } = self else {
+            return reddb_engine::query::records::runtime_table_record_lean_ref(entity);
+        };
+        let mut values = Vec::with_capacity(indices.len());
+        for &ci in indices {
+            values.push(row_col_val(row, expected_schema, ci)?.clone());
+        }
+        Some(crate::storage::query::unified::UnifiedRecord::with_schema(
+            Arc::clone(schema),
+            values,
+        ))
     }
-    Some(crate::storage::query::unified::UnifiedRecord::with_schema(
-        Arc::clone(out_schema),
-        values,
-    ))
 }
 
 #[inline]
@@ -418,12 +429,19 @@ fn resolve_declared_col_type(
 
 fn compile_fast_projections(
     tq: &reddb_rql::ast::TableQuery,
-    row_schema: &[String],
+    row_schema: &Arc<Vec<String>>,
     matches_table: impl Fn(&str) -> bool,
-) -> Option<(Vec<String>, Arc<Vec<Arc<str>>>, Vec<usize>)> {
+) -> Option<(Vec<String>, FastProjection)> {
     let projections = effective_table_projections(tq);
     if projections.is_empty() {
         return None;
+    }
+    if matches!(projections.as_slice(), [Projection::All]) {
+        let schema = reddb_engine::query::records::sys_schema_with_row_columns(row_schema);
+        return Some((
+            schema.iter().map(ToString::to_string).collect(),
+            FastProjection::All,
+        ));
     }
     let mut out_columns = Vec::with_capacity(projections.len());
     let mut out_schema_names: Vec<Arc<str>> = Vec::with_capacity(projections.len());
@@ -464,7 +482,15 @@ fn compile_fast_projections(
             _ => return None,
         }
     }
-    (!out_columns.is_empty()).then(|| (out_columns, Arc::new(out_schema_names), out_col_indices))
+    (!out_columns.is_empty()).then(|| {
+        (
+            out_columns,
+            FastProjection::Columns {
+                indices: out_col_indices,
+                schema: Arc::new(out_schema_names),
+            },
+        )
+    })
 }
 
 fn resolve_fast_plan_cache<P, E>(
@@ -513,14 +539,7 @@ fn materialize_range_winners(
         if fallback {
             return;
         }
-        let Some(rec) = entity.data.as_row().and_then(|row| {
-            project_fast_row(
-                row,
-                &plan.expected_row_schema,
-                &plan.out_col_indices,
-                &plan.out_schema,
-            )
-        }) else {
+        let Some(rec) = plan.projection.project(entity, &plan.expected_row_schema) else {
             fallback = true;
             return;
         };
@@ -822,8 +841,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .find_hash_index_for_column(&tq.table, &filter_col)?;
         let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
-        let (out_columns, out_schema, out_col_indices) =
-            compile_fast_projections(&tq, &row_schema, matches_table)?;
+        let (out_columns, projection) = compile_fast_projections(&tq, &row_schema, matches_table)?;
         Some(Ok(Arc::new(FastPointLookupPlan {
             table: tq.table,
             hash_index_name,
@@ -831,8 +849,7 @@ impl RedDBRuntime {
             filter_col_idx,
             filter_col_type,
             out_columns,
-            out_schema,
-            out_col_indices,
+            projection,
             expected_row_schema: row_schema,
             limit: tq.limit.map(|l| l as usize),
         })))
@@ -906,14 +923,10 @@ impl RedDBRuntime {
                 ) {
                     return Ok(None);
                 }
-                project_fast_row(
-                    row,
-                    &plan.expected_row_schema,
-                    &plan.out_col_indices,
-                    &plan.out_schema,
-                )
-                .map(Some)
-                .ok_or(())
+                plan.projection
+                    .project(entity, &plan.expected_row_schema)
+                    .map(Some)
+                    .ok_or(())
             }) else {
                 continue;
             };
@@ -1020,12 +1033,7 @@ impl RedDBRuntime {
                 return;
             }
             seen_logical.push(logical);
-            match project_fast_row(
-                row,
-                &plan.expected_row_schema,
-                &plan.out_col_indices,
-                &plan.out_schema,
-            ) {
+            match plan.projection.project(entity, &plan.expected_row_schema) {
                 Some(rec) => records.push(rec),
                 None => fallback = true,
             }
@@ -1246,8 +1254,7 @@ impl RedDBRuntime {
             return None;
         };
 
-        let (out_columns, out_schema, out_col_indices) =
-            compile_fast_projections(&tq, &row_schema, matches_table)?;
+        let (out_columns, projection) = compile_fast_projections(&tq, &row_schema, matches_table)?;
         Some(Ok(Arc::new(FastRangeLimitPlan {
             table: tq.table,
             access,
@@ -1260,8 +1267,7 @@ impl RedDBRuntime {
             hi_param_idx,
             tie_break,
             out_columns,
-            out_schema,
-            out_col_indices,
+            projection,
             expected_row_schema: row_schema,
             limit,
             offset,
@@ -1672,6 +1678,28 @@ mod tests {
             );
             base = chunk_end + 1;
         }
+    }
+
+    #[test]
+    fn fast_wildcard_keeps_the_row_envelope_and_user_columns() {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        exec(&rt, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT)");
+        exec(&rt, "INSERT INTO items (id, kind) VALUES (1, 'custom')");
+        let query = "SELECT * FROM items WHERE id = $1";
+        let page = rt
+            .try_fast_param_indexed_lookup(query, &[Value::BigInt(1)])
+            .expect("indexed lookup")
+            .expect("select");
+        let row = &page.result.records[0];
+        assert_eq!(row.get("kind"), Some(&Value::text("custom")));
+        assert_eq!(row.get("rkind"), Some(&Value::text("row")));
+        assert_eq!(row.get("collection"), Some(&Value::text("items")));
+        assert!(matches!(row.get("rid"), Some(Value::UnsignedInteger(_))));
+        assert!(page.result.columns.iter().any(|c| c == "rid"));
+        assert_eq!(
+            page.result.columns.iter().filter(|c| *c == "kind").count(),
+            1
+        );
     }
 
     #[test]

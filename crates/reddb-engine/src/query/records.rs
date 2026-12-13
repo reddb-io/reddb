@@ -54,7 +54,7 @@ pub fn decode_stored_tag_value(stored: &str) -> crate::json::Value {
 /// identity of the underlying row schema. A 4.5k-row scan hits this
 /// cache on every row after the first, so the Arc<Vec<Arc<str>>>
 /// result is refcount-cloned instead of rebuilt.
-fn sys_schema_with_row_columns(
+pub fn sys_schema_with_row_columns(
     schema: &std::sync::Arc<Vec<String>>,
 ) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
     use std::cell::RefCell;
@@ -174,7 +174,7 @@ fn graph_endpoint_rid_value(endpoint: &str) -> Value {
         .unwrap_or_else(|_| Value::text(endpoint.to_string()))
 }
 
-fn public_row_kind(row: &crate::storage::entity::RowData) -> &'static str {
+pub fn public_row_kind(row: &crate::storage::entity::RowData) -> &'static str {
     if runtime_row_is_kv(row) {
         "kv"
     } else if runtime_row_has_document_capability(row) {
@@ -936,17 +936,15 @@ pub fn runtime_row_entity_type(row: &crate::storage::entity::RowData) -> &'stati
     }
 }
 
-fn runtime_row_is_kv(row: &crate::storage::entity::RowData) -> bool {
-    let Some(named) = row.named.as_ref() else {
-        return false;
-    };
-
-    if named.len() == 2 {
-        named.contains_key("key") && named.contains_key("value")
-    } else if named.len() == 1 {
-        named.contains_key("key") || named.contains_key("value")
-    } else {
-        false
+pub fn runtime_row_is_kv(row: &crate::storage::entity::RowData) -> bool {
+    let len = row
+        .named
+        .as_ref()
+        .map_or(row.columns.len(), |fields| fields.len());
+    match len {
+        2 => row.get_field("key").is_some() && row.get_field("value").is_some(),
+        1 => row.get_field("key").is_some() || row.get_field("value").is_some(),
+        _ => false,
     }
 }
 

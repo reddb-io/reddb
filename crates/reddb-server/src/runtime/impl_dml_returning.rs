@@ -295,7 +295,9 @@ pub(super) fn public_returning_item_kind(
         (crate::storage::EntityKind::GraphEdge(_), crate::storage::EntityData::Edge(_)) => {
             Some("edge")
         }
-        (_, crate::storage::EntityData::Row(_)) => Some(public_returning_row_kind(entity)),
+        (_, crate::storage::EntityData::Row(row)) => {
+            Some(reddb_engine::query::records::public_row_kind(row))
+        }
         // #1369 — every entity model must expose its `rid` in RETURNING *.
         // Vectors carry their payload in `EntityData::Vector`, not `Row`, so
         // they were falling through to a no-rid envelope
@@ -303,35 +305,6 @@ pub(super) fn public_returning_item_kind(
         (_, crate::storage::EntityData::Vector(_)) => Some("vector"),
         _ => None,
     }
-}
-
-pub(super) fn public_returning_row_kind(entity: &crate::storage::UnifiedEntity) -> &'static str {
-    let Some(row) = entity.data.as_row() else {
-        return "row";
-    };
-
-    let is_kv = row.named.as_ref().is_some_and(|named| {
-        (named.len() == 2 && named.contains_key("key") && named.contains_key("value"))
-            || (named.len() == 1 && (named.contains_key("key") || named.contains_key("value")))
-    });
-    if is_kv {
-        return "kv";
-    }
-
-    let is_document = row
-        .named
-        .as_ref()
-        .is_some_and(|named| named.values().any(runtime_returning_documentish_value))
-        || row.columns.iter().any(runtime_returning_documentish_value);
-    if is_document {
-        "document"
-    } else {
-        "row"
-    }
-}
-
-pub(super) fn runtime_returning_documentish_value(value: &Value) -> bool {
-    matches!(value, Value::Json(_) | Value::Blob(_))
 }
 
 pub(super) fn row_insert_returning_snapshots(
@@ -363,11 +336,7 @@ pub(super) fn graph_insert_returning_snapshots(
     ids.iter()
         .filter_map(|id| manager.get(*id))
         .filter_map(|entity| {
-            let mut record = runtime_any_record_from_entity_ref(&entity)?;
-            let col_val = Value::text(collection.to_string());
-            record.set_arc(sys_key_rcollection(), col_val.clone());
-            record.set_arc_if_absent(sys_key_collection(), col_val);
-            Some(record)
+            super::record_search::runtime_table_record_lean_in_collection(entity, collection)
         })
         .map(|record| {
             record
