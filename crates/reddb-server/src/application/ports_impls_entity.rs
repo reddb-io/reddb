@@ -2681,6 +2681,20 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
+        self.patch_entity_checked(input, None)
+    }
+
+    fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
+        self.delete_entity_checked(input, None)
+    }
+}
+
+impl RedDBRuntime {
+    pub(crate) fn patch_entity_checked(
+        &self,
+        input: PatchEntityInput,
+        reviewed: Option<&crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _indexed_mutation = self
             .index_store_ref()
@@ -2718,6 +2732,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             &collection,
             id,
             reddb_rql::ast::PolicyAction::Update,
+            reviewed,
         )?
         else {
             return Err(crate::RedDBError::NotFound(format!(
@@ -2739,7 +2754,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.apply_loaded_patch_entity(collection, entity, payload, operations, topology_guard)
     }
 
-    fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
+    pub(crate) fn delete_entity_checked(
+        &self,
+        input: DeleteEntityInput,
+        reviewed: Option<&crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<DeleteEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _indexed_mutation = self
             .index_store_ref()
@@ -2768,6 +2787,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             &input.collection,
             input.id,
             reddb_rql::ast::PolicyAction::Delete,
+            reviewed,
         )?
         else {
             return Ok(DeleteEntityOutput {

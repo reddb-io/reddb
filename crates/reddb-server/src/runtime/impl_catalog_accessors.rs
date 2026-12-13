@@ -450,7 +450,12 @@ impl RedDBRuntime {
         collection: &str,
         id: crate::storage::EntityId,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
-        self.get_collection_entity_for_action(collection, id, reddb_rql::ast::PolicyAction::Select)
+        self.get_collection_entity_for_action(
+            collection,
+            id,
+            reddb_rql::ast::PolicyAction::Select,
+            None,
+        )
     }
 
     pub(crate) fn get_collection_entity_for_action(
@@ -458,6 +463,7 @@ impl RedDBRuntime {
         collection: &str,
         id: crate::storage::EntityId,
         action: reddb_rql::ast::PolicyAction,
+        reviewed: Option<&UnifiedEntity>,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
         let store = self.inner.db.snapshot().store();
@@ -469,6 +475,37 @@ impl RedDBRuntime {
         let read_bytes = usize::try_from(self.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
+        // The moderator can finish only the exact pending version it screened.
+        // A public lookup always applies normal quarantine visibility.
+        if let Some(reviewed) = reviewed {
+            use super::ai::moderation::{MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING};
+            use reddb_engine::transaction::read::{
+                entity_visibility_check, record_serializable_read,
+            };
+            let mut current = manager.try_get(id, read_bytes)?;
+            manager.restore_owned_row_schemas(current.iter_mut());
+            let current = current.filter(|row| {
+                matches!(
+                    action,
+                    reddb_rql::ast::PolicyAction::Update | reddb_rql::ast::PolicyAction::Delete
+                ) && row.id == reviewed.id
+                    && row.logical_id() == reviewed.logical_id()
+                    && row.xmin == reviewed.xmin
+                    && row.xmax == 0
+                    && matches!(&row.data, EntityData::Row(data)
+                        if matches!(data.get_field(MODERATION_STATUS_FIELD),
+                            Some(Value::Text(s)) if s.as_ref() == MODERATION_STATUS_PENDING))
+                    && row.data == reviewed.data
+                    && entity_visibility_check(&snapshot, row)
+                    && crate::runtime::rls_injection::entity_passes_rls_action(
+                        self, collection, action, row,
+                    )
+            });
+            if let Some(row) = &current {
+                record_serializable_read(&snapshot, row);
+            }
+            return Ok(current);
+        }
         let mut entity = manager.try_get(id, read_bytes)?.filter(|candidate| {
             candidate.logical_id() == id
                 && super::impl_core::entity_visible_with_context(Some(&snapshot), candidate)

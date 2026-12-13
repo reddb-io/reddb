@@ -490,67 +490,44 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let text = combine_moderate_text_named(&entity.data, &policy.fields);
-        if text.is_empty() {
-            // Nothing to screen — clear the quarantine so the row surfaces.
-            return self.clear_row_moderation_marker(collection, entity.id);
-        }
-
-        let outcome = crate::runtime::ai::moderation::moderate_local(&policy.model, text)?;
-        match outcome {
-            ModerationOutcome::Allow => self.clear_row_moderation_marker(collection, entity.id),
-            ModerationOutcome::Reject { .. } => {
-                if policy.hard_delete_on_reject {
-                    self.delete_entity(DeleteEntityInput {
+        let text = combine_embed_text(&entity.data, &policy.fields);
+        let outcome = match text {
+            Some(text) => crate::runtime::ai::moderation::moderate_local(&policy.model, text)?,
+            None => ModerationOutcome::Allow,
+        };
+        let status = match outcome {
+            ModerationOutcome::Allow => "",
+            ModerationOutcome::Reject { .. } if policy.hard_delete_on_reject => {
+                let result = self.delete_entity_checked(
+                    DeleteEntityInput {
                         collection: collection.to_string(),
                         id: entity.id,
-                    })?;
-                    Ok(())
-                } else {
-                    self.set_row_moderation_status(
-                        collection,
-                        entity.id,
-                        MODERATION_STATUS_REJECTED,
-                    )
+                    },
+                    Some(&entity),
+                )?;
+                if !result.deleted {
+                    return Err(RedDBError::NotFound(
+                        "pending moderation row changed".into(),
+                    ));
                 }
+                return Ok(());
             }
-            // Provider still down — surface as a retryable error so the
-            // row stays pending and is retried/dead-lettered.
-            ModerationOutcome::ProviderDown { reason } => Err(RedDBError::Query(format!(
-                "re-moderation provider unavailable for collection '{collection}': {reason}"
-            ))),
-        }
-    }
-
-    /// Clear the moderation marker so a previously-quarantined row becomes
-    /// visible to normal reads. Patches the field to an empty string and
-    /// relies on the visibility helper treating only a present text marker
-    /// as hidden — so an empty marker is, by design, still hidden. To make
-    /// the row visible we instead remove the field via a `fields` patch
-    /// that sets it to JSON null, which the storage merge drops.
-    fn clear_row_moderation_marker(&self, collection: &str, id: EntityId) -> RedDBResult<()> {
-        self.patch_entity(PatchEntityInput {
-            collection: collection.to_string(),
-            id,
-            payload: moderation_marker_clear_payload(),
-            operations: Vec::new(),
-        })?;
-        Ok(())
-    }
-
-    /// Stamp the row with a moderation status (`pending`/`rejected`).
-    fn set_row_moderation_status(
-        &self,
-        collection: &str,
-        id: EntityId,
-        status: &str,
-    ) -> RedDBResult<()> {
-        self.patch_entity(PatchEntityInput {
-            collection: collection.to_string(),
-            id,
-            payload: moderation_marker_set_payload(status),
-            operations: Vec::new(),
-        })?;
+            ModerationOutcome::Reject { .. } => MODERATION_STATUS_REJECTED,
+            ModerationOutcome::ProviderDown { reason } => {
+                return Err(RedDBError::Query(format!(
+                    "re-moderation provider unavailable for collection '{collection}': {reason}"
+                )));
+            }
+        };
+        self.patch_entity_checked(
+            PatchEntityInput {
+                collection: collection.to_string(),
+                id: entity.id,
+                payload: moderation_marker_set_payload(status),
+                operations: Vec::new(),
+            },
+            Some(&entity),
+        )?;
         Ok(())
     }
 
@@ -760,13 +737,6 @@ fn combine_moderate_text(fields: &[(String, Value)], declared: &[String]) -> Str
     parts.join(" ")
 }
 
-/// Concatenate the declared moderated fields' text from a committed row's
-/// `EntityData`. Empty when the entity is not a row or no declared field
-/// holds non-empty text.
-fn combine_moderate_text_named(data: &EntityData, declared: &[String]) -> String {
-    combine_embed_text(data, declared).unwrap_or_default()
-}
-
 /// Stamp the reserved moderation marker onto a pre-commit row's field list,
 /// replacing any prior value for the field.
 fn set_row_moderation_marker(row: &mut MutationRow, status: &str) {
@@ -789,14 +759,6 @@ fn moderation_marker_set_payload(status: &str) -> crate::serde_json::Value {
     let mut root = Map::new();
     root.insert("fields".to_string(), Sj::Object(fields));
     Sj::Object(root)
-}
-
-/// `fields`-merge patch payload that clears the moderation marker (sets it
-/// to the empty string). The storage merge has no field-removal form, so
-/// the cleared row keeps an empty marker — which the visibility helper
-/// treats as visible, exactly like an absent marker.
-fn moderation_marker_clear_payload() -> crate::serde_json::Value {
-    moderation_marker_set_payload("")
 }
 
 /// Join the declared embed fields' text values, mirroring the manual
