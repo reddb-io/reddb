@@ -861,7 +861,8 @@ mod checkpoint_cut_test {
 
     #[test]
     fn cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit() {
-        use crate::storage::unified::store::{take_republished_collections, DELTA_CHECKPOINT_ROWS};
+        use crate::runtime::memory_admission::CLUSTER_DELTA_ROWS;
+        use crate::storage::unified::store::take_republished_collections;
         const CHILD: &str = "REDDB_TEST_CLUSTER_DELTA_PATH";
         let options = |path: &Path| {
             RedDBOptions::persistent(path)
@@ -877,17 +878,17 @@ mod checkpoint_cut_test {
             db.execute_query("INSERT INTO changes (id) VALUES (0)")
                 .unwrap();
             db.checkpoint().unwrap();
-            for start in (1..DELTA_CHECKPOINT_ROWS).step_by(512) {
-                let values = (start..(start + 512).min(DELTA_CHECKPOINT_ROWS))
+            for start in (1..CLUSTER_DELTA_ROWS).step_by(512) {
+                let values = (start..(start + 512).min(CLUSTER_DELTA_ROWS))
                     .map(|id| format!("({id})"))
                     .collect::<Vec<_>>()
                     .join(",");
                 db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
                     .unwrap();
             }
-            assert!(!db.checkpoint_cluster_delta().unwrap());
+            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
             db.execute_query(&format!(
-                "INSERT INTO changes (id) VALUES ({DELTA_CHECKPOINT_ROWS})"
+                "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
             ))
             .unwrap();
             let (ready, cut) = mpsc::channel();
@@ -897,7 +898,7 @@ mod checkpoint_cut_test {
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     CUT.set(Some((ready, proceed)));
-                    assert!(worker.checkpoint_cluster_delta().unwrap());
+                    assert!(worker.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
                     let copies = take_republished_collections();
                     assert!(
                         !copies.iter().any(|s| s.starts_with("changes:")),
@@ -911,7 +912,7 @@ mod checkpoint_cut_test {
                 .unwrap();
             resume.send(()).unwrap();
             handle.join().unwrap();
-            assert!(!db.checkpoint_cluster_delta().unwrap());
+            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
             std::process::exit(72);
         }
         let directory = tempfile::tempdir().unwrap();
@@ -942,7 +943,7 @@ mod checkpoint_cut_test {
             })
             .collect();
         ids.sort_unstable();
-        assert_eq!(ids, (-1..=DELTA_CHECKPOINT_ROWS as i64).collect::<Vec<_>>());
+        assert_eq!(ids, (-1..=CLUSTER_DELTA_ROWS as i64).collect::<Vec<_>>());
     }
 
     #[test]

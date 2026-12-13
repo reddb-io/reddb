@@ -1263,6 +1263,7 @@ impl RedDBRuntime {
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
                         let mut retry_checkpoint = std::time::Instant::now();
+                        let mut next_delta = None;
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
                         loop {
@@ -1284,16 +1285,29 @@ impl RedDBRuntime {
                                 inner,
                             };
                             rt.try_reclaim_history_tick();
-                            if rt
-                                .inner
-                                .has_cluster_coordinator
-                                .load(AtomicOrdering::Acquire)
-                                && std::time::Instant::now() >= retry_checkpoint
-                            {
-                                if let Err(error) = rt.checkpoint_cluster_delta() {
-                                    tracing::warn!(%error, "cluster background checkpoint failed");
-                                    retry_checkpoint = std::time::Instant::now()
-                                        + std::time::Duration::from_secs(30);
+                            if let Some(coord) = rt.cluster_coordinator() {
+                                use super::memory_admission::CLUSTER_DELTA_ROWS;
+                                // Stagger the first cut. Fully replicated ranges otherwise
+                                // cross the same threshold on all peers at the same time.
+                                let threshold = next_delta.get_or_insert_with(|| {
+                                    let peers = coord.config().data_peers_sorted();
+                                    let rank = peers
+                                        .iter()
+                                        .position(|p| p.node_id == coord.node_id())
+                                        .unwrap_or(0);
+                                    CLUSTER_DELTA_ROWS / 2
+                                        + CLUSTER_DELTA_ROWS * rank / peers.len().max(1)
+                                });
+                                if std::time::Instant::now() >= retry_checkpoint {
+                                    match rt.checkpoint_cluster_delta(*threshold) {
+                                        Ok(true) => *threshold = CLUSTER_DELTA_ROWS,
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            tracing::warn!(%error, "cluster background checkpoint failed");
+                                            retry_checkpoint = std::time::Instant::now()
+                                                + std::time::Duration::from_secs(30);
+                                        }
+                                    }
                                 }
                             }
                             allocator_pressure.tick();
