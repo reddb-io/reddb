@@ -3698,6 +3698,47 @@ mod tests {
     }
 
     #[test]
+    fn compact_generation_and_archived_tail_share_wal_framing() {
+        use crate::storage::unified::store::wal_archive_tap::WalArchiveTap;
+
+        for header in [
+            reddb_file::encode_wal_file_header(),
+            reddb_file::encode_wal_file_header_v4(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.wal");
+            let prefix = dir.path().join("generation.wal");
+            let version = reddb_file::decode_wal_file_header(&header).unwrap().version;
+            let mut bytes = header.to_vec();
+            delta_record(b"before").encode_into(&mut bytes);
+            let cut = bytes.len() as u64;
+            let tail = delta_record(b"after").encode();
+            bytes.extend_from_slice(&tail);
+            let end = bytes.len() as u64;
+            if version == reddb_file::WAL_FILE_VERSION_V4 {
+                bytes.resize(reddb_file::PREALLOC_WAL_INITIAL_BYTES as usize, 0);
+            }
+            std::fs::write(&source, bytes).unwrap();
+            let tap = WalArchiveTap::new(1, 1, None, 1);
+            tap.reset_cursor(1, cut, version);
+            tap.cut(&source, 1, cut, |n| copy_logical_wal_prefix(&source, n, &prefix))
+                .unwrap();
+            tap.capture(&source, 1, end).unwrap();
+            let archived = std::fs::read(&prefix).unwrap();
+            assert_eq!(&archived[..header.len()], &reddb_file::encode_wal_file_header());
+            tap.upload_front_below(u64::MAX, |sealed| {
+                let bytes = std::fs::read(sealed.file.path()).unwrap();
+                let segment = reddb_file::decode_serverless_wal_segment(&bytes).unwrap();
+                assert_eq!(segment.header.wal_format_version, reddb_file::WAL_FILE_VERSION);
+                assert_eq!(segment.frames, [tail]);
+                Ok::<_, io::Error>(())
+            })
+            .unwrap()
+            .expect("tail segment");
+        }
+    }
+
+    #[test]
     fn runtime_wal_retention_preserves_exact_frames_and_append_order() {
         use crate::storage::wal::record::WalRecordAuthority;
         for mode in [
