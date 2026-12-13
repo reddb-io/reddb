@@ -148,7 +148,7 @@ mod tests {
         for sql in [
             "CREATE TABLE retention_boundary (id INT, occurred_at TIMESTAMPMS NOT NULL)"
                 .to_string(),
-            format!("INSERT INTO retention_boundary (id, occurred_at) VALUES (1, {event_time})"),
+            format!("INSERT INTO retention_boundary (id, occurred_at) VALUES (1, {event_time}), (2, {})", event_time + 1),
             "ALTER COLLECTION retention_boundary SET RETENTION 1500 ms ON occurred_at".to_string(),
         ] {
             runtime
@@ -159,18 +159,15 @@ mod tests {
         runtime.sweep_retention_tick_at(1024, event_time + 1_499);
         assert_eq!(
             runtime.execute_query(select).unwrap().result.records.len(),
-            1
+            2
         );
         runtime.sweep_retention_tick_at(1024, event_time + 1_500);
         runtime
             .execute_query("ALTER COLLECTION retention_boundary UNSET RETENTION")
             .unwrap();
-        assert!(runtime
-            .execute_query(select)
-            .unwrap()
-            .result
-            .records
-            .is_empty());
+        let remaining = runtime.execute_query(select).unwrap().result.records;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].get("id").unwrap().display_string(), "2");
     }
 
     #[test]

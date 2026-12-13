@@ -110,8 +110,12 @@ impl RedDBRuntime {
 
         // Compile the DELETE WHERE filter once against the collection schema so
         // bulk deletes don't re-interpret the AST 20,000 times after locking.
+        // A sweep's SQL predicate does not encode the per-row deadline.
+        // Recheck expiry against the locked version even when the SQL compiles.
+        let expiry_sweep = super::retention_sweeper::ttl_expiry_now_ms().is_some()
+            || super::retention_sweeper::explicit_retention_now_ms(collection).is_some();
         let compiled_delete_filter = filter.and_then(|pred| {
-            if pred.exists.is_some() {
+            if expiry_sweep || pred.exists.is_some() {
                 return None;
             }
             let compiled = match manager.column_schema() {
@@ -148,8 +152,7 @@ impl RedDBRuntime {
             && (store.config().embedded_wal_path.is_some()
                 || ids.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
                 || store.pager().is_none())
-            && super::retention_sweeper::ttl_expiry_now_ms().is_none()
-            && super::retention_sweeper::explicit_retention_now_ms(collection).is_none()
+            && !expiry_sweep
             && (filter.is_none() || compiled_delete_filter.is_some());
         #[cfg(test)]
         let can_zero_clone_bulk =
