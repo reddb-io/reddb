@@ -1254,7 +1254,10 @@ impl RedDBRuntime {
                 .as_ref()
                 .expect("foreground runtime")
                 .spawn(
-                    std::thread::Builder::new().name("reddb-maintenance".into()),
+                    std::thread::Builder::new()
+                        .name("reddb-maintenance".into())
+                        // A checkpoint can descend through the paged tree and its proofs.
+                        .stack_size(8 * 1024 * 1024),
                     move |stopped| {
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);

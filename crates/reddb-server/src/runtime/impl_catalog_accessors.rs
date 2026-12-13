@@ -864,10 +864,14 @@ mod checkpoint_cut_test {
         use crate::storage::unified::store::{take_republished_collections, DELTA_CHECKPOINT_ROWS};
         const CHILD: &str = "REDDB_TEST_CLUSTER_DELTA_PATH";
         let options = |path: &Path| {
-            RedDBOptions::persistent(path).with_durability_mode(DurabilityMode::WalDurableGrouped)
+            RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap()
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
         };
         if let Some(path) = std::env::var_os(CHILD) {
             let db = RedDBRuntime::with_options(options(Path::new(&path))).unwrap();
+            assert!(db.db().is_paged());
             db.execute_query("CREATE TABLE changes (id INTEGER PRIMARY KEY)")
                 .unwrap();
             db.execute_query("INSERT INTO changes (id) VALUES (0)")
@@ -889,15 +893,18 @@ mod checkpoint_cut_test {
             let (ready, cut) = mpsc::channel();
             let (resume, proceed) = mpsc::channel();
             let worker = db.clone();
-            let handle = thread::spawn(move || {
-                CUT.set(Some((ready, proceed)));
-                assert!(worker.checkpoint_cluster_delta().unwrap());
-                let copies = take_republished_collections();
-                assert!(
-                    !copies.iter().any(|s| s.starts_with("changes:")),
-                    "{copies:?}"
-                );
-            });
+            let handle = thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    CUT.set(Some((ready, proceed)));
+                    assert!(worker.checkpoint_cluster_delta().unwrap());
+                    let copies = take_republished_collections();
+                    assert!(
+                        !copies.iter().any(|s| s.starts_with("changes:")),
+                        "{copies:?}"
+                    );
+                })
+                .unwrap();
             cut.recv_timeout(Duration::from_secs(60))
                 .expect("published delta");
             db.execute_query("INSERT INTO changes (id) VALUES (-1)")

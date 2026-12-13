@@ -734,16 +734,10 @@ impl DurableRows {
             Err(_) => return,
         };
         let entity = frame.map_or(record.as_slice(), |frame| frame.entity);
-        let mut position = 0;
-        let Ok(id) = read_varu64(entity, &mut position) else {
+        let Ok(Some(id)) = super::checkpoint_wal::table_row_id(entity) else {
             return;
         };
-        // The existing entity codec's table-row discriminator follows its ID.
-        // Other models keep their existing inline/checkpoint paths.
-        if entity.get(position) != Some(&0) {
-            return;
-        }
-        let key = (collection.to_owned(), EntityId::new(id));
+        let key = (collection.to_owned(), id);
         let standalone_bytes = record
             .capacity()
             .saturating_add(2 * (collection.len() + 128));
