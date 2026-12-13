@@ -308,6 +308,16 @@ impl RedDBServer {
             .path()
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len());
+        // Probe on operator reads only. A local cache of a remote database
+        // does not describe the capacity of its storage backend.
+        #[cfg(not(target_family = "wasm"))]
+        let volume_bytes = db
+            .path()
+            .filter(|_| db.options().remote_backend.is_none())
+            .and_then(|path| fs2::statvfs(path).ok())
+            .map(|stats| (stats.total_space(), stats.available_space()));
+        #[cfg(target_family = "wasm")]
+        let volume_bytes = None;
         let remote_backend = db
             .options()
             .remote_backend
@@ -450,6 +460,7 @@ impl RedDBServer {
             },
             storage: StorageSnapshot {
                 db_size_bytes,
+                volume_bytes,
                 remote_backend,
                 encryption_state: enc_state.to_string(),
                 encryption_error: enc_error,

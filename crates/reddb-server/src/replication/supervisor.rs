@@ -1224,14 +1224,14 @@ impl SupervisorNode {
 
         // Replicate control-plane log entries durably (idempotent).
         let mut cp_entries = Vec::with_capacity(req.control_plane_entries.len());
-        for raw in &req.control_plane_entries {
+        for raw in req.control_plane_entries {
             if let Ok(kind_u8) = u8::try_from(raw.kind) {
                 if let Ok(kind) = DurableControlPlaneKind::from_u8(kind_u8) {
                     cp_entries.push(DurableControlPlaneEntry {
                         index: raw.index,
                         term: raw.term,
                         kind,
-                        payload: raw.payload.clone(),
+                        payload: raw.payload,
                     });
                 }
             }
@@ -1250,7 +1250,9 @@ impl SupervisorNode {
 
         // Materialize newly committed cluster catalog updates immediately.
         let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
-            coord.sync_from_control_log(self.control_log());
+            // Replication just refreshed the cached commit index. No second
+            // disk read or JSON decode when the catalog is already current.
+            coord.sync_from_supervisor_log();
             coord.local_range_watermarks_proto()
         } else {
             Vec::new()
@@ -1406,6 +1408,24 @@ impl SupervisorNode {
             }
         };
 
+        let coordinator = self.cluster_coordinator();
+        let _placement = match (kind, coordinator.as_ref()) {
+            (DurableControlPlaneKind::OwnershipTransition, Some(coord)) => {
+                match coord.guard_placement_proposal(&req.payload).await {
+                    Ok(guard) if guard.is_none() || self.is_control_leader() => guard,
+                    outcome => {
+                        return SupervisorControlPlaneReply {
+                            term: self.current_term(),
+                            error: outcome.err().unwrap_or_else(|| "not leader".into()),
+                            leader_id: self.leader_id().unwrap_or_default(),
+                            leader_addr: self.leader_addr().unwrap_or_default(),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            _ => None,
+        };
         let term = self.current_term();
         let entry = match self.control_log().append(term, kind, req.payload) {
             Ok(e) => e,
@@ -1916,12 +1936,12 @@ impl SupervisorNode {
         let cp_state = self.control_log().load_state().unwrap_or_default();
         let cp_entries: Vec<SupervisorControlPlaneEntry> = cp_state
             .entries
-            .iter()
+            .into_iter()
             .map(|e| SupervisorControlPlaneEntry {
                 index: e.index,
                 term: e.term,
                 kind: e.kind.as_u8() as u32,
-                payload: e.payload.clone(),
+                payload: e.payload,
             })
             .collect();
 
@@ -2660,10 +2680,10 @@ impl ElectionTransport for GrpcElectionTransport {
             tracker.lease_deadline = Some(deadline);
             tracker.cluster_lease_deadline = Some(deadline);
             tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
-            // Reset peer timestamps so the newly elected leader gives healthy
-            // peers one heartbeat round while quickly detecting any crashed peer.
+            // Only the leader polls all peers. Time spent as a follower must
+            // not count towards the new leader's unreachable-peer deadline.
             for peer in self.node.remote_peers() {
-                tracker.peer_last_seen.entry(peer.id).or_insert(now);
+                tracker.peer_last_seen.insert(peer.id, now);
             }
             return;
         }
@@ -2859,6 +2879,33 @@ mod tests {
             peers[3],
             SupervisorPeer::witness("w2", "http://127.0.0.1:5004")
         );
+    }
+
+    #[tokio::test]
+    async fn new_cluster_leader_starts_a_fresh_peer_observation_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("candidate.rdb")))
+                .unwrap();
+        let mut cfg = SupervisorConfig::from_failover_profile(
+            "node-2",
+            "http://127.0.0.1:5002",
+            vec![SupervisorPeer::data("node-1", "http://127.0.0.1:5001")],
+            FailoverProfile::AGGRESSIVE,
+        );
+        cfg.mode = SupervisorMode::ShardedCluster;
+        let sup = SupervisorNode::new_data(runtime, cfg);
+        let window = Duration::from_secs(10);
+        sup.tracker
+            .lock()
+            .peer_last_seen
+            .insert("node-1".into(), Instant::now() - window * 2);
+        assert!(!sup.recently_seen_peers(window).contains("node-1"));
+        let mut election =
+            GrpcElectionTransport::new(Arc::clone(&sup), tokio::runtime::Handle::current(), window);
+        election.promote(sup.current_term() + 1);
+        assert!(sup.is_control_leader());
+        assert!(sup.recently_seen_peers(window).contains("node-1"));
     }
 
     #[test]

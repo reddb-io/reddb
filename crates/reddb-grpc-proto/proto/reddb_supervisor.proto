@@ -329,6 +329,14 @@ message ClusterBulkForwardRequest {
   bool prevalidated = 3;
   string commit_policy = 4;
   uint32 hop = 5;
+  // Alternative to bulk_binary_payload. Older owners reject the empty row payload.
+  ClusterMetricsWrite metrics = 6;
+}
+
+message ClusterMetricsWrite {
+  string tenant = 1;
+  string namespace = 2;
+  bytes snappy_write_request = 3;
 }
 
 message ClusterBulkForwardReply {
@@ -336,6 +344,8 @@ message ClusterBulkForwardReply {
   uint64 inserted = 2;
   string error = 3;
   bytes moved_json = 4;
+  // Invalid samples must not be retried as transient transport failures.
+  bool invalid_request = 5;
 }
 
 message ClusterBackfillRangeRequest {
@@ -343,6 +353,9 @@ message ClusterBackfillRangeRequest {
   uint64 range_id = 2;
   string target_node_id = 3;
   string target_grpc_addr = 4;
+  // When set, only the current owner may replace this mirror after backfill.
+  string replace_mirror_id = 5;
+  uint64 expected_catalog_version = 6;
 }
 
 message ClusterBackfillRangeReply {
@@ -350,6 +363,8 @@ message ClusterBackfillRangeReply {
   uint64 records_sent = 2;
   uint64 snapshot_lsn = 3;
   string error = 4;
+  // Older peers perform a plain backfill and leave this false.
+  bool mirror_replaced = 5;
 }
 
 message ClusterArchiveShardStoreRequest {

@@ -14,6 +14,10 @@
 //! 4. Explicit `BEGIN` transaction spanning two writers rejected cleanly with
 //!    `WriteTransactionReject::CrossRange`.
 
+extern crate reddb_server as reddb;
+#[path = "../../../tests/support/prometheus.rs"]
+mod prometheus;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -246,6 +250,174 @@ fn keys_owned_by(
         k += 1;
     }
     found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
+    use prometheus::{get_with_headers, label, post_remote_write_with_headers, sample};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 1).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || exec_sql(&rt, "CREATE METRICS telemetry").unwrap())
+        .await
+        .unwrap();
+    let collection = CollectionId::new("telemetry").unwrap();
+    let owner = |node: &LiveClusterNode| {
+        let catalog = node.coordinator.catalog_snapshot();
+        let range = catalog.route_shard_key(&collection, b"any")?;
+        Some((range.owner().as_str().to_owned(), range.epoch().value()))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|node| owner(node).is_some()) {
+        assert!(Instant::now() < deadline, "missing metrics placement");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (first_owner, epoch) = owner(&nodes[0]).unwrap();
+    let index = nodes
+        .iter()
+        .position(|n| first_owner == format!("CN={}", n.node_id))
+        .unwrap();
+    let write = |rt: RedDBRuntime, timestamp| {
+        let request = prometheus::WriteRequest {
+            timeseries: vec![prometheus::TimeSeries {
+                labels: vec![label("__name__", "up"), label("database_id", "orders")],
+                samples: vec![sample(42.0, timestamp)],
+            }],
+        };
+        post_remote_write_with_headers(rt, "telemetry", &request, &[("X-RedDB-Tenant", "south")])
+    };
+    let rt = nodes[index].runtime.clone();
+    let (status, body) = tokio::task::spawn_blocking(move || write(rt, 1_704_067_200_000))
+        .await
+        .unwrap();
+    assert_eq!(status, 204, "{body}");
+    nodes.remove(index).kill();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes
+        .iter()
+        .all(|node| owner(node).is_some_and(|(id, current)| id != first_owner && current > epoch))
+    {
+        assert!(Instant::now() < deadline, "metrics owner was not promoted");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (promoted, _) = owner(&nodes[0]).unwrap();
+    let index = nodes
+        .iter()
+        .position(|n| promoted == format!("CN={}", n.node_id))
+        .unwrap();
+    let rt = nodes[index].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let selector = prometheus::encode_query_value(r#"up{database_id="orders"}"#);
+        let path =
+            format!("/api/v1/query_range?query={selector}&start=1704067200&end=1704067260&step=60");
+        let read = |tenant: &str| {
+            let (status, body) = get_with_headers(rt.clone(), &path, &[("X-RedDB-Tenant", tenant)]);
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]["result"].clone()
+        };
+        assert_eq!(read("north"), serde_json::json!([]));
+        let series = read("south");
+        assert_eq!(series[0]["values"][0][1], "42", "{series}");
+        assert_eq!(series[0]["metric"]["database_id"], "orders");
+        assert_eq!(read_count_star(&rt, "telemetry"), 1);
+        let (status, body) = prometheus::get(rt, &path);
+        assert_eq!(status, 200, "{body}");
+        let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(data["data"]["result"], serde_json::json!([]));
+    })
+    .await
+    .unwrap();
+    // Losing the other survivor must fence the promoted owner before storage.
+    nodes.remove(1 - index).kill();
+    let last = nodes.pop().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while last.supervisor.has_valid_cluster_lease() {
+        assert!(Instant::now() < deadline, "isolated owner kept its lease");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rt = last.runtime.clone();
+    let (status, body) = tokio::task::spawn_blocking(move || write(rt, 1_704_067_260_000))
+        .await
+        .unwrap();
+    assert!(!matches!(status, 200..=299), "{status} {body}");
+    let store = last.runtime.db().store();
+    assert_eq!(store.get_collection("telemetry").unwrap().count(), 1);
+    last.kill();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
+    use prometheus::{label, post_remote_write_with_headers, sample};
+
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || exec_sql(&rt, "CREATE METRICS telemetry").unwrap())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|n| n.coordinator.catalog_snapshot().range_count() == 3)
+    {
+        assert!(Instant::now() < deadline, "missing metrics ranges");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // All three requests target the same tenant and namespace, so at least two
+    // must forward. The first is larger than the SQL CDC poll window.
+    for (index, node) in nodes.iter().enumerate() {
+        let rt = node.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let samples = if index == 0 { 4097 } else { 1 };
+            let request = prometheus::WriteRequest {
+                timeseries: vec![prometheus::TimeSeries {
+                    labels: vec![
+                        label("__name__", "up"),
+                        label("instance", &index.to_string()),
+                    ],
+                    samples: (0..samples)
+                        .map(|i| sample(1.0, 1_704_067_200_000 + i))
+                        .collect(),
+                }],
+            };
+            let headers = [("X-RedDB-Tenant", "south"), ("X-RedDB-Namespace", "prod")];
+            let (status, body) =
+                post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
+            assert_eq!(status, 204, "ingress {index}: {body}");
+            let mut invalid = request;
+            invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
+            let (status, body) =
+                post_remote_write_with_headers(rt.clone(), "telemetry", &invalid, &headers);
+            assert_eq!(status, 400, "{body}");
+            let (status, body) = prometheus::post_remote_write(rt, "telemetry", &invalid);
+            assert_eq!(status, 400, "{body}");
+        })
+        .await
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for node in &nodes {
+        let store = node.runtime.db().store();
+        let metrics = store.get_collection("telemetry").unwrap();
+        while metrics.count() != 4099 {
+            assert!(
+                Instant::now() < deadline,
+                "{} has {} samples",
+                node.node_id,
+                metrics.count()
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || assert_eq!(read_count_star(&rt, "telemetry"), 4099))
+        .await
+        .unwrap();
+    for node in nodes {
+        node.kill();
+    }
 }
 
 fn val_as_i64(val: Option<&Value>) -> Option<i64> {
@@ -546,6 +718,276 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
 
     for n in nodes {
         n.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn collection_replication_factor_is_checked_at_placement_and_survives_splits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let port = nodes[0].http_port;
+    let policy = |collection: &str, rf: u16| {
+        let body = serde_json::json!({
+            "collection": collection,
+            "replication_factor": rf,
+            "auto_split_rows": 1_000
+        })
+        .to_string();
+        tokio::task::spawn_blocking(move || {
+            http_request(port, "POST", "/cluster/tiering/policy", Some(&body))
+        })
+    };
+    for rf in [0, 4] {
+        let (status, _, body) = policy("events", rf).await.expect("invalid policy");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("replication_factor"), "{body}");
+    }
+    let (status, _, body) = policy("events", 2).await.expect("set policy");
+    assert_eq!(status, 200, "{body}");
+    let saved: serde_json::Value = serde_json::from_str(&body).expect("policy JSON");
+    assert_eq!(saved["policy"]["replication_factor"], 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        let policies = n.coordinator.tiering_policies();
+        policies.len() == 1 && policies[0].replication_factor == Some(2)
+    }) {
+        assert!(Instant::now() < deadline, "policy failed to replicate");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A lagging member still proposing the old default must not win a CREATE.
+    let stale = serde_json::json!({
+        "type": "EstablishCollection", "collection": "events",
+        "shard_column": "id", "shard_key_mode": "hash",
+        "ranges": [{
+            "collection": "events", "range_id": 1, "shard_key_mode": "hash",
+            "slot_start": 0, "slot_end": 16384, "owner_id": "node-1",
+            "hot_mirror_replicas": ["node-2", "node-3"], "replication_factor": 3,
+            "ownership_epoch": 1, "catalog_version": 1
+        }]
+    });
+    let reply = nodes[2]
+        .supervisor
+        .propose_to_leader(
+            reddb_file::DurableControlPlaneKind::OwnershipTransition,
+            stale.to_string().into_bytes(),
+        )
+        .await
+        .expect("stale placement response");
+    assert!(!reply.committed);
+    assert!(reply.error.contains("replication_factor 2"), "{reply:?}");
+
+    // Create on another member. Only events overrides the cluster's RF=3.
+    let rt = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for table in ["orders", "events"] {
+            exec_sql(
+                &rt,
+                &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)"),
+            )
+            .expect("create collection");
+            for id in 1..=12 {
+                exec_sql(&rt, &format!("INSERT INTO {table} (id) VALUES ({id})"))
+                    .expect("write with quorum");
+            }
+        }
+    })
+    .await
+    .expect("join create");
+    let coord = &nodes[1].coordinator;
+    let (left, right) = coord
+        .split_range_online("events", 2, None)
+        .await
+        .expect("split without adding a mirror");
+    assert_eq!(left.hot_mirror_replicas, right.hot_mirror_replicas);
+    for (name, rf, count) in [("orders", 3, 3), ("events", 2, 4)] {
+        let id = CollectionId::new(name).expect("collection");
+        let catalog = coord.catalog_snapshot();
+        assert_eq!(catalog.ranges_for(&id).count(), count);
+        for range in catalog.ranges_for(&id) {
+            assert_eq!(range.placement().replication_factor(), rf);
+            assert_eq!(range.hot_mirror_replicas().len() + 1, rf);
+        }
+        // QUORUM can return before the last RF=3 mirror applies its batch.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut rows = 0;
+            for node in &nodes {
+                let db = node.runtime.db();
+                let table = db.store().get_collection(name).expect("local collection");
+                table.scan_for_each(None, |_| {
+                    rows += 1;
+                    true
+                });
+            }
+            if rows == 12 * rf {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{name} has {rows} physical rows");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    for (name, rf) in [("events", 3), ("orders", 2)] {
+        let (status, _, body) = policy(name, rf).await.expect("change placed RF");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("already placed"), "{body}");
+    }
+    let (status, _, body) = policy("events", 2).await.expect("same RF");
+    assert_eq!(status, 200, "{body}");
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 4).await;
+    let leader = &nodes[0].coordinator;
+    for collection in ["orders", "events", "metrics"] {
+        leader
+            .ensure_collection_placed(collection, "id")
+            .await
+            .expect("place four ranges per collection");
+    }
+    // A committed placement can still be in flight to the third member.
+    // Require identical ranges, owners and epochs on every live node.
+    async fn wait_for_owners(nodes: &[LiveClusterNode], expected: [usize; 3]) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let catalog = nodes[0].coordinator.catalog_snapshot();
+            let mut counts = [0; 3];
+            for range in catalog.entries() {
+                match range.owner().as_str() {
+                    "CN=node-1" => counts[0] += 1,
+                    "CN=node-2" => counts[1] += 1,
+                    "CN=node-3" => counts[2] += 1,
+                    other => panic!("unexpected owner {other}"),
+                }
+            }
+            let agree = nodes[1..].iter().all(|n| {
+                catalog
+                    .entries()
+                    .eq(n.coordinator.catalog_snapshot().entries())
+            });
+            if counts == expected && agree {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?}, got {counts:?}, catalogs agree = {agree}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    wait_for_owners(&nodes, [4, 4, 4]).await;
+    nodes.remove(1).kill();
+    wait_for_owners(&nodes, [6, 0, 6]).await;
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let port = nodes[0].http_port;
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http_request(
+            port,
+            "POST",
+            "/cluster/tiering/policy",
+            Some(r#"{"collection":"logs","replication_factor":3,"compress_third_replica":true}"#),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE logs (id BIGINT PRIMARY KEY, payload TEXT) PARTITION BY HASH (id)",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    let coll = CollectionId::new("logs").unwrap();
+    let rid = reddb_server::cluster::RangeId::new(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|node| {
+        node.coordinator.tiering_policies().iter().any(|p| {
+            p.collection == "logs" && p.replication_factor == Some(3) && p.compress_third_replica
+        }) && node
+            .coordinator
+            .catalog_snapshot()
+            .range(&coll, rid)
+            .is_some_and(|range| {
+                range.owner().as_str() == "CN=node-2"
+                    && range.hot_mirror_replicas().get(1)
+                        == Some(nodes[0].coordinator.local_identity())
+            })
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "policy or placement did not converge"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = keys_owned_by(&nodes[0].coordinator, "logs", "node-2", 1, 1)[0];
+    let payload = "sensor-reading:".repeat(80);
+    let sql = format!("INSERT INTO logs (id, payload) VALUES ({id}, '{payload}')");
+    let rt = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || exec_sql(&rt, &sql).unwrap())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|n| n.coordinator.local_range_applied_lsn("logs", 2) > 0)
+    {
+        assert!(Instant::now() < deadline, "replicas did not catch up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || rt.flush().unwrap())
+        .await
+        .unwrap();
+    // With both mirrors caught up and equally loaded, node-1 wins the tie.
+    nodes.remove(1).kill();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes.iter().all(|n| {
+        n.supervisor.has_valid_cluster_lease()
+            && n.coordinator
+                .catalog_snapshot()
+                .range(&coll, rid)
+                .is_some_and(|r| r.owner().as_str() == "CN=node-1" && r.epoch().value() > 1)
+    }) {
+        assert!(Instant::now() < deadline, "third replica was not promoted");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let sql = format!("SELECT payload FROM logs WHERE id = {id}");
+        let read = || {
+            exec_sql(&rt, &sql).unwrap().result.records[0]
+                .get("payload")
+                .cloned()
+        };
+        assert_eq!(read(), Some(Value::text(payload)));
+        exec_sql(
+            &rt,
+            &format!("UPDATE logs SET payload = 'ok' WHERE id = {id}"),
+        )
+        .unwrap();
+        assert_eq!(read(), Some(Value::text("ok")));
+    })
+    .await
+    .unwrap();
+    for node in nodes {
+        node.kill();
     }
 }
 
@@ -2337,10 +2779,30 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         topo.ranges.iter().any(|r| r.owner_id == "node-4"),
         "node-4 must automatically own live ranges immediately after join"
     );
+    // Six RF=3 ranges give 18 physical copies. Moving just a primary
+    // leaves the fourth node with only one of them.
+    let mut copies = Vec::new();
+    for node in &nodes {
+        let count = topo
+            .ranges
+            .iter()
+            .filter(|r| r.owner_id == node.node_id || r.hot_mirror_replicas.contains(&node.node_id))
+            .count();
+        copies.push(count);
+    }
+    copies.sort_unstable();
+    assert_eq!(copies, [4, 4, 5, 5]);
+    assert!(nodes[0]
+        .coordinator
+        .rebalance_cluster_online(None)
+        .await
+        .expect("repeat rebalance")
+        .is_empty());
 
     // Wait for heartbeats to propagate UpdateRange to all 4 nodes (triggering eviction!).
     let evict_deadline = Instant::now() + Duration::from_secs(4);
     let mut total_evicted = 0u64;
+    let mut physical_rows = 0;
     while Instant::now() < evict_deadline {
         for n in &nodes {
             n.coordinator.sync_from_supervisor_log();
@@ -2349,11 +2811,21 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
             .iter()
             .map(|n| n.coordinator.evicted_range_rows_total())
             .sum();
-        if total_evicted > 0 {
+        physical_rows = 0;
+        for node in &nodes {
+            let db = node.runtime.db();
+            let table = db.store().get_collection("telemetry").expect("telemetry");
+            table.scan_for_each(None, |_| {
+                physical_rows += 1;
+                true
+            });
+        }
+        if total_evicted > 0 && physical_rows == 96 * 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    assert_eq!(physical_rows, 96 * 3, "physical row count after eviction");
     assert!(
         total_evicted > 0,
         "nodes leaving a range's replica set after 3->4 rebalance must automatically evict unowned rows"
@@ -3503,6 +3975,10 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         ranges1.len()
     );
     assert!(
+        ranges1.iter().all(|r| r["ownership_epoch"] == 1),
+        "automatic splits must preserve the writer during ingestion"
+    );
+    assert!(
         !archives1.is_empty(),
         "tiering policy must automatically seal at least one RS 2+1 archive: {topo_body}"
     );
@@ -3524,7 +4000,7 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         .expect("join count wave 1");
     assert_eq!(
         count_w1, 90,
-        "live auto-split and rebalance must preserve all 90 rows"
+        "live auto-split must preserve all 90 rows"
     );
 
     let first_gen_ids: std::collections::HashSet<String> = archives1

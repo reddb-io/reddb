@@ -39,6 +39,8 @@ use crate::physical::{ManifestEvent, ManifestEventKind};
 use crate::storage::engine::pager::PagerError;
 use crate::storage::engine::{BTree, BTreeError, Pager, PagerConfig, PhysicalFileHeader};
 use crate::storage::primitives::encoding::read_varu64;
+use reddb_engine::storage::metadata_codec::serialize_paged_entity_record_with_compression;
+pub(crate) use reddb_engine::storage::metadata_codec::DenseCheckpointRows;
 use reddb_types::types::Value;
 
 pub(crate) fn trace_startup_phase(path: &Path, phase: &'static str, started: std::time::Instant) {
@@ -305,6 +307,8 @@ impl CheckpointVersion {
     }
 }
 
+type CheckpointCompression = Box<dyn Fn(&str) -> Option<DenseCheckpointRows> + Send + Sync>;
+
 /// Unified storage for tables, graphs, and vectors
 ///
 /// UnifiedStore provides a single coherent interface for all data types:
@@ -432,6 +436,7 @@ pub struct UnifiedStore {
     /// this, aborted physical versions are reopened as committed rows.
     pub(crate) snapshot_manager:
         std::sync::OnceLock<Arc<crate::storage::transaction::snapshot::SnapshotManager>>,
+    pub(crate) checkpoint_compression: std::sync::OnceLock<CheckpointCompression>,
     embedded_commit_session: std::sync::OnceLock<crate::storage::embedded::EmbeddedCommitSession>,
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
@@ -498,6 +503,12 @@ pub(crate) use impl_pages::{
 type ConfigStamp = (usize, Option<u32>, Option<usize>, usize, Vec<(u64, u64)>);
 
 impl UnifiedStore {
+    fn dense_checkpoint_rows(&self, name: &str) -> Option<DenseCheckpointRows> {
+        self.checkpoint_compression
+            .get()
+            .and_then(|select| select(name))
+    }
+
     /// The collections under version control, read once per state of the VCS
     /// settings collection `settings`.
     pub(crate) fn versioned_collections_cached<E>(

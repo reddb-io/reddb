@@ -105,10 +105,14 @@ impl UnifiedStore {
             || (0, Default::default()),
             |manager| manager.checkpoint_excluded_state(),
         );
-        self.resident
-            .snapshot_bytes(&pending_vault_versions, &excluded, || {
+        self.resident.snapshot_bytes_with_compression(
+            &pending_vault_versions,
+            &excluded,
+            |name| self.dense_checkpoint_rows(name),
+            || {
                 self.set_format_version(STORE_VERSION_CURRENT);
-            })
+            },
+        )
     }
 
     /// Read entity using the canonical native/browser logical codec.
