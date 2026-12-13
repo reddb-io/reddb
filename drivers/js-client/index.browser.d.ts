@@ -89,7 +89,7 @@ export interface ChangePasswordResult { ok: true }
 export interface RevokeApiKeyResult { ok: true }
 
 export class RedDBError extends Error {
-  readonly name: 'RedDBError'
+  readonly name: 'RedDBError' | 'EmbeddedNotSupported'
   readonly code: string
   readonly data: unknown
   /** HTTP status of a failed `login()` (e.g. `401`, `429`). */
@@ -167,8 +167,8 @@ export class CacheClient {
 export class ScopedCacheClient {
   readonly namespace: string
   get(key: string): Promise<Uint8Array | null>
-  getEntry(key: string): Promise<CacheEntry | null>
-  getMany(keys: string[]): Promise<Array<CacheEntry & { value: Uint8Array | null }>>
+  getEntry(key: string): Promise<CacheHitResult | null>
+  getMany(keys: string[]): Promise<CacheEntryResult[]>
   put(key: string, value: Uint8Array | string, options?: CachePutOptions): Promise<void>
   putMany(entries: CachePutEntry[]): Promise<number>
   exists(key: string): Promise<'present' | 'absent' | 'maybe'>

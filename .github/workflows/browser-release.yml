@@ -35,6 +35,9 @@ jobs:
           bash scripts/check-versions.sh
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser
       - uses: ./.github/actions/build-browser
+      - name: Type-check the offline SDK with the browser HTTP client
+        working-directory: packages/browser
+        run: pnpm exec tsc --noEmit --strict --module nodenext --target es2022 --ignoreConfig test/sync-types.mts
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.1'

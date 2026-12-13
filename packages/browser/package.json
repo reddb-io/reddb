@@ -13,6 +13,10 @@
       "types": "./src/portable.d.ts",
       "import": "./src/portable.js"
     },
+    "./sync": {
+      "types": "./src/sync.d.ts",
+      "import": "./src/sync.js"
+    },
     "./engine.wasm": "./src/wasm/reddb_ffi.wasm",
     "./worker": "./src/worker.js",
     "./package.json": "./package.json"

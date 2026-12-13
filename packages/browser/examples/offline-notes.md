@@ -1,8 +1,7 @@
 # Reconcile one note after working offline
 
-[offline-notes.js](offline-notes.js) is application code. Copy it into the
-application alongside the Browser SDK. It uses parameterized SQL against two
-connections. The local connection owns an OPFS file for a single account and
+The [notes example](offline-notes.js) uses `@reddb-io/browser/sync`.
+The local connection owns an OPFS file for a single account and
 server. The remote connection uses `@reddb-io/client` over HTTPS with the
 current user's credentials. Configure authorization and row-level policies
 on the server before making the data accessible. Never reuse the file across
@@ -22,23 +21,24 @@ RedDB HTTP connection and `local` is the result of `connect('file:///...')`
 from `@reddb-io/browser`. Close both connections when leaving the session.
 
 ```js
-import { prepareNotes, syncNote, readNote, editNote, resolveNote } from './offline-notes.js'
+import { syncTable } from '@reddb-io/browser/sync'
 
-await prepareNotes(local)
-await syncNote(local, remote, 'one')
-const original = await readNote(local, 'one')
+const notes = syncTable(local, { table: 'notes', drafts: 'note_drafts' })
+await notes.prepare()
+await notes.sync(remote, 'one')
+const original = await notes.read('one')
 
 // This call needs only the local file.
-await editNote(local, original, 'My offline text')
+await notes.edit(original, 'My offline text')
 
 // Reconnect later using the same account.
-const result = await syncNote(local, remote, 'one')
+const result = await notes.sync(remote, 'one')
 if (result.status === 'conflict') {
   // Show both bodies. The application supplies chooseText and handles cancellation.
   const body = await chooseText(result.draft.body, result.server.body)
   if (body !== undefined) {
-    await resolveNote(local, result, body)
-    const retry = await syncNote(local, remote, 'one')
+    await notes.resolve(result, body)
+    const retry = await notes.sync(remote, 'one')
     // Another writer can change the server again. Keep any new conflict visible.
     if (retry.status === 'conflict') showConflict(retry)
   }
@@ -50,7 +50,19 @@ together. A write changes the draft and its revision atomically. Multiple
 offline edits to the same note coalesce. A null body explicitly marks a
 deletion. Missing or inaccessible remote rows leave local intent untouched.
 
-On reconnect the example updates only the selected ID and only if its server
+After reopening the same file, `await notes.pending()` lists up to 100 pending
+IDs in order. Pass the last ID to `notes.pending(lastId)` for the next page.
+Start again from the beginning on the next reconnect. Schedule a separate
+`sync` for each subscribed ID to pull changes made elsewhere.
+
+Use nonempty text IDs and revisions. Both table names must begin with a
+lowercase ASCII letter and contain at most 63 lowercase letters, digits or
+underscores. Keep the same table pairing across restarts.
+
+Run `sync` outside local transactions. The remote query reads the revision and
+any changed body together. The embedded `sync.row.v1` operation applies the
+result only if the original draft still matches. An unchanged revision omits
+the body from the transfer. The SDK updates only the selected ID and only if its server
 revision still matches the base. A lost acknowledgement can be retried.
 An identical revision and body acknowledge the write. Different revisions
 preserve both versions for the user. A stale local view must be reloaded.
