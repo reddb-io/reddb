@@ -2354,10 +2354,10 @@ impl ElectionTransport for GrpcElectionTransport {
             tracker.lease_deadline = Some(deadline);
             tracker.cluster_lease_deadline = Some(deadline);
             tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
-            // Reset peer timestamps so the newly elected leader gives healthy
-            // peers one heartbeat round while quickly detecting any crashed peer.
+            // Only the leader polls all peers. Time spent as a follower must
+            // not count towards the new leader's unreachable-peer deadline.
             for peer in self.node.remote_peers() {
-                tracker.peer_last_seen.entry(peer.id).or_insert(now);
+                tracker.peer_last_seen.insert(peer.id, now);
             }
             return;
         }
@@ -2582,6 +2582,33 @@ mod tests {
                 SupervisorPeer::witness("w2", "http://127.0.0.1:5004"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn new_cluster_leader_starts_a_fresh_peer_observation_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("candidate.rdb")))
+                .unwrap();
+        let mut cfg = SupervisorConfig::from_failover_profile(
+            "node-2",
+            "http://127.0.0.1:5002",
+            vec![SupervisorPeer::data("node-1", "http://127.0.0.1:5001")],
+            FailoverProfile::AGGRESSIVE,
+        );
+        cfg.mode = SupervisorMode::ShardedCluster;
+        let sup = SupervisorNode::new_data(runtime, cfg);
+        let window = Duration::from_secs(10);
+        sup.tracker
+            .lock()
+            .peer_last_seen
+            .insert("node-1".into(), Instant::now() - window * 2);
+        assert!(!sup.recently_seen_peers(window).contains("node-1"));
+        let mut election =
+            GrpcElectionTransport::new(Arc::clone(&sup), tokio::runtime::Handle::current(), window);
+        election.promote(sup.current_term() + 1);
+        assert!(sup.is_control_leader());
+        assert!(sup.recently_seen_peers(window).contains("node-1"));
     }
 
     #[test]
