@@ -1195,48 +1195,12 @@ impl SegmentManager {
         limit: usize,
         limit_bytes: usize,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
-        let backing_guard = self.backing.read();
-        let total = self.count();
-        if offset >= total || limit == 0 {
-            return Ok((total, Vec::new()));
-        }
-        let mut items = Vec::new();
-        let mut retained_bytes = 0_usize;
-        let mut error = None;
-        let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
-            // Eager file recovery sees these named records before runtime
-            // rehydrates the declared column schema. Reproduce that layout
-            // only for decoded base rows; live overlays keep their wire shape.
-            if let std::borrow::Cow::Owned(entity) = &mut entity {
-                self.restore_recovery_row_layout(entity, None);
-            }
-            let required_bytes =
-                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(&entity));
-            if let Err(err) = check_read_limit(required_bytes, limit_bytes) {
-                error = Some(err);
-                return false;
-            }
-            retained_bytes = required_bytes;
-            items.push(entity.into_owned());
-            items.len() < limit
-        };
-        if let Some(backing) = backing_guard.as_ref() {
-            self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
-        } else {
-            let mut skip = offset;
-            self.for_each_entity_in_id_order(|entity| {
-                if skip > 0 {
-                    skip -= 1;
-                    return true;
-                }
-                capture(std::borrow::Cow::Borrowed(entity))
-            });
-        }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        self.restore_owned_row_schemas(items.iter_mut());
-        Ok((total, items))
+        self.collect_id_page(
+            offset,
+            limit,
+            limit_bytes,
+            None::<fn(&UnifiedEntity) -> bool>,
+        )
     }
 
     /// Page a caller-filtered logical view while keeping the visible total exact.
@@ -1263,34 +1227,78 @@ impl SegmentManager {
         limit_bytes: usize,
         mut predicate: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
-        let mut visible = 0_usize;
-        let mut retained_bytes = 0_usize;
+        self.collect_id_page(
+            offset,
+            limit,
+            limit_bytes,
+            Some(|entity: &UnifiedEntity| {
+                Self::scan_entity_visible(snapshot, entity) && predicate(entity)
+            }),
+        )
+    }
+
+    fn collect_id_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        limit_bytes: usize,
+        mut include: Option<impl FnMut(&UnifiedEntity) -> bool>,
+    ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
+        let backing_guard = self.backing.read();
+        let filtered = include.is_some();
+        let mut total = if filtered { 0 } else { self.count() };
+        if !filtered && (offset >= total || limit == 0) {
+            return Ok((total, Vec::new()));
+        }
         let mut items = Vec::new();
+        let mut retained_bytes = 0_usize;
         let mut error = None;
-        self.try_scan_for_each(snapshot, limit_bytes, |entity| {
-            if !predicate(entity) {
-                return true;
+        let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
+            if let Some(include) = include.as_mut() {
+                if !include(&entity) {
+                    return true;
+                }
+                let index = total;
+                total = total.saturating_add(1);
+                if index < offset || items.len() >= limit {
+                    return true;
+                }
             }
-            let position = visible;
-            visible = visible.saturating_add(1);
-            if position < offset || items.len() >= limit {
-                return true;
+            // Eager file recovery sees these named records before runtime
+            // rehydrates the declared column schema. Reproduce that layout
+            // only for decoded base rows; live overlays keep their wire shape.
+            if let std::borrow::Cow::Owned(entity) = &mut entity {
+                self.restore_recovery_row_layout(entity, None);
             }
             let required_bytes =
-                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(entity));
+                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(&entity));
             if let Err(err) = check_read_limit(required_bytes, limit_bytes) {
                 error = Some(err);
                 return false;
             }
             retained_bytes = required_bytes;
-            items.push(entity.clone());
-            true
-        })?;
+            items.push(entity.into_owned());
+            filtered || items.len() < limit
+        };
+        // A logical offset counts only rows admitted by the snapshot and policy.
+        let offset = if filtered { 0 } else { offset };
+        if let Some(backing) = backing_guard.as_ref() {
+            self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
+        } else {
+            let mut skip = offset;
+            self.for_each_entity_in_id_order(|entity| {
+                if skip > 0 {
+                    skip -= 1;
+                    return true;
+                }
+                capture(std::borrow::Cow::Borrowed(entity))
+            });
+        }
         if let Some(error) = error {
             return Err(error);
         }
         self.restore_owned_row_schemas(items.iter_mut());
-        Ok((visible, items))
+        Ok((total, items))
     }
 
     /// Physical key history. Indexed bases avoid unrelated payload reads;
