@@ -309,6 +309,7 @@ pub struct SegmentManager {
     config: ManagerConfig,
     /// Next segment ID counter
     next_segment_id: AtomicU64,
+    active_index_builds: AtomicU64,
     /// Next entity ID counter
     next_entity_id: AtomicU64,
     next_sequence_id: AtomicU64,
@@ -389,6 +390,7 @@ impl SegmentManager {
             collection: collection.into(),
             config,
             next_segment_id: AtomicU64::new(1),
+            active_index_builds: AtomicU64::new(0),
             next_entity_id: AtomicU64::new(1),
             next_sequence_id: AtomicU64::new(0),
             next_row_id: AtomicU64::new(1),
@@ -711,7 +713,9 @@ impl SegmentManager {
 
         let id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
         let mut segment = GrowingSegment::new(id, &self.collection);
-        if !self.config.track_checkpoint_mutations {
+        if !self.config.track_checkpoint_mutations
+            && self.active_index_builds.load(Ordering::Relaxed) == 0
+        {
             segment.set_track_checkpoint_mutations(false);
         }
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
@@ -2101,6 +2105,38 @@ impl SegmentManager {
                 .count_rows_for_snapshot(snapshot, &mut scan)?;
         }
         Some(scan)
+    }
+
+    /// Embedded stores need a dirty-ID journal only during an online index build.
+    #[doc(hidden)]
+    pub fn track_index_build(&self) -> impl Drop + '_ {
+        struct Build<'a>(&'a SegmentManager);
+        impl Drop for Build<'_> {
+            fn drop(&mut self) {
+                self.0.change_index_tracking(false);
+            }
+        }
+        self.change_index_tracking(true);
+        Build(self)
+    }
+
+    fn change_index_tracking(&self, start: bool) {
+        if self.config.track_checkpoint_mutations {
+            return;
+        }
+        // Serialize transitions with segment creation and sealing. Overlapping
+        // builds share a journal until the last reader releases it.
+        let growing = self.growing.write();
+        let transition = if start {
+            self.active_index_builds.fetch_add(1, Ordering::Relaxed) == 0
+        } else {
+            self.active_index_builds.fetch_sub(1, Ordering::Relaxed) == 1
+        };
+        if transition {
+            for segment in growing.iter().chain(self.sealed.read().iter()) {
+                segment.write().set_track_checkpoint_mutations(start);
+            }
+        }
     }
 
     /// Segment identities and mutation counters, sampled without scanning rows.
@@ -3835,6 +3871,43 @@ mod tests {
                 manager.scan(Some(&ctx), |_| true).len() as u64
             );
         }
+    }
+
+    #[test]
+    fn overlapping_index_builds_track_new_segments_until_the_last_reader_leaves() {
+        let manager = SegmentManager::with_config(
+            "rows",
+            ManagerConfig {
+                track_checkpoint_mutations: false,
+                ..Default::default()
+            },
+        );
+        let insert = |id| {
+            manager
+                .insert(UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "rows",
+                    id,
+                    vec![],
+                ))
+                .unwrap()
+        };
+        insert(1);
+        assert_eq!(manager.checkpoint_tracking_bytes(), 0);
+        let first = manager.track_index_build();
+        let start = manager.checkpoint_revisions();
+        insert(2);
+        let second = manager.track_index_build();
+        drop(first);
+        manager.force_seal().unwrap();
+        insert(3);
+        assert_eq!(
+            manager.checkpoint_mutations_since(&start),
+            Some(vec![EntityId::new(2), EntityId::new(3)])
+        );
+        drop(second);
+        insert(4);
+        assert_eq!(manager.checkpoint_tracking_bytes(), 0);
     }
 
     #[test]

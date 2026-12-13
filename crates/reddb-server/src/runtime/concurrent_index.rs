@@ -81,6 +81,7 @@ impl RedDBRuntime {
         {
             return Err(query_error!("column '{missing}' does not exist"));
         }
+        let _tracking = manager.track_index_build();
         let revisions = manager.checkpoint_revisions();
         let base = manager.backing_source();
         let removed: HashSet<_> = manager.backing_removed_rows().into_iter().collect();
