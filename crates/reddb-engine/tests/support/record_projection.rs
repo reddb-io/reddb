@@ -1041,7 +1041,7 @@ fn fields_aliases_and_literals() {
         Projection::Alias("LIT:42".into(), "answer".into()),
     ];
     let row = project(&Host::new(None), &source, &projections).expect("projection");
-    let rid = source.get("rid").unwrap().clone();
+    let rid = source.get("rid").expect("projected row identity").clone();
     assert_fields(
         &row,
         &[
@@ -1377,7 +1377,10 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
         assert_fields(
             &projected,
             &[
-                ("identity", source.get("rid").unwrap().clone()),
+                (
+                    "identity",
+                    source.get("rid").expect("projected row identity").clone(),
+                ),
                 ("doubled", Value::Integer(doubled)),
                 ("nested", Value::Integer(doubled + 2)),
                 ("unit_price", Value::Integer(5)),

@@ -646,20 +646,24 @@ fn partial_writeback_persists_only_the_budget_and_fences_failures() {
             Barrier(Cell::new(0)),
             true,
         )
-        .unwrap();
+        .expect("open the in-memory pager");
         for _ in 0..3 {
-            let mut page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            let mut page = pager
+                .allocate_page(PageType::BTreeLeaf)
+                .expect("allocate a dirty leaf");
             page.set_lsn(42);
-            pager.write_page(page.page_id(), page).unwrap();
+            pager
+                .write_page(page.page_id(), page)
+                .expect("stage the leaf");
         }
         pager
             .with_file(|f| f.operations.borrow_mut().clear())
-            .unwrap();
+            .expect("reset the I/O trace");
         pager
     };
     let pager = open();
-    assert_eq!(pager.flush_some_dirty(0).unwrap(), 0);
-    assert_eq!(pager.flush_some_dirty(2).unwrap(), 2);
+    assert_eq!(pager.flush_some_dirty(0).expect("zero-page drain"), 0);
+    assert_eq!(pager.flush_some_dirty(2).expect("drain two pages"), 2);
     assert_eq!(pager.wal_barrier().0.get(), 42);
     assert_eq!(pager.dirty_page_count(), 1);
     pager
@@ -676,14 +680,26 @@ fn partial_writeback_persists_only_the_budget_and_fences_failures() {
                 }
             }
         })
-        .unwrap();
-    assert_eq!(pager.flush_some_dirty(2).unwrap(), 1);
-    assert_eq!(pager.flush_some_dirty(2).unwrap(), 0);
-    pager.sync().unwrap();
+        .expect("inspect the write trace");
+    assert_eq!(
+        pager
+            .flush_some_dirty(2)
+            .expect("drain the last dirty page"),
+        1
+    );
+    assert_eq!(
+        pager
+            .flush_some_dirty(2)
+            .expect("confirm the cache is clean"),
+        0
+    );
+    pager.sync().expect("sync the drained cache");
 
     for fault in [1, 2] {
         let pager = open();
-        pager.with_file(|f| f.fail_at = Some(fault)).unwrap();
+        pager
+            .with_file(|f| f.fail_at = Some(fault))
+            .expect("inject the writeback failure");
         assert!(pager.flush_some_dirty(1).is_err());
         assert!(
             pager.sync().is_err(),
