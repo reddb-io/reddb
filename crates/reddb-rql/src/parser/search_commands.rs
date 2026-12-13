@@ -6,6 +6,22 @@ use crate::ast::{QueryExpr, SearchCommand};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
+    fn parse_search_limit(&mut self, default: usize) -> Result<(usize, Option<usize>), ParseError> {
+        if self.consume(&Token::Limit)? {
+            self.parse_search_limit_value()
+        } else {
+            Ok((default, None))
+        }
+    }
+
+    fn parse_search_limit_value(&mut self) -> Result<(usize, Option<usize>), ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            Ok((0, Some(self.parse_param_slot("LIMIT")?)))
+        } else {
+            Ok((self.parse_integer()? as usize, None))
+        }
+    }
+
     /// Parse: SEARCH subcommand ...
     pub fn parse_search_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Search)?;
@@ -65,17 +81,7 @@ impl<'a> Parser<'a> {
         let collection = self.parse_collection_name()?;
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            10
-        };
+        let (limit, limit_param) = self.parse_search_limit(10)?;
 
         // Optional MIN_SCORE — accepts a float literal or `$N` placeholder (#361).
         let mut min_score_param: Option<usize> = None;
@@ -131,17 +137,7 @@ impl<'a> Parser<'a> {
         };
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            10
-        };
+        let (limit, limit_param) = self.parse_search_limit(10)?;
 
         // Optional FUZZY
         let fuzzy = self.consume(&Token::Fuzzy)?;
@@ -187,17 +183,11 @@ impl<'a> Parser<'a> {
         let collection = self.expect_collection_name()?;
 
         // Optional LIMIT / K — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
-            let _ = self.consume(&Token::Eq)?;
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
+        let (limit, limit_param) = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
+            self.consume(&Token::Eq)?;
+            self.parse_search_limit_value()?
         } else {
-            10
+            (10, None)
         };
 
         Ok(QueryExpr::SearchCommand(SearchCommand::Hybrid {
@@ -222,17 +212,7 @@ impl<'a> Parser<'a> {
         };
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            25
-        };
+        let (limit, limit_param) = self.parse_search_limit(25)?;
 
         Ok(QueryExpr::SearchCommand(SearchCommand::Multimodal {
             query,
@@ -257,17 +237,7 @@ impl<'a> Parser<'a> {
         };
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            25
-        };
+        let (limit, limit_param) = self.parse_search_limit(25)?;
 
         let fuzzy = self.consume(&Token::Fuzzy)? || self.consume_search_ident("FUZZY")?;
         if !fuzzy {
@@ -404,17 +374,7 @@ impl<'a> Parser<'a> {
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
 
-                let mut limit_param: Option<usize> = None;
-                let limit = if self.consume(&Token::Limit)? {
-                    if matches!(self.peek(), Token::Dollar | Token::Question) {
-                        limit_param = Some(self.parse_param_slot("LIMIT")?);
-                        0
-                    } else {
-                        self.parse_integer()? as usize
-                    }
-                } else {
-                    100
-                };
+                let (limit, limit_param) = self.parse_search_limit(100)?;
 
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialRadius {
                     center_lat,
@@ -471,17 +431,7 @@ impl<'a> Parser<'a> {
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
 
-                let mut limit_param: Option<usize> = None;
-                let limit = if self.consume(&Token::Limit)? {
-                    if matches!(self.peek(), Token::Dollar | Token::Question) {
-                        limit_param = Some(self.parse_param_slot("LIMIT")?);
-                        0
-                    } else {
-                        self.parse_integer()? as usize
-                    }
-                } else {
-                    100
-                };
+                let (limit, limit_param) = self.parse_search_limit(100)?;
 
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialBbox {
                     min_lat,
@@ -506,17 +456,7 @@ impl<'a> Parser<'a> {
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
 
-                let mut limit_param: Option<usize> = None;
-                let limit = if self.consume(&Token::Limit)? {
-                    if matches!(self.peek(), Token::Dollar | Token::Question) {
-                        limit_param = Some(self.parse_param_slot("LIMIT")?);
-                        0
-                    } else {
-                        self.parse_integer()? as usize
-                    }
-                } else {
-                    100
-                };
+                let (limit, limit_param) = self.parse_search_limit(100)?;
 
                 Ok(QueryExpr::SearchCommand(
                     SearchCommand::SpatialWithinPolygon {
