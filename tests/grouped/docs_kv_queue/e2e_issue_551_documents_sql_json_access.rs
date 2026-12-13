@@ -54,7 +54,7 @@ fn sql_select_body_field_with_where_returns_matching_rows() {
         page.result.records
     );
     for record in &page.result.records {
-        assert_eq!(text_field(record, "body.LEVEL"), "info");
+        assert_eq!(text_field(record, "body.level"), "info");
     }
 }
 
@@ -180,6 +180,6 @@ fn sql_combined_select_body_field_with_contains_where() {
         .collect();
     assert_eq!(seqs, vec![1, 3]);
     for record in &page.result.records {
-        assert_eq!(text_field(record, "body.LEVEL"), "info");
+        assert_eq!(text_field(record, "body.level"), "info");
     }
 }

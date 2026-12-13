@@ -39,6 +39,20 @@ fn assert_float(actual: &Value, expected: f64, sql: &str) {
 #[rustfmt::skip]
 macro_rules! exact_function_cases {
     ($case:ident) => {
+        $case!("ASCII", "SELECT ASCII('A') AS value", Value::Integer(65));
+        $case!("CHR", "SELECT CHR(65) AS value", Value::text("A"));
+        $case!("TRANSLATE", "SELECT TRANSLATE('abc', 'ac', 'XZ') AS value", Value::text("XbZ"));
+        $case!("SPLIT_PART", "SELECT SPLIT_PART('a.b.c', '.', 2) AS value", Value::text("b"));
+        $case!("STARTS_WITH", "SELECT STARTS_WITH('RedDB', 'Red') AS value", Value::Boolean(true));
+        $case!("STRPOS", "SELECT STRPOS('RedDB', 'DB') AS value", Value::Integer(4));
+        $case!("REGEXP_LIKE", "SELECT REGEXP_LIKE('RedDB', '^R.*B$') AS value", Value::Boolean(true));
+        $case!("NULLIF", "SELECT NULLIF(17, 17) AS value", Value::Null);
+        $case!("LEAST", "SELECT LEAST(3, 1, 2) AS value", Value::Integer(1));
+        $case!("GREATEST", "SELECT GREATEST(3, 1, 2) AS value", Value::Integer(3));
+        $case!("CARDINALITY", "SELECT CARDINALITY(ARRAY[1, 2, 3]) AS value", Value::Integer(3));
+        $case!("ARRAY_LENGTH", "SELECT ARRAY_LENGTH(ARRAY[1, 2], 1) AS value", Value::Integer(2));
+        $case!("DATE_TRUNC", "SELECT DATE_TRUNC('day', CAST('1970-01-02T08:30:00Z' AS TIMESTAMPTZ)) AS value", Value::TimestampMs(86_400_000));
+        $case!("EXTRACT", "SELECT EXTRACT(EPOCH FROM CAST('1970-01-01T00:00:01Z' AS TIMESTAMPTZ)) AS value", Value::DecimalText("1.000000".into()));
         $case!("UPPER", "SELECT UPPER('RedDB') AS value", Value::text("REDDB"));
         $case!(
             "CRON",

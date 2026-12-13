@@ -211,18 +211,13 @@ fn ask_without_grounding_yields_clear_limitation() {
 fn unsupported_sql_function_resolves_deterministically() {
     let rt = open_rt();
     seed_multi_model(&rt);
-    let result = rt
+    let error = rt
         .execute_query("SELECT BOGUS_NONEXISTENT_FN(id) AS x FROM incidents")
-        .expect("engine must produce a deterministic result without AI");
-    for record in &result.result.records {
-        if let Some(overflow) = record.overflow().as_ref() {
-            assert!(
-                overflow.get("x").is_some_and(|v| v.is_null()),
-                "got {overflow:?}"
-            );
-        }
-    }
-    assert_eq!(result.engine, "runtime-table");
+        .expect_err("unknown SQL functions must fail before execution");
+    assert!(matches!(
+        error,
+        reddb::RedDBError::Query(message) if message == "function bogus_nonexistent_fn does not exist"
+    ));
 }
 
 struct MockOpenAiStub {
