@@ -1,18 +1,24 @@
+x-mock-ai: &mock-ai
+  image: python:3.12-alpine
+  volumes:
+    - ../../tests/pgwire_clients/mock_ai.py:/mock_ai.py:ro
+  environment:
+    # Planner and answer each cost $0.001. Only one ASK fits the $0.003 cap.
+    MOCK_AI_PROMPT_TOKENS: "500"
+    MOCK_AI_COMPLETION_TOKENS: "500"
+  command: ["python", "/mock_ai.py", "--listen", "127.0.0.1:55436"]
+
 services:
+  # Plain HTTP providers are permitted only on the calling node's loopback.
   mock-ai:
-    image: python:3.12-alpine
-    container_name: reddb-mock-ai
-    working_dir: /repo
-    volumes:
-      - ../..:/repo:ro
-    environment:
-      MOCK_AI_PROMPT_TOKENS: "1000"
-      MOCK_AI_COMPLETION_TOKENS: "1000"
-    command:
-      - "python"
-      - "tests/pgwire_clients/mock_ai.py"
-      - "--listen"
-      - "0.0.0.0:55436"
+    <<: *mock-ai
+    network_mode: service:primary
+  mock-ai-1:
+    <<: *mock-ai
+    network_mode: service:replica-1
+  mock-ai-2:
+    <<: *mock-ai
+    network_mode: service:replica-2
 
   primary:
     build:
@@ -21,7 +27,7 @@ services:
     container_name: reddb-primary
     environment:
       REDDB_AI_PROVIDER: openai
-      REDDB_OPENAI_API_BASE: http://mock-ai:55436/v1
+      REDDB_OPENAI_API_BASE: http://127.0.0.1:55436/v1
       REDDB_OPENAI_API_KEY: test-key
       REDDB_OPENAI_PROMPT_MODEL: mock-chat
       REDDB_TOPOLOGY: primary-replica
@@ -31,13 +37,12 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "2"
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-      - "55555:55555"
-    depends_on:
-      - mock-ai
+      - "127.0.0.1:5050:5050"
+      - "127.0.0.1:55055:55055"
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:55555:55555"
 
   replica-1:
     build:
@@ -46,7 +51,7 @@ services:
     container_name: reddb-replica-1
     environment:
       REDDB_AI_PROVIDER: openai
-      REDDB_OPENAI_API_BASE: http://mock-ai:55436/v1
+      REDDB_OPENAI_API_BASE: http://127.0.0.1:55436/v1
       REDDB_OPENAI_API_KEY: test-key
       REDDB_OPENAI_PROMPT_MODEL: mock-chat
       REDDB_TOPOLOGY: primary-replica
@@ -57,14 +62,14 @@ services:
       REDDB_REPLICA_COUNT: "2"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     ports:
-      - "5051:5050"
-      - "55056:55055"
-      - "5001:5000"
-      - "55556:55555"
+      - "127.0.0.1:5051:5050"
+      - "127.0.0.1:55056:55055"
+      - "127.0.0.1:5001:5000"
+      - "127.0.0.1:55556:55555"
     depends_on:
       - primary
-      - mock-ai
 
   replica-2:
     build:
@@ -73,7 +78,7 @@ services:
     container_name: reddb-replica-2
     environment:
       REDDB_AI_PROVIDER: openai
-      REDDB_OPENAI_API_BASE: http://mock-ai:55436/v1
+      REDDB_OPENAI_API_BASE: http://127.0.0.1:55436/v1
       REDDB_OPENAI_API_KEY: test-key
       REDDB_OPENAI_PROMPT_MODEL: mock-chat
       REDDB_TOPOLOGY: primary-replica
@@ -84,11 +89,11 @@ services:
       REDDB_REPLICA_COUNT: "2"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     ports:
-      - "5052:5050"
-      - "55057:55055"
-      - "5002:5000"
-      - "55557:55555"
+      - "127.0.0.1:5052:5050"
+      - "127.0.0.1:55057:55055"
+      - "127.0.0.1:5002:5000"
+      - "127.0.0.1:55557:55555"
     depends_on:
       - primary
-      - mock-ai

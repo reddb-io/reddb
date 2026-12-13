@@ -3,7 +3,7 @@ services:
     image: floci/floci:latest
     container_name: reddb-floci-backup
     ports:
-      - "55476:4566"
+      - "127.0.0.1:55476:4566"
     environment:
       FLOCI_HOSTNAME: floci
 
@@ -37,10 +37,10 @@ services:
       floci-init:
         condition: service_completed_successfully
     ports:
-      - "5060:5050"
-      - "55061:55055"
-      - "5010:5000"
-      - "55561:55555"
+      - "127.0.0.1:5060:5050"
+      - "127.0.0.1:55061:55055"
+      - "127.0.0.1:5010:5000"
+      - "127.0.0.1:55561:55555"
     volumes:
       - backup-server-data:/data
     environment:
@@ -60,6 +60,7 @@ services:
       RED_S3_SECRET_KEY: test
       RED_S3_PATH_STYLE: "true"
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s

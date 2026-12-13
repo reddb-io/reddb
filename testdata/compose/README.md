@@ -23,6 +23,11 @@ Current profiles:
 There is intentionally no `cluster.yml` fixture yet. Add one only when the
 cluster runtime has a concrete symmetric node/discovery topology to validate.
 
+The test runner enables anonymous access for disposable stacks with
+`REDDB_TEST_NO_AUTH=true`. The replica fixture already uses anonymous access
+for CI. Published ports bind to loopback. The full profile runs a mock AI
+provider on each node's loopback so the test can use plain HTTP locally.
+
 Typical usage:
 
 ```bash
