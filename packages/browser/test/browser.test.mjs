@@ -648,20 +648,12 @@ for (const browser of browsers) {
         catch (error) { return error.code }
       }), 'FILE_BUSY')
       await owner.close()
-      // Browser process teardown releases OPFS and Web Locks asynchronously.
       const recovered = await contender.evaluate(async () => {
-        for (let attempt = 0; attempt < 100; attempt++) {
-          try {
-            const file = await RedDBBrowser.openArtifact({ name: 'ownership' })
-            const payloads = (await file.readWal()).map((bytes) => [...bytes])
-            await file.close()
-            return payloads
-          } catch (error) {
-            if (error.code !== 'FILE_BUSY') throw error
-            await new Promise((resolve) => setTimeout(resolve, 20))
-          }
-        }
-        throw new Error('Owner teardown did not release the file')
+        // Queue behind the owner until the browser releases its Web Lock.
+        await navigator.locks.request('reddb-browser:ownership', { signal: AbortSignal.timeout(30_000) }, () => {})
+        const file = await RedDBBrowser.openArtifact({ name: 'ownership' })
+        try { return (await file.readWal()).map(bytes => [...bytes]) }
+        finally { await file.close() }
       })
       assert.deepEqual(recovered, [[9]])
     })

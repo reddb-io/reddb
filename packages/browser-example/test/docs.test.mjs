@@ -7,6 +7,7 @@ import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium, firefox } from 'playwright'
+import { controlWorkerClock } from '../../browser/test/worker-clock.mjs'
 import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
 import { migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights } from '../src/flight-directory.ts'
@@ -629,7 +630,10 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     await closeExplorer(page)
 
     const send = page.getByRole('button', { name: 'Send GET' })
-    const endpointResponse = () => page.waitForResponse(response => response.url().endsWith('/api/latest-fare'))
+    const advance = await controlWorkerClock(page, 'fare-db-worker.js')
+    // The first GET after a reload opens and prepares the sample database.
+    const endpointResponse = () => page.waitForResponse(
+      response => response.url().endsWith('/api/latest-fare'), { timeout: 120000 })
     const [miss] = await Promise.all([endpointResponse(), send.click()])
     assert.ok(miss.fromServiceWorker())
     assert.match(await miss.headerValue('Server-Timing'), /^reddb;dur=[\d.]+$/)
@@ -641,6 +645,7 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 90000, 1780876800000000001)")
     }, url)
+    await advance(29_999)
     const [hit] = await Promise.all([endpointResponse(), send.click()])
     assert.equal(await hit.headerValue('Server-Timing'), null)
     await drawer.getByText(/200 · Cache HIT/).waitFor()
@@ -657,15 +662,18 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     assert.deepEqual(check, [405, 'GET'])
     const cdp = browser.browserType() === chromium ? await page.context().newCDPSession(page) : undefined
     await cdp?.send('Page.setWebLifecycleState', { state: 'frozen' })
-    await new Promise(resolve => setTimeout(resolve, 30_100))
     await cdp?.send('Page.setWebLifecycleState', { state: 'active' })
     await cdp?.detach()
+    await advance(30_000)
     await send.click()
     await drawer.getByText(/200 · Cache MISS/).waitFor()
     await drawer.getByRole('button', { name: 'View query in console' }).click()
     await page.locator('[data-developer-panel]').getByText(/api\/latest-fare/).first().waitFor()
     await page.reload()
-    await send.click()
+    const [reopened] = await Promise.all([endpointResponse(), send.click()])
+    assert.ok(reopened.fromServiceWorker())
+    assert.equal(reopened.status(), 200)
+    assert.equal(await reopened.headerValue('X-Fare-Cache'), 'MISS')
     await drawer.getByText(/200 · Cache MISS/).waitFor()
     assert.equal(JSON.parse(await json.innerText()).fare_cents, 90000)
     const switched = await page.evaluate(async root => {
