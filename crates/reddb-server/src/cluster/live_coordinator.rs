@@ -847,6 +847,40 @@ enum MirrorShipOutcome {
     Failed(String),
 }
 
+/// Poll the small set of replica replies in the writer's task. The ordered
+/// shippers own the RPCs, so reaching quorum never cancels replication.
+async fn wait_for_mirror_acks(
+    mut waiters: Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
+    needed: usize,
+    mut on_failure: impl FnMut(String),
+) -> (usize, Option<String>) {
+    use std::task::Poll;
+
+    let mut acks = 0;
+    let mut fence = None;
+    std::future::poll_fn(|cx| {
+        waiters.retain_mut(|rx| {
+            if acks >= needed {
+                return false;
+            }
+            match std::pin::Pin::new(rx).poll(cx) {
+                Poll::Pending => return true,
+                Poll::Ready(Err(_)) => {}
+                Poll::Ready(Ok(MirrorShipOutcome::Accepted)) => acks += 1,
+                Poll::Ready(Ok(MirrorShipOutcome::Fenced(msg))) => fence = Some(msg),
+                Poll::Ready(Ok(MirrorShipOutcome::Failed(err))) => on_failure(err),
+            }
+            false
+        });
+        if acks >= needed || waiters.is_empty() {
+            Poll::Ready((acks, fence.take()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// One ordered batch queued for hot-mirror shipping (used by BOTH synchronous
 /// `QUORUM`/`AckN`/`RemoteWal` via `ack_tx = Some(..)` and asynchronous
 /// `CommitPolicy::Local` via `ack_tx = None`).
@@ -5513,38 +5547,18 @@ impl LiveClusterCoordinator {
             // mirror application. Dropping remaining `oneshot::Receiver`s does
             // NOT cancel the remaining shipper tasks — every RF=3 mirror still
             // completes its batch cleanly in strict LSN order!
-            let (acks, fenced_err) = self.block_on_cluster(async {
-                let mut set = JoinSet::new();
-                for rx in ack_waiters {
-                    set.spawn(async move { rx.await });
-                }
-                let mut acks = 0usize;
-                let mut fenced_msg: Option<String> = None;
-                while let Some(joined) = set.join_next().await {
-                    if let Ok(Ok(outcome)) = joined {
-                        match outcome {
-                            MirrorShipOutcome::Accepted => {
-                                acks += 1;
-                                if acks >= needed_remote_acks {
-                                    break;
-                                }
-                            }
-                            MirrorShipOutcome::Fenced(msg) => {
-                                fenced_msg = Some(msg);
-                            }
-                            MirrorShipOutcome::Failed(error) => {
-                                tracing::warn!(
-                                    collection = %coll_name,
-                                    range_id = range_id.value(),
-                                    %error,
-                                    "range write was not acknowledged by a mirror"
-                                );
-                            }
-                        }
-                    }
-                }
-                (acks, fenced_msg)
-            })?;
+            let (acks, fenced_err) = self.block_on_cluster(wait_for_mirror_acks(
+                ack_waiters,
+                needed_remote_acks,
+                |error| {
+                    tracing::warn!(
+                        collection = %coll_name,
+                        range_id = range_id.value(),
+                        %error,
+                        "range write was not acknowledged by a mirror"
+                    );
+                },
+            ))?;
 
             if let Some(msg) = fenced_err {
                 if acks == 0 {
@@ -7210,26 +7224,7 @@ impl LiveClusterCoordinator {
                 for (range_id, needed, highest_lsn, waiters) in pending_quorum {
                     let coll = coll_name.clone();
                     outer.spawn(async move {
-                        let mut inner = JoinSet::new();
-                        for rx in waiters {
-                            inner.spawn(async move { rx.await });
-                        }
-                        let mut acks = 0usize;
-                        let mut fenced_msg: Option<String> = None;
-                        while let Some(joined) = inner.join_next().await {
-                            if let Ok(Ok(outcome)) = joined {
-                                match outcome {
-                                    MirrorShipOutcome::Accepted => {
-                                        acks += 1;
-                                        if acks >= needed {
-                                            break;
-                                        }
-                                    }
-                                    MirrorShipOutcome::Fenced(msg) => fenced_msg = Some(msg),
-                                    MirrorShipOutcome::Failed(_) => {}
-                                }
-                            }
-                        }
+                        let (acks, fenced_msg) = wait_for_mirror_acks(waiters, needed, |_| {}).await;
                         if let Some(msg) = fenced_msg {
                             return Err(RedDBError::ReadOnly(format!(
                                 "range {coll}/{} fenced by hot-mirror replica: {msg}",
@@ -10405,6 +10400,39 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mirror_quorum_accepts_any_peer_and_preserves_failures_and_fences() {
+        use tokio::sync::oneshot::channel;
+
+        let (slow, first) = channel();
+        let (fast, second) = channel();
+        fast.send(MirrorShipOutcome::Accepted).unwrap();
+        let result = wait_for_mirror_acks(vec![first, second], 1, |_| unreachable!()).await;
+        assert_eq!(result, (1, None));
+        assert!(slow.is_closed());
+
+        let (lost, first) = channel();
+        let (failed, second) = channel();
+        let (fenced, third) = channel();
+        let (ok, fourth) = channel();
+        drop(lost);
+        failed
+            .send(MirrorShipOutcome::Failed("timeout".into()))
+            .unwrap();
+        fenced
+            .send(MirrorShipOutcome::Fenced("epoch".into()))
+            .unwrap();
+        let mut failures = Vec::new();
+        let wait =
+            wait_for_mirror_acks(vec![first, second, third, fourth], 2, |e| failures.push(e));
+        let (result, ()) = tokio::join!(wait, async {
+            tokio::task::yield_now().await;
+            ok.send(MirrorShipOutcome::Accepted).unwrap();
+        });
+        assert_eq!(result, (1, Some("epoch".into())));
+        assert_eq!(failures, ["timeout"]);
+    }
 
     #[test]
     fn parse_cluster_peers_supports_rich_and_simple_specs() {
