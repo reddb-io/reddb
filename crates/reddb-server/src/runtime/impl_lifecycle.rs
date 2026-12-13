@@ -269,26 +269,32 @@ impl RedDBRuntime {
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
-        // Claim before opening so boot-time staging (restore, lease hydration)
-        // already lands there. The claim's own lock keeps a second process
-        // from emptying a directory that is still in use.
-        let scratch_dir = match (&options.scratch_dir, &options.data_path) {
-            (Some(dir), Some(data_path)) => Some(
-                reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
-                    .map_err(|err| {
+        // A must-exist open may still hydrate a replica or remote snapshot. Let
+        // the store validate it before creating or cleaning a scratch directory.
+        let claim_scratch = || -> RedDBResult<_> {
+            Ok(match (&options.scratch_dir, &options.data_path) {
+                (Some(dir), Some(data_path)) => Some(
+                    reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
+                        .map_err(|err| {
                         RedDBError::InvalidConfig(format!(
                             "scratch directory {}: {err}",
                             dir.display()
                         ))
                     })?,
-            ),
-            (Some(dir), None) => {
-                return Err(RedDBError::InvalidConfig(format!(
-                    "scratch directory {} needs a data path",
-                    dir.display()
-                )))
-            }
-            (None, _) => None,
+                ),
+                (Some(dir), None) => {
+                    return Err(RedDBError::InvalidConfig(format!(
+                        "scratch directory {} needs a data path",
+                        dir.display()
+                    )))
+                }
+                (None, _) => None,
+            })
+        };
+        let mut scratch_dir = if options.create_if_missing {
+            claim_scratch()?
+        } else {
+            None
         };
         let mut raw_db = RedDB::open_with_options(&options).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
@@ -296,6 +302,9 @@ impl RedDBRuntime {
                 Err(err) => RedDBError::Internal(err.to_string()),
             }
         })?;
+        if !options.create_if_missing {
+            scratch_dir = claim_scratch()?;
+        }
         let initial_primary = raw_db.replication.take();
         let initial_quorum = raw_db.quorum.take();
         let db = Arc::new(raw_db);
