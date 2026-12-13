@@ -446,7 +446,12 @@ mod tests {
                             "replay/{io_fault}: {}",
                             String::from_utf8_lossy(&out.stderr)
                         );
-                        assert!(std::fs::read(&rwal).unwrap().starts_with(&replay_wal));
+                        // Replay may append frames in the preallocated zero tail.
+                        let replayed = std::fs::read(&rwal).unwrap();
+                        assert!(replayed.starts_with(&replay_wal[..logical_end]));
+                        for record in WalReader::open(&rwal).unwrap().iter() {
+                            record.expect("replay must leave a decodable WAL");
+                        }
                     }
                     for _ in 0..2 {
                         let rec = UnifiedStore::open_with_config(&rpath, config()).unwrap();

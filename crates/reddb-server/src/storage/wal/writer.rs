@@ -1067,6 +1067,10 @@ mod tests {
         assert!(w.last_synced_size >= w.current_lsn());
         assert!(!w.prealloc_metadata_dirty);
         let synced_size = w.last_synced_size;
+        w.last_sync_method = None;
+        w.sync().unwrap();
+        assert_eq!(w.last_sync_method, None, "durable WAL needs no extra sync");
+        w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
         w.sync().unwrap();
         assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
         assert_eq!(w.last_synced_size, synced_size);

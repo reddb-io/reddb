@@ -477,14 +477,18 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         let crate::storage::EntityData::Row(row) = &mut entity.data else {
             panic!("row");
         };
-        row.named.as_mut().expect("named row").insert(
-            "not_returned".into(),
-            Value::Array(
-                (0..extra_values)
-                    .map(|_| Value::Array(vec![Value::Integer(1)]))
-                    .collect(),
-            ),
+        let extra = Value::Array(
+            (0..extra_values)
+                .map(|_| Value::Array(vec![Value::Integer(1)]))
+                .collect(),
         );
+        if let Some(named) = &mut row.named {
+            named.insert("not_returned".into(), extra);
+        } else {
+            std::sync::Arc::make_mut(row.schema.as_mut().expect("KV schema"))
+                .push("not_returned".into());
+            row.columns.push(extra);
+        }
         manager.update(entity).expect("update");
         let (result, count) =
             measure_allocations(|| runtime.execute_kv_command("KV GET projected.item", &command));
