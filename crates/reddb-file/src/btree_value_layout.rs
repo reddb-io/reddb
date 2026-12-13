@@ -5,9 +5,9 @@
 
 use crate::vector_value_codec;
 
-/// Encoded values up to one quarter of a native page share its leaf.
+/// Three eighths leaves room for two maximum keys, flags, headers and slots.
 /// The threshold affects new writes, not the persisted cell grammar.
-pub const BTREE_VALUE_OVERFLOW_THRESHOLD: usize = crate::PAGED_PAGE_SIZE / 4;
+pub const BTREE_VALUE_OVERFLOW_THRESHOLD: usize = crate::PAGED_PAGE_SIZE * 3 / 8;
 
 /// Keep the established compression trigger independent of leaf packing.
 pub const BTREE_VALUE_COMPRESSION_THRESHOLD: usize = 1024;
@@ -210,9 +210,9 @@ mod tests {
         assert_eq!(btree_projected_cell_len(2048, 100), 101);
         assert_eq!(btree_projected_cell_len(2048, 2048), 2049);
         assert_eq!(btree_projected_cell_len(2048, 2300), 2049);
-        assert_eq!(btree_projected_cell_len(4096, 4096), 4097);
+        assert_eq!(btree_projected_cell_len(8192, 6144), 6145);
         assert_eq!(
-            btree_projected_cell_len(4097, 4097),
+            btree_projected_cell_len(8192, 6145),
             BTREE_VALUE_POINTER_CELL_LEN
         );
     }

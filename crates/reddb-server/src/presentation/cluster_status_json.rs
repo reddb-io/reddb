@@ -130,6 +130,9 @@ pub(crate) struct StorageSnapshot {
     /// returned a length, `None` for remote / in-memory or when the
     /// runtime has no on-disk file at all.
     pub(crate) db_size_bytes: Option<u64>,
+    /// Total and caller-available bytes on the local volume, sampled together.
+    /// Other databases may share this volume.
+    pub(crate) volume_bytes: Option<(u64, u64)>,
     /// Remote backend identifier (`s3`, `fs`, `http`, ...) when one
     /// is configured. `None` for purely local storage.
     pub(crate) remote_backend: Option<String>,
@@ -345,6 +348,8 @@ fn storage_json(storage: &StorageSnapshot) -> JsonValue {
             "state": &storage.encryption_state,
             ?"error": &storage.encryption_error,
         },
+        "volume_total_bytes": opt_u64_or_unavailable(storage.volume_bytes.map(|v| v.0), "local_volume_not_measured"),
+        "volume_available_bytes": opt_u64_or_unavailable(storage.volume_bytes.map(|v| v.1), "local_volume_not_measured"),
     }
 }
 
@@ -516,6 +521,7 @@ mod tests {
             },
             storage: StorageSnapshot {
                 db_size_bytes: Some(4096),
+                volume_bytes: Some((50_000_000_000, 0)),
                 remote_backend: None,
                 encryption_state: "off".to_string(),
                 encryption_error: None,
@@ -616,6 +622,8 @@ mod tests {
         assert_eq!(n(&st["db_size_bytes"]), 4096.0);
         assert!(matches!(st["remote_backend"], JsonValue::Null));
         assert_eq!(s(&st["encryption_at_rest"]["state"]), "off");
+        assert_eq!(n(&st["volume_total_bytes"]), 50_000_000_000.0);
+        assert_eq!(n(&st["volume_available_bytes"]), 0.0);
 
         // WAL — current/last_archived numeric, bytes unavailable.
         let wal = &json["wal"];
@@ -646,6 +654,19 @@ mod tests {
         assert!(repl["replicas"].as_array().unwrap().is_empty());
         assert_eq!(s(&repl["apply_health"]), "not_applicable");
         assert_eq!(repl["degraded"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn cluster_status_distinguishes_unknown_volume_from_zero_space() {
+        let mut storage = base_inputs().storage;
+        storage.volume_bytes = None;
+        let status = storage_json(&storage);
+        for key in ["volume_total_bytes", "volume_available_bytes"] {
+            assert_eq!(
+                unavail_reason(obj(&status).get(key).unwrap()),
+                "local_volume_not_measured"
+            );
+        }
     }
 
     #[test]

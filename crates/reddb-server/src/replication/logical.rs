@@ -13,6 +13,11 @@ use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
 
+// Checkpoints upgrade each peer independently. The range payload must carry
+// its own codec version even when the receiver still stores v11 pages.
+pub(crate) use reddb_wire::replication::change_record::RANGE_METRICS_KIND;
+pub(crate) const RANGE_METRICS_FORMAT: u32 = reddb_file::native_store::STORE_VERSION_V14;
+
 pub(crate) type ReplicaProgressPublisher<'a> =
     dyn FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a;
 
@@ -1063,7 +1068,13 @@ impl LogicalChangeApplier {
             .entity_bytes
             .as_ref()
             .map(|bytes| {
-                UnifiedStore::deserialize_entity(bytes, store.format_version())
+                let version =
+                    if record.range_id.is_some() && record.entity_kind == RANGE_METRICS_KIND {
+                        RANGE_METRICS_FORMAT
+                    } else {
+                        store.format_version()
+                    };
+                UnifiedStore::deserialize_entity(bytes, version)
                     .map_err(|err| RedDBError::Internal(err.to_string()))
             })
             .transpose()?;

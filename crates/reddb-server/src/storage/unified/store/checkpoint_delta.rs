@@ -1172,6 +1172,7 @@ impl UnifiedStore {
         if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
             return declined("more than 8192 changed rows");
         }
+        let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
         let mut upserts = Vec::new();
         let mut projected_bytes = 0_usize;
@@ -1205,6 +1206,9 @@ impl UnifiedStore {
                         .any(|(_, xid)| current.excluded_xids.contains(xid))
                 });
                 let normalize_xmax = current.excluded_xids.contains(&entity.xmax);
+                // WAL proofs compare the canonical bytes. Only the published
+                // projection may use the replica's denser encoding.
+                let compression = dense_rows.as_ref().and_then(|select| select(entity));
                 let projected = if normalize_xmax || normalize_branch {
                     defer = true;
                     let mut normalized = entity.clone();
@@ -1212,11 +1216,20 @@ impl UnifiedStore {
                         normalized.xmax = 0;
                     }
                     normalized.retain_branch_deletions(|xid| !current.excluded_xids.contains(&xid));
-                    Some(Self::serialize_entity_record(
+                    Some(serialize_paged_entity_record_with_compression(
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
+                        compression,
                     ))
+                } else if compression.is_some() {
+                    let encoded = serialize_paged_entity_record_with_compression(
+                        entity,
+                        metadata.as_ref(),
+                        self.format_version(),
+                        compression,
+                    );
+                    (encoded != raw).then_some(encoded)
                 } else {
                     None
                 };

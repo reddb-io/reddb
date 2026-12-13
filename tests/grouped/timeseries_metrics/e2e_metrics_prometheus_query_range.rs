@@ -5,7 +5,7 @@ use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use serde_json::Value as JsonValue;
 
 use crate::support::prometheus::{
-    post_remote_write, query_range, sample, series, Sample, WriteRequest,
+    label, post_remote_write, query_range, sample, series, Sample, TimeSeries, WriteRequest,
 };
 use crate::support::{exec_ok as exec, in_memory_runtime};
 
@@ -49,6 +49,123 @@ fn sensor_options(path: &Path) -> RedDBOptions {
         .with_auto_checkpoint(0)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("paged storage profile")
+}
+
+#[test]
+fn metrics_scrape_space_and_roundtrip() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    let _lock = crate::timeseries_remaining_shared::metrics_env_lock();
+    let _budget = crate::timeseries_remaining_shared::EnvGuard::set(
+        "REDDB_METRICS_MAX_SERIES_PER_METRIC",
+        "0",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("telemetry.rdb");
+    let rt = RedDBRuntime::with_options(sensor_options(&path)).unwrap();
+    exec(&rt, "CREATE METRICS telemetry");
+    rt.checkpoint().unwrap();
+    let empty = path.metadata().unwrap().len();
+    let tenant = "stgtelemetry112233445566778899aabbcc";
+    let headers = [("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", "prod")];
+    let mut expected = HashMap::new();
+    let mut writes = Vec::new();
+    for minute in 0..64 {
+        let timestamp = SENSOR_START_MS + minute * 60_000;
+        let mut request = WriteRequest::default();
+        for kind in ["read", "insert", "update", "delete"] {
+            for bucket in 1..=12 {
+                let metric = "reddb_query_duration_seconds_bucket";
+                let le = (bucket as f64 / 10.0).to_string();
+                let value = (minute * 12 + bucket) as f64;
+                let labels = vec![
+                    label("__name__", metric),
+                    label("database_id", "orders-0017"),
+                    label("environment", "stg"),
+                    label("instance", "db-orders-0017-0"),
+                    label("kind", kind),
+                    label("le", &le),
+                    label("organization_id", "org-test-probe-a2bf3436"),
+                    label("park", "red-sa-east-oci-01"),
+                ];
+                let key = (timestamp as u64 * 1_000_000, kind.to_owned(), le);
+                expected.insert(key, value.to_bits());
+                request.timeseries.push(TimeSeries {
+                    labels,
+                    samples: vec![sample(value, timestamp)],
+                });
+            }
+        }
+        let start = Instant::now();
+        let (status, body) = crate::support::prometheus::post_remote_write_with_headers(
+            rt.clone(),
+            "telemetry",
+            &request,
+            &headers,
+        );
+        writes.push(start.elapsed());
+        assert_eq!(status, 204, "{body}");
+    }
+    let count = expected.len() as u64;
+    let start = Instant::now();
+    rt.checkpoint().unwrap();
+    let checkpoint = start.elapsed();
+    let bytes = path.metadata().unwrap().len() - empty;
+    writes.sort_unstable();
+    let samples_per_sec = count as f64 / writes.iter().sum::<std::time::Duration>().as_secs_f64();
+    let p95 = writes[(writes.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "metrics_scrape samples={count} bytes/sample={:.2} samples/s={samples_per_sec:.0} \
+         p95={p95:?} checkpoint={checkpoint:?}",
+        bytes as f64 / count as f64,
+    );
+    drop(rt);
+
+    let reopened = RedDBRuntime::with_options(sensor_options(&path)).unwrap();
+    let store = reopened.db().store();
+    let collection = store.get_collection("telemetry").unwrap();
+    collection
+        .try_for_each_entity(usize::MAX, |entity| {
+            let reddb::storage::EntityData::TimeSeries(point) = &entity.data else {
+                panic!("expected a scalar sample");
+            };
+            assert_eq!(point.metric, "reddb_query_duration_seconds_bucket");
+            assert_eq!(point.tags["__tenant_id"], tenant);
+            assert_eq!(point.tags["__namespace"], "prod");
+            assert_eq!(point.tags["__reddb_kind"], "counter");
+            assert_eq!(point.tags["database_id"], "orders-0017");
+            assert_eq!(point.tags["instance"], "db-orders-0017-0");
+            assert_eq!(point.tags["organization_id"], "org-test-probe-a2bf3436");
+            assert_eq!(point.tags["environment"], "stg");
+            assert_eq!(point.tags["park"], "red-sa-east-oci-01");
+            let key = (
+                point.timestamp_ns,
+                point.tags["kind"].clone(),
+                point.tags["le"].clone(),
+            );
+            assert_eq!(expected.remove(&key), Some(point.value.to_bits()));
+            true
+        })
+        .unwrap();
+    assert!(expected.is_empty());
+    // Include page allocation slack. The ungrouped fixture uses 448 bytes/sample.
+    assert!(
+        bytes > 0 && bytes <= count * 192,
+        "{bytes} bytes for {count} samples"
+    );
+    // Only a calibrated runner can enforce an absolute wall-clock floor.
+    if let Some(minimum) = std::env::var_os("REDDB_METRICS_SCRAPE_MIN_SPS") {
+        let minimum: u64 = minimum
+            .to_str()
+            .unwrap()
+            .parse()
+            .expect("integer samples/s");
+        assert!(
+            minimum > 0 && samples_per_sec >= minimum as f64,
+            "wrote {samples_per_sec:.0} samples/s, minimum {minimum}"
+        );
+    }
 }
 
 fn write_sensors(rt: &RedDBRuntime, room: &str, samples: Vec<Sample>) {
@@ -375,6 +492,8 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
 
 #[test]
 fn prometheus_retention_retires_affected_sealed_batches() {
+    use reddb::storage::engine::PageType;
+
     const WRITER_PATH: &str = "REDDB_SEALED_RETENTION_TEST_WRITER_PATH";
     const CLOCK: &str = "REDDB_SEALED_RETENTION_TEST_CLOCK";
     const QUERY: &str = r#"temperature_c{room="lab"}"#;
@@ -403,8 +522,14 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         assert_eq!(batches.len(), 2);
         let mixed_pages: Vec<u32> = serde_json::from_value(batches[0]["pages"].clone()).expect("pages");
         let store = rt.db().store();
-        let pager = store.pager().expect("pager");
-        pager.validate_owned_pages(&mixed_pages).expect("owned");
+        let pager = store.pager().expect("metrics pager");
+        pager
+            .validate_owned_pages(&mixed_pages)
+            .expect("mixed batch owns its pages");
+        for &id in &mixed_pages {
+            let page = pager.read_page(id).expect("sealed page");
+            assert_eq!(page.page_type().unwrap(), PageType::ColumnBlock);
+        }
 
         let (st, resp) = query_range(&rt, QUERY, &expired_s, &expired_s, "1s");
         assert_eq!(st, 200, "{resp}");
@@ -417,10 +542,26 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         assert!(mixed_pages.iter().all(|p| pending.contains(p)));
         rt.apply_retention_policy().expect("repeat retention");
         assert_eq!(archive_locations(&rt), batches[1..]);
-        rt.checkpoint().expect("cp1");
-        rt.checkpoint().expect("cp2");
-        for page in mixed_pages {
-            assert!(pager.validate_owned_pages(&[page]).is_err(), "page {page} still allocated");
+        rt.checkpoint().expect("checkpoint retention outcome");
+        rt.checkpoint().expect("release published retirements");
+        let (pending, published) = pager.deferred_reclamation_pages().unwrap();
+        for id in mixed_pages {
+            assert!(
+                !pending.contains(&id) && !published.contains(&id),
+                "sealed page {id} is still awaiting retirement"
+            );
+            if pager.validate_owned_pages(&[id]).is_ok() {
+                // The checkpoint can immediately reuse a released page for a tree.
+                let page = pager.read_page(id).expect("reused page");
+                let kind = page.page_type().unwrap();
+                assert!(
+                    matches!(
+                        kind,
+                        PageType::BTreeLeaf | PageType::NativeMeta | PageType::FreelistTrunk
+                    ),
+                    "sealed page {id} must be free or reused, got {kind:?}"
+                );
+            }
         }
         return;
     }

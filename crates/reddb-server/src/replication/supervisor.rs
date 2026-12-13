@@ -1190,14 +1190,14 @@ impl SupervisorNode {
 
         // Replicate control-plane log entries durably (idempotent).
         let mut cp_entries = Vec::with_capacity(req.control_plane_entries.len());
-        for raw in &req.control_plane_entries {
+        for raw in req.control_plane_entries {
             if let Ok(kind_u8) = u8::try_from(raw.kind) {
                 if let Ok(kind) = DurableControlPlaneKind::from_u8(kind_u8) {
                     cp_entries.push(DurableControlPlaneEntry {
                         index: raw.index,
                         term: raw.term,
                         kind,
-                        payload: raw.payload.clone(),
+                        payload: raw.payload,
                     });
                 }
             }
@@ -1216,7 +1216,9 @@ impl SupervisorNode {
 
         // Materialize newly committed cluster catalog updates immediately.
         let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
-            coord.sync_from_control_log(self.control_log());
+            // Replication just refreshed the cached commit index. No second
+            // disk read or JSON decode when the catalog is already current.
+            coord.sync_from_supervisor_log();
             coord.local_range_watermarks_proto()
         } else {
             Vec::new()
@@ -1371,6 +1373,24 @@ impl SupervisorNode {
             );
         };
 
+        let coordinator = self.cluster_coordinator();
+        let _placement = match (kind, coordinator.as_ref()) {
+            (DurableControlPlaneKind::OwnershipTransition, Some(coord)) => {
+                match coord.guard_placement_proposal(&req.payload).await {
+                    Ok(guard) if guard.is_none() || self.is_control_leader() => guard,
+                    outcome => {
+                        return SupervisorControlPlaneReply {
+                            term: self.current_term(),
+                            error: outcome.err().unwrap_or_else(|| "not leader".into()),
+                            leader_id: self.leader_id().unwrap_or_default(),
+                            leader_addr: self.leader_addr().unwrap_or_default(),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            _ => None,
+        };
         let term = self.current_term();
         let entry = match self.control_log().append(term, kind, req.payload) {
             Ok(e) => e,
@@ -1849,12 +1869,12 @@ impl SupervisorNode {
         let cp_state = self.control_log().load_state().unwrap_or_default();
         let cp_entries: Vec<SupervisorControlPlaneEntry> = cp_state
             .entries
-            .iter()
+            .into_iter()
             .map(|e| SupervisorControlPlaneEntry {
                 index: e.index,
                 term: e.term,
                 kind: e.kind.as_u8() as u32,
-                payload: e.payload.clone(),
+                payload: e.payload,
             })
             .collect();
 

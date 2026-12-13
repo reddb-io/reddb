@@ -105,6 +105,37 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 #[test]
+fn medium_compressed_rows_share_leaves_and_survive_splits() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut payload = noise(5700);
+    payload.resize(8192, 0);
+    let entries: Vec<_> = (0..100_u64)
+        .map(|key| ((2 * key).to_be_bytes().to_vec(), payload.clone()))
+        .collect();
+    tree.bulk_insert_sorted(&entries).expect("seed rows");
+    let allocated = pages.pages.lock().unwrap().len();
+    assert!(allocated <= 51, "{allocated} pages for 100 rows");
+
+    let tree = BTree::with_root(Arc::clone(&pages), tree.root_page_id());
+    let mut middle = 99_u64.to_be_bytes().to_vec();
+    middle.resize(MAX_KEY_SIZE, 0);
+    let wide = noise(value_layout::OVERFLOW_THRESHOLD);
+    tree.insert(&middle, &wide).expect("split a full leaf");
+    assert_eq!(tree.get(&middle).unwrap().unwrap(), wide);
+    assert!(tree.delete(&middle).unwrap());
+    let spilled = noise(value_layout::OVERFLOW_THRESHOLD + 1);
+    tree.upsert(&entries[0].0, &spilled).unwrap();
+    assert_eq!(tree.get(&entries[0].0).unwrap().unwrap(), spilled);
+    tree.upsert(&entries[0].0, &payload).unwrap();
+    let tree = BTree::with_root(Arc::clone(&pages), tree.root_page_id());
+    for (key, expected) in entries {
+        assert_eq!(tree.get(&key).unwrap().unwrap(), expected);
+    }
+    assert_eq!(ordered_keys(&tree), (0..200).step_by(2).collect::<Vec<_>>());
+}
+
+#[test]
 fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
     for payload in [noise(32 * 1024), vec![b'x'; 32 * 1024]] {
         let pages = Arc::new(PublishingPages::default());

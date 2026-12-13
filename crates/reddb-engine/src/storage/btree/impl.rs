@@ -1148,19 +1148,17 @@ impl<P: PageStore> BTree<P> {
         new_key: &[u8],
         new_value: &[u8],
     ) -> BTreeResult<(Page, Vec<u8>)> {
-        // Fast rightmost-append split: when strictly appending past the last
-        // key of the rightmost leaf and the leaf is already >= 75% full of live
-        // bytes (not fragmented by prior deletes), keep the existing leaf fully
-        // packed (~98% fill) and place only the new entry in `new_page`. This
-        // eliminates permanent 50% B-tree leaf waste on sequential inserts and
-        // `bulk_insert_sorted` rebuilds while preserving balanced 50/50 splits
-        // for mid-tree inserts and defragmentation for sparse leaves.
+        // Keep a rightmost leaf packed at 75% live occupancy, or when the
+        // incoming cell wouldn't fit even after defragmenting it. Otherwise
+        // a balanced split of three wide rows can leave one row per leaf.
         let cell_count = page.cell_count() as usize;
         let old_next = read_next_leaf(page);
         let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
         if old_next == 0 && cell_count >= 1 {
             let (last_key, _) = read_leaf_cell_borrowed(page, cell_count - 1)?;
-            if new_key > last_key && reference_dictionary::full_enough(page, (capacity * 3) / 4)? {
+            let cell_bytes = 6 + new_key.len() + new_value.len();
+            let minimum = (capacity * 3 / 4).min(capacity + 1 - cell_bytes);
+            if new_key > last_key && reference_dictionary::full_enough(page, minimum)? {
                 let mut new_page = self.pager.allocate_page(PageType::BTreeLeaf)?;
                 init_leaf_links(&mut new_page, page.page_id(), 0);
                 set_next_leaf(page, new_page.page_id());
