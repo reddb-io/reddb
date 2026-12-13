@@ -114,7 +114,8 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
     assert_eq!(selected(&rt), before);
     for (where_sql, expected) in [
         (&predicate, [2, 8, 1]),
-        (&format!("({predicate}) OR seq = 1"), [3, 0, 12]),
+        // The full scan reuses each hour's decoded block across its four rows.
+        (&format!("({predicate}) OR seq = 1"), [3, 0, 3]),
     ] {
         let rec = &exec(
             &rt,
