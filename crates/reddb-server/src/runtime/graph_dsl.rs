@@ -1,10 +1,6 @@
 use super::execution_context::{capture_current_snapshot, current_auth_identity};
 use super::*;
 
-pub(super) fn materialize_graph(runtime: &RedDBRuntime) -> RedDBResult<GraphStore> {
-    materialize_graph_with_projection(runtime, None)
-}
-
 pub(super) fn materialize_graph_with_projection(
     runtime: &RedDBRuntime,
     projection: Option<&RuntimeGraphProjection>,

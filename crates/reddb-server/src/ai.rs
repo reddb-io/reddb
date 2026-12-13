@@ -648,13 +648,6 @@ pub(crate) fn build_embedding_payload(model: &str, inputs: &[String]) -> String 
     build_openai_embedding_payload(model, inputs, None)
 }
 
-/// Parse an OpenAI-compatible embedding response, returning only the vectors.
-pub(crate) fn parse_embedding_vectors(body: &str) -> Result<Vec<Vec<f32>>, String> {
-    parse_openai_embedding_response(body)
-        .map(|r| r.embeddings)
-        .map_err(|e| e.to_string())
-}
-
 pub(crate) fn parse_embedding_response(body: &str) -> Result<OpenAiEmbeddingResponse, String> {
     parse_openai_embedding_response(body).map_err(|e| e.to_string())
 }
@@ -686,10 +679,6 @@ fn build_openai_embedding_payload(
 }
 
 fn openai_error_message(body: &str) -> Option<String> {
-    provider_error_message(body)
-}
-
-fn anthropic_error_message(body: &str) -> Option<String> {
     provider_error_message(body)
 }
 

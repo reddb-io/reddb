@@ -1117,14 +1117,6 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
     }
 }
 
-/// Crate-local shim that exposes `dispatch_builtin_function` to the
-/// scalar evaluator without making the dispatcher itself part of the
-/// runtime API. Once the evaluator owns the dispatch table this shim
-/// disappears.
-pub(super) fn scalar_dispatch_builtin(name: &str, args: &[Value]) -> Option<Value> {
-    dispatch_builtin_function(name, args)
-}
-
 fn dispatch_vcs_lca_function(db: &RedDB, args: &[Value]) -> Option<Value> {
     if args.len() != 2 {
         return Some(Value::Null);

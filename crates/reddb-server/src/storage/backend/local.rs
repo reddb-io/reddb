@@ -95,6 +95,7 @@ fn lock_path_for(dest: &Path) -> PathBuf {
     reddb_file::layout::local_cas_lock_path(dest)
 }
 
+#[cfg(test)]
 pub(crate) fn local_cas_lock_path_for(dest: &Path) -> PathBuf {
     lock_path_for(dest)
 }

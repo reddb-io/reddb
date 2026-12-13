@@ -266,11 +266,11 @@ impl UnifiedStore {
                     < options.max_wal_bytes
             {
                 let now = std::time::Instant::now();
-                let Some(remaining) = deadline.checked_duration_since(now) else {
+                if now >= deadline {
                     break;
-                };
+                }
                 #[cfg(windows)]
-                if remaining <= std::time::Duration::from_millis(2) {
+                if deadline - now <= std::time::Duration::from_millis(2) {
                     drop(state);
                     std::thread::yield_now();
                     state = queue.state.lock();

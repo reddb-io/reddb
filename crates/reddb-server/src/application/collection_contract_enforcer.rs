@@ -312,6 +312,7 @@ mod write_adapter {
             .map_err(Into::into)
         }
 
+        #[cfg(test)]
         pub(crate) fn enforce_batch_uniqueness(
             &self,
             rows: &[Vec<(String, Value)>],

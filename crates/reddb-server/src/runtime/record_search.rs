@@ -28,16 +28,7 @@ pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str
     }
 }
 
-#[inline(never)]
-pub(super) fn scan_runtime_table_source_records(
-    db: &RedDB,
-    table: &str,
-) -> RedDBResult<Vec<UnifiedRecord>> {
-    scan_runtime_table_source_records_limited(db, table, None)
-}
-
-/// Like `scan_runtime_table_source_records` but stops after `limit`
-/// visible rows when one is supplied. Pushes LIMIT down so that
+/// Stop after `limit` visible rows when supplied. Push LIMIT down so that
 /// `SELECT * FROM t LIMIT N` does not materialise the full table
 /// before truncating — the hot case for dashboards and `\d`-style
 /// exploration queries.

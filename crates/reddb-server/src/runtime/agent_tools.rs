@@ -312,6 +312,7 @@ pub fn definitions(surface: ToolSurface) -> Vec<RedToolDefinition> {
     tools
 }
 
+#[cfg(test)]
 pub fn definition(surface: ToolSurface, name: &str) -> Option<RedToolDefinition> {
     definitions(surface)
         .into_iter()

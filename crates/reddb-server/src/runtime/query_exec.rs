@@ -673,15 +673,6 @@ fn session_context_scalar_value(expr: &Expr) -> Option<Value> {
     }
 }
 
-pub(super) fn evaluate_runtime_document_filter(
-    record: &UnifiedRecord,
-    filter: &reddb_rql::ast::Filter,
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) -> bool {
-    evaluate_runtime_filter(record, filter, table_name, table_alias)
-}
-
 pub(super) fn runtime_record_rank_score(record: &UnifiedRecord) -> f64 {
     [
         "_score",

@@ -394,10 +394,6 @@ impl super::UnifiedStore {
         self.archive_commit()?.attach_archive_tap(tap)
     }
 
-    pub(crate) fn wal_archive_tap(&self) -> Option<std::sync::Arc<WalArchiveTap>> {
-        self.commit.as_ref().and_then(|commit| commit.archive_tap())
-    }
-
     pub(crate) fn capture_wal_archive_frames(&self) -> io::Result<()> {
         self.archive_commit()?.capture_archive_frames()
     }

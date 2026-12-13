@@ -638,24 +638,6 @@ pub(crate) fn content_type_for(path: &str) -> &'static str {
     }
 }
 
-fn content_type_response(path: &str, body: Vec<u8>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, content_type_for(path))],
-        body,
-    )
-        .into_response()
-}
-
-fn html_response(body: Vec<u8>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        body,
-    )
-        .into_response()
-}
-
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }

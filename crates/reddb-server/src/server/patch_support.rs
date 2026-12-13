@@ -93,16 +93,6 @@ pub(crate) fn parse_patch_payload(
     })
 }
 
-/// Legacy shim kept so the existing document patch handler can keep its
-/// signature while the rest of the helper is migrated. Returns the same
-/// operations the original helper returned, but using the structured
-/// validation error type underneath.
-pub(crate) fn parse_patch_operations(
-    payload: &JsonValue,
-) -> Result<Vec<PatchOperation>, HttpResponse> {
-    parse_patch_operations_inner(payload).map_err(|err| patch_error_response(400, &err))
-}
-
 fn parse_patch_operations_inner(
     payload: &JsonValue,
 ) -> Result<Vec<PatchOperation>, PatchValidationError> {
