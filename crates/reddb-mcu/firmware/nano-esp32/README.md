@@ -9,6 +9,7 @@ The [Web Serial installer](https://docs.reddb.io/guide/nano-esp32/) offers
 verified stable firmware in supported desktop browsers. Stable builds attach
 `reddb-nano-esp32-<version>.tar.gz` separately when the MCU tests and build pass.
 For a manual install, verify the archive against its companion `.sha256` file.
+For v1.57.1, use the matching entry in the release's `SHA256SUMS` instead.
 It contains the merged image and ELF under `build/`, the partition table
 and this guide. The firmware prints `REDB_MCU_VERSION <version>` on boot.
 

@@ -1,4 +1,5 @@
 """Exercise the workflow cost boundary and the real release plan/conditions."""
+from contextlib import chdir
 import hashlib
 import io
 import json
@@ -9,8 +10,10 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
+import stage_nano
 from stage_nano import stage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -210,6 +213,28 @@ npm() {
             self.assertFalse(list(root.glob('*.bin')))
             self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
             self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
+
+            # The first published firmware (1.57.1) used the shared SHA256SUMS.
+            dest = root / 'dist/docs/guide/nano-esp32'
+            dest.mkdir(parents=True)
+            (dest / 'index.html').touch()
+            release = {'tag_name': 'v1.2.3', 'draft': False, 'prerelease': False,
+                       'assets': [{'name': archive.name}, {'name': 'SHA256SUMS'}]}
+
+            def download(command, **kwargs):
+                self.assertEqual(command[-4:], ['-p', archive.name, '-p', 'SHA256SUMS'])
+                tmp = Path(command[command.index('-D') + 1])
+                (tmp / archive.name).write_bytes(archive.read_bytes())
+                (tmp / 'SHA256SUMS').write_text('0' * 64 + '  other.tar.gz\n' + checksum.read_text())
+
+            with chdir(root), patch.dict(os.environ, GITHUB_REPOSITORY='test/repo'), \
+                    patch('subprocess.check_output', return_value=json.dumps([release])), \
+                    patch('subprocess.run', side_effect=download):
+                stage_nano.main()
+                self.assertEqual(json.loads((dest / 'firmware.json').read_text())[0]['version'], '1.2.3')
+                checksum.write_text(f'{hashlib.sha256(image).hexdigest()}  {archive.name}\n')
+                stage_nano.main()
+                self.assertEqual(json.loads((dest / 'firmware.json').read_text()), [])
 
     def test_nano_checks_are_advisory_only_for_release_builds(self):
         firmware = yaml.safe_load((ROOT / '.github/workflows/nano-release.yml').read_text())

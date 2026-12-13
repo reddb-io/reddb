@@ -10,9 +10,12 @@ import tempfile
 
 
 def stage(archive, version, destination):
-    checksum = archive.with_name(archive.name + '.sha256').read_text().strip()
+    manifest = archive.with_name(archive.name + '.sha256')
+    if not manifest.exists():
+        manifest = archive.with_name('SHA256SUMS')
+    matches = [line for line in manifest.read_text().splitlines() if line.endswith('  ' + archive.name)]
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if checksum != f'{digest}  {archive.name}':
+    if matches != [f'{digest}  {archive.name}']:
         raise ValueError('archive checksum mismatch')
     with tarfile.open(archive, 'r:gz') as package:
         entry = package.getmember('build/reddb-mcu-nano-esp32.bin')
@@ -44,12 +47,13 @@ def main():
             continue
         name = f'reddb-nano-esp32-{tag[1:]}.tar.gz'
         assets = {asset['name'] for asset in release['assets']}
-        if not {name, name + '.sha256'} <= assets:
+        manifest = name + '.sha256' if name + '.sha256' in assets else 'SHA256SUMS'
+        if not {name, manifest} <= assets:
             continue
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 subprocess.run(['gh', 'release', 'download', tag, '-R', repo, '-D', tmp,
-                                '-p', name, '-p', name + '.sha256'], check=True, timeout=30)
+                                '-p', name, '-p', manifest], check=True, timeout=30)
                 images.append(stage(Path(tmp) / name, tag[1:], destination))
         except (OSError, EOFError, subprocess.SubprocessError, ValueError, KeyError, tarfile.TarError) as error:
             print(f'::warning::Skipping Nano firmware {tag} ({error})')

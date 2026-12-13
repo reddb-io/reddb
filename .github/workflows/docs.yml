@@ -50,8 +50,7 @@ jobs:
           DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
 
       - name: Stage verified Nano images for same-origin Web Serial downloads
-        if: github.ref == 'refs/heads/main'
-        continue-on-error: true
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}

@@ -376,7 +376,8 @@ Both aggregate SHA-256 manifests cover these two archives, binaries and SBOMs.
 The optional `publish-nano` job attests and attaches `reddb-nano-esp32-X.Y.Z.tar.gz`
 and its own `.sha256` file to the same GitHub release. Publishing RedDB can
 finish before the firmware build. During deployment, Pages checks the archive
-digest, target, image size and version before serving up to three stable builds
+digest (using the dedicated checksum when present or the exact archive entry
+in `SHA256SUMS` for older releases), target, image size and version before serving up to three stable builds
 on the [Nano installer](https://docs.reddb.io/guide/nano-esp32/). If firmware
 arrives after deployment, rerun `docs.yml` on main with `release_tag` set to
 the latest stable tag to refresh the catalog. Missing firmware leaves other
