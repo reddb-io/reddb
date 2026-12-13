@@ -248,7 +248,7 @@ run_shell_checks() {
 
 run_rust_tests() {
     echo "==> Running Rust external-environment tests for ${PROFILE}"
-    cargo test --test integration_external_env -- --ignored --nocapture
+    cargo test --locked --test grouped_general_multimodel integration_external_env:: -- --ignored --nocapture
 }
 
 main() {
