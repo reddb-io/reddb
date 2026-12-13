@@ -61,10 +61,18 @@ SELECT JSON_EXTRACT_TEXT(body, '$.settings.notifications.email') AS json_name FR
 ----
 on
 
-# --- ADR 0066: a nested SET may not introduce a reserved envelope name ----
+# The envelope reserves rkind. The document owns kind.
+
+statement ok
+UPDATE events SET kind = 'audit' WHERE name = 'login'
 
 statement error reserved
-UPDATE events SET kind = 'nope' WHERE name = 'login'
+UPDATE events SET rkind = 'nope' WHERE name = 'login'
+
+query T nosort
+SELECT JSON_EXTRACT_TEXT(body, '$.kind') AS json_name FROM events WHERE name = 'login'
+----
+audit
 
 # --- Setting a path through a scalar fails with a clear error --------------
 
