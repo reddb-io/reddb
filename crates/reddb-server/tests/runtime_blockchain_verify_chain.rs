@@ -13,7 +13,7 @@ use reddb_server::runtime::blockchain_kind::{
     is_integrity_broken_persisted, persist_integrity_flag, VerifyChainOutcome,
 };
 use reddb_server::storage::blockchain::{compute_block_hash, GENESIS_PREV_HASH};
-use reddb_server::storage::{EntityData, RowData, UnifiedEntity};
+use reddb_server::storage::EntityData;
 use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -44,31 +44,30 @@ fn insert_block(rt: &RedDBRuntime, name: &str, actor: &str) {
 fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_actor: &str) {
     let store = rt.db().store();
     let manager = store.get_collection(collection).expect("collection");
-    let target = manager
+    let mut tampered = manager
         .query_all(|_| true)
         .into_iter()
         .find(|e| {
-            let EntityData::Row(r) = &e.data else {
-                return false;
-            };
-            let Some(named) = &r.named else { return false };
-            matches!(named.get("block_height"), Some(Value::UnsignedInteger(h)) if *h == height)
+            matches!(
+                e.data.as_row().and_then(|row| row.get_field("block_height")),
+                Some(Value::UnsignedInteger(h)) if *h == height
+            )
         })
         .expect("target block exists");
-    let mut new_named = match &target.data {
-        EntityData::Row(r) => r.named.clone().unwrap_or_default(),
-        _ => panic!("not a row"),
+    let EntityData::Row(row) = &mut tampered.data else {
+        unreachable!()
     };
-    new_named.insert("actor".to_string(), Value::text(new_actor));
-    let tampered = UnifiedEntity::new(
-        target.id,
-        target.kind.clone(),
-        EntityData::Row(RowData {
-            columns: Vec::new(),
-            named: Some(new_named),
-            schema: None,
-        }),
-    );
+    let actor = if let Some(named) = &mut row.named {
+        named.get_mut("actor").expect("named actor")
+    } else {
+        let schema = row.schema.as_ref().expect("shared schema");
+        let index = schema
+            .iter()
+            .position(|name| name == "actor")
+            .expect("actor column");
+        &mut row.columns[index]
+    };
+    *actor = Value::text(new_actor);
     manager.update(tampered).expect("update");
 }
 
