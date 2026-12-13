@@ -108,10 +108,26 @@ class DumpRestore(unittest.TestCase):
         self.assertEqual([r["fields"] for r in restored if r.get("collection") == "renamed"],
                          [{"id": 1}])
 
-    def test_restore_accepts_legacy_config_identity_and_republishes_canonical(self):
+    def test_restore_rejects_retired_config_collection(self):
+        retired = self.root / "retired-config.jsonl"
+        retired.write_text(json.dumps({
+            "collection": "red_config",
+            "fields": {"key": "red.config.legacy.enabled", "value": True},
+        }) + "\n", encoding="utf-8")
+        target = self.root / "retired-config.rdb"
+        result = self.cli("restore", "--path", target, "-i", retired, success=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("red_config", result.stderr)
+        self.assertIn("reserved (retired)", result.stderr)
+        _, restored = self.dump(target, "retired-config-restored.jsonl")
+        self.assertFalse(any(r.get("collection") == "red_config" or
+                             r.get("fields", {}).get("key") in {"legacy.enabled", "red.config.legacy.enabled"}
+                             for r in restored))
+
+    def test_restore_normalizes_legacy_keys_in_canonical_config_collection(self):
         legacy = self.root / "legacy-config.jsonl"
         legacy.write_text("\n".join(json.dumps(record) for record in [{
-            "collection": "red_config",
+            "collection": "red.config",
             "fields": {"key": "red.config.legacy.enabled", "value": True},
         }, {
             "collection": "red.config",
