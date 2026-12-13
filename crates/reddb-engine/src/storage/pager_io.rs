@@ -104,6 +104,33 @@ pub fn write_page<F: VfsFile>(file: &mut F, page_id: u32, page: &Page) -> Result
     Ok(())
 }
 
+/// Only homes covered by an unpublished reservation or a durable before-image.
+/// Leave gaps, DWB frames and all publication barriers to the caller.
+pub(super) fn write_unpublished_pages<F: VfsFile>(
+    file: &mut F,
+    pages: &[(u32, &Page)],
+) -> Result<(), PagerIoError> {
+    const MAX_RUN: usize = 1024 * 1024 / PAGE_SIZE;
+    let mut buf = Vec::new();
+    for run in pages.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+        for chunk in run.chunks(MAX_RUN) {
+            let (first, page) = chunk[0];
+            if chunk.len() == 1 {
+                write_page(file, first, page)?;
+                continue;
+            }
+            buf.clear();
+            buf.reserve_exact(chunk.len() * PAGE_SIZE);
+            for (_, page) in chunk {
+                buf.extend_from_slice(page.as_bytes());
+            }
+            file.seek(SeekFrom::Start(u64::from(first) * PAGE_SIZE as u64))?;
+            file.write_all(&buf)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn read_superblock_zone<F: VfsFile>(
     file: &mut F,
 ) -> Result<[u8; PAGED_SUPERBLOCK_ZONE_SIZE], PagerIoError> {
