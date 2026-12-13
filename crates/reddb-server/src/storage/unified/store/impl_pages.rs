@@ -4350,8 +4350,16 @@ mod checkpoint_work_tests {
                 } else {
                     manager.update(row(id, 9)).unwrap();
                 }
-                let entity = manager.get(EntityId::new(id)).unwrap();
-                actions.push(StoreWalAction::upsert_entity("rows", &entity, None, store.format_version()));
+                let entity = manager.get(EntityId::new(id)).expect("changed entity");
+                // Sparse publication verifies the exact paged image against the WAL.
+                actions.push(StoreWalAction::UpsertEntityRecord {
+                    collection: "rows".to_owned(),
+                    record: UnifiedStore::serialize_entity_record(
+                        &entity,
+                        None,
+                        store.format_version(),
+                    ),
+                });
             }
             let refs = store.commit.as_ref().unwrap().append_checkpoint_actions(&actions).unwrap();
             store.remember_checkpoint_rows(actions, refs);
