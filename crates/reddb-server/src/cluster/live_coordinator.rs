@@ -847,7 +847,7 @@ async fn wait_for_mirror_acks(
 
     let mut acks = 0;
     let mut fence = None;
-    std::future::poll_fn(|cx| {
+    let replies = std::future::poll_fn(|cx| {
         waiters.retain_mut(|rx| {
             if acks >= needed {
                 return false;
@@ -866,8 +866,17 @@ async fn wait_for_mirror_acks(
         } else {
             Poll::Pending
         }
-    })
-    .await
+    });
+    // A slow mirror can still apply this LSN after the writer stops waiting.
+    // An outstanding reply makes the result uncertain, even if another
+    // mirror fenced. Never roll back a possibly replicated insert here.
+    match tokio::time::timeout(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), replies).await {
+        Ok(result) => result,
+        Err(_) => {
+            on_failure("mirror acknowledgement timeout".into());
+            (acks, None)
+        }
+    }
 }
 
 /// One ordered batch queued for hot-mirror shipping (used by BOTH synchronous
@@ -7312,7 +7321,10 @@ impl LiveClusterCoordinator {
         mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
     ) {
         handle.spawn(async move {
-            let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+            // Keep the ordered RPC alive across a slow peer checkpoint. Cancelling
+            // at the writer deadline could leave a hole before the next LSN.
+            // Bound the wait for a hung peer independently of quorum admission.
+            let timeout = Duration::from_secs(30);
             let flush =
                 |term: u64,
                  epoch: u64,
@@ -9798,6 +9810,31 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mirror_quorum_timeout_does_not_cancel_delivery_or_report_a_definite_fence() {
+        use tokio::sync::oneshot::channel;
+
+        let (slow, first) = channel();
+        let (fenced, second) = channel();
+        fenced
+            .send(MirrorShipOutcome::Fenced("epoch".into()))
+            .unwrap();
+        let (release, pause) = channel();
+        let delivery = tokio::spawn(async move {
+            pause.await.unwrap();
+            slow.send(MirrorShipOutcome::Accepted).is_err()
+        });
+        let mut failures = Vec::new();
+        let wait = wait_for_mirror_acks(vec![first, second], 1, |e| failures.push(e));
+        let result = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the writer must stop waiting before the delayed mirror replies");
+        assert_eq!(result, (0, None));
+        assert_eq!(failures, ["mirror acknowledgement timeout"]);
+        release.send(()).unwrap();
+        assert!(delivery.await.unwrap());
+    }
 
     #[tokio::test]
     async fn mirror_quorum_accepts_any_peer_and_preserves_failures_and_fences() {
