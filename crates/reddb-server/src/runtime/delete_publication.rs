@@ -22,7 +22,7 @@ pub(super) fn pending_lock_keys(runtime: &RedDBRuntime, collection: &str) -> Vec
                 DeleteLocks::PerRow(locks) => {
                     locks.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>()
                 }
-                DeleteLocks::TableExclusive(_) => Vec::new(),
+                DeleteLocks::TableExclusive { .. } => Vec::new(),
             })
             .collect()
     })
@@ -34,7 +34,9 @@ pub(super) type DeleteRowLocks = Vec<(String, Rc<super::OwnedRmwRowLockGuard>)>;
 
 pub(super) enum DeleteLocks {
     PerRow(DeleteRowLocks),
-    TableExclusive(super::OwnedRmwTableWriteGuard),
+    TableExclusive {
+        _guard: super::OwnedRmwTableWriteGuard,
+    },
 }
 
 pub(super) fn is_captured() -> bool {

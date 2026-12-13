@@ -80,13 +80,6 @@ impl From<io::Error> for TxError {
     }
 }
 
-/// A buffered page write
-#[derive(Clone)]
-struct BufferedWrite {
-    page_id: u32,
-    data: [u8; PAGE_SIZE],
-}
-
 /// A single transaction
 ///
 /// Transactions buffer writes and commit them atomically to the WAL.
@@ -96,7 +89,7 @@ pub struct Transaction {
     /// Transaction state
     state: TxState,
     /// Buffered page writes (page_id -> page data)
-    write_set: HashMap<u32, BufferedWrite>,
+    write_set: HashMap<u32, [u8; PAGE_SIZE]>,
     /// Pages read in this transaction (for conflict detection)
     read_set: Vec<u32>,
     /// Reference to the transaction manager
@@ -130,7 +123,7 @@ impl Transaction {
 
         // Check write set first
         if let Some(buffered) = self.write_set.get(&page_id) {
-            return Ok(Page::from_bytes(buffered.data));
+            return Ok(Page::from_bytes(*buffered));
         }
 
         // Track the read
@@ -155,8 +148,7 @@ impl Transaction {
         let mut data = [0u8; PAGE_SIZE];
         data.copy_from_slice(page.as_bytes());
 
-        self.write_set
-            .insert(page_id, BufferedWrite { page_id, data });
+        self.write_set.insert(page_id, data);
 
         Ok(())
     }
@@ -205,7 +197,7 @@ impl Transaction {
             let record = WalRecord::PageWrite {
                 tx_id: self.id,
                 page_id: *page_id,
-                data: buffered.data.to_vec(),
+                data: buffered.to_vec(),
             };
             // Encode straight into the per-call blob scratch — no fresh Vec
             // per record. `blob` is owned by this commit frame and never
@@ -233,7 +225,7 @@ impl Transaction {
 
         // Apply writes to pager cache (for immediate visibility)
         for (page_id, buffered) in &self.write_set {
-            let page = Page::from_bytes(buffered.data);
+            let page = Page::from_bytes(*buffered);
             self.manager
                 .pager
                 .write_page(*page_id, page)

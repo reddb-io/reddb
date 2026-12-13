@@ -53,7 +53,9 @@ impl RedDBRuntime {
             let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             let reservations = self.reserve_table_bulk_write(collection)?;
             (
-                super::delete_publication::DeleteLocks::TableExclusive(table_guard),
+                super::delete_publication::DeleteLocks::TableExclusive {
+                    _guard: table_guard,
+                },
                 reservations,
             )
         } else {

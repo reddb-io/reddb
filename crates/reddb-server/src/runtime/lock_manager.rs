@@ -179,10 +179,8 @@ impl LockWaiter {
 }
 
 /// A single lock on a resource
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Lock {
-    /// Resource being locked
-    resource: Vec<u8>,
     /// Current lock holders (txn_id -> mode)
     holders: HashMap<TxnId, LockMode>,
     /// Waiting requests
@@ -190,14 +188,6 @@ struct Lock {
 }
 
 impl Lock {
-    fn new(resource: Vec<u8>) -> Self {
-        Self {
-            resource,
-            holders: HashMap::new(),
-            waiters: VecDeque::new(),
-        }
-    }
-
     /// Check if a mode can be granted given current holders
     fn can_grant(&self, txn_id: TxnId, mode: LockMode) -> bool {
         // If we already hold it, check upgrade
@@ -439,9 +429,7 @@ impl LockManager {
         // Try to acquire immediately
         {
             let mut locks = write_unpoisoned(&self.locks);
-            let lock = locks
-                .entry(resource_key.clone())
-                .or_insert_with(|| Lock::new(resource_key.clone()));
+            let lock = locks.entry(resource_key.clone()).or_default();
 
             if lock.can_grant(txn_id, mode) {
                 let previous_mode = lock.holders.get(&txn_id).copied();
