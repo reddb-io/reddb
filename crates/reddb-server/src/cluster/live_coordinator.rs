@@ -99,7 +99,9 @@ use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::{EntityId, UnifiedStore};
 
+mod failure_domains;
 mod mirror_rebalance;
+use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
@@ -939,6 +941,7 @@ pub struct LiveClusterCoordinator {
     /// receive schema definitions before backfill.
     known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
+    failure_domains: FailureDomains,
     routing_policy: RwLock<RoutingPolicy>,
     forward_coordinator: ForwardCoordinator,
     /// Last committed `FileControlPlaneLog` entry index materialized locally.
@@ -1029,6 +1032,7 @@ impl LiveClusterCoordinator {
             hypertable_time_buckets: RwLock::new(BTreeMap::new()),
             known_ddl_sqls: RwLock::new(BTreeMap::new()),
             peers: RwLock::new(peer_map),
+            failure_domains: FailureDomains::from_env(),
             routing_policy,
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
@@ -1861,9 +1865,21 @@ impl LiveClusterCoordinator {
             };
             let owner_idx = (first_owner + idx) % member_count;
             let owner_id = data_peers[owner_idx].node_id.clone();
-            let mut replicas = Vec::with_capacity(rf.saturating_sub(1));
-            for offset in 1..rf {
-                replicas.push(data_peers[(owner_idx + offset) % member_count].node_id.clone());
+            let candidates = (1..member_count)
+                .map(|offset| data_peers[(owner_idx + offset) % member_count].node_id.as_str());
+            let replicas = self.failure_domains.mirrors(&owner_id, candidates, rf - 1);
+            if idx == 0
+                && replicas.iter().enumerate().any(|(i, id)| {
+                    let prior = std::iter::once(owner_id.as_str())
+                        .chain(replicas[..i].iter().map(String::as_str));
+                    self.failure_domains.occupied(id, prior)
+                })
+            {
+                tracing::warn!(
+                    collection,
+                    rf,
+                    "not enough distinct failure domains for all copies"
+                );
             }
             wire_ranges.push(WireRangeOwnership {
                 collection: collection.to_string(),
@@ -2744,7 +2760,14 @@ impl LiveClusterCoordinator {
                 let candidate = live_data_ids
                     .iter()
                     .filter(|id| !current_holders.contains(*id))
-                    .min_by_key(|id| (replica_load.get(*id).copied().unwrap_or(0), id.as_str()))
+                    .min_by_key(|id| {
+                        (
+                            self.failure_domains
+                                .occupied(id, current_holders.iter().map(String::as_str)),
+                            replica_load.get(*id).copied().unwrap_or(0),
+                            id.as_str(),
+                        )
+                    })
                     .cloned();
                 if let Some(cand_id) = candidate {
                     match self

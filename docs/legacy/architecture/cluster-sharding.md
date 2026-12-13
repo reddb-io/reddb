@@ -329,6 +329,29 @@ Interrupted moves fail safe: the target is promoted only if its persisted
 catch-up position covers the range commit watermark. Otherwise the catalog stays
 unchanged and the old owner remains authoritative.
 
+### Placing hot mirrors on separate hosts
+
+When several members share a physical host, configure the same member-to-host
+map on every member before startup. Include future members before joining them.
+For example, six members share three hosts here.
+
+```sh
+export REDDB_CLUSTER_FAILURE_DOMAINS=node-1=pi01,node-2=pi01,node-3=pi02,node-4=pi02,node-5=pi03,node-6=pi03
+```
+
+At RF 3, initial hash placement prefers one copy per host. Repair prefers a
+missing host. A full `POST /cluster/rebalance` with an empty JSON object can
+replace colocated hot mirrors on existing ranges, even when member loads are
+balanced. Inspect `owner_id` and `hot_mirror_replicas` in `GET /cluster/topology`
+after the move. A targeted owner transfer can temporarily leave copies together.
+
+The map is local startup configuration. RedDB does not discover Kubernetes host
+assignments or enforce agreement between members. Unmapped members share one
+unknown domain. With too few domains, RedDB keeps the requested number of
+copies on distinct members when possible. A missing map preserves node-based
+placement. An invalid map logs a warning and falls back to node-based placement.
+This policy does not change quorum or cold archive placement.
+
 ## Properties
 
 The cluster sharding model is designed around these properties:
