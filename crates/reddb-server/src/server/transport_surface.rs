@@ -248,16 +248,18 @@ mod tests {
 
     /// The full stdio local table. Pinned by name, not just by count, because
     /// renaming an arm keeps the count intact.
-    const STDIO_LOCAL_METHODS: [&str; 21] = [
+    const STDIO_LOCAL_METHODS: [&str; 30] = [
         "tx.begin",
         "tx.commit",
         "query.open",
         "query.next",
         "query.close",
         "tx.rollback",
+        "checkpoint",
         "version",
         "health",
         "query",
+        reddb_wire::sync::ROW_V1,
         "prepare",
         "execute_prepared",
         "insert",
@@ -270,9 +272,24 @@ mod tests {
         "auth.change_password",
         "auth.create_api_key",
         "auth.revoke_api_key",
+        "cache.get",
+        "cache.put",
+        "cache.exists",
+        "cache.invalidate",
+        "cache.invalidate_prefix",
+        "cache.invalidate_tags",
+        "cache.flush_namespace",
     ];
 
-    const STDIO_REMOTE_DISPOSITIONS: [(&str, &str, crate::rpc_stdio::StdioRemoteDisposition); 16] = [
+    const STDIO_REMOTE_DISPOSITIONS: [(&str, &str, crate::rpc_stdio::StdioRemoteDisposition); 25] = [
+        local_only("cache.get", "cache.get"),
+        local_only("cache.put", "cache.put"),
+        local_only("cache.exists", "cache.exists"),
+        local_only("cache.invalidate", "cache.invalidate"),
+        local_only("cache.invalidate_prefix", "cache.invalidate_prefix"),
+        local_only("cache.invalidate_tags", "cache.invalidate_tags"),
+        local_only("cache.flush_namespace", "cache.flush_namespace"),
+        local_only("checkpoint", "physical.checkpoint"),
         (
             "tx.begin",
             "query.execute",
@@ -318,6 +335,7 @@ mod tests {
             "query.execute",
             crate::rpc_stdio::StdioRemoteDisposition::Served,
         ),
+        local_only(reddb_wire::sync::ROW_V1, "query.execute"),
         (
             "prepare",
             "query.execute",
@@ -354,6 +372,17 @@ mod tests {
             crate::rpc_stdio::StdioRemoteDisposition::Served,
         ),
     ];
+
+    const fn local_only(
+        method: &'static str,
+        command: &'static str,
+    ) -> (
+        &'static str,
+        &'static str,
+        crate::rpc_stdio::StdioRemoteDisposition,
+    ) {
+        (method, command, unsupported("UNSUPPORTED_TRANSPORT"))
+    }
 
     const fn unsupported(error_code: &'static str) -> crate::rpc_stdio::StdioRemoteDisposition {
         crate::rpc_stdio::StdioRemoteDisposition::Unsupported { error_code }

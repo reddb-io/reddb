@@ -11,4 +11,7 @@ for (const name of ['reddb_wasm_bg.wasm', 'reddb_ffi.wasm']) {
   if (wasm.length < 8 || !wasm.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]))) {
     throw new Error('Build the browser WASM before packing: pnpm --filter @reddb-io/browser build')
   }
+  if (WebAssembly.Module.customSections(new WebAssembly.Module(wasm), 'name').length) {
+    throw new Error(`${name} still contains debug names. Rebuild the browser WASM before packing.`)
+  }
 }

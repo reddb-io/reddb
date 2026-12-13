@@ -16,6 +16,7 @@
 //! kill the daemon.
 
 mod cache;
+mod sync;
 
 use std::io::{BufRead, BufReader, Stdin, Write};
 use std::panic::AssertUnwindSafe;
@@ -130,6 +131,7 @@ const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
     served("version", "health.live"),
     served("health", "ops.health.aggregate"),
     served("query", "query.execute"),
+    unsupported(reddb_wire::sync::ROW_V1, "query.execute", "UNSUPPORTED_TRANSPORT"),
     unsupported("prepare", "query.execute", error_code::PREPARED_NOT_SUPPORTED_REMOTE),
     unsupported("execute_prepared", "query.execute", error_code::PREPARED_NOT_SUPPORTED_REMOTE),
     served("insert", "collections.rows.create"),
@@ -819,6 +821,8 @@ fn dispatch_method(
             }
             Ok(query_result_to_json(&qr))
         }
+
+        reddb_wire::sync::ROW_V1 => sync::reconcile(runtime, session, params),
 
         "prepare" => {
             let sql = req_str(params, "sql")?;

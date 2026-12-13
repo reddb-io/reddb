@@ -672,9 +672,37 @@ jobs:
           path: ${{ runner.temp }}/reddb-docs-${{ needs.plan.outputs.package_version }}.tar.gz
           if-no-files-found: error
 
+  wasm-cluster:
+    name: Verify two offline WASM clients against three native members
+    needs: [platforms, build, browser]
+    if: needs.platforms.outputs.linux_x64 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-x86_64
+          path: ${{ runner.temp }}/native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: browser-package
+          path: ${{ runner.temp }}/browser
+      - name: Exercise offline edits and explicit conflict resolution
+        env:
+          REDDB_WASM_CLUSTER_BIN: ${{ runner.temp }}/native/red-linux-x86_64
+        run: |
+          chmod +x "$REDDB_WASM_CLUSTER_BIN"
+          tar -xzf "$RUNNER_TEMP/browser/"*.tgz -C packages/browser --strip-components=1 package/src
+          node --test packages/browser/test/offline-notes.test.mjs
+
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -682,7 +710,12 @@ jobs:
       attestations: write
       artifact-metadata: write
     if: |-
-      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.documentation.result == 'success' && needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
+      ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
+          needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
+          needs.plan.result == 'success' && needs.build.result == 'success' &&
+          needs.browser.result == 'success' && needs.documentation.result == 'success' &&
+          (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
+          needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
