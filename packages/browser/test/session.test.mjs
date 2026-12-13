@@ -102,12 +102,16 @@ for (const name of selected) test(`${name}: pending offline draft survives an OP
     await page.reload()
     const row = await page.evaluate(async () => {
       const { connect } = await import('/src/index.js')
-      const { readNote } = await import('/offline-notes.js')
+      const { notes } = await import('/offline-notes.js')
       const db = await connect('file:///drafts.rdb')
-      try { return await readNote(db, 'one') }
+      try {
+        const drafts = notes(db)
+        return { ...await drafts.read('one'), pending: await drafts.pending() }
+      }
       finally { await db.close() }
     })
     assert.equal(row.body, 'offline')
+    assert.deepEqual(row.pending, ['one'])
     assert.equal(row.base_rev, 'v1')
     assert.notEqual(row.revision, row.base_rev)
   } finally { await browser.close() }

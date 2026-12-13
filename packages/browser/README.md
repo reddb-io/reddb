@@ -126,8 +126,27 @@ memory limits. This check runs locally without a network binding.
 
 ## Offline edits
 
-The [notes example](examples/offline-notes.md) demonstrates selective
-reconciliation over the existing SQL API. Engine-level `sync` stays false.
+Use `syncTable` from `@reddb-io/browser/sync` for existing rows with an
+`id TEXT PRIMARY KEY`, a unique `revision TEXT NOT NULL` per edit and a
+nullable `body TEXT`. The embedded Rust engine reconciles one row at a time.
+It keeps pending drafts in the local database. Only `sync` needs a remote
+connection. Call it outside transactions with an authenticated RedDB client.
+
+```js
+import { syncTable } from '@reddb-io/browser/sync'
+
+const notes = syncTable(local, { table: 'notes', drafts: 'note_drafts' })
+await notes.prepare()
+await notes.sync(remote, 'one')
+await notes.edit(await notes.read('one'), 'Edited offline')
+const result = await notes.sync(remote, 'one')
+if (result.status === 'conflict') showBoth(result.draft, result.server)
+```
+
+Use a separate local file per server and account. Give each remote table
+its own draft table. See the [notes example](examples/offline-notes.md) for
+retries, tombstones and resolution. The general replication capability
+`sync` remains false.
 
 The target is a fully offline local database with a JavaScript/TypeScript API.
 The Rust/WASM engine ships with the package; local operation must not require a

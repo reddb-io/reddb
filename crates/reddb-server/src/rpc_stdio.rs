@@ -16,6 +16,7 @@
 //! kill the daemon.
 
 mod cache;
+mod sync;
 
 use std::io::{BufRead, BufReader, Stdin, Write};
 use std::panic::AssertUnwindSafe;
@@ -166,6 +167,13 @@ const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
         StdioRemoteDisposition::Served,
     ),
     stdio_method("query", "query.execute", StdioRemoteDisposition::Served),
+    stdio_method(
+        reddb_wire::sync::ROW_V1,
+        "query.execute",
+        StdioRemoteDisposition::Unsupported {
+            error_code: "UNSUPPORTED_TRANSPORT",
+        },
+    ),
     stdio_method(
         "prepare",
         "query.execute",
@@ -944,6 +952,8 @@ fn dispatch_method(
             }
             Ok(query_result_to_json(&qr))
         }
+
+        "sync.row.v1" => sync::reconcile(runtime, session, params),
 
         // ── Prepared statements ──────────────────────────────────────────────
         //

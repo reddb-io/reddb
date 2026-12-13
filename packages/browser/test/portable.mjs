@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { connectMemory } from '@reddb-io/browser/portable'
+import { syncTable } from '@reddb-io/browser/sync'
 
 const engine = new URL(import.meta.resolve('@reddb-io/browser/engine.wasm'))
 const binary = await readFile(engine)
@@ -45,5 +46,15 @@ try {
   WebAssembly.compile = compile
 }
 const supplied = await Promise.all([connectMemory({ module }), connectMemory({ module })])
+const [local, remote] = supplied
+const drafts = syncTable(local, { table: 'notes', drafts: 'drafts' })
+await drafts.prepare()
+await remote.query('CREATE TABLE notes (id TEXT PRIMARY KEY, revision TEXT NOT NULL, body TEXT)')
+await remote.query("INSERT INTO notes (id, revision, body) VALUES ('one', 'v1', 'offline')")
+await drafts.sync(remote, 'one')
+await drafts.edit(await drafts.read('one'), 'edited')
+assert.deepEqual(await drafts.pending(), ['one'])
+assert.equal((await drafts.sync(remote, 'one')).status, 'synced')
+assert.deepEqual(await drafts.pending(), [])
 await Promise.all(supplied.map(exercise))
 console.log(`RedDB ${pkg.version} passed bundled and precompiled WASM checks`)
