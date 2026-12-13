@@ -34,31 +34,39 @@ fn park_migration_catalog_commands_survive_cache_hits_and_switching_tables() {
 
 #[test]
 fn park_migration_implicit_index_survives_reopen_without_another_insert() {
-    let directory = tempfile::tempdir().unwrap();
-    let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
-    {
-        let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-        runtime
-            .execute_query("CREATE TABLE transfer_data (id INT PRIMARY KEY, value TEXT)")
+    for (constraint, expected) in [("", "idx_id"), (" PRIMARY KEY", "__pk_idx_transfer_data")] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let assert_index = |runtime: &RedDBRuntime| {
+            let indices = runtime
+                .execute_query("SELECT * FROM red.indices WHERE collection = 'transfer_data'")
+                .unwrap();
+            assert_eq!(indices.result.records.len(), 1);
+            assert_eq!(
+                indices.result.records[0].get("name"),
+                Some(&Value::text(expected))
+            );
+        };
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
+            runtime
+                .execute_query(&format!(
+                    "CREATE TABLE transfer_data (id INT{constraint}, value TEXT)"
+                ))
+                .unwrap();
+            runtime
+                .execute_query("INSERT INTO transfer_data (id, value) VALUES (7, 'saved')")
+                .unwrap();
+            assert_index(&runtime);
+        }
+        let reopened = RedDBRuntime::with_options(options).unwrap();
+        assert_index(&reopened);
+        let rows = reopened
+            .execute_query("SELECT value FROM transfer_data WHERE id = 7")
             .unwrap();
-        runtime
-            .execute_query("INSERT INTO transfer_data (id, value) VALUES (7, 'saved')")
-            .unwrap();
+        assert_eq!(
+            rows.result.records[0].get("value"),
+            Some(&Value::text("saved"))
+        );
     }
-    let reopened = RedDBRuntime::with_options(options).unwrap();
-    let indices = reopened
-        .execute_query("SELECT * FROM red.indices WHERE collection = 'transfer_data'")
-        .unwrap();
-    assert!(indices
-        .result
-        .records
-        .iter()
-        .any(|record| record.get("name") == Some(&Value::text("idx_id"))));
-    let rows = reopened
-        .execute_query("SELECT value FROM transfer_data WHERE id = 7")
-        .unwrap();
-    assert_eq!(
-        rows.result.records[0].get("value"),
-        Some(&Value::text("saved"))
-    );
 }
