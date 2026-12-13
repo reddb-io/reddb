@@ -1,5 +1,11 @@
 # @reddb-io/client
 
+## 1.57.0
+
+### Patch Changes
+
+- [#3356](https://github.com/reddb-io/reddb/pull/3356) [`0e83840`](https://github.com/reddb-io/reddb/commit/0e83840ea055f79da7f7e5843989e76f012e0dc6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix the remote driver's scoped cache result types and the embedded URI error type so strict TypeScript applications can use the client with the offline Browser SDK.
+
 ## 1.56.1
 
 ## 1.56.0
