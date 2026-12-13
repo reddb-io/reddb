@@ -217,7 +217,11 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
             "{view}: {error}"
         );
     }
-    assert_legacy_table_catalog(&runtime);
+    // Restoring the bytes cannot unpoison an open generation.
+    let options = runtime.db().options().clone();
+    drop((manager, store, runtime));
+    let reopened = RedDBRuntime::with_options(options).expect("revalidate repaired catalog");
+    assert_legacy_table_catalog(&reopened);
 }
 
 #[test]

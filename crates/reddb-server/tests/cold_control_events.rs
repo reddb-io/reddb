@@ -273,8 +273,11 @@ fn cold_audit_does_not_hide_corrupt_backing_pages() {
         .to_lowercase()
         .contains("page"));
     assert_no_query_buffers(&rt);
+    let options = rt.db().options().clone();
+    drop((pager, rt));
+    let reopened = RedDBRuntime::with_options(options).expect("revalidate repaired audit pages");
     assert_eq!(
-        exec(&rt, "SELECT * FROM red.control_events")
+        exec(&reopened, "SELECT * FROM red.control_events")
             .result
             .records
             .len(),

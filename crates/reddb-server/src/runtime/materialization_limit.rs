@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn cold_group_limit_page_failure_does_not_relax_admission() {
         use crate::storage::engine::{Page, PageType};
-        let (_directory, _options, runtime) = cold_limit_fixture();
+        let (_directory, options, runtime) = cold_limit_fixture();
         let store = runtime.db().store();
         let root = store
             .get_collection(RED_CONFIG_COLLECTION)
@@ -275,6 +275,8 @@ mod tests {
             !matches!(error, RedDBError::MaterializationLimitExceeded { .. }),
             "{error:?}"
         );
-        guard(&runtime.db(), "aggregation", 1).expect("restored config read");
+        drop((store, runtime));
+        let reopened = cold_open(&options);
+        guard(&reopened.db(), "aggregation", 1).expect("restored config read");
     }
 }
