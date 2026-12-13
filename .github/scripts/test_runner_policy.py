@@ -103,6 +103,10 @@ for (const build_only of [false, true]) {
 needs.documentation.result = 'failure';
 results.failedDocs = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
   {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
+needs.documentation.result = 'success';
+needs['wasm-cluster'].result = 'failure';
+results.failedCluster = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
+  {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
 process.stdout.write(JSON.stringify(results));
 """
         result = subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['jobs']),
@@ -114,6 +118,7 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-browser'])
         self.assertTrue(modes['false']['publish-docs'])
         self.assertFalse(modes['failedDocs'])
+        self.assertFalse(modes['failedCluster'])
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])

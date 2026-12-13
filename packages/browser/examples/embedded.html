@@ -19,7 +19,8 @@
 </style>
 <main>
   <h1>RedDB embedded</h1>
-  <p id="storage">Console SQL local. O banco <code>preview-embedded.rdb</code> fica neste navegador.</p>
+  <p id="storage">Verificando o armazenamento local…</p>
+  <button id="memory" hidden>Usar só a memória nesta sessão</button>
   <label for="sql">Consulta</label>
   <textarea id="sql" spellcheck="false">SELECT a.id, b.nome
 FROM exemplo AS a JOIN exemplo AS b ON a.id = b.id
@@ -29,7 +30,7 @@ ORDER BY a.id</textarea>
   <div id="output"></div>
 </main>
 <script type="module">
-  import { openEmbedded } from '../src/index.js'
+  import { openEmbedded, probeBrowser } from '../src/index.js'
   const sql = document.querySelector('#sql'), run = document.querySelector('#run')
   const status = document.querySelector('#status'), output = document.querySelector('#output')
   let db
@@ -60,11 +61,21 @@ ORDER BY a.id</textarea>
       'CREATE TABLE exemplo (id INTEGER PRIMARY KEY, nome TEXT)',
       "INSERT INTO exemplo (id,nome) VALUES (1,'Ada'),(2,'Linus')",
     ]
-    try { db = await openEmbedded({ name: 'preview-embedded', create: true, initialSql }) }
-    catch (error) {
-      if (error.code !== 'STORAGE_UNSUPPORTED') throw error
+    const storage = document.querySelector('#storage')
+    const support = await probeBrowser()
+    if (!support.memory) throw new Error('Este navegador precisa de WebAssembly e Workers de módulo.')
+    if (support.persistent) {
+      db = await openEmbedded({ name: 'preview-embedded', create: true, initialSql })
+      storage.textContent = 'O banco preview-embedded.rdb fica neste navegador.'
+    } else {
+      storage.textContent = 'Armazenamento indisponível (' + support.reason + '). Em memória, os dados se perdem ao fechar a página.'
+      status.textContent = 'O banco local permanece fechado.'
+      const memory = document.querySelector('#memory')
+      memory.hidden = false
+      await new Promise(resolve => { memory.onclick = resolve })
+      memory.hidden = true
       db = await openEmbedded({ initialSql })
-      document.querySelector('#storage').textContent = 'Console em memória. Os dados desta sessão se perdem ao fechar a página.'
+      storage.textContent = 'Console em memória. Os dados desta sessão se perdem ao fechar a página.'
     }
     run.onclick = execute
     await execute()

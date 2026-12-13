@@ -96,7 +96,10 @@ identity and version requirements; this policy does not publish anything itself.
 | `wire-coverage.yml` | workflow_dispatch |
 
 Full CI and stable releases run `browser-release.yml` to test the packed
-Browser engines in Chromium. The stable release builds the playground and
+Browser engines in Chromium, Firefox and WebKit and the in-memory SDK on
+Node.js, Bun and Deno. A local workerd test checks the precompiled module.
+Stable releases with Linux x64 enabled use the packed engine and three
+native members to verify offline conflict resolution. The stable release builds the playground and
 documentation with that same tarball before publishing. The Pages deployment
 on `main` verifies the site archive against `SHA256SUMS` and deploys it without
 rebuilding. The release waits for the deployment result.
