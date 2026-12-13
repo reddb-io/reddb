@@ -46,7 +46,7 @@ use std::fs::{File, OpenOptions};
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU8, Ordering};
