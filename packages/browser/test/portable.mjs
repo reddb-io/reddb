@@ -29,6 +29,21 @@ async function exercise(db) {
 
 await assert.rejects(connectMemory({ memoryBudgetBytes: 0 }), { code: 'INVALID_ARGUMENT' })
 await assert.rejects(connectMemory({ module: binary }), { code: 'INVALID_ARGUMENT' })
-await exercise(await connectMemory())
-await Promise.all([exercise(await connectMemory({ module })), exercise(await connectMemory({ module }))])
+const compile = WebAssembly.compile
+let attempts = 0
+WebAssembly.compile = async bytes => {
+  if (++attempts === 1) throw new Error('temporary compile failure')
+  return compile(bytes)
+}
+try {
+  await assert.rejects(connectMemory(), /temporary compile failure/)
+  const sessions = await Promise.all([connectMemory(), connectMemory()])
+  await Promise.all(sessions.map(exercise))
+  await exercise(await connectMemory())
+  assert.equal(attempts, 2, 'concurrent and later connections share one successful compilation')
+} finally {
+  WebAssembly.compile = compile
+}
+const supplied = await Promise.all([connectMemory({ module }), connectMemory({ module })])
+await Promise.all(supplied.map(exercise))
 console.log(`RedDB ${pkg.version} passed bundled and precompiled WASM checks`)
