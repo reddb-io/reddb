@@ -648,7 +648,7 @@ impl RedDBRuntime {
             }
             #[cfg(windows)]
             {
-                // On Windows, OS byte-range locks on the `.rdb` and `.rdb-uwal`
+                // On Windows, OS byte-range locks on the database and WAL
                 // handles prevent `fs::rename` while any `Arc<UnifiedStore>` or
                 // `Arc<RedDB>` remains alive. Detach runtime-owned store clones
                 // and run a deadlock-free exclusive cutover retry loop.
