@@ -708,7 +708,7 @@ impl<V: Vfs> WalWriter<V> {
     /// `current_lsn`.
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        if self.durable_lsn >= self.current_lsn {
+        if self.durable_lsn >= self.current_lsn && !self.prealloc_metadata_dirty {
             return self.file.check_write_error();
         }
         self.sync_flushed_file()?;
