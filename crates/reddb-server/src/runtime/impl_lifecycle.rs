@@ -1259,6 +1259,7 @@ impl RedDBRuntime {
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
+                        let mut retry_checkpoint = std::time::Instant::now();
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
                         loop {
@@ -1280,6 +1281,18 @@ impl RedDBRuntime {
                                 inner,
                             };
                             rt.try_reclaim_history_tick();
+                            if rt
+                                .inner
+                                .has_cluster_coordinator
+                                .load(AtomicOrdering::Acquire)
+                                && std::time::Instant::now() >= retry_checkpoint
+                            {
+                                if let Err(error) = rt.checkpoint_cluster_delta() {
+                                    tracing::warn!(%error, "cluster background checkpoint failed");
+                                    retry_checkpoint = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(30);
+                                }
+                            }
                             allocator_pressure.tick();
                         }
                     },

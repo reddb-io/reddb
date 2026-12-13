@@ -400,7 +400,11 @@ impl crate::RedDBRuntime {
         // every other writer for the whole table. One by memory pressure may
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
-        let deferral = if outgrowing.is_some()
+        self.checkpoint_for_pressure(outgrowing.is_some())
+    }
+
+    fn checkpoint_for_pressure(&self, by_volume: bool) -> RedDBResult<()> {
+        let deferral = if by_volume
             && self.reader_deferral_available()
             && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
         {
@@ -409,6 +413,28 @@ impl crate::RedDBRuntime {
             crate::storage::unified::store::ReaderDeferral::Never
         };
         self.checkpoint_local_with(deferral, None)
+    }
+
+    /// Run on the runtime's single maintenance worker. Enter through normal
+    /// checkpoint admission, with no statement, range or publication lock held.
+    pub(super) fn checkpoint_cluster_delta(&self) -> RedDBResult<bool> {
+        let db = self.db();
+        if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
+            || db.options().read_only
+            || db.options().auto_checkpoint_pages == 0
+            || !self.reader_deferral_available()
+            || !db.store().cluster_delta_due()
+        {
+            return Ok(false);
+        }
+        let started = std::time::Instant::now();
+        self.checkpoint_for_pressure(true)?;
+        tracing::info!(
+            target: "reddb::checkpoint",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "cluster background checkpoint completed"
+        );
+        Ok(true)
     }
 
     pub(super) fn try_reserve_memory_growth(

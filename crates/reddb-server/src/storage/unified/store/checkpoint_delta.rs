@@ -821,6 +821,26 @@ impl UnifiedStore {
         (!proven).then_some("a changed row has no retained WAL record")
     }
 
+    /// Cluster mirrors apply outside foreground statement admission. Count distinct
+    /// WAL-backed rows across all ranges, including those applied by mirrors.
+    /// This is only a scheduling hint. Publication still checks every WAL image.
+    pub(crate) fn cluster_delta_due(&self) -> bool {
+        let Some(retained) = self.checkpoint_durable_rows.try_read() else {
+            return false;
+        };
+        if retained.references.row_count() < DELTA_CHECKPOINT_ROWS {
+            return false;
+        }
+        drop(retained);
+        // A deferred collection retains its references. Let the reader finish
+        // instead of rescheduling the same work on every maintenance tick.
+        !self.checkpoint_versions.read().values().any(|v| {
+            v.publication_deferral
+                .as_ref()
+                .is_some_and(|d| d.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF)
+        })
+    }
+
     /// Bytes of WAL images and references kept for the next delta.
     fn checkpoint_rows_budget(&self) -> usize {
         // A store that does not size its page cache runs the pager's default
