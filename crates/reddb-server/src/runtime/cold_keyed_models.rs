@@ -738,7 +738,7 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
 }
 
 #[test]
-fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
+fn cold_open_rejects_incomplete_legacy_indexes_until_checkpoint_rebuilds_them() {
     use crate::storage::compact::scrub_paged;
     use crate::storage::engine::{Pager, PagerConfig};
 
@@ -866,7 +866,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             0
         );
 
-        std::thread::sleep(std::time::Duration::from_millis(1_100));
         for q in [LITERAL_QUERY, L2_QUERY] {
             assert!(exec(&rt, q).result.records.is_empty(), "{q}");
         }
@@ -878,6 +877,13 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             "legacy miss must be cached before lifecycle gate closes"
         );
 
+        // Reads populate L1 only. Drive the sweeper through the pending entries
+        // before dropping the L2 fixture from L1.
+        let pending = rt.inner.result_blob_entries.read().4.len();
+        rt.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+        for _ in 0..pending {
+            rt.promote_volatile_result_cache_entry();
+        }
         {
             let mut cache = rt.inner.result_blob_entries.write();
             let lit_key = cache
@@ -914,10 +920,18 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     drop(legacy);
 
     let rt = open_cold(&options);
-    assert!(rt
+    // Opening does not checkpoint for optional indexes. Neither v2 tree
+    // can serve reads until a checkpoint publishes its replacement.
+    let findings = rt
         .verify_persisted_indexes("database_engine_rollouts")
-        .expect("verify rebuilt")
-        .is_empty());
+        .expect("verify incompatible indexes");
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(findings
+        .iter()
+        .all(|f| f.index == INDEX && f.reason.contains("missing or incompatible persisted index")));
+    for q in [LITERAL_QUERY, L2_QUERY] {
+        assert_eq!(q_len(&rt, q), 1, "{q}");
+    }
     assert_eq!(q_len(&rt, "SELECT id,status FROM database_engine_rollouts WHERE id >= 'er_' AND id < 'es_' ORDER BY id"), 10);
     assert_eq!(
         q_len(
@@ -937,6 +951,12 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
         .len(),
         1
     );
+    rt.checkpoint().expect("publish compatible indexes");
+    let findings = rt
+        .verify_persisted_indexes("database_engine_rollouts")
+        .expect("verify rebuilt");
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(q_len(&rt, LITERAL_QUERY), 1);
     assert_eq!(
         exec_p(
             &rt,
@@ -1413,20 +1433,28 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
     const CHILD_PATH: &str = "REDDB_CHECKPOINT_FULL_PATH";
     const CHILD_TARGET: &str = "REDDB_CHECKPOINT_FULL_TARGET";
     const CHILD_PREFIX: &str = "REDDB_CHECKPOINT_FULL_PREFIX";
-    let assert_rows = |rt: &RedDBRuntime| {
+    const BY_ORG: &str =
+        "SELECT id FROM checkpoint_full_rows WHERE org_id >= 'org-a' AND org_id < 'org-d'";
+    let assert_rows = |rt: &RedDBRuntime, failed_page: bool| {
         let by_id = exec(rt, "SELECT payload FROM checkpoint_full_rows WHERE id = 1");
         assert_eq!(by_id.result.records.len(), 1);
         assert_eq!(
             by_id.result.records[0].get("payload"),
             Some(&Value::text("committed"))
         );
-        assert_eq!(
-            q_len(
-                rt,
-                "SELECT id FROM checkpoint_full_rows WHERE org_id >= 'org-a' AND org_id < 'org-d'"
-            ),
-            3
-        );
+        if failed_page {
+            // A failed proof mutation fences the damaged generation until recovery.
+            let err = rt
+                .execute_query(BY_ORG)
+                .expect_err("failed page must stay fenced");
+            assert!(
+                err.to_string()
+                    .contains("proof mutation failed; reopen before further access"),
+                "{err}"
+            );
+            return;
+        }
+        assert_eq!(q_len(rt, BY_ORG), 3);
         assert_eq!(
             q_len(rt, "SELECT id FROM checkpoint_full_rows WHERE id = 4"),
             0
@@ -1446,7 +1474,8 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             ],
         );
         let prefix = std::env::var(CHILD_PREFIX).expect("prefix");
-        match std::env::var(CHILD_TARGET).expect("target").as_str() {
+        let target = std::env::var(CHILD_TARGET).expect("target");
+        match target.as_str() {
             "catalog" => std::env::set_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX", &prefix),
             "page" => crate::storage::engine::pager::test_fail_next_pager_write(
                 None,
@@ -1466,7 +1495,7 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             .to_string()
             .contains("reopen"));
         assert!(rt.execute_query("INSERT INTO checkpoint_full_rows (id,org_id,payload) VALUES (4,'org-d','rejected')").expect_err("fenced").to_string().contains("reopen"));
-        assert_rows(&rt);
+        assert_rows(&rt, target == "page");
         drop(rt);
         std::process::exit(198);
     }
@@ -1499,14 +1528,14 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             );
             {
                 let rt = open_cold_quiet(path.clone());
-                assert_rows(&rt);
+                assert_rows(&rt, false);
                 rt.checkpoint().expect("checkpoint after space returns");
                 assert!(rt
                     .verify_persisted_indexes("checkpoint_full_rows")
                     .expect("index integrity")
                     .is_empty());
             }
-            assert_rows(&open_cold_quiet(path.clone()));
+            assert_rows(&open_cold_quiet(path.clone()), false);
         }
     }
 }

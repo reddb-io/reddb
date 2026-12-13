@@ -3779,22 +3779,41 @@ mod tests {
             "SELECT id FROM cold_rows WHERE cohort >= 0 ORDER BY id",
             "SELECT id FROM cold_rows WHERE id = 5",
             "SELECT COUNT(*) AS n FROM cold_rows",
+            "SELECT * FROM cold_rows WHERE id = 5",
         ];
         let observe = |sql: &str| {
             runtime.invalidate_result_cache();
-            q_rows(&runtime, sql)
+            let result = runtime.execute_query(sql).expect(sql).result;
+            // A point projection may omit internal wire metadata. Compare the
+            // SQL columns in order and the full envelope on the wildcard path.
+            let wildcard = sql.starts_with("SELECT *");
+            if !wildcard {
+                let column = if sql.contains("COUNT(*)") { "n" } else { "id" };
+                assert_eq!(result.columns, [column], "{sql}");
+            }
+            result
+                .records
                 .iter()
                 .map(|r| {
-                    r.iter_fields()
-                        .map(|(k, v)| (k.to_string(), v.clone()))
-                        .collect::<BTreeMap<_, _>>()
+                    if wildcard {
+                        assert!(r.get("rid").is_some());
+                        r.iter_fields()
+                            .map(|(k, v)| (k.to_string(), v.clone()))
+                            .collect::<BTreeMap<_, _>>()
+                    } else {
+                        result
+                            .columns
+                            .iter()
+                            .map(|k| (k.clone(), r.get(k.as_str()).expect(k).clone()))
+                            .collect()
+                    }
                 })
                 .collect::<Vec<_>>()
         };
         let expected: Vec<_> = queries.iter().map(|sql| observe(sql)).collect();
         assert_eq!(
             expected.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![4096, 4096, 1, 1]
+            vec![4096, 4096, 1, 1, 1]
         );
         let store = runtime.db().store();
         store.persist().expect("durable base");
@@ -3816,7 +3835,10 @@ mod tests {
             .zip(expected)
             .filter_map(|(sql, exp)| {
                 let act = observe(sql);
-                (act != exp).then(|| format!("{sql}: expected {} got {}", exp.len(), act.len()))
+                (act != exp).then(|| {
+                    let mismatch = act.iter().zip(&exp).find(|(a, e)| a != e);
+                    format!("{sql}: expected {} got {}, first differing (actual, expected): {mismatch:?}", exp.len(), act.len())
+                })
             })
             .collect();
         assert!(
