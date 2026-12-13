@@ -113,9 +113,11 @@ pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
     target.write_header_and_sync()?;
     target.write_header_and_sync()?;
     let header = target.header()?;
+    // Copied RER2 leaves retain their dictionary. Neither tree proofs nor
+    // manifest publication may be enabled until the migration under test.
+    let required = f::FILE_CAPABILITY_DISK_RESIDENCY | f::FILE_CAPABILITY_COMPACT_VALUES;
     ensure(
-        target.manifest_reference()?.page_id == 0
-            && header.required_capabilities == f::FILE_CAPABILITY_DISK_RESIDENCY,
+        target.manifest_reference()?.page_id == 0 && header.required_capabilities == required,
         "fixture must retain the pre-proof bootstrap and reader contract",
     )?;
     Ok(())
