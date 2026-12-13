@@ -813,6 +813,23 @@ struct RangeMirrorState {
 }
 
 impl RangeMirrorState {
+    // While we own the range, our own durable writes do not pass through
+    // apply_fenced_batch. Keep its cursor contiguous across the next demotion.
+    fn record_owner_batch(&mut self, term: u64, epoch: u64, last_lsn: u64, count: usize) {
+        if term < self.last_term
+            || epoch < self.last_epoch
+            || self.applier.last_applied_lsn().checked_add(count as u64) != Some(last_lsn)
+        {
+            return;
+        }
+        if epoch > self.last_epoch {
+            self.pending.clear();
+        }
+        self.applier.set_snapshot_watermark(term, last_lsn);
+        self.last_epoch = epoch;
+        self.last_term = term;
+    }
+
     fn new() -> Self {
         Self {
             applier: LogicalChangeApplier::new(0),
@@ -5524,7 +5541,14 @@ impl LiveClusterCoordinator {
                 records.push(record);
             }
             if highest_lsn > 0 {
-                self.record_local_range_watermark(&coll_name, range_id.value(), term, highest_lsn, epoch.value());
+                self.record_owner_commit(
+                    &coll_name,
+                    range_id.value(),
+                    term,
+                    highest_lsn,
+                    epoch.value(),
+                    records.len(),
+                );
             }
             let mut waiters = Vec::new();
             if !records.is_empty() && !replica_addrs.is_empty() {
@@ -7185,12 +7209,13 @@ impl LiveClusterCoordinator {
             for (idx, rinfo) in admitted.iter().enumerate() {
                 let highest_lsn = per_range_highest[idx];
                 if highest_lsn > 0 {
-                    self.record_local_range_watermark(
+                    self.record_owner_commit(
                         &coll_name,
                         rinfo.range_id.value(),
                         term,
                         highest_lsn,
                         rinfo.epoch.value(),
+                        per_range_records[idx].len(),
                     );
                 }
                 let records = &per_range_records[idx];
@@ -8143,6 +8168,24 @@ impl LiveClusterCoordinator {
                 }
             }
         });
+    }
+
+    fn record_owner_commit(
+        &self,
+        collection: &str,
+        range_id: u64,
+        term: u64,
+        lsn: u64,
+        epoch: u64,
+        count: usize,
+    ) {
+        // Both owner paths hold the range write lock through LSN assignment.
+        let mirror = self.range_mirror_state(collection, range_id);
+        mirror
+            .state
+            .lock()
+            .record_owner_batch(term, epoch, lsn, count);
+        self.record_local_range_watermark(collection, range_id, term, lsn, epoch);
     }
 
     fn record_local_range_watermark(
@@ -10438,6 +10481,23 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_cursor_requires_contiguous_commits_and_current_authority() {
+        let mut state = RangeMirrorState::new();
+        state.record_owner_batch(4, 2, 159, 159);
+        state.record_owner_batch(4, 2, 261, 102);
+        state.record_owner_batch(5, 3, 281, 2);
+        state.record_owner_batch(3, 3, 279, 18);
+        state.record_owner_batch(5, 1, 279, 18);
+        assert_eq!(state.applier.last_applied_lsn(), 261);
+        assert_eq!((state.last_term, state.last_epoch), (4, 2));
+        state.record_owner_batch(5, 3, 279, 18);
+        assert_eq!(state.applier.last_applied_lsn(), 279);
+        let mut restarted = RangeMirrorState::new();
+        restarted.record_owner_batch(5, 3, 281, 2);
+        assert_eq!(restarted.applier.last_applied_lsn(), 0);
+    }
 
     #[tokio::test]
     async fn mirror_quorum_timeout_does_not_cancel_delivery_or_report_a_definite_fence() {
