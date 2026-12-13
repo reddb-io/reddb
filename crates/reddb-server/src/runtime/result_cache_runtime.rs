@@ -993,6 +993,8 @@ mod crash_tests {
             .args(["--exact", CRASH_TEST_NAME, "--nocapture"])
             .env(CHILD_PATH, path)
             .env(CHILD_OPERATION, operation)
+            // The embedded writer caches opt-in on first use, before the child arms a point.
+            .env("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed")
             .output()
             .expect("run child")
     }

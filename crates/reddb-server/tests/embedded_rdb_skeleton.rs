@@ -350,6 +350,8 @@ fn interrupted_first_count_preserves_committed_rows() {
             ])
             .env(CHILD_PATH, &path)
             .env(CRASH_POINT, point)
+            // The embedded writer caches opt-in on first use, before the child arms a point.
+            .env("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed")
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(173), "{point}");
@@ -478,6 +480,8 @@ fn collection_count_recovers_at_wal_publication() {
             .args(["--exact", "collection_count_recovers_at_wal_publication"])
             .env(CHILD, &path)
             .env(POINT, point)
+            // The embedded writer caches opt-in on first use, before the child arms a point.
+            .env("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed")
             .status()
             .unwrap();
         assert_eq!(
