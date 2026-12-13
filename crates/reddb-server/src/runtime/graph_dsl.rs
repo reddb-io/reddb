@@ -81,29 +81,6 @@ pub(super) fn resolve_graph_node_properties(
     }
 }
 
-pub(super) fn materialize_graph_edge_properties(
-    store: &UnifiedStore,
-) -> RedDBResult<crate::storage::query::unified::EdgeProperties> {
-    let mut edge_properties = HashMap::new();
-
-    for (_, entity) in store.query_all(|_| true) {
-        if let (EntityKind::GraphEdge(edge), EntityData::Edge(edge_data)) =
-            (&entity.kind, &entity.data)
-        {
-            edge_properties.insert(
-                (
-                    edge.from_node.clone(),
-                    graph_edge_label(&edge.label),
-                    edge.to_node.clone(),
-                ),
-                edge_data.properties.clone(),
-            );
-        }
-    }
-
-    Ok(edge_properties)
-}
-
 pub(super) fn normalize_token_filter_list(values: Option<Vec<String>>) -> Option<BTreeSet<String>> {
     values
         .map(|values| {

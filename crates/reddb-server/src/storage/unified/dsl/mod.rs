@@ -54,7 +54,7 @@ pub use builders::{
     SortOrder, TableQueryBuilder, ThreeWayJoinBuilder, TraversalDirection, VectorQueryBuilder,
 };
 pub use filters::{Filter, FilterOp, FilterValue, WhereClause};
-pub use helpers::{apply_filters, cosine_similarity};
+pub use helpers::apply_filters;
 pub(crate) use helpers::{calculate_entity_similarity, extract_searchable_text};
 pub use types::{MatchComponents, QueryResult, ScoredMatch};
 

@@ -188,17 +188,6 @@ impl RedDBRuntime {
             .count_active_by_group(now_ns, ttl_ms)
     }
 
-    /// Issue #743 — vector + TurboQuant introspection registry. Engine
-    /// publish points (collection create, artifact build start /
-    /// finish, fallback toggle, drop) update this; Red UI and
-    /// `red.*` vector virtual tables read snapshots through
-    /// `vector_introspection_snapshot` / `vector_introspection_get`.
-    pub(crate) fn vector_introspection_registry(
-        &self,
-    ) -> &std::sync::Arc<crate::storage::vector::introspection::VectorIntrospectionRegistry> {
-        &self.inner.vector_introspection
-    }
-
     /// Issue #743 — full snapshot of every tracked vector collection's
     /// `(VectorMetadata, ArtifactMetadata)`. Deterministically ordered
     /// by collection name so Red UI tables and tests both see a

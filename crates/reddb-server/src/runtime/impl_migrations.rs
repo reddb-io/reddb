@@ -171,28 +171,6 @@ fn load_all_edges(store: &UnifiedStore) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Load all migration names from red.migration.definitions.
-fn load_all_migration_names(store: &UnifiedStore) -> Vec<String> {
-    let Some(manager) = store.get_collection(mc::MIGRATIONS) else {
-        return Vec::new();
-    };
-    manager
-        .query_all(|_| true)
-        .into_iter()
-        .filter_map(|entity| {
-            if let EntityData::Row(ref row) = entity.data {
-                if let Some(ref named) = row.named {
-                    return named
-                        .get("name")
-                        .and_then(|v| val_text(v))
-                        .map(|s| s.to_string());
-                }
-            }
-            None
-        })
-        .collect()
-}
-
 impl RedDBRuntime {
     /// CREATE MIGRATION — register a migration definition with status=pending.
     pub fn execute_create_migration(

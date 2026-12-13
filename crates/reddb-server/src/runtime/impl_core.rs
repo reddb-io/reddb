@@ -128,8 +128,7 @@ pub(super) fn has_with_prefix(sql: &str) -> bool {
     trimmed[..head_end].eq_ignore_ascii_case("WITH")
 }
 
-/// Same as `peek_top_level_as_of` but also returns the table name
-/// targeted by the AS OF clause (when the FROM clause names a
+/// Resolve the top-level AS OF clause and the table it targets (when FROM names a
 /// concrete table). `None` for the table slot means scalar SELECT
 /// or a subquery source — callers treat those as "no enforcement".
 pub(super) fn peek_top_level_as_of_with_table(

@@ -117,7 +117,7 @@ impl Drop for VisitorInsert {
 }
 
 pub use reddb_engine::transaction::read::SnapshotContext;
-use reddb_engine::transaction::read::{record_serializable_read, visibility_check};
+use reddb_engine::transaction::read::record_serializable_read;
 
 /// Install a connection id on the current thread for the duration of a
 /// statement. The Transaction State module is keyed
@@ -1293,24 +1293,6 @@ pub fn entity_visible_under_current_snapshot(
             record_serializable_read(ctx, entity);
         }
         visible
-    })
-}
-
-/// Direct visibility check from raw `(xmin, xmax)` — bypasses the
-/// entity borrow for callers that already decomposed the tuple (e.g.
-/// pre-materialized scan caches). Same semantics as
-/// `entity_visible_under_current_snapshot`.
-#[inline]
-pub(crate) fn xids_visible_under_current_snapshot(xmin: u64, xmax: u64) -> bool {
-    if !HAS_SNAPSHOT.with(|c| c.get()) {
-        return true;
-    }
-    CURRENT_SNAPSHOT.with(|cell| {
-        let guard = cell.borrow();
-        let Some(ctx) = guard.as_ref() else {
-            return true;
-        };
-        visibility_check(ctx, xmin, xmax)
     })
 }
 

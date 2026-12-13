@@ -1098,20 +1098,6 @@ pub(super) fn runtime_ref_target_string(target: &RefTarget) -> String {
     }
 }
 
-pub(super) fn runtime_entity_vector_similarity(entity: &UnifiedEntity, query: &[f32]) -> f32 {
-    let mut best_similarity = 0.0f32;
-
-    for emb in entity.embeddings() {
-        best_similarity = best_similarity.max(cosine_similarity(query, &emb.vector));
-    }
-
-    if let EntityData::Vector(vec_data) = &entity.data {
-        best_similarity = best_similarity.max(cosine_similarity(query, &vec_data.dense));
-    }
-
-    best_similarity
-}
-
 pub(super) fn runtime_structured_score(record: &UnifiedRecord, rank: Option<usize>) -> f64 {
     if let Some(value) = record
         .get("_score")

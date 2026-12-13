@@ -775,26 +775,6 @@ impl<'a> QueryRequestExecutor<'a> {
     pub fn execute(&self, request: QueryRequest) -> RedDBResult<OwnedQueryResult> {
         self.execute_bound(self.bind(request)?)
     }
-
-    /// Refuse a per-request policy weaker than the resolved floor before the
-    /// write lands.
-    ///
-    /// Gated on mutating statements: a read never consulted the commit path
-    /// before this seam existed, and must not start failing because a client
-    /// attached a weak policy to a SELECT. Writes also validate the configured
-    /// default so unsupported durability fails before mutation.
-    fn reject_weaker_commit_policy(
-        &self,
-        sql: &str,
-        commit_policy: Option<crate::replication::CommitPolicy>,
-    ) -> RedDBResult<()> {
-        if !commit_statement_kind(sql, None)?.0 {
-            return Ok(());
-        }
-        self.runtime
-            .validated_request_commit_policy(commit_policy)
-            .map(|_| ())
-    }
 }
 
 // Durability cannot rely on the first token: comments and WITHIN wrappers

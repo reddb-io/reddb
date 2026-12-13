@@ -110,6 +110,7 @@ impl RowBufferArena {
 
     /// Reclaim the arena to a clean state at frame end — drops every
     /// retained buffer so nothing is pinned past the frame that owns it.
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         self.free.clear();
     }

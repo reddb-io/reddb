@@ -3,8 +3,7 @@
 //! Pure functions split out of `query_exec.rs` to reduce the main
 //! executor file size. Covers:
 //!
-//! - filter pre-processing (`extract_equality_prefilter`,
-//!   `extract_index_candidate`, `extract_bloom_key_for_pk`)
+//! - filter pre-processing
 //! - projection column name extraction
 //! - entity field resolution including document path walking
 //!
@@ -33,30 +32,6 @@ pub(super) fn sealed_time_filter<'a>(
         return None;
     }
     crate::storage::query::planner::hypertable_pruning::sealed_time_filter(spec, alias, filter)
-}
-
-/// Extract the first equality condition from an AND filter for fast pre-filtering.
-/// For `WHERE city = 'NYC' AND age > 30`, returns Some(("city", Value::text("NYC"))).
-/// This lets us do a direct HashMap lookup before the full filter evaluation.
-pub(crate) fn extract_equality_prefilter(filter: &Filter) -> Option<(String, Value)> {
-    use reddb_rql::ast::{CompareOp, FieldRef};
-    match filter {
-        Filter::Compare { field, op, value } if *op == CompareOp::Eq => {
-            let col = match field {
-                FieldRef::TableColumn { column, .. } => column.clone(),
-                _ => return None,
-            };
-            // Skip system fields (they're not in named HashMap)
-            if col.starts_with('_') {
-                return None;
-            }
-            Some((col, value.clone()))
-        }
-        Filter::And(left, right) => {
-            extract_equality_prefilter(left).or_else(|| extract_equality_prefilter(right))
-        }
-        _ => None,
-    }
 }
 
 /// Extract entity_id from `WHERE rid = N` for O(1) direct lookup.

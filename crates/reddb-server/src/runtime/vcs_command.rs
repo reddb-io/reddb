@@ -15,7 +15,6 @@
 //! `impl_core` re-exports the free fns still referenced from the central
 //! dispatch so those call sites need no edits.
 use super::execution_context::current_connection_id;
-use super::impl_core::peek_top_level_as_of_with_table;
 use super::*;
 
 /// Heuristic: does the raw SQL reference a built-in whose output
@@ -264,17 +263,6 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         })());
     }
     None
-}
-
-/// If the query is a plain SELECT whose top-level `TableQuery`
-/// carries an `AS OF` clause, return a typed spec that the runtime
-/// can feed to `vcs_resolve_as_of`. Returns `None` for any other
-/// shape — joins, DML, EXPLAIN, or parse failures — so callers fall
-/// back to the connection's regular MVCC snapshot. A cheap textual
-/// prefilter skips the parse entirely when the source doesn't
-/// mention `AS OF` / `as of`, keeping the autocommit hot path free.
-fn peek_top_level_as_of(sql: &str) -> Option<crate::application::vcs::AsOfSpec> {
-    peek_top_level_as_of_with_table(sql).map(|(spec, _)| spec)
 }
 
 pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {

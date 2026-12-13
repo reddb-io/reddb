@@ -373,28 +373,7 @@ impl RedDBRuntime {
         self.cdc_emit_kv(operation, collection, key, entity_id, before, after);
     }
 
-    pub(crate) fn cdc_emit_prebuilt(
-        &self,
-        operation: crate::replication::cdc::ChangeOperation,
-        collection: &str,
-        entity: &UnifiedEntity,
-        entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
-        invalidate_cache: bool,
-    ) -> RedDBResult<u64> {
-        self.cdc_emit_prebuilt_with_columns(
-            operation,
-            collection,
-            entity,
-            entity_kind,
-            metadata,
-            invalidate_cache,
-            None,
-            &[],
-        )
-    }
-
-    /// `cdc_emit_prebuilt` plus the list of column names whose values
+    /// Emit a prebuilt change with the list of column names whose values
     /// changed on this update. Callers that have already computed a
     /// `RowDamageVector` pass it here so downstream CDC consumers can
     /// filter events by touched column without re-diffing.
