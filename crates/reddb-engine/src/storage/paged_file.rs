@@ -246,13 +246,14 @@ impl<F: VfsFile> PagedFileStore<F> {
         if document.len() > RECORD_BYTES_MAX - 1024 {
             return Err(error("catalog document exceeds resource budget"));
         }
+        // The catalog document is a named row. Publish its vocabulary capability
+        // before the prepared batch can write a dictionary-bearing leaf.
         let required_capabilities =
-            crate::storage::entity_codec::required_file_capabilities_for_contract(&contract);
-        if required_capabilities != 0 {
-            self.pager
-                .fence_required_capabilities(required_capabilities)
-                .map_err(error)?;
-        }
+            crate::storage::entity_codec::required_file_capabilities_for_contract(&contract)
+                | reddb_file::file_format::FILE_CAPABILITY_COMPACT_VALUES;
+        self.pager
+            .fence_required_capabilities(required_capabilities)
+            .map_err(error)?;
         self.failed = true;
         let result = (|| {
             self.pager.begin_write_batch().map_err(error)?;
@@ -283,7 +284,7 @@ impl<F: VfsFile> PagedFileStore<F> {
         &mut self,
         name: &str,
         records: &[(u64, Vec<u8>)],
-        required_capabilities: u64,
+        mut required_capabilities: u64,
     ) -> io::Result<()> {
         self.check_healthy()?;
         if !self.collections.contains_key(name) {
@@ -294,6 +295,9 @@ impl<F: VfsFile> PagedFileStore<F> {
                 || record.len() > RECORD_BYTES_MAX
             {
                 return Err(error("native record admission failed"));
+            }
+            if record.starts_with(b"RER2") {
+                required_capabilities |= reddb_file::file_format::FILE_CAPABILITY_COMPACT_VALUES;
             }
         }
         let next = self

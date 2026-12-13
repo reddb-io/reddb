@@ -1,6 +1,6 @@
 use reddb_mcu::{
     file::{
-        decode_database_header, paged_superblock_slot_generation, OpenMode, StdVfs, Vfs,
+        decode_published_database_header, paged_superblock_slot_generation, OpenMode, StdVfs, Vfs,
         FILE_CAPABILITY_TEMPERATURE, PAGED_SUPERBLOCK_SLOT_COUNT, PAGED_SUPERBLOCK_SLOT_SIZE,
     },
     types::{Temperature, TemperatureUnit, Value},
@@ -16,7 +16,13 @@ fn assert_temperature_capability(path: &std::path::Path) {
             paged_superblock_slot_generation(slot, copy_index).is_some(),
             "superblock copy {copy_index} must be valid"
         );
-        let header = decode_database_header(slot).expect("decode MCU superblock");
+        let header = decode_published_database_header(slot).expect("decode MCU superblock");
+        assert_ne!(
+            header.required_capabilities
+                & reddb_mcu::file::file_format::FILE_CAPABILITY_COMPACT_VALUES,
+            0,
+            "superblock copy {copy_index} must require the catalog vocabulary"
+        );
         assert_ne!(
             header.required_capabilities & FILE_CAPABILITY_TEMPERATURE,
             0,

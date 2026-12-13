@@ -136,21 +136,32 @@ impl<'a> VaultImportReader<'a> {
         Ok(())
     }
 
+    fn reference_name(&mut self) -> StoreResult<()> {
+        let mut offset = self.size_variable()?;
+        let name = reddb_file::native_value::NativeReader::new(self.reference_names, &mut offset)
+            .bytes()
+            .map_err(|_| vault_import_error("invalid reference name offset"))?;
+        self.charge_expansion(name.len())
+    }
+
     fn validate_entity(&mut self, format_version: u32) -> StoreResult<()> {
         self.variable(64)?;
-        if self.byte()? != 0 {
-            return Err(vault_import_error("vault dump requires table rows"));
+        match self.byte()? {
+            0 => self.bytes_variable()?,
+            6 => self.reference_name()?,
+            _ => return Err(vault_import_error("vault dump requires table rows")),
         }
-        self.bytes_variable()?;
         self.variable(64)?;
         let data_type = self.byte()?;
-        if !matches!(data_type, 0 | 6) {
+        if !matches!(data_type, 0 | 6 | 7) {
             return Err(vault_import_error("vault dump requires rows"));
         }
         let field_count = self.count_variable()?;
         for _ in 0..field_count {
-            if data_type == 6 {
-                self.bytes_variable()?;
+            match data_type {
+                6 => self.bytes_variable()?,
+                7 => self.reference_name()?,
+                _ => {}
             }
             self.validate_value(0)?;
         }
@@ -258,12 +269,7 @@ impl<'a> VaultImportReader<'a> {
                 self.take(9)?;
             }
             tag @ 0xd0..=0xd5 => {
-                let mut offset = self.size_variable()?;
-                let name =
-                    reddb_file::native_value::NativeReader::new(self.reference_names, &mut offset)
-                        .bytes()
-                        .map_err(|_| vault_import_error("invalid reference name offset"))?;
-                self.charge_expansion(name.len())?;
+                self.reference_name()?;
                 if tag & 1 == 0 {
                     self.take(8)?;
                 } else {
