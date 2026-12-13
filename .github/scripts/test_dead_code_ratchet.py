@@ -1,4 +1,6 @@
+import hashlib
 import importlib.util
+import json
 import pathlib
 import tempfile
 import unittest
@@ -26,6 +28,16 @@ class DeadCodeRatchet(unittest.TestCase):
             (root / "docs").mkdir()
             (root / "docs" / "note.rs").write_text("#[allow(dead_code)]\n")
             self.assertEqual(ratchet.count(root), {"allow_dead_code": 2, "deprecated": 1})
+
+    def test_dead_code_budget_is_fully_consumed_by_pinned_tonic_sources(self):
+        tonic = ratchet.ROOT / "crates" / "reddb-tonic"
+        pins = json.loads((tonic / "upstream-rust-sha256.json").read_text())
+        upstream = 0
+        for relative, digest in pins.items():
+            source = (tonic / relative).read_text(encoding="utf-8")
+            self.assertEqual(hashlib.sha256(source.encode()).hexdigest(), digest, relative)
+            upstream += len(ratchet.PATTERNS["allow_dead_code"].findall(source))
+        self.assertEqual(json.loads(ratchet.BASELINE.read_text())["allow_dead_code"], upstream)
 
     def test_only_an_exact_baseline_passes(self):
         baseline = {"allow_dead_code": 2, "deprecated": 1}
