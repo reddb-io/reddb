@@ -254,7 +254,7 @@ impl BootedNode {
             // Every listener is accounted for now, so the HTTP surfaces built
             // below snapshot a complete `/health` transport view.
             context.readiness = readiness;
-            let shared_grpc = build_shared_grpc_server(&context, &transports);
+            let shared_grpc = build_shared_grpc_server(&context, &transports)?;
             context.grpc_server = shared_grpc;
             let mut primary: Option<TransportFuture> = None;
             for bound in transports {
@@ -704,8 +704,8 @@ fn bind_degrading_listener(
 fn build_shared_grpc_server(
     context: &ServeContext,
     transports: &[BoundTransport],
-) -> Option<RedDBGrpcServer> {
-    let bind_addr = transports
+) -> Result<Option<RedDBGrpcServer>, String> {
+    let Some(bind_addr) = transports
         .iter()
         .find(|bound| bound.descriptor.kind == TransportKind::Grpc)
         .or_else(|| {
@@ -713,7 +713,10 @@ fn build_shared_grpc_server(
                 .iter()
                 .find(|bound| bound.descriptor.kind == TransportKind::GrpcTls)
         })
-        .map(|bound| bound.descriptor.bind_addr.clone())?;
+        .map(|bound| bound.descriptor.bind_addr.clone())
+    else {
+        return Ok(None);
+    };
     let grpc = RedDBGrpcServer::with_options(
         context.runtime.clone(),
         GrpcServerOptions {
@@ -732,13 +735,13 @@ fn build_shared_grpc_server(
         .find(|bound| bound.descriptor.kind == TransportKind::Wire)
         .map(|bound| bound.descriptor.bind_addr.clone())
         .unwrap_or_default();
-    Some(attach_env_supervisor(
+    attach_env_supervisor(
         grpc,
         &context.runtime,
         &bind_addr,
         &http_addr,
         &wire_addr,
-    ))
+    ).map(Some)
 }
 
 fn attach_env_supervisor(
@@ -747,8 +750,9 @@ fn attach_env_supervisor(
     bind_addr: &str,
     http_addr: &str,
     redwire_addr: &str,
-) -> RedDBGrpcServer {
+) -> Result<RedDBGrpcServer, String> {
     let default_node_id = runtime.node_id();
+    let managed = std::env::var_os("REDDB_CLUSTER_VOTERS").is_some();
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
 
@@ -773,12 +777,13 @@ fn attach_env_supervisor(
                 profile,
             )
             .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
-            if let Ok(Some(env_sup)) = crate::replication::supervisor::SupervisorConfig::from_env(
+            let env_sup = crate::replication::supervisor::SupervisorConfig::from_env(
                 &cluster_cfg.node_id,
                 &cluster_cfg.grpc_advertise_addr,
                 profile,
                 true,
-            ) {
+            );
+            if let Some(env_sup) = if managed { env_sup? } else { env_sup.ok().flatten() } {
                 sup_cfg.heartbeat_interval_ms = env_sup.heartbeat_interval_ms;
                 sup_cfg.election_timeout_base_ms = env_sup.election_timeout_base_ms;
                 sup_cfg.election_timeout_jitter_ms = env_sup.election_timeout_jitter_ms;
@@ -786,8 +791,14 @@ fn attach_env_supervisor(
                 sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
                 sup_cfg.shared_secret = env_sup.shared_secret;
             }
-            let supervisor =
-                crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
+            let inventory = if managed {
+                Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
+            } else {
+                None
+            };
+            let supervisor = crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
+                runtime.clone(), sup_cfg, inventory,
+            );
             let coordinator = crate::cluster::LiveClusterCoordinator::new(
                 cluster_cfg,
                 Arc::clone(&supervisor),
@@ -798,11 +809,14 @@ fn attach_env_supervisor(
                 node_id = %coordinator.node_id(),
                 cluster_id = %coordinator.cluster_id(),
                 peers = coordinator.config().peers.len(),
+                managed,
                 rf = coordinator.config().replication_factor,
                 "sharded multi-writer cluster coordinator attached"
             );
-            return grpc.with_supervisor(supervisor);
+            return Ok(grpc.with_supervisor(supervisor));
         }
+        Ok(None) if managed => return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into()),
+        Err(err) if managed => return Err(err),
         Ok(None) => {}
         Err(err) => {
             tracing::error!(
@@ -813,7 +827,7 @@ fn attach_env_supervisor(
         }
     }
 
-    match crate::replication::supervisor::SupervisorConfig::from_env(
+    Ok(match crate::replication::supervisor::SupervisorConfig::from_env(
         &default_node_id,
         &default_advertise,
         profile,
@@ -833,7 +847,7 @@ fn attach_env_supervisor(
             );
             grpc
         }
-    }
+    })
 }
 
 /// Boot a vote-only Witness node (`--role witness`, ADR 0030).
@@ -952,7 +966,7 @@ fn serve_transport(
                 &bind_addr,
                 &format!("http://{bind_addr}"),
                 &bind_addr,
-            );
+            )?;
             let wire_runtime = Arc::new(runtime.clone());
             let cpus = rt_config.available_cpus;
             let workers = *worker_threads;

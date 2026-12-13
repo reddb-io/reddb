@@ -100,6 +100,7 @@ use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::{EntityId, UnifiedStore};
 
 mod failure_domains;
+mod managed;
 mod mirror_rebalance;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
@@ -1003,20 +1004,18 @@ impl LiveClusterCoordinator {
         let cluster_id = ClusterId::new(&config.cluster_id)
             .unwrap_or_else(|_| ClusterId::new("reddb-cluster").expect("valid default cluster id"));
         let local_identity = node_identity_for_id(&config.node_id);
-        let mut peer_map = BTreeMap::new();
-        for peer in &config.peers {
-            peer_map.insert(peer.node_id.clone(), peer.clone());
+        let mut peer_map: BTreeMap<_, _> = config.peers.iter()
+            .filter(|p| supervisor.is_voter(&p.node_id))
+            .map(|p| (p.node_id.clone(), p.clone()))
+            .collect();
+        if supervisor.is_voter(&config.node_id) {
+            peer_map.entry(config.node_id.clone()).or_insert_with(|| ClusterPeerInfo::data(
+                config.node_id.clone(),
+                config.grpc_advertise_addr.clone(),
+                config.http_advertise_addr.clone(),
+                config.redwire_advertise_addr.clone(),
+            ));
         }
-        peer_map
-            .entry(config.node_id.clone())
-            .or_insert_with(|| {
-                ClusterPeerInfo::data(
-                    config.node_id.clone(),
-                    config.grpc_advertise_addr.clone(),
-                    config.http_advertise_addr.clone(),
-                    config.redwire_advertise_addr.clone(),
-                )
-            });
         let forward_coordinator = ForwardCoordinator::new(config.routing_policy);
         let routing_policy = RwLock::new(config.routing_policy);
 
@@ -1311,6 +1310,9 @@ impl LiveClusterCoordinator {
                 self.apply_range_updates_batch(ranges);
             }
             ClusterCatalogEvent::RegisterPeers { peers } => {
+                if self.supervisor.inventory_id().is_some() {
+                    return;
+                }
                 let mut map = self.peers.write();
                 for peer in peers {
                     self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
@@ -1318,6 +1320,10 @@ impl LiveClusterCoordinator {
                 }
             }
             ClusterCatalogEvent::JoinMember { peer } => {
+                if self.supervisor.inventory_id().is_some() && !self.config.peers.contains(&peer) {
+                    tracing::error!(node = %peer.node_id, "ignoring unconfigured cluster peer");
+                    return;
+                }
                 self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
                 self.peers.write().insert(peer.node_id.clone(), peer);
             }
@@ -1694,6 +1700,13 @@ impl LiveClusterCoordinator {
     ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
         use ClusterCatalogEvent::{EstablishCollection, SetTieringPolicy};
         let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
+            Ok(ClusterCatalogEvent::RegisterPeers { .. }) if self.supervisor.inventory_id().is_some() => {
+                return Err("managed clusters require individual admission".into());
+            }
+            Ok(ClusterCatalogEvent::JoinMember { peer }) if self.supervisor.inventory_id().is_some() => {
+                self.check_inventory_peer(&peer)?;
+                return Ok(None);
+            }
             Ok(event @ (SetTieringPolicy { .. } | EstablishCollection { .. })) => event,
             _ => return Ok(None),
         };
@@ -2174,6 +2187,18 @@ impl LiveClusterCoordinator {
             redwire_addr: peer.redwire_addr.trim().to_string(),
             is_witness: peer.is_witness,
         };
+        if self.supervisor.inventory_id().is_some() {
+            self.check_inventory_peer(&normalized).map_err(RedDBError::InvalidOperation)?;
+            if self.peer_info(&normalized.node_id).is_some() {
+                return Ok(self.build_topology_reply(""));
+            }
+            if !self.supervisor.matches_inventory(&normalized.to_supervisor_peer()).await {
+                return Err(RedDBError::InvalidOperation("candidate is unavailable or has a different inventory".into()));
+            }
+            if !self.supervisor.is_control_leader() || !self.supervisor.has_valid_cluster_lease() {
+                return Err(RedDBError::ReadOnly("managed admission requires a leased leader".into()));
+            }
+        }
         let event = ClusterCatalogEvent::JoinMember {
             peer: normalized.clone(),
         };
@@ -4950,6 +4975,9 @@ impl LiveClusterCoordinator {
             return Ok(None);
         }
         self.sync_from_supervisor_log();
+        if !local_only {
+            self.check_admission()?;
+        }
         let runtime = self.runtime_ref()?;
         let connection_id = crate::runtime::execution_context::current_connection_id();
         let in_transaction = runtime.current_xid().is_some();
@@ -6839,6 +6867,7 @@ impl LiveClusterCoordinator {
             return Ok(0);
         }
         self.sync_from_supervisor_log();
+        self.check_admission()?;
         let runtime = self.runtime_ref()?;
         let coll_id = CollectionId::new(&collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;

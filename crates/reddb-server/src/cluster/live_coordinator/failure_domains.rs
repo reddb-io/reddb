@@ -2,7 +2,7 @@
 //! a label share one unknown domain, including members added after startup.
 use super::*;
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(super) struct FailureDomains(BTreeMap<String, String>);
 
 impl FailureDomains {
@@ -30,10 +30,18 @@ impl FailureDomains {
         Some(Self(map))
     }
 
-    fn domain(&self, id: &str) -> Option<&str> {
+    pub(super) fn location(&self, id: &str) -> Option<&str> {
         self.0
             .get(id.strip_prefix("CN=").unwrap_or(id))
             .map(String::as_str)
+    }
+
+    pub(super) fn host(&self, id: &str) -> Option<&str> {
+        self.location(id)?.split('/').next()
+    }
+
+    pub(super) fn disk(&self, id: &str) -> Option<&str> {
+        self.location(id)?.split_once('/').map(|(_, disk)| disk)
     }
 
     pub(super) fn occupied<'a>(
@@ -41,7 +49,11 @@ impl FailureDomains {
         id: &str,
         mut holders: impl Iterator<Item = &'a str>,
     ) -> bool {
-        !self.0.is_empty() && holders.any(|h| self.domain(h) == self.domain(id))
+        !self.0.is_empty()
+            && holders.any(|h| {
+                self.host(h) == self.host(id)
+                    || self.disk(id).is_some_and(|disk| self.disk(h) == Some(disk))
+            })
     }
 
     /// Preserve the candidate order as the tie breaker. Retain RF when there
