@@ -38,10 +38,10 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
         .execute_query("CREATE DOCUMENT papers")
         .expect("documents");
     runtime
-        .execute_query(r#"INSERT INTO papers DOCUMENT VALUES ({"name":"alice"})"#)
+        .execute_query("INSERT INTO papers DOCUMENT VALUES ({name:'alice'})")
         .expect("public document");
     runtime
-        .execute_query(r#"INSERT INTO papers DOCUMENT VALUES ({"name":"bob_0"})"#)
+        .execute_query("INSERT INTO papers DOCUMENT VALUES ({name:'bob_0'})")
         .expect("public document");
     runtime
         .execute_query(&format!(

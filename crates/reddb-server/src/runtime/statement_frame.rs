@@ -799,47 +799,35 @@ impl StatementExecutionFrame {
             let hit = {
                 let plan_cache = runtime.inner.query_cache.read();
                 plan_cache.peek(&cache_key).map(|cached| {
-                    let parameter_count = cached.parameter_count;
-                    let optimized = cached.plan.optimized.clone();
-                    let exact_query = cached.exact_query.clone();
-                    (parameter_count, optimized, exact_query)
+                    let exact = cached.parameter_count == 0
+                        && cached.exact_query.as_deref() == Some(query);
+                    (cached.parameter_count, cached.plan.optimized.clone(), exact)
                 })
             };
 
-            if let Some((parameter_count, optimized, exact_query)) = hit {
-                if parameter_count > 0 {
-                    // Shape hit: use the binds extracted during normalise.
-                    let shape_binds = prescan_binds.clone();
-                    if let Some(bound) =
-                        crate::storage::query::planner::shape::bind_parameterized_query(
-                            &optimized,
-                            &shape_binds,
-                            parameter_count,
-                        )
-                    {
-                        bound
-                    } else {
-                        // A failed bind leaves placeholders in the cached AST,
-                        // even for the same exact SQL. Never execute it unbound.
-                        parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
-                    }
+            if let Some((count, optimized, exact)) = hit {
+                let bound = if count == 0 {
+                    exact.then_some(optimized)
                 } else {
-                    // No parameters means either there truly are no literals,
-                    // or this statement type does not participate in shape
-                    // parameterization (for example graph/queue commands).
-                    // Reusing a normalized-cache hit across a different exact
-                    // query can therefore leak stale literals into execution.
-                    if exact_query.as_deref() == Some(query) {
-                        optimized
-                    } else {
-                        parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
-                    }
+                    crate::storage::query::planner::shape::bind_parameterized_query(
+                        &optimized, &prescan_binds, count,
+                    )
+                };
+                // Never execute stale literals or unbound placeholders.
+                match bound {
+                    Some(expr) => expr,
+                    None => parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?,
                 }
             } else {
                 // Cache miss — parse, parameterize, store.
                 let parsed =
                     parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
-                let (cached_expr, parameter_count) = if prescan_binds.is_empty() {
+                // A JSON object or array is one AST literal, but the lexical scan
+                // binds its contents individually. Even matching counts are unsafe.
+                let compound_insert = matches!(&parsed, QueryExpr::Insert(insert)
+                    if insert.values.iter().flatten().any(|value|
+                        matches!(value, reddb_types::Value::Json(_) | reddb_types::Value::Array(_))));
+                let (cached_expr, parameter_count) = if prescan_binds.is_empty() || compound_insert {
                     (parsed.clone(), 0)
                 } else if let Some(prepared) =
                     crate::storage::query::planner::shape::parameterize_query_expr(&parsed)
@@ -858,7 +846,7 @@ impl StatementExecutionFrame {
                     pc.insert(
                         cache_key.clone(),
                         crate::storage::query::planner::CachedPlan::new(plan)
-                            .with_shape_key(cache_key.clone())
+                            .with_shape_key(cache_key)
                             .with_exact_query(query.to_string())
                             .with_parameter_count(parameter_count),
                     );
@@ -1406,6 +1394,26 @@ mod tests {
         let res = rt.execute_query(sql);
         clear_current_connection_id();
         res.expect(sql)
+    }
+
+    #[test]
+    fn repeated_document_inserts_keep_the_whole_literal() {
+        let rt = fresh_runtime();
+        for target in ["docs DOCUMENT", "docs"] {
+            for body in [r#"{"score":10}"#, r#"{"score":20}"#, "[10]", "[20]"] {
+                let sql = format!("INSERT INTO {target} VALUES ({body})");
+                let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(&sql)).unwrap();
+                let prepared = frame.prepare_statement(&rt, &sql).unwrap();
+                let QueryExpr::Insert(actual) = prepared.expr else {
+                    panic!("expected insert")
+                };
+                let QueryExpr::Insert(expected) = parse_multi(&sql).unwrap() else {
+                    panic!("expected insert")
+                };
+                assert!(!expected.values.is_empty());
+                assert_eq!(actual.values, expected.values, "{sql}");
+            }
+        }
     }
 
     fn parse_table_query(sql: &str) -> reddb_rql::ast::TableQuery {
