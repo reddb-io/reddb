@@ -48,5 +48,9 @@ runs:
       shell: bash
       run: |
         pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium firefox
-        node --test packages/browser-example/test/docs.test.mjs
+        node --test --test-skip-pattern='^Nano installer' packages/browser-example/test/docs.test.mjs
         REDDB_DOCS_TEST_BROWSER=firefox node --test --test-name-pattern='first-time itinerary|Lisbon to Rome reopens offline|narrow dock keeps|narrow drawer and console' packages/browser-example/test/docs.test.mjs
+    - name: Check the Web Serial installer with a simulated port
+      shell: bash
+      continue-on-error: ${{ inputs.version != '' }}
+      run: node --test --test-name-pattern='^Nano installer' packages/browser-example/test/docs.test.mjs

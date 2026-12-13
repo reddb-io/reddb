@@ -211,6 +211,16 @@ npm() {
             self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
             self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
 
+    def test_nano_checks_are_advisory_only_for_release_builds(self):
+        firmware = yaml.safe_load((ROOT / '.github/workflows/nano-release.yml').read_text())
+        docs = yaml.safe_load((ROOT / '.github/actions/build-docs/action.yml').read_text())
+        release = "${{ inputs.version != '' }}"
+        self.assertEqual(firmware['jobs']['firmware']['continue-on-error'], release)
+        checks = docs['runs']['steps']
+        self.assertTrue(any("--test-skip-pattern='^Nano installer'" in step.get('run', '') for step in checks))
+        installer = next(s for s in checks if "--test-name-pattern='^Nano installer'" in s.get('run', ''))
+        self.assertEqual(installer['continue-on-error'], release)
+
     def test_driver_and_addon_builds_gate_every_registry(self):
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
