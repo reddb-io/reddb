@@ -3538,7 +3538,7 @@ fn vault_fingerprint(value: &Value) -> String {
 
 fn vault_entry_metadata_json(entry: &VaultEntry) -> crate::json::Value {
     let fingerprint = (!entry.tombstone).then(|| vault_fingerprint(&entry.value));
-    crate::presentation::json_obj! {
+    crate::json_conversion::json_obj! {
         "key": entry.key.clone(),
         "version": entry.version,
         "fingerprint": fingerprint,

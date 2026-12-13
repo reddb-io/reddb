@@ -91,6 +91,7 @@ pub mod geo;
 pub mod grpc;
 pub mod health;
 pub mod index;
+mod json_conversion;
 pub mod json_field;
 pub mod log;
 #[cfg(not(target_family = "wasm"))]

@@ -228,7 +228,7 @@ impl AuditEvent {
     /// Render to a single JSONL line, optionally seeded with a
     /// `prev_hash` for the tamper-evident chain.
     pub fn to_json_line(&self, prev_hash: Option<&str>) -> String {
-        crate::presentation::json_obj! {
+        crate::json_conversion::json_obj! {
             "ts": self.ts,
             "ts_iso": format_iso8601(self.ts as u64),
             "event_id": &self.event_id,
@@ -1046,7 +1046,7 @@ fn archive_pruned_event(pruned: &reddb_file::AuditArchivePrune) -> AuditEvent {
         .filter_map(|path| path.file_name()?.to_str())
         .map(|name| JsonValue::String(name.to_string()))
         .collect();
-    let detail = crate::presentation::json_obj! {
+    let detail = crate::json_conversion::json_obj! {
         "removed": archives.len(),
         "archives": archives,
         "last_removed_hash": pruned.last_removed_hash.as_deref(),
@@ -1203,7 +1203,7 @@ mod tests {
                 .tenant("acme")
                 .resource("instance")
                 .outcome(Outcome::Success)
-                .detail(crate::presentation::json_obj! { "ms": 412.0 })
+                .detail(crate::json_conversion::json_obj! { "ms": 412.0 })
                 .remote_addr("203.0.113.5")
                 .correlation_id("req-42")
                 .build(),

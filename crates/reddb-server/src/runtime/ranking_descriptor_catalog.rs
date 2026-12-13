@@ -303,7 +303,7 @@ fn save(store: &UnifiedStore, entries: &[RankingDescriptor]) {
 }
 
 fn entry_to_json(entry: &RankingDescriptor) -> crate::serde_json::Value {
-    crate::presentation::json_obj! {
+    crate::json_conversion::json_obj! {
         "name": &entry.name,
         "table": &entry.table,
         "column": &entry.column,

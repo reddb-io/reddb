@@ -1509,7 +1509,7 @@ fn encode_row_event_payload(
     after: JsonValue,
     err_label: &str,
 ) -> RedDBResult<Vec<u8>> {
-    let payload = crate::presentation::json_obj! {
+    let payload = crate::json_conversion::json_obj! {
         "event_id": event_id,
         "op": op,
         "collection": collection,
@@ -1893,7 +1893,7 @@ fn emit_collection_lifecycle_event(
         op,
     )?;
     for sub in &subscriptions {
-        let mut map = crate::presentation::json_map! {
+        let mut map = crate::json_conversion::json_map! {
             "event_id": deterministic_event_id(collection, op, lsn, op),
             "op": op,
             "collection": collection,

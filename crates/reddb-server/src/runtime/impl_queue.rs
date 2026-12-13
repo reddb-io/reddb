@@ -3332,7 +3332,7 @@ fn message_id_string(message_id: EntityId) -> String {
 fn delivered_message_json(
     message: crate::runtime::queue_lifecycle::DeliveredMessage,
 ) -> crate::serde_json::Value {
-    crate::presentation::json_obj! {
+    crate::json_conversion::json_obj! {
         "message_id": message_id_string(EntityId::new(message.message_id)),
         "delivery_id": message.delivery_id,
         "payload": message.payload.to_json(),

@@ -530,7 +530,7 @@ pub(super) fn current_unix_ns() -> u64 {
 pub(super) fn metadata_value_to_json(value: &MetadataValue) -> crate::json::Value {
     use crate::json::Value as JV;
     let ref_to_json = |target: &RefTarget| {
-        crate::presentation::json_obj! {
+        crate::json_conversion::json_obj! {
             "collection": target.collection(),
             "entity_id": target.entity_id().raw(),
         }
@@ -554,7 +554,7 @@ pub(super) fn metadata_value_to_json(value: &MetadataValue) -> crate::json::Valu
                 .map(|(k, v)| (k.clone(), metadata_value_to_json(v)))
                 .collect(),
         ),
-        MetadataValue::Geo { lat, lon } => crate::presentation::json_obj! {
+        MetadataValue::Geo { lat, lon } => crate::json_conversion::json_obj! {
             "lat": *lat,
             "lon": *lon,
         },
