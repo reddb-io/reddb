@@ -1264,8 +1264,8 @@ impl RedDBRuntime {
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
-                        let mut retry_checkpoint = std::time::Instant::now();
-                        let mut next_delta = None;
+                        #[cfg(not(target_family = "wasm"))]
+                        let (mut retry_checkpoint, mut next_delta) = (std::time::Instant::now(), None);
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
                         loop {
@@ -1287,6 +1287,7 @@ impl RedDBRuntime {
                                 inner,
                             };
                             rt.try_reclaim_history_tick();
+                            #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {
                                 use super::memory_admission::CLUSTER_DELTA_ROWS;
                                 // Stagger the first cut. Fully replicated ranges otherwise
