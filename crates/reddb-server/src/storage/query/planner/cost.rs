@@ -194,12 +194,8 @@ pub struct CostEstimator {
     default_row_count: f64,
     /// Cost per row scan
     row_scan_cost: f64,
-    /// Cost per index lookup
-    index_lookup_cost: f64,
     /// Cost per hash join probe
     hash_probe_cost: f64,
-    /// Cost per nested loop iteration
-    nested_loop_cost: f64,
     /// Cost per graph edge traversal
     edge_traversal_cost: f64,
     /// Optional stats provider. When present, `estimate_table_cardinality`
@@ -313,9 +309,7 @@ impl CostEstimator {
         Self {
             default_row_count: 1000.0,
             row_scan_cost: 1.0,
-            index_lookup_cost: 0.1,
             hash_probe_cost: 0.5,
-            nested_loop_cost: 2.0,
             edge_traversal_cost: 1.5,
             stats: Arc::new(NullProvider),
         }

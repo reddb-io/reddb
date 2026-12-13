@@ -125,12 +125,6 @@ pub(crate) trait ReadFrame {
         }
     }
 
-    /// AS OF xid floor when AS OF was applied for this statement,
-    /// `None` for live reads. Useful for downstream callers that
-    /// want to gate behaviour on historical-read mode without
-    /// re-parsing the query.
-    fn as_of_floor(&self) -> Option<Xid>;
-
     /// Stable result-cache key for the statement (already mixes
     /// effective tenant + identity).
     fn cache_key(&self) -> &str;
@@ -333,6 +327,7 @@ pub(super) struct StatementExecutionFrame {
     auth_principal: Option<crate::auth::UserId>,
     /// `Some(xid)` when AS OF resolved to a historical xid; `None`
     /// for live reads.
+    #[cfg(test)]
     as_of_floor: Option<Xid>,
     /// True when the statement snapshot can require tuple versions that
     /// current secondary indexes no longer contain.
@@ -594,6 +589,7 @@ impl StatementExecutionFrame {
             effective_scope,
             identity,
             auth_principal: super::execution_context::current_auth_principal(),
+            #[cfg(test)]
             as_of_floor,
             requires_index_fallback,
             hidden_writers_only,
@@ -627,10 +623,6 @@ impl StatementExecutionFrame {
                 self, runtime,
             )),
         }
-    }
-
-    pub(super) fn cache_key(&self) -> &str {
-        &self.cache_key
     }
 
     pub(super) fn can_read_result_cache(&self) -> bool {
@@ -1034,10 +1026,6 @@ impl ReadFrame for StatementExecutionFrame {
         &self.snapshot
     }
 
-    fn as_of_floor(&self) -> Option<Xid> {
-        self.as_of_floor
-    }
-
     fn cache_key(&self) -> &str {
         &self.cache_key
     }
@@ -1123,9 +1111,6 @@ impl ReadFrame for EffectiveScope {
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
-    fn as_of_floor(&self) -> Option<Xid> {
-        None
-    }
     fn cache_key(&self) -> &str {
         ""
     }
@@ -1208,7 +1193,7 @@ impl RedDBRuntime {
 pub(crate) mod test_support {
     use super::{LockIntent, Privilege, ReadFrame};
     use crate::auth::Role;
-    use crate::storage::transaction::snapshot::{Snapshot, Xid};
+    use crate::storage::transaction::snapshot::Snapshot;
     use std::collections::HashSet;
 
     /// A `ReadFrame` impl with hand-set fields. Used by
@@ -1256,9 +1241,6 @@ pub(crate) mod test_support {
         }
         fn snapshot(&self) -> &Snapshot {
             &self.snapshot
-        }
-        fn as_of_floor(&self) -> Option<Xid> {
-            None
         }
         fn cache_key(&self) -> &str {
             ""
@@ -1556,7 +1538,7 @@ mod tests {
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
             .expect("frame builds for SELECT 1");
         let f: &dyn ReadFrame = &frame;
-        assert!(f.as_of_floor().is_none(), "live read has no AS OF floor");
+        assert!(frame.as_of_floor.is_none(), "live read has no AS OF floor");
         assert_eq!(f.snapshot().xid, rt.snapshot_manager().peek_next_xid() - 1);
         assert!(!f.snapshot().sees(rt.snapshot_manager().peek_next_xid(), 0));
 
@@ -1995,7 +1977,7 @@ mod tests {
         )
         .expect("AS OF SNAPSHOT 1 resolves");
         let f: &dyn ReadFrame = &frame;
-        assert_eq!(f.as_of_floor(), Some(1));
+        assert_eq!(frame.as_of_floor, Some(1));
         assert_eq!(f.snapshot().xid, 1);
         assert!(f.snapshot().in_progress.is_empty());
 
