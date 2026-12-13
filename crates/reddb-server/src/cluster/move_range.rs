@@ -212,7 +212,7 @@ pub fn split_range(
     // serving these keys until cutover) with the target enlisted as a replica so
     // the handoff has a valid promotion candidate.
     let mut replicas: Vec<NodeIdentity> = range.replicas().to_vec();
-    if !replicas.contains(&target) {
+    if &target != range.owner() && !replicas.contains(&target) {
         replicas.push(target);
     }
     let moved = RangeOwnership::establish(

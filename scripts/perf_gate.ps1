@@ -56,6 +56,11 @@ try {
             Write-Error "Regression suite failed with exit code $LASTEXITCODE"
             exit $LASTEXITCODE
         }
+        cargo test --locked --release --test grouped_analytics_metrics metrics_scrape -- --nocapture --test-threads=1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Metrics scrape regression failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+        }
         Write-Host "[Stage 1/3] Truth & regression suites PASSED." -ForegroundColor Green
     }
 

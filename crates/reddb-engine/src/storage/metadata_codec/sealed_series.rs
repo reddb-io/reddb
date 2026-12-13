@@ -17,6 +17,15 @@ const MAX_SAMPLES: usize = 8;
 const MAX_RECORD_BYTES: usize = 512;
 const MAX_DECODED_BYTES: usize = MAX_SAMPLES * (2 + MAX_RECORD_BYTES);
 const DAY_NS: u64 = 86_400_000_000_000;
+const SCRAPE_SCOPE: [&str; 7] = [
+    "__tenant_id",
+    "__namespace",
+    "organization_id",
+    "database_id",
+    "environment",
+    "park",
+    "instance",
+];
 // Legacy selectors are 0..MAX_SAMPLES. The high bit signals a bounded block,
 // with [column_len, min_ns:u64 LE, max_ns:u64 LE, column, LZ4 stream].
 const TIMED_SELECTOR: u8 = 0x80;
@@ -55,6 +64,10 @@ pub struct AppendOnlyBlockPolicy {
 #[derive(PartialEq, Eq)]
 enum BlockGroup {
     Series(SeriesDay),
+    Scrape {
+        scope: [String; SCRAPE_SCOPE.len()],
+        day: u64,
+    },
     Rows {
         tenant: Option<String>,
         partition: Option<u64>,
@@ -257,11 +270,23 @@ pub(super) fn select_record(
 }
 
 fn scalar_series(entity: UnifiedEntity) -> Option<(BlockGroup, Option<u64>)> {
-    let EntityData::TimeSeries(point) = entity.data else {
+    let EntityData::TimeSeries(mut point) = entity.data else {
         return None;
     };
     if !point.fields.is_empty() {
         return None;
+    }
+    let day = point.timestamp_ns / DAY_NS;
+    // Consecutive remote_write samples often differ in metric or histogram bucket.
+    // Only the compression key is shared. Each frame retains its full label set.
+    if point.series_id.is_none()
+        && point.tags.contains_key("__reddb_kind")
+        && SCRAPE_SCOPE
+            .iter()
+            .all(|key| point.tags.get(*key).is_some_and(|value| !value.is_empty()))
+    {
+        let scope = SCRAPE_SCOPE.map(|key| point.tags.remove(key).expect("checked scope"));
+        return Some((BlockGroup::Scrape { scope, day }, Some(point.timestamp_ns)));
     }
     let mut labels: Vec<_> = point.tags.into_iter().collect();
     labels.sort_unstable();
@@ -270,7 +295,7 @@ fn scalar_series(entity: UnifiedEntity) -> Option<(BlockGroup, Option<u64>)> {
             metric: point.metric,
             series_id: point.series_id,
             labels,
-            day: point.timestamp_ns / DAY_NS,
+            day,
         }),
         Some(point.timestamp_ns),
     ))
@@ -385,7 +410,7 @@ pub fn pack_checkpoint_records(
                 continue;
             }
             let column = match &group {
-                BlockGroup::Series(_) => "",
+                BlockGroup::Series(_) | BlockGroup::Scrape { .. } => "",
                 BlockGroup::Rows { .. } => row_policy
                     .and_then(|policy| policy.time_partition.as_ref())
                     .map_or("", |(column, _)| column.as_str()),
@@ -423,6 +448,48 @@ pub fn pack_checkpoint_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrape_group_respects_source_and_day_boundaries() {
+        use crate::storage::entity::{EntityId, EntityKind, TimeSeriesData, TimeSeriesPointKind};
+
+        let mut point = TimeSeriesData {
+            metric: "requests_total".into(),
+            series_id: None,
+            timestamp_ns: DAY_NS - 1,
+            value: 42.0,
+            tags: SCRAPE_SCOPE
+                .map(|key| (key.to_owned(), key.to_owned()))
+                .into(),
+            fields: Default::default(),
+        };
+        point.tags.insert("__reddb_kind".into(), "counter".into());
+        let group = |point: &TimeSeriesData| {
+            let kind = EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+                series: "telemetry".into(),
+                metric: point.metric.clone(),
+            }));
+            let data = EntityData::TimeSeries(Box::new(point.clone()));
+            scalar_series(UnifiedEntity::new(EntityId::new(1), kind, data))
+                .unwrap()
+                .0
+        };
+        let original = group(&point);
+        point.metric = "duration_seconds_bucket".into();
+        point.tags.insert("le".into(), "0.25".into());
+        assert!(original == group(&point));
+        for key in SCRAPE_SCOPE {
+            let mut other = point.clone();
+            other.tags.insert(key.into(), "another-source".into());
+            assert!(original != group(&other), "crossed {key}");
+            other.tags.remove(key);
+            assert!(matches!(group(&other), BlockGroup::Series(_)));
+        }
+        point.timestamp_ns += 1;
+        assert!(original != group(&point));
+        point.series_id = Some(1);
+        assert!(matches!(group(&point), BlockGroup::Series(_)));
+    }
 
     #[test]
     fn scan_cache_charges_hits_and_replaces_the_previous_stream() {

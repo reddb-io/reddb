@@ -244,6 +244,13 @@ def main() -> int:
             ],
             cwd=repo_root,
         )
+        run_cmd(
+            [
+                "cargo", "test", "--locked", "--release", "--test", "grouped_analytics_metrics",
+                "metrics_scrape", "--", "--nocapture", "--test-threads=1",
+            ],
+            cwd=repo_root,
+        )
         print("[Stage 1/3] Truth & regression suites PASSED.", flush=True)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

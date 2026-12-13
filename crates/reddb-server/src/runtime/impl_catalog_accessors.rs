@@ -860,6 +860,93 @@ mod checkpoint_cut_test {
     }
 
     #[test]
+    fn cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit() {
+        use crate::runtime::memory_admission::CLUSTER_DELTA_ROWS;
+        use crate::storage::unified::store::take_republished_collections;
+        const CHILD: &str = "REDDB_TEST_CLUSTER_DELTA_PATH";
+        let options = |path: &Path| {
+            RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap()
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            let db = RedDBRuntime::with_options(options(Path::new(&path))).unwrap();
+            assert!(db.db().is_paged());
+            db.execute_query("CREATE TABLE changes (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            db.execute_query("INSERT INTO changes (id) VALUES (0)")
+                .unwrap();
+            db.checkpoint().unwrap();
+            for start in (1..CLUSTER_DELTA_ROWS).step_by(512) {
+                let values = (start..(start + 512).min(CLUSTER_DELTA_ROWS))
+                    .map(|id| format!("({id})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
+                    .unwrap();
+            }
+            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            db.execute_query(&format!(
+                "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
+            ))
+            .unwrap();
+            let (ready, cut) = mpsc::channel();
+            let (resume, proceed) = mpsc::channel();
+            let worker = db.clone();
+            let handle = thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    CUT.set(Some((ready, proceed)));
+                    assert!(worker.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+                    let copies = take_republished_collections();
+                    assert!(
+                        !copies.iter().any(|s| s.starts_with("changes:")),
+                        "{copies:?}"
+                    );
+                })
+                .unwrap();
+            cut.recv_timeout(Duration::from_secs(60))
+                .expect("published delta");
+            db.execute_query("INSERT INTO changes (id) VALUES (-1)")
+                .unwrap();
+            resume.send(()).unwrap();
+            handle.join().unwrap();
+            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            std::process::exit(72);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cluster-delta.rdb");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime::impl_catalog_accessors::checkpoint_cut_test::cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit", "--nocapture"])
+            .env(CHILD, &path)
+            .output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(72),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let db = RedDBRuntime::with_options(options(&path)).unwrap();
+        let mut ids: Vec<_> = db
+            .execute_query("SELECT id FROM changes")
+            .unwrap()
+            .result
+            .records
+            .into_iter()
+            .map(|r| {
+                r.get("id")
+                    .unwrap()
+                    .display_string()
+                    .parse::<i64>()
+                    .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (-1..=CLUSTER_DELTA_ROWS as i64).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn completed_metadata_pass_preserves_post_snapshot_sql_and_sketch() {
         const CHILD: &str = "REDDB_TEST_POST_SNAPSHOT_SQL_AND_SKETCH";
         const INTERRUPT: &str = "REDDB_TEST_INTERRUPT_METADATA_PASS";

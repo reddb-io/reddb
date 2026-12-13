@@ -490,7 +490,8 @@ fn medium_inline_values_keep_large_keys_and_overflow_replacements_intact() {
         key[..8].copy_from_slice(&id.to_be_bytes());
         key
     };
-    let value = noise(4096);
+    let limit = reddb_engine::storage::btree::value_layout::OVERFLOW_THRESHOLD;
+    let value = noise(limit);
     for id in 0..128 {
         tree.insert(&key(id), &value)
             .expect("maximum key and medium value");
@@ -506,7 +507,7 @@ fn medium_inline_values_keep_large_keys_and_overflow_replacements_intact() {
     };
     assert_eq!(overflow_pages(), 0);
     for _ in 0..6 {
-        let overflow = noise(4097);
+        let overflow = noise(limit + 1);
         tree.upsert(&key(64), &overflow)
             .expect("grow beyond inline capacity");
         assert_eq!(

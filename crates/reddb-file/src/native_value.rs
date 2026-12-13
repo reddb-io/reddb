@@ -6,7 +6,9 @@ use reddb_types::Value;
 
 #[path = "native_value/compact.rs"]
 mod compact;
-pub use compact::StorageValueWriter;
+pub use compact::{ReplicaCompression, StorageValueWriter};
+
+const NATIVE_COMPRESS_THRESHOLD: usize = 2048;
 
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
@@ -408,8 +410,7 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             // C3 TOAST: compress Text values > 2 KiB with zstd.
             // Type 0x85 = compressed Text; type 5 = uncompressed (existing).
             // Layout for 0x85: [0x85][orig_len: varuint][comp_len: varuint][compressed bytes]
-            const TEXT_COMPRESS_THRESHOLD: usize = 2048;
-            if s.len() >= TEXT_COMPRESS_THRESHOLD {
+            if s.len() >= NATIVE_COMPRESS_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(s.as_bytes(), 3) {
                     if compressed.len() < s.len() {
                         buf.push(0x85); // compressed Text marker
@@ -427,8 +428,7 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
         Value::Blob(bytes) => {
             // C3 TOAST: compress Blob values > 2 KiB with zstd.
             // Type 0x86 = compressed Blob; type 6 = uncompressed (existing).
-            const BLOB_COMPRESS_THRESHOLD: usize = 2048;
-            if bytes.len() >= BLOB_COMPRESS_THRESHOLD {
+            if bytes.len() >= NATIVE_COMPRESS_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(bytes.as_slice(), 3) {
                     if compressed.len() < bytes.len() {
                         buf.push(0x86); // compressed Blob marker

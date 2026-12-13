@@ -1939,14 +1939,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         }
 
-        // IDs are compact; page images are not. At 16 KiB per page, staging
-        // 256 images plus one DWB frame uses about 5 MiB, independently of
-        // the dirty cache size. Publish the header only after every batch.
-        const FLUSH_BATCH_PAGES: usize = 256;
         if !dirty_pages.is_empty() {
             synced_after_writes = false;
         }
-        for batch in dirty_pages.chunks(FLUSH_BATCH_PAGES) {
+        for batch in dirty_pages.chunks(Self::FLUSH_BATCH_PAGES) {
             self.write_dirty_page_batch(batch)?;
         }
         self.evictions_written.fetch_add(
@@ -1954,25 +1950,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             std::sync::atomic::Ordering::SeqCst,
         );
         drop(dirty_pages);
-        // Batch dirty IDs, not every resident ID: otherwise a few edits in
-        // a mostly clean cache pay a protected write per cache-sized slice.
-        // Physical order also avoids arbitrary seeks among each batch's homes.
-        let mut page_ids = self.cache.dirty_page_ids(usize::MAX);
-        page_ids.sort_unstable();
-        if !page_ids.is_empty() {
+        if self.write_cached_pages(usize::MAX)? != 0 {
             synced_after_writes = false;
-        }
-        if self.bounded_writeback()? {
-            for id in page_ids {
-                if let Some(page) = self.cache.flush_dirty_page(id) {
-                    self.write_dirty_page_batch(&[(id, page)])?;
-                }
-            }
-        } else {
-            for ids in page_ids.chunks(FLUSH_BATCH_PAGES) {
-                let pages = self.cache.flush_dirty_pages(ids);
-                self.write_dirty_page_batch(&pages)?;
-            }
         }
 
         // Write header if dirty (`commit_superblock` calls `file.sync_all()`).
@@ -1982,6 +1961,33 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         Ok(synced_after_writes)
+    }
+
+    // 256 images plus one DWB frame use about 5 MiB regardless of cache size.
+    const FLUSH_BATCH_PAGES: usize = 256;
+
+    fn write_cached_pages(&self, max: usize) -> Result<usize, PagerError> {
+        // Batch dirty IDs, not every resident ID: otherwise a few edits in
+        // a mostly clean cache pay a protected write per cache-sized slice.
+        // Physical order also avoids arbitrary seeks among each batch's homes.
+        let mut page_ids = self.cache.dirty_page_ids(max);
+        page_ids.sort_unstable();
+        let mut written = 0;
+        if self.bounded_writeback()? {
+            for id in page_ids {
+                if let Some(page) = self.cache.flush_dirty_page(id) {
+                    self.write_dirty_page_batch(&[(id, page)])?;
+                    written += 1;
+                }
+            }
+        } else {
+            for ids in page_ids.chunks(Self::FLUSH_BATCH_PAGES) {
+                let pages = self.cache.flush_dirty_pages(ids);
+                self.write_dirty_page_batch(&pages)?;
+                written += pages.len();
+            }
+        }
+        Ok(written)
     }
 
     fn write_dirty_page_batch(&self, pages: &[(u32, Page)]) -> Result<(), PagerError> {
@@ -2267,22 +2273,18 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn flush_some_dirty(&self, max: usize) -> Result<usize, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only || max == 0 {
+        if self.config.read_only || max == 0 || self.batch_active()? {
             return Ok(0);
         }
-        let dirty_pages = self.cache.flush_some_dirty(max);
-        if dirty_pages.is_empty() {
-            return Ok(0);
-        }
-        let count = dirty_pages.len();
-        // WAL-first: every cached dirty page carries an LSN that the
-        // WAL must have already persisted. The full `flush()` path
-        // enforces this with `wal.flush(max_lsn)`; here we simply
-        // write through the pager — safe because callers only reach
-        // this path via the bgwriter, which runs asynchronously
-        // alongside normal commits that already respect WAL-first.
-        for (page_id, page) in dirty_pages {
-            self.write_page(page_id, page)?;
+        let count = self.write_cached_pages(max)?;
+        // Unpublished pages can skip the DWB. Drain their data now without
+        // publishing the allocator or the manifest ahead of the final sync.
+        if count != 0 {
+            if let Err(error) = self.file_lock()?.sync_data() {
+                self.writeback_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(error.into());
+            }
         }
         Ok(count)
     }
