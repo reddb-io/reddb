@@ -1,29 +1,18 @@
 //! Persisted bloom-segment frame shared by storage/index owners.
 
-use std::fmt;
-
 use crate::BLOOM_SEGMENT_V2_MAGIC;
 
 pub const BLOOM_SEGMENT_HEADER_LEN: usize = 1 + 1 + 4;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BloomSegmentFrameError {
+    #[error("bloom header too short")]
     TooShort,
+    #[error("bloom header magic mismatch")]
     BadMagic,
+    #[error("bloom header length mismatch")]
     LengthMismatch,
 }
-
-impl fmt::Display for BloomSegmentFrameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooShort => write!(f, "bloom header too short"),
-            Self::BadMagic => write!(f, "bloom header magic mismatch"),
-            Self::LengthMismatch => write!(f, "bloom header length mismatch"),
-        }
-    }
-}
-
-impl std::error::Error for BloomSegmentFrameError {}
 
 pub fn encode_bloom_segment_frame(inserted: u32, bloom_blob: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(BLOOM_SEGMENT_HEADER_LEN + bloom_blob.len());

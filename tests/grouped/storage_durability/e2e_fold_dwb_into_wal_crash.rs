@@ -3,9 +3,7 @@
 //! closed. Select a live payload page rather than the file tail, which may be
 //! free after tree replacement or live after sparse checkpoint reuse.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::storage::engine::{Page, PAGE_SIZE};
 use reddb::{
@@ -80,6 +78,25 @@ fn corrupt_live_page(path: &Path, stage_recovery_image: bool) -> u32 {
             .expect("seek DWB");
         file.write_all(&frame).expect("stage recovery image");
         file.sync_all().expect("DWB durable before torn home write");
+
+        // An unreferenced frame is stale. Simulate the durable Ready slot the
+        // pager publishes before the first home write.
+        use reddb_file::file_format as f;
+        let active = f::select_paged_superblock(&bytes).unwrap();
+        let start = active.copy_index * f::PAGED_SUPERBLOCK_SLOT_SIZE;
+        let mut slot = bytes[start..start + f::PAGED_SUPERBLOCK_SLOT_SIZE].to_vec();
+        let ready = f::DwbPublication {
+            phase: f::DwbPhase::Ready,
+            frame_bytes: frame.len().try_into().unwrap(),
+            digest: f::dwb_frame_digest(&frame),
+        };
+        f::set_database_header_dwb_publication(&mut slot, Some(ready)).unwrap();
+        let next = f::paged_superblock_next_copy(Some(active));
+        f::seal_paged_superblock_slot(&mut slot, next, active.generation + 1).unwrap();
+        file.seek(SeekFrom::Start(f::paged_superblock_slot_offset(next)))
+            .unwrap();
+        file.write_all(&slot).unwrap();
+        file.sync_all().unwrap();
     }
     file.seek(SeekFrom::Start(page_offset + 128))
         .expect("seek payload");

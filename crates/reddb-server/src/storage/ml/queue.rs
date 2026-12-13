@@ -45,10 +45,7 @@ impl JobHandle {
     /// retry a checkpoint can move progress backwards.
     pub fn set_progress(&self, progress: u8) {
         let snapshot = {
-            let mut guard = match self.shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = find_job_mut(&mut guard.jobs, self.id) {
                 if !job.is_terminal() {
                     job.progress = progress.min(100);
@@ -69,10 +66,7 @@ impl JobHandle {
     /// should poll this at safe boundaries (per batch / per
     /// generation) and return promptly on a positive.
     pub fn is_cancelled(&self) -> bool {
-        let guard = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .jobs
             .iter()
@@ -140,7 +134,6 @@ struct QueueState {
 #[derive(Clone)]
 pub struct MlJobQueue {
     shared: Arc<Shared>,
-    worker_fn: MlWorkFn,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -230,11 +223,6 @@ impl MlJobQueue {
         }
 
         let workers = Arc::new(Mutex::new(Vec::with_capacity(worker_count.max(1))));
-        let queue = MlJobQueue {
-            shared: Arc::clone(&shared),
-            worker_fn: Arc::clone(&worker_fn),
-            workers: Arc::clone(&workers),
-        };
         for _ in 0..worker_count.max(1) {
             let shared_w = Arc::clone(&shared);
             let worker_fn_w = Arc::clone(&worker_fn);
@@ -243,7 +231,7 @@ impl MlJobQueue {
                 guard.push(handle);
             }
         }
-        queue
+        MlJobQueue { shared, workers }
     }
 
     /// Enqueue a new job. Returns the assigned id so the caller can
@@ -255,10 +243,7 @@ impl MlJobQueue {
         spec_json: impl Into<String>,
     ) -> MlJobId {
         let snapshot = {
-            let mut guard = match self.shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = guard.next_id;
             guard.next_id = guard.next_id.saturating_add(1);
             let job = MlJob::new(id, kind, target_name.into(), spec_json.into());
@@ -274,20 +259,14 @@ impl MlJobQueue {
 
     /// Fetch a job by id.
     pub fn get(&self, id: MlJobId) -> Option<MlJob> {
-        let guard = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.jobs.iter().find(|j| j.id == id).cloned()
     }
 
     /// Snapshot every job (terminal + live). Callers use this to
     /// back `SELECT * FROM ML_JOBS`.
     pub fn list(&self) -> Vec<MlJob> {
-        let guard = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.jobs.clone()
     }
 
@@ -296,10 +275,7 @@ impl MlJobQueue {
     /// terminal state or does not exist.
     pub fn cancel(&self, id: MlJobId) -> bool {
         let snapshot = {
-            let mut guard = match self.shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(job) = find_job_mut(&mut guard.jobs, id) else {
                 return false;
             };
@@ -325,10 +301,7 @@ impl MlJobQueue {
     /// This waits for running and already queued jobs to finish.
     pub fn shutdown(&self) {
         {
-            let mut guard = match self.shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutting_down = true;
         }
         self.shared.signal.notify_all();
@@ -350,10 +323,10 @@ fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
         // Claim the next queued job, marking it running in the same
         // critical section so two workers can't pick the same one.
         let (next_id, running_snapshot) = {
-            let guard = match shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut guard = match shared
                 .signal
                 .wait_while(guard, |s| s.pending.is_empty() && !s.shutting_down)
@@ -392,10 +365,10 @@ fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
         let outcome = (worker_fn)(handle);
 
         let post_snapshot = {
-            let mut guard = match shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(job) = find_job_mut(&mut guard.jobs, next_id) {
                 // The operator may have cancelled mid-flight — respect
                 // that state rather than overwriting it.

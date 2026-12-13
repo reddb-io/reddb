@@ -1,3 +1,7 @@
+use reddb_engine::query::records::{
+    runtime_table_record_from_entity_ref_projected, runtime_table_record_lean,
+    runtime_table_record_lean_ref, runtime_table_record_with_col_indices,
+};
 use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_engine::storage::entity_codec::{read_entity_binary, write_entity_binary};
 use reddb_engine::storage::manager::SegmentManager;
@@ -26,6 +30,10 @@ fn encoded(row: &UnifiedEntity) -> Vec<u8> {
     out
 }
 
+fn decode_row(bytes: &[u8]) -> UnifiedEntity {
+    read_entity_binary(bytes, &mut 0, STORE_VERSION_V11).expect("valid recovery fixture")
+}
+
 #[test]
 fn named_snapshot_recovery_does_not_expand_the_resident_working_set() {
     let live = SegmentManager::new("telemetry");
@@ -33,19 +41,11 @@ fn named_snapshot_recovery_does_not_expand_the_resident_working_set() {
     live.bulk_insert((1..=4096).map(|id| named_row(id, false)).collect())
         .expect("valid recovery fixture");
     for id in 1..=4096 {
-        let image = encoded(&named_row(id, false));
-        let row =
-            read_entity_binary(&image, &mut 0, STORE_VERSION_V11).expect("valid recovery fixture");
         recovered
-            .restore_snapshot_entity(row)
+            .restore_snapshot_entity(decode_row(&encoded(&named_row(id, false))))
             .expect("valid recovery fixture");
     }
-    recovered.set_column_schema_if_empty(
-        live.column_schema()
-            .expect("valid recovery fixture")
-            .as_ref()
-            .clone(),
-    );
+    recovered.set_column_schema_if_empty(live.column_schema().expect("schema").as_ref().clone());
     assert_eq!(recovered.compact_recovered_rows(), 0);
     eprintln!(
         "live={} recovered={}",
@@ -83,12 +83,8 @@ fn named_snapshot_recovery_does_not_expand_the_resident_working_set() {
 fn compaction_preserves_dynamic_shapes_and_captured_cursors() {
     let manager = SegmentManager::new("telemetry");
     for id in 1..=8 {
-        let bytes = encoded(&named_row(id, false));
         manager
-            .insert(
-                read_entity_binary(&bytes, &mut 0, STORE_VERSION_V11)
-                    .expect("valid recovery fixture"),
-            )
+            .insert(decode_row(&encoded(&named_row(id, false))))
             .expect("valid recovery fixture");
     }
     assert_eq!(
@@ -97,19 +93,14 @@ fn compaction_preserves_dynamic_shapes_and_captured_cursors() {
         "never guess a missing schema"
     );
     let original: Vec<_> = (1..=8)
-        .map(|id| {
-            encoded(
-                &manager
-                    .get(EntityId::new(id))
-                    .expect("valid recovery fixture"),
-            )
-        })
+        .map(|id| encoded(&manager.get(EntityId::new(id)).expect("row")))
         .collect();
-    let schema = (0..16)
-        .rev()
-        .map(|i| format!("telemetry_dimension_{i:02}"))
-        .collect();
-    manager.set_column_schema_if_empty(schema);
+    manager.set_column_schema_if_empty(
+        (0..16)
+            .rev()
+            .map(|i| format!("telemetry_dimension_{i:02}"))
+            .collect(),
+    );
     manager.force_seal().expect("valid recovery fixture");
     let cursor = manager.physical_scan_cursor();
     let before = manager.resident_bytes();
@@ -126,7 +117,7 @@ fn compaction_preserves_dynamic_shapes_and_captured_cursors() {
             .get(EntityId::new(id))
             .expect("valid recovery fixture");
         assert_eq!(
-            row.data.as_row().expect("valid recovery fixture").columns[0],
+            row.data.as_row().expect("row").columns[0],
             Value::Integer(id as i64 + 15)
         );
         assert_eq!(
@@ -144,7 +135,7 @@ fn compaction_preserves_dynamic_shapes_and_captured_cursors() {
         "dynamic fields are retained"
     );
     assert_eq!(
-        encoded(&manager.get(extra.id).expect("valid recovery fixture")),
+        encoded(&manager.get(extra.id).expect("row")),
         encoded(&extra)
     );
 }
@@ -161,10 +152,7 @@ fn repeated_named_recovery_keeps_memory_and_every_native_record_stable() {
         let recovered = SegmentManager::new("telemetry");
         for image in &images {
             recovered
-                .restore_snapshot_entity(
-                    read_entity_binary(image, &mut 0, STORE_VERSION_V11)
-                        .expect("valid recovery fixture"),
-                )
+                .restore_snapshot_entity(decode_row(image))
                 .expect("valid recovery fixture");
         }
         recovered.set_column_schema_if_empty(schema.clone());
@@ -172,13 +160,7 @@ fn repeated_named_recovery_keeps_memory_and_every_native_record_stable() {
         let bytes = recovered.resident_bytes();
         assert_eq!(*warm_bytes.get_or_insert(bytes), bytes);
         images = (1..=256)
-            .map(|id| {
-                encoded(
-                    &recovered
-                        .get(EntityId::new(id))
-                        .expect("valid recovery fixture"),
-                )
-            })
+            .map(|id| encoded(&recovered.get(EntityId::new(id)).expect("row")))
             .collect();
         assert_eq!(
             images, original,
@@ -198,20 +180,13 @@ fn recovery_compacts_each_row_when_its_schema_is_already_known() {
     for id in 1..=256 {
         let bytes = encoded(&named_row(id, false));
         manager
-            .restore_snapshot_entity(
-                read_entity_binary(&bytes, &mut 0, STORE_VERSION_V11)
-                    .expect("valid recovery fixture"),
-            )
+            .restore_snapshot_entity(decode_row(&bytes))
             .expect("valid recovery fixture");
         let row = manager
             .get(EntityId::new(id))
             .expect("valid recovery fixture");
         assert!(
-            row.data
-                .as_row()
-                .expect("valid recovery fixture")
-                .named
-                .is_none(),
+            row.data.as_row().expect("row").named.is_none(),
             "compaction after the full snapshot loads is too late for its memory peak"
         );
         assert_eq!(encoded(&row), bytes);
@@ -229,20 +204,12 @@ fn recovery_shares_dynamic_row_shapes_without_declaring_columns_or_unbounded_cac
         ));
         let bytes = encoded(&row);
         manager
-            .restore_snapshot_entity(
-                read_entity_binary(&bytes, &mut 0, STORE_VERSION_V11)
-                    .expect("valid recovery fixture"),
-            )
+            .restore_snapshot_entity(decode_row(&bytes))
             .expect("valid recovery fixture");
         let recovered = manager.get(row.id).expect("valid recovery fixture");
         assert_eq!(encoded(&recovered), bytes);
         assert_eq!(
-            recovered
-                .data
-                .as_row()
-                .expect("valid recovery fixture")
-                .named
-                .is_none(),
+            recovered.data.as_row().expect("row").named.is_none(),
             id <= 16,
             "shape cache is capped"
         );
@@ -262,18 +229,9 @@ fn compiled_projection_rejects_a_different_explicit_row_shape() {
         schema: Some(std::sync::Arc::new(vec!["a_dimension".into(), "id".into()])),
     });
     let columns = vec!["id".into()];
-    assert!(
-        reddb_engine::query::records::runtime_table_record_with_col_indices(
-            &entity,
-            &columns,
-            &[(0, 0)]
-        )
-        .is_none()
-    );
-    let row = reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
-        &entity, &columns,
-    )
-    .expect("valid recovery fixture");
+    assert!(runtime_table_record_with_col_indices(&entity, &columns, &[(0, 0)]).is_none());
+    let row = runtime_table_record_from_entity_ref_projected(&entity, &columns)
+        .expect("valid recovery fixture");
     assert_eq!(row.get("id"), Some(&Value::Integer(7)));
 }
 
@@ -310,7 +268,6 @@ fn recovery_preserves_named_system_metadata_for_bootstrap_readers() {
 
 #[test]
 fn recovered_documents_keep_promoted_fields_in_lean_reads() {
-    use reddb_engine::query::records::{runtime_table_record_lean, runtime_table_record_lean_ref};
     let manager = SegmentManager::new("documents");
     let mut body = Vec::new();
     reddb_types::document_body_codec::encode(

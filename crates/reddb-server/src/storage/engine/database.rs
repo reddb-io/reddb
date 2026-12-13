@@ -83,39 +83,30 @@ impl Default for DatabaseConfig {
 }
 
 /// Database error types
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
     /// I/O error
+    #[error("I/O error: {0}")]
     Io(io::Error),
     /// Pager error
+    #[error("Pager error: {0}")]
     Pager(String),
     /// Internal lock was poisoned by a panic
+    #[error("Lock poisoned: {0}")]
     LockPoisoned(&'static str),
     /// Transaction error
+    #[error("Transaction error: {0}")]
     Transaction(TxError),
     /// Checkpoint error
+    #[error("Checkpoint error: {0}")]
     Checkpoint(CheckpointError),
     /// Database is read-only
+    #[error("Database is read-only")]
     ReadOnly,
     /// Database is closed
+    #[error("Database is closed")]
     Closed,
 }
-
-impl std::fmt::Display for DatabaseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {}", e),
-            Self::Pager(msg) => write!(f, "Pager error: {}", msg),
-            Self::LockPoisoned(name) => write!(f, "Lock poisoned: {}", name),
-            Self::Transaction(e) => write!(f, "Transaction error: {}", e),
-            Self::Checkpoint(e) => write!(f, "Checkpoint error: {}", e),
-            Self::ReadOnly => write!(f, "Database is read-only"),
-            Self::Closed => write!(f, "Database is closed"),
-        }
-    }
-}
-
-impl std::error::Error for DatabaseError {}
 
 impl From<io::Error> for DatabaseError {
     fn from(e: io::Error) -> Self {
@@ -163,7 +154,6 @@ pub struct Database {
     /// Background writer handle (P6.T1). `None` when the database
     /// runs in read-only mode or the spawn failed. Dropping the
     /// handle signals the writer thread to exit at the next round.
-    #[allow(dead_code)]
     bgwriter: Option<crate::storage::cache::bgwriter::BgWriterHandle>,
 }
 

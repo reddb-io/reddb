@@ -202,9 +202,7 @@ impl TableRowVersionStore for Versions {
         self.history_reads.set(self.history_reads.get() + 1);
         self.history
             .iter()
-            .filter(|entity| {
-                entity.kind.collection() == collection && entity.logical_id() == logical_id
-            })
+            .filter(|e| e.kind.collection() == collection && e.logical_id() == logical_id)
             .cloned()
             .collect()
     }
@@ -235,17 +233,11 @@ fn entity_logical_version_selection() {
         history_reads: Cell::new(0),
     };
     let select = |ctx: &SnapshotContext, history, allowed: bool| {
-        resolve_logical_id(
-            &versions,
-            "accounts",
-            EntityId::new(1024),
-            history,
-            |entity| {
-                allowed
-                    && matches!(entity.kind, EntityKind::TableRow { .. })
-                    && visibility_check(ctx, entity.xmin, entity.xmax)
-            },
-        )
+        resolve_logical_id(&versions, "accounts", EntityId::new(1024), history, |e| {
+            allowed
+                && matches!(e.kind, EntityKind::TableRow { .. })
+                && visibility_check(ctx, e.xmin, e.xmax)
+        })
     };
     assert_eq!(
         select(&captured, true, true)

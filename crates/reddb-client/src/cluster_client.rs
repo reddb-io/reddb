@@ -9,6 +9,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use reddb_wire::auth::{bearer_authorization_value, AUTHORIZATION_HEADER};
 use reddb_wire::MovedRedirect;
 use serde_json::Value as SerdeValue;
 
@@ -87,7 +88,7 @@ impl ClusterHttpClient {
             let url = format!("{seed}/cluster/topology");
             let mut req = self.agent.get(&url);
             if let Some(token) = &self.bearer_token {
-                req = req.header("Authorization", &format!("Bearer {token}"));
+                req = req.header(AUTHORIZATION_HEADER, bearer_authorization_value(token));
             }
             match req.call() {
                 Ok(mut resp) if resp.status().as_u16() == 200 => {
@@ -123,11 +124,13 @@ impl ClusterHttpClient {
                                 slot_start: r
                                     .get("slot_start")
                                     .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(0) as u16,
+                                    .unwrap_or(0)
+                                    as u16,
                                 slot_end: r
                                     .get("slot_end")
                                     .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(16_384) as u16,
+                                    .unwrap_or(16_384)
+                                    as u16,
                                 owner_id: r
                                     .get("owner_id")
                                     .and_then(SerdeValue::as_str)
@@ -220,7 +223,9 @@ impl ClusterHttpClient {
         let deadline = Instant::now() + self.failover_retry_budget;
         let mut target = self
             .target_owner_for(collection, shard_key)
-            .ok_or_else(|| ClientError::new(ErrorCode::InvalidUri, "no cluster seeds configured"))?;
+            .ok_or_else(|| {
+                ClientError::new(ErrorCode::InvalidUri, "no cluster seeds configured")
+            })?;
         let mut attempts = 0usize;
 
         loop {
@@ -325,7 +330,7 @@ impl ClusterHttpClient {
             .post(&url)
             .header("Content-Type", "application/json");
         if let Some(token) = &self.bearer_token {
-            req = req.header("Authorization", &format!("Bearer {token}"));
+            req = req.header(AUTHORIZATION_HEADER, bearer_authorization_value(token));
         }
         let mut resp = req
             .send(body_str.as_bytes())
@@ -544,7 +549,10 @@ mod tests {
                     ("200 OK", json)
                 } else if req.contains("SYNTAX_BROKEN") {
                     bad_queries_srv.fetch_add(1, Ordering::SeqCst);
-                    ("400 Bad Request", r#"{"ok":false,"error":"syntax error"}"#.into())
+                    (
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"syntax error"}"#.into(),
+                    )
                 } else {
                     ("200 OK", r#"{"ok":true,"result":{"records":[]}}"#.into())
                 };

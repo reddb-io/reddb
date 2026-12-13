@@ -28,6 +28,23 @@ macro_rules! buggify {
     }};
 }
 
+// Use the decoder's own invalid() constructor to preserve its error kind.
+macro_rules! invalid_if {
+    ($condition:expr, $message:expr $(,)?) => {
+        if $condition {
+            return Err(invalid($message));
+        }
+    };
+}
+
+macro_rules! invalid_data_if {
+    ($condition:expr, $message:expr $(,)?) => {
+        if $condition {
+            return Err(invalid_data($message));
+        }
+    };
+}
+
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 #[cfg(target_has_atomic = "64")]
@@ -248,23 +265,22 @@ pub use graph_table_index::{
 };
 pub use layout::{
     audit_log_rotated_compressed_path, audit_log_rotated_plain_path, control_plane_log_path,
-    data_file_name, default_database_path, default_service_database_path,
-    election_last_vote_path, embedded_writer_lock_path, engine_wal_path, legacy_audit_log_path,
-    legacy_logical_slots_path, legacy_logical_slots_temp_path, legacy_slow_query_log_path,
-    local_cas_lock_path, local_upload_temp_path, logical_wal_path, logical_wal_path_in,
-    logical_wal_temp_path, pager_dwb_path, pager_dwb_shadow_path, pager_legacy_wal_path,
-    pager_shadow_sidecar_paths, parse_audit_log_rotated_timestamp, physical_export_data_path,
-    physical_metadata_binary_path, physical_metadata_journal_path,
-    physical_metadata_journal_prefix, physical_metadata_json_path, primary_replica_root,
-    primary_wal_segment_file_name, rebootstrap_intent_log_path, rebootstrap_pending_path,
-    rebootstrap_previous_path, rebootstrap_ready_marker_path, rebootstrap_staging_root,
-    relay_segment_relative_path, replication_term_path, serverless_cache_root,
-    serverless_namespace, serverless_root, shm_path, sibling_path, sidecar_file_name,
-    store_commit_coord_temp_wal_file_name, store_commit_coord_temp_wal_path, support_dir_for,
-    temp_path, temp_path_in, unified_wal_path, unified_wal_path_in, witness_control_plane_log_path,
-    witness_last_vote_path, witness_term_path, witness_watermark_path, LayoutOverrides,
-    LayoutToggles, LogDestination, LogRoutingOverrides, StorageLayout, TieredLayoutPaths,
-    DEFAULT_DATABASE_FILE_NAME, DEFAULT_SERVICE_DATABASE_PATH,
+    data_file_name, default_database_path, default_service_database_path, election_last_vote_path,
+    embedded_writer_lock_path, engine_wal_path, legacy_audit_log_path, legacy_logical_slots_path,
+    legacy_logical_slots_temp_path, legacy_slow_query_log_path, local_cas_lock_path,
+    local_upload_temp_path, logical_wal_path, logical_wal_path_in, logical_wal_temp_path,
+    pager_dwb_path, pager_dwb_shadow_path, pager_legacy_wal_path, pager_shadow_sidecar_paths,
+    parse_audit_log_rotated_timestamp, physical_export_data_path, physical_metadata_binary_path,
+    physical_metadata_journal_path, physical_metadata_journal_prefix, physical_metadata_json_path,
+    primary_replica_root, primary_wal_segment_file_name, rebootstrap_intent_log_path,
+    rebootstrap_pending_path, rebootstrap_previous_path, rebootstrap_ready_marker_path,
+    rebootstrap_staging_root, relay_segment_relative_path, replication_term_path,
+    serverless_cache_root, serverless_namespace, serverless_root, shm_path, sibling_path,
+    sidecar_file_name, store_commit_coord_temp_wal_file_name, store_commit_coord_temp_wal_path,
+    support_dir_for, temp_path, temp_path_in, unified_wal_path, unified_wal_path_in,
+    witness_control_plane_log_path, witness_last_vote_path, witness_term_path,
+    witness_watermark_path, LayoutOverrides, LayoutToggles, LogDestination, LogRoutingOverrides,
+    StorageLayout, TieredLayoutPaths, DEFAULT_DATABASE_FILE_NAME, DEFAULT_SERVICE_DATABASE_PATH,
 };
 pub use local_backend::{local_backend_atomic_upload, local_backend_download};
 pub use logical_wal::{

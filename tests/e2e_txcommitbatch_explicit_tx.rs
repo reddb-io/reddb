@@ -1,7 +1,8 @@
 //! Atomic TxCommitBatch WAL recovery for explicit table transactions.
 
-#[allow(dead_code)]
 mod support;
+#[path = "support/torn_commit.rs"]
+mod torn_commit;
 
 use std::path::{Path, PathBuf};
 
@@ -60,17 +61,6 @@ fn label_for_id(rt: &RedDBRuntime, table: &str, id: i64) -> Option<String> {
 
 fn has_user_id(rt: &RedDBRuntime, table: &str, id: i64) -> bool {
     label_for_id(rt, table, id).is_some()
-}
-
-fn truncate_wal_tail(path: &Path, bytes: u64) {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("open wal");
-    let len = file.metadata().expect("wal metadata").len();
-    file.set_len(len - bytes).expect("truncate wal");
-    file.sync_all().expect("sync truncated wal");
 }
 
 fn wal_records(path: &Path) -> Vec<WalRecord> {
@@ -162,7 +152,7 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
 
     std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
     let _ = std::fs::remove_file(&stable_db_image);
-    truncate_wal_tail(&db_wal_path(&db), 1);
+    torn_commit::tear_commit_batch(&db_wal_path(&db), "inserted");
 
     {
         let rt = db_open(&db);
@@ -187,6 +177,7 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
 fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() {
     let db = support::temp_db_file("txcommitbatch-explicit-shape");
 
+    let setup_records;
     {
         let rt = db_open(&db);
         set_current_connection_id(44121);
@@ -195,6 +186,7 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
             &rt,
             "INSERT INTO txb_explicit_shape (id, label) VALUES (2, 'delete-me')",
         );
+        setup_records = wal_records(&db_wal_path(&db)).len();
         exec(&rt, "BEGIN");
         exec(
             &rt,
@@ -210,7 +202,7 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
     }
 
     let records = wal_records(&db_wal_path(&db));
-    let transaction_batches = records
+    let transaction_batches = records[setup_records..]
         .iter()
         .filter(|record| matches!(record, WalRecord::TxCommitBatch { actions, .. } if actions.len() >= 3))
         .count();

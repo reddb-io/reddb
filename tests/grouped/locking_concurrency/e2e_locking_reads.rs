@@ -6,15 +6,11 @@
 //! runs the same query with `concurrency.locking.enabled = false` to
 //! prove the feature flag is honored.
 
+use crate::support::exec_ok as exec;
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn open_runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 #[test]

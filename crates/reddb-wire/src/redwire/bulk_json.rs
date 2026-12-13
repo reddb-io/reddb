@@ -4,54 +4,35 @@
 //! `[collection_len u16][collection bytes][row_count u32]`
 //! followed by `row_count` JSON strings as `[json_len u32][json bytes]`.
 
-use std::fmt;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkJsonPayload {
     pub collection: String,
     pub json_payloads: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BulkJsonError {
+    #[error("bulk insert: payload too short")]
     PayloadTooShort,
+    #[error("bulk insert: missing collection length")]
     MissingCollectionLength,
+    #[error("bulk insert: truncated collection name")]
     TruncatedCollectionName,
+    #[error("bulk insert: invalid collection name")]
     InvalidCollectionName,
+    #[error("bulk insert: missing row count")]
     MissingRowCount,
+    #[error("bulk insert: missing JSON length")]
     MissingJsonLength,
+    #[error("bulk insert: truncated JSON payload")]
     TruncatedJsonPayload,
+    #[error("bulk insert: invalid JSON payload")]
     InvalidJsonPayload,
+    #[error("{0} is too large for RedWire JSON bulk insert")]
     FieldTooLarge(&'static str),
+    #[error("row count is too large for RedWire JSON bulk insert")]
     RowCountOverflow,
 }
-
-impl fmt::Display for BulkJsonError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PayloadTooShort => write!(f, "bulk insert: payload too short"),
-            Self::MissingCollectionLength => {
-                write!(f, "bulk insert: missing collection length")
-            }
-            Self::TruncatedCollectionName => {
-                write!(f, "bulk insert: truncated collection name")
-            }
-            Self::InvalidCollectionName => write!(f, "bulk insert: invalid collection name"),
-            Self::MissingRowCount => write!(f, "bulk insert: missing row count"),
-            Self::MissingJsonLength => write!(f, "bulk insert: missing JSON length"),
-            Self::TruncatedJsonPayload => write!(f, "bulk insert: truncated JSON payload"),
-            Self::InvalidJsonPayload => write!(f, "bulk insert: invalid JSON payload"),
-            Self::FieldTooLarge(field) => {
-                write!(f, "{field} is too large for RedWire JSON bulk insert")
-            }
-            Self::RowCountOverflow => {
-                write!(f, "row count is too large for RedWire JSON bulk insert")
-            }
-        }
-    }
-}
-
-impl std::error::Error for BulkJsonError {}
 
 pub fn encode_bulk_json_payload(
     collection: &str,

@@ -56,21 +56,19 @@ pub fn create(
                  descriptor catalog; declare it with CREATE METRIC first"
             ))
         })?;
-    if metric.role != "sli" {
-        return Err(RedDBError::Query(format!(
-            "SLO target metric '{metric_path}' has role '{}', expected 'sli'; \
+    reject_query_if!(
+        metric.role != "sli",
+        "SLO target metric '{metric_path}' has role '{}', expected 'sli'; \
              update the metric descriptor's role with ALTER METRIC … SET ROLE sli \
              before declaring an SLO over it",
-            metric.role
-        )));
-    }
+        metric.role
+    );
 
     let mut entries = load(store);
-    if entries.iter().any(|entry| entry.path == path) {
-        return Err(RedDBError::Query(format!(
-            "SLO descriptor '{path}' already exists"
-        )));
-    }
+    reject_query_if!(
+        entries.iter().any(|entry| entry.path == path),
+        "SLO descriptor '{path}' already exists"
+    );
 
     let descriptor = SloDescriptor {
         path: path.to_string(),
@@ -90,15 +88,13 @@ pub fn list(store: &UnifiedStore) -> Vec<SloDescriptor> {
 
 fn validate_path(path: &str) -> RedDBResult<()> {
     let segments: Vec<_> = path.split('.').collect();
-    if segments.len() < 2
-        || segments
-            .iter()
-            .any(|segment| segment.is_empty() || !segment.chars().all(valid_path_char))
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid SLO descriptor path '{path}': expected a dotted path like infra.api.availability"
-        )));
-    }
+    reject_query_if!(
+        segments.len() < 2
+            || segments
+                .iter()
+                .any(|segment| segment.is_empty() || !segment.chars().all(valid_path_char)),
+        "invalid SLO descriptor path '{path}': expected a dotted path like infra.api.availability"
+    );
     Ok(())
 }
 
@@ -107,20 +103,18 @@ fn valid_path_char(ch: char) -> bool {
 }
 
 fn validate_target(target: f64) -> RedDBResult<()> {
-    if !target.is_finite() || target <= 0.0 || target > 1.0 {
-        return Err(RedDBError::Query(format!(
-            "invalid SLO target '{target}': expected a finite value in (0, 1]"
-        )));
-    }
+    reject_query_if!(
+        !target.is_finite() || target <= 0.0 || target > 1.0,
+        "invalid SLO target '{target}': expected a finite value in (0, 1]"
+    );
     Ok(())
 }
 
 fn validate_window_ms(window_ms: u64) -> RedDBResult<()> {
-    if window_ms == 0 {
-        return Err(RedDBError::Query(
-            "invalid SLO window: expected a positive duration (e.g. 30 DAYS)".to_string(),
-        ));
-    }
+    reject_query_if!(
+        window_ms == 0,
+        "invalid SLO window: expected a positive duration (e.g. 30 DAYS)"
+    );
     Ok(())
 }
 

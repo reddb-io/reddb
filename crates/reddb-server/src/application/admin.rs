@@ -28,123 +28,25 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         Self { runtime }
     }
 
-    pub fn set_index_enabled(&self, name: &str, enabled: bool) -> RedDBResult<PhysicalIndexState> {
-        self.runtime.set_index_enabled(name, enabled)
-    }
-
-    pub fn mark_index_building(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
-        self.runtime.mark_index_building(name)
-    }
-
-    pub fn fail_index(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
-        self.runtime.fail_index(name)
-    }
-
-    pub fn mark_index_stale(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
-        self.runtime.mark_index_stale(name)
-    }
-
-    pub fn mark_index_ready(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
-        self.runtime.mark_index_ready(name)
-    }
-
-    pub fn warmup_index(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
-        self.runtime.warmup_index_with_lifecycle(name)
-    }
-
-    pub fn rebuild_indexes(
-        &self,
-        collection: Option<&str>,
-    ) -> RedDBResult<Vec<PhysicalIndexState>> {
-        self.runtime.rebuild_indexes_with_lifecycle(collection)
-    }
-
-    pub fn save_graph_projection(
-        &self,
-        name: impl Into<String>,
-        projection: RuntimeGraphProjection,
-        source: Option<String>,
-    ) -> RedDBResult<PhysicalGraphProjection> {
-        self.runtime.save_graph_projection(name, projection, source)
-    }
-
-    pub fn mark_graph_projection_materializing(
-        &self,
-        name: &str,
-    ) -> RedDBResult<PhysicalGraphProjection> {
-        self.runtime.mark_graph_projection_materializing(name)
-    }
-
-    pub fn materialize_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
-        self.runtime.materialize_graph_projection(name)
-    }
-
-    pub fn fail_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
-        self.runtime.fail_graph_projection(name)
-    }
-
-    pub fn mark_graph_projection_stale(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
-        self.runtime.mark_graph_projection_stale(name)
-    }
-
-    pub fn save_analytics_job(
-        &self,
-        kind: impl Into<String>,
-        projection_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> RedDBResult<PhysicalAnalyticsJob> {
-        self.runtime
-            .save_analytics_job(kind, projection_name, metadata)
-    }
-
-    pub fn start_analytics_job(
-        &self,
-        kind: impl Into<String>,
-        projection_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> RedDBResult<PhysicalAnalyticsJob> {
-        self.runtime
-            .start_analytics_job(kind, projection_name, metadata)
-    }
-
-    pub fn queue_analytics_job(
-        &self,
-        kind: impl Into<String>,
-        projection_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> RedDBResult<PhysicalAnalyticsJob> {
-        self.runtime
-            .queue_analytics_job(kind, projection_name, metadata)
-    }
-
-    pub fn fail_analytics_job(
-        &self,
-        kind: impl Into<String>,
-        projection_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> RedDBResult<PhysicalAnalyticsJob> {
-        self.runtime
-            .fail_analytics_job(kind, projection_name, metadata)
-    }
-
-    pub fn mark_analytics_job_stale(
-        &self,
-        kind: impl Into<String>,
-        projection_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> RedDBResult<PhysicalAnalyticsJob> {
-        self.runtime
-            .mark_analytics_job_stale(kind, projection_name, metadata)
-    }
-
-    pub fn complete_analytics_job(
-        &self,
-        kind: impl Into<String>,
-        projection_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> RedDBResult<PhysicalAnalyticsJob> {
-        self.runtime
-            .complete_analytics_job(kind, projection_name, metadata)
+    delegate_use_case_methods! {
+        pub fn set_index_enabled(&self, name: &str, enabled: bool) -> RedDBResult<PhysicalIndexState>;
+        pub fn mark_index_building(&self, name: &str) -> RedDBResult<PhysicalIndexState>;
+        pub fn fail_index(&self, name: &str) -> RedDBResult<PhysicalIndexState>;
+        pub fn mark_index_stale(&self, name: &str) -> RedDBResult<PhysicalIndexState>;
+        pub fn mark_index_ready(&self, name: &str) -> RedDBResult<PhysicalIndexState>;
+        pub fn warmup_index => warmup_index_with_lifecycle(&self, name: &str) -> RedDBResult<PhysicalIndexState>;
+        pub fn rebuild_indexes => rebuild_indexes_with_lifecycle(&self, collection: Option<&str>) -> RedDBResult<Vec<PhysicalIndexState>>;
+        pub fn save_graph_projection(&self, name: impl Into<String>, projection: RuntimeGraphProjection, source: Option<String>) -> RedDBResult<PhysicalGraphProjection>;
+        pub fn mark_graph_projection_materializing(&self, name: &str) -> RedDBResult<PhysicalGraphProjection>;
+        pub fn materialize_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection>;
+        pub fn fail_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection>;
+        pub fn mark_graph_projection_stale(&self, name: &str) -> RedDBResult<PhysicalGraphProjection>;
+        pub fn save_analytics_job(&self, kind: impl Into<String>, projection_name: Option<String>, metadata: BTreeMap<String, String>) -> RedDBResult<PhysicalAnalyticsJob>;
+        pub fn start_analytics_job(&self, kind: impl Into<String>, projection_name: Option<String>, metadata: BTreeMap<String, String>) -> RedDBResult<PhysicalAnalyticsJob>;
+        pub fn queue_analytics_job(&self, kind: impl Into<String>, projection_name: Option<String>, metadata: BTreeMap<String, String>) -> RedDBResult<PhysicalAnalyticsJob>;
+        pub fn fail_analytics_job(&self, kind: impl Into<String>, projection_name: Option<String>, metadata: BTreeMap<String, String>) -> RedDBResult<PhysicalAnalyticsJob>;
+        pub fn mark_analytics_job_stale(&self, kind: impl Into<String>, projection_name: Option<String>, metadata: BTreeMap<String, String>) -> RedDBResult<PhysicalAnalyticsJob>;
+        pub fn complete_analytics_job(&self, kind: impl Into<String>, projection_name: Option<String>, metadata: BTreeMap<String, String>) -> RedDBResult<PhysicalAnalyticsJob>;
     }
 
     pub fn build_serverless_warmup_plan(

@@ -1,5 +1,4 @@
 #![allow(clippy::unwrap_used)]
-#![allow(dead_code, unused_imports)]
 // Structural lints we accept for API design reasons:
 #![allow(
     clippy::too_many_arguments,   // complex DB operations legitimately need many params
@@ -20,6 +19,55 @@
     // casts become explicit checked conversions.
     clippy::cast_possible_truncation
 )]
+
+// Setters that consume a builder and update one field.
+macro_rules! builder_methods {
+    ($($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty) => $($field:ident).+ = $value:expr;)*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name(mut self, $arg: $ty) -> Self {
+                self.$($field).+ = $value;
+                self
+            }
+        )*
+    };
+}
+
+// Read-only access to private fields. A reference return borrows the field.
+macro_rules! accessors {
+    ($field:ident: &$ty:ty, $($rest:tt)*) => {
+        pub fn $field(&self) -> &$ty { &self.$field }
+        accessors! { $($rest)* }
+    };
+    ($field:ident: $ty:ty, $($rest:tt)*) => {
+        pub fn $field(&self) -> $ty { self.$field }
+        accessors! { $($rest)* }
+    };
+    () => {};
+}
+
+macro_rules! reject_if {
+    ($invalid:expr, $kind:ident, $($message:tt)*) => {
+        if $invalid {
+            return Err(RedDBError::$kind(format!($($message)*)));
+        }
+    };
+}
+
+macro_rules! query_error {
+    ($($message:tt)*) => {
+        RedDBError::Query(format!($($message)*))
+    };
+}
+
+// Evaluate formatting arguments only on the error path.
+macro_rules! reject_query_if {
+    ($invalid:expr, $($message:tt)*) => {
+        if $invalid {
+            return Err(query_error!($($message)*));
+        }
+    };
+}
 
 #[cfg(not(target_family = "wasm"))]
 pub mod acp;
@@ -43,6 +91,7 @@ pub mod geo;
 pub mod grpc;
 pub mod health;
 pub mod index;
+mod json_conversion;
 pub mod json_field;
 pub mod log;
 #[cfg(not(target_family = "wasm"))]

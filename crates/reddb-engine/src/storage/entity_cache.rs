@@ -335,7 +335,7 @@ pub struct EntityCacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::entity::{EntityData, EntityId, EntityKind, NodeData, UnifiedEntity};
+    use crate::storage::entity::{EntityData, EntityId, EntityKind, UnifiedEntity};
 
     fn make_entity(id: u64) -> UnifiedEntity {
         UnifiedEntity::new(
@@ -343,7 +343,7 @@ mod tests {
             EntityKind::Vector {
                 collection: "test".to_string(),
             },
-            EntityData::Node(Box::new(NodeData::new())),
+            EntityData::Node(Box::default()),
         )
     }
 

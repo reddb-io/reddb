@@ -13,26 +13,22 @@ use reddb_rql::ast::{
 };
 
 pub(super) fn aliases_and_hidden_reuse() {
-    let query = parse_query(
-        "SELECT SUM(total) AS amount FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC",
-    );
+    let query = parse_query("SELECT SUM(total) AS amount FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC");
     let plan = prepare_aggregate_runtime_plan(&query).expect("visible aggregate alias");
     assert!(plan.hidden_aggregates.is_empty());
     assert_eq!(plan.aggregate_projections.len(), 1);
-    let rows = finish(
-        &query,
-        &plan,
-        vec![output("red", &[("amount", Value::Integer(30))])],
-    );
     assert_eq!(
-        rows.len(),
+        finish(
+            &query,
+            &plan,
+            vec![output("red", &[("amount", Value::Integer(30))])]
+        )
+        .len(),
         1,
         "HAVING resolves SUM(total) through its visible alias"
     );
 
-    let query = parse_query(
-        "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC",
-    );
+    let query = parse_query("SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC");
     let plan = prepare_aggregate_runtime_plan(&query).expect("hidden aggregate");
     assert_eq!(
         plan.hidden_aggregates.len(),
@@ -59,24 +55,24 @@ pub(super) fn aliases_and_hidden_reuse() {
 }
 
 pub(super) fn projection_dedup_and_legacy_inputs() {
-    let query = parse_query(
-        "SELECT SUM(total) AS sum_a, SUM(total) AS sum_b FROM orders GROUP BY tenant HAVING SUM(total) >= 5",
-    );
+    let query = parse_query("SELECT SUM(total) AS sum_a, SUM(total) AS sum_b FROM orders GROUP BY tenant HAVING SUM(total) >= 5");
     let plan = prepare_aggregate_runtime_plan(&query).expect("repeated visible aggregate");
     assert_eq!(plan.aggregate_projections.len(), 1);
     assert!(plan.hidden_aggregates.is_empty());
-    let first_projection = &plan.aggregate_projections[0];
-    let (compiled, state) = state(std::slice::from_ref(first_projection), &[Value::Integer(5)]);
+    let (compiled, state) = state(
+        std::slice::from_ref(&plan.aggregate_projections[0]),
+        &[Value::Integer(5)],
+    );
     for projection in reddb_rql::sql_lowering::effective_table_projections(&query) {
         assert_eq!(result(&projection, &compiled, &state), Value::Integer(5));
     }
-    let rows = finish(
-        &query,
-        &plan,
-        vec![output("red", &[("sum_b", Value::Integer(5))])],
-    );
     assert_eq!(
-        rows.len(),
+        finish(
+            &query,
+            &plan,
+            vec![output("red", &[("sum_b", Value::Integer(5))])]
+        )
+        .len(),
         1,
         "the native registry keeps the last visible alias for reference reuse"
     );
@@ -130,12 +126,14 @@ pub(super) fn nested_expressions_and_ordering() {
     );
     assert_eq!(
         rows.iter()
-            .map(|row| row.get("tenant").cloned())
+            .map(|r| r.get("tenant").cloned())
             .collect::<Vec<_>>(),
         vec![Some(Value::text("red")), Some(Value::text("blue"))]
     );
-    assert_eq!(plan.order_by[0].ascending, query.order_by[0].ascending);
-    assert_eq!(plan.order_by[0].nulls_first, query.order_by[0].nulls_first);
+    assert_eq!(
+        (plan.order_by[0].ascending, plan.order_by[0].nulls_first),
+        (query.order_by[0].ascending, query.order_by[0].nulls_first)
+    );
 }
 
 pub(super) fn hidden_parameters_and_pagination() {
@@ -151,12 +149,12 @@ pub(super) fn hidden_parameters_and_pagination() {
     let visible = reddb_rql::sql_lowering::effective_table_projections(&query);
     let mut rows = Vec::new();
     for (tenant, input) in [("red", [10, 10, 20, 90]), ("blue", [10, 10, 50, 60])] {
-        let input = input.map(Value::Integer);
-        let (compiled, accumulated) = state(&plan.aggregate_projections, &input);
+        let (compiled, accumulated) =
+            state(&plan.aggregate_projections, &input.map(Value::Integer));
         let mut row = output(tenant, &[]);
-        for projection in visible.iter().chain(&plan.hidden_aggregates) {
+        for p in visible.iter().chain(&plan.hidden_aggregates) {
             let (label, value) =
-                aggregate_projection_result_with_host(&Host, projection, &accumulated, &compiled)
+                aggregate_projection_result_with_host(&Host, p, &accumulated, &compiled)
                     .expect("percentile output");
             row.set(&label, value);
         }
@@ -173,23 +171,21 @@ pub(super) fn hidden_parameters_and_pagination() {
     *alias = Some("sum(total)".into());
     let collision = prepare_aggregate_runtime_plan(&collision).expect("visible alias collision");
     let mut labels = std::collections::HashSet::from(["sum(total)".to_string()]);
-    for projection in &collision.hidden_aggregates {
-        let (_, label) = visible_aggregate_output_name(projection).expect("hidden output label");
+    for p in &collision.hidden_aggregates {
+        let (_, label) = visible_aggregate_output_name(p).expect("hidden output label");
         assert!(
             labels.insert(label),
             "hidden labels never overwrite a visible alias or another aggregate"
         );
     }
-    let collision = parse_query("SELECT COUNT(*) AS __reddb_aggregate_0 FROM orders GROUP BY tenant HAVING PERCENTILE(total, 0.25) > 0 ORDER BY PERCENTILE(total, 0.75)");
-    let collision = prepare_aggregate_runtime_plan(&collision).expect("generated label collision");
+    let collision = prepare_aggregate_runtime_plan(&parse_query(
+        "SELECT COUNT(*) AS __reddb_aggregate_0 FROM orders GROUP BY tenant HAVING PERCENTILE(total, 0.25) > 0 ORDER BY PERCENTILE(total, 0.75)",
+    ))
+    .expect("generated label collision");
     let labels: Vec<_> = collision
         .hidden_aggregates
         .iter()
-        .map(|projection| {
-            visible_aggregate_output_name(projection)
-                .expect("hidden label")
-                .1
-        })
+        .map(|p| visible_aggregate_output_name(p).expect("hidden label").1)
         .collect();
     assert!(!labels.contains(&"__reddb_aggregate_0".to_string()));
     let query = parse_query("SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING MAX(total) >= 10 ORDER BY MAX(total) DESC, tenant ASC LIMIT 1 OFFSET 1");
@@ -233,10 +229,10 @@ pub(super) fn signatures_and_unsupported_shapes() {
         Some("ADD(total,2)")
     );
     assert!(visible_aggregate_output_name(&Projection::All).is_none());
-    let query = parse_query(
+    let plan = prepare_aggregate_runtime_plan(&parse_query(
         "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING MISSING(SUM(total)) > 0",
-    );
-    let plan = prepare_aggregate_runtime_plan(&query).expect("unknown function remains host-owned");
+    ))
+    .expect("unknown function remains host-owned");
     assert_eq!(
         plan.hidden_aggregates.len(),
         1,
@@ -343,8 +339,8 @@ fn output(tenant: &str, values: &[(&str, Value)]) -> UnifiedRecord {
 
 impl OrderingHost for Host {
     fn evaluate_expression(&self, expression: &Expr, record: &UnifiedRecord) -> Option<Value> {
-        evaluator::evaluate(expression, &|field: &FieldRef| {
-            resolve_runtime_field(record, field, None, None)
+        evaluator::evaluate(expression, &|f: &FieldRef| {
+            resolve_runtime_field(record, f, None, None)
         })
         .ok()
     }
@@ -374,13 +370,10 @@ pub(super) fn finish(
         super::super::record_filters::matches_where(row, &having, None).expect("planned HAVING")
     });
     sort_records_by_order_by_with_host(&Host, &mut rows, &plan.order_by, None, None);
-    rows.into_iter()
-        .skip(usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX))
-        .take(
-            query
-                .limit
-                .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
-                .unwrap_or(usize::MAX),
-        )
-        .collect()
+    let offset = usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+    let limit = query
+        .limit
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
+    rows.into_iter().skip(offset).take(limit).collect()
 }

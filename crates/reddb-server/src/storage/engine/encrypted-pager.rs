@@ -25,28 +25,19 @@ pub const ENCRYPTED_CONTENT_SIZE: usize = PAGE_SIZE - OVERHEAD;
 
 /// Errors emitted by the deprecated wrapper. Surface kept stable for
 /// existing callers; new code should use `PagerError` directly.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum EncryptedPagerError {
+    #[error("Pager error: {0}")]
     Pager(PagerError),
+    #[error("Encryption error: {0}")]
     Encryption(String),
+    #[error("Invalid encryption key")]
     InvalidKey,
+    #[error("Database is not encrypted")]
     NotEncrypted,
+    #[error("Database is already encrypted")]
     AlreadyEncrypted,
 }
-
-impl std::fmt::Display for EncryptedPagerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Pager(e) => write!(f, "Pager error: {e}"),
-            Self::Encryption(msg) => write!(f, "Encryption error: {msg}"),
-            Self::InvalidKey => write!(f, "Invalid encryption key"),
-            Self::NotEncrypted => write!(f, "Database is not encrypted"),
-            Self::AlreadyEncrypted => write!(f, "Database is already encrypted"),
-        }
-    }
-}
-
-impl std::error::Error for EncryptedPagerError {}
 
 impl From<PagerError> for EncryptedPagerError {
     fn from(e: PagerError) -> Self {

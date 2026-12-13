@@ -4,7 +4,6 @@
 //! executor actually consults IAM policies instead of only the legacy
 //! GRANT table.
 
-#[allow(dead_code)]
 mod support;
 
 use std::sync::Arc;

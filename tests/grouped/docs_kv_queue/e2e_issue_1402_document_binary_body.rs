@@ -1,3 +1,4 @@
+use crate::support::in_memory_runtime as runtime;
 // Issue #1402 — DOCUMENT: binary body write + binary→JSON read decode
 // (PRD-1398 / ADR-0063).
 //
@@ -10,16 +11,9 @@
 //   4. Existing document RQL behaviour (json_extract, body.field, UPDATE SET,
 //      PATCH, reopen) is unchanged with the flag on.
 
-#[path = "../../support/mod.rs"]
-mod support;
-
+use crate::support::PersistentDbPath;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-use support::PersistentDbPath;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn enable_binary_body(rt: &RedDBRuntime) {
     rt.execute_query("SET CONFIG storage.binary_document_body = true")
@@ -127,7 +121,7 @@ fn explicit_true_observable_behaviour_matches_default() {
         for row in &rows.result.records {
             observed.push((
                 text_field(row, "level"),
-                text_field(row, "body.LEVEL"),
+                text_field(row, "body.level"),
                 match row.get("JSON_EXTRACT(body, '$.level')") {
                     Some(Value::Text(v)) => v.to_string(),
                     other => format!("{other:?}"),

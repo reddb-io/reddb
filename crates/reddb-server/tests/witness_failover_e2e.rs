@@ -57,10 +57,6 @@ fn temp_dir(tag: &str) -> tempfile::TempDir {
 /// [`WitnessSupervisor`] (no data plane). A `reachable` flag models a node
 /// being killed or partitioned away.
 struct WitnessCluster {
-    // Retained for construction symmetry; the TempDir guard in the test owns
-    // cleanup now, so this field is no longer read.
-    #[allow(dead_code)]
-    dir: std::path::PathBuf,
     members: Vec<Member>,
     /// data member id -> (durable last-vote path, reachable)
     data: HashMap<String, (std::path::PathBuf, bool)>,
@@ -90,7 +86,6 @@ impl WitnessCluster {
         }
         let witness = WitnessSupervisor::new(identity(WITNESS), MemoryLastVoteStore::new());
         Self {
-            dir,
             members,
             data,
             witness,

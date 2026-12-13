@@ -1,3 +1,4 @@
+use crate::support::{exec, text as text_field};
 // Regression coverage for issue #1363 — RQL document WHERE matches by id
 // and body field.
 //
@@ -24,11 +25,6 @@ fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
 fn u64_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
@@ -42,13 +38,6 @@ fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 should fit i64"),
         other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
-    }
-}
-
-fn text_field(record: &UnifiedRecord, field: &str) -> String {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
     }
 }
 

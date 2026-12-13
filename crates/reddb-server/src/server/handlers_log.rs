@@ -1,7 +1,7 @@
 use super::transport::{json_response, HttpResponse};
-use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
+use crate::json::{from_slice as json_from_slice, Value as JsonValue};
 use crate::log::id::LogId;
-use crate::log::store::{LogCollection, LogCollectionConfig, LogRetention};
+use crate::log::store::{LogCollection, LogCollectionConfig};
 use crate::runtime::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::HashMap;
@@ -42,14 +42,14 @@ fn handle_log_append_with_store(
         }
     };
 
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("id".to_string(), JsonValue::Number(id.raw() as f64));
-    out.insert(
-        "timestamp_ms".to_string(),
-        JsonValue::Number(id.timestamp_ms() as f64),
-    );
-    json_response(200, JsonValue::Object(out))
+    json_response(
+        200,
+        crate::json!({
+            "ok": true,
+            "id": id.raw() as f64,
+            "timestamp_ms": id.timestamp_ms() as f64,
+        }),
+    )
 }
 
 pub(crate) fn handle_log_query(
@@ -65,9 +65,7 @@ pub(crate) fn handle_log_query(
         .unwrap_or(100);
 
     let entries = if let Some(since) = query.get("since").and_then(|v| v.parse::<u64>().ok()) {
-        let from = LogId(since);
-        let to = LogId(u64::MAX);
-        log.range(from, to, limit)
+        log.range(LogId(since), LogId(u64::MAX), limit)
     } else {
         log.recent(limit)
     };
@@ -75,12 +73,12 @@ pub(crate) fn handle_log_query(
     let items: Vec<JsonValue> = entries
         .iter()
         .map(|entry| {
-            let mut obj = Map::new();
-            obj.insert("id".to_string(), JsonValue::Number(entry.id.raw() as f64));
-            obj.insert(
-                "timestamp_ms".to_string(),
-                JsonValue::Number(entry.id.timestamp_ms() as f64),
-            );
+            let JsonValue::Object(mut obj) = crate::json!({
+                "id": entry.id.raw() as f64,
+                "timestamp_ms": entry.id.timestamp_ms() as f64,
+            }) else {
+                unreachable!()
+            };
             for (k, v) in &entry.fields {
                 obj.insert(k.clone(), value_to_json(v));
             }
@@ -88,9 +86,9 @@ pub(crate) fn handle_log_query(
         })
         .collect();
 
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("count".to_string(), JsonValue::Number(items.len() as f64));
+    let JsonValue::Object(mut out) = crate::json!({ "ok": true, "count": items.len() }) else {
+        unreachable!()
+    };
     out.insert("entries".to_string(), JsonValue::Array(items));
     json_response(200, JsonValue::Object(out))
 }
@@ -98,12 +96,14 @@ pub(crate) fn handle_log_query(
 pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> HttpResponse {
     let log = get_or_create_log(runtime, collection);
     let deleted = log.apply_retention();
-
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("deleted".to_string(), JsonValue::Number(deleted as f64));
-    out.insert("remaining".to_string(), JsonValue::Number(log.len() as f64));
-    json_response(200, JsonValue::Object(out))
+    json_response(
+        200,
+        crate::json!({
+            "ok": true,
+            "deleted": deleted,
+            "remaining": log.len(),
+        }),
+    )
 }
 
 fn get_or_create_log(runtime: &RedDBRuntime, collection: &str) -> LogCollection {
@@ -146,16 +146,13 @@ fn value_to_json(v: &Value) -> JsonValue {
 }
 
 fn err(msg: &str) -> JsonValue {
-    let mut obj = Map::<String, JsonValue>::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(false));
     // `msg` reaches us from request validation paths that may
     // include user-supplied field names. Route through the
     // JSON-boundary guard. ADR 0010 §3 / #178.
-    obj.insert(
-        "error".to_string(),
-        crate::json_field::SerializedJsonField::tainted(msg),
-    );
-    JsonValue::Object(obj)
+    crate::json!({
+        "ok": false,
+        "error": crate::json_field::SerializedJsonField::tainted(msg),
+    })
 }
 
 #[cfg(test)]

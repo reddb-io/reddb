@@ -10,10 +10,10 @@ services:
       dockerfile: Dockerfile
     container_name: reddb-primary
     ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-      - "55555:55555"
+      - "127.0.0.1:5050:5050"
+      - "127.0.0.1:55055:55055"
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:55555:55555"
     volumes:
       - primary-data:/data
     security_opt:
@@ -44,9 +44,9 @@ services:
       dockerfile: Dockerfile
     container_name: reddb-replica
     ports:
-      - "5051:5050"
-      - "55056:55055"
-      - "5001:5000"
+      - "127.0.0.1:5051:5050"
+      - "127.0.0.1:55056:55055"
+      - "127.0.0.1:5001:5000"
     volumes:
       - replica-data:/data
     security_opt:

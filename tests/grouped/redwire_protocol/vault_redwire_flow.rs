@@ -48,11 +48,7 @@ impl Server {
         let auth = unlock.then(|| {
             let auth = Arc::new(
                 AuthStore::with_vault_passphrase(
-                    AuthConfig {
-                        enabled: true,
-                        vault_enabled: true,
-                        ..AuthConfig::default()
-                    },
+                    AuthConfig { enabled: true, vault_enabled: true, ..AuthConfig::default() },
                     runtime.db().store().pager().expect("paged store").clone(),
                     VAULT_PASSWORD,
                 )
@@ -60,9 +56,11 @@ impl Server {
             );
             if !auth.is_bootstrapped() {
                 auth.bootstrap("admin", LOGIN_PASSWORD).expect("bootstrap");
-                // Match the production preset's explicit first-admin grant.
-                let policy = Policy::from_json_str(r#"{"id":"first-admin","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("bootstrap policy");
-                auth.put_policy(policy).expect("bootstrap policy persisted");
+                let policy = Policy::from_json_str(
+                    r#"{"id":"first-admin","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+                )
+                .expect("bootstrap policy");
+                auth.put_policy(policy).expect("put bootstrap policy");
                 auth.attach_policy(PrincipalRef::User(UserId::platform("admin")), "first-admin")
                     .expect("first admin grant");
             }
@@ -70,13 +68,11 @@ impl Server {
             runtime.set_auth_store(Arc::clone(&auth));
             auth
         });
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("loopback listener");
-        let address = listener.local_addr().expect("ephemeral address");
-        let runtime_for_listener = Arc::clone(&runtime);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let rt_listener = Arc::clone(&runtime);
         let listener = tokio::spawn(async move {
-            start_redwire_listener_on(listener, runtime_for_listener)
+            start_redwire_listener_on(listener, rt_listener)
                 .await
                 .expect("RedWire listener");
         });
@@ -88,12 +84,12 @@ impl Server {
         }
     }
 
-    async fn connect(&self, authentication: Auth) -> RedWireClient {
+    async fn connect(&self, auth: Auth) -> RedWireClient {
         timeout(
             REQUEST_TIMEOUT,
             RedWireClient::connect(
                 ConnectOptions::new(self.address.ip().to_string(), self.address.port())
-                    .with_auth(authentication),
+                    .with_auth(auth),
             ),
         )
         .await
@@ -101,36 +97,34 @@ impl Server {
         .expect("authenticated client")
     }
 
-    async fn admin(&self) -> RedWireClient {
+    async fn basic(&self, user: &str) -> RedWireClient {
         self.connect(Auth::Basic {
-            user: "admin".into(),
+            user: user.into(),
             pass: LOGIN_PASSWORD.into(),
         })
         .await
     }
 
-    async fn tenant_client(&self, tenant: &str, username: &str) -> RedWireClient {
+    async fn tenant_client(&self, tenant: &str, user: &str) -> RedWireClient {
         let session = self
             .auth
             .as_ref()
             .expect("unlocked auth")
-            .authenticate_in_tenant(Some(tenant), username, LOGIN_PASSWORD)
+            .authenticate_in_tenant(Some(tenant), user, LOGIN_PASSWORD)
             .expect("tenant login");
         self.connect(Auth::Bearer(session.token)).await
     }
 
     async fn wait_for_connections(&self, count: usize) {
         timeout(REQUEST_TIMEOUT, async {
-            loop {
-                if self
-                    .runtime
-                    .health()
-                    .diagnostics
-                    .get("runtime.active_connections")
-                    == Some(&count.to_string())
-                {
-                    break;
-                }
+            let target = count.to_string();
+            while self
+                .runtime
+                .health()
+                .diagnostics
+                .get("runtime.active_connections")
+                != Some(&target)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -158,80 +152,69 @@ async fn query(client: &mut RedWireClient, sql: &str) -> QueryResult {
     timeout(REQUEST_TIMEOUT, client.query(sql))
         .await
         .expect("query deadline")
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
 async fn value(client: &mut RedWireClient, sql: &str) -> ValueOut {
-    let result = query(client, sql).await;
-    result
+    query(client, sql)
+        .await
         .rows
         .first()
-        .and_then(|row| row.iter().find(|(name, _)| name == "value"))
+        .and_then(|row| row.iter().find(|(n, _)| n == "value"))
         .expect("value column")
         .1
         .clone()
 }
 
 async fn denied(client: &mut RedWireClient, sql: &str, reason: &str) {
-    let error = timeout(REQUEST_TIMEOUT, client.query(sql))
+    let err = timeout(REQUEST_TIMEOUT, client.query(sql))
         .await
         .expect("denied query deadline")
         .expect_err("operation must be denied");
-    assert!(error.to_string().contains(reason), "{sql}: {error}");
+    assert!(err.to_string().contains(reason), "{sql}: {err}");
 }
 
-async fn policy(client: &mut RedWireClient, id: &str, actions: &str, resource: &str) {
-    query(client, &format!(r#"CREATE POLICY '{id}' AS '{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":{actions},"resources":["{resource}"]}}]}}'"#)).await;
+async fn grant(client: &mut RedWireClient, id: &str, actions: &str, resource: &str, user: &str) {
+    query(
+        client,
+        &format!(r#"CREATE POLICY '{id}' AS '{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":{actions},"resources":["{resource}"]}}]}}'"#),
+    )
+    .await;
+    query(client, &format!("ATTACH POLICY '{id}' TO USER {user}")).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_queries_use_prefix_secrets_without_revealing_them_and_grants_are_revocable() {
-    let directory = tempfile::tempdir().expect("directory");
-    let server = Server::start(&directory.path().join("permissions.rdb"), true).await;
-    let mut admin = server.admin().await;
-    query(
-        &mut admin,
+    let dir = tempfile::tempdir().expect("dir");
+    let server = Server::start(&dir.path().join("permissions.rdb"), true).await;
+    let mut admin = server.basic("admin").await;
+    for sql in [
         "CREATE USER reader PASSWORD 'synthetic-login-password' ROLE read",
-    )
-    .await;
-    query(&mut admin, "CREATE VAULT app").await;
-    query(
-        &mut admin,
+        "CREATE VAULT app",
         "VAULT PUT app.a.b.c.token = 'synthetic-allowed'",
-    )
-    .await;
-    query(
-        &mut admin,
         "VAULT PUT app.a.b.cx.token = 'synthetic-outside'",
-    )
-    .await;
-    query(&mut admin, "CREATE TABLE probes (id INT, token TEXT)").await;
-    query(
-        &mut admin,
+        "CREATE TABLE probes (id INT, token TEXT)",
         "INSERT INTO probes (id, token) VALUES (1, 'synthetic-allowed'), (2, 'synthetic-outside')",
-    )
-    .await;
-    let mut reader = server
-        .connect(Auth::Basic {
-            user: "reader".into(),
-            pass: LOGIN_PASSWORD.into(),
-        })
-        .await;
+    ] {
+        query(&mut admin, sql).await;
+    }
+
+    let mut reader = server.basic("reader").await;
     assert_eq!(
         value(&mut reader, "SELECT $secrets.app.a.b.c.token AS value").await,
         ValueOut::Null
     );
     denied(&mut reader, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
-    policy(&mut admin, "query-access", r#"["select"]"#, "*").await;
-    query(&mut admin, "ATTACH POLICY 'query-access' TO USER reader").await;
-    policy(
+
+    grant(&mut admin, "query-access", r#"["select"]"#, "*", "reader").await;
+    grant(
         &mut admin,
         "prefix-use",
         r#"["vault:use"]"#,
         "vault:app.a.b.c.*",
+        "reader",
     )
     .await;
-    query(&mut admin, "ATTACH POLICY 'prefix-use' TO USER reader").await;
     query(
         &mut admin,
         "VAULT PUT app.a.b.c.future = 'synthetic-allowed'",
@@ -261,14 +244,15 @@ async fn client_queries_use_prefix_secrets_without_revealing_them_and_grants_are
         ValueOut::Null
     );
     denied(&mut reader, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
-    policy(
+
+    grant(
         &mut admin,
         "prefix-reveal",
         r#"["vault:reveal"]"#,
         "vault:app.a.b.c.*",
+        "reader",
     )
     .await;
-    query(&mut admin, "ATTACH POLICY 'prefix-reveal' TO USER reader").await;
     assert_eq!(
         value(&mut reader, "VAULT REVEAL app.a.b.c.token").await,
         ValueOut::String("synthetic-allowed".into())
@@ -284,18 +268,20 @@ async fn client_queries_use_prefix_secrets_without_revealing_them_and_grants_are
         "vault:reveal_history",
     )
     .await;
-    policy(
+
+    grant(
         &mut admin,
         "prefix-history",
         r#"["vault:reveal_history"]"#,
         "vault:app.a.b.c.*",
+        "reader",
     )
     .await;
-    query(&mut admin, "ATTACH POLICY 'prefix-history' TO USER reader").await;
     assert_eq!(
         value(&mut reader, "VAULT REVEAL app.a.b.c.token VERSION 1").await,
         ValueOut::String("synthetic-allowed".into())
     );
+
     query(&mut admin, "DETACH POLICY 'prefix-reveal' FROM USER reader").await;
     denied(&mut reader, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
     query(&mut admin, "DETACH POLICY 'prefix-use' FROM USER reader").await;
@@ -303,15 +289,16 @@ async fn client_queries_use_prefix_secrets_without_revealing_them_and_grants_are
         value(&mut reader, "SELECT $secrets.app.a.b.c.token AS value").await,
         ValueOut::Null
     );
-    reader.close().await.expect("reader close");
-    admin.close().await.expect("admin close");
+
+    reader.close().await.expect("close");
+    admin.close().await.expect("close");
     server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenants() {
-    let directory = tempfile::tempdir().expect("directory");
-    let server = Server::start(&directory.path().join("tenants.rdb"), true).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let server = Server::start(&dir.path().join("tenants.rdb"), true).await;
     let auth = server.auth.as_ref().expect("auth");
     auth.create_user("a", LOGIN_PASSWORD, Role::Read)
         .expect("platform reader");
@@ -321,17 +308,17 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
         auth.create_user_in_tenant(Some(tenant), "owner", LOGIN_PASSWORD, Role::Admin)
             .expect("tenant owner");
         let id = format!("{tenant}-owner");
-        let mut owner_policy = Policy::from_json_str(&format!(r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#)).expect("owner policy");
-        owner_policy.tenant = Some(tenant.into());
-        auth.put_policy(owner_policy)
-            .expect("owner policy persisted");
+        let mut p = Policy::from_json_str(&format!(r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#)).expect("policy");
+        p.tenant = Some(tenant.into());
+        auth.put_policy(p).expect("put");
         auth.attach_policy(
             PrincipalRef::User(UserId::from_parts(Some(tenant), "owner")),
             &id,
         )
-        .expect("owner access");
+        .expect("attach");
     }
-    let mut admin = server.admin().await;
+
+    let mut admin = server.basic("admin").await;
     query(&mut admin, "CREATE VAULT app").await;
     query(&mut admin, "VAULT PUT app.a.b.c.token = 'platform-value'").await;
     let mut owner = server.tenant_client("acme", "owner").await;
@@ -342,35 +329,29 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
         "VAULT PUT app.a.b.c.token = 'globex-value'",
     )
     .await;
-    policy(&mut owner, "local-query", r#"["select"]"#, "*").await;
-    policy(
+
+    grant(&mut owner, "local-query", r#"["select"]"#, "*", "a").await;
+    grant(
         &mut owner,
         "local-use",
         r#"["vault:use"]"#,
         "vault:app.a.b.c.*",
+        "a",
     )
     .await;
-    for id in ["local-query", "local-use"] {
-        query(&mut owner, &format!("ATTACH POLICY '{id}' TO USER a")).await;
-    }
     denied(
         &mut owner,
         "ATTACH POLICY 'local-use' TO USER globex.a",
         "across tenants",
     )
     .await;
+
     let mut local = server.tenant_client("acme", "a").await;
     let mut other = server.tenant_client("globex", "a").await;
-    let mut platform = server
-        .connect(Auth::Basic {
-            user: "a".into(),
-            pass: LOGIN_PASSWORD.into(),
-        })
-        .await;
+    let mut platform = server.basic("a").await;
     assert_eq!(
         value(&mut platform, "SELECT CURRENT_TENANT() AS value").await,
-        ValueOut::Null,
-        "platform SCRAM login cannot adopt a tenant-local namesake"
+        ValueOut::Null
     );
     assert_eq!(
         value(&mut local, "SELECT $secrets.app.a.b.c.token AS value").await,
@@ -380,7 +361,7 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
         assert_eq!(
             value(client, "SELECT $secrets.app.a.b.c.token AS value").await,
             ValueOut::Null,
-            "{scope} has no local-use grant"
+            "{scope}"
         );
     }
     assert_eq!(
@@ -392,14 +373,15 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
         ValueOut::Null
     );
     denied(&mut local, "VAULT REVEAL app.a.b.c.token", "vault:reveal").await;
-    policy(
+
+    grant(
         &mut owner,
         "local-reveal",
         r#"["vault:reveal"]"#,
         "vault:app.a.b.c.*",
+        "a",
     )
     .await;
-    query(&mut owner, "ATTACH POLICY 'local-reveal' TO USER a").await;
     assert_eq!(
         value(&mut local, "VAULT REVEAL app.a.b.c.token").await,
         ValueOut::String("acme-value".into())
@@ -412,18 +394,19 @@ async fn tenant_owner_grants_a_bare_local_username_without_granting_other_tenant
         value(&mut admin, "VAULT REVEAL app.a.b.c.token").await,
         ValueOut::String("platform-value".into())
     );
-    for client in [local, other, platform, owner, other_owner, admin] {
-        client.close().await.expect("close tenant client");
+
+    for c in [local, other, platform, owner, other_owner, admin] {
+        c.close().await.expect("close");
     }
     server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_connections_have_independent_vault_transactions_and_disconnect_rolls_back() {
-    let directory = tempfile::tempdir().expect("directory");
-    let server = Server::start(&directory.path().join("transactions.rdb"), true).await;
-    let mut writer = server.admin().await;
-    let mut observer = server.admin().await;
+    let dir = tempfile::tempdir().expect("dir");
+    let server = Server::start(&dir.path().join("transactions.rdb"), true).await;
+    let mut writer = server.basic("admin").await;
+    let mut observer = server.basic("admin").await;
     query(&mut writer, "SET SECRET token = 'original'").await;
     query(&mut writer, "BEGIN").await;
     query(&mut writer, "SET SECRET token = 'pending'").await;
@@ -435,9 +418,11 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
         value(&mut observer, "VAULT REVEAL red.vault.token").await,
         ValueOut::String("original".into())
     );
+
     query(&mut observer, "BEGIN").await;
     query(&mut observer, "SET SECRET separate = 'other-transaction'").await;
     query(&mut observer, "ROLLBACK").await;
+
     query(&mut writer, "SAVEPOINT before_change").await;
     query(&mut writer, "SET SECRET token = 'discarded'").await;
     query(&mut writer, "ROLLBACK TO SAVEPOINT before_change").await;
@@ -454,11 +439,12 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
         value(&mut observer, "SELECT $secrets.default.separate AS value").await,
         ValueOut::Null
     );
+
     query(&mut writer, "BEGIN").await;
     query(&mut writer, "SET SECRET token = 'abandoned'").await;
-    drop(writer); // Drop the socket without sending Bye or ROLLBACK.
+    drop(writer);
     server.wait_for_connections(1).await;
-    let mut reused = server.admin().await;
+    let mut reused = server.basic("admin").await;
     query(&mut reused, "BEGIN").await;
     assert_eq!(
         value(&mut reused, "VAULT REVEAL red.vault.token").await,
@@ -472,28 +458,25 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
             .len(),
         2
     );
-    reused.close().await.expect("close reused connection");
-    observer.close().await.expect("close observer");
+    reused.close().await.expect("close");
+    observer.close().await.expect("close");
     server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_admission_preserves_capacity_without_consuming_embedded_pool_slots() {
-    let directory = tempfile::tempdir().expect("directory");
-    let server = Server::start(&directory.path().join("capacity.rdb"), false).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let server = Server::start(&dir.path().join("capacity.rdb"), false).await;
     let mut clients = Vec::new();
     for _ in 0..65 {
-        let mut client = server.connect(Auth::Anonymous).await;
-        query(&mut client, "SELECT 1").await;
-        clients.push(client);
+        let mut c = server.connect(Auth::Anonymous).await;
+        query(&mut c, "SELECT 1").await;
+        clients.push(c);
     }
-    let embedded = server
-        .runtime
-        .acquire()
-        .expect("embedded pool remains available");
+    let embedded = server.runtime.acquire().expect("embedded pool available");
     server.wait_for_connections(66).await;
-    for client in clients {
-        client.close().await.expect("close admitted client");
+    for c in clients {
+        c.close().await.expect("close");
     }
     server.wait_for_connections(1).await;
     drop(embedded);
@@ -505,8 +488,8 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("password.rdb");
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("password.rdb");
     let mut bootstrap = Command::new(env!("CARGO_BIN_EXE_red"))
         .args([
             "bootstrap",
@@ -530,20 +513,20 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
     bootstrap
         .stdin
         .take()
-        .expect("password stdin")
+        .expect("stdin")
         .write_all(format!("{LOGIN_PASSWORD}\n").as_bytes())
-        .expect("write login password");
-    let output = bootstrap.wait_with_output().expect("bootstrap result");
+        .expect("write");
+    let output = bootstrap.wait_with_output().expect("bootstrap output");
     assert!(
         output.status.success(),
         "bootstrap: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 CLI output");
-    assert!(!stdout.contains(VAULT_PASSWORD));
-    assert!(!stdout.contains(LOGIN_PASSWORD));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(!stdout.contains(VAULT_PASSWORD) && !stdout.contains(LOGIN_PASSWORD));
+
     let server = Server::start(&path, true).await;
-    let mut admin = server.admin().await;
+    let mut admin = server.basic("admin").await;
     query(&mut admin, "CREATE VAULT app").await;
     query(
         &mut admin,
@@ -554,29 +537,30 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
         value(&mut admin, "SELECT $secrets.app.token AS value").await,
         ValueOut::String("***".into())
     );
-    admin.close().await.expect("close before sealed restart");
+    admin.close().await.expect("close");
     server.stop().await;
 
     let sealed = Server::start(&path, false).await;
-    let mut anonymous = sealed.connect(Auth::Anonymous).await;
+    let mut anon = sealed.connect(Auth::Anonymous).await;
     assert_eq!(
-        value(&mut anonymous, "SELECT $secrets.app.token AS value").await,
+        value(&mut anon, "SELECT $secrets.app.token AS value").await,
         ValueOut::Null
     );
-    denied(&mut anonymous, "VAULT REVEAL app.token", "sealed").await;
-    anonymous.close().await.expect("close sealed client");
+    denied(&mut anon, "VAULT REVEAL app.token", "sealed").await;
+    anon.close().await.expect("close");
     sealed.stop().await;
+
     {
-        let runtime = runtime(&path);
+        let rt = runtime(&path);
         assert!(AuthStore::with_vault_passphrase(
             AuthConfig::default(),
-            runtime.db().store().pager().expect("pager").clone(),
-            "wrong-password",
+            rt.db().store().pager().expect("pager").clone(),
+            "wrong-password"
         )
         .is_err());
     }
     let unlocked = Server::start(&path, true).await;
-    let mut admin = unlocked.admin().await;
+    let mut admin = unlocked.basic("admin").await;
     assert_eq!(
         value(&mut admin, "VAULT REVEAL app.token").await,
         ValueOut::String("synthetic-persisted-value".into())
@@ -588,6 +572,6 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
             .len(),
         1
     );
-    admin.close().await.expect("close unlocked client");
+    admin.close().await.expect("close");
     unlocked.stop().await;
 }

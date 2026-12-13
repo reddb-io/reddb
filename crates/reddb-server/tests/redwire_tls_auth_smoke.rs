@@ -27,12 +27,14 @@ async fn authenticate(with_store: bool, method: &str, valid_token: bool) -> Mess
     store
         .create_user("pilot", "synthetic-test-password", Role::Read)
         .unwrap();
+    if with_store {
+        // Attach the runtime's credential registry before issuing the login grant.
+        runtime.set_auth_store(Arc::clone(&store));
+    }
     let session = store
         .authenticate("pilot", "synthetic-test-password")
         .unwrap();
-    if with_store {
-        runtime.set_auth_store(store);
-    }
+    assert!(store.validate_token_full(&session.token).is_some());
 
     let directory = tempfile::tempdir().unwrap();
     let (cert, key) = generate_self_signed_cert("localhost").unwrap();

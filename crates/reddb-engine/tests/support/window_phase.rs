@@ -51,11 +51,11 @@ impl WindowHost for Host {
     fn evaluate_expression(&self, expression: &Expr, source: &UnifiedRecord) -> Option<Value> {
         self.evaluations.set(self.evaluations.get() + 1);
         evaluator::evaluate(expression, &|field: &_| {
-            resolve_runtime_field(source, field, Some("orders"), Some("o")).map(|value| {
-                if matches!(value, Value::Secret(_)) {
+            resolve_runtime_field(source, field, Some("orders"), Some("o")).map(|v| {
+                if matches!(v, Value::Secret(_)) {
                     Value::Integer(7)
                 } else {
-                    value
+                    v
                 }
             })
         })
@@ -84,6 +84,7 @@ impl WindowHost for Host {
         message
     }
 }
+
 fn row(group: &str, key: i64, value: Value) -> UnifiedRecord {
     let mut record = UnifiedRecord::new();
     record.set("team", Value::text(group));
@@ -112,6 +113,13 @@ fn spec(partition: bool) -> WindowSpec {
         frame: None,
     }
 }
+fn rows_frame(start: WindowFrameBound, end: Option<WindowFrameBound>) -> Option<WindowFrame> {
+    Some(WindowFrame {
+        unit: WindowFrameUnit::Rows,
+        start,
+        end,
+    })
+}
 fn window(name: &str, args: Vec<Projection>, spec: WindowSpec, label: &str) -> Projection {
     Projection::Window {
         name: name.into(),
@@ -131,12 +139,13 @@ fn run(host: &Host, rows: &mut [UnifiedRecord], projections: &[Projection]) -> R
 }
 fn values(rows: &[UnifiedRecord], label: &str) -> Vec<Value> {
     rows.iter()
-        .map(|row| row.get(label).expect("window output").clone())
+        .map(|r| r.get(label).expect("window output").clone())
         .collect()
 }
 fn integers(values: &[i64]) -> Vec<Value> {
     values.iter().copied().map(Value::Integer).collect()
 }
+
 fn ranks() {
     let mut rows = vec![
         row("a", 2, Value::Null),
@@ -178,6 +187,7 @@ fn ranks() {
     .expect("null order");
     assert_eq!(values(&rows, "null_first"), integers(&[1, 4, 2, 3]));
 }
+
 fn lag_lead() {
     let mut rows = vec![
         row("a", 2, Value::UnsignedInteger(9_007_199_254_740_993)),
@@ -217,6 +227,7 @@ fn lag_lead() {
     );
     assert_eq!(values(&rows, "self"), values(&rows, "value"));
 }
+
 fn aggregates() {
     let mut rows = vec![
         row("a", 1, Value::Integer(10)),
@@ -224,36 +235,26 @@ fn aggregates() {
         row("a", 2, Value::Integer(30)),
         row("b", 1, Value::Integer(90)),
     ];
-    let projections = ["SUM", "COUNT", "AVG", "MIN", "MAX"]
-        .map(|name| window(name, vec![column()], spec(true), name));
+    let projections =
+        ["SUM", "COUNT", "AVG", "MIN", "MAX"].map(|n| window(n, vec![column()], spec(true), n));
     run(&Host::default(), &mut rows, &projections).expect("aggregate peers");
     assert_eq!(values(&rows, "SUM"), integers(&[10, 10, 40, 90]));
     assert_eq!(values(&rows, "COUNT"), integers(&[1, 1, 2, 1]));
     assert_eq!(
         values(&rows, "AVG"),
-        vec![
-            Value::Float(10.0),
-            Value::Float(10.0),
-            Value::Float(20.0),
-            Value::Float(90.0)
-        ]
+        [10.0, 10.0, 20.0, 90.0].map(Value::Float)
     );
     assert_eq!(values(&rows, "MIN"), integers(&[10, 10, 10, 90]));
     assert_eq!(values(&rows, "MAX"), integers(&[10, 10, 30, 90]));
     let mut unordered = spec(true);
     unordered.order_by.clear();
     let mut sliding = spec(true);
-    sliding.frame = Some(WindowFrame {
-        unit: WindowFrameUnit::Rows,
-        start: WindowFrameBound::Preceding(Box::new(Expr::lit(Value::Integer(1)))),
-        end: Some(WindowFrameBound::CurrentRow),
-    });
+    sliding.frame = rows_frame(
+        WindowFrameBound::Preceding(Box::new(Expr::lit(Value::Integer(1)))),
+        Some(WindowFrameBound::CurrentRow),
+    );
     let mut cumulative = spec(true);
-    cumulative.frame = Some(WindowFrame {
-        unit: WindowFrameUnit::Rows,
-        start: WindowFrameBound::UnboundedPreceding,
-        end: None,
-    });
+    cumulative.frame = rows_frame(WindowFrameBound::UnboundedPreceding, None);
     run(
         &Host::default(),
         &mut rows,
@@ -276,6 +277,7 @@ fn aggregates() {
     }
     assert_eq!(values(&null_rows, "COUNT"), integers(&[0]));
 }
+
 fn wide_offsets() {
     let host = Host::default();
     for offset in [
@@ -306,11 +308,10 @@ fn wide_offsets() {
             assert_eq!(values(&rows, name), integers(&[-1, -1]));
         }
         let mut frame = spec(false);
-        frame.frame = Some(WindowFrame {
-            unit: WindowFrameUnit::Rows,
-            start: WindowFrameBound::Preceding(Box::new(Expr::lit(offset))),
-            end: Some(WindowFrameBound::CurrentRow),
-        });
+        frame.frame = rows_frame(
+            WindowFrameBound::Preceding(Box::new(Expr::lit(offset))),
+            Some(WindowFrameBound::CurrentRow),
+        );
         run(
             &host,
             &mut rows,
@@ -320,6 +321,7 @@ fn wide_offsets() {
         assert_eq!(values(&rows, "sum"), integers(&[10, 30]));
     }
 }
+
 fn errors() {
     let mut rows = vec![row("a", 1, Value::Integer(10))];
     for (name, args, diagnostic) in [
@@ -346,11 +348,10 @@ fn errors() {
         assert!(rows[0].get("bad").is_none());
     }
     let mut unsupported = spec(false);
-    unsupported.frame = Some(WindowFrame {
-        unit: WindowFrameUnit::Rows,
-        start: WindowFrameBound::CurrentRow,
-        end: Some(WindowFrameBound::UnboundedFollowing),
-    });
+    unsupported.frame = rows_frame(
+        WindowFrameBound::CurrentRow,
+        Some(WindowFrameBound::UnboundedFollowing),
+    );
     let error = run(
         &Host::default(),
         &mut rows,
@@ -364,6 +365,7 @@ fn errors() {
     assert_eq!(rows[0].get("good"), Some(&Value::Integer(1)));
     assert!(rows[0].get("bad").is_none(), "failed column not published");
 }
+
 fn admission() {
     let host = Host {
         deny_materialization: true,
@@ -382,6 +384,7 @@ fn admission() {
     assert_eq!(host.evaluations.get(), 0);
     assert!(rows[0].get("rn").is_none());
 }
+
 fn secrets() {
     let projections = [window("LAG", vec![column()], spec(false), "previous")];
     let source = vec![
@@ -412,23 +415,23 @@ fn secrets() {
     run(&host, &mut public, &projections).expect("public window bypasses output policy");
     assert_eq!(host.outputs.get(), 1);
 }
+
 fn depth_and_subtraction() {
     let mut rows = vec![row("a", 1, Value::Integer(7))];
-    let subtraction = Projection::Function("SUB".into(), vec![literal(0), literal(1)]);
-    let overflow = Projection::Function("SUB".into(), vec![literal(i64::MIN), literal(1)]);
+    let sub = |a, b| Projection::Function("SUB".into(), vec![a, b]);
     run(
         &Host::default(),
         &mut rows,
         &[
             window(
                 "LAG",
-                vec![column(), literal(1), subtraction],
+                vec![column(), literal(1), sub(literal(0), literal(1))],
                 spec(false),
                 "negative",
             ),
             window(
                 "LAG",
-                vec![column(), literal(1), overflow],
+                vec![column(), literal(1), sub(literal(i64::MIN), literal(1))],
                 spec(false),
                 "overflow",
             ),
@@ -439,7 +442,7 @@ fn depth_and_subtraction() {
     assert_eq!(values(&rows, "overflow"), vec![Value::Null]);
     let mut nested = literal(1);
     for _ in 0..=reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
-        nested = Projection::Function("SUB".into(), vec![literal(0), nested]);
+        nested = sub(literal(0), nested);
     }
     let host = Host::default();
     assert_eq!(
@@ -460,18 +463,20 @@ fn depth_and_subtraction() {
 }
 
 fn fallible_inputs_and_retry() {
-    for function in ["SUM", "LAG"] {
-        let arguments = if function == "SUM" {
-            vec![column()]
-        } else {
+    for (function, args, evaluations, expected) in [
+        ("SUM", vec![column()], 9, [3, 7, 12]),
+        (
+            "LAG",
             vec![
                 Projection::Function("ABS".into(), vec![column()]),
                 Projection::Function("ABS".into(), vec![literal(1)]),
                 Projection::Function("ABS".into(), vec![literal(9)]),
-            ]
-        };
-        let projection = window(function, arguments, spec(true), "result");
-        let evaluations = if function == "SUM" { 9 } else { 11 };
+            ],
+            11,
+            [9, 3, 4],
+        ),
+    ] {
+        let projection = window(function, args, spec(true), "result");
         for failure_at in 1..=evaluations {
             let host = Host::default();
             host.failure_at.set(Some(failure_at));
@@ -485,16 +490,11 @@ fn fallible_inputs_and_retry() {
                 Err("window input read failed".into())
             );
             assert_eq!(host.evaluations.get(), failure_at);
-            assert!(rows.iter().all(|row| row.get("result").is_none()));
+            assert!(rows.iter().all(|r| r.get("result").is_none()));
             assert_eq!(host.outputs.get(), 0);
             host.failure_at.set(None);
             host.evaluations.set(0);
             run(&host, &mut rows, std::slice::from_ref(&projection)).expect("retry window reads");
-            let expected = if function == "SUM" {
-                [3, 7, 12]
-            } else {
-                [9, 3, 4]
-            };
             assert_eq!(values(&rows, "result"), integers(&expected));
         }
     }

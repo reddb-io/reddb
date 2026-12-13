@@ -8,31 +8,34 @@ pub(crate) use reddb_engine::catalog::enforcement::{
     INTERNAL_TTL_SECONDS_KEY,
 };
 
+const TTL_FIELDS: [&str; 6] = [
+    "ttl",
+    "ttl_ms",
+    "expires_at",
+    INTERNAL_TTL_SECONDS_KEY,
+    INTERNAL_TTL_MILLIS_KEY,
+    INTERNAL_EXPIRES_AT_KEY,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TtlFieldKind {
     Duration,
     ExpiresAt,
 }
 
+fn is_ttl_field(field: &str) -> bool {
+    TTL_FIELDS.contains(&field)
+}
+
 pub(crate) fn parse_collection_default_ttl_ms(payload: &JsonValue) -> RedDBResult<Option<u64>> {
-    let ttl = payload.get("ttl");
-    let ttl_ms = payload.get("ttl_ms");
-
-    if ttl.is_some() && ttl_ms.is_some() {
-        return Err(RedDBError::Query(
-            "collection TTL accepts either 'ttl' or 'ttl_ms', not both".to_string(),
-        ));
+    match (payload.get("ttl"), payload.get("ttl_ms")) {
+        (Some(_), Some(_)) => Err(query_error!(
+            "collection TTL accepts either 'ttl' or 'ttl_ms', not both"
+        )),
+        (Some(value), None) => parse_duration_field_ms("ttl", value, 1_000).map(Some),
+        (None, Some(value)) => parse_duration_field_ms("ttl_ms", value, 1).map(Some),
+        (None, None) => Ok(None),
     }
-
-    if let Some(value) = ttl {
-        return parse_duration_field_ms("ttl", value, 1_000).map(Some);
-    }
-
-    if let Some(value) = ttl_ms {
-        return parse_duration_field_ms("ttl_ms", value, 1).map(Some);
-    }
-
-    Ok(None)
 }
 
 pub(crate) fn format_ttl_ms(ms: u64) -> String {
@@ -57,14 +60,7 @@ pub(crate) fn parse_top_level_ttl_metadata_entries(
     let mut seen_duration = false;
     let mut seen_expires_at = false;
 
-    for field in [
-        "ttl",
-        "ttl_ms",
-        "expires_at",
-        INTERNAL_TTL_SECONDS_KEY,
-        INTERNAL_TTL_MILLIS_KEY,
-        INTERNAL_EXPIRES_AT_KEY,
-    ] {
+    for field in TTL_FIELDS {
         let Some(value) = payload.get(field) else {
             continue;
         };
@@ -72,28 +68,23 @@ pub(crate) fn parse_top_level_ttl_metadata_entries(
         let kind = ttl_field_kind(field);
         match kind {
             TtlFieldKind::Duration if seen_duration => {
-                return Err(RedDBError::Query(
-                    "TTL duration cannot be defined multiple times in the same payload".to_string(),
-                ))
+                return Err(query_error!(
+                    "TTL duration cannot be defined multiple times in the same payload"
+                ));
             }
             TtlFieldKind::ExpiresAt if seen_expires_at => {
-                return Err(RedDBError::Query(
+                return Err(query_error!(
                     "TTL expiration cannot be defined multiple times in the same payload"
-                        .to_string(),
-                ))
+                ));
             }
             TtlFieldKind::Duration => seen_duration = true,
             TtlFieldKind::ExpiresAt => seen_expires_at = true,
         }
 
-        if metadata
-            .map(|metadata| metadata_contains_conflicting_ttl(metadata, kind))
-            .unwrap_or(false)
-        {
-            return Err(RedDBError::Query(format!(
-                "ttl field '{field}' cannot be defined both at the top level and inside metadata"
-            )));
-        }
+        reject_query_if!(
+            metadata.is_some_and(|m| metadata_contains_conflicting_ttl(m, kind)),
+            "ttl field '{field}' cannot be defined both at the top level and inside metadata"
+        );
 
         out.push(parse_ttl_metadata_entry(field, value)?);
     }
@@ -106,37 +97,13 @@ pub(crate) fn normalize_ttl_patch_operations(
 ) -> RedDBResult<Vec<PatchEntityOperation>> {
     let mut out = Vec::with_capacity(operations.len());
     for mut op in operations {
-        match op.path.as_slice() {
-            [field]
-                if matches!(
-                    field.as_str(),
-                    "ttl"
-                        | "ttl_ms"
-                        | "expires_at"
-                        | INTERNAL_TTL_SECONDS_KEY
-                        | INTERNAL_TTL_MILLIS_KEY
-                        | INTERNAL_EXPIRES_AT_KEY
-                ) =>
-            {
-                let field = field.clone();
-                rewrite_ttl_patch_operation(&mut op, &field)?;
-            }
-            [root, field]
-                if root == "metadata"
-                    && matches!(
-                        field.as_str(),
-                        "ttl"
-                            | "ttl_ms"
-                            | "expires_at"
-                            | INTERNAL_TTL_SECONDS_KEY
-                            | INTERNAL_TTL_MILLIS_KEY
-                            | INTERNAL_EXPIRES_AT_KEY
-                    ) =>
-            {
-                let field = field.clone();
-                rewrite_ttl_patch_operation(&mut op, &field)?;
-            }
-            _ => {}
+        let ttl_field = match op.path.as_slice() {
+            [field] if is_ttl_field(field) => Some(field.clone()),
+            [root, field] if root == "metadata" && is_ttl_field(field) => Some(field.clone()),
+            _ => None,
+        };
+        if let Some(field) = ttl_field {
+            rewrite_ttl_patch_operation(&mut op, &field)?;
         }
         out.push(op);
     }
@@ -147,8 +114,7 @@ fn rewrite_ttl_patch_operation(
     operation: &mut PatchEntityOperation,
     field: &str,
 ) -> RedDBResult<()> {
-    let internal_key = internal_ttl_key(field).to_string();
-    operation.path = vec!["metadata".to_string(), internal_key];
+    operation.path = vec!["metadata".to_string(), internal_ttl_key(field).to_string()];
     if matches!(
         operation.op,
         PatchEntityOperationType::Set | PatchEntityOperationType::Replace
@@ -158,7 +124,10 @@ fn rewrite_ttl_patch_operation(
                 "patch operation for ttl field '{field}' requires a value"
             ))
         })?;
-        operation.value = Some(parse_ttl_json_value(field, value)?);
+        operation.value = Some(match value {
+            JsonValue::Null => JsonValue::Null,
+            _ => JsonValue::Number(parse_ttl_field_ms(field, value)? as f64),
+        });
     }
     Ok(())
 }
@@ -168,34 +137,19 @@ fn parse_ttl_metadata_entry(
     value: &JsonValue,
 ) -> RedDBResult<(String, MetadataValue)> {
     let internal_key = internal_ttl_key(field).to_string();
-    match value {
-        JsonValue::Null => Ok((internal_key, MetadataValue::Null)),
-        _ => Ok((internal_key, ttl_json_value_to_metadata(field, value)?)),
-    }
+    let metadata_val = match value {
+        JsonValue::Null => MetadataValue::Null,
+        _ => ttl_u64_to_metadata(parse_ttl_field_ms(field, value)?),
+    };
+    Ok((internal_key, metadata_val))
 }
 
-fn parse_ttl_json_value(field: &str, value: &JsonValue) -> RedDBResult<JsonValue> {
-    match value {
-        JsonValue::Null => Ok(JsonValue::Null),
-        _ => match ttl_field_kind(field) {
-            TtlFieldKind::Duration => Ok(JsonValue::Number(parse_duration_field_ms(
-                field,
-                value,
-                duration_field_default_unit_ms(field),
-            )? as f64)),
-            TtlFieldKind::ExpiresAt => Ok(JsonValue::Number(parse_epoch_ms(field, value)? as f64)),
-        },
-    }
-}
-
-fn ttl_json_value_to_metadata(field: &str, value: &JsonValue) -> RedDBResult<MetadataValue> {
+fn parse_ttl_field_ms(field: &str, value: &JsonValue) -> RedDBResult<u64> {
     match ttl_field_kind(field) {
-        TtlFieldKind::Duration => Ok(ttl_u64_to_metadata(parse_duration_field_ms(
-            field,
-            value,
-            duration_field_default_unit_ms(field),
-        )?)),
-        TtlFieldKind::ExpiresAt => Ok(ttl_u64_to_metadata(parse_epoch_ms(field, value)?)),
+        TtlFieldKind::Duration => {
+            parse_duration_field_ms(field, value, duration_field_default_unit_ms(field))
+        }
+        TtlFieldKind::ExpiresAt => parse_epoch_ms(field, value),
     }
 }
 
@@ -205,122 +159,93 @@ fn parse_duration_field_ms(
     default_unit_ms: u64,
 ) -> RedDBResult<u64> {
     match value {
-        JsonValue::Integer(value) => {
-            parse_duration_number_ms(field, *value as f64, default_unit_ms)
-        }
-        JsonValue::Number(value) => parse_duration_number_ms(field, *value, default_unit_ms),
-        JsonValue::String(value) => parse_duration_text_ms(field, value, default_unit_ms),
-        JsonValue::Null => Err(RedDBError::Query(format!(
+        JsonValue::Integer(n) => resolve_duration_ms(field, *n as f64, default_unit_ms as f64),
+        JsonValue::Number(n) => resolve_duration_ms(field, *n, default_unit_ms as f64),
+        JsonValue::String(s) => parse_duration_text_ms(field, s, default_unit_ms),
+        JsonValue::Null => Err(query_error!(
             "field '{field}' cannot be null in this context"
-        ))),
-        _ => Err(RedDBError::Query(format!(
+        )),
+        _ => Err(query_error!(
             "field '{field}' expects a numeric value or duration string"
-        ))),
+        )),
     }
 }
 
 fn parse_duration_text_ms(field: &str, value: &str, default_unit_ms: u64) -> RedDBResult<u64> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be empty"
-        )));
-    }
+    reject_query_if!(trimmed.is_empty(), "field '{field}' cannot be empty");
 
     let split_at = trimmed
         .find(|ch: char| ch.is_ascii_alphabetic())
         .unwrap_or(trimmed.len());
     let (number_part, unit_part) = trimmed.split_at(split_at);
-    let number_part = number_part.trim();
-    let unit_part = unit_part.trim();
-
-    let numeric = number_part.parse::<f64>().map_err(|_| {
+    let numeric = number_part.trim().parse::<f64>().map_err(|_| {
         RedDBError::Query(format!(
             "field '{field}' expects a numeric value or duration string"
         ))
     })?;
+    let unit_part = unit_part.trim();
     let multiplier_ms = if unit_part.is_empty() {
         default_unit_ms as f64
     } else {
         ttl_unit_multiplier_ms(field, unit_part)?
     };
-
     resolve_duration_ms(field, numeric, multiplier_ms)
 }
 
-fn parse_duration_number_ms(field: &str, value: f64, default_unit_ms: u64) -> RedDBResult<u64> {
-    resolve_duration_ms(field, value, default_unit_ms as f64)
-}
-
 fn resolve_duration_ms(field: &str, value: f64, multiplier_ms: f64) -> RedDBResult<u64> {
-    if !value.is_finite() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a finite number"
-        )));
-    }
-    if value < 0.0 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be non-negative"
-        )));
-    }
-
+    reject_query_if!(
+        !value.is_finite(),
+        "field '{field}' must be a finite number"
+    );
+    reject_query_if!(value < 0.0, "field '{field}' must be non-negative");
     let ttl_ms = value * multiplier_ms;
-    if ttl_ms > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' value is too large"
-        )));
-    }
-    if ttl_ms.fract().abs() >= f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must resolve to a whole number of milliseconds"
-        )));
-    }
-
+    reject_query_if!(
+        ttl_ms > u64::MAX as f64,
+        "field '{field}' value is too large"
+    );
+    reject_query_if!(
+        ttl_ms.fract().abs() >= f64::EPSILON,
+        "field '{field}' must resolve to a whole number of milliseconds"
+    );
     Ok(ttl_ms as u64)
 }
 
 fn parse_epoch_ms(field: &str, value: &JsonValue) -> RedDBResult<u64> {
     match value {
-        JsonValue::Integer(value) => parse_epoch_ms_number(field, *value as f64),
-        JsonValue::Number(value) => parse_epoch_ms_number(field, *value),
-        JsonValue::String(value) => {
-            let numeric = value.trim().parse::<f64>().map_err(|_| {
+        JsonValue::Integer(n) => parse_epoch_ms_number(field, *n as f64),
+        JsonValue::Number(n) => parse_epoch_ms_number(field, *n),
+        JsonValue::String(s) => {
+            let numeric = s.trim().parse::<f64>().map_err(|_| {
                 RedDBError::Query(format!(
                     "field '{field}' expects an epoch timestamp in milliseconds"
                 ))
             })?;
             parse_epoch_ms_number(field, numeric)
         }
-        JsonValue::Null => Err(RedDBError::Query(format!(
+        JsonValue::Null => Err(query_error!(
             "field '{field}' cannot be null in this context"
-        ))),
-        _ => Err(RedDBError::Query(format!(
+        )),
+        _ => Err(query_error!(
             "field '{field}' expects an epoch timestamp in milliseconds"
-        ))),
+        )),
     }
 }
 
 fn parse_epoch_ms_number(field: &str, value: f64) -> RedDBResult<u64> {
-    if !value.is_finite() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a finite number"
-        )));
-    }
-    if value.fract().abs() >= f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be an integer"
-        )));
-    }
-    if value < 0.0 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be non-negative"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' value is too large"
-        )));
-    }
+    reject_query_if!(
+        !value.is_finite(),
+        "field '{field}' must be a finite number"
+    );
+    reject_query_if!(
+        value.fract().abs() >= f64::EPSILON,
+        "field '{field}' must be an integer"
+    );
+    reject_query_if!(value < 0.0, "field '{field}' must be non-negative");
+    reject_query_if!(
+        value > u64::MAX as f64,
+        "field '{field}' value is too large"
+    );
     Ok(value as u64)
 }
 
@@ -331,9 +256,7 @@ fn ttl_unit_multiplier_ms(field: &str, unit: &str) -> RedDBResult<f64> {
         "m" | "min" | "mins" | "minute" | "minutes" => Ok(60_000.0),
         "h" | "hr" | "hrs" | "hour" | "hours" => Ok(3_600_000.0),
         "d" | "day" | "days" => Ok(86_400_000.0),
-        other => Err(RedDBError::Query(format!(
-            "field '{field}' uses unsupported TTL unit '{other}'; supported units: ms, s, m, h, d (e.g. \"30m\")"
-        ))),
+        other => Err(query_error!("field '{field}' uses unsupported TTL unit '{other}'; supported units: ms, s, m, h, d (e.g. \"30m\")")),
     }
 }
 
@@ -346,9 +269,6 @@ fn ttl_field_kind(field: &str) -> TtlFieldKind {
 
 fn internal_ttl_key(field: &str) -> &'static str {
     match field {
-        "ttl" | "ttl_ms" | INTERNAL_TTL_SECONDS_KEY | INTERNAL_TTL_MILLIS_KEY => {
-            INTERNAL_TTL_MILLIS_KEY
-        }
         "expires_at" | INTERNAL_EXPIRES_AT_KEY => INTERNAL_EXPIRES_AT_KEY,
         _ => INTERNAL_TTL_MILLIS_KEY,
     }
@@ -391,7 +311,7 @@ mod tests {
         JsonValue::Object(
             entries
                 .into_iter()
-                .map(|(key, value)| (key.to_string(), value))
+                .map(|(k, v)| (k.to_string(), v))
                 .collect::<Map<_, _>>(),
         )
     }
@@ -401,7 +321,6 @@ mod tests {
         let payload = object(vec![("ttl", JsonValue::String("1.5s".to_string()))]);
         let metadata = parse_top_level_ttl_metadata_entries(&payload)
             .expect("ttl string should parse into metadata");
-
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].0, INTERNAL_TTL_MILLIS_KEY);
         assert!(matches!(metadata[0].1, MetadataValue::Int(1500)));
@@ -414,10 +333,8 @@ mod tests {
             ("ttl", JsonValue::String("60s".to_string())),
             ("ttl_ms", JsonValue::Number(60000.0)),
         ]);
-
         let err = parse_collection_default_ttl_ms(&payload)
             .expect_err("duplicate collection ttl fields must fail");
-
         assert!(
             err.to_string().contains("either 'ttl' or 'ttl_ms'"),
             "unexpected error: {err}"
@@ -432,7 +349,6 @@ mod tests {
             value: Some(JsonValue::String("250ms".to_string())),
         }])
         .expect("ttl patch operation should normalize");
-
         assert_eq!(
             normalized[0].path,
             vec!["metadata".to_string(), INTERNAL_TTL_MILLIS_KEY.to_string()]

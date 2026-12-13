@@ -188,36 +188,15 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
-fn query_contract(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_query_contract())
-}
-
-fn query_execute(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_query(req.body.to_vec()))
-}
-
-fn query_explain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_query_explain(req.body.to_vec()))
-}
-
-fn query_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_universal_search(req.body.to_vec()))
-}
-
-fn query_context(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_context_search(req.body.to_vec()))
-}
-
-fn query_text_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_text_search(req.body.to_vec()))
-}
-
-fn query_multimodal_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_multimodal_search(req.body.to_vec()))
-}
-
-fn query_hybrid_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_hybrid_search(req.body.to_vec()))
+route_handlers! {
+    query_contract(server, _req) => server.handle_query_contract();
+    query_execute(server, req) => server.handle_query(req.body.to_vec());
+    query_explain(server, req) => server.handle_query_explain(req.body.to_vec());
+    query_search(server, req) => server.handle_universal_search(req.body.to_vec());
+    query_context(server, req) => server.handle_context_search(req.body.to_vec());
+    query_text_search(server, req) => server.handle_text_search(req.body.to_vec());
+    query_multimodal_search(server, req) => server.handle_multimodal_search(req.body.to_vec());
+    query_hybrid_search(server, req) => server.handle_hybrid_search(req.body.to_vec());
 }
 
 fn streams_query_cancel(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

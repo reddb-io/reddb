@@ -39,14 +39,11 @@ impl AggregateShapeHost for ShapeHost {
 fn query(sql: &str) -> TableQuery {
     super::super::record_filters::table_query(sql)
 }
-fn field(name: &str) -> FieldRef {
-    FieldRef::TableColumn {
+fn column(name: &str) -> Expr {
+    Expr::col(FieldRef::TableColumn {
         table: String::new(),
         column: name.into(),
-    }
-}
-fn column(name: &str) -> Expr {
-    Expr::col(field(name))
+    })
 }
 
 pub(super) fn alias_resolution() {
@@ -72,8 +69,12 @@ pub(super) fn alias_resolution() {
     let mut legacy = aliased.clone();
     legacy.group_by_exprs.clear();
     legacy.group_by = vec!["TENANT".into()];
-    let binding = prepare_aggregate_group_bindings(&legacy).expect("legacy GROUP BY authority");
-    assert_eq!(binding[0].key.as_deref(), Some("category"));
+    assert_eq!(
+        prepare_aggregate_group_bindings(&legacy).expect("legacy GROUP BY authority")[0]
+            .key
+            .as_deref(),
+        Some("category")
+    );
     legacy.group_by_exprs = vec![column("category")];
     legacy.group_by = vec!["ignored".into()];
     assert_eq!(
@@ -139,10 +140,12 @@ pub(super) fn shape_and_host_admission() {
         "projection `category` must be an aggregate because the query contains aggregate functions"
     );
     assert_eq!(&*host.calls.borrow(), &["projection", "query_error"]);
-    let invalid = query("SELECT category, SUM(quantity) FROM orders GROUP BY tenant");
     assert_eq!(
-        validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &invalid)
-            .expect_err("wrong group"),
+        validate_aggregate_projection_shape_with_host(
+            &ShapeHost::default(),
+            &query("SELECT category, SUM(quantity) FROM orders GROUP BY tenant")
+        )
+        .expect_err("wrong group"),
         "projection `category` must appear in GROUP BY or be an aggregate"
     );
     let valid =
@@ -229,9 +232,13 @@ pub(super) fn result_metadata() {
     )
     .expect("compiled result bindings");
     assert_eq!(result.columns, ["tenant", "zone", "amount"]);
-    assert_eq!(result.records[0].get("tenant"), Some(&Value::text("red")));
-    assert_eq!(result.records[0].get("category"), Some(&Value::text("red")));
-    assert_eq!(result.records[0].get("zone"), Some(&Value::text("east")));
-    assert_eq!(result.records[0].get("region"), Some(&Value::text("east")));
-    assert_eq!(result.records[0].get("amount"), Some(&Value::Integer(30)));
+    for (col, exp) in [
+        ("tenant", Value::text("red")),
+        ("category", Value::text("red")),
+        ("zone", Value::text("east")),
+        ("region", Value::text("east")),
+        ("amount", Value::Integer(30)),
+    ] {
+        assert_eq!(result.records[0].get(col), Some(&exp));
+    }
 }

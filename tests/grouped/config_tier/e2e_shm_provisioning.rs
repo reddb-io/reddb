@@ -3,9 +3,7 @@
 //! reader coexistence, and crash recovery when the prior owner pid is
 //! dead. Mmap wiring + tier auto-enable are deferred — see ADR-0018.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{
     provision_shm, read_shm_header, set_shm_provisioning_enabled, shm_path_for,

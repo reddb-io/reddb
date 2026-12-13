@@ -312,6 +312,7 @@ pub fn definitions(surface: ToolSurface) -> Vec<RedToolDefinition> {
     tools
 }
 
+#[cfg(test)]
 pub fn definition(surface: ToolSurface, name: &str) -> Option<RedToolDefinition> {
     definitions(surface)
         .into_iter()
@@ -367,9 +368,9 @@ pub fn parse_call(
                         "explore" => QueryPhase::Explore,
                         "final" => QueryPhase::Final,
                         other => {
-                            return Err(RedDBError::Query(format!(
+                            return Err(query_error!(
                                 "tool query phase must be `explore` or `final`, got `{other}`"
-                            )))
+                            ))
                         }
                     }
                 }
@@ -401,11 +402,10 @@ fn optional_bounded_string(
     if value.is_empty() {
         return Ok(None);
     }
-    if value.len() > bytes_max {
-        return Err(RedDBError::Query(format!(
-            "tool argument `{name}` exceeds {bytes_max} bytes"
-        )));
-    }
+    reject_query_if!(
+        value.len() > bytes_max,
+        "tool argument `{name}` exceeds {bytes_max} bytes"
+    );
     Ok(Some(value.to_string()))
 }
 
@@ -425,20 +425,18 @@ fn parse_params(arguments: &Map<String, JsonValue>, bounded: bool) -> RedDBResul
     let params = value
         .as_array()
         .ok_or_else(|| RedDBError::Query("tool `params` must be an array".to_string()))?;
-    if bounded && params.len() > ASK_QUERY_PARAMETER_COUNT_MAX {
-        return Err(RedDBError::Query(format!(
-            "tool `params` exceeds {ASK_QUERY_PARAMETER_COUNT_MAX} values"
-        )));
-    }
+    reject_query_if!(
+        bounded && params.len() > ASK_QUERY_PARAMETER_COUNT_MAX,
+        "tool `params` exceeds {ASK_QUERY_PARAMETER_COUNT_MAX} values"
+    );
     if bounded {
         let encoded = crate::json::to_vec(value).map_err(|error| {
             RedDBError::Query(format!("tool `params` cannot be serialized: {error}"))
         })?;
-        if encoded.len() > ASK_QUERY_PARAMETER_BYTES_MAX {
-            return Err(RedDBError::Query(format!(
-                "tool `params` exceeds {ASK_QUERY_PARAMETER_BYTES_MAX} bytes"
-            )));
-        }
+        reject_query_if!(
+            encoded.len() > ASK_QUERY_PARAMETER_BYTES_MAX,
+            "tool `params` exceeds {ASK_QUERY_PARAMETER_BYTES_MAX} bytes"
+        );
     }
     for param in params {
         ParamValue::decode_json(param)
@@ -520,11 +518,7 @@ impl<'a> RedToolExecutor<'a> {
             RedToolCall::Query { rql, params, .. } => {
                 let rql = if self.profile == ToolExecutionProfile::Ask {
                     let candidate = validate_candidate(rql)?;
-                    if candidate.disposition != CandidateDisposition::ReadOnly {
-                        return Err(RedDBError::Query(
-                            "ASK common query tool accepts read-only RQL only".to_string(),
-                        ));
-                    }
+                    reject_query_if!(candidate.disposition != CandidateDisposition::ReadOnly, "ASK common query tool accepts read-only RQL only");
                     candidate.rql
                 } else {
                     rql.clone()

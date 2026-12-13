@@ -39,12 +39,12 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = format!("replication.relay.{}", hex::encode(replica_id));
-        if let Some(bytes) = crate::replication::metadata::read(&store, &key)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+        if let Some(bytes) =
+            crate::replication::metadata::read(&store, &key).map_err(RedDBError::internal)?
         {
             return reddb_file::ReplicaRelayLogManifest::decode(&bytes)
                 .map(Some)
-                .map_err(|err| RedDBError::Internal(err.to_string()));
+                .map_err(RedDBError::internal);
         }
         let Some(path) = self.replica_relay_manifest_path(replica_id) else {
             return Ok(None);
@@ -134,7 +134,7 @@ impl RedDBRuntime {
                     .current()
                     .unwrap_or_else(reddb_file::TimelineId::initial)
             })
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn create_primary_replica_basebackup(
@@ -156,7 +156,7 @@ impl RedDBRuntime {
             // Registering another replica changes local metadata without advancing the
             // logical WAL. Resume from the bytes already published for this frontier.
             let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(&path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if (
                 manifest.timeline,
                 manifest.start_lsn,
@@ -169,16 +169,14 @@ impl RedDBRuntime {
             }
             manifest
                 .verify_snapshot_parts(plan.basebackup_dir())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             return Ok(Some(manifest));
         }
         let snapshot = store.to_binary_dump_bytes();
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        manifest
-            .write_to_path(path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
+        manifest.write_to_path(path).map_err(RedDBError::internal)?;
         Ok(Some(manifest))
     }
 
@@ -207,7 +205,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         let snapshot = manifest
             .read_snapshot_parts(parts_root)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let loaded = crate::storage::unified::UnifiedStore::load_from_bytes_with_config(
             &snapshot,
             crate::storage::unified::UnifiedStoreConfig::default(),
@@ -283,7 +281,7 @@ impl RedDBRuntime {
             .ok_or_else(|| RedDBError::Internal("replica data path unavailable".into()))?;
         let intent_log_path = reddb_file::layout::rebootstrap_intent_log_path(&data_path);
         let intent_log = crate::telemetry::admin_intent_log::AdminIntentLog::open(intent_log_path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let replica_id = self.resolve_replica_id();
         let bootstrapper =
             crate::replication::replica::ReplicaBootstrapper::new(replica_id.clone());
@@ -297,7 +295,7 @@ impl RedDBRuntime {
                 None,
                 bootstrapper
                     .begin(&intent_log, source_lsn, 0)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                    .map_err(RedDBError::internal)?,
             ),
         };
         let mut token: Option<String> = resume
@@ -357,7 +355,7 @@ impl RedDBRuntime {
             }
             let staged =
                 crate::replication::replica::stage_basebackup_snapshot_chunk(&payload, &parts_root)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .ok_or_else(|| {
                         RedDBError::Internal(
                             "replication snapshot did not include basebackup payload".into(),
@@ -376,7 +374,7 @@ impl RedDBRuntime {
                         &staged.manifest,
                         &parts_root,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                    .map_err(RedDBError::internal)?,
                 );
             }
             if let Some(ordinal) = staged.chunk_ordinal {
@@ -392,7 +390,7 @@ impl RedDBRuntime {
             {
                 current
                     .verify_snapshot_parts(&parts_root)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 let snapshot_token = token.as_deref().ok_or_else(|| {
                     RedDBError::Internal(
                         "replication snapshot omitted its installation token".into(),
@@ -406,12 +404,8 @@ impl RedDBRuntime {
                         Some(&replica_id),
                         Some(snapshot_token),
                     )?;
-                let data_path = self
-                    .db()
-                    .options()
-                    .data_path
-                    .clone()
-                    .ok_or_else(|| {
+                let data_path =
+                    self.db().options().data_path.clone().ok_or_else(|| {
                         RedDBError::Internal("replica data path unavailable".into())
                     })?;
                 reddb_file::write_rebootstrap_ready_marker(
@@ -422,7 +416,7 @@ impl RedDBRuntime {
                         timeline: current.timeline,
                     },
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 self.inner.db.snapshot().store().set_config_tree(
                     "replication",
                     &crate::json!({
@@ -434,7 +428,7 @@ impl RedDBRuntime {
                 );
                 bootstrap_handle
                     .complete(current.chunks.len() as u64, 0)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 return Ok(Some(checkpoint_lsn));
             }
             let next = current
@@ -451,7 +445,7 @@ impl RedDBRuntime {
                         source_lsn,
                         written.len() as u64,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
     }
@@ -462,12 +456,12 @@ impl RedDBRuntime {
         if let Some(primary) = self.primary_replication() {
             primary
                 .ensure_slot_metadata_durable()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if primary.has_dirty_slots() {
                 primary.flush_dirty_slots();
                 primary
                     .ensure_slot_metadata_durable()
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
         let store = self.inner.db.snapshot().store();
@@ -475,17 +469,17 @@ impl RedDBRuntime {
         if let Some(primary) = self.primary_replication() {
             primary
                 .ensure_slot_metadata_durable()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         if let Some(bytes) = crate::replication::metadata::read(
             &self.inner.db.snapshot().store(),
             crate::replication::metadata::SLOTS,
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?
+        .map_err(RedDBError::internal)?
         {
             return reddb_file::ReplicationSlotCatalog::decode(&bytes)
                 .map(Some)
-                .map_err(|err| RedDBError::Internal(err.to_string()));
+                .map_err(RedDBError::internal);
         }
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
@@ -510,7 +504,7 @@ impl RedDBRuntime {
             .operational_manifest_for_path(data_path)
             .list_forks()
             .map(|forks| forks.into_iter().map(|fork| fork.fork_lsn).collect())
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn primary_replica_wal_retention_plan(
@@ -528,7 +522,7 @@ impl RedDBRuntime {
         let fork_lsns = self.primary_replica_fork_lsns()?;
         Ok(Some(
             plan.plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                .map_err(RedDBError::internal)?,
         ))
     }
 
@@ -540,9 +534,7 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
         };
-        let basebackups = plan
-            .list_basebackups()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let basebackups = plan.list_basebackups().map_err(RedDBError::internal)?;
         Ok(Some(plan.catchup_mode_with_basebackups(
             available_from_lsn,
             replica_lsn,
@@ -567,7 +559,7 @@ impl RedDBRuntime {
         };
         crate::replication::metadata::timeline(&self.inner.db.snapshot().store(), &path)
             .map(Some)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn primary_replica_rejoin_decision(
@@ -664,7 +656,7 @@ impl RedDBRuntime {
         let fork_lsns = self.primary_replica_fork_lsns()?;
         let retention = plan
             .plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if retention.removable_segments.is_empty() {
             return Ok(Some(reddb_file::WalPruneResult {
                 oldest_required_lsn: retention.oldest_required_lsn,
@@ -678,7 +670,7 @@ impl RedDBRuntime {
         }
         Ok(Some(
             plan.prune_wal_segments_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                .map_err(RedDBError::internal)?,
         ))
     }
 
@@ -795,7 +787,7 @@ impl RedDBRuntime {
         };
         let promoted = history
             .promotion_history(&candidate, parent.next(), now_ms)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if let Some(mut catalog) = self.primary_replica_slot_catalog()? {
             if !history
                 .entries
@@ -816,11 +808,9 @@ impl RedDBRuntime {
                 crate::replication::metadata::write(
                     &store,
                     crate::replication::metadata::SLOTS,
-                    &catalog
-                        .encode()
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                    &catalog.encode().map_err(RedDBError::internal)?,
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             }
         }
         crate::replication::metadata::write(
@@ -828,10 +818,9 @@ impl RedDBRuntime {
             crate::replication::metadata::TIMELINE,
             &promoted.encode(),
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
         if let Some(path) = self.primary_replica_timeline_history_path() {
-            crate::replication::metadata::retire_legacy(&path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::replication::metadata::retire_legacy(&path).map_err(RedDBError::internal)?;
         }
         Ok(promoted)
     }
@@ -890,23 +879,23 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>();
             let segment =
                 reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, new_records)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             let start_lsn = segment.start_lsn;
             let end_lsn = segment.end_lsn;
             let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
             let checksum = segment
                 .write_verified_to_path(&plan.relay_dir(replica_id).join(&relative_path))
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             let segment_ref =
                 reddb_file::RelayLogSegmentRef::new(relative_path, start_lsn, end_lsn, checksum)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             manifest
                 .push_segment(segment_ref)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         manifest
             .mark_applied(applied_lsn.min(manifest.flushed_lsn))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         // Prune oldest already-applied relay segments above the cap so the
         // manifest stays bounded and disk usage does not grow without bound.
         // Files are removed ONLY AFTER the pruned manifest commits durably.
@@ -922,9 +911,7 @@ impl RedDBRuntime {
             let removed = manifest.segments.remove(0);
             pruned_segment_paths.push(relay_dir.join(removed.relative_path));
         }
-        let bytes = manifest
-            .encode()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let bytes = manifest.encode().map_err(RedDBError::internal)?;
         let key = format!("replication.relay.{}", hex::encode(replica_id));
         if let Some(cursor) = cursor {
             super::impl_replica_loop::maybe_crash_replica_loop(
@@ -944,10 +931,8 @@ impl RedDBRuntime {
             }
             return Ok(());
         }
-        crate::replication::metadata::write(&store, &key, &bytes)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        crate::replication::metadata::write(&store, &key, &bytes).map_err(RedDBError::internal)?;
         remove_pruned_relay_segments(&pruned_segment_paths);
-        crate::replication::metadata::retire_legacy(&path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+        crate::replication::metadata::retire_legacy(&path).map_err(RedDBError::internal)
     }
 }

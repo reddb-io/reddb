@@ -25,7 +25,6 @@ use crate::storage::unified::{EntityData, UnifiedStore};
 use crate::storage::EntityId;
 use reddb_file::{
     read_turboquant_snapshot as read_snapshot, write_turboquant_snapshot as write_snapshot,
-    TurboQuantSnapshotError as SnapshotError,
 };
 use reddb_types::Value;
 
@@ -345,14 +344,6 @@ impl TurboCollectionState {
         if let Some(prev) = self.prev_snapshot_join.lock().take() {
             let _ = prev.join();
         }
-    }
-
-    /// Surface `SnapshotError::Io` to callers that need it. Currently
-    /// unused outside of tests but kept on the public path so the
-    /// snapshot module stays an implementation detail of this state.
-    #[allow(dead_code)]
-    pub(crate) fn snapshot_error_is_fatal(err: &SnapshotError) -> bool {
-        matches!(err, SnapshotError::Io(_))
     }
 
     /// Background-rebuild hook (#694 / #673). Drives the same code

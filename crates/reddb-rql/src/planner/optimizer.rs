@@ -10,7 +10,7 @@
 //! 4. **ProjectionPushdown**: Eliminate unused columns early
 //! 5. **ExpressionSimplification**: Simplify complex expressions
 
-use crate::ast::{JoinQuery, JoinType, QueryExpr};
+use crate::ast::{CompareOp, FieldRef, Filter, JoinCondition, JoinQuery, JoinType, QueryExpr};
 use crate::sql_lowering::{effective_table_filter, effective_vector_filter};
 
 /// An optimization pass that transforms query expressions
@@ -29,8 +29,6 @@ pub trait OptimizationPass: Send + Sync {
 pub struct QueryOptimizer {
     /// Ordered optimization passes
     passes: Vec<Box<dyn OptimizationPass>>,
-    /// Enable cost-based optimization
-    cost_based: bool,
 }
 
 impl QueryOptimizer {
@@ -44,10 +42,7 @@ impl QueryOptimizer {
             Box::new(LimitPushdownPass),
         ];
 
-        Self {
-            passes,
-            cost_based: true,
-        }
+        Self { passes }
     }
 
     /// Add a custom optimization pass
@@ -115,6 +110,17 @@ pub struct OptimizationHints {
 // Built-in Optimization Passes
 // =============================================================================
 
+fn recurse_join_pass(pass: &impl OptimizationPass, query: QueryExpr) -> QueryExpr {
+    match query {
+        QueryExpr::Join(jq) => QueryExpr::Join(JoinQuery {
+            left: Box::new(pass.apply(*jq.left)),
+            right: Box::new(pass.apply(*jq.right)),
+            ..jq
+        }),
+        other => other,
+    }
+}
+
 /// Push predicates down to data sources
 struct PredicatePushdownPass;
 
@@ -124,31 +130,11 @@ impl OptimizationPass for PredicatePushdownPass {
     }
 
     fn apply(&self, query: QueryExpr) -> QueryExpr {
-        match query {
-            QueryExpr::Join(jq) => self.optimize_join(jq),
-            other => other,
-        }
+        recurse_join_pass(self, query)
     }
 
     fn benefit(&self) -> u32 {
         100 // High priority - reduces data early
-    }
-}
-
-impl PredicatePushdownPass {
-    fn optimize_join(&self, query: JoinQuery) -> QueryExpr {
-        // Analyze join condition to find pushable predicates
-        // This is a simplified version - real implementation would analyze
-        // predicate dependencies on join columns
-
-        let left = self.apply(*query.left);
-        let right = self.apply(*query.right);
-
-        QueryExpr::Join(JoinQuery {
-            left: Box::new(left),
-            right: Box::new(right),
-            ..query
-        })
     }
 }
 
@@ -161,25 +147,7 @@ impl OptimizationPass for ProjectionPushdownPass {
     }
 
     fn apply(&self, query: QueryExpr) -> QueryExpr {
-        match query {
-            QueryExpr::Join(jq) => {
-                // Analyze which columns are actually needed
-                let left = self.apply(*jq.left);
-                let right = self.apply(*jq.right);
-
-                QueryExpr::Join(JoinQuery {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    ..jq
-                })
-            }
-            QueryExpr::Table(tq) => {
-                // Table projections already use specific column projections
-                // No transformation needed - already efficient
-                QueryExpr::Table(tq)
-            }
-            other => other,
-        }
+        recurse_join_pass(self, query)
     }
 
     fn benefit(&self) -> u32 {
@@ -219,42 +187,11 @@ impl JoinReorderingPass {
 
         // For hash join, smaller table should be build side (left)
         if left_size > right_size && query.join_type == JoinType::Inner {
-            // Swap left and right
-            let JoinQuery {
-                left,
-                right,
-                join_type,
-                lateral,
-                using_columns,
-                on,
-                filter,
-                group_by,
-                having,
-                order_by,
-                limit,
-                offset,
-                limit_param,
-                offset_param,
-                return_items,
-                return_,
-            } = query;
             QueryExpr::Join(JoinQuery {
-                left: right,
-                right: left,
-                join_type,
-                lateral,
-                using_columns,
-                on: swap_condition(on),
-                filter,
-                group_by,
-                having,
-                order_by,
-                limit,
-                offset,
-                limit_param,
-                offset_param,
-                return_items,
-                return_,
+                left: query.right,
+                right: query.left,
+                on: swap_condition(query.on),
+                ..query
             })
         } else {
             QueryExpr::Join(query)
@@ -296,97 +233,7 @@ impl JoinReorderingPass {
             }
             QueryExpr::Explain(explain) => Self::estimate_size(&explain.inner),
             // DML/DDL/Command statements return minimal result sets
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::EventsBackfillStatus { .. } => 1.0,
+            _ => 1.0,
         }
     }
 }
@@ -433,64 +280,46 @@ impl OptimizationPass for IndexSelectionPass {
 
 impl IndexSelectionPass {
     /// Analyze a filter predicate and return the best index hint
-    fn analyze_filter(filter: &crate::ast::Filter) -> Option<IndexHint> {
+    fn analyze_filter(filter: &Filter) -> Option<IndexHint> {
+        let hint = |field, method| {
+            Some(IndexHint {
+                method,
+                column: Self::field_name(field),
+            })
+        };
         match filter {
             // Equality on a single column → Hash index candidate
-            crate::ast::Filter::Compare { field, op, .. } if *op == crate::ast::CompareOp::Eq => {
-                let col = Self::field_name(field);
-                Some(IndexHint {
-                    method: IndexHintMethod::Hash,
-                    column: col,
-                })
-            }
-            // Range predicates → B-tree candidate
-            crate::ast::Filter::Compare {
+            Filter::Compare {
                 field,
-                op:
-                    crate::ast::CompareOp::Lt
-                    | crate::ast::CompareOp::Le
-                    | crate::ast::CompareOp::Gt
-                    | crate::ast::CompareOp::Ge,
+                op: CompareOp::Eq,
                 ..
-            } => {
-                let col = Self::field_name(field);
-                Some(IndexHint {
-                    method: IndexHintMethod::BTree,
-                    column: col,
-                })
+            } => hint(field, IndexHintMethod::Hash),
+            // Range predicates & BETWEEN → B-tree candidate
+            Filter::Compare {
+                field,
+                op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
+                ..
             }
-            // BETWEEN → B-tree candidate
-            crate::ast::Filter::Between { field, .. } => {
-                let col = Self::field_name(field);
-                Some(IndexHint {
-                    method: IndexHintMethod::BTree,
-                    column: col,
-                })
-            }
+            | Filter::Between { field, .. } => hint(field, IndexHintMethod::BTree),
             // IN with few values → Bitmap candidate
-            crate::ast::Filter::In { field, values } if values.len() <= 10 => {
-                let col = Self::field_name(field);
-                Some(IndexHint {
-                    method: IndexHintMethod::Bitmap,
-                    column: col,
-                })
+            Filter::In { field, values } if values.len() <= 10 => {
+                hint(field, IndexHintMethod::Bitmap)
             }
             // AND: pick the most selective hint from left or right
-            crate::ast::Filter::And(left, right) => {
+            Filter::And(left, right) => {
                 Self::analyze_filter(left).or_else(|| Self::analyze_filter(right))
             }
             _ => None,
         }
     }
 
-    fn field_name(field: &crate::ast::FieldRef) -> String {
+    fn field_name(field: &FieldRef) -> String {
         match field {
-            crate::ast::FieldRef::TableColumn { column, .. } => column.clone(),
-            crate::ast::FieldRef::NodeProperty { property, .. } => property.clone(),
-            crate::ast::FieldRef::EdgeProperty { property, .. } => property.clone(),
-            crate::ast::FieldRef::NodeId { alias } => {
-                format!("{}.id", alias)
+            FieldRef::TableColumn { column, .. } => column.clone(),
+            FieldRef::NodeProperty { property, .. } | FieldRef::EdgeProperty { property, .. } => {
+                property.clone()
             }
+            FieldRef::NodeId { alias } => format!("{alias}.id"),
         }
     }
 }
@@ -510,20 +339,7 @@ impl OptimizationPass for LimitPushdownPass {
     }
 
     fn apply(&self, query: QueryExpr) -> QueryExpr {
-        match query {
-            QueryExpr::Join(jq) => {
-                // Can push limit through certain joins
-                let left = self.apply(*jq.left);
-                let right = self.apply(*jq.right);
-
-                QueryExpr::Join(JoinQuery {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    ..jq
-                })
-            }
-            other => other,
-        }
+        recurse_join_pass(self, query)
     }
 
     fn benefit(&self) -> u32 {
@@ -535,8 +351,8 @@ impl OptimizationPass for LimitPushdownPass {
 // Helper Functions
 // =============================================================================
 
-fn swap_condition(condition: crate::ast::JoinCondition) -> crate::ast::JoinCondition {
-    crate::ast::JoinCondition {
+fn swap_condition(condition: JoinCondition) -> JoinCondition {
+    JoinCondition {
         left_field: condition.right_field,
         right_field: condition.left_field,
     }
@@ -545,37 +361,26 @@ fn swap_condition(condition: crate::ast::JoinCondition) -> crate::ast::JoinCondi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{
-        CompareOp, DistanceMetric, FieldRef, Filter, FusionStrategy, JoinCondition, Projection,
-        TableQuery,
-    };
+    use crate::ast::{Projection, TableQuery};
     use reddb_types::Value;
 
     fn make_table_query(name: &str) -> QueryExpr {
         QueryExpr::Table(TableQuery {
-            table: name.to_string(),
-            source: None,
             alias: Some(name.to_string()),
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..TableQuery::new(name)
         })
+    }
+
+    fn make_inner_join(left: QueryExpr, right: QueryExpr) -> QueryExpr {
+        QueryExpr::Join(JoinQuery::new(
+            left,
+            right,
+            JoinCondition::new(
+                FieldRef::column("large", "id"),
+                FieldRef::column("small", "id"),
+            ),
+        ))
     }
 
     #[test]
@@ -593,84 +398,16 @@ mod tests {
         let optimizer = QueryOptimizer::new();
 
         let small = QueryExpr::Table(TableQuery {
-            table: "small".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
             limit: Some(10), // Small table
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..TableQuery::new("small")
         });
-
         let large = QueryExpr::Table(TableQuery {
-            table: "large".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: None, // Large table
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..TableQuery::new("large")
         });
 
-        let join = QueryExpr::Join(JoinQuery {
-            left: Box::new(large.clone()),
-            right: Box::new(small.clone()),
-            join_type: JoinType::Inner,
-            lateral: false,
-            using_columns: Vec::new(),
-            on: JoinCondition {
-                left_field: FieldRef::TableColumn {
-                    table: "large".to_string(),
-                    column: "id".to_string(),
-                },
-                right_field: FieldRef::TableColumn {
-                    table: "small".to_string(),
-                    column: "id".to_string(),
-                },
-            },
-            filter: None,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_param: None,
-            offset_param: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        });
-
-        let (optimized, passes) = optimizer.optimize(join);
+        let (optimized, passes) = optimizer.optimize(make_inner_join(large, small));
 
         // Should have applied JoinReordering
         assert!(passes.iter().any(|pass| pass == "JoinReordering"));
@@ -695,33 +432,7 @@ mod tests {
         small_table.limit = Some(1);
         let small = QueryExpr::Table(small_table);
 
-        let join = QueryExpr::Join(JoinQuery {
-            left: Box::new(large),
-            right: Box::new(small),
-            join_type: JoinType::Inner,
-            lateral: false,
-            using_columns: Vec::new(),
-            on: JoinCondition {
-                left_field: FieldRef::TableColumn {
-                    table: "large".to_string(),
-                    column: "id".to_string(),
-                },
-                right_field: FieldRef::TableColumn {
-                    table: "small".to_string(),
-                    column: "id".to_string(),
-                },
-            },
-            filter: None,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_param: None,
-            offset_param: None,
-            return_items: Vec::new(),
-            return_: Vec::new(),
-        });
+        let join = make_inner_join(large, small);
         let hints = OptimizationHints {
             disabled_passes: vec!["JoinReordering".to_string()],
             ..OptimizationHints::default()

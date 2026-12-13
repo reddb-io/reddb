@@ -151,30 +151,36 @@ pub(crate) fn update_set_target_columns(query: &reddb_rql::ast::UpdateQuery) -> 
     columns
 }
 
+fn column_access_request_for_table(
+    table_name: &str,
+    columns: Vec<String>,
+    is_update: bool,
+) -> crate::auth::ColumnAccessRequest {
+    let build = |table: String| {
+        if is_update {
+            crate::auth::ColumnAccessRequest::update(table, columns)
+        } else {
+            crate::auth::ColumnAccessRequest::select(table, columns)
+        }
+    };
+    match table_name.split_once('.') {
+        Some((schema, table)) => build(table.to_string()).with_schema(schema.to_string()),
+        None => build(table_name.to_string()),
+    }
+}
+
 pub(crate) fn column_access_request_for_table_update(
     table_name: &str,
     columns: Vec<String>,
 ) -> crate::auth::ColumnAccessRequest {
-    match table_name.split_once('.') {
-        Some((schema, table)) => {
-            crate::auth::ColumnAccessRequest::update(table.to_string(), columns)
-                .with_schema(schema.to_string())
-        }
-        None => crate::auth::ColumnAccessRequest::update(table_name.to_string(), columns),
-    }
+    column_access_request_for_table(table_name, columns, true)
 }
 
 pub(crate) fn column_access_request_for_table_select(
     table_name: &str,
     columns: Vec<String>,
 ) -> crate::auth::ColumnAccessRequest {
-    match table_name.split_once('.') {
-        Some((schema, table)) => {
-            crate::auth::ColumnAccessRequest::select(table.to_string(), columns)
-                .with_schema(schema.to_string())
-        }
-        None => crate::auth::ColumnAccessRequest::select(table_name.to_string(), columns),
-    }
+    column_access_request_for_table(table_name, columns, false)
 }
 
 pub(crate) fn update_returning_columns_for_policy(
@@ -807,27 +813,6 @@ pub(crate) fn runtime_iam_context(
         principal_is_admin_role: role == crate::auth::Role::Admin,
         principal_is_platform_scoped: tenant.is_none(),
     }
-}
-
-pub(crate) fn explicit_table_projection_columns(query: &reddb_rql::ast::TableQuery) -> Vec<String> {
-    use reddb_rql::ast::{FieldRef, Projection};
-
-    let mut columns = Vec::new();
-    for projection in reddb_rql::sql_lowering::effective_table_projections(query) {
-        match projection {
-            Projection::Column(column) | Projection::Alias(column, _) => {
-                push_unique(&mut columns, column)
-            }
-            Projection::Field(FieldRef::TableColumn { column, .. }, _) => {
-                push_unique(&mut columns, column)
-            }
-            // SELECT * and expression/function projections need the
-            // executor-wide column-policy context mapped in
-            // docs/security/select-relational-column-policy-audit-2026-05-08.md.
-            _ => {}
-        }
-    }
-    columns
 }
 
 pub(crate) fn explicit_graph_projection_properties(

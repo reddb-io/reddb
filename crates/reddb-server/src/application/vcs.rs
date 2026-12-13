@@ -306,106 +306,39 @@ impl<'a, P: RuntimeVcsPort + ?Sized> VcsUseCases<'a, P> {
         Self { runtime }
     }
 
-    pub fn commit(&self, input: CreateCommitInput) -> RedDBResult<Commit> {
-        self.runtime.vcs_commit(input)
-    }
-
-    pub fn branch_create(&self, input: CreateBranchInput) -> RedDBResult<Ref> {
-        self.runtime.vcs_branch_create(input)
-    }
-
     pub fn branch_list(&self) -> RedDBResult<Vec<Ref>> {
         self.runtime.vcs_list_refs(Some("refs/heads/"))
-    }
-
-    pub fn branch_delete(&self, name: &str) -> RedDBResult<()> {
-        self.runtime.vcs_branch_delete(name)
-    }
-
-    pub fn tag(&self, input: CreateTagInput) -> RedDBResult<Ref> {
-        self.runtime.vcs_tag_create(input)
-    }
-
-    pub fn tag_delete(&self, name: &str) -> RedDBResult<()> {
-        self.runtime.vcs_tag_delete(name)
     }
 
     pub fn tag_list(&self) -> RedDBResult<Vec<Ref>> {
         self.runtime.vcs_list_refs(Some("refs/tags/"))
     }
 
-    pub fn checkout(&self, input: CheckoutInput) -> RedDBResult<Ref> {
-        self.runtime.vcs_checkout(input)
-    }
-
-    pub fn merge(&self, input: MergeInput) -> RedDBResult<MergeOutcome> {
-        self.runtime.vcs_merge(input)
-    }
-
-    pub fn cherry_pick(
-        &self,
-        connection_id: u64,
-        commit: &str,
-        author: Author,
-    ) -> RedDBResult<MergeOutcome> {
-        self.runtime.vcs_cherry_pick(connection_id, commit, author)
-    }
-
-    pub fn revert(&self, connection_id: u64, commit: &str, author: Author) -> RedDBResult<Commit> {
-        self.runtime.vcs_revert(connection_id, commit, author)
-    }
-
-    pub fn reset(&self, input: ResetInput) -> RedDBResult<()> {
-        self.runtime.vcs_reset(input)
-    }
-
-    pub fn log(&self, input: LogInput) -> RedDBResult<Vec<Commit>> {
-        self.runtime.vcs_log(input)
-    }
-
-    pub fn diff(&self, input: DiffInput) -> RedDBResult<Diff> {
-        self.runtime.vcs_diff(input)
-    }
-
-    pub fn status(&self, input: StatusInput) -> RedDBResult<Status> {
-        self.runtime.vcs_status(input)
-    }
-
-    pub fn lca(&self, a: &str, b: &str) -> RedDBResult<Option<CommitHash>> {
-        self.runtime.vcs_lca(a, b)
-    }
-
-    pub fn conflicts_list(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
-        self.runtime.vcs_conflicts_list(merge_state_id)
-    }
-
-    pub fn conflict_resolve(&self, conflict_id: &str, resolved: JsonValue) -> RedDBResult<()> {
-        self.runtime.vcs_conflict_resolve(conflict_id, resolved)
-    }
-
-    pub fn resolve_as_of(&self, spec: AsOfSpec) -> RedDBResult<Xid> {
-        self.runtime.vcs_resolve_as_of(spec)
-    }
-
-    /// Opt a user collection into Git-for-Data. Once flagged, the
-    /// collection participates in merge / diff / AS OF semantics.
-    pub fn set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()> {
-        self.runtime.vcs_set_versioned(collection, enabled)
-    }
-
-    /// List every user collection currently opted into VCS.
-    pub fn list_versioned(&self) -> RedDBResult<Vec<String>> {
-        self.runtime.vcs_list_versioned()
-    }
-
-    /// Is this user collection opted in?
-    pub fn is_versioned(&self, collection: &str) -> RedDBResult<bool> {
-        self.runtime.vcs_is_versioned(collection)
-    }
-
-    /// Resolve a short ref / commit prefix / branch / tag to a full
-    /// commit hash. Primary caller is the query parser's AS OF path.
-    pub fn resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash> {
-        self.runtime.vcs_resolve_commitish(spec)
+    delegate_use_case_methods! {
+        pub fn commit => vcs_commit(&self, input: CreateCommitInput) -> RedDBResult<Commit>;
+        pub fn branch_create => vcs_branch_create(&self, input: CreateBranchInput) -> RedDBResult<Ref>;
+        pub fn branch_delete => vcs_branch_delete(&self, name: &str) -> RedDBResult<()>;
+        pub fn tag => vcs_tag_create(&self, input: CreateTagInput) -> RedDBResult<Ref>;
+        pub fn tag_delete => vcs_tag_delete(&self, name: &str) -> RedDBResult<()>;
+        pub fn checkout => vcs_checkout(&self, input: CheckoutInput) -> RedDBResult<Ref>;
+        pub fn merge => vcs_merge(&self, input: MergeInput) -> RedDBResult<MergeOutcome>;
+        pub fn cherry_pick => vcs_cherry_pick(&self, connection_id: u64, commit: &str, author: Author) -> RedDBResult<MergeOutcome>;
+        pub fn revert => vcs_revert(&self, connection_id: u64, commit: &str, author: Author) -> RedDBResult<Commit>;
+        pub fn reset => vcs_reset(&self, input: ResetInput) -> RedDBResult<()>;
+        pub fn log => vcs_log(&self, input: LogInput) -> RedDBResult<Vec<Commit>>;
+        pub fn diff => vcs_diff(&self, input: DiffInput) -> RedDBResult<Diff>;
+        pub fn status => vcs_status(&self, input: StatusInput) -> RedDBResult<Status>;
+        pub fn lca => vcs_lca(&self, a: &str, b: &str) -> RedDBResult<Option<CommitHash>>;
+        pub fn conflicts_list => vcs_conflicts_list(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>>;
+        pub fn conflict_resolve => vcs_conflict_resolve(&self, conflict_id: &str, resolved: JsonValue) -> RedDBResult<()>;
+        pub fn resolve_as_of => vcs_resolve_as_of(&self, spec: AsOfSpec) -> RedDBResult<Xid>;
+        /// Opt a user collection into Git-for-Data.
+        pub fn set_versioned => vcs_set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()>;
+        /// List every user collection currently opted into VCS.
+        pub fn list_versioned => vcs_list_versioned(&self) -> RedDBResult<Vec<String>>;
+        /// Is this user collection opted in?
+        pub fn is_versioned => vcs_is_versioned(&self, collection: &str) -> RedDBResult<bool>;
+        /// Resolve a short ref / commit prefix / branch / tag to a full commit hash.
+        pub fn resolve_commitish => vcs_resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash>;
     }
 }

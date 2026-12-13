@@ -244,10 +244,7 @@ struct EngineInner {
 
 impl std::fmt::Debug for ContinuousAggregateEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("ContinuousAggregateEngine")
             .field("aggregates", &guard.specs.len())
             .finish()
@@ -265,39 +262,24 @@ impl ContinuousAggregateEngine {
     }
 
     pub fn register(&self, spec: ContinuousAggregateSpec) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.insert(spec.name.clone(), spec.clone());
-        guard
-            .states
-            .entry(spec.name.clone())
-            .or_insert_with(ContinuousAggregateState::new);
+        guard.states.entry(spec.name.clone()).or_default();
     }
 
     pub fn drop_aggregate(&self, name: &str) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.remove(name);
         guard.states.remove(name);
     }
 
     pub fn list(&self) -> Vec<ContinuousAggregateSpec> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.values().cloned().collect()
     }
 
     pub fn state(&self, name: &str) -> Option<ContinuousAggregateState> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.states.get(name).cloned()
     }
 
@@ -335,29 +317,18 @@ impl ContinuousAggregateEngine {
         let absorbed = points.len() as u64;
 
         // Apply.
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let state = guard
-            .states
-            .entry(name.to_string())
-            .or_insert_with(ContinuousAggregateState::new);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.states.entry(name.to_string()).or_default();
 
         for point in points {
             if point.ts_ns < start_bucket || point.ts_ns >= end_bucket {
                 continue; // callback may return out-of-window rows; ignore
             }
             let bucket_start = spec.bucket_start(point.ts_ns);
-            let row = state
-                .buckets
-                .entry(bucket_start)
-                .or_insert_with(HashMap::new);
+            let row = state.buckets.entry(bucket_start).or_default();
             for col in &spec.columns {
                 if let Some(value) = point.values.get(&col.alias) {
-                    row.entry(col.alias.clone())
-                        .or_insert_with(BucketState::new)
-                        .observe(*value);
+                    row.entry(col.alias.clone()).or_default().observe(*value);
                 }
             }
         }
@@ -366,18 +337,12 @@ impl ContinuousAggregateEngine {
     }
 
     fn get_spec(&self, name: &str) -> Option<ContinuousAggregateSpec> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.specs.get(name).cloned()
     }
 
     fn get_state(&self, name: &str) -> Option<ContinuousAggregateState> {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.states.get(name).cloned()
     }
 }

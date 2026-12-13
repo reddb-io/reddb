@@ -50,6 +50,53 @@ fn catalog_health_and_readiness_preserve_scalar_decisions_across_profiles() {
 }
 
 #[test]
+fn primary_uses_the_complete_internal_record_for_a_sampled_index_registry() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("primary.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let runtime = open();
+    let columns = (0..33)
+        .map(|i| format!("v{i} INT"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    runtime
+        .execute_query(&format!("CREATE TABLE sampled ({columns})"))
+        .unwrap();
+    for i in 0..33 {
+        runtime
+            .execute_query(&format!("CREATE INDEX ix{i} ON sampled (v{i})"))
+            .unwrap();
+    }
+    runtime.checkpoint().unwrap();
+    drop(runtime);
+
+    let reopened = open();
+    let native = NativeUseCases::new(&reopened);
+    let authority = native.physical_authority_status();
+    assert_eq!(authority.preference, "internal_record");
+    assert_eq!(authority.native_registry_complete, Some(false));
+    assert!(!authority.native_bootstrap_ready);
+    assert!(
+        native.readiness().query,
+        "{authority:?} {:?}",
+        native.health().issues
+    );
+    assert!(
+        !native
+            .readiness_from_health(&HealthReport::unhealthy("fault"))
+            .query
+    );
+    assert!(!native.readiness().query_serverless);
+}
+
+#[test]
 fn supplied_unhealthy_report_is_not_replaced_by_another_health_check() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     assert!(

@@ -1225,6 +1225,11 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
     let listener_non_test = non_test_source(&listener);
     let query_direct_non_test = non_test_source(&query_direct);
 
+    let binary = read(root.join("crates/reddb-server/src/runtime/memory_buffers/binary.rs"));
+    let binary_non_test = non_test_source(&binary);
+    assert!(listener.contains("runtime.serialize_binary_result("));
+    assert!(binary_non_test.contains("fn serialize_binary_result("));
+
     for forbidden in [
         "write_frame_header(&mut resp",
         "write_frame_header(&mut resp, MSG_RESULT",
@@ -1237,6 +1242,10 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
         "body.push(VAL_",
     ] {
         assert!(
+            !binary_non_test.contains(forbidden),
+            "materialized legacy replies must use reddb-wire, found {forbidden:?}"
+        );
+        assert!(
             !listener_non_test.contains(forbidden),
             "legacy result/error frame and result-set payload construction belongs in reddb-wire, found {forbidden:?}"
         );
@@ -1246,24 +1255,17 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
         );
     }
 
+    assert!(listener.contains("build_legacy_error_frame"));
+    assert!(binary_non_test.contains("reddb_wire::legacy::build_legacy_result_frame_with("));
+    assert!(query_direct.contains("build_legacy_result_frame_in_place"));
     for required in ["build_legacy_result_frame", "build_legacy_error_frame"] {
-        assert!(
-            listener.contains(required),
-            "server legacy listener should delegate envelope construction through {required}"
-        );
-        if required == "build_legacy_result_frame" {
-            assert!(
-                query_direct.contains(required),
-                "query_direct should delegate legacy result envelopes through {required}"
-            );
-        }
         assert!(
             wire.contains(&format!("pub fn {required}")),
             "reddb-wire should own legacy envelope builder {required}"
         );
     }
     assert!(
-        listener.contains("encode_result_payload_header")
+        binary_non_test.contains("encode_result_payload_header(")
             && query_direct.contains("encode_result_payload_header"),
         "server legacy listener should delegate result-set payload headers through reddb-wire"
     );

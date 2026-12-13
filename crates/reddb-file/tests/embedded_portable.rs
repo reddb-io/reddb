@@ -6,12 +6,16 @@ use reddb_file::{EmbeddedRdbArtifact, EmbeddedRdbFile, OpenMode, StdVfs, Vfs, Vf
 
 #[test]
 fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
-    let directory = tempfile::tempdir().expect("test directory");
-    let path = directory.path().join("portable.rdb");
-    let file = std::fs::File::create(&path).expect("empty file");
-    drop(file);
-    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("file");
-    let mut portable = EmbeddedRdbFile::create(file, &path, b"RDSTfirst", 123).expect("create");
+    let dir = tempfile::tempdir().expect("test directory");
+    let path = dir.path().join("portable.rdb");
+    drop(std::fs::File::create(&path).expect("empty file"));
+    let mut portable = EmbeddedRdbFile::create(
+        StdVfs.open(&path, OpenMode::create_keep()).expect("file"),
+        &path,
+        b"RDSTfirst",
+        123,
+    )
+    .expect("create");
     portable
         .append_wal_payloads(&[
             b"first transaction".to_vec(),
@@ -36,8 +40,11 @@ fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"native transaction".to_vec()])
         .expect("native append");
 
-    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("file");
-    let mut portable = EmbeddedRdbFile::open(file, &path).expect("portable reopen");
+    let mut portable = EmbeddedRdbFile::open(
+        StdVfs.open(&path, OpenMode::create_keep()).expect("file"),
+        &path,
+    )
+    .expect("portable reopen");
     assert_eq!(
         portable.read_snapshot().expect("snapshot"),
         Some(b"RDSTcheckpoint".to_vec())
@@ -50,6 +57,7 @@ fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
         .write_snapshot(b"RDSTportable checkpoint", 128 * 1024)
         .expect("portable checkpoint");
     drop(portable);
+
     let native = EmbeddedRdbArtifact::open(&path).expect("native reopen");
     assert_eq!(native.manifest.wal_region_bytes, 128 * 1024);
     assert_eq!(
@@ -77,7 +85,6 @@ impl Image {
         }
         Ok(())
     }
-
     fn crash(&mut self) {
         self.bytes = self.durable.clone();
         self.fail_at = None;
@@ -171,52 +178,20 @@ fn seeded_file() -> (Rc<RefCell<Image>>, EmbeddedRdbFile<MemoryFile>) {
     (image, file)
 }
 
-#[test]
-fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
+fn assert_crash_recovery<T, E: std::fmt::Debug>(
+    min_ops: usize,
+    run_op: impl Fn(&mut EmbeddedRdbFile<MemoryFile>) -> Result<T, E>,
+    post_fail_check: impl Fn(&mut EmbeddedRdbFile<MemoryFile>),
+) {
     let (successful, mut file) = seeded_file();
-    file.append_wal_payloads(&[b"pending A".to_vec(), b"pending B".to_vec()])
-        .expect("append");
-    let operations = successful.borrow().operations;
-    assert!(operations >= 4);
-
-    for failure in 1..=operations {
+    run_op(&mut file).expect("baseline op");
+    let ops = successful.borrow().operations;
+    assert!(ops >= min_ops);
+    for failure in 1..=ops {
         let (image, mut file) = seeded_file();
         image.borrow_mut().fail_at = Some(failure);
-        assert!(file
-            .append_wal_payloads(&[b"pending A".to_vec(), b"pending B".to_vec()])
-            .is_err());
-        assert!(file
-            .append_wal_payloads(&[b"unsafe retry".to_vec()])
-            .is_err());
-        drop(file);
-        image.borrow_mut().crash();
-        let mut recovered =
-            EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("recover");
-        assert_eq!(
-            recovered.read_snapshot().expect("snapshot"),
-            Some(b"RDSTbase".to_vec())
-        );
-        assert_eq!(
-            recovered.read_wal_payloads().expect("WAL"),
-            vec![b"acknowledged".to_vec()],
-            "failure {failure}"
-        );
-    }
-}
-
-#[test]
-fn checkpoint_failure_at_each_write_or_barrier_preserves_previous_root_and_wal() {
-    let (successful, mut file) = seeded_file();
-    file.write_snapshot(b"RDSTnew image", 0)
-        .expect("checkpoint");
-    let operations = successful.borrow().operations;
-    assert!(operations >= 6);
-
-    for failure in 1..=operations {
-        let (image, mut file) = seeded_file();
-        image.borrow_mut().fail_at = Some(failure);
-        assert!(file.write_snapshot(b"RDSTnew image", 0).is_err());
-        assert!(file.read_snapshot().is_err());
+        assert!(run_op(&mut file).is_err());
+        post_fail_check(&mut file);
         drop(file);
         image.borrow_mut().crash();
         let mut recovered =
@@ -228,9 +203,28 @@ fn checkpoint_failure_at_each_write_or_barrier_preserves_previous_root_and_wal()
         );
         assert_eq!(
             recovered.read_wal_payloads().expect("WAL"),
-            vec![b"acknowledged".to_vec()]
+            vec![b"acknowledged".to_vec()],
+            "failure {failure}"
         );
     }
+}
+
+#[test]
+fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
+    assert_crash_recovery(
+        4,
+        |f| f.append_wal_payloads(&[b"pending A".to_vec(), b"pending B".to_vec()]),
+        |f| assert!(f.append_wal_payloads(&[b"unsafe retry".to_vec()]).is_err()),
+    );
+}
+
+#[test]
+fn checkpoint_failure_at_each_write_or_barrier_preserves_previous_root_and_wal() {
+    assert_crash_recovery(
+        6,
+        |f| f.write_snapshot(b"RDSTnew image", 0),
+        |f| assert!(f.read_snapshot().is_err()),
+    );
 }
 
 #[test]

@@ -158,9 +158,7 @@ impl RedDBRuntime {
         self.stage_logical_record(record, false)
     }
 
-    /// Stage or publish a batch of logical replication records in a single
-    /// outbox commit and a single `.redwal` / `LogicalWalSpool` durability
-    /// barrier instead of paying N per-row outbox + WAL syncs.
+    /// Stage or publish the batch with one outbox commit and one `LogicalWalSpool` sync.
     pub(super) fn stage_or_publish_logical_records(
         &self,
         mut records: Vec<ChangeRecord>,
@@ -383,7 +381,7 @@ impl RedDBRuntime {
         if records.is_empty() {
             return store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()));
+                .map_err(RedDBError::internal);
         }
         self.persist_logical_outbox(records, outbox_xid, actions)
     }
@@ -399,7 +397,7 @@ impl RedDBRuntime {
         if records.is_empty() {
             return store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()));
+                .map_err(RedDBError::internal);
         }
         let _publication = self.inner.logical_publication.lock();
         let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
@@ -439,8 +437,7 @@ impl RedDBRuntime {
             ));
         }
         let last = records.last().expect("nonempty outbox").lsn;
-        let payload = crate::serde_json::to_string(&payloads)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let payload = crate::serde_json::to_string(&payloads).map_err(RedDBError::internal)?;
         let mut outbox = UnifiedEntity::new(
             store.next_entity_id(),
             EntityKind::TableRow {
@@ -504,7 +501,7 @@ impl RedDBRuntime {
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
             .apply_replayed_action(&action, true)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         actions.push(action);
         for delete_action in &retired_deletes {
             actions.push(delete_action.clone());
@@ -519,7 +516,7 @@ impl RedDBRuntime {
                     },
                     true,
                 )
-                .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                .map_err(RedDBError::internal)?;
             return Err(RedDBError::Internal(error.to_string()));
         }
         // Apply retired outbox deletes in memory only after the atomic WAL
@@ -556,8 +553,7 @@ impl RedDBRuntime {
         contract: crate::physical::CollectionContract,
         options: crate::replication::logical::CatalogCreateOptions,
     ) -> RedDBResult<()> {
-        let metadata = ::serde_json::to_value(options)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let metadata = ::serde_json::to_value(options).map_err(RedDBError::internal)?;
         self.create_replicated_catalog(ChangeOperation::CreateTenantTable, contract, Some(metadata))
     }
 
@@ -607,7 +603,8 @@ impl RedDBRuntime {
         self.recover_transactional_replication()?;
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection(&record.collection)
             .is_none()
@@ -632,7 +629,7 @@ impl RedDBRuntime {
         let flush = |pending: &mut Vec<(u64, Vec<u8>)>| -> RedDBResult<()> {
             primary
                 .try_append_logical_records(pending)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             pending.clear();
             Ok(())
         };
@@ -694,7 +691,7 @@ impl RedDBRuntime {
                 }
                 true
             })
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let mut decoded = Vec::with_capacity(batches.len());
         for (id, xid, value, cdc_lsn) in batches {
             self.inner.cdc.set_current_lsn(cdc_lsn);
@@ -702,8 +699,8 @@ impl RedDBRuntime {
                 .as_ref()
                 .and_then(|value| value.as_text())
                 .ok_or_else(|| RedDBError::Internal("invalid replication outbox".into()))?;
-            let payloads: Vec<String> = crate::serde_json::from_str(payload)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            let payloads: Vec<String> =
+                crate::serde_json::from_str(payload).map_err(RedDBError::internal)?;
             let records = payloads
                 .into_iter()
                 .map(DurableLogicalRecord::decode)
@@ -740,7 +737,7 @@ impl RedDBRuntime {
                 if let Some(previous) = previous.replace(id) {
                     store
                         .delete(OUTBOX_COLLECTION, previous)
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 }
             }
         }

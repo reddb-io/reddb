@@ -3,7 +3,6 @@
 //! Runtime cache policy lives in `reddb-server`; the durable spill frame lives
 //! here so the server does not define persisted bytes directly.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const SPILL_FILE_MAGIC: [u8; 4] = *b"SPIL";
@@ -13,33 +12,19 @@ pub const SPILL_FILE_HEADER_LEN: usize = 4 + 1 + 4 + 8;
 pub const SPILL_FILE_EXTENSION: &str = "spill";
 pub const DEFAULT_SPILL_DIR_NAME: &str = "reddb-spill";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpillFileFrameError {
+    #[error("bad spill file magic")]
     BadMagic,
+    #[error("unsupported spill file version {0}")]
     UnsupportedVersion(u8),
+    #[error("spill file checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
     ChecksumMismatch { expected: u32, actual: u32 },
+    #[error("truncated spill file frame")]
     Truncated,
+    #[error("spill file payload size overflows this platform")]
     SizeOverflow,
 }
-
-impl fmt::Display for SpillFileFrameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BadMagic => write!(f, "bad spill file magic"),
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported spill file version {version}")
-            }
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "spill file checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
-            ),
-            Self::Truncated => write!(f, "truncated spill file frame"),
-            Self::SizeOverflow => write!(f, "spill file payload size overflows this platform"),
-        }
-    }
-}
-
-impl std::error::Error for SpillFileFrameError {}
 
 pub fn spill_file_name(segment: &str, pid: u32) -> String {
     format!("{segment}-{pid}.{SPILL_FILE_EXTENSION}")

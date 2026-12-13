@@ -22,8 +22,6 @@
 //! No I/O. Round-tripping `decode(encode(u))` is the property the
 //! unit tests pin.
 
-use std::fmt;
-
 const SCHEME: &str = "reddb:";
 
 /// What kind of source the URN points at. Suffix payload (when
@@ -124,26 +122,17 @@ impl Urn {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UrnError {
+    #[error("URN missing reddb: scheme")]
     MissingScheme,
+    #[error("URN missing /id segment")]
     MissingId,
+    #[error("URN has invalid percent-encoding")]
     InvalidPercent,
+    #[error("URN vector_hit suffix is not a score")]
     InvalidScore,
 }
-
-impl fmt::Display for UrnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            UrnError::MissingScheme => write!(f, "URN missing reddb: scheme"),
-            UrnError::MissingId => write!(f, "URN missing /id segment"),
-            UrnError::InvalidPercent => write!(f, "URN has invalid percent-encoding"),
-            UrnError::InvalidScore => write!(f, "URN vector_hit suffix is not a score"),
-        }
-    }
-}
-
-impl std::error::Error for UrnError {}
 
 pub fn encode(urn: &Urn) -> String {
     let mut s = String::with_capacity(SCHEME.len() + urn.collection.len() + urn.id.len() + 8);
@@ -281,87 +270,110 @@ fn format_score(score: f32) -> String {
 mod tests {
     use super::*;
 
+    fn rt(u: Urn, hint: KindHint, expected_wire: Option<&str>) {
+        let s = encode(&u);
+        if let Some(w) = expected_wire {
+            assert_eq!(s, w);
+        }
+        assert_eq!(decode(&s, hint).unwrap(), u);
+    }
+
     #[test]
     fn row_round_trip() {
-        let u = Urn::row("incidents", "42");
-        assert_eq!(encode(&u), "reddb:incidents/42");
-        assert_eq!(decode("reddb:incidents/42", KindHint::Row).unwrap(), u);
+        rt(
+            Urn::row("incidents", "42"),
+            KindHint::Row,
+            Some("reddb:incidents/42"),
+        );
     }
 
     #[test]
     fn kv_round_trip() {
-        let u = Urn::kv("settings", "ask.cache.enabled");
-        assert_eq!(decode(&encode(&u), KindHint::KvEntry).unwrap(), u);
+        rt(
+            Urn::kv("settings", "ask.cache.enabled"),
+            KindHint::KvEntry,
+            None,
+        );
     }
 
     #[test]
     fn graph_node_round_trip() {
-        let u = Urn::graph_node("hosts", "n-7");
-        assert_eq!(decode(&encode(&u), KindHint::GraphNode).unwrap(), u);
+        rt(Urn::graph_node("hosts", "n-7"), KindHint::GraphNode, None);
     }
 
     #[test]
     fn vector_hit_round_trip() {
-        let u = Urn::vector_hit("docs", "doc-9", 0.87125);
-        let s = encode(&u);
-        let back = decode(&s, KindHint::VectorHit).unwrap();
-        assert_eq!(back.collection, "docs");
-        assert_eq!(back.id, "doc-9");
-        match back.kind {
-            UrnKind::VectorHit { score } => assert!((score - 0.87125).abs() < 1e-5),
-            _ => panic!("wrong kind"),
-        }
+        let back = decode(
+            &encode(&Urn::vector_hit("docs", "doc-9", 0.87125)),
+            KindHint::VectorHit,
+        )
+        .unwrap();
+        assert_eq!(
+            (back.collection.as_str(), back.id.as_str()),
+            ("docs", "doc-9")
+        );
+        assert!(
+            matches!(back.kind, UrnKind::VectorHit { score } if (score - 0.87125).abs() < 1e-5)
+        );
     }
 
     #[test]
     fn vector_hit_score_format_stable() {
-        assert_eq!(format_score(0.5), "0.5");
-        assert_eq!(format_score(1.0), "1");
-        assert_eq!(format_score(0.0), "0");
-        assert_eq!(format_score(0.123456), "0.123456");
+        for (v, exp) in [(0.5, "0.5"), (1.0, "1"), (0.0, "0"), (0.123456, "0.123456")] {
+            assert_eq!(format_score(v), exp);
+        }
     }
 
     #[test]
     fn document_round_trip_with_fragment() {
-        let u = Urn::document("manuals", "m-1", "chunk-7");
-        assert_eq!(encode(&u), "reddb:manuals/m-1#chunk-7");
-        assert_eq!(decode(&encode(&u), KindHint::Document).unwrap(), u);
+        rt(
+            Urn::document("manuals", "m-1", "chunk-7"),
+            KindHint::Document,
+            Some("reddb:manuals/m-1#chunk-7"),
+        );
     }
 
     #[test]
     fn graph_edge_round_trip() {
-        let u = Urn::graph_edge("hosts", "n-1", "e-77");
-        assert_eq!(encode(&u), "reddb:hosts/n-1#e-77");
-        assert_eq!(decode(&encode(&u), KindHint::GraphEdge).unwrap(), u);
+        rt(
+            Urn::graph_edge("hosts", "n-1", "e-77"),
+            KindHint::GraphEdge,
+            Some("reddb:hosts/n-1#e-77"),
+        );
     }
 
     #[test]
     fn percent_encodes_separators_in_collection() {
-        let u = Urn::row("we/ird#name", "id");
-        assert_eq!(encode(&u), "reddb:we%2Fird%23name/id");
-        assert_eq!(decode(&encode(&u), KindHint::Row).unwrap(), u);
+        rt(
+            Urn::row("we/ird#name", "id"),
+            KindHint::Row,
+            Some("reddb:we%2Fird%23name/id"),
+        );
     }
 
     #[test]
     fn percent_encodes_separators_in_id() {
-        let u = Urn::row("col", "a/b#c");
-        assert_eq!(encode(&u), "reddb:col/a%2Fb%23c");
-        assert_eq!(decode(&encode(&u), KindHint::Row).unwrap(), u);
+        rt(
+            Urn::row("col", "a/b#c"),
+            KindHint::Row,
+            Some("reddb:col/a%2Fb%23c"),
+        );
     }
 
     #[test]
     fn percent_encodes_space_and_percent() {
-        let u = Urn::row("col with space", "100%");
-        assert_eq!(encode(&u), "reddb:col%20with%20space/100%25");
-        assert_eq!(decode(&encode(&u), KindHint::Row).unwrap(), u);
+        rt(
+            Urn::row("col with space", "100%"),
+            KindHint::Row,
+            Some("reddb:col%20with%20space/100%25"),
+        );
     }
 
     #[test]
     fn percent_encodes_control_bytes() {
         let u = Urn::row("col\nname", "id\t");
         let s = encode(&u);
-        assert!(s.contains("%0A"));
-        assert!(s.contains("%09"));
+        assert!(s.contains("%0A") && s.contains("%09"));
         assert_eq!(decode(&s, KindHint::Row).unwrap(), u);
     }
 
@@ -375,8 +387,11 @@ mod tests {
 
     #[test]
     fn fragment_with_special_chars_round_trips() {
-        let u = Urn::document("docs", "d-1", "section/2#a b");
-        assert_eq!(decode(&encode(&u), KindHint::Document).unwrap(), u);
+        rt(
+            Urn::document("docs", "d-1", "section/2#a b"),
+            KindHint::Document,
+            None,
+        );
     }
 
     #[test]
@@ -390,24 +405,22 @@ mod tests {
     #[test]
     fn missing_id_rejected() {
         assert_eq!(
-            decode("reddb:colonly", KindHint::Row),
-            Err(UrnError::MissingId)
-        );
-        assert_eq!(
-            decode("reddb:col/", KindHint::Row),
-            Err(UrnError::MissingId)
+            (
+                decode("reddb:colonly", KindHint::Row),
+                decode("reddb:col/", KindHint::Row)
+            ),
+            (Err(UrnError::MissingId), Err(UrnError::MissingId))
         );
     }
 
     #[test]
     fn invalid_percent_rejected() {
         assert_eq!(
-            decode("reddb:col%2/id", KindHint::Row),
-            Err(UrnError::InvalidPercent)
-        );
-        assert_eq!(
-            decode("reddb:col/id%ZZ", KindHint::Row),
-            Err(UrnError::InvalidPercent)
+            (
+                decode("reddb:col%2/id", KindHint::Row),
+                decode("reddb:col/id%ZZ", KindHint::Row)
+            ),
+            (Err(UrnError::InvalidPercent), Err(UrnError::InvalidPercent))
         );
     }
 
@@ -421,40 +434,37 @@ mod tests {
 
     #[test]
     fn hint_mismatch_rejected() {
-        let s = encode(&Urn::row("col", "id"));
-        assert!(decode(&s, KindHint::VectorHit).is_err());
-        let s = encode(&Urn::vector_hit("col", "id", 0.5));
-        assert!(decode(&s, KindHint::Row).is_err());
+        assert!(decode(&encode(&Urn::row("col", "id")), KindHint::VectorHit).is_err());
+        assert!(decode(&encode(&Urn::vector_hit("col", "id", 0.5)), KindHint::Row).is_err());
     }
 
     #[test]
     fn token_is_stable() {
-        assert_eq!(UrnKind::Row.token(), "row");
-        assert_eq!(UrnKind::KvEntry.token(), "kv");
-        assert_eq!(UrnKind::GraphNode.token(), "graph_node");
-        assert_eq!(UrnKind::VectorHit { score: 0.0 }.token(), "vector_hit");
-        assert_eq!(
-            UrnKind::Document {
-                fragment: "x".into()
-            }
-            .token(),
-            "document"
-        );
-        assert_eq!(
-            UrnKind::GraphEdge {
-                edge_id: "e".into()
-            }
-            .token(),
-            "graph_edge"
-        );
+        for (k, exp) in [
+            (UrnKind::Row, "row"),
+            (UrnKind::KvEntry, "kv"),
+            (UrnKind::GraphNode, "graph_node"),
+            (UrnKind::VectorHit { score: 0.0 }, "vector_hit"),
+            (
+                UrnKind::Document {
+                    fragment: "x".into(),
+                },
+                "document",
+            ),
+            (
+                UrnKind::GraphEdge {
+                    edge_id: "e".into(),
+                },
+                "graph_edge",
+            ),
+        ] {
+            assert_eq!(k.token(), exp);
+        }
     }
 
-    /// Pseudo-property test: deterministic byte-pattern matrix
-    /// covering separator / pct / space / control / UTF-8 chars
-    /// across every kind.
     #[test]
     fn property_round_trip_byte_matrix() {
-        let collections = [
+        let cols = [
             "simple",
             "with/slash",
             "with#hash",
@@ -467,26 +477,20 @@ mod tests {
             "mixed/ # %",
         ];
         let ids = ["1", "abc", "uuid-1234", "with/slash", "deep/path#frag"];
-        for c in collections {
+        for c in cols {
             for i in ids {
-                for hint in [KindHint::Row, KindHint::KvEntry, KindHint::GraphNode] {
-                    let u = match hint {
-                        KindHint::Row => Urn::row(c, i),
-                        KindHint::KvEntry => Urn::kv(c, i),
-                        KindHint::GraphNode => Urn::graph_node(c, i),
-                        _ => unreachable!(),
-                    };
-                    let s = encode(&u);
-                    assert_eq!(decode(&s, hint).unwrap(), u, "mismatch for {s}");
+                for (u, h) in [
+                    (Urn::row(c, i), KindHint::Row),
+                    (Urn::kv(c, i), KindHint::KvEntry),
+                    (Urn::graph_node(c, i), KindHint::GraphNode),
+                    (Urn::document(c, i, "frag/with#stuff"), KindHint::Document),
+                    (Urn::graph_edge(c, i, "edge%01"), KindHint::GraphEdge),
+                ] {
+                    rt(u, h, None);
                 }
                 let v = Urn::vector_hit(c, i, 0.42);
                 let back = decode(&encode(&v), KindHint::VectorHit).unwrap();
-                assert_eq!(back.collection, v.collection);
-                assert_eq!(back.id, v.id);
-                let d = Urn::document(c, i, "frag/with#stuff");
-                assert_eq!(decode(&encode(&d), KindHint::Document).unwrap(), d);
-                let e = Urn::graph_edge(c, i, "edge%01");
-                assert_eq!(decode(&encode(&e), KindHint::GraphEdge).unwrap(), e);
+                assert_eq!((back.collection, back.id), (v.collection, v.id));
             }
         }
     }

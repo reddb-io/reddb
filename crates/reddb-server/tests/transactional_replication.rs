@@ -1,10 +1,27 @@
+use reddb_server::replication::cdc::{ChangeOperation, ChangeRecord};
+use reddb_server::replication::logical::{ApplyMode, LogicalChangeApplier};
 use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use std::path::Path;
 
-fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
-    let plan = runtime.primary_replica_file_plan().expect("file plan");
-    let path = plan.wal_segment_path(1);
+fn primary_opts(path: &Path) -> RedDBOptions {
+    RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary())
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) {
+    rt.execute_query(sql).expect(sql);
+}
+
+fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
+    rt.execute_query(sql).expect(sql).result.records.len()
+}
+
+fn logical_records(rt: &RedDBRuntime) -> Vec<ChangeRecord> {
+    let path = rt
+        .primary_replica_file_plan()
+        .expect("file plan")
+        .wal_segment_path(1);
     if !path.exists() {
         return Vec::new();
     }
@@ -12,113 +29,76 @@ fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc
         .expect("logical WAL")
         .records
         .into_iter()
-        .map(|record| {
-            reddb_server::replication::cdc::ChangeRecord::decode(&record.payload).expect("record")
-        })
+        .map(|r| ChangeRecord::decode(&r.payload).expect("record"))
         .collect()
+}
+
+fn apply_all(replica: &RedDBRuntime, records: &[ChangeRecord]) {
+    let applier = LogicalChangeApplier::new(0);
+    for record in records {
+        applier
+            .apply(replica.db().as_ref(), record, ApplyMode::Replica)
+            .expect("apply");
+    }
 }
 
 #[test]
 fn rollback_never_publishes_logical_changes() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(directory.path().join("primary.rdb"))
-            .with_replication(ReplicationConfig::primary()),
-    )
-    .expect("primary");
-    runtime
-        .execute_query("CREATE TABLE rollback_rows (id INT)")
-        .expect("schema");
-    let before = runtime.primary_logical_head_lsn();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = RedDBRuntime::with_options(primary_opts(&dir.path().join("primary.rdb"))).unwrap();
+    exec(&rt, "CREATE TABLE rollback_rows (id INT)");
+    let before = rt.primary_logical_head_lsn();
     set_current_connection_id(9001);
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO rollback_rows (id) VALUES (42)")
-        .expect("insert");
-    let during = runtime.primary_logical_head_lsn();
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    exec(&rt, "BEGIN");
+    exec(&rt, "INSERT INTO rollback_rows (id) VALUES (42)");
+    let during = rt.primary_logical_head_lsn();
+    exec(&rt, "ROLLBACK");
     clear_current_connection_id();
-    assert_eq!(during, before, "uncommitted changes must remain private");
-    assert_eq!(runtime.primary_logical_head_lsn(), before);
-    assert!(logical_records(&runtime).is_empty());
-    assert!(runtime
-        .execute_query("SELECT * FROM rollback_rows")
-        .expect("query")
-        .result
-        .records
-        .is_empty());
+    assert_eq!((during, rt.primary_logical_head_lsn()), (before, before));
+    assert!(logical_records(&rt).is_empty());
+    assert_eq!(row_count(&rt, "SELECT * FROM rollback_rows"), 0);
 }
 
 #[test]
 fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("primary.rdb");
-    let options = RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
-    let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
-    for runtime in [&primary, &replica] {
-        runtime
-            .execute_query("CREATE TABLE committed_rows (id INT)")
-            .expect("schema");
+    let dir = tempfile::tempdir().unwrap();
+    let opts = primary_opts(&dir.path().join("primary.rdb"));
+    let primary = RedDBRuntime::with_options(opts.clone()).unwrap();
+    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    for rt in [&primary, &replica] {
+        exec(rt, "CREATE TABLE committed_rows (id INT)");
     }
     set_current_connection_id(9002);
-    primary.execute_query("BEGIN").expect("begin");
-    primary
-        .execute_query("INSERT INTO committed_rows (id) VALUES (1)")
-        .expect("insert");
-    primary
-        .execute_query("SAVEPOINT discarded")
-        .expect("savepoint");
-    primary
-        .execute_query("INSERT INTO committed_rows (id) VALUES (2)")
-        .expect("insert");
-    primary
-        .execute_query("ROLLBACK TO SAVEPOINT discarded")
-        .expect("rollback savepoint");
+    for sql in [
+        "BEGIN",
+        "INSERT INTO committed_rows (id) VALUES (1)",
+        "SAVEPOINT discarded",
+        "INSERT INTO committed_rows (id) VALUES (2)",
+        "ROLLBACK TO SAVEPOINT discarded",
+    ] {
+        exec(&primary, sql);
+    }
     clear_current_connection_id();
-    primary
-        .execute_query("INSERT INTO committed_rows (id) VALUES (3)")
-        .expect("autocommit");
+    exec(&primary, "INSERT INTO committed_rows (id) VALUES (3)");
     set_current_connection_id(9002);
-    primary.execute_query("COMMIT").expect("commit");
+    exec(&primary, "COMMIT");
     clear_current_connection_id();
+
     let records = logical_records(&primary);
-    assert_eq!(records.len(), 2, "aborted savepoint must not be published");
     assert_eq!(
-        records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+        records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
         vec![1, 2]
     );
-    let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
-    for record in &records {
-        applier
-            .apply(
-                replica.db().as_ref(),
-                record,
-                reddb_server::replication::logical::ApplyMode::Replica,
-            )
-            .expect("apply");
-    }
+    apply_all(&replica, &records);
+    assert_eq!(row_count(&replica, "SELECT * FROM committed_rows"), 2);
     assert_eq!(
-        replica
-            .execute_query("SELECT * FROM committed_rows")
-            .expect("query")
-            .result
-            .records
-            .len(),
-        2
+        row_count(&replica, "SELECT * FROM committed_rows WHERE id = 2"),
+        0
     );
-    assert!(replica
-        .execute_query("SELECT * FROM committed_rows WHERE id = 2")
-        .expect("query")
-        .result
-        .records
-        .is_empty());
     drop(primary);
-    let reopened = RedDBRuntime::with_options(options).expect("reopen");
     assert_eq!(
-        logical_records(&reopened).len(),
-        2,
-        "restart does not duplicate projection"
+        logical_records(&RedDBRuntime::with_options(opts).unwrap()).len(),
+        2
     );
 }
 
@@ -126,21 +106,16 @@ fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
 #[cfg(debug_assertions)]
 fn durable_transaction_recovers_projection_after_process_loss() {
     for point in ["before_wal", "after_wal", "after_projection"] {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("primary.rdb");
-        let options =
-            RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary.rdb");
+        let opts = primary_opts(&path);
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("primary");
-            runtime
-                .execute_query("CREATE TABLE crash_rows (id INT)")
-                .expect("schema");
-            runtime
-                .execute_query("INSERT INTO crash_rows (id) VALUES (99)")
-                .expect("seed deleted row");
-            runtime.flush().expect("checkpoint schema");
+            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            exec(&rt, "CREATE TABLE crash_rows (id INT)");
+            exec(&rt, "INSERT INTO crash_rows (id) VALUES (99)");
+            rt.flush().unwrap();
         }
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "transaction_projection_crash_child",
@@ -149,31 +124,21 @@ fn durable_transaction_recovers_projection_after_process_loss() {
             .env("REDDB_TRANSACTION_REPLICATION_CRASH_PATH", &path)
             .env("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point)
             .status()
-            .expect("crash child");
+            .unwrap();
         assert_eq!(status.code(), Some(173), "crash at {point}");
-        let recovered = RedDBRuntime::with_options(options.clone()).expect("recover");
         let expected = if point == "before_wal" { 1 } else { 2 };
+        let recovered = RedDBRuntime::with_options(opts.clone()).unwrap();
         assert_eq!(
-            recovered
-                .execute_query("SELECT * FROM crash_rows")
-                .expect("query")
-                .result
-                .records
-                .len(),
+            row_count(&recovered, "SELECT * FROM crash_rows"),
             expected,
-            "source after {point}"
+            "{point}"
         );
-        assert_eq!(
-            logical_records(&recovered).len(),
-            expected,
-            "projection after {point}"
-        );
+        assert_eq!(logical_records(&recovered).len(), expected, "{point}");
         drop(recovered);
-        let reopened = RedDBRuntime::with_options(options).expect("reopen recovered primary");
         assert_eq!(
-            logical_records(&reopened).len(),
+            logical_records(&RedDBRuntime::with_options(opts).unwrap()).len(),
             expected,
-            "idempotent recovery after {point}"
+            "{point}"
         );
     }
 }
@@ -184,169 +149,105 @@ fn transaction_projection_crash_child() {
     let Ok(path) = std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_PATH") else {
         return;
     };
-    let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
-    )
-    .expect("primary");
+    let rt = RedDBRuntime::with_options(primary_opts(Path::new(&path))).unwrap();
     set_current_connection_id(9010);
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO crash_rows (id) VALUES (1), (2)")
-        .expect("insert");
-    runtime
-        .execute_query("SAVEPOINT removed")
-        .expect("savepoint");
-    runtime
-        .execute_query("INSERT INTO crash_rows (id) VALUES (3)")
-        .expect("discarded insert");
-    runtime
-        .execute_query("ROLLBACK TO SAVEPOINT removed")
-        .expect("rollback savepoint");
-    runtime
-        .execute_query("DELETE FROM crash_rows WHERE id = 99")
-        .expect("delete");
-    runtime.execute_query("COMMIT").expect("commit");
+    for sql in [
+        "BEGIN",
+        "INSERT INTO crash_rows (id) VALUES (1), (2)",
+        "SAVEPOINT removed",
+        "INSERT INTO crash_rows (id) VALUES (3)",
+        "ROLLBACK TO SAVEPOINT removed",
+        "DELETE FROM crash_rows WHERE id = 99",
+        "COMMIT",
+    ] {
+        exec(&rt, sql);
+    }
     panic!("expected crash point");
 }
 
 #[test]
 fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("primary.rdb");
-    let options = RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
-    let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-    primary
-        .execute_query("CREATE TABLE durable_rows (id INT)")
-        .expect("schema");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("primary.rdb");
+    let opts = primary_opts(&path);
+    let primary = RedDBRuntime::with_options(opts.clone()).unwrap();
+    exec(&primary, "CREATE TABLE durable_rows (id INT)");
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
-    let saved = directory.path().join("saved.spool");
-    std::fs::rename(&spool, &saved).expect("retain original spool");
-    std::fs::create_dir(&spool).expect("make spool append fail");
+    let saved = dir.path().join("saved.spool");
+    std::fs::rename(&spool, &saved).unwrap();
+    std::fs::create_dir(&spool).unwrap();
+
     set_current_connection_id(9020);
-    primary.execute_query("BEGIN").expect("begin");
-    primary
-        .execute_query("INSERT INTO durable_rows (id) VALUES (1)")
-        .expect("insert");
-    let commit_error = primary
+    exec(&primary, "BEGIN");
+    exec(&primary, "INSERT INTO durable_rows (id) VALUES (1)");
+    let err = primary
         .execute_query("COMMIT")
         .expect_err("publication fails");
     clear_current_connection_id();
-    assert!(commit_error.to_string().contains("locally durable"));
+    assert!(err.to_string().contains("locally durable"));
     assert!(primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
         .is_err());
-    assert_eq!(
-        primary
-            .execute_query("SELECT * FROM durable_rows")
-            .expect("local rows")
-            .result
-            .records
-            .len(),
-        2
-    );
-    std::fs::remove_dir(&spool).expect("remove injected failure");
-    std::fs::rename(&saved, &spool).expect("restore original spool");
-    // Recovery must also work without a restart. A third commit drains the
-    // retained prefix before publishing its own record.
-    primary
-        .execute_query("INSERT INTO durable_rows (id) VALUES (3)")
-        .expect("recover and publish");
+    assert_eq!(row_count(&primary, "SELECT * FROM durable_rows"), 2);
+
+    std::fs::remove_dir(&spool).unwrap();
+    std::fs::rename(&saved, &spool).unwrap();
+    exec(&primary, "INSERT INTO durable_rows (id) VALUES (3)");
     let records = logical_records(&primary);
     assert_eq!(
-        records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+        records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
-    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
-    replica
-        .execute_query("CREATE TABLE durable_rows (id INT)")
-        .expect("replica schema");
-    let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
-    for record in &records {
-        applier
-            .apply(
-                replica.db().as_ref(),
-                record,
-                reddb_server::replication::logical::ApplyMode::Replica,
-            )
-            .expect("apply ordered commits");
-    }
+
+    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    exec(&replica, "CREATE TABLE durable_rows (id INT)");
+    apply_all(&replica, &records);
+    assert_eq!(row_count(&replica, "SELECT * FROM durable_rows"), 3);
+    drop(primary);
     assert_eq!(
-        replica
-            .execute_query("SELECT * FROM durable_rows")
-            .expect("replica rows")
-            .result
-            .records
-            .len(),
+        logical_records(&RedDBRuntime::with_options(opts).unwrap()).len(),
         3
     );
-    drop(primary);
-    let reopened = RedDBRuntime::with_options(options).expect("reopen");
-    assert_eq!(logical_records(&reopened).len(), 3);
 }
 
 #[test]
 fn transaction_batch_is_one_record_and_cdc_cursor_survives_reopen() {
-    let directory = tempfile::tempdir().expect("temporary directory should be created");
-    let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
-        .with_replication(ReplicationConfig::primary());
-    let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE batched (id INT)")
-        .expect("batched table should be created");
+    let dir = tempfile::tempdir().unwrap();
+    let opts = primary_opts(&dir.path().join("primary.rdb"));
+    let primary = RedDBRuntime::with_options(opts.clone()).unwrap();
+    exec(&primary, "CREATE TABLE batched (id INT)");
     set_current_connection_id(9030);
-    primary
-        .execute_query("BEGIN")
-        .expect("transaction should begin");
-    primary
-        .execute_query("INSERT INTO batched (id) VALUES (1), (2), (3)")
-        .expect("batched insert should succeed");
-    primary
-        .execute_query("COMMIT")
-        .expect("insert transaction should commit");
+    exec(&primary, "BEGIN");
+    exec(&primary, "INSERT INTO batched (id) VALUES (1), (2), (3)");
+    exec(&primary, "COMMIT");
     clear_current_connection_id();
     let records = logical_records(&primary);
     assert_eq!(records.len(), 1);
-    assert_eq!(
-        records[0].operation,
-        reddb_server::replication::cdc::ChangeOperation::Transaction
-    );
+    assert_eq!(records[0].operation, ChangeOperation::Transaction);
+
     set_current_connection_id(9030);
-    primary
-        .execute_query("BEGIN")
-        .expect("transaction should begin");
-    primary
-        .execute_query("DELETE FROM batched")
-        .expect("batched delete should succeed");
-    primary
-        .execute_query("COMMIT")
-        .expect("delete transaction should commit");
+    exec(&primary, "BEGIN");
+    exec(&primary, "DELETE FROM batched");
+    exec(&primary, "COMMIT");
     clear_current_connection_id();
     let before = primary.cdc_current_lsn();
     assert!(before >= 6);
     drop(primary);
-    let reopened = RedDBRuntime::with_options(options).expect("primary runtime should reopen");
-    reopened
-        .execute_query("INSERT INTO batched (id) VALUES (4)")
-        .expect("post-reopen insert should succeed");
+
+    let reopened = RedDBRuntime::with_options(opts).unwrap();
+    exec(&reopened, "INSERT INTO batched (id) VALUES (4)");
     assert!(reopened.cdc_current_lsn() > before);
     assert_eq!(logical_records(&reopened).len(), 3);
 }
 
 #[test]
 fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
-    let directory = tempfile::tempdir().expect("temporary directory should be created");
-    let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
-        .with_replication(ReplicationConfig::primary());
-    let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE bounded (id INT, payload BLOB)")
-        .expect("bounded table should be created");
+    let dir = tempfile::tempdir().unwrap();
+    let opts = primary_opts(&dir.path().join("primary.rdb"));
+    let primary = RedDBRuntime::with_options(opts.clone()).unwrap();
+    exec(&primary, "CREATE TABLE bounded (id INT, payload BLOB)");
     set_current_connection_id(9040);
-    primary
-        .execute_query("BEGIN")
-        .expect("transaction should begin");
-    // Incompressible bytes exercise the encoded-record limit, not the value
-    // compressor's best case for a repeated string.
+    exec(&primary, "BEGIN");
     let mut seed = 1u64;
     let bytes = (0..3 * 1024 * 1024)
         .map(|_| {
@@ -356,68 +257,51 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
             seed as u8
         })
         .collect();
-    let payload = reddb_types::Value::Blob(bytes);
-    let error = primary
+    let err = primary
         .execute_query_with_params(
             "INSERT INTO bounded (id, payload) VALUES (1, $1)",
-            &[payload],
+            &[reddb_types::Value::Blob(bytes)],
         )
         .unwrap_err();
     assert!(
-        error.to_string().contains("replication buffer limit"),
-        "{error}"
+        err.to_string().contains("replication buffer limit"),
+        "{err}"
     );
     assert!(primary.execute_query("COMMIT").is_err());
     clear_current_connection_id();
-    assert!(primary
-        .execute_query("SELECT id FROM bounded")
-        .expect("bounded table should remain queryable")
-        .result
-        .records
-        .is_empty());
+    assert_eq!(row_count(&primary, "SELECT id FROM bounded"), 0);
     assert!(logical_records(&primary).is_empty());
     drop(primary);
-    let reopened = RedDBRuntime::with_options(options).expect("primary runtime should reopen");
-    assert!(reopened
-        .execute_query("SELECT id FROM bounded")
-        .expect("bounded table should remain queryable after reopen")
-        .result
-        .records
-        .is_empty());
+    let reopened = RedDBRuntime::with_options(opts).unwrap();
+    assert_eq!(row_count(&reopened, "SELECT id FROM bounded"), 0);
     assert!(logical_records(&reopened).is_empty());
 }
 
 #[test]
 fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_frontier() {
-    let directory = tempfile::tempdir().expect("temporary directory should be created");
-    let options = RedDBOptions::persistent(directory.path().join("primary_batch.rdb"))
-        .with_replication(ReplicationConfig::primary());
-    let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE bulk_items (id INT, note TEXT)")
-        .expect("table should be created");
-
+    let dir = tempfile::tempdir().unwrap();
+    let opts = primary_opts(&dir.path().join("primary_batch.rdb"));
+    let primary = RedDBRuntime::with_options(opts.clone()).unwrap();
+    exec(&primary, "CREATE TABLE bulk_items (id INT, note TEXT)");
     let values = (1..=50)
         .map(|i| format!("({i}, 'row-{i}')"))
         .collect::<Vec<_>>()
         .join(", ");
-    primary
-        .execute_query(&format!(
-            "INSERT INTO bulk_items (id, note) VALUES {values}"
-        ))
-        .expect("50-row autocommit insert should succeed");
-
-    // Follow with a single-row autocommit insert and verify outbox stays at 1 retained frontier row.
-    primary
-        .execute_query("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')")
-        .expect("single-row follow-up insert should succeed");
+    exec(
+        &primary,
+        &format!("INSERT INTO bulk_items (id, note) VALUES {values}"),
+    );
+    exec(
+        &primary,
+        "INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')",
+    );
 
     let mut outbox_rows = 0usize;
     if let Some(manager) = primary.db().store().get_collection("red.storage.metadata") {
         let _ = manager.try_for_each_entity(
             usize::MAX,
-            &mut |entity: &reddb_server::storage::UnifiedEntity| {
-                if let reddb_server::storage::EntityData::Row(row) = &entity.data {
+            &mut |e: &reddb_server::storage::UnifiedEntity| {
+                if let reddb_server::storage::EntityData::Row(row) = &e.data {
                     if row.get_field("key").and_then(|v| v.as_text())
                         == Some("replication.transaction_outbox")
                     {
@@ -428,22 +312,16 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
             },
         );
     }
-    assert_eq!(
-        outbox_rows, 1,
-        "already-published outbox rows must be retired atomically in the replacement WAL batch"
-    );
-
-    let records = logical_records(&primary);
-    let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
+    assert_eq!(outbox_rows, 1);
+    let lsns: Vec<u64> = logical_records(&primary).iter().map(|r| r.lsn).collect();
     assert_eq!(lsns, (1..=51u64).collect::<Vec<_>>());
-
-    // Reopen must preserve all 51 logical records and continue allocating cleanly at LSN 52.
     drop(primary);
-    let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
-    reopened
-        .execute_query("INSERT INTO bulk_items (id, note) VALUES (52, 'row-52')")
-        .expect("post-reopen insert should succeed");
-    let after_reopen = logical_records(&reopened);
-    assert_eq!(after_reopen.len(), 52);
-    assert_eq!(after_reopen.last().map(|r| r.lsn), Some(52));
+
+    let reopened = RedDBRuntime::with_options(opts).unwrap();
+    exec(
+        &reopened,
+        "INSERT INTO bulk_items (id, note) VALUES (52, 'row-52')",
+    );
+    let after = logical_records(&reopened);
+    assert_eq!((after.len(), after.last().map(|r| r.lsn)), (52, Some(52)));
 }

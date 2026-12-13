@@ -389,42 +389,31 @@ impl ConstraintType {
 }
 
 /// Errors produced by table validation or table-definition decoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TableDefError {
+    #[error("empty table name")]
     EmptyTableName,
+    #[error("duplicate column: {0}")]
     DuplicateColumn(String),
+    #[error("invalid primary key column: {0}")]
     InvalidPrimaryKey(String),
+    #[error("invalid index column: {0}")]
     InvalidIndexColumn(String),
+    #[error("invalid constraint column: {0}")]
     InvalidConstraintColumn(String),
+    #[error("truncated data")]
     TruncatedData,
+    #[error("invalid magic bytes")]
     InvalidMagic,
+    #[error("invalid data type")]
     InvalidDataType,
+    #[error("invalid index type")]
     InvalidIndexType,
+    #[error("invalid constraint type")]
     InvalidConstraintType,
+    #[error("varint overflow")]
     VarintOverflow,
 }
-
-impl fmt::Display for TableDefError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyTableName => write!(f, "empty table name"),
-            Self::DuplicateColumn(name) => write!(f, "duplicate column: {name}"),
-            Self::InvalidPrimaryKey(name) => write!(f, "invalid primary key column: {name}"),
-            Self::InvalidIndexColumn(name) => write!(f, "invalid index column: {name}"),
-            Self::InvalidConstraintColumn(name) => {
-                write!(f, "invalid constraint column: {name}")
-            }
-            Self::TruncatedData => write!(f, "truncated data"),
-            Self::InvalidMagic => write!(f, "invalid magic bytes"),
-            Self::InvalidDataType => write!(f, "invalid data type"),
-            Self::InvalidIndexType => write!(f, "invalid index type"),
-            Self::InvalidConstraintType => write!(f, "invalid constraint type"),
-            Self::VarintOverflow => write!(f, "varint overflow"),
-        }
-    }
-}
-
-impl std::error::Error for TableDefError {}
 
 #[cfg(test)]
 mod tests {

@@ -1,22 +1,18 @@
 //! Test-only OPFS fixture; never linked into the application WASM artifact.
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/aggregation.rs"]
 mod aggregation;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_projection.rs"]
 mod record_projection;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_ordering.rs"]
 mod record_ordering;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_filters.rs"]
 mod record_filters;
 
@@ -30,17 +26,35 @@ pub fn run_record_filter_fixture(
     handle: browser::SyncFile,
     phase: u32,
 ) -> Result<Vec<u32>, wasm_bindgen::JsValue> {
+    // Check the in-memory query contracts in the same worker before checking
+    // them against records recovered from the browser file.
+    if phase == 0 {
+        for cases in [
+            catalog::CASES,
+            enforcement::CASES,
+            record_filters::CASES,
+            record_ordering::CASES,
+            record_projection::CASES,
+            aggregation::CASES,
+        ] {
+            for (_, run) in cases {
+                run();
+            }
+        }
+        assert_eq!(record_projection::runtime_clock_values().len(), 4);
+        assert!(record_corpus::columns()
+            .iter()
+            .any(|column| column == "rid"));
+    }
     record_filters_restart::run(browser::BrowserFile::new(handle), phase)
         .map_err(|error| js_sys::Error::new(&error.to_string()).into())
 }
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/catalog.rs"]
 mod catalog;
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/enforcement.rs"]
 mod enforcement;
 
@@ -116,7 +130,6 @@ pub fn run_btree_fixture(
 }
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/record_corpus.rs"]
 mod record_corpus;
 

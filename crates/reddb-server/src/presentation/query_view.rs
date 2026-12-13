@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use crate::json::{Map, Value as JsonValue};
+use super::json_obj;
+use crate::json::Value as JsonValue;
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
 
@@ -10,42 +11,16 @@ pub(crate) fn search_selection_json(
 ) -> JsonValue {
     let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
-    let has_filter = entity_types.is_some() || capabilities.is_some();
-
-    let mut object = Map::new();
-    object.insert(
-        "scope".to_string(),
-        if has_filter {
-            JsonValue::String("filtered".to_string())
-        } else {
-            JsonValue::String("any".to_string())
-        },
-    );
-    if let Some(entity_types) = entity_types {
-        object.insert(
-            "entity_types".to_string(),
-            JsonValue::Array(
-                entity_types
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        );
+    let scope = if entity_types.is_some() || capabilities.is_some() {
+        "filtered"
+    } else {
+        "any"
+    };
+    json_obj! {
+        "scope": scope,
+        ?"entity_types": entity_types,
+        ?"capabilities": capabilities,
     }
-    if let Some(capabilities) = capabilities {
-        object.insert(
-            "capabilities".to_string(),
-            JsonValue::Array(
-                capabilities
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        );
-    }
-    JsonValue::Object(object)
 }
 
 pub(crate) fn filter_query_records<'a>(
@@ -53,24 +28,14 @@ pub(crate) fn filter_query_records<'a>(
     entity_types: &Option<Vec<String>>,
     capabilities: &Option<Vec<String>>,
 ) -> Cow<'a, [UnifiedRecord]> {
-    let entity_types = entity_types
-        .as_ref()
-        .filter(|values| !values.is_empty())
-        .map(|values| {
-            values
-                .iter()
-                .map(|value| value.to_lowercase())
-                .collect::<Vec<_>>()
-        });
-    let capabilities = capabilities
-        .as_ref()
-        .filter(|values| !values.is_empty())
-        .map(|values| {
-            values
-                .iter()
-                .map(|value| value.to_lowercase())
-                .collect::<Vec<_>>()
-        });
+    let normalize = |values: &Option<Vec<String>>| {
+        values
+            .as_ref()
+            .filter(|list| !list.is_empty())
+            .map(|list| list.iter().map(|v| v.to_lowercase()).collect::<Vec<_>>())
+    };
+    let entity_types = normalize(entity_types);
+    let capabilities = normalize(capabilities);
 
     if entity_types.is_none() && capabilities.is_none() {
         return Cow::Borrowed(records);

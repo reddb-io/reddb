@@ -87,7 +87,8 @@ impl RedDBRuntime {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract_arc(collection)
             .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
         if !contract.append_only
@@ -144,7 +145,11 @@ impl RedDBRuntime {
             None,
         )?;
         Ok(Some(
-            self.inner.db.snapshot().store().checkpoint_deferred_collections(),
+            self.inner
+                .db
+                .snapshot()
+                .store()
+                .checkpoint_deferred_collections(),
         ))
     }
 
@@ -233,7 +238,8 @@ impl RedDBRuntime {
         self.persist_probabilistic_snapshots()?;
         let checkpoint_lsn = self.replication_commit_lsn();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .flush_local_after_runtime_snapshots(
                 prepared.as_ref(),
                 deferral,
@@ -332,12 +338,14 @@ impl RedDBRuntime {
             self.assert_remote_write_allowed("checkpoint upload")?;
             return self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .upload_checkpoint_to_remote_backend(snapshot.path())
                 .map_err(|err| RedDBError::Engine(err.to_string()));
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .upload_to_remote_backend()
             .map_err(|err| RedDBError::Engine(err.to_string()))
     }
@@ -385,7 +393,8 @@ impl RedDBRuntime {
 
     pub fn run_maintenance(&self) -> RedDBResult<()> {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .run_maintenance()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -441,7 +450,12 @@ impl RedDBRuntime {
         collection: &str,
         id: crate::storage::EntityId,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
-        self.get_collection_entity_for_action(collection, id, reddb_rql::ast::PolicyAction::Select)
+        self.get_collection_entity_for_action(
+            collection,
+            id,
+            reddb_rql::ast::PolicyAction::Select,
+            None,
+        )
     }
 
     pub(crate) fn get_collection_entity_for_action(
@@ -449,6 +463,7 @@ impl RedDBRuntime {
         collection: &str,
         id: crate::storage::EntityId,
         action: reddb_rql::ast::PolicyAction,
+        reviewed: Option<&UnifiedEntity>,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
         let store = self.inner.db.snapshot().store();
@@ -460,6 +475,37 @@ impl RedDBRuntime {
         let read_bytes = usize::try_from(self.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
+        // The moderator can finish only the exact pending version it screened.
+        // A public lookup always applies normal quarantine visibility.
+        if let Some(reviewed) = reviewed {
+            use super::ai::moderation::{MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING};
+            use reddb_engine::transaction::read::{
+                entity_visibility_check, record_serializable_read,
+            };
+            let mut current = manager.try_get(id, read_bytes)?;
+            manager.restore_owned_row_schemas(current.iter_mut());
+            let current = current.filter(|row| {
+                matches!(
+                    action,
+                    reddb_rql::ast::PolicyAction::Update | reddb_rql::ast::PolicyAction::Delete
+                ) && row.id == reviewed.id
+                    && row.logical_id() == reviewed.logical_id()
+                    && row.xmin == reviewed.xmin
+                    && row.xmax == 0
+                    && matches!(&row.data, EntityData::Row(data)
+                        if matches!(data.get_field(MODERATION_STATUS_FIELD),
+                            Some(Value::Text(s)) if s.as_ref() == MODERATION_STATUS_PENDING))
+                    && row.data == reviewed.data
+                    && entity_visibility_check(&snapshot, row)
+                    && crate::runtime::rls_injection::entity_passes_rls_action(
+                        self, collection, action, row,
+                    )
+            });
+            if let Some(row) = &current {
+                record_serializable_read(&snapshot, row);
+            }
+            return Ok(current);
+        }
         let mut entity = manager.try_get(id, read_bytes)?.filter(|candidate| {
             candidate.logical_id() == id
                 && super::impl_core::entity_visible_with_context(Some(&snapshot), candidate)
@@ -540,7 +586,8 @@ impl RedDBRuntime {
     pub fn try_catalog(&self) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
@@ -564,7 +611,11 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.snapshot().try_catalog_model_snapshot(read_bytes)?)
+        Ok(self
+            .inner
+            .db
+            .snapshot()
+            .try_catalog_model_snapshot(read_bytes)?)
     }
 
     /// Fallible catalog inventory, optionally scoped to known collection
@@ -578,17 +629,22 @@ impl RedDBRuntime {
     ) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
             .is_none()
         {
-            return Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
-                collection_names,
-                observe_legacy_payloads,
-                usize::MAX,
-            )?);
+            return Ok(self
+                .inner
+                .db
+                .snapshot()
+                .try_catalog_model_snapshot_for_collections(
+                    collection_names,
+                    observe_legacy_payloads,
+                    usize::MAX,
+                )?);
         }
         let read_bytes = usize::try_from(self.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
@@ -606,11 +662,15 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
-            collection_names,
-            observe_legacy_payloads,
-            read_bytes,
-        )?)
+        Ok(self
+            .inner
+            .db
+            .snapshot()
+            .try_catalog_model_snapshot_for_collections(
+                collection_names,
+                observe_legacy_payloads,
+                read_bytes,
+            )?)
     }
 
     pub fn catalog_consistency_report(&self) -> crate::catalog::CatalogConsistencyReport {
@@ -859,6 +919,7 @@ mod checkpoint_cut_test {
         .unwrap()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit() {
         use crate::runtime::memory_admission::CLUSTER_DELTA_ROWS;

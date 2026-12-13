@@ -34,36 +34,25 @@ pub use registry::{IndexRegistry, IndexScope, SharedIndex};
 pub use stats::{IndexKind, IndexStats};
 pub use zone_map::{ZoneDecision, ZoneMap, ZonePredicate};
 
-use std::fmt;
-
 /// Error type emitted by index operations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum IndexError {
     /// Key was not valid for this index (e.g. wrong type).
+    #[error("invalid key: {0}")]
     InvalidKey(String),
     /// Value was not valid for this index.
+    #[error("invalid value: {0}")]
     InvalidValue(String),
     /// Index is read-only / sealed.
+    #[error("index is read-only")]
     ReadOnly,
     /// Capacity exceeded.
+    #[error("index capacity exceeded")]
     Full,
     /// Underlying storage error.
+    #[error("storage error: {0}")]
     Storage(String),
 }
-
-impl fmt::Display for IndexError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IndexError::InvalidKey(m) => write!(f, "invalid key: {m}"),
-            IndexError::InvalidValue(m) => write!(f, "invalid value: {m}"),
-            IndexError::ReadOnly => write!(f, "index is read-only"),
-            IndexError::Full => write!(f, "index capacity exceeded"),
-            IndexError::Storage(m) => write!(f, "storage error: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for IndexError {}
 
 /// Cross-cutting metadata every index exposes. Used by the planner for
 /// cost estimation, by the segment layer for bloom-based pruning and by

@@ -578,40 +578,19 @@ impl<'a> HybridQueryBuilder<'a> {
         self.with_vector(vector).with_text(text)
     }
 
-    /// Set number of results to return
-    pub fn top_k(mut self, k: usize) -> Self {
-        self.k = k;
-        self
-    }
-
-    /// Set fusion method
-    pub fn fusion(mut self, method: FusionMethod) -> Self {
-        self.fusion = method;
-        self
-    }
-
-    /// Use RRF fusion
-    pub fn rrf(mut self, k: usize) -> Self {
-        self.fusion = FusionMethod::RRF(k);
-        self
-    }
-
-    /// Use linear fusion with alpha weight for dense
-    pub fn linear(mut self, alpha: f32) -> Self {
-        self.fusion = FusionMethod::Linear(alpha);
-        self
-    }
-
-    /// Pre-filter by document IDs
-    pub fn filter_ids(mut self, ids: HashSet<NodeId>) -> Self {
-        self.pre_filter_ids = Some(ids);
-        self
-    }
-
-    /// Pre-filter by metadata
-    pub fn filter_metadata(mut self, filter: MetadataFilter) -> Self {
-        self.metadata_filter = Some(filter);
-        self
+    builder_methods! {
+        /// Set number of results to return
+        top_k(k: usize) => k = k;
+        /// Set fusion method
+        fusion(method: FusionMethod) => fusion = method;
+        /// Use RRF fusion
+        rrf(k: usize) => fusion = FusionMethod::RRF(k);
+        /// Use linear fusion with alpha weight for dense
+        linear(alpha: f32) => fusion = FusionMethod::Linear(alpha);
+        /// Pre-filter by document IDs
+        filter_ids(ids: HashSet<NodeId>) => pre_filter_ids = Some(ids);
+        /// Pre-filter by metadata
+        filter_metadata(filter: MetadataFilter) => metadata_filter = Some(filter);
     }
 
     /// Execute the query

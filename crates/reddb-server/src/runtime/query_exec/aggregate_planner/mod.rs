@@ -33,7 +33,7 @@
 //! ## Materialisation invariant
 //!
 //! In `cfg(test)` builds the module increments
-//! [`MATERIALIZED_COUNT`] every time it produces a final
+//! `accumulator::MATERIALIZED_COUNT` every time it produces a final
 //! per-group row. The push-down path emits *one* row per distinct
 //! group, never per scanned row. This is asserted in the test
 //! fixture under `tests.rs`.
@@ -42,6 +42,7 @@ mod accumulator;
 mod ast;
 mod integer_counts;
 mod planner;
+#[cfg(test)]
 mod scan;
 
 #[cfg(test)]
@@ -49,7 +50,3 @@ mod tests;
 
 pub use ast::{AggregateExpr, AggregateOp, AggregateQueryAst, PlanError};
 pub use planner::AggregateQueryPlanner;
-pub use scan::{AggregateRow, AggregateRowStream, ScanIterator, ScanRow};
-
-#[cfg(test)]
-pub(crate) use accumulator::MATERIALIZED_COUNT;

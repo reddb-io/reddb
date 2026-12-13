@@ -17,7 +17,6 @@
 //!   * Legacy v1 vaults that pre-date the chain refuse to load and
 //!     surface operator guidance.
 
-#[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
 

@@ -6,21 +6,16 @@
 //! policy accepts — identical to the SELECT path, so the LLM never
 //! reasons over data the caller cannot see.
 
+use crate::support::exec_ok as exec;
 use reddb::application::SearchContextInput;
 use reddb::runtime::mvcc::{
     clear_current_connection_id, set_current_connection_id, set_current_tenant,
 };
-use reddb::RedDBRuntime;
 
 use super::support::PersistentRuntime;
 
 fn open_runtime() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-tenant-scoped")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 #[test]

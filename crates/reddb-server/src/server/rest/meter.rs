@@ -1,4 +1,5 @@
 use super::*;
+use reddb_wire::auth::{bearer_authorization_value, AUTHORIZATION_HEADER};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,7 +161,7 @@ fn shared_increment(origin: &str, token: &str, key: &str, seconds: u64) -> Optio
     let body = serde_json::json!({"by": 1, "expire_ms": seconds * 2000}).to_string();
     let mut response = agent
         .post(&endpoint)
-        .header("Authorization", format!("Bearer {token}"))
+        .header(AUTHORIZATION_HEADER, bearer_authorization_value(token))
         .header("Content-Type", "application/json")
         .send(body.as_bytes())
         .ok()?;

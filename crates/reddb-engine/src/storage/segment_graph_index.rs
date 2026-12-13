@@ -101,6 +101,10 @@ mod tests {
         node
     }
 
+    fn edge(id: u64, from: &str, to: &str) -> UnifiedEntity {
+        UnifiedEntity::graph_edge(EntityId::new(id), "step", from, to, 1.0, HashMap::new())
+    }
+
     fn candidates(segment: &GrowingSegment, kind: GraphEntityKind, key: u64) -> Vec<u64> {
         let mut ids = Vec::new();
         assert!(segment.visit_graph_index_candidates(
@@ -127,13 +131,11 @@ mod tests {
                 segment.insert(node(u64::MAX, 10)).expect("maximum ID");
             }
             let expected = candidates(&segment, GraphEntityKind::Node, 10);
-            let keys = [EntityId::new(9), EntityId::new(10), EntityId::new(11)];
+            let keys = [9, 10, 11].map(EntityId::new);
             let mut cursor = segment
                 .graph_index_cursor(GraphEntityKind::Node, &keys, &mut || true)
                 .expect("cursor");
-            let mut actual = Vec::new();
-            let mut work = 0;
-            let mut batches = 0;
+            let (mut actual, mut work, mut batches) = (Vec::new(), 0, 0);
             while !cursor.finished(&keys) {
                 let before = actual.len();
                 assert!(segment.graph_index_batch(
@@ -144,7 +146,7 @@ mod tests {
                         work += 1;
                         true
                     },
-                    &mut |id| actual.push(id.raw())
+                    &mut |id| actual.push(id.raw()),
                 ));
                 assert!(actual.len() - before <= SCAN_BATCH_SIZE);
                 batches += 1;
@@ -168,7 +170,7 @@ mod tests {
             .bulk_insert((1..=1024).map(|id| node(id, 10)).collect())
             .expect("first key");
         segment.insert(node(2000, 20)).expect("later key");
-        let keys = [EntityId::new(10), EntityId::new(20)];
+        let keys = [10, 20].map(EntityId::new);
         let mut cursor = segment
             .graph_index_cursor(GraphEntityKind::Node, &keys, &mut || true)
             .expect("capture all keys");
@@ -198,10 +200,8 @@ mod tests {
     #[test]
     fn graph_index_keeps_history_through_bulk_seal_update_and_reclamation() {
         let mut segment = GrowingSegment::new(1, "graph");
-        let edge =
-            UnifiedEntity::graph_edge(EntityId::new(50), "step", "010", "20", 1.0, HashMap::new());
         segment
-            .bulk_insert(vec![node(10, 10), node(20, 10), edge])
+            .bulk_insert(vec![node(10, 10), node(20, 10), edge(50, "010", "20")])
             .expect("mixed bulk with gaps");
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 10), [10, 20]);
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 10), [50]);
@@ -217,10 +217,8 @@ mod tests {
             [10, 20],
             "index does not discard snapshot candidates"
         );
-        let replacement =
-            UnifiedEntity::graph_edge(EntityId::new(50), "step", "30", "30", 1.0, HashMap::new());
         segment
-            .force_update_with_metadata(&replacement, &[], None)
+            .force_update_with_metadata(&edge(50, "30", "30"), &[], None)
             .expect("structural replacement");
         assert!(candidates(&segment, GraphEntityKind::Edge, 10).is_empty());
         assert_eq!(
@@ -249,8 +247,7 @@ mod tests {
         segment.insert(node(20, 20)).expect("node");
         *segment.get_mut(EntityId::new(10)).expect("mutable node") = node(10, 30);
         let unindexed_bytes = segment.memory_bytes();
-        let mut work = 0;
-        let mut returned = 0;
+        let (mut work, mut returned) = (0, 0);
         assert!(!segment.visit_graph_index_candidates(
             GraphEntityKind::Node,
             &[EntityId::new(30)],
@@ -261,7 +258,7 @@ mod tests {
             &mut |_| {
                 returned += 1;
                 true
-            }
+            },
         ));
         assert_eq!(
             returned, 0,
@@ -286,16 +283,7 @@ mod tests {
             .expect("vector");
         segment.update(node(10, 20)).expect("vector to node");
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 20), [10]);
-        segment
-            .update(UnifiedEntity::graph_edge(
-                id,
-                "step",
-                "20",
-                "30",
-                1.0,
-                HashMap::new(),
-            ))
-            .expect("node to edge");
+        segment.update(edge(10, "20", "30")).expect("node to edge");
         assert!(candidates(&segment, GraphEntityKind::Node, 20).is_empty());
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 20), [10]);
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 30), [10]);

@@ -88,8 +88,8 @@ fn mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
     let log_c = GF.log[coeff as usize] as usize;
     let mut mul_tbl = [0u8; 256];
-    for x in 1..=255usize {
-        mul_tbl[x] = GF.exp[log_c + GF.log[x] as usize];
+    for (entry, &log) in mul_tbl[1..].iter_mut().zip(&GF.log[1..]) {
+        *entry = GF.exp[log_c + log as usize];
     }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d ^= mul_tbl[s as usize];
@@ -109,56 +109,27 @@ fn generator_entry(k: usize, row: usize, col: usize) -> u8 {
 }
 
 /// Error returned by Reed-Solomon encoding, decoding, or shard framing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ErasureError {
+    #[error("invalid Reed-Solomon parameters ({data_shards}+{parity_shards}): {reason}")]
     InvalidParams {
         data_shards: u8,
         parity_shards: u8,
         reason: &'static str,
     },
+    #[error("insufficient valid erasure shards: need {needed}, have {available} valid ({corrupt_rejected} corrupt rejected)")]
     InsufficientShards {
         needed: u8,
         available: usize,
         corrupt_rejected: usize,
     },
-    PayloadChecksumMismatch {
-        expected: u32,
-        computed: u32,
-    },
+    #[error("reconstructed erasure payload CRC32 mismatch: expected {expected:#010x}, computed {computed:#010x}")]
+    PayloadChecksumMismatch { expected: u32, computed: u32 },
+    #[error("malformed erasure shard file: {0}")]
     MalformedShardFile(String),
+    #[error("erasure decoding matrix was singular")]
     SingularMatrix,
 }
-
-impl std::fmt::Display for ErasureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidParams {
-                data_shards,
-                parity_shards,
-                reason,
-            } => write!(
-                f,
-                "invalid Reed-Solomon parameters ({data_shards}+{parity_shards}): {reason}"
-            ),
-            Self::InsufficientShards {
-                needed,
-                available,
-                corrupt_rejected,
-            } => write!(
-                f,
-                "insufficient valid erasure shards: need {needed}, have {available} valid ({corrupt_rejected} corrupt rejected)"
-            ),
-            Self::PayloadChecksumMismatch { expected, computed } => write!(
-                f,
-                "reconstructed erasure payload CRC32 mismatch: expected {expected:#010x}, computed {computed:#010x}"
-            ),
-            Self::MalformedShardFile(msg) => write!(f, "malformed erasure shard file: {msg}"),
-            Self::SingularMatrix => write!(f, "erasure decoding matrix was singular"),
-        }
-    }
-}
-
-impl std::error::Error for ErasureError {}
 
 /// One systematic data (`shard_index < data_shards`) or parity
 /// (`shard_index >= data_shards`) shard with per-shard and whole-payload CRC32.
@@ -507,8 +478,8 @@ pub fn decode_erasure_shards(
 
     let mut sub_matrix = vec![vec![0u8; k]; k];
     for (row_pos, &(shard_idx, _)) in selected.iter().enumerate() {
-        for col in 0..k {
-            sub_matrix[row_pos][col] = generator_entry(k, shard_idx, col);
+        for (col, cell) in sub_matrix[row_pos].iter_mut().enumerate() {
+            *cell = generator_entry(k, shard_idx, col);
         }
     }
     let inv = invert_gf_matrix(sub_matrix)?;
@@ -522,14 +493,13 @@ pub fn decode_erasure_shards(
 
     let mut payload = Vec::with_capacity(k * expected_shard_len);
     let mut scratch = vec![0u8; expected_shard_len];
-    for data_col in 0..k {
+    for (data_col, row) in inv.iter().enumerate() {
         if let Some(intact) = present_data.get(&data_col) {
             payload.extend_from_slice(intact);
             continue;
         }
         scratch.fill(0);
-        for (src_pos, &(_, shard)) in selected.iter().enumerate() {
-            let coeff = inv[data_col][src_pos];
+        for (&coeff, &(_, shard)) in row.iter().zip(&selected) {
             mul_slice_xor(&mut scratch, &shard.bytes, coeff);
         }
         payload.extend_from_slice(&scratch);
@@ -619,14 +589,9 @@ mod tests {
             for subset in subsets {
                 let surviving: Vec<ErasureShard> =
                     subset.iter().map(|&idx| shards[idx].clone()).collect();
-                let decoded = decode_erasure_shards(
-                    &surviving,
-                    k,
-                    m,
-                    payload.len() as u64,
-                    payload_crc,
-                )
-                .expect("every k-subset of Cauchy RS shards must decode");
+                let decoded =
+                    decode_erasure_shards(&surviving, k, m, payload.len() as u64, payload_crc)
+                        .expect("every k-subset of Cauchy RS shards must decode");
                 assert_eq!(decoded.payload, payload);
                 assert_eq!(decoded.corrupt_shards_rejected, 0);
                 let expected_parity = subset.iter().filter(|&&idx| idx >= usize::from(k)).count();

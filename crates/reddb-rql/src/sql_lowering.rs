@@ -1269,10 +1269,7 @@ fn projection_binop_name(op: BinOp) -> &'static str {
     }
 }
 
-// SQL-text label rendering for projection expressions. Retained verbatim from
-// the pre-move module (no live caller today); kept for the upcoming Fase 2
-// projection-aliasing work rather than dropped during the byte-faithful move.
-#[allow(dead_code)]
+/// SQL-text label rendering for projection expressions.
 pub fn render_expr_label(expr: &Expr) -> String {
     render_expr_label_prec(expr, 0)
 }
@@ -1308,7 +1305,6 @@ fn render_array_agg(name: &str, inputs: &[Expr]) -> Option<String> {
     Some(result)
 }
 
-#[allow(dead_code)]
 fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
     match expr {
         Expr::Literal { value, .. } => render_sql_literal_label(value),
@@ -1426,7 +1422,6 @@ fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn render_binop_label(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
@@ -1448,7 +1443,6 @@ fn render_binop_label(op: BinOp) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 fn render_field_label(field: &FieldRef) -> String {
     match field {
         FieldRef::TableColumn { table, column } => {
@@ -1464,7 +1458,6 @@ fn render_field_label(field: &FieldRef) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn render_sql_literal_label(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),

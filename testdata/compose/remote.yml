@@ -3,7 +3,7 @@ services:
     image: floci/floci:latest
     container_name: reddb-floci
     ports:
-      - "55466:4566"
+      - "127.0.0.1:55466:4566"
     environment:
       FLOCI_HOSTNAME: floci
 
@@ -37,10 +37,10 @@ services:
       floci-init:
         condition: service_completed_successfully
     ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-      - "55555:55555"
+      - "127.0.0.1:5050:5050"
+      - "127.0.0.1:55055:55055"
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:55555:55555"
     volumes:
       - primary-data:/data
     environment:
@@ -61,6 +61,7 @@ services:
       RED_S3_PATH_STYLE: "true"
       RED_S3_KEY_PREFIX: reddb/
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s
@@ -79,10 +80,10 @@ services:
       primary:
         condition: service_healthy
     ports:
-      - "5051:5050"
-      - "55056:55055"
-      - "5001:5000"
-      - "55556:55555"
+      - "127.0.0.1:5051:5050"
+      - "127.0.0.1:55056:55055"
+      - "127.0.0.1:5001:5000"
+      - "127.0.0.1:55556:55555"
     volumes:
       - replica-data:/data
     environment:
@@ -104,6 +105,7 @@ services:
       RED_S3_KEY_PREFIX: reddb/
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s

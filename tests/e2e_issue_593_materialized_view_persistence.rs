@@ -5,7 +5,6 @@
 //! the view name resolves on `SELECT`, and `DROP MATERIALIZED VIEW`
 //! clears the persisted catalog row.
 
-#[allow(dead_code)]
 mod support;
 
 use reddb::{RedDBOptions, RedDBRuntime};

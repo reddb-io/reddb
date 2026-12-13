@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::application::json_input::{json_object_string_map_field, json_string_field};
+use crate::application::json_input::{
+    json_object_string_map_field, json_required_str, json_string_field,
+};
 use crate::json::Value as JsonValue;
 use crate::runtime::RuntimeGraphProjection;
 use crate::{RedDBError, RedDBResult};
@@ -15,14 +17,8 @@ pub(crate) struct AnalyticsJobMutationInput {
 pub(crate) fn parse_analytics_job_mutation_input(
     payload: &JsonValue,
 ) -> RedDBResult<AnalyticsJobMutationInput> {
-    let Some(kind) = json_string_field(payload, "kind") else {
-        return Err(RedDBError::Query(
-            "field 'kind' must be a string".to_string(),
-        ));
-    };
-
     Ok(AnalyticsJobMutationInput {
-        kind,
+        kind: json_required_str(payload, "kind")?.to_string(),
         projection: json_string_field(payload, "projection"),
         metadata: json_object_string_map_field(payload, "metadata").unwrap_or_default(),
     })

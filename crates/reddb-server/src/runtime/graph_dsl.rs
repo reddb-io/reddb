@@ -1,10 +1,6 @@
 use super::execution_context::{capture_current_snapshot, current_auth_identity};
 use super::*;
 
-pub(super) fn materialize_graph(runtime: &RedDBRuntime) -> RedDBResult<GraphStore> {
-    materialize_graph_with_projection(runtime, None)
-}
-
 pub(super) fn materialize_graph_with_projection(
     runtime: &RedDBRuntime,
     projection: Option<&RuntimeGraphProjection>,
@@ -81,33 +77,8 @@ pub(super) fn resolve_graph_node_properties(
     match label_count {
         0 => Err(RedDBError::NotFound(source.to_string())),
         1 => Ok(named.expect("one matching label retained its visible node")),
-        count => Err(RedDBError::Query(format!(
-            "ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id"
-        ))),
+        count => Err(query_error!("ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id")),
     }
-}
-
-pub(super) fn materialize_graph_edge_properties(
-    store: &UnifiedStore,
-) -> RedDBResult<crate::storage::query::unified::EdgeProperties> {
-    let mut edge_properties = HashMap::new();
-
-    for (_, entity) in store.query_all(|_| true) {
-        if let (EntityKind::GraphEdge(edge), EntityData::Edge(edge_data)) =
-            (&entity.kind, &entity.data)
-        {
-            edge_properties.insert(
-                (
-                    edge.from_node.clone(),
-                    graph_edge_label(&edge.label),
-                    edge.to_node.clone(),
-                ),
-                edge_data.properties.clone(),
-            );
-        }
-    }
-
-    Ok(edge_properties)
 }
 
 pub(super) fn normalize_token_filter_list(values: Option<Vec<String>>) -> Option<BTreeSet<String>> {
@@ -164,9 +135,7 @@ pub(super) fn resolve_graph_node_id(graph: &GraphStore, input: &str) -> RedDBRes
     match matches.len() {
         0 => Err(RedDBError::NotFound(input.to_string())),
         1 => Ok(matches.into_iter().next().unwrap().id),
-        n => Err(RedDBError::Query(format!(
-            "ambiguous graph node reference '{input}': matches {n} nodes by label; use the numeric id"
-        ))),
+        n => Err(query_error!("ambiguous graph node reference '{input}': matches {n} nodes by label; use the numeric id")),
     }
 }
 
@@ -782,9 +751,7 @@ pub(super) fn parse_runtime_filter_op(op: &str) -> RedDBResult<DslFilterOp> {
         "between" => Ok(DslFilterOp::Between),
         "is_null" | "is-null" => Ok(DslFilterOp::IsNull),
         "is_not_null" | "is-not-null" => Ok(DslFilterOp::IsNotNull),
-        other => Err(RedDBError::Query(format!(
-            "unsupported hybrid filter op: {other}"
-        ))),
+        other => Err(query_error!("unsupported hybrid filter op: {other}")),
     }
 }
 

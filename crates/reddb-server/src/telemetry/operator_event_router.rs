@@ -324,17 +324,6 @@ enum EffectiveHandler {
     },
 }
 
-impl EffectiveHandler {
-    fn name(&self) -> &str {
-        match self {
-            Self::AuditLog => "audit_log",
-            Self::Tracing => "tracing",
-            Self::Stderr => "stderr",
-            Self::Webhook { name, .. } => name,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Metrics snapshot
 // ---------------------------------------------------------------------------

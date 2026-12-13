@@ -1,7 +1,6 @@
 //! Tree management over graph collections.
 
 use crate::application::entity::json_to_metadata_value;
-use crate::application::ports::RuntimeEntityPort;
 use crate::storage::unified::{Metadata, MetadataValue};
 use reddb_rql::ast::{CreateTreeQuery, DropTreeQuery, TreeCommand, TreeNodeSpec, TreePosition};
 
@@ -63,11 +62,7 @@ struct TreeRebalancePlanRow {
 }
 
 impl RedDBRuntime {
-    pub fn execute_create_tree(
-        &self,
-        raw_query: &str,
-        query: &CreateTreeQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_create_tree(&self, raw_query: &str, query: &CreateTreeQuery) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if query.default_max_children == 0 {
             return Err(RedDBError::Query(
@@ -77,7 +72,8 @@ impl RedDBRuntime {
 
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .tree_definition(&query.collection, &query.name)
             .is_some()
         {
@@ -119,11 +115,13 @@ impl RedDBRuntime {
             updated_at_unix_ms: now,
         };
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_tree_definition(definition)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.note_table_write(&query.collection);
@@ -160,15 +158,12 @@ impl RedDBRuntime {
         ))
     }
 
-    pub fn execute_drop_tree(
-        &self,
-        raw_query: &str,
-        query: &DropTreeQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_drop_tree(&self, raw_query: &str, query: &DropTreeQuery) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let Some(definition) = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .tree_definition(&query.collection, &query.name)
         else {
             if query.if_exists {
@@ -199,11 +194,13 @@ impl RedDBRuntime {
         }
 
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .remove_tree_definition(&query.collection, &query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.note_table_write(&query.collection);
@@ -220,11 +217,7 @@ impl RedDBRuntime {
         ))
     }
 
-    pub fn execute_tree_command(
-        &self,
-        raw_query: &str,
-        command: &TreeCommand,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub fn execute_tree_command(&self, raw_query: &str, command: &TreeCommand) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         match command {
             TreeCommand::Insert {
@@ -282,7 +275,7 @@ impl RedDBRuntime {
         parent_id: EntityId,
         node: &TreeNodeSpec,
         position: TreePosition,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let definition = self.require_tree_definition(collection, tree_name)?;
         let state = self.load_tree_state(&definition)?;
         self.ensure_tree_operable(&definition, &state)?;
@@ -299,15 +292,14 @@ impl RedDBRuntime {
         let mut children = child_id_list(&state.children_by_parent, parent_id);
         let insert_index = resolve_tree_insert_position(position, children.len())?;
         let parent_limit = effective_max_children(&definition, &state, parent_id)?;
-        if children.len() >= parent_limit {
-            return Err(RedDBError::Query(format!(
-                "parent node '{}' is at capacity ({}) in tree '{}.{}'",
-                parent_id.raw(),
-                parent_limit,
-                collection,
-                tree_name
-            )));
-        }
+        reject_query_if!(
+            children.len() >= parent_limit,
+            "parent node '{}' is at capacity ({}) in tree '{}.{}'",
+            parent_id.raw(),
+            parent_limit,
+            collection,
+            tree_name
+        );
 
         let created = self.create_node_unchecked(
             self.build_tree_create_node_input(collection, tree_name, node, true)?,
@@ -357,14 +349,15 @@ impl RedDBRuntime {
         node_id: EntityId,
         new_parent_id: EntityId,
         position: TreePosition,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let definition = self.require_tree_definition(collection, tree_name)?;
         let state = self.load_tree_state(&definition)?;
         self.ensure_tree_operable(&definition, &state)?;
 
-        if node_id.raw() == definition.root_id {
-            return Err(RedDBError::Query("cannot move the tree root".to_string()));
-        }
+        reject_query_if!(
+            node_id.raw() == definition.root_id,
+            "cannot move the tree root"
+        );
         if !state.nodes.contains_key(&node_id) {
             return Err(RedDBError::NotFound(format!(
                 "node '{}' was not found in tree '{}.{}'",
@@ -381,16 +374,14 @@ impl RedDBRuntime {
                 tree_name
             )));
         }
-        if node_id == new_parent_id {
-            return Err(RedDBError::Query(
-                "node cannot be moved under itself".to_string(),
-            ));
-        }
-        if subtree_ids(&state, node_id).contains(&new_parent_id) {
-            return Err(RedDBError::Query(
-                "node cannot be moved under one of its descendants".to_string(),
-            ));
-        }
+        reject_query_if!(
+            node_id == new_parent_id,
+            "node cannot be moved under itself"
+        );
+        reject_query_if!(
+            subtree_ids(&state, node_id).contains(&new_parent_id),
+            "node cannot be moved under one of its descendants"
+        );
 
         let current_parent = state
             .parent_by_child
@@ -416,15 +407,14 @@ impl RedDBRuntime {
 
         let insert_index = resolve_tree_insert_position(position, new_parent_children.len())?;
         let new_parent_limit = effective_max_children(&definition, &state, new_parent_id)?;
-        if current_parent != new_parent_id && new_parent_children.len() >= new_parent_limit {
-            return Err(RedDBError::Query(format!(
-                "parent node '{}' is at capacity ({}) in tree '{}.{}'",
-                new_parent_id.raw(),
-                new_parent_limit,
-                collection,
-                tree_name
-            )));
-        }
+        reject_query_if!(
+            current_parent != new_parent_id && new_parent_children.len() >= new_parent_limit,
+            "parent node '{}' is at capacity ({}) in tree '{}.{}'",
+            new_parent_id.raw(),
+            new_parent_limit,
+            collection,
+            tree_name
+        );
 
         new_parent_children.insert(insert_index, node_id);
 
@@ -496,7 +486,7 @@ impl RedDBRuntime {
         collection: &str,
         tree_name: &str,
         node_id: EntityId,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let definition = self.require_tree_definition(collection, tree_name)?;
         let state = self.load_tree_state(&definition)?;
         self.ensure_tree_operable(&definition, &state)?;
@@ -592,7 +582,7 @@ impl RedDBRuntime {
         raw_query: &str,
         collection: &str,
         tree_name: &str,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let definition = self.require_tree_definition(collection, tree_name)?;
         let state = self.load_tree_state(&definition)?;
         let validation = self.validate_tree_state(&definition, &state);
@@ -656,7 +646,7 @@ impl RedDBRuntime {
         collection: &str,
         tree_name: &str,
         dry_run: bool,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let definition = self.require_tree_definition(collection, tree_name)?;
         let state = self.load_tree_state(&definition)?;
         self.ensure_tree_operable(&definition, &state)?;
@@ -743,11 +733,10 @@ impl RedDBRuntime {
         node: &TreeNodeSpec,
         allow_max_children: bool,
     ) -> RedDBResult<crate::application::CreateNodeInput> {
-        if allow_max_children && node.max_children == Some(0) {
-            return Err(RedDBError::Query(
-                "node max children must be positive".to_string(),
-            ));
-        }
+        reject_query_if!(
+            allow_max_children && node.max_children == Some(0),
+            "node max children must be positive"
+        );
         self.ensure_tree_spec_is_user_safe(node)?;
         let mut metadata = build_tree_node_metadata(tree_name, &node.metadata)?;
         if allow_max_children {
@@ -800,12 +789,11 @@ impl RedDBRuntime {
 
     fn ensure_tree_spec_is_user_safe(&self, node: &TreeNodeSpec) -> RedDBResult<()> {
         for (key, _) in &node.metadata {
-            if key.starts_with(TREE_METADATA_PREFIX) {
-                return Err(RedDBError::Query(format!(
-                    "metadata key '{}' is reserved for managed trees",
-                    key
-                )));
-            }
+            reject_query_if!(
+                key.starts_with(TREE_METADATA_PREFIX),
+                "metadata key '{}' is reserved for managed trees",
+                key
+            );
         }
         Ok(())
     }
@@ -816,7 +804,8 @@ impl RedDBRuntime {
         tree_name: &str,
     ) -> RedDBResult<crate::physical::PhysicalTreeDefinition> {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .tree_definition(collection, tree_name)
             .ok_or_else(|| {
                 RedDBError::NotFound(format!("tree '{}.{}' not found", collection, tree_name))
@@ -830,11 +819,13 @@ impl RedDBRuntime {
         let mut updated = definition.clone();
         updated.updated_at_unix_ms = current_tree_unix_ms();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_tree_definition(updated)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
@@ -864,7 +855,7 @@ impl RedDBRuntime {
         }
         store
             .set_metadata(collection, root_id, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     fn load_tree_state(
@@ -1275,9 +1266,7 @@ impl RedDBRuntime {
 
     fn delete_entity_internal(&self, collection: &str, id: EntityId) -> RedDBResult<bool> {
         let store = self.inner.db.snapshot().store();
-        let deleted = store
-            .delete(collection, id)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let deleted = store.delete(collection, id).map_err(RedDBError::internal)?;
         if deleted {
             store.context_index().remove_entity(id);
             self.cdc_emit(
@@ -1412,11 +1401,10 @@ fn storage_value_to_tree_metadata(value: &Value) -> RedDBResult<MetadataValue> {
         Value::Text(value) => MetadataValue::String(value.to_string()),
         Value::Blob(value) => MetadataValue::Bytes(value.clone()),
         Value::Timestamp(value) => {
-            if *value < 0 {
-                return Err(RedDBError::Query(
-                    "negative timestamps are not supported in tree metadata".to_string(),
-                ));
-            }
+            reject_query_if!(
+                *value < 0,
+                "negative timestamps are not supported in tree metadata"
+            );
             MetadataValue::Timestamp(*value as u64)
         }
         Value::Json(bytes) => {
@@ -1547,12 +1535,11 @@ fn effective_max_children(
         )));
     };
     if let Some(value) = node.max_children_override {
-        if value == 0 {
-            return Err(RedDBError::Query(format!(
-                "node '{}' has non-positive max children override",
-                node_id.raw()
-            )));
-        }
+        reject_query_if!(
+            value == 0,
+            "node '{}' has non-positive max children override",
+            node_id.raw()
+        );
         return Ok(value);
     }
     Ok(definition.default_max_children)

@@ -403,9 +403,11 @@ operational-directory
 {{- $fullname := include "reddb.cluster.fullname" . -}}
 {{- $headless := include "reddb.cluster.headless" . -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $port := .Values.cluster.service.grpcPort -}}
+{{- $service := .Values.cluster.service -}}
 {{- range $i := until (int .Values.cluster.replicaCount) -}}
-{{- $peers = append $peers (printf "%s-%d.%s.%s.svc.cluster.local:%v" $fullname $i $headless $namespace $port) -}}
+{{- $id := printf "%s-%d" $fullname $i -}}
+{{- $host := printf "%s.%s.%s.svc.cluster.local" $id $headless $namespace -}}
+{{- $peers = append $peers (printf "%s=grpc=http://%s:%v;http=http://%s:%v;wire=%s:%v" $id $host $service.grpcPort $host $service.httpPort $host $service.wirePort) -}}
 {{- end -}}
 {{- join "," $peers -}}
 {{- end -}}
@@ -414,7 +416,7 @@ operational-directory
 {{- define "reddb.clusterEnv" -}}
 - name: RED_CLUSTER_HA_INTENT
   value: "declared"
-- name: REDDB_CLUSTER_NODE_ID
+- name: REDDB_NODE_ID
   valueFrom:
     fieldRef:
       fieldPath: metadata.name

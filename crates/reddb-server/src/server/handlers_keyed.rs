@@ -42,15 +42,9 @@ impl RedDBServer {
             },
             [collection, key, "incr"] => match method {
                 "POST" => {
-                    let payload = match parse_json_body_allow_empty(body) {
-                        Ok(payload) => payload,
-                        Err(response) => return response,
-                    };
+                    let payload = try_response!(parse_json_body_allow_empty(body));
                     let by = payload.get("by").and_then(JsonValue::as_i64).unwrap_or(1);
-                    let path = match keyed_path(collection, key) {
-                        Ok(path) => path,
-                        Err(response) => return response,
-                    };
+                    let path = try_response!(keyed_path(collection, key));
                     let mut sql = format!("KV INCR {path} BY {by}");
                     if let Some(expire_ms) = json_u64_field_any(&payload, &["expire_ms", "ttl_ms"])
                     {
@@ -77,17 +71,13 @@ impl RedDBServer {
     }
 
     fn handle_v1_kv_put(&self, collection: &str, key: &str, body: &[u8]) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(body));
         let Some(value) = payload.get("value") else {
             return json_error(400, "field 'value' is required");
         };
-        let tags = match json_string_array_field(&payload, "tags") {
-            Ok(tags) => tags,
-            Err(message) => return json_error(400, message),
-        };
+        let tags =
+            try_response!(json_string_array_field(&payload, "tags")
+                .map_err(|message| json_error(400, message)));
         let mut sql = format!(
             "KV PUT {} = {}",
             match keyed_path(collection, key) {
@@ -175,28 +165,21 @@ impl RedDBServer {
     }
 
     fn handle_v1_config_put(&self, collection: &str, key: &str, body: &[u8]) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(body));
         if has_volatile_keyed_option(&payload) {
             return json_error(400, "CONFIG does not support TTL or expiration options");
         }
         let Some(value) = payload.get("secret_ref").or_else(|| payload.get("value")) else {
             return json_error(400, "field 'value' is required");
         };
-        let tags = match json_string_array_field(&payload, "tags") {
-            Ok(tags) => tags,
-            Err(message) => return json_error(400, message),
-        };
-        let (collection, key) = match keyed_target(collection, key) {
-            Ok(target) => target,
-            Err(response) => return response,
-        };
-        let literal = match config_value_literal(value, payload.get("secret_ref").is_some()) {
-            Ok(literal) => literal,
-            Err(response) => return response,
-        };
+        let tags =
+            try_response!(json_string_array_field(&payload, "tags")
+                .map_err(|message| json_error(400, message)));
+        let (collection, key) = try_response!(keyed_target(collection, key));
+        let literal = try_response!(config_value_literal(
+            value,
+            payload.get("secret_ref").is_some()
+        ));
         let mut sql = format!("PUT CONFIG {collection} {key} = {literal}");
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
@@ -259,28 +242,18 @@ impl RedDBServer {
         body: &[u8],
         rotate: bool,
     ) -> HttpResponse {
-        let payload = match parse_json_body_allow_empty(body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+        let payload = try_response!(parse_json_body_allow_empty(body));
         if has_volatile_keyed_option(&payload) {
             return json_error(400, "VAULT does not support TTL or expiration options");
         }
         let Some(value) = payload.get("value") else {
             return json_error(400, "field 'value' is required");
         };
-        let tags = match json_string_array_field(&payload, "tags") {
-            Ok(tags) => tags,
-            Err(message) => return json_error(400, message),
-        };
-        let path = match keyed_path(collection, key) {
-            Ok(path) => path,
-            Err(response) => return response,
-        };
-        let literal = match keyed_value_literal(value) {
-            Ok(literal) => literal,
-            Err(response) => return response,
-        };
+        let tags =
+            try_response!(json_string_array_field(&payload, "tags")
+                .map_err(|message| json_error(400, message)));
+        let path = try_response!(keyed_path(collection, key));
+        let literal = try_response!(keyed_value_literal(value));
         let mut sql = if rotate {
             format!("ROTATE VAULT {path} = {literal}")
         } else {

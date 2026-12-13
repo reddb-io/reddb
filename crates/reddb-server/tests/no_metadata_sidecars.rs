@@ -1,21 +1,43 @@
 //! Database metadata belongs to the database's own recovery boundary.
 use reddb_server::api::DurabilityMode;
-use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use reddb_server::catalog::CollectionModel;
+use reddb_server::storage::{UnifiedStore, UnifiedStoreConfig};
+use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult, StorageDeployPreset};
+use reddb_types::Value;
 use std::path::Path;
 
 fn options(path: &Path, bounded: bool) -> RedDBOptions {
-    let options = RedDBOptions::persistent(path);
-    let options = if bounded {
-        options
+    let opts = RedDBOptions::persistent(path);
+    let opts = if bounded {
+        opts
     } else {
-        options
-            .with_storage_profile(StorageDeployPreset::Serverless.selection())
+        opts.with_storage_profile(StorageDeployPreset::Serverless.selection())
             .expect("native profile")
     };
-    options
-        .with_memory_budget(64 * 1024 * 1024)
+    opts.with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(bounded)
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
+}
+
+fn options_mode(path: &Path, bounded: bool, grouped: bool) -> RedDBOptions {
+    options(path, bounded).with_durability_mode(if grouped {
+        DurabilityMode::WalDurableGrouped
+    } else {
+        DurabilityMode::Strict
+    })
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
+    rt.execute_query(sql).expect(sql)
+}
+
+fn spawn_self(test_name: &str, envs: &[(&str, &std::ffi::OsStr)]) -> std::process::ExitStatus {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    cmd.args(["--exact", test_name]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.status().expect("child process")
 }
 
 fn assert_database_state_files_only(root: &Path) {
@@ -26,14 +48,12 @@ fn assert_database_state_files_only(root: &Path) {
             assert_database_state_files_only(&path);
         } else {
             let name = entry.file_name();
-            let name = name.to_str().expect("file name");
-            // Security audit output is diagnostic evidence, not a recovery
-            // sidecar. Preserve the independent security evidence sink.
+            let name_str = name.to_str().expect("file name");
             assert!(
-                name == "data.rdb"
-                    || Some(entry.file_name().as_os_str())
+                name_str == "data.rdb"
+                    || Some(name.as_os_str())
                         == reddb_file::unified_wal_path(&root.join("data.rdb")).file_name()
-                    || name == ".audit.log",
+                    || name_str == ".audit.log",
                 "unexpected database sidecar: {}",
                 path.display()
             );
@@ -44,32 +64,23 @@ fn assert_database_state_files_only(root: &Path) {
 #[test]
 fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
     const CHILD: &str = "REDDB_KV_BATCH_CRASH_CHILD";
-    let kv_options = |path: &Path, bounded: bool, grouped: bool| {
-        options(path, bounded).with_durability_mode(if grouped {
-            DurabilityMode::WalDurableGrouped
-        } else {
-            DurabilityMode::Strict
-        })
-    };
     if let Some(path) = std::env::var_os(CHILD) {
-        let runtime = RedDBRuntime::with_options(kv_options(
+        let rt = RedDBRuntime::with_options(options_mode(
             Path::new(&path),
-            std::env::var("REDDB_KV_BATCH_BOUNDED").expect("bounded") == "true",
-            std::env::var("REDDB_KV_BATCH_GROUPED").expect("grouped") == "true",
+            std::env::var("REDDB_KV_BATCH_BOUNDED").unwrap() == "true",
+            std::env::var("REDDB_KV_BATCH_GROUPED").unwrap() == "true",
         ))
         .expect("child runtime");
         std::thread::scope(|scope| {
             for worker in 0..4 {
-                let runtime = &runtime;
+                let rt = &rt;
                 scope.spawn(move || {
                     for generation in 1..=3 {
                         for key in 0..8 {
-                            runtime
-                                .execute_query(&format!(
-                                "KV PUT batch_keys.k{} = {generation} EXPIRE 10m TAGS ['daily']",
-                                worker * 8 + key
-                            ))
-                                .expect("durably acknowledged replacement");
+                            exec(
+                                rt,
+                                &format!("KV PUT batch_keys.k{} = {generation} EXPIRE 10m TAGS ['daily']", worker * 8 + key),
+                            );
                         }
                     }
                 });
@@ -79,82 +90,62 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
     }
     for bounded in [false, true] {
         for grouped in [false, true] {
-            let directory = tempfile::tempdir().expect("fixture");
-            let path = directory.path().join("data.rdb");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.rdb");
             {
-                let runtime =
-                    RedDBRuntime::with_options(kv_options(&path, bounded, grouped)).expect("seed");
+                let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
                 for key in 0..32 {
-                    runtime
-                        .execute_query(&format!("KV PUT batch_keys.k{key} = 0"))
-                        .expect("seed key");
+                    exec(&rt, &format!("KV PUT batch_keys.k{key} = 0"));
                 }
-                runtime.checkpoint().expect("publish base");
+                rt.checkpoint().unwrap();
             }
-            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args([
-                    "--exact",
-                    "concurrent_kv_batches_recover_values_and_metadata_after_process_exit",
-                ])
-                .env(CHILD, &path)
-                .env("REDDB_KV_BATCH_BOUNDED", bounded.to_string())
-                .env("REDDB_KV_BATCH_GROUPED", grouped.to_string())
-                .status()
-                .expect("child process");
-            assert!(status.success(), "bounded={bounded}, grouped={grouped}");
+            let (b, g) = (bounded.to_string(), grouped.to_string());
+            assert!(spawn_self(
+                "concurrent_kv_batches_recover_values_and_metadata_after_process_exit",
+                &[
+                    (CHILD, path.as_os_str()),
+                    ("REDDB_KV_BATCH_BOUNDED", b.as_ref()),
+                    ("REDDB_KV_BATCH_GROUPED", g.as_ref()),
+                ],
+            )
+            .success());
             for _ in 0..3 {
-                let runtime = RedDBRuntime::with_options(kv_options(&path, bounded, grouped))
-                    .expect("recover");
+                let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
                 for key in 0..32 {
-                    let read = runtime
-                        .execute_query(&format!("KV GET batch_keys.k{key}"))
-                        .expect("recovered key");
+                    let read = exec(&rt, &format!("KV GET batch_keys.k{key}"));
                     assert_eq!(read.result.records.len(), 1);
                     assert_eq!(
                         read.result.records[0].get("value"),
-                        Some(&reddb_types::Value::Integer(3))
+                        Some(&Value::Integer(3))
                     );
                     assert_eq!(
                         read.result.records[0].get("tags"),
-                        Some(&reddb_types::Value::Json(br#"["daily"]"#.to_vec()))
+                        Some(&Value::Json(br#"["daily"]"#.to_vec()))
                     );
                 }
-                runtime.checkpoint().expect("checkpoint recovered keys");
-                assert_database_state_files_only(directory.path());
+                rt.checkpoint().unwrap();
+                assert_database_state_files_only(dir.path());
             }
-            let runtime = RedDBRuntime::with_options(kv_options(&path, bounded, grouped))
-                .expect("cold tag mutation");
-            runtime
-                .execute_query("KV INCR batch_keys.k0 BY 1")
-                .expect("increment");
-            runtime
-                .execute_query("KV CAS batch_keys.k0 EXPECT 4 SET 5")
-                .expect("CAS");
-            let read = runtime
-                .execute_query("KV GET batch_keys.k0")
-                .expect("changed key");
+            let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
+            exec(&rt, "KV INCR batch_keys.k0 BY 1");
+            exec(&rt, "KV CAS batch_keys.k0 EXPECT 4 SET 5");
+            let read = exec(&rt, "KV GET batch_keys.k0");
             assert_eq!(
                 read.result.records[0].get("value"),
-                Some(&reddb_types::Value::Integer(5))
+                Some(&Value::Integer(5))
             );
             assert_eq!(
                 read.result.records[0].get("tags"),
-                Some(&reddb_types::Value::Json(br#"["daily"]"#.to_vec()))
+                Some(&Value::Json(br#"["daily"]"#.to_vec()))
             );
-            let invalidated = runtime
-                .execute_query("INVALIDATE TAGS [daily] FROM batch_keys")
-                .expect("invalidate cold and resident tagged keys");
-            assert_eq!(invalidated.affected_rows, 32);
-            runtime.checkpoint().expect("publish invalidation");
-            drop(runtime);
-            let runtime = RedDBRuntime::with_options(kv_options(&path, bounded, grouped))
-                .expect("reopen invalidation");
-            assert!(runtime
-                .execute_query("KV LIST batch_keys")
-                .expect("empty keys")
-                .result
-                .records
-                .is_empty());
+            assert_eq!(
+                exec(&rt, "INVALIDATE TAGS [daily] FROM batch_keys").affected_rows,
+                32
+            );
+            rt.checkpoint().unwrap();
+            drop(rt);
+            let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
+            assert!(exec(&rt, "KV LIST batch_keys").result.records.is_empty());
         }
     }
 }
@@ -162,18 +153,11 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
 #[test]
 fn queue_delivery_batches_and_ack_recover_after_process_exit() {
     const CHILD: &str = "REDDB_QUEUE_PUBLICATION_CHILD";
-    let settings = |path: &Path, bounded: bool, grouped: bool| {
-        options(path, bounded).with_durability_mode(if grouped {
-            DurabilityMode::WalDurableGrouped
-        } else {
-            DurabilityMode::Strict
-        })
-    };
     if let Some(path) = std::env::var_os(CHILD) {
-        let bounded = std::env::var("REDDB_PUBLICATION_BOUNDED").expect("bounded") == "true";
-        let grouped = std::env::var("REDDB_PUBLICATION_GROUPED").expect("grouped") == "true";
-        let rt = RedDBRuntime::with_options(settings(Path::new(&path), bounded, grouped))
-            .expect("child");
+        let bounded = std::env::var("REDDB_PUBLICATION_BOUNDED").unwrap() == "true";
+        let grouped = std::env::var("REDDB_PUBLICATION_GROUPED").unwrap() == "true";
+        let rt =
+            RedDBRuntime::with_options(options_mode(Path::new(&path), bounded, grouped)).unwrap();
         let requests = if bounded && grouped { 4 } else { 1 };
         let execute = |queries: Vec<String>| {
             let start = std::sync::Barrier::new(queries.len());
@@ -181,68 +165,60 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
                 let workers: Vec<_> = queries
                     .into_iter()
                     .enumerate()
-                    .map(|(worker, query)| {
-                        let rt = &rt;
-                        let start = &start;
+                    .map(|(w, q)| {
+                        let (rt, start) = (&rt, &start);
                         scope.spawn(move || {
                             reddb_server::runtime::mvcc::set_current_connection_id(
-                                82_000 + worker as u64,
+                                82_000 + w as u64,
                             );
                             start.wait();
-                            rt.execute_query(&query)
-                                .expect("durable concurrent operation")
+                            exec(rt, &q)
                         })
                     })
                     .collect();
                 workers
                     .into_iter()
-                    .map(|worker| worker.join().expect("worker"))
+                    .map(|w| w.join().unwrap())
                     .collect::<Vec<_>>()
             })
         };
-        if std::env::var("REDDB_PUBLICATION_STAGE").expect("stage") == "deliver" {
+        if std::env::var("REDDB_PUBLICATION_STAGE").unwrap() == "deliver" {
             let results = execute(
                 (0..requests)
-                    .map(|worker| {
+                    .map(|w| {
                         format!(
-                            "QUEUE READ batches GROUP workers CONSUMER c{worker} COUNT {}",
-                            16 / requests,
+                            "QUEUE READ batches GROUP workers CONSUMER c{w} COUNT {}",
+                            16 / requests
                         )
                     })
                     .collect(),
             );
             let mut delivered = std::collections::HashSet::new();
-            for result in results {
-                assert_eq!(result.result.records.len(), 16 / requests);
-                for row in result.result.records {
-                    let Some(reddb_types::Value::Text(id)) = row.get("message_id") else {
-                        panic!("message id")
+            for res in results {
+                assert_eq!(res.result.records.len(), 16 / requests);
+                for row in res.result.records {
+                    let Some(Value::Text(id)) = row.get("message_id") else {
+                        panic!("message id");
                     };
                     assert!(delivered.insert(id.to_string()), "exclusive reservation");
                 }
             }
             assert_eq!(delivered.len(), 16);
         } else {
-            let result = rt
-                .execute_query("QUEUE PENDING batches GROUP workers")
-                .expect("pending");
-            assert_eq!(result.result.records.len(), 16);
-            let ids = result
+            let res = exec(&rt, "QUEUE PENDING batches GROUP workers");
+            assert_eq!(res.result.records.len(), 16);
+            let ids: Vec<_> = res
                 .result
                 .records
                 .iter()
-                .map(|record| {
-                    let Some(reddb_types::Value::Text(id)) = record.get("message_id") else {
-                        panic!("message id")
-                    };
-                    format!("'{id}'")
+                .map(|r| match r.get("message_id") {
+                    Some(Value::Text(id)) => format!("'{id}'"),
+                    _ => panic!("message id"),
                 })
-                .collect::<Vec<_>>();
+                .collect();
             execute(
                 ids.chunks(16 / requests)
-                    .map(
-                        |ids| format!("QUEUE ACK batches BATCH GROUP workers ({})", ids.join(","),),
-                    )
+                    .map(|c| format!("QUEUE ACK batches BATCH GROUP workers ({})", c.join(",")))
                     .collect(),
             );
         }
@@ -250,59 +226,47 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
     }
     for bounded in [false, true] {
         for grouped in [false, true] {
-            let directory = tempfile::tempdir().expect("fixture");
-            let path = directory.path().join("data.rdb");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.rdb");
             {
-                let rt =
-                    RedDBRuntime::with_options(settings(&path, bounded, grouped)).expect("seed");
-                rt.execute_query("CREATE QUEUE batches").expect("queue");
-                rt.execute_query("QUEUE GROUP CREATE batches workers")
-                    .expect("group");
-                for index in 0..16 {
-                    rt.execute_query(&format!("QUEUE PUSH batches 'value{index}'"))
-                        .expect("push");
+                let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
+                exec(&rt, "CREATE QUEUE batches");
+                exec(&rt, "QUEUE GROUP CREATE batches workers");
+                for i in 0..16 {
+                    exec(&rt, &format!("QUEUE PUSH batches 'value{i}'"));
                 }
-                rt.checkpoint().expect("base");
+                rt.checkpoint().unwrap();
             }
+            let (b, g) = (bounded.to_string(), grouped.to_string());
             for stage in ["deliver", "ack"] {
-                let status =
-                    std::process::Command::new(std::env::current_exe().expect("test binary"))
-                        .args([
-                            "--exact",
-                            "queue_delivery_batches_and_ack_recover_after_process_exit",
-                        ])
-                        .env(CHILD, &path)
-                        .env("REDDB_PUBLICATION_BOUNDED", bounded.to_string())
-                        .env("REDDB_PUBLICATION_GROUPED", grouped.to_string())
-                        .env("REDDB_PUBLICATION_STAGE", stage)
-                        .status()
-                        .expect("process");
-                assert!(status.success());
+                assert!(spawn_self(
+                    "queue_delivery_batches_and_ack_recover_after_process_exit",
+                    &[
+                        (CHILD, path.as_os_str()),
+                        ("REDDB_PUBLICATION_BOUNDED", b.as_ref()),
+                        ("REDDB_PUBLICATION_GROUPED", g.as_ref()),
+                        ("REDDB_PUBLICATION_STAGE", stage.as_ref()),
+                    ],
+                )
+                .success());
+                let expected = if stage == "deliver" { 16 } else { 0 };
                 for _ in 0..3 {
-                    let rt = RedDBRuntime::with_options(settings(&path, bounded, grouped))
-                        .expect("cold boot");
-                    let pending = rt
-                        .execute_query("QUEUE PENDING batches GROUP workers")
-                        .expect("pending");
-                    assert_eq!(
-                        pending.result.records.len(),
-                        if stage == "deliver" { 16 } else { 0 }
-                    );
-                    for record in &pending.result.records {
-                        assert_eq!(
-                            record.get("delivery_count"),
-                            Some(&reddb_types::Value::UnsignedInteger(1))
-                        );
+                    let rt =
+                        RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
+                    let pending = exec(&rt, "QUEUE PENDING batches GROUP workers");
+                    assert_eq!(pending.result.records.len(), expected);
+                    for r in &pending.result.records {
+                        assert_eq!(r.get("delivery_count"), Some(&Value::UnsignedInteger(1)));
                     }
-                    let peek = rt
-                        .execute_query("SELECT payload FROM QUEUE batches LIMIT 32")
-                        .expect("stored messages");
                     assert_eq!(
-                        peek.result.records.len(),
-                        if stage == "deliver" { 16 } else { 0 }
+                        exec(&rt, "SELECT payload FROM QUEUE batches LIMIT 32")
+                            .result
+                            .records
+                            .len(),
+                        expected
                     );
-                    rt.checkpoint().expect("checkpoint recovered transitions");
-                    assert_database_state_files_only(directory.path());
+                    rt.checkpoint().unwrap();
+                    assert_database_state_files_only(dir.path());
                 }
             }
         }
@@ -312,94 +276,63 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
 #[test]
 fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
     const CHILD: &str = "REDDB_QUEUE_INDEX_CRASH_CHILD";
-    let queue_options = |path: &Path, bounded: bool, grouped: bool| {
-        options(path, bounded).with_durability_mode(if grouped {
-            DurabilityMode::WalDurableGrouped
-        } else {
-            DurabilityMode::Strict
-        })
-    };
     if let Some(path) = std::env::var_os(CHILD) {
-        let runtime = RedDBRuntime::with_options(queue_options(
+        let rt = RedDBRuntime::with_options(options_mode(
             Path::new(&path),
-            std::env::var("REDDB_QUEUE_INDEX_BOUNDED").expect("bounded") == "true",
-            std::env::var("REDDB_QUEUE_INDEX_GROUPED").expect("grouped") == "true",
+            std::env::var("REDDB_QUEUE_INDEX_BOUNDED").unwrap() == "true",
+            std::env::var("REDDB_QUEUE_INDEX_GROUPED").unwrap() == "true",
         ))
-        .expect("child runtime");
-        let delivery = runtime
-            .execute_query("QUEUE READ jobs GROUP workers CONSUMER worker COUNT 1")
-            .expect("deliver");
-        let message_id = match delivery.result.records[0].get("message_id") {
-            Some(reddb_types::Value::Text(value)) => value.to_string(),
+        .unwrap();
+        let delivery = exec(&rt, "QUEUE READ jobs GROUP workers CONSUMER worker COUNT 1");
+        let mid = match delivery.result.records[0].get("message_id") {
+            Some(Value::Text(v)) => v.to_string(),
             other => panic!("delivery id: {other:?}"),
         };
-        runtime
-            .execute_query(&format!("QUEUE ACK jobs GROUP workers '{message_id}'"))
-            .expect("acknowledged ACK");
-        runtime
-            .execute_query("QUEUE PUSH jobs 'kept' DEDUP 'surviving-key'")
-            .expect("ACK releases capacity");
-        // Do not run destructors or a shutdown checkpoint: recover the WAL
-        // overlay over previously published capacity/dedup index roots.
+        exec(&rt, &format!("QUEUE ACK jobs GROUP workers '{mid}'"));
+        exec(&rt, "QUEUE PUSH jobs 'kept' DEDUP 'surviving-key'");
         std::process::exit(0);
     }
     for bounded in [false, true] {
         for grouped in [false, true] {
-            let directory = tempfile::tempdir().expect("fixture");
-            let path = directory.path().join("data.rdb");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.rdb");
             {
-                let runtime = RedDBRuntime::with_options(queue_options(&path, bounded, grouped))
-                    .expect("seed");
-                runtime
-                    .execute_query("CREATE QUEUE jobs MAX_SIZE 1 DEDUP_WINDOW 3600 s")
-                    .expect("queue");
-                runtime
-                    .execute_query("QUEUE GROUP CREATE jobs workers")
-                    .expect("group");
-                runtime
-                    .execute_query("QUEUE PUSH jobs 'old' DEDUP 'old-key'")
-                    .expect("seed message");
-                runtime.checkpoint().expect("publish base indices");
+                let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
+                exec(&rt, "CREATE QUEUE jobs MAX_SIZE 1 DEDUP_WINDOW 3600 s");
+                exec(&rt, "QUEUE GROUP CREATE jobs workers");
+                exec(&rt, "QUEUE PUSH jobs 'old' DEDUP 'old-key'");
+                rt.checkpoint().unwrap();
             }
-            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args([
-                    "--exact",
-                    "queue_dedup_and_capacity_recover_after_acknowledged_process_exit",
-                ])
-                .env(CHILD, &path)
-                .env("REDDB_QUEUE_INDEX_BOUNDED", bounded.to_string())
-                .env("REDDB_QUEUE_INDEX_GROUPED", grouped.to_string())
-                .status()
-                .expect("child process");
-            assert!(status.success(), "bounded={bounded}, grouped={grouped}");
+            let (b, g) = (bounded.to_string(), grouped.to_string());
+            assert!(spawn_self(
+                "queue_dedup_and_capacity_recover_after_acknowledged_process_exit",
+                &[
+                    (CHILD, path.as_os_str()),
+                    ("REDDB_QUEUE_INDEX_BOUNDED", b.as_ref()),
+                    ("REDDB_QUEUE_INDEX_GROUPED", g.as_ref()),
+                ],
+            )
+            .success());
             for _ in 0..3 {
-                let runtime = RedDBRuntime::with_options(queue_options(&path, bounded, grouped))
-                    .expect("recover");
-                let peek = runtime.execute_query("QUEUE PEEK jobs 10").expect("peek");
-                assert_eq!(peek.result.records.len(), 1, "ACK must survive recovery");
+                let rt = RedDBRuntime::with_options(options_mode(&path, bounded, grouped)).unwrap();
+                let peek = exec(&rt, "QUEUE PEEK jobs 10");
+                assert_eq!(peek.result.records.len(), 1);
                 assert_eq!(
                     peek.result.records[0].get("payload"),
-                    Some(&reddb_types::Value::Text("kept".into()))
+                    Some(&Value::Text("kept".into()))
                 );
-                let retry = runtime
-                    .execute_query("QUEUE PUSH jobs 'duplicate' DEDUP 'surviving-key'")
-                    .expect("duplicate succeeds even at capacity");
+                let retry = exec(&rt, "QUEUE PUSH jobs 'duplicate' DEDUP 'surviving-key'");
                 assert_eq!(
                     retry.result.records[0].get("message_id"),
                     peek.result.records[0].get("message_id")
                 );
-                assert!(
-                    runtime.execute_query("QUEUE PUSH jobs 'overflow'").is_err(),
-                    "capacity remains enforced"
-                );
-                assert!(runtime
-                    .execute_query("QUEUE PENDING jobs GROUP workers")
-                    .expect("pending")
+                assert!(rt.execute_query("QUEUE PUSH jobs 'overflow'").is_err());
+                assert!(exec(&rt, "QUEUE PENDING jobs GROUP workers")
                     .result
                     .records
                     .is_empty());
-                runtime.checkpoint().expect("checkpoint recovered overlay");
-                assert_database_state_files_only(directory.path());
+                rt.checkpoint().unwrap();
+                assert_database_state_files_only(dir.path());
             }
         }
     }
@@ -408,54 +341,44 @@ fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
 #[test]
 fn metadata_stays_inside_database_across_checkpoints_and_cold_boot() {
     for bounded in [true, false] {
-        let directory = tempfile::tempdir().expect("fixture");
-        let path = directory.path().join("data.rdb");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.rdb");
         {
-            let runtime = RedDBRuntime::with_options(options(&path, bounded)).expect("create");
-            runtime
-                .execute_query("CREATE DOCUMENT documents")
-                .expect("contract");
-            runtime
-                .execute_query("INSERT INTO documents DOCUMENT VALUES ({\"name\":\"kept\"})")
-                .expect("data");
-            runtime
-                .execute_query("CREATE INDEX names ON documents (name) USING HASH")
-                .expect("index");
-            runtime.checkpoint().expect("checkpoint");
-            assert!(
-                runtime
-                    .db()
-                    .native_vector_artifact_pages()
-                    .unwrap_or_default()
-                    .iter()
-                    .all(|artifact| artifact.collection != "red.storage.metadata"),
-                "physical control documents must not become their own derived search artifacts"
+            let rt = RedDBRuntime::with_options(options(&path, bounded)).unwrap();
+            exec(&rt, "CREATE DOCUMENT documents");
+            exec(
+                &rt,
+                "INSERT INTO documents DOCUMENT VALUES ({\"name\":\"kept\"})",
             );
-            assert_database_state_files_only(directory.path());
+            exec(&rt, "CREATE INDEX names ON documents (name) USING HASH");
+            rt.checkpoint().unwrap();
+            assert!(rt
+                .db()
+                .native_vector_artifact_pages()
+                .unwrap_or_default()
+                .iter()
+                .all(|a| a.collection != "red.storage.metadata"));
+            assert_database_state_files_only(dir.path());
         }
         for read_only in [false, true, false] {
-            let runtime =
-                RedDBRuntime::with_options(options(&path, bounded).with_read_only(read_only))
-                    .expect("cold boot");
+            let rt = RedDBRuntime::with_options(options(&path, bounded).with_read_only(read_only))
+                .unwrap();
             assert_eq!(
-                runtime
-                    .db()
+                rt.db()
                     .collection_contract("documents")
-                    .expect("contract")
+                    .unwrap()
                     .declared_model,
-                reddb_server::catalog::CollectionModel::Document
+                CollectionModel::Document
             );
             assert_eq!(
-                runtime
-                    .execute_query("SELECT name FROM documents WHERE name = 'kept'")
-                    .expect("indexed data")
+                exec(&rt, "SELECT name FROM documents WHERE name = 'kept'")
                     .result
                     .records
                     .len(),
                 1
             );
-            runtime.checkpoint().expect("checkpoint or read-only no-op");
-            assert_database_state_files_only(directory.path());
+            rt.checkpoint().unwrap();
+            assert_database_state_files_only(dir.path());
         }
     }
 }
@@ -464,126 +387,95 @@ fn metadata_stays_inside_database_across_checkpoints_and_cold_boot() {
 fn acknowledged_metadata_survives_process_exit_without_checkpoint() {
     const CHILD: &str = "REDDB_NO_SIDECAR_CRASH_CHILD";
     if let Some(path) = std::env::var_os(CHILD) {
-        let runtime = RedDBRuntime::with_options(options(Path::new(&path), true)).expect("child");
-        runtime
-            .execute_query("CREATE DOCUMENT durable_docs")
-            .expect("acknowledged DDL");
-        runtime
-            .execute_query("INSERT INTO durable_docs DOCUMENT VALUES ({\"id\":7})")
-            .expect("acknowledged DML");
-        // Deliberately bypass Drop and all shutdown checkpoints.
+        let rt = RedDBRuntime::with_options(options(Path::new(&path), true)).unwrap();
+        exec(&rt, "CREATE DOCUMENT durable_docs");
+        exec(&rt, "INSERT INTO durable_docs DOCUMENT VALUES ({\"id\":7})");
         std::process::exit(0);
     }
-    let directory = tempfile::tempdir().expect("fixture");
-    let path = directory.path().join("data.rdb");
-    let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args([
-            "--exact",
-            "acknowledged_metadata_survives_process_exit_without_checkpoint",
-        ])
-        .env(CHILD, &path)
-        .status()
-        .expect("child process");
-    assert!(status.success());
-    assert_database_state_files_only(directory.path());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.rdb");
+    assert!(spawn_self(
+        "acknowledged_metadata_survives_process_exit_without_checkpoint",
+        &[(CHILD, path.as_os_str())],
+    )
+    .success());
+    assert_database_state_files_only(dir.path());
     for read_only in [true, false, true] {
-        let runtime = RedDBRuntime::with_options(options(&path, true).with_read_only(read_only))
-            .expect("WAL recovery");
+        let rt =
+            RedDBRuntime::with_options(options(&path, true).with_read_only(read_only)).unwrap();
         assert_eq!(
-            runtime
-                .db()
+            rt.db()
                 .collection_contract("durable_docs")
-                .expect("recovered contract")
+                .unwrap()
                 .declared_model,
-            reddb_server::catalog::CollectionModel::Document
+            CollectionModel::Document
         );
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM durable_docs")
-                .expect("recovered data")
+            exec(&rt, "SELECT id FROM durable_docs")
                 .result
                 .records
                 .len(),
             1
         );
-        runtime.checkpoint().expect("checkpoint");
+        rt.checkpoint().unwrap();
     }
-    assert_database_state_files_only(directory.path());
+    assert_database_state_files_only(dir.path());
 }
 
 #[test]
 fn legacy_metadata_is_imported_before_its_sidecars_are_removed() {
     use reddb_server::physical::PhysicalMetadataFile;
-    use reddb_server::storage::UnifiedStore;
-    let directory = tempfile::tempdir().expect("fixture");
-    let path = directory.path().join("data.rdb");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.rdb");
     let legacy = {
-        let runtime = RedDBRuntime::with_options(options(&path, true)).expect("create");
-        runtime
-            .execute_query("CREATE DOCUMENT legacy_docs")
-            .expect("contract");
-        runtime
-            .execute_query("INSERT INTO legacy_docs DOCUMENT VALUES ({\"id\":8})")
-            .expect("data");
-        runtime.checkpoint().expect("checkpoint");
-        runtime.db().physical_metadata().expect("metadata")
+        let rt = RedDBRuntime::with_options(options(&path, true)).unwrap();
+        exec(&rt, "CREATE DOCUMENT legacy_docs");
+        exec(&rt, "INSERT INTO legacy_docs DOCUMENT VALUES ({\"id\":8})");
+        rt.checkpoint().unwrap();
+        rt.db().physical_metadata().unwrap()
     };
-    // Build the pre-migration representation: native data, external contracts.
     {
         let store = UnifiedStore::open_with_config(
             &path,
-            reddb_server::storage::UnifiedStoreConfig {
+            UnifiedStoreConfig {
                 resident_memory_bytes_max: Some(64 * 1024 * 1024),
                 ..Default::default()
             },
         )
-        .expect("fixture editor");
-        let manager = store
-            .get_collection("red.storage.metadata")
-            .expect("config");
-        for entity in manager.query_all(|entity| {
-            entity.data.as_row().and_then(|row| row.get_field("key"))
-                == Some(&reddb_types::Value::text("physical"))
+        .unwrap();
+        let manager = store.get_collection("red.storage.metadata").unwrap();
+        for entity in manager.query_all(|e| {
+            e.data.as_row().and_then(|r| r.get_field("key")) == Some(&Value::text("physical"))
         }) {
-            store
-                .delete("red.storage.metadata", entity.id)
-                .expect("remove new representation");
+            store.delete("red.storage.metadata", entity.id).unwrap();
         }
-        store.persist().expect("legacy fixture checkpoint");
+        store.persist().unwrap();
     }
-    let binary = legacy.save_for_data_path(&path).expect("legacy binary");
+    let binary = legacy.save_for_data_path(&path).unwrap();
     let json = PhysicalMetadataFile::metadata_path_for(&path);
-    legacy.save_to_path(&json).expect("legacy JSON");
-    let original_binary = std::fs::read(&binary).expect("binary");
+    legacy.save_to_path(&json).unwrap();
+    let original_binary = std::fs::read(&binary).unwrap();
     {
-        let reader = RedDBRuntime::with_options(options(&path, true).with_read_only(true))
-            .expect("legacy read-only");
+        let reader = RedDBRuntime::with_options(options(&path, true).with_read_only(true)).unwrap();
         assert!(reader.db().collection_contract("legacy_docs").is_some());
-        assert_eq!(
-            std::fs::read(&binary).expect("preserved binary"),
-            original_binary
-        );
+        assert_eq!(std::fs::read(&binary).unwrap(), original_binary);
         assert!(json.exists());
     }
     {
-        let runtime = RedDBRuntime::with_options(options(&path, true)).expect("import");
+        let rt = RedDBRuntime::with_options(options(&path, true)).unwrap();
         assert_eq!(
-            runtime
-                .db()
+            rt.db()
                 .collection_contract("legacy_docs")
-                .expect("imported contract")
+                .unwrap()
                 .declared_model,
-            reddb_server::catalog::CollectionModel::Document
+            CollectionModel::Document
         );
-        runtime.checkpoint().expect("durable import");
-        assert_database_state_files_only(directory.path());
+        rt.checkpoint().unwrap();
+        assert_database_state_files_only(dir.path());
     }
-    let reader = RedDBRuntime::with_options(options(&path, true).with_read_only(true))
-        .expect("cold boot without sidecars");
+    let reader = RedDBRuntime::with_options(options(&path, true).with_read_only(true)).unwrap();
     assert_eq!(
-        reader
-            .execute_query("SELECT id FROM legacy_docs")
-            .expect("preserved data")
+        exec(&reader, "SELECT id FROM legacy_docs")
             .result
             .records
             .len(),
@@ -593,39 +485,38 @@ fn legacy_metadata_is_imported_before_its_sidecars_are_removed() {
         reader
             .db()
             .collection_contract("legacy_docs")
-            .expect("preserved contract")
+            .unwrap()
             .declared_model,
-        reddb_server::catalog::CollectionModel::Document
+        CollectionModel::Document
     );
 }
 
 #[test]
 fn corrupt_internal_metadata_cannot_fall_back_to_a_stale_sidecar() {
-    use reddb_server::storage::UnifiedStore;
-    let directory = tempfile::tempdir().expect("fixture");
-    let path = directory.path().join("data.rdb");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.rdb");
     let metadata = {
-        let runtime = RedDBRuntime::with_options(options(&path, true)).expect("create");
-        runtime.checkpoint().expect("checkpoint");
-        runtime.db().physical_metadata().expect("metadata")
+        let rt = RedDBRuntime::with_options(options(&path, true)).unwrap();
+        rt.checkpoint().unwrap();
+        rt.db().physical_metadata().unwrap()
     };
-    metadata.save_for_data_path(&path).expect("stale sidecar");
+    metadata.save_for_data_path(&path).unwrap();
     {
         let store = UnifiedStore::open_with_config(
             &path,
-            reddb_server::storage::UnifiedStoreConfig {
+            UnifiedStoreConfig {
                 resident_memory_bytes_max: Some(64 * 1024 * 1024),
                 ..Default::default()
             },
         )
-        .expect("fixture editor");
+        .unwrap();
         store
             .try_set_storage_metadata(
                 "physical",
                 &reddb_server::serde_json::Value::String("corrupt".into()),
             )
-            .expect("corrupt record");
-        store.persist().expect("checkpoint damage");
+            .unwrap();
+        store.persist().unwrap();
     }
     let error = RedDBRuntime::with_options(options(&path, true).with_read_only(true))
         .err()
@@ -640,60 +531,53 @@ fn corrupt_internal_metadata_cannot_fall_back_to_a_stale_sidecar() {
 
 #[test]
 fn embedded_options_reopening_native_store_do_not_create_an_auxiliary_lock() {
-    let directory = tempfile::tempdir().expect("fixture");
-    let path = directory.path().join("data.rdb");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.rdb");
     {
-        let runtime = RedDBRuntime::with_options(options(&path, false)).expect("native store");
-        runtime
-            .execute_query("CREATE TABLE native_rows (id INT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO native_rows (id) VALUES (7)")
-            .expect("row");
-        runtime.checkpoint().expect("checkpoint");
+        let rt = RedDBRuntime::with_options(options(&path, false)).unwrap();
+        exec(&rt, "CREATE TABLE native_rows (id INT)");
+        exec(&rt, "INSERT INTO native_rows (id) VALUES (7)");
+        rt.checkpoint().unwrap();
     }
     for read_only in [false, true, false] {
-        let runtime = RedDBRuntime::with_options(
+        let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path)
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(false)
                 .with_read_only(read_only),
         )
-        .expect("reopen native store under embedded options");
+        .unwrap();
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM native_rows")
-                .expect("row")
-                .result
-                .records
-                .len(),
+            exec(&rt, "SELECT id FROM native_rows").result.records.len(),
             1
         );
-        runtime.checkpoint().expect("checkpoint");
-        assert_database_state_files_only(directory.path());
+        rt.checkpoint().unwrap();
+        assert_database_state_files_only(dir.path());
     }
 }
 
 #[test]
 fn queue_table_relevance_join_survives_cold_boot() {
     for bounded in [false, true] {
-        let directory = tempfile::tempdir().expect("fixture");
-        let path = directory.path().join("data.rdb");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.rdb");
         {
-            let rt = RedDBRuntime::with_options(options(&path, bounded)).expect("seed");
+            let rt = RedDBRuntime::with_options(options(&path, bounded)).unwrap();
             for sql in [
                 "CREATE QUEUE email_jobs",
                 "CREATE TABLE recipients (email TEXT, opened BOOLEAN)",
                 "INSERT INTO recipients (email, opened) VALUES ('a@example.com', false), ('b@example.com', true)",
                 "QUEUE PUSH email_jobs 'a@example.com'",
                 "QUEUE PUSH email_jobs 'b@example.com'",
-            ] { rt.execute_query(sql).expect("seed statement"); }
-            rt.checkpoint().expect("checkpoint");
+            ] {
+                exec(&rt, sql);
+            }
+            rt.checkpoint().unwrap();
         }
         for reopen in 0..3 {
-            let rt = RedDBRuntime::with_options(options(&path, bounded)).expect("cold boot");
+            let rt = RedDBRuntime::with_options(options(&path, bounded)).unwrap();
             let sql = "SELECT q.payload FROM email_jobs q JOIN recipients r ON q.payload = r.email WHERE r.opened = false";
-            let relevant = rt.execute_query(sql).expect("join cold queue with table");
+            let relevant = exec(&rt, sql);
             assert_eq!(
                 relevant.result.records.len(),
                 if reopen == 0 { 1 } else { 0 }
@@ -701,29 +585,23 @@ fn queue_table_relevance_join_survives_cold_boot() {
             if reopen == 0 {
                 assert_eq!(
                     relevant.result.records[0].get("q.payload"),
-                    Some(&reddb_types::Value::text("a@example.com"))
+                    Some(&Value::text("a@example.com"))
                 );
-                rt.execute_query(
+                exec(
+                    &rt,
                     "UPDATE recipients SET opened = true WHERE email = 'a@example.com'",
-                )
-                .expect("opened");
-                assert!(rt
-                    .execute_query(sql)
-                    .expect("updated relevance")
-                    .result
-                    .records
-                    .is_empty());
+                );
+                assert!(exec(&rt, sql).result.records.is_empty());
             }
             assert_eq!(
-                rt.execute_query("SELECT payload FROM QUEUE email_jobs")
-                    .expect("queue still contains both")
+                exec(&rt, "SELECT payload FROM QUEUE email_jobs")
                     .result
                     .records
                     .len(),
                 2
             );
-            rt.checkpoint().expect("checkpoint relevance update");
-            assert_database_state_files_only(directory.path());
+            rt.checkpoint().unwrap();
+            assert_database_state_files_only(dir.path());
         }
     }
 }

@@ -97,10 +97,10 @@ pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSo
             expect_keyword(&tokens, &mut cursor, "FIELD")?;
             properties_field = Some(take_ident(&tokens, &mut cursor, "properties field")?);
         } else {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "analytics source DDL has unexpected token '{}'",
                 tokens[cursor]
-            )));
+            ));
         }
     }
 
@@ -139,12 +139,11 @@ pub fn create(
     validate_collection(contracts, &input)?;
 
     let mut entries = load(store);
-    if entries.iter().any(|entry| entry.name == input.name) {
-        return Err(RedDBError::Query(format!(
-            "analytics source '{}' already exists",
-            input.name
-        )));
-    }
+    reject_query_if!(
+        entries.iter().any(|entry| entry.name == input.name),
+        "analytics source '{}' already exists",
+        input.name
+    );
 
     let profile = AnalyticsSourceProfile {
         name: input.name,
@@ -173,33 +172,30 @@ fn validate_collection(
         .iter()
         .find(|contract| contract.name == input.collection)
     else {
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "analytics source backing collection '{}' does not exist",
             input.collection
-        )));
+        ));
     };
-    if !matches!(
-        contract.declared_model,
-        CollectionModel::Table | CollectionModel::Document
-    ) {
-        return Err(RedDBError::Query(format!(
-            "analytics source backing collection '{}' must be a table or document collection",
-            input.collection
-        )));
-    }
+    reject_query_if!(
+        !matches!(
+            contract.declared_model,
+            CollectionModel::Table | CollectionModel::Document
+        ),
+        "analytics source backing collection '{}' must be a table or document collection",
+        input.collection
+    );
 
     if contract.declared_model == CollectionModel::Table {
         for field in required_fields(input) {
-            if !contract
-                .declared_columns
-                .iter()
-                .any(|column| column.name == field)
-            {
-                return Err(RedDBError::Query(format!(
-                    "analytics source field '{field}' does not exist on backing collection '{}'",
-                    input.collection
-                )));
-            }
+            reject_query_if!(
+                !contract
+                    .declared_columns
+                    .iter()
+                    .any(|column| column.name == field),
+                "analytics source field '{field}' does not exist on backing collection '{}'",
+                input.collection
+            );
         }
     }
     Ok(())
@@ -221,15 +217,13 @@ fn required_fields(input: &CreateAnalyticsSourceProfile) -> Vec<&str> {
 }
 
 fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid analytics source {label} '{value}'"
-        )));
-    }
+    reject_query_if!(
+        value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+        "invalid analytics source {label} '{value}'"
+    );
     Ok(())
 }
 
@@ -248,16 +242,12 @@ fn expect_keyword(tokens: &[&str], cursor: &mut usize, expected: &str) -> RedDBR
     if consume_keyword(tokens, cursor, expected) {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
-        "analytics source DDL expected {expected}"
-    )))
+    Err(query_error!("analytics source DDL expected {expected}"))
 }
 
 fn take_ident(tokens: &[&str], cursor: &mut usize, label: &str) -> RedDBResult<String> {
     let Some(token) = tokens.get(*cursor) else {
-        return Err(RedDBError::Query(format!(
-            "analytics source DDL expected {label}"
-        )));
+        return Err(query_error!("analytics source DDL expected {label}"));
     };
     *cursor += 1;
     Ok((*token).to_string())

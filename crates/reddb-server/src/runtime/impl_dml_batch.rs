@@ -53,7 +53,9 @@ impl RedDBRuntime {
             let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             let reservations = self.reserve_table_bulk_write(collection)?;
             (
-                super::delete_publication::DeleteLocks::TableExclusive(table_guard),
+                super::delete_publication::DeleteLocks::TableExclusive {
+                    _guard: table_guard,
+                },
                 reservations,
             )
         } else {
@@ -108,8 +110,12 @@ impl RedDBRuntime {
 
         // Compile the DELETE WHERE filter once against the collection schema so
         // bulk deletes don't re-interpret the AST 20,000 times after locking.
+        // A sweep's SQL predicate does not encode the per-row deadline.
+        // Recheck expiry against the locked version even when the SQL compiles.
+        let expiry_sweep = super::retention_sweeper::ttl_expiry_now_ms().is_some()
+            || super::retention_sweeper::explicit_retention_now_ms(collection).is_some();
         let compiled_delete_filter = filter.and_then(|pred| {
-            if pred.exists.is_some() {
+            if expiry_sweep || pred.exists.is_some() {
                 return None;
             }
             let compiled = match manager.column_schema() {
@@ -146,8 +152,7 @@ impl RedDBRuntime {
             && (store.config().embedded_wal_path.is_some()
                 || ids.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
                 || store.pager().is_none())
-            && super::retention_sweeper::ttl_expiry_now_ms().is_none()
-            && super::retention_sweeper::explicit_retention_now_ms(collection).is_none()
+            && !expiry_sweep
             && (filter.is_none() || compiled_delete_filter.is_some());
         #[cfg(test)]
         let can_zero_clone_bulk =
@@ -555,6 +560,7 @@ impl RedDBRuntime {
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
+        checkpoint: super::memory_admission::CheckpointRequest,
     ) -> RedDBResult<()> {
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
@@ -566,7 +572,7 @@ impl RedDBRuntime {
         } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
-            self.with_deferred_store_wal_for_dml_chunk(|| {
+            self.with_deferred_store_wal(true, checkpoint, || {
                 self.persist_applied_entity_mutations(applied)
             })?;
         }

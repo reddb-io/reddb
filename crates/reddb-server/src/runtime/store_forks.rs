@@ -501,7 +501,9 @@ impl RedDBRuntime {
 
     fn remove_owned_fork(&self, record: &ForkRecord) -> RedDBResult<()> {
         let path = fork_path(self.fork_parent_path()?, record);
-        let lock = if self.inner.embedded_single_file && self.inner.db.snapshot().store().pager().is_none() {
+        let lock = if self.inner.embedded_single_file
+            && self.inner.db.snapshot().store().pager().is_none()
+        {
             Some(reddb_file::EmbeddedRdbWriterLock::acquire(&path).map_err(failure)?)
         } else {
             None
@@ -517,7 +519,9 @@ impl RedDBRuntime {
         };
         if lock.is_none() {
             if let Some(file) = &file {
-                file.try_lock().map_err(std::io::Error::from).map_err(failure)?;
+                file.try_lock()
+                    .map_err(std::io::Error::from)
+                    .map_err(failure)?;
             }
         }
         for owned in [
@@ -544,7 +548,8 @@ impl RedDBRuntime {
     }
 
     pub(super) fn recover_store_forks(&self) -> RedDBResult<()> {
-        if self.inner.db.snapshot().options().read_only || self.inner.db.snapshot().path().is_none() {
+        if self.inner.db.snapshot().options().read_only || self.inner.db.snapshot().path().is_none()
+        {
             return Ok(());
         }
         let store = self.inner.db.snapshot().store();

@@ -180,8 +180,7 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     // regardless of whether they parse through RQL or the command router.
     if matches!(first, "VAULT" | "GRANT" | "REVOKE")
         || matches!(second, "VAULT" | "SECRET" | "SECRETS" | "USER" | "POLICY")
-        || (first == "SHOW"
-            && matches!(second, "SECRET" | "SECRETS" | "POLICIES" | "USERS"))
+        || (first == "SHOW" && matches!(second, "SECRET" | "SECRETS" | "POLICIES" | "USERS"))
         || (first == "CONFIG" && second == "RESOLVE")
         || (first == "RESOLVE" && second == "CONFIG")
     {
@@ -363,8 +362,9 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         },
 
         QueryExpr::TreeCommand(cmd) => match cmd {
-            TreeCommand::Validate { .. }
-            | TreeCommand::Rebalance { dry_run: true, .. } => McpCapability::ReadOnly,
+            TreeCommand::Validate { .. } | TreeCommand::Rebalance { dry_run: true, .. } => {
+                McpCapability::ReadOnly
+            }
             TreeCommand::Insert { .. }
             | TreeCommand::Move { .. }
             | TreeCommand::Delete { .. }
@@ -632,10 +632,7 @@ mod tests {
             statement_capability("SELECT 1; DROP TABLE users"),
             McpCapability::Write
         );
-        assert_eq!(
-            statement_capability("SELECT 1;"),
-            McpCapability::ReadOnly
-        );
+        assert_eq!(statement_capability("SELECT 1;"), McpCapability::ReadOnly);
     }
 
     #[test]

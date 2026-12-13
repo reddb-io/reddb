@@ -50,7 +50,8 @@ impl ParseErrorKind {
 }
 
 /// Error returned by [`parse`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}: {}", .kind.as_str(), .message)]
 pub struct ParseError {
     pub kind: ParseErrorKind,
     pub message: String,
@@ -64,14 +65,6 @@ impl ParseError {
         }
     }
 }
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.kind.as_str(), self.message)
-    }
-}
-
-impl std::error::Error for ParseError {}
 
 /// Default port per documented scheme. Centralised so other crates
 /// (the connector, server-side dispatch) can stay consistent.

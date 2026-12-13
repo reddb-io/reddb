@@ -94,16 +94,12 @@ impl UnifiedExecutor {
     }
 
     fn node_stored_property_value(node: &StoredNode, property: &str) -> Option<Value> {
-        if let Some(properties) = match property {
+        match property {
             "id" => Some(Value::text(node.id.clone())),
             "label" => Some(Value::text(node.label.clone())),
             "type" | "node_type" => Some(Value::text(node.node_type.as_str().to_string())),
             _ => None,
-        } {
-            return Some(properties);
         }
-
-        None
     }
 
     fn node_property_value(&self, node: &StoredNode, property: &str) -> Option<Value> {
@@ -113,25 +109,21 @@ impl UnifiedExecutor {
             .or_else(|| Self::node_stored_property_value(node, property))
     }
 
-    fn node_property_value_by_id(&self, node_id: &str, property: &str) -> Option<Value> {
-        if property == "id" {
-            return Some(Value::text(node_id.to_string()));
-        }
-        if property == "label" {
-            if let Some(node) = self.graph.get_node(node_id).as_ref() {
-                return Some(Value::text(node.label.clone()));
+    fn node_matches_pattern(
+        &self,
+        graph: &GraphStore,
+        node: &StoredNode,
+        pattern: &NodePattern,
+    ) -> bool {
+        if let Some(ref expected) = pattern.node_label {
+            if graph.registry.lookup(Namespace::Node, expected) != Some(node.label_id) {
+                return false;
             }
-            return None;
         }
-        if property == "type" || property == "node_type" {
-            return self
-                .graph
-                .get_node(node_id)
-                .map(|node| Value::text(node.node_type.as_str().to_string()));
-        }
-        self.node_properties
-            .get(node_id)
-            .and_then(|properties| properties.get(property).cloned())
+        pattern
+            .properties
+            .iter()
+            .all(|prop_filter| self.eval_node_property_filter(node, prop_filter))
     }
 
     /// Execute a query directly against a graph reference
@@ -201,98 +193,7 @@ impl UnifiedExecutor {
             QueryExpr::Hybrid(_) => Err(ExecutionError::new(
                 "Hybrid queries require VectorStore integration",
             )),
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::Explain(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => Err(ExecutionError::new(
+            _ => Err(ExecutionError::new(
                 "DML/DDL/Command statements are not supported in UnifiedExecutor",
             )),
         }
@@ -449,105 +350,10 @@ impl UnifiedExecutor {
                     "Vector queries not yet implemented in UnifiedExecutor",
                 ))
             }
-            QueryExpr::Hybrid(_) => {
-                // Hybrid execution requires both structured and vector execution
-                // This will be implemented in the HybridExecutor
-                Err(ExecutionError::new(
-                    "Hybrid queries not yet implemented in UnifiedExecutor",
-                ))
-            }
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::Explain(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => Err(ExecutionError::new(
+            QueryExpr::Hybrid(_) => Err(ExecutionError::new(
+                "Hybrid queries not yet implemented in UnifiedExecutor",
+            )),
+            _ => Err(ExecutionError::new(
                 "DML/DDL/Command statements are not supported in UnifiedExecutor",
             )),
         }
@@ -557,49 +363,16 @@ impl UnifiedExecutor {
     /// Note: Without actual table storage access, this returns empty result.
     /// In production, this would integrate with the table storage engine.
     fn exec_table(&self, _query: &TableQuery) -> Result<UnifiedResult, ExecutionError> {
-        // Table execution requires table storage integration
-        // For now, return empty result
         Ok(UnifiedResult::empty())
     }
 
     /// Execute a graph query
     fn exec_graph(&self, query: &GraphQuery) -> Result<UnifiedResult, ExecutionError> {
-        let mut result = UnifiedResult::empty();
-        let mut stats = QueryStats::default();
-
-        // Match the pattern
-        let matches = self.match_pattern(&query.pattern, &mut stats)?;
-
-        let effective_filter = effective_graph_filter(query);
-        let effective_projections = effective_graph_projections(query);
-
-        for matched in matches {
-            self.check_work(1)?;
-            if Self::graph_limit_reached(result.records.len(), query.limit) {
-                break;
-            }
-            if !self.eval_filter_on_match(&effective_filter, &matched) {
-                continue;
-            }
-            let record = self.project_match(&matched, &effective_projections);
-            result.push(record);
-        }
-
-        result.stats = stats;
-        Ok(result)
+        self.exec_graph_on(self.graph.as_ref(), query)
     }
 
     fn graph_limit_reached(row_count: usize, limit: Option<u64>) -> bool {
         limit.is_some_and(|limit| row_count as u64 >= limit)
-    }
-
-    /// Match a graph pattern
-    fn match_pattern(
-        &self,
-        pattern: &GraphPattern,
-        stats: &mut QueryStats,
-    ) -> Result<Vec<PatternMatch>, ExecutionError> {
-        self.match_pattern_on(self.graph.as_ref(), pattern, stats)
     }
 
     fn match_pattern_on(
@@ -634,30 +407,11 @@ impl UnifiedExecutor {
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut matches = Vec::new();
 
-        // Iterate through all nodes
         for node in graph.iter_nodes() {
             self.check_work(1)?;
             stats.nodes_scanned += 1;
 
-            // Check label filter (resolved against the graph's registry).
-            if let Some(ref expected) = pattern.node_label {
-                let expected_id = graph.registry.lookup(Namespace::Node, expected);
-                match expected_id {
-                    Some(id) if id == node.label_id => {}
-                    _ => continue,
-                }
-            }
-
-            // Check property filters
-            let mut match_props = true;
-            for prop_filter in &pattern.properties {
-                if !self.eval_node_property_filter(&node, prop_filter) {
-                    match_props = false;
-                    break;
-                }
-            }
-
-            if match_props {
+            if self.node_matches_pattern(graph, &node, pattern) {
                 let mut pm = PatternMatch::new();
                 pm.nodes
                     .insert(pattern.alias.clone(), self.matched_node(&node));
@@ -750,32 +504,13 @@ impl UnifiedExecutor {
                 let target_id = &other_id;
 
                 if let Some(target_node) = graph.get_node(target_id) {
-                    // Check target node label filter (registry resolution).
-                    if let Some(ref expected) = target_pattern.node_label {
-                        let expected_id = graph.registry.lookup(Namespace::Node, expected);
-                        match expected_id {
-                            Some(id) if id == target_node.label_id => {}
-                            _ => continue,
-                        }
-                    }
-
-                    // Check target property filters
-                    let mut match_props = true;
-                    for prop_filter in &target_pattern.properties {
-                        if !self.eval_node_property_filter(&target_node, prop_filter) {
-                            match_props = false;
-                            break;
-                        }
-                    }
-
-                    if match_props {
+                    if self.node_matches_pattern(graph, &target_node, target_pattern) {
                         let mut new_pm = pm.clone();
                         new_pm.nodes.insert(
                             target_pattern.alias.clone(),
                             self.matched_node(&target_node),
                         );
                         if let Some(ref alias) = edge_pattern.alias {
-                            // Create edge with proper from/to direction
                             let edge = if is_outgoing {
                                 self.matched_edge(&source_node.id, &etype, target_id, weight)
                             } else {
@@ -918,6 +653,15 @@ impl UnifiedExecutor {
         }
     }
 
+    fn matched_node_property_value(node: &MatchedNode, property: &str) -> Option<Value> {
+        match property {
+            "id" => Some(Value::text(node.id.clone())),
+            "label" => Some(Value::text(node.label.clone())),
+            "type" | "node_type" => Some(Value::text(node.node_label.clone())),
+            other => node.properties.get(other).cloned(),
+        }
+    }
+
     /// Get a field value from a pattern match
     fn get_field_value(&self, field: &FieldRef, matched: &PatternMatch) -> Option<Value> {
         match field {
@@ -927,12 +671,7 @@ impl UnifiedExecutor {
             FieldRef::NodeProperty { alias, property } => matched
                 .nodes
                 .get(alias)
-                .and_then(|n| match property.as_str() {
-                    "id" => Some(Value::text(n.id.clone())),
-                    "label" => Some(Value::text(n.label.clone())),
-                    "type" | "node_type" => Some(Value::text(n.node_label.clone())),
-                    _ => n.properties.get(property).cloned(),
-                })
+                .and_then(|n| Self::matched_node_property_value(n, property))
                 .or_else(|| {
                     matched
                         .edges
@@ -943,27 +682,17 @@ impl UnifiedExecutor {
                 .edges
                 .get(alias)
                 .and_then(|e| Self::edge_property_value(e, property)),
-            FieldRef::TableColumn { table, column } => {
-                // The shared SQL `WHERE` parser emits `n.foo` as
-                // `TableColumn { table: "n", column: "foo" }` — for
-                // graph MATCH we want to treat that as a node-property
-                // lookup against the matched alias when one exists,
-                // so `MATCH (n) WHERE n.label = 'x'` actually filters.
-                if !table.is_empty() {
-                    if let Some(n) = matched.nodes.get(table) {
-                        return match column.as_str() {
-                            "id" => Some(Value::text(n.id.clone())),
-                            "label" => Some(Value::text(n.label.clone())),
-                            "type" | "node_type" => Some(Value::text(n.node_label.clone())),
-                            other => n.properties.get(other).cloned(),
-                        };
-                    }
-                    if let Some(e) = matched.edges.get(table) {
-                        return Self::edge_property_value(e, column);
-                    }
-                }
-                None
-            }
+            FieldRef::TableColumn { table, column } if !table.is_empty() => matched
+                .nodes
+                .get(table)
+                .and_then(|n| Self::matched_node_property_value(n, column))
+                .or_else(|| {
+                    matched
+                        .edges
+                        .get(table)
+                        .and_then(|e| Self::edge_property_value(e, column))
+                }),
+            FieldRef::TableColumn { .. } => None,
         }
     }
 
@@ -985,29 +714,14 @@ impl UnifiedExecutor {
                 .nodes
                 .get(alias)
                 .map(|node| Value::text(node.id.clone())),
-            FieldRef::NodeProperty { alias, property } => {
-                record
-                    .nodes
-                    .get(alias)
-                    .and_then(|n| match property.as_str() {
-                        "id" => Some(Value::text(n.id.clone())),
-                        "label" => Some(Value::text(n.label.clone())),
-                        "type" | "node_type" => Some(Value::text(n.node_label.clone())),
-                        _ => n.properties.get(property).cloned(),
-                    })
-            }
-            FieldRef::EdgeProperty { alias, property } => {
-                record
-                    .edges
-                    .get(alias)
-                    .and_then(|e| match property.as_str() {
-                        "weight" => Some(Value::Float(e.weight as f64)),
-                        "from" | "source" => Some(Value::text(e.from.clone())),
-                        "to" | "target" => Some(Value::text(e.to.clone())),
-                        "label" | "type" | "edge_type" => Some(Value::text(e.edge_label.clone())),
-                        other => e.properties.get(other).cloned(),
-                    })
-            }
+            FieldRef::NodeProperty { alias, property } => record
+                .nodes
+                .get(alias)
+                .and_then(|n| Self::matched_node_property_value(n, property)),
+            FieldRef::EdgeProperty { alias, property } => record
+                .edges
+                .get(alias)
+                .and_then(|e| Self::edge_property_value(e, property)),
         }
     }
 
@@ -1075,21 +789,15 @@ impl UnifiedExecutor {
                         record.set(&format!("{}.label", alias), Value::text(node.label.clone()));
                     }
                 }
-                Projection::Column(col) => {
-                    // Try to find a matching column in nodes
+                Projection::Column(col) | Projection::Alias(col, _) => {
+                    let target = match proj {
+                        Projection::Alias(_, alias) => alias,
+                        _ => col,
+                    };
                     for node in matched.nodes.values() {
                         match col.as_str() {
-                            "id" => record.set(col, Value::text(node.id.clone())),
-                            "label" => record.set(col, Value::text(node.label.clone())),
-                            _ => {}
-                        }
-                    }
-                }
-                Projection::Alias(col, alias) => {
-                    for node in matched.nodes.values() {
-                        match col.as_str() {
-                            "id" => record.set(alias, Value::text(node.id.clone())),
-                            "label" => record.set(alias, Value::text(node.label.clone())),
+                            "id" => record.set(target, Value::text(node.id.clone())),
+                            "label" => record.set(target, Value::text(node.label.clone())),
                             _ => {}
                         }
                     }

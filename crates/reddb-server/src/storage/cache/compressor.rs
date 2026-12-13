@@ -22,8 +22,6 @@
 //! Wiring into [`BlobCache`] L2 `put`/`get` is performed in a follow-up slice;
 //! this module is additive and has no callers in this commit.
 
-use std::fmt;
-
 /// Default `zstd` compression level — favours encode speed over ratio. The L2
 /// tier is meant to amplify capacity, not to be the smallest possible store.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
@@ -95,39 +93,25 @@ impl Compressed {
 }
 
 /// Errors produced by the compressor.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CompressError {
     /// `zstd` failed to encode the payload. The inner string is the encoder
     /// error rendered for diagnostics.
+    #[error("zstd encode failed: {0}")]
     ZstdEncode(String),
     /// `zstd` failed to decode the payload, or the decoded length did not
     /// match the recorded `original_len`.
+    #[error("zstd decode failed: {0}")]
     ZstdDecode(String),
     /// A persisted [`Compressed`] value was tagged with an unknown format.
     /// Reserved for forward-compatible callers; not produced by this module.
+    #[error("unknown compressed format")]
     UnknownFormat,
     /// Input payload exceeds `u32::MAX` bytes — the original-length field
     /// cannot represent it.
+    #[error("payload of {0} bytes exceeds u32::MAX original-length cap")]
     OversizeOriginal(usize),
 }
-
-impl fmt::Display for CompressError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ZstdEncode(msg) => write!(f, "zstd encode failed: {msg}"),
-            Self::ZstdDecode(msg) => write!(f, "zstd decode failed: {msg}"),
-            Self::UnknownFormat => write!(f, "unknown compressed format"),
-            Self::OversizeOriginal(n) => {
-                write!(
-                    f,
-                    "payload of {n} bytes exceeds u32::MAX original-length cap"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for CompressError {}
 
 /// Stateless compressor for L2 blob payloads.
 ///

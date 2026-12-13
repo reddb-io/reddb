@@ -13,7 +13,7 @@ use super::super::types::QueryResult;
 
 /// Builder for table/collection queries
 #[derive(Debug, Clone)]
-pub struct TableQueryBuilder {
+pub struct CollectionQueryBuilder {
     pub(crate) collection: String,
     pub(crate) filters: Vec<Filter>,
     pub(crate) order_by: Option<(String, SortOrder)>,
@@ -22,13 +22,15 @@ pub struct TableQueryBuilder {
     pub(crate) with_embeddings: bool,
 }
 
+pub use CollectionQueryBuilder as TableQueryBuilder;
+
 #[derive(Debug, Clone, Copy)]
 pub enum SortOrder {
     Asc,
     Desc,
 }
 
-impl TableQueryBuilder {
+impl CollectionQueryBuilder {
     pub fn new(collection: impl Into<String>) -> Self {
         Self {
             collection: collection.into(),

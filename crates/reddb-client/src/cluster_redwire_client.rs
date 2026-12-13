@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use reddb_wire::auth::{bearer_authorization_value, AUTHORIZATION_HEADER};
 use serde_json::Value as SerdeValue;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -86,7 +87,7 @@ impl ClusterRedWireClient {
                 let url = format!("{seed}/cluster/topology");
                 let mut req = agent.get(&url);
                 if let Some(tok) = &token {
-                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                    req = req.header(AUTHORIZATION_HEADER, bearer_authorization_value(tok));
                 }
                 match req.call() {
                     Ok(mut resp) if resp.status().as_u16() == 200 => {
@@ -121,11 +122,13 @@ impl ClusterRedWireClient {
                                     slot_start: r
                                         .get("slot_start")
                                         .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(0) as u16,
+                                        .unwrap_or(0)
+                                        as u16,
                                     slot_end: r
                                         .get("slot_end")
                                         .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(16_384) as u16,
+                                        .unwrap_or(16_384)
+                                        as u16,
                                     owner_id: r
                                         .get("owner_id")
                                         .and_then(SerdeValue::as_str)
@@ -223,7 +226,9 @@ impl ClusterRedWireClient {
         let Some(mut target) = self.target_redwire_owner_for(collection, shard_key) else {
             return Err(ClientError::new(
                 ErrorCode::InvalidUri,
-                format!("no RedWire route cached for collection `{collection}` (call refresh_topology)"),
+                format!(
+                    "no RedWire route cached for collection `{collection}` (call refresh_topology)"
+                ),
             ));
         };
         let mut attempts = 0usize;
@@ -392,7 +397,10 @@ fn parse_host_port(addr: &str) -> Result<(String, u16)> {
             format!("invalid RedWire port in `{addr}`"),
         )
     })?;
-    Ok((host.trim_matches(|c| c == '[' || c == ']').to_string(), port))
+    Ok((
+        host.trim_matches(|c| c == '[' || c == ']').to_string(),
+        port,
+    ))
 }
 
 #[cfg(test)]
@@ -401,7 +409,10 @@ mod tests {
 
     #[test]
     fn normalizes_redwire_and_parses_host_port() {
-        assert_eq!(normalize_redwire_addr("red://127.0.0.1:5050/"), "127.0.0.1:5050");
+        assert_eq!(
+            normalize_redwire_addr("red://127.0.0.1:5050/"),
+            "127.0.0.1:5050"
+        );
         assert_eq!(
             parse_host_port("red://127.0.0.1:5050").unwrap(),
             ("127.0.0.1".to_string(), 5050)

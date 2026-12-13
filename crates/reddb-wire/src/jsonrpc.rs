@@ -159,8 +159,7 @@ pub fn write_message_with_framing<W: Write>(
     match framing {
         JsonRpcFraming::ContentLength => write_message(writer, body),
         JsonRpcFraming::NewlineDelimited => {
-            write!(writer, "{}\n", body)
-                .map_err(|e| format!("failed to write response: {}", e))?;
+            writeln!(writer, "{body}").map_err(|e| format!("failed to write response: {}", e))?;
             writer
                 .flush()
                 .map_err(|e| format!("failed to flush: {}", e))

@@ -7,7 +7,7 @@
 //! - **Parse helpers** — `strip_explain_prefix`, `parse_vcs_author`,
 //!   `looks_like_commit_hash`, `strip_keyword_ci`, `parse_vcs_quoted`,
 //!   `parse_vcs_atom`, `expect_vcs_end`, `parse_runtime_vcs_command`,
-//!   `peek_top_level_as_of`, `walk_collections`, plus the private
+//!   `walk_collections`, plus the private
 //!   `RuntimeVcsCommand` / `RuntimeVcsResetMode` /
 //!   `RuntimeVcsConflictResolution` intermediate enums.
 //! - **Execute methods** — `execute_vcs_command`, `execute_vcs_diff_tvf`.
@@ -15,7 +15,6 @@
 //! `impl_core` re-exports the free fns still referenced from the central
 //! dispatch so those call sites need no edits.
 use super::execution_context::current_connection_id;
-use super::impl_core::peek_top_level_as_of_with_table;
 use super::*;
 
 /// Heuristic: does the raw SQL reference a built-in whose output
@@ -149,9 +148,7 @@ fn parse_vcs_atom(input: &str) -> RedDBResult<(String, &str)> {
         return parse_vcs_quoted(trimmed);
     }
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    if end == 0 {
-        return Err(RedDBError::Query("expected VCS argument".to_string()));
-    }
+    reject_query_if!(end == 0, "expected VCS argument");
     Ok((trimmed[..end].to_string(), trimmed[end..].trim_start()))
 }
 
@@ -159,10 +156,10 @@ fn expect_vcs_end(rest: &str) -> RedDBResult<()> {
     if rest.trim().is_empty() {
         Ok(())
     } else {
-        Err(RedDBError::Query(format!(
+        Err(query_error!(
             "unexpected token after VCS command: {}",
             rest.trim()
-        )))
+        ))
     }
 }
 
@@ -259,26 +256,13 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
             } else if let Some(rest) = strip_keyword_ci(rest, "THEIRS") {
                 (RuntimeVcsConflictResolution::Theirs, rest)
             } else {
-                return Err(RedDBError::Query(
-                    "expected OURS or THEIRS in RESOLVE".to_string(),
-                ));
+                return Err(query_error!("expected OURS or THEIRS in RESOLVE"));
             };
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::ResolveConflict { key, resolution })
         })());
     }
     None
-}
-
-/// If the query is a plain SELECT whose top-level `TableQuery`
-/// carries an `AS OF` clause, return a typed spec that the runtime
-/// can feed to `vcs_resolve_as_of`. Returns `None` for any other
-/// shape — joins, DML, EXPLAIN, or parse failures — so callers fall
-/// back to the connection's regular MVCC snapshot. A cheap textual
-/// prefilter skips the parse entirely when the source doesn't
-/// mention `AS OF` / `as of`, keeping the autocommit hot path free.
-fn peek_top_level_as_of(sql: &str) -> Option<crate::application::vcs::AsOfSpec> {
-    peek_top_level_as_of_with_table(sql).map(|(spec, _)| spec)
 }
 
 pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
@@ -520,17 +504,15 @@ impl RedDBRuntime {
         use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
         use reddb_types::Value;
 
-        if !named_args.is_empty() {
-            return Err(RedDBError::Query(
-                "red.diff takes only positional commit arguments".to_string(),
-            ));
-        }
-        if args.len() != 2 {
-            return Err(RedDBError::Query(format!(
-                "red.diff takes exactly 2 commit arguments, got {}",
-                args.len()
-            )));
-        }
+        reject_query_if!(
+            !named_args.is_empty(),
+            "red.diff takes only positional commit arguments"
+        );
+        reject_query_if!(
+            args.len() != 2,
+            "red.diff takes exactly 2 commit arguments, got {}",
+            args.len()
+        );
 
         let diff = self.vcs_diff(DiffInput {
             from: args[0].clone(),

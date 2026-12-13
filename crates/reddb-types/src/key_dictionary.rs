@@ -40,17 +40,22 @@ pub const MAGIC: &[u8; 4] = b"RKDX";
 pub const VERSION: u8 = 0x01;
 
 /// Errors produced when (de)serializing a [`KeyDictionary`].
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum KeyDictError {
     /// Buffer is too short to hold the header or a declared name.
+    #[error("key dictionary: truncated data")]
     TruncatedData,
     /// First 4 bytes do not match `b"RKDX"`.
+    #[error("key dictionary: bad magic bytes (expected RKDX)")]
     BadMagic,
     /// Version byte is not [`VERSION`].
+    #[error("key dictionary: unsupported version {0}")]
     UnsupportedVersion(u8),
     /// A field name is not valid UTF-8.
+    #[error("key dictionary: name is not valid UTF-8")]
     InvalidName,
     /// A varint length prefix could not be decoded.
+    #[error("key dictionary: varint error: {0}")]
     Varint(ValueError),
 }
 
@@ -59,20 +64,6 @@ impl From<ValueError> for KeyDictError {
         KeyDictError::Varint(e)
     }
 }
-
-impl std::fmt::Display for KeyDictError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TruncatedData => write!(f, "key dictionary: truncated data"),
-            Self::BadMagic => write!(f, "key dictionary: bad magic bytes (expected RKDX)"),
-            Self::UnsupportedVersion(v) => write!(f, "key dictionary: unsupported version {v}"),
-            Self::InvalidName => write!(f, "key dictionary: name is not valid UTF-8"),
-            Self::Varint(e) => write!(f, "key dictionary: varint error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for KeyDictError {}
 
 /// An append-only field-name↔id catalogue for one document collection.
 ///

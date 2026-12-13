@@ -102,29 +102,3 @@ impl VectorRef {
         ]))
     }
 }
-
-/// Universal reference enum - can point to anything
-#[derive(Debug, Clone)]
-pub enum AnyRef {
-    Table(TableRef),
-    Node(NodeRef),
-    Vector(VectorRef),
-    Edge(EntityId),
-}
-
-impl AnyRef {
-    pub fn to_metadata(&self) -> MetadataValue {
-        match self {
-            Self::Table(r) => r.to_metadata(),
-            Self::Node(r) => r.to_metadata(),
-            Self::Vector(r) => r.to_metadata(),
-            Self::Edge(id) => MetadataValue::Object(HashMap::from([
-                (
-                    "_type".to_string(),
-                    MetadataValue::String("edge_ref".to_string()),
-                ),
-                ("edge_id".to_string(), MetadataValue::Int(id.0 as i64)),
-            ])),
-        }
-    }
-}

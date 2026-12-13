@@ -63,6 +63,32 @@ fn with_set_cookie(response: HttpResponse, cookie: &str) -> HttpResponse {
     }
 }
 
+fn browser_token_response(
+    authority: &BrowserTokenAuthority,
+    access_token: &str,
+    refresh_token: &str,
+    expires_in: f64,
+    identity: &BrowserIdentity,
+) -> HttpResponse {
+    let JsonValue::Object(mut object) = crate::json!({
+        "ok": true,
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": expires_in,
+        "username": identity.username,
+        "role": identity.role.to_string(),
+    }) else {
+        unreachable!()
+    };
+    if let Some(t) = &identity.tenant {
+        object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
+    }
+    with_set_cookie(
+        json_response(200, JsonValue::Object(object)),
+        &authority.refresh_cookie(refresh_token),
+    )
+}
+
 impl RedDBServer {
     /// Resolve the browser-token authority or a 501 if the browser
     /// credential layer is not enabled on this server.
@@ -82,10 +108,7 @@ impl RedDBServer {
         body: Vec<u8>,
         source: Option<std::net::IpAddr>,
     ) -> HttpResponse {
-        let authority = match self.browser_authority() {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let authority = try_response!(self.browser_authority());
         // Resolve the auth store from the runtime — the same source of
         // truth the RedWire handshake reads — so the browser flow works
         // whenever an `AuthStore` is wired, not only when the server was
@@ -95,10 +118,7 @@ impl RedDBServer {
             None => return json_error(501, "authentication is not configured"),
         };
 
-        let payload = match parse_json_body(&body) {
-            Ok(value) => value,
-            Err(resp) => return resp,
-        };
+        let payload = try_response!(parse_json_body(&body));
         let username = match json_string_field(&payload, "username") {
             Some(u) => u,
             None => return json_error(400, "missing 'username' field"),
@@ -163,31 +183,13 @@ impl RedDBServer {
             "browser login ok"
         );
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "access_token".to_string(),
-            JsonValue::String(tokens.access_token),
-        );
-        object.insert("token_type".to_string(), JsonValue::String("Bearer".into()));
-        object.insert(
-            "expires_in".to_string(),
-            JsonValue::Number(tokens.access_expires_in as f64),
-        );
-        object.insert(
-            "username".to_string(),
-            JsonValue::String(identity.username.clone()),
-        );
-        object.insert(
-            "role".to_string(),
-            JsonValue::String(identity.role.to_string()),
-        );
-        if let Some(t) = &identity.tenant {
-            object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
-        }
-
-        let response = json_response(200, JsonValue::Object(object));
-        with_set_cookie(response, &authority.refresh_cookie(&tokens.refresh_token))
+        browser_token_response(
+            &authority,
+            &tokens.access_token,
+            &tokens.refresh_token,
+            tokens.access_expires_in as f64,
+            &identity,
+        )
     }
 
     /// POST /auth/browser/refresh
@@ -200,10 +202,7 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let authority = match self.browser_authority() {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let authority = try_response!(self.browser_authority());
 
         let cookie_header = match headers.get("cookie") {
             Some(c) => c,
@@ -256,41 +255,20 @@ impl RedDBServer {
             }
             Err(_) => return json_error(401, "invalid or expired refresh token"),
         };
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "access_token".to_string(),
-            JsonValue::String(tokens.access_token),
-        );
-        object.insert("token_type".to_string(), JsonValue::String("Bearer".into()));
-        object.insert(
-            "expires_in".to_string(),
-            JsonValue::Number(authority.access_ttl_secs() as f64),
-        );
-        if let Some(t) = &identity.tenant {
-            object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
-        }
-        object.insert(
-            "username".to_string(),
-            JsonValue::String(identity.username.clone()),
-        );
-        object.insert(
-            "role".to_string(),
-            JsonValue::String(identity.role.to_string()),
-        );
-
-        let response = json_response(200, JsonValue::Object(object));
-        with_set_cookie(response, &authority.refresh_cookie(&tokens.refresh_token))
+        browser_token_response(
+            &authority,
+            &tokens.access_token,
+            &tokens.refresh_token,
+            authority.access_ttl_secs() as f64,
+            &identity,
+        )
     }
 
     /// POST /auth/browser/logout
     ///
     /// Withdraws the login used for refresh and new RedWire connections, then clears the cookie.
     pub(crate) fn handle_browser_logout(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
-        let authority = match self.browser_authority() {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let authority = try_response!(self.browser_authority());
         // Clearing the cookie only asks the browser to forget the token; the
         // token itself stayed valid for the rest of its 30 days. Revoke it
         // server-side so a copy taken before logout is dead too.

@@ -17,6 +17,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use super::accumulator::GroupAccumulator;
 use super::ast::{AggregateOp, AggregateQueryAst, PlanError};
 use super::integer_counts::IntegerCounts;
+#[cfg(test)]
 use super::scan::{AggregateRow, AggregateRowStream, ScanIterator, ScanRow};
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
@@ -44,6 +45,7 @@ impl<'a> AggregateQueryPlanner<'a> {
 
     /// Fold an input immediately. Reject a new group before allocating its
     /// accumulator, so a cardinality ceiling stops the source scan itself.
+    #[cfg(test)]
     pub fn push(&mut self, row: ScanRow) -> Result<(), PlanError> {
         self.push_inputs(row.group_key, &row.agg_inputs)
     }
@@ -68,6 +70,7 @@ impl<'a> AggregateQueryPlanner<'a> {
         self.groups.len() + self.integer_counts.as_ref().map_or(0, IntegerCounts::len)
     }
 
+    #[cfg(test)]
     pub fn finish(self) -> AggregateRowStream {
         AggregateRowStream::from_rows(self.finish_with(|group_key, values| AggregateRow {
             group_key,
@@ -100,6 +103,7 @@ impl<'a> AggregateQueryPlanner<'a> {
     }
 
     /// Iterator adapter for callers whose source is already pull-based.
+    #[cfg(test)]
     pub fn plan<S: ScanIterator>(
         ast: &'a AggregateQueryAst,
         mut scan: S,
@@ -158,18 +162,4 @@ fn canonical_group_key(value: &Value) -> GroupKey {
         Some(k) => GroupKey::Canonical(k),
         None => GroupKey::Fallback(format!("{:?}", value)),
     }
-}
-
-/// Reachable from sibling files — the dispatcher needs to know
-/// whether an [`AggregateOp`] is supported before lowering.
-pub(crate) fn op_is_supported(op: AggregateOp) -> bool {
-    matches!(
-        op,
-        AggregateOp::CountStar
-            | AggregateOp::CountColumn
-            | AggregateOp::Sum
-            | AggregateOp::Avg
-            | AggregateOp::Min
-            | AggregateOp::Max
-    )
 }

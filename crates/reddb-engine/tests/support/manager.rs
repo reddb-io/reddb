@@ -60,14 +60,11 @@ fn context(state: &TransactionState, connection: u64, serializable: bool) -> Sna
 fn models_and_constraint_lock() {
     let manager = SegmentManager::new("mixed");
     let lock = manager.row_constraint_lock();
-    let outer = lock.lock();
-    let inner = lock.lock();
+    let (outer, inner) = (lock.lock(), lock.lock());
     let mut entities = crate::record_corpus::entities();
     for entity in &mut entities {
         entity.xmin = 0;
         entity.xmax = 0;
-    }
-    for entity in &entities {
         manager.insert(entity.clone()).expect("canonical entity");
     }
     manager.force_seal().expect("first segment");
@@ -87,8 +84,7 @@ fn models_and_constraint_lock() {
             entity.kind
         );
     }
-    drop(inner);
-    drop(outer);
+    drop((inner, outer));
 }
 
 fn snapshot_key_versions() {
@@ -212,7 +208,7 @@ fn bounded_scan_and_consolidation() {
         || true,
         |batch| {
             assert!(batch.len() <= SCAN_BATCH_SIZE);
-            seen.extend(batch.iter().map(|entity| entity.id.raw()));
+            seen.extend(batch.iter().map(|e| e.id.raw()));
             if retained_bytes == 0 {
                 let mut ticks = 0;
                 while manager.stats().consolidation.runs_completed == 0 {
@@ -247,52 +243,36 @@ fn bounded_scan_and_consolidation() {
 }
 
 fn ordered_graph_candidates() {
+    let edge = |id| {
+        UnifiedEntity::graph_edge(
+            EntityId::new(id),
+            "step",
+            "2000",
+            "3000",
+            1.0,
+            HashMap::new(),
+        )
+    };
     let managers: Vec<_> = [2, 7]
         .into_iter()
         .map(|ordinal| {
             let manager = Arc::new(SegmentManager::new("graph"));
             manager
-                .bulk_insert(
-                    (1..=600)
-                        .map(|id| {
-                            UnifiedEntity::graph_edge(
-                                EntityId::new(id),
-                                "step",
-                                "2000",
-                                "3000",
-                                1.0,
-                                HashMap::new(),
-                            )
-                        })
-                        .collect(),
-                )
+                .bulk_insert((1..=600).map(edge).collect())
                 .expect("edges");
             manager.force_seal().expect("sealed edges");
             manager
-                .insert(UnifiedEntity::graph_edge(
-                    EntityId::new(5),
-                    "step",
-                    "2000",
-                    "3000",
-                    1.0,
-                    HashMap::new(),
-                ))
+                .insert(edge(5))
                 .expect("duplicate physical candidate");
             (ordinal, manager)
         })
         .collect();
     let mut seen = vec![];
-    let visit = |admit, consume| {
-        SegmentManager::visit_ordered_graph_index_batches(
-            &managers,
-            GraphEntityKind::Edge,
-            &[EntityId::new(2000)],
-            || true,
-            admit,
-            consume,
-        )
-    };
-    assert!(visit(
+    assert!(SegmentManager::visit_ordered_graph_index_batches(
+        &managers,
+        GraphEntityKind::Edge,
+        &[EntityId::new(2000)],
+        || true,
         |_| Ok::<_, ()>(()),
         |batch: &[(EntityId, usize)]| {
             assert!(batch.len() <= SCAN_BATCH_SIZE);
@@ -330,9 +310,9 @@ fn restored_identity_keeps_cursor_boundary() {
             .map(|id| row(id, &format!("old-{id}"), 0, 0))
             .collect();
         if flat {
-            manager.bulk_insert(entities).expect("flat source");
+            manager.bulk_insert(entities).expect("flat");
         } else {
-            manager.insert_batch(entities).expect("hash source");
+            manager.insert_batch(entities).expect("hash");
         }
         manager
             .delete(EntityId::new(600))
@@ -343,7 +323,7 @@ fn restored_identity_keeps_cursor_boundary() {
             None,
             || true,
             |batch| {
-                seen.extend(batch.iter().map(|entity| entity.id.raw()));
+                seen.extend(batch.iter().map(|e| e.id.raw()));
                 if !changed {
                     changed = true;
                     let mut restored = row(600, "restored", 0, 0);
@@ -384,7 +364,7 @@ fn restored_identity_keeps_cursor_boundary() {
             None,
             || true,
             |batch| {
-                current.extend(batch.iter().map(|entity| entity.id.raw()));
+                current.extend(batch.iter().map(|e| e.id.raw()));
                 true
             }
         ));
@@ -395,7 +375,7 @@ fn restored_identity_keeps_cursor_boundary() {
             "one physical position per live entity"
         );
         assert_eq!(
-            manager.project_key_entity("restored", None, true, |entity| entity.id.raw()),
+            manager.project_key_entity("restored", None, true, |e| e.id.raw()),
             Some(600)
         );
         assert!(manager
@@ -426,7 +406,7 @@ fn restored_identity_keeps_cursor_boundary() {
         100
     );
     assert_eq!(
-        manager.project_key_entity("updated", None, true, |entity| entity.id.raw()),
+        manager.project_key_entity("updated", None, true, |e| e.id.raw()),
         Some(1)
     );
 }

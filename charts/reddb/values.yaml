@@ -411,8 +411,8 @@ cluster:
     httpTlsPort: 55555
 
   discovery:
-    # Optional static peer list. Empty means the chart generates StatefulSet DNS
-    # names: <release>-cluster-0.<headless>.<namespace>.svc.cluster.local:55055
+    # Optional entries use the server's <node-id>=<grpc-address> syntax.
+    # By default the chart generates named peers with gRPC, HTTP and wire addresses.
     staticPeers: []
 
   nodeSelector: {}

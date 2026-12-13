@@ -201,7 +201,7 @@ impl CdcEnrichmentConsumer {
                 self.cursor = event.lsn;
             }
             if let Some(policy) = rt.collection_embed_policy(&event.collection) {
-                if change_touches_embed_fields(event, &policy)
+                if change_touches_fields(event, &policy.fields)
                     && self.enqueue(
                         event.collection.clone(),
                         event.entity_id,
@@ -212,7 +212,7 @@ impl CdcEnrichmentConsumer {
                 }
             }
             if let Some(policy) = rt.collection_vision_policy(&event.collection) {
-                if change_touches_vision_field(event, &policy)
+                if change_touches_fields(event, std::slice::from_ref(&policy.image_field))
                     && self.enqueue(
                         event.collection.clone(),
                         event.entity_id,
@@ -222,13 +222,8 @@ impl CdcEnrichmentConsumer {
                     stats.ingested += 1;
                 }
             }
-            // Re-moderation rides the same lane, but only quarantine-pending
-            // rows are eligible: the synchronous gate already screened
-            // everything that committed clean, so a normal insert/update
-            // must NOT be re-screened here. We gate on the row actually
-            // carrying the pending marker (see `row_is_moderation_pending`).
             if let Some(policy) = rt.collection_moderate_policy(&event.collection) {
-                if change_touches_moderate_fields(event, &policy)
+                if change_touches_fields(event, &policy.fields)
                     && rt.row_is_moderation_pending(&event.collection, event.entity_id)
                     && self.enqueue(
                         event.collection.clone(),
@@ -321,75 +316,16 @@ impl CdcEnrichmentConsumer {
     }
 }
 
-/// Whether a change event should (re)enrich the row under `policy`.
+/// Whether a change event should (re)enrich/vision/moderate a row for `fields`.
 ///
-/// Inserts always enrich. Updates enrich when the damage vector intersects
-/// the declared embed fields, or when no damage vector is available (the
-/// emitter didn't compute one — enrich conservatively). Deletes/refreshes
-/// never enrich.
-fn change_touches_embed_fields(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &EmbedPolicy,
-) -> bool {
+/// Inserts always qualify; updates qualify when any declared field changed
+/// (or no damage vector is available, so we act conservatively). Consumer
+/// write-backs only touch derived/marker columns and never re-trigger loops.
+fn change_touches_fields(event: &crate::replication::cdc::ChangeEvent, fields: &[String]) -> bool {
     match event.operation {
         ChangeOperation::Insert => true,
         ChangeOperation::Update => match &event.changed_columns {
-            Some(columns) => columns
-                .iter()
-                .any(|column| policy.fields.iter().any(|field| field == column)),
-            None => true,
-        },
-        ChangeOperation::Delete
-        | ChangeOperation::Refresh
-        | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv
-        | ChangeOperation::CreateTenantTable => false,
-    }
-}
-
-/// Whether a change event should (re)run vision over the row under
-/// `policy`. Inserts always run. Updates run only when the declared
-/// image-reference field changed (or no damage vector is available, so we
-/// run conservatively). Crucially, an update that only touched the derived
-/// detections field — the consumer's own write-back — does NOT match,
-/// because that field is not the image-reference field, so vision never
-/// re-triggers itself into a loop. Deletes/refreshes never run.
-fn change_touches_vision_field(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &VisionPolicy,
-) -> bool {
-    match event.operation {
-        ChangeOperation::Insert => true,
-        ChangeOperation::Update => match &event.changed_columns {
-            Some(columns) => columns.iter().any(|column| column == &policy.image_field),
-            None => true,
-        },
-        ChangeOperation::Delete
-        | ChangeOperation::Refresh
-        | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv
-        | ChangeOperation::CreateTenantTable => false,
-    }
-}
-
-/// Whether a change event should (re)moderate the row under `policy`.
-///
-/// Inserts always qualify; updates qualify when a declared moderated field
-/// changed (or no damage vector is available, so we screen conservatively).
-/// Crucially the consumer's own write-backs — clearing the pending marker
-/// or stamping a reject — touch only [`MODERATION_STATUS_FIELD`], never a
-/// declared field, so re-moderation never re-triggers itself into a loop.
-/// Deletes/refreshes never qualify.
-fn change_touches_moderate_fields(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &ModeratePolicy,
-) -> bool {
-    match event.operation {
-        ChangeOperation::Insert => true,
-        ChangeOperation::Update => match &event.changed_columns {
-            Some(columns) => columns
-                .iter()
-                .any(|column| policy.fields.iter().any(|field| field == column)),
+            Some(columns) => columns.iter().any(|c| fields.iter().any(|f| f == c)),
             None => true,
         },
         ChangeOperation::Delete
@@ -554,67 +490,44 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let text = combine_moderate_text_named(&entity.data, &policy.fields);
-        if text.is_empty() {
-            // Nothing to screen — clear the quarantine so the row surfaces.
-            return self.clear_row_moderation_marker(collection, entity.id);
-        }
-
-        let outcome = crate::runtime::ai::moderation::moderate_local(&policy.model, text)?;
-        match outcome {
-            ModerationOutcome::Allow => self.clear_row_moderation_marker(collection, entity.id),
-            ModerationOutcome::Reject { .. } => {
-                if policy.hard_delete_on_reject {
-                    self.delete_entity(DeleteEntityInput {
+        let text = combine_embed_text(&entity.data, &policy.fields);
+        let outcome = match text {
+            Some(text) => crate::runtime::ai::moderation::moderate_local(&policy.model, text)?,
+            None => ModerationOutcome::Allow,
+        };
+        let status = match outcome {
+            ModerationOutcome::Allow => "",
+            ModerationOutcome::Reject { .. } if policy.hard_delete_on_reject => {
+                let result = self.delete_entity_checked(
+                    DeleteEntityInput {
                         collection: collection.to_string(),
                         id: entity.id,
-                    })?;
-                    Ok(())
-                } else {
-                    self.set_row_moderation_status(
-                        collection,
-                        entity.id,
-                        MODERATION_STATUS_REJECTED,
-                    )
+                    },
+                    Some(&entity),
+                )?;
+                if !result.deleted {
+                    return Err(RedDBError::NotFound(
+                        "pending moderation row changed".into(),
+                    ));
                 }
+                return Ok(());
             }
-            // Provider still down — surface as a retryable error so the
-            // row stays pending and is retried/dead-lettered.
-            ModerationOutcome::ProviderDown { reason } => Err(RedDBError::Query(format!(
-                "re-moderation provider unavailable for collection '{collection}': {reason}"
-            ))),
-        }
-    }
-
-    /// Clear the moderation marker so a previously-quarantined row becomes
-    /// visible to normal reads. Patches the field to an empty string and
-    /// relies on the visibility helper treating only a present text marker
-    /// as hidden — so an empty marker is, by design, still hidden. To make
-    /// the row visible we instead remove the field via a `fields` patch
-    /// that sets it to JSON null, which the storage merge drops.
-    fn clear_row_moderation_marker(&self, collection: &str, id: EntityId) -> RedDBResult<()> {
-        self.patch_entity(PatchEntityInput {
-            collection: collection.to_string(),
-            id,
-            payload: moderation_marker_clear_payload(),
-            operations: Vec::new(),
-        })?;
-        Ok(())
-    }
-
-    /// Stamp the row with a moderation status (`pending`/`rejected`).
-    fn set_row_moderation_status(
-        &self,
-        collection: &str,
-        id: EntityId,
-        status: &str,
-    ) -> RedDBResult<()> {
-        self.patch_entity(PatchEntityInput {
-            collection: collection.to_string(),
-            id,
-            payload: moderation_marker_set_payload(status),
-            operations: Vec::new(),
-        })?;
+            ModerationOutcome::Reject { .. } => MODERATION_STATUS_REJECTED,
+            ModerationOutcome::ProviderDown { reason } => {
+                return Err(RedDBError::Query(format!(
+                    "re-moderation provider unavailable for collection '{collection}': {reason}"
+                )));
+            }
+        };
+        self.patch_entity_checked(
+            PatchEntityInput {
+                collection: collection.to_string(),
+                id: entity.id,
+                payload: moderation_marker_set_payload(status),
+                operations: Vec::new(),
+            },
+            Some(&entity),
+        )?;
         Ok(())
     }
 
@@ -763,8 +676,7 @@ fn row_text_field(data: &EntityData, field: &str) -> Option<String> {
     let EntityData::Row(row) = data else {
         return None;
     };
-    let named = row.named.as_ref()?;
-    match named.get(field) {
+    match row.get_field(field) {
         Some(Value::Text(text)) => Some(text.to_string()),
         Some(Value::Url(url)) => Some(url.clone()),
         _ => None,
@@ -825,26 +737,6 @@ fn combine_moderate_text(fields: &[(String, Value)], declared: &[String]) -> Str
     parts.join(" ")
 }
 
-/// Concatenate the declared moderated fields' text from a committed row's
-/// `EntityData`. Empty when the entity is not a row or no declared field
-/// holds non-empty text.
-fn combine_moderate_text_named(data: &EntityData, declared: &[String]) -> String {
-    let EntityData::Row(row) = data else {
-        return String::new();
-    };
-    let Some(named) = row.named.as_ref() else {
-        return String::new();
-    };
-    let parts: Vec<String> = declared
-        .iter()
-        .filter_map(|field| match named.get(field) {
-            Some(Value::Text(t)) if !t.is_empty() => Some(t.to_string()),
-            _ => None,
-        })
-        .collect();
-    parts.join(" ")
-}
-
 /// Stamp the reserved moderation marker onto a pre-commit row's field list,
 /// replacing any prior value for the field.
 fn set_row_moderation_marker(row: &mut MutationRow, status: &str) {
@@ -869,14 +761,6 @@ fn moderation_marker_set_payload(status: &str) -> crate::serde_json::Value {
     Sj::Object(root)
 }
 
-/// `fields`-merge patch payload that clears the moderation marker (sets it
-/// to the empty string). The storage merge has no field-removal form, so
-/// the cleared row keeps an empty marker — which the visibility helper
-/// treats as visible, exactly like an absent marker.
-fn moderation_marker_clear_payload() -> crate::serde_json::Value {
-    moderation_marker_set_payload("")
-}
-
 /// Join the declared embed fields' text values, mirroring the manual
 /// `WITH AUTO EMBED` collector. Returns `None` when no non-empty text field
 /// is present (e.g. the entity is a vector/non-row, or all fields are empty).
@@ -884,11 +768,10 @@ fn combine_embed_text(data: &EntityData, fields: &[String]) -> Option<String> {
     let EntityData::Row(row) = data else {
         return None;
     };
-    let named = row.named.as_ref()?;
-    let texts: Vec<String> = fields
+    let texts: Vec<&str> = fields
         .iter()
-        .filter_map(|field| match named.get(field) {
-            Some(Value::Text(t)) if !t.is_empty() => Some(t.to_string()),
+        .filter_map(|field| match row.get_field(field) {
+            Some(Value::Text(t)) if !t.is_empty() => Some(t.as_ref()),
             _ => None,
         })
         .collect();

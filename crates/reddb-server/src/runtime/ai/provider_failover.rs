@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    // --- AttemptError classification ------------------------------------
+    const THREE: [&str; 3] = ["groq", "openai", "anthropic"];
 
     #[test]
     fn transport_is_retryable() {
@@ -226,27 +226,26 @@ mod tests {
         assert!(!AttemptError::NonRetryable("401 unauthorized".into()).is_retryable());
     }
 
-    // --- run() success paths --------------------------------------------
-
     #[test]
     fn first_provider_succeeds_no_prior_errors() {
-        let providers = ["groq", "openai", "anthropic"];
-        let result = run(&providers, |p| {
+        let ok = run(&THREE, |p| {
             Ok::<_, AttemptError>(format!("answer from {p}"))
-        });
-        let ok = result.expect("should succeed");
-        assert_eq!(ok.provider, "groq");
-        assert_eq!(ok.response, "answer from groq");
-        assert!(ok.prior_errors.is_empty());
+        })
+        .expect("ok");
+        assert_eq!(
+            (
+                ok.provider.as_str(),
+                ok.response.as_str(),
+                ok.prior_errors.is_empty()
+            ),
+            ("groq", "answer from groq", true)
+        );
     }
 
     #[test]
     fn second_provider_succeeds_after_5xx() {
-        // Acceptance: integration test with two stub providers where
-        // the first errors and the second succeeds.
-        let providers = ["groq", "openai"];
         let calls = RefCell::new(0u32);
-        let result = run(&providers, |p| {
+        let ok = run(&["groq", "openai"], |p| {
             *calls.borrow_mut() += 1;
             if p == "groq" {
                 Err(AttemptError::Status5xx {
@@ -256,81 +255,81 @@ mod tests {
             } else {
                 Ok(format!("answer from {p}"))
             }
-        });
-        let ok = result.expect("should succeed");
-        assert_eq!(ok.provider, "openai");
-        assert_eq!(ok.response, "answer from openai");
-        assert_eq!(*calls.borrow(), 2);
-        assert_eq!(ok.prior_errors.len(), 1);
-        assert_eq!(ok.prior_errors[0].0, "groq");
+        })
+        .expect("ok");
+        assert_eq!(
+            (
+                ok.provider.as_str(),
+                ok.response.as_str(),
+                *calls.borrow(),
+                ok.prior_errors.len(),
+                ok.prior_errors[0].0.as_str()
+            ),
+            ("openai", "answer from openai", 2, 1, "groq")
+        );
     }
 
     #[test]
     fn third_provider_succeeds_after_transport_and_timeout() {
-        let providers = ["groq", "openai", "anthropic"];
-        let result = run(&providers, |p| match p {
+        let ok = run(&THREE, |p| match p {
             "groq" => Err(AttemptError::Transport("connection reset".into())),
             "openai" => Err(AttemptError::Timeout(Duration::from_secs(30))),
             _ => Ok(format!("answer from {p}")),
-        });
-        let ok = result.expect("should succeed");
-        assert_eq!(ok.provider, "anthropic");
-        assert_eq!(ok.prior_errors.len(), 2);
-        assert!(matches!(ok.prior_errors[0].1, AttemptError::Transport(_)));
-        assert!(matches!(ok.prior_errors[1].1, AttemptError::Timeout(_)));
+        })
+        .expect("ok");
+        assert_eq!(
+            (ok.provider.as_str(), ok.prior_errors.len()),
+            ("anthropic", 2)
+        );
+        assert!(
+            matches!(ok.prior_errors[0].1, AttemptError::Transport(_))
+                && matches!(ok.prior_errors[1].1, AttemptError::Timeout(_))
+        );
     }
-
-    // --- run() failure paths --------------------------------------------
 
     #[test]
     fn all_retryable_failures_exhausts_with_full_attempt_list() {
-        let providers = ["groq", "openai", "anthropic"];
-        let result = run::<String, _>(&providers, |p| {
+        let ex = run::<String, _>(&THREE, |p| {
             Err(AttemptError::Status5xx {
                 code: 503,
                 body: format!("{p} unavailable"),
             })
-        });
-        let exhausted = result.expect_err("should exhaust");
-        assert_eq!(exhausted.attempts.len(), 3);
-        assert_eq!(exhausted.attempts[0].0, "groq");
-        assert_eq!(exhausted.attempts[1].0, "openai");
-        assert_eq!(exhausted.attempts[2].0, "anthropic");
+        })
+        .expect_err("exhaust");
+        assert_eq!(
+            ex.attempts.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(),
+            vec!["groq", "openai", "anthropic"]
+        );
     }
 
     #[test]
     fn non_retryable_short_circuits_without_trying_remaining() {
-        // 401 from the first provider must NOT be papered over by
-        // silently switching to the next vendor. The user sees the
-        // auth error directly.
-        let providers = ["groq", "openai", "anthropic"];
         let calls = RefCell::new(0u32);
-        let result = run::<String, _>(&providers, |p| {
+        let ex = run::<String, _>(&THREE, |p| {
             *calls.borrow_mut() += 1;
             if p == "groq" {
                 Err(AttemptError::NonRetryable("401 unauthorized".into()))
             } else {
-                panic!("must not call sibling providers after non-retryable")
+                panic!("must not call sibling")
             }
-        });
-        let exhausted = result.expect_err("should short-circuit");
-        assert_eq!(*calls.borrow(), 1);
-        assert_eq!(exhausted.attempts.len(), 1);
-        assert_eq!(exhausted.attempts[0].0, "groq");
-        assert!(matches!(
-            exhausted.attempts[0].1,
-            AttemptError::NonRetryable(_)
-        ));
+        })
+        .expect_err("short-circuit");
+        assert_eq!(
+            (
+                *calls.borrow(),
+                ex.attempts.len(),
+                ex.attempts[0].0.as_str()
+            ),
+            (1, 1, "groq")
+        );
+        assert!(matches!(ex.attempts[0].1, AttemptError::NonRetryable(_)));
     }
 
     #[test]
     fn non_retryable_after_retryable_preserves_full_trail() {
-        // 502 from groq, then 401 from openai — the audit log should
-        // see both, and anthropic must not be called.
-        let providers = ["groq", "openai", "anthropic"];
         let calls = RefCell::new(Vec::<String>::new());
-        let result = run::<String, _>(&providers, |p| {
-            calls.borrow_mut().push(p.to_string());
+        let ex = run::<String, _>(&THREE, |p| {
+            calls.borrow_mut().push(p.into());
             match p {
                 "groq" => Err(AttemptError::Status5xx {
                     code: 502,
@@ -339,27 +338,22 @@ mod tests {
                 "openai" => Err(AttemptError::NonRetryable("401".into())),
                 _ => panic!("anthropic must not be called"),
             }
-        });
-        let exhausted = result.expect_err("should fail");
-        assert_eq!(*calls.borrow(), vec!["groq", "openai"]);
-        assert_eq!(exhausted.attempts.len(), 2);
+        })
+        .expect_err("fail");
+        assert_eq!(calls.borrow().as_slice(), ["groq", "openai"]);
+        assert_eq!(ex.attempts.len(), 2);
     }
 
     #[test]
     fn empty_provider_list_returns_empty_exhausted() {
-        let providers: [&str; 0] = [];
-        let result = run::<String, _>(&providers, |_| panic!("must not be called"));
-        let exhausted = result.expect_err("empty list yields exhausted");
-        assert!(exhausted.attempts.is_empty());
+        assert!(run::<String, _>(&[], |_| panic!("must not be called"))
+            .expect_err("empty")
+            .attempts
+            .is_empty());
     }
-
-    // --- determinism preservation ---------------------------------------
 
     #[test]
     fn attempt_fn_is_invoked_with_identical_inputs() {
-        // The kernel does not modify any per-request state between
-        // attempts. We verify by capturing a request payload struct
-        // and asserting equality across calls.
         #[derive(Clone, PartialEq, Debug)]
         struct Req {
             seed: u64,
@@ -371,18 +365,14 @@ mod tests {
             temperature: 0.0,
             strict: true,
         };
-        let providers = ["groq", "openai"];
         let seen = RefCell::new(Vec::<Req>::new());
-        let _ = run::<(), _>(&providers, |_| {
+        let _ = run::<(), _>(&["groq", "openai"], |_| {
             seen.borrow_mut().push(req.clone());
             Err(AttemptError::Transport("retry".into()))
         });
         let seen = seen.borrow();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0], seen[1]);
+        assert_eq!((seen.len(), &seen[0]), (2, &seen[1]));
     }
-
-    // --- USING clause parsing -------------------------------------------
 
     #[test]
     fn parse_using_simple() {
@@ -418,8 +408,10 @@ mod tests {
 
     #[test]
     fn parse_using_empty_returns_none() {
-        assert_eq!(parse_using_clause(""), None);
-        assert_eq!(parse_using_clause(" , , "), None);
+        assert_eq!(
+            (parse_using_clause(""), parse_using_clause(" , , ")),
+            (None, None)
+        );
     }
 
     #[test]
@@ -427,11 +419,9 @@ mod tests {
         assert_eq!(parse_using_clause("groq"), Some(vec!["groq".into()]));
     }
 
-    // --- Display impls (audit-facing) -----------------------------------
-
     #[test]
     fn exhausted_display_lists_each_attempt() {
-        let exhausted = FailoverExhausted {
+        let ex = FailoverExhausted {
             attempts: vec![
                 ("groq".into(), AttemptError::Transport("dns".into())),
                 (
@@ -443,9 +433,7 @@ mod tests {
                 ),
             ],
         };
-        let s = format!("{exhausted}");
-        assert!(s.contains("groq"));
-        assert!(s.contains("openai"));
-        assert!(s.contains("502"));
+        let s = format!("{ex}");
+        assert!(s.contains("groq") && s.contains("openai") && s.contains("502"));
     }
 }

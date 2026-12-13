@@ -138,10 +138,7 @@ impl Value {
             Value::BigInt(value) => exact_i64_to_json(*value),
             Value::KeyRef(pair) => JsonValue::Object(
                 [
-                    (
-                        "collection".to_string(),
-                        JsonValue::String(pair.0.clone()),
-                    ),
+                    ("collection".to_string(), JsonValue::String(pair.0.clone())),
                     ("key".to_string(), JsonValue::String(pair.1.clone())),
                 ]
                 .into_iter()

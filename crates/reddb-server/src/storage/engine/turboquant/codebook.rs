@@ -50,24 +50,12 @@ impl Codebook {
         codebook
     }
 
-    pub fn dim(&self) -> usize {
-        self.dim
-    }
-
-    pub fn bit_width(&self) -> u8 {
-        self.bit_width
-    }
-
-    pub fn boundaries(&self) -> &[f64] {
-        &self.boundaries
-    }
-
-    pub fn centroids(&self) -> &[f64] {
-        &self.centroids
-    }
-
-    pub fn iterations(&self) -> usize {
-        self.iterations
+    accessors! {
+        dim: usize,
+        bit_width: u8,
+        boundaries: &[f64],
+        centroids: &[f64],
+        iterations: usize,
     }
 
     pub fn quantize(&self, value: f32) -> u8 {

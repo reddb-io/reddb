@@ -5,7 +5,8 @@ use reddb_rql::expr_typing::type_expr;
 use reddb_types::DataType;
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("query error: {message}")]
 pub struct ContractExpressionError {
     pub message: String,
 }
@@ -16,12 +17,7 @@ impl ContractExpressionError {
         }
     }
 }
-impl std::fmt::Display for ContractExpressionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "query error: {}", self.message)
-    }
-}
-impl std::error::Error for ContractExpressionError {}
+
 type SchemaResult<T> = Result<T, ContractExpressionError>;
 
 pub struct ResolvedColumnRule {
@@ -50,7 +46,7 @@ pub fn resolved_contract_columns(
                         .cloned()
                         .unwrap_or_else(|| "CRON".into())
                 } else {
-                    data_type_name(column.data_type).to_string()
+                    column.data_type.catalog_name().to_string()
                 },
                 not_null: !column.nullable,
                 default: column
@@ -87,69 +83,6 @@ pub fn resolved_contract_columns(
 
 fn parse_declared_data_type(value: &str) -> SchemaResult<DataType> {
     resolve_declared_data_type(value).map_err(|err| ContractExpressionError::new(err.to_string()))
-}
-
-fn data_type_name(data_type: DataType) -> &'static str {
-    match data_type {
-        DataType::Integer => "integer",
-        DataType::UnsignedInteger => "unsigned_integer",
-        DataType::Float => "float",
-        DataType::Text => "text",
-        DataType::Blob => "blob",
-        DataType::Boolean => "boolean",
-        DataType::Timestamp => "timestamp",
-        DataType::Duration => "duration",
-        DataType::IpAddr => "ipaddr",
-        DataType::MacAddr => "macaddr",
-        DataType::Vector => "vector",
-        DataType::Nullable => "nullable",
-        DataType::Unknown => "unknown",
-        DataType::Json => "json",
-        DataType::Uuid => "uuid",
-        DataType::NodeRef => "noderef",
-        DataType::EdgeRef => "edgeref",
-        DataType::VectorRef => "vectorref",
-        DataType::RowRef => "rowref",
-        DataType::Color => "color",
-        DataType::Email => "email",
-        DataType::Url => "url",
-        DataType::Phone => "phone",
-        DataType::Semver => "semver",
-        DataType::Cidr => "cidr",
-        DataType::Date => "date",
-        DataType::Time => "time",
-        DataType::Decimal => "decimal",
-        DataType::DecimalText => "decimal_text",
-        DataType::Enum => "enum",
-        DataType::Array => "array",
-        DataType::TimestampMs => "timestamp_ms",
-        DataType::Ipv4 => "ipv4",
-        DataType::Ipv6 => "ipv6",
-        DataType::Subnet => "subnet",
-        DataType::Port => "port",
-        DataType::Latitude => "latitude",
-        DataType::Longitude => "longitude",
-        DataType::GeoPoint => "geopoint",
-        DataType::Country2 => "country2",
-        DataType::Country3 => "country3",
-        DataType::Lang2 => "lang2",
-        DataType::Lang5 => "lang5",
-        DataType::Currency => "currency",
-        DataType::AssetCode => "asset_code",
-        DataType::Money => "money",
-        DataType::Temperature => "temperature",
-        DataType::Cron => "cron",
-        DataType::ColorAlpha => "color_alpha",
-        DataType::BigInt => "bigint",
-        DataType::KeyRef => "keyref",
-        DataType::DocRef => "docref",
-        DataType::TableRef => "tableref",
-        DataType::PageRef => "pageref",
-        DataType::Secret => "secret",
-        DataType::Password => "password",
-        DataType::TextZstd => "text",
-        DataType::BlobZstd => "blob",
-    }
 }
 
 pub fn validate_contract_expressions(contract: &CollectionContract) -> SchemaResult<()> {

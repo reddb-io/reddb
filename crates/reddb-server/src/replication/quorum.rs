@@ -113,10 +113,14 @@ impl Default for QuorumConfig {
 /// on the primary WAL — these errors signal that replica acknowledgement
 /// did not reach quorum and the caller must decide whether to surface
 /// the failure or continue anyway.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum QuorumError {
     /// Timed out waiting for enough acks. Includes the set of regions
     /// that had replied (for observability / fallback routing).
+    #[error(
+        "quorum timeout after {elapsed_ms}ms waiting for lsn {target_lsn} \
+                 (acked by regions: {acked_regions:?})"
+    )]
     Timeout {
         target_lsn: u64,
         elapsed_ms: u128,
@@ -125,45 +129,14 @@ pub enum QuorumError {
     /// Not enough replicas are currently connected to ever satisfy the
     /// configured quorum. Returned immediately (no wait) so the caller
     /// can fail fast instead of hanging on a timeout.
+    #[error("quorum requires {required} replicas but only {connected} connected")]
     InsufficientReplicas { required: usize, connected: usize },
     /// Required-regions mode is configured but one or more regions have
     /// zero connected replicas. Reported up front so the health-check
     /// layer can alert on "regional partition" before writes stall.
+    #[error("required regions with no connected replicas: {missing:?}")]
     MissingRegions { missing: Vec<String> },
 }
-
-impl std::fmt::Display for QuorumError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            QuorumError::Timeout {
-                target_lsn,
-                elapsed_ms,
-                acked_regions,
-            } => write!(
-                f,
-                "quorum timeout after {elapsed_ms}ms waiting for lsn {target_lsn} \
-                 (acked by regions: {:?})",
-                acked_regions
-            ),
-            QuorumError::InsufficientReplicas {
-                required,
-                connected,
-            } => write!(
-                f,
-                "quorum requires {required} replicas but only {connected} connected"
-            ),
-            QuorumError::MissingRegions { missing } => {
-                write!(
-                    f,
-                    "required regions with no connected replicas: {:?}",
-                    missing
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for QuorumError {}
 
 /// Tracks per-replica region bindings and pairs them with the primary's
 /// ack map. `PrimaryReplication` owns the WAL buffer + `ReplicaState`
@@ -290,12 +263,15 @@ impl QuorumCoordinator {
         }
     }
 
-    fn acked_regions(&self, target_lsn: u64) -> HashSet<String> {
-        let replicas = self
-            .primary
+    fn read_replicas(&self) -> std::sync::RwLockReadGuard<'_, Vec<super::primary::ReplicaState>> {
+        self.primary
             .replicas
             .read()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn acked_regions(&self, target_lsn: u64) -> HashSet<String> {
+        let replicas = self.read_replicas();
         let regions = self.regions.read();
         replicas
             .iter()
@@ -320,11 +296,7 @@ impl QuorumCoordinator {
         if required.is_empty() {
             return 0;
         }
-        let replicas = self
-            .primary
-            .replicas
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let replicas = self.read_replicas();
         let regions = self.regions.read();
         let mut watermark = u64::MAX;
         for required_region in required {
@@ -346,12 +318,10 @@ impl QuorumCoordinator {
     /// be pruned from the primary's spool without losing any replica's
     /// ability to catch up.
     pub fn safe_replay_lsn(&self) -> Option<u64> {
-        let replicas = self
-            .primary
-            .replicas
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        replicas.iter().map(|r| r.last_durable_lsn).min()
+        self.read_replicas()
+            .iter()
+            .map(|r| r.last_durable_lsn)
+            .min()
     }
 
     /// Config accessor.
@@ -364,141 +334,95 @@ impl QuorumCoordinator {
 mod tests {
     use super::*;
 
-    fn primary() -> Arc<PrimaryReplication> {
-        Arc::new(PrimaryReplication::new(None))
+    fn two_region_quorum(timeout: Duration) -> (Arc<PrimaryReplication>, QuorumCoordinator) {
+        let p = Arc::new(PrimaryReplication::new(None));
+        p.register_replica("us_a".into());
+        p.register_replica("eu_a".into());
+        let q = QuorumCoordinator::new(
+            Arc::clone(&p),
+            QuorumConfig::regions(["us", "eu"]).with_timeout(timeout),
+        );
+        q.bind_replica_region("us_a", "us");
+        q.bind_replica_region("eu_a", "eu");
+        (p, q)
     }
 
     #[test]
-    fn async_mode_returns_immediately() {
-        let p = primary();
-        let q = QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit());
-        assert!(q.wait_for_quorum(42).is_ok());
-    }
+    fn async_sync_and_safe_replay_quorum_behaviors() {
+        let p = Arc::new(PrimaryReplication::new(None));
+        assert!(
+            QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit())
+                .wait_for_quorum(42)
+                .is_ok()
+        );
 
-    #[test]
-    fn sync_mode_fails_when_too_few_replicas() {
-        let p = primary();
-        let q = QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::sync(2));
-        // No replicas connected → InsufficientReplicas immediately.
-        match q.wait_for_quorum(1) {
+        let sync = QuorumCoordinator::new(
+            Arc::clone(&p),
+            QuorumConfig::sync(2).with_timeout(Duration::from_millis(500)),
+        );
+        assert!(matches!(
+            sync.wait_for_quorum(1),
             Err(QuorumError::InsufficientReplicas {
-                required,
-                connected,
-            }) => {
-                assert_eq!(required, 2);
-                assert_eq!(connected, 0);
+                required: 2,
+                connected: 0
+            })
+        ));
+
+        p.register_replica("r1".into());
+        p.register_replica("r2".into());
+        p.ack_replica("r1", 100);
+        p.ack_replica("r2", 50);
+        assert!(sync.wait_for_quorum(10).is_ok());
+        assert_eq!(
+            QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit()).safe_replay_lsn(),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn region_mode_tracks_acks_durable_watermark_and_missing_regions() {
+        let (p, q) = two_region_quorum(Duration::from_millis(500));
+        p.ack_replica("us_a", 50);
+        assert!(!q.has_quorum(50));
+        p.ack_replica("eu_a", 50);
+        assert!(q.has_quorum(50));
+
+        // Durable LSN gates region watermark.
+        let (p, q) = two_region_quorum(Duration::from_millis(50));
+        p.ack_replica_lsn("us_a", 50, 50);
+        p.ack_replica_lsn("eu_a", 50, 40);
+        assert!(!q.has_quorum(50) && q.commit_watermark() == 40);
+        p.ack_replica_lsn("eu_a", 50, 50);
+        assert!(q.has_quorum(50) && q.commit_watermark() == 50);
+
+        // Missing region fails upfront.
+        let p = Arc::new(PrimaryReplication::new(None));
+        p.register_replica("us_a".into());
+        let q = QuorumCoordinator::new(
+            p,
+            QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_millis(500)),
+        );
+        q.bind_replica_region("us_a", "us");
+        match q.wait_for_quorum(1) {
+            Err(QuorumError::MissingRegions { missing }) => {
+                assert_eq!(missing, vec!["eu".to_string()])
             }
-            other => panic!("expected InsufficientReplicas, got {:?}", other),
+            other => panic!("expected MissingRegions, got {other:?}"),
         }
     }
 
     #[test]
-    fn sync_mode_returns_when_enough_acks() {
-        let p = primary();
-        p.register_replica("r1".to_string());
-        p.register_replica("r2".to_string());
-        p.ack_replica("r1", 10);
-        p.ack_replica("r2", 10);
-        let q = QuorumCoordinator::new(
-            Arc::clone(&p),
-            QuorumConfig::sync(2).with_timeout(Duration::from_millis(500)),
-        );
-        assert!(q.wait_for_quorum(10).is_ok());
-    }
-
-    #[test]
-    fn region_mode_needs_all_regions_acked() {
-        let p = primary();
-        p.register_replica("us_a".to_string());
-        p.register_replica("eu_a".to_string());
-        let q = QuorumCoordinator::new(
-            Arc::clone(&p),
-            QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_millis(500)),
-        );
-        q.bind_replica_region("us_a", "us");
-        q.bind_replica_region("eu_a", "eu");
-
-        // Only us has acked → not enough.
-        p.ack_replica("us_a", 50);
-        assert!(!q.has_quorum(50));
-
-        // Both acked → quorum satisfied.
-        p.ack_replica("eu_a", 50);
-        assert!(q.has_quorum(50));
-    }
-
-    #[test]
-    fn region_mode_requires_durable_lsn_for_watermark() {
-        let p = primary();
-        p.register_replica("us_a".to_string());
-        p.register_replica("eu_a".to_string());
-        let q = QuorumCoordinator::new(
-            Arc::clone(&p),
-            QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_millis(50)),
-        );
-        q.bind_replica_region("us_a", "us");
-        q.bind_replica_region("eu_a", "eu");
-
-        p.ack_replica_lsn("us_a", 50, 50);
-        p.ack_replica_lsn("eu_a", 50, 40);
-        assert!(!q.has_quorum(50));
-        assert_eq!(q.commit_watermark(), 40);
-
-        p.ack_replica_lsn("eu_a", 50, 50);
-        assert!(q.has_quorum(50));
-        assert_eq!(q.commit_watermark(), 50);
-    }
-
-    #[test]
     fn region_mode_wait_wakes_on_durable_ack() {
-        let p = primary();
-        p.register_replica("us_a".to_string());
-        p.register_replica("eu_a".to_string());
-        let q = Arc::new(QuorumCoordinator::new(
-            Arc::clone(&p),
-            QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_secs(1)),
-        ));
-        q.bind_replica_region("us_a", "us");
-        q.bind_replica_region("eu_a", "eu");
-
+        let (p, q) = two_region_quorum(Duration::from_secs(1));
+        let q = Arc::new(q);
         let waiter = Arc::clone(&q);
         let handle = std::thread::spawn(move || waiter.wait_for_quorum(75));
         std::thread::sleep(Duration::from_millis(20));
         p.ack_replica_lsn("us_a", 75, 75);
         p.ack_replica_lsn("eu_a", 75, 75);
-
         handle
             .join()
             .expect("waiter thread")
-            .expect("quorum should release after durable acks");
-    }
-
-    #[test]
-    fn region_mode_rejects_missing_regions_upfront() {
-        let p = primary();
-        p.register_replica("us_a".to_string());
-        let q = QuorumCoordinator::new(
-            Arc::clone(&p),
-            QuorumConfig::regions(["us", "eu"]).with_timeout(Duration::from_millis(500)),
-        );
-        q.bind_replica_region("us_a", "us");
-        // No replica in "eu" → MissingRegions at validate time.
-        match q.wait_for_quorum(1) {
-            Err(QuorumError::MissingRegions { missing }) => {
-                assert_eq!(missing, vec!["eu".to_string()]);
-            }
-            other => panic!("expected MissingRegions, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn safe_replay_lsn_is_min_across_replicas() {
-        let p = primary();
-        p.register_replica("r1".to_string());
-        p.register_replica("r2".to_string());
-        p.ack_replica("r1", 100);
-        p.ack_replica("r2", 50);
-        let q = QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit());
-        assert_eq!(q.safe_replay_lsn(), Some(50));
+            .expect("quorum should release");
     }
 }

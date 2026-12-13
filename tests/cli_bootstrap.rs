@@ -3,7 +3,6 @@
 //! so they exercise the full main() path including the boot-time
 //! secret expansion.
 
-#[allow(dead_code)]
 mod support;
 
 use std::io::Write;

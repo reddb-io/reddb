@@ -1,18 +1,7 @@
-use reddb::application::ExecuteQueryInput;
+use crate::support::{exec, in_memory_runtime as rt};
 use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("{sql}: {err}"))
-}
 
 fn read_event_payloads(rt: &RedDBRuntime, queue: &str, count: u64) -> Vec<serde_json::Value> {
     let result = exec(rt, &format!("QUEUE PEEK {queue} {count}"));

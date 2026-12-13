@@ -26,11 +26,9 @@ fn node(operator: &str, children: Vec<CanonicalLogicalNode>) -> CanonicalLogical
     }
 }
 fn chain(operators: &[&str]) -> CanonicalLogicalNode {
-    let mut plan = node(operators[0], vec![]);
-    for operator in &operators[1..] {
-        plan = node(operator, vec![plan]);
-    }
-    plan
+    operators[1..]
+        .iter()
+        .fold(node(operators[0], vec![]), |plan, op| node(op, vec![plan]))
 }
 fn query() -> TableQuery {
     super::record_filters::table_query("SELECT * FROM orders")
@@ -48,7 +46,7 @@ fn records() -> Vec<UnifiedRecord> {
 fn ids(records: &[UnifiedRecord]) -> Vec<i64> {
     records
         .iter()
-        .map(|record| match record.get("rid") {
+        .map(|r| match r.get("rid") {
             Some(Value::Integer(id)) => *id,
             other => panic!("invalid fixture identity {other:?}"),
         })
@@ -162,10 +160,11 @@ fn callback_order_and_aliases() {
         expected.extend([
             format!("scan:{scan}"),
             if filter == "document_path_filter" {
-                "document_filter".into()
+                "document_filter"
             } else {
-                "filter".into()
-            },
+                "filter"
+            }
+            .into(),
             format!("sort:{sort}"),
             format!("project:{projection}"),
         ]);
@@ -213,25 +212,14 @@ fn fast_lookup_and_errors() {
             .expect_err("unsupported"),
         "unsupported canonical table operator unsupported"
     );
-    for (failure, expected) in [
-        ("lookup", vec!["lookup"]),
-        ("scan:table_scan", vec!["lookup", "scan:table_scan"]),
-        ("filter", vec!["lookup", "scan:table_scan", "filter"]),
-        (
-            "sort:sort",
-            vec!["lookup", "scan:table_scan", "filter", "sort:sort"],
-        ),
-        (
-            "project:projection",
-            vec![
-                "lookup",
-                "scan:table_scan",
-                "filter",
-                "sort:sort",
-                "project:projection",
-            ],
-        ),
-    ] {
+    let stages = [
+        "lookup",
+        "scan:table_scan",
+        "filter",
+        "sort:sort",
+        "project:projection",
+    ];
+    for (idx, failure) in stages.iter().enumerate() {
         let host = Host {
             failure: Some(failure),
             ..Default::default()
@@ -245,7 +233,7 @@ fn fast_lookup_and_errors() {
             .expect_err("host error"),
             format!("host {failure} failed")
         );
-        assert_eq!(*host.events.borrow(), expected);
+        assert_eq!(*host.events.borrow(), stages[..=idx]);
     }
 }
 

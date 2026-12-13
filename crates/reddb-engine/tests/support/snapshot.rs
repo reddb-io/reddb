@@ -1,13 +1,17 @@
 //! Native dump recovery cases also executed by the browser WASM harness.
 use reddb_engine::storage::{
-    entity::{EntityId, UnifiedEntity},
+    entity::{EntityData, EntityId, EntityKind, UnifiedEntity},
     manager::ManagerConfig,
     metadata::Metadata,
+    metadata_codec::serialize_entity_record,
     resident_store::ResidentStore,
     snapshot::{visit_snapshot, SnapshotVisitor},
+    store_wal::StoreWalAction,
 };
 use reddb_file::native_value::NativeReader;
-use std::collections::BTreeMap;
+use reddb_types::Value;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const CASES: &[(&str, fn())] = &[
     ("snapshot_native_store_fixture", native_store_fixture),
@@ -31,15 +35,16 @@ pub const CASES: &[(&str, fn())] = &[
     ),
 ];
 
-fn system_aliases_with_empty_peer() {
-    use reddb_types::Value;
-    use std::collections::HashSet;
+fn recover_resident(bytes: &[u8]) -> Result<(ResidentStore, u32), String> {
+    ResidentStore::from_snapshot(bytes, &ManagerConfig::default(), true, 1000)
+}
 
+fn system_aliases_with_empty_peer() {
     fn fixture(entries: &[(&str, bool)]) -> Vec<u8> {
         let mut bytes = reddb_file::encode_native_store_header(12);
         reddb_file::encode_native_dump_count(
             &mut bytes,
-            u32::try_from(entries.len()).expect("fixture count fits u32"),
+            u32::try_from(entries.len()).expect("count fits u32"),
         );
         for (index, (name, populated)) in entries.iter().enumerate() {
             reddb_file::encode_native_dump_collection_header(
@@ -54,9 +59,7 @@ fn system_aliases_with_empty_peer() {
                     200 + index as u64,
                     vec![Value::text(format!("value-{name}"))],
                 );
-                let record = reddb_engine::storage::metadata_codec::serialize_entity_record(
-                    &entity, None, 12,
-                );
+                let record = serialize_entity_record(&entity, None, 12);
                 reddb_file::encode_native_dump_entity_record(&mut bytes, &record);
             }
         }
@@ -73,15 +76,11 @@ fn system_aliases_with_empty_peer() {
         [("red_queue_meta", false), ("red.queue.meta", false)],
     ] {
         let (store, _) =
-            ResidentStore::from_snapshot(&fixture(&entries), &ManagerConfig::default(), true, 1000)
-                .expect("an empty alias must not block migration");
+            recover_resident(&fixture(&entries)).expect("an empty alias must not block migration");
         let manager = store
             .get_collection("red.queue.meta")
             .expect("canonical collection");
-        assert_eq!(
-            manager.count(),
-            entries.iter().filter(|(_, populated)| *populated).count()
-        );
+        assert_eq!(manager.count(), entries.iter().filter(|(_, p)| *p).count());
         for (index, (name, populated)) in entries.iter().enumerate() {
             if *populated {
                 let entity = manager
@@ -99,9 +98,7 @@ fn system_aliases_with_empty_peer() {
         visit_snapshot(&image, &mut decoded).expect("decode canonical snapshot");
         assert!(!decoded.collections.contains_key("red_queue_meta"));
         assert_eq!(decoded.collections["red.queue.meta"].len(), manager.count());
-        let (reopened, _) =
-            ResidentStore::from_snapshot(&image, &ManagerConfig::default(), true, 1000)
-                .expect("reopen canonical snapshot");
+        let (reopened, _) = recover_resident(&image).expect("reopen canonical snapshot");
         assert_eq!(
             reopened
                 .get_collection("red.queue.meta")
@@ -115,13 +112,8 @@ fn system_aliases_with_empty_peer() {
             [(legacy, true), (canonical, false)],
             [(canonical, false), (legacy, true)],
         ] {
-            let (store, _) = ResidentStore::from_snapshot(
-                &fixture(&entries),
-                &ManagerConfig::default(),
-                true,
-                1000,
-            )
-            .expect("a historical system alias must survive alongside an empty canonical name");
+            let (store, _) = recover_resident(&fixture(&entries))
+                .expect("a historical system alias must survive alongside an empty canonical name");
             assert_eq!(
                 store
                     .get_collection(canonical)
@@ -135,15 +127,9 @@ fn system_aliases_with_empty_peer() {
         [("red.queue.meta", true), ("red_queue_meta", true)],
         [("red_queue_meta", true), ("red.queue.meta", true)],
     ] {
-        let error = match ResidentStore::from_snapshot(
-            &fixture(&entries),
-            &ManagerConfig::default(),
-            true,
-            1000,
-        ) {
-            Ok(_) => panic!("two populated aliases must remain ambiguous"),
-            Err(error) => error,
-        };
+        let error = recover_resident(&fixture(&entries))
+            .err()
+            .expect("two populated aliases must remain ambiguous");
         assert!(
             error.contains("red_queue_meta") && error.contains("red.queue.meta"),
             "{error}"
@@ -170,10 +156,8 @@ pub fn verify_native_snapshot(bytes: &[u8]) -> u32 {
     assert!(restored
         .cross_refs
         .iter()
-        .any(|cross_ref| cross_ref.source_id == 1024 && cross_ref.target_id == 1026));
-    let (resident, version) =
-        ResidentStore::from_snapshot(bytes, &ManagerConfig::default(), true, 1000)
-            .expect("canonical resident recovery");
+        .any(|r| r.source_id == 1024 && r.target_id == 1026));
+    let (resident, version) = recover_resident(bytes).expect("canonical resident recovery");
     assert_eq!(version, expected_version);
     assert!(resident
         .get_refs_from(EntityId::new(1024))
@@ -189,16 +173,17 @@ pub fn verify_native_snapshot(bytes: &[u8]) -> u32 {
     );
     assert_eq!(resident.aux_metadata(), b"opaque catalog");
     for expected in super::codec_corpus::entities() {
-        let collection = &restored.collections[&format!("codec_{}", expected.id.raw())];
+        let cname = format!("codec_{}", expected.id.raw());
+        let collection = &restored.collections[&cname];
         assert_eq!(collection.len(), 1);
         let (entity, metadata) = &collection[0];
         assert_eq!(entity.id, expected.id);
         assert_eq!(entity.kind, expected.kind);
         let manager = resident
-            .get_collection(&format!("codec_{}", expected.id.raw()))
+            .get_collection(&cname)
             .expect("recovered resident collection");
         let (owner, cached) = resident.get_any(entity.id).expect("recovered store lookup");
-        assert_eq!(owner, format!("codec_{}", expected.id.raw()));
+        assert_eq!(owner, cname);
         assert_eq!(cached.kind, entity.kind);
         let managed = manager
             .get(entity.id)
@@ -209,25 +194,14 @@ pub fn verify_native_snapshot(bytes: &[u8]) -> u32 {
             "physical history survives recovery"
         );
         assert_eq!(
-            reddb_engine::storage::metadata_codec::serialize_entity_record(
-                &managed,
-                manager.get_metadata(entity.id).as_ref(),
-                12,
-            ),
-            reddb_engine::storage::metadata_codec::serialize_entity_record(
-                entity,
-                metadata.as_ref(),
-                12
-            ),
+            serialize_entity_record(&managed, manager.get_metadata(entity.id).as_ref(), 12),
+            serialize_entity_record(entity, metadata.as_ref(), 12),
             "recovery retains MVCC, sequence, payload and metadata bytes",
         );
-        assert!(
-            restored
-                .cross_refs
-                .iter()
-                .any(|cross_ref| cross_ref.source_id == expected.id.raw()
-                    && cross_ref.target_id == 77)
-        );
+        assert!(restored
+            .cross_refs
+            .iter()
+            .any(|r| r.source_id == expected.id.raw() && r.target_id == 77));
         assert_eq!(
             metadata.as_ref().expect("typed metadata").fields,
             super::metadata_corpus::metadata().fields
@@ -315,18 +289,14 @@ fn dump(version: u32, tails: bool) -> Vec<u8> {
 
 fn native_versions() {
     for version in 1..=reddb_file::STORE_VERSION_CURRENT {
+        let image = dump(version, true);
         let mut restored = Restored::default();
         assert_eq!(
-            visit_snapshot(&dump(version, true), &mut restored).expect("native snapshot"),
+            visit_snapshot(&image, &mut restored).expect("native snapshot"),
             version
         );
-        let (resident, recovered_version) = ResidentStore::from_snapshot(
-            &dump(version, true),
-            &ManagerConfig::default(),
-            true,
-            1000,
-        )
-        .expect("canonical resident version recovery");
+        let (resident, recovered_version) =
+            recover_resident(&image).expect("canonical resident version recovery");
         assert_eq!(recovered_version, version);
         assert_eq!(resident.list_collections().len(), 2);
         assert_eq!(resident.get_collection("empty").expect("empty").count(), 0);
@@ -341,9 +311,10 @@ fn native_versions() {
             assert_eq!(entity.id.raw(), 1024 + index as u64);
             assert_eq!(entity.sequence_id, 99);
             let managed = manager.get(entity.id).expect("canonical resident entity");
-            assert_eq!(managed.sequence_id, entity.sequence_id);
-            assert_eq!(managed.xmin, entity.xmin);
-            assert_eq!(managed.xmax, entity.xmax);
+            assert_eq!(
+                (managed.sequence_id, managed.xmin, managed.xmax),
+                (entity.sequence_id, entity.xmin, entity.xmax)
+            );
             assert_eq!(
                 manager
                     .get_metadata(entity.id)
@@ -362,8 +333,13 @@ fn native_versions() {
             );
         }
         assert_eq!(restored.cross_refs.len(), 1);
-        assert_eq!(restored.cross_refs[0].source_id, 1024);
-        assert_eq!(restored.cross_refs[0].target_id, 1026);
+        assert_eq!(
+            (
+                restored.cross_refs[0].source_id,
+                restored.cross_refs[0].target_id
+            ),
+            (1024, 1026)
+        );
         assert_eq!(
             restored.auxiliary,
             if version >= 10 {
@@ -455,19 +431,13 @@ fn resident_recovery_options() {
     let bytes = dump(12, true);
     for end in [0, 8, bytes.len() - 1] {
         assert!(
-            ResidentStore::from_snapshot(&bytes[..end], &config, true, 1000).is_err(),
+            recover_resident(&bytes[..end]).is_err(),
             "failed recovery returns no resident target"
         );
     }
 }
 
 fn native_committed_projection() {
-    use reddb_engine::storage::{
-        entity::{EntityData, EntityKind},
-        store_wal::StoreWalAction,
-    };
-    use std::cell::Cell;
-    use std::collections::{HashMap, HashSet};
     let config = ManagerConfig::default();
     let store = ResidentStore::new();
     let mut old = UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![]);
@@ -537,12 +507,7 @@ fn native_committed_projection() {
         EntityKind::GraphNode(_)
     ));
     assert!(restored.collections["vectors"].is_empty());
-    let (resident, _) = ResidentStore::from_snapshot(
-        include_bytes!("../fixtures/native-store-v12.rdst"),
-        &config,
-        true,
-        1000,
-    )
-    .expect("frozen native source");
+    let (resident, _) = recover_resident(include_bytes!("../fixtures/native-store-v12.rdst"))
+        .expect("frozen native source");
     verify_native_snapshot(&resident.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {}));
 }

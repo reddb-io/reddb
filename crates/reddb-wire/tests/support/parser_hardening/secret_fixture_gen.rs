@@ -4,8 +4,6 @@
 //! `reddb-wire`'s test tree does not depend on the server crate's
 //! support modules.
 
-#![allow(dead_code)]
-
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Deterministic alphanumeric body of length `len`.

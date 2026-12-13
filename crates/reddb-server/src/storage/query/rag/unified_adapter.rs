@@ -538,10 +538,12 @@ pub struct GraphQueryPattern {
 
 /// Node pattern
 #[derive(Debug, Clone)]
-pub struct NodePattern {
+pub struct RetrievalNodePattern {
     pub label: Option<String>,
     pub node_type: Option<String>,
 }
+
+pub use RetrievalNodePattern as NodePattern;
 
 /// Edge pattern
 #[derive(Debug, Clone)]
@@ -551,11 +553,13 @@ pub struct EdgePatternSpec {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum EdgeDirection {
+pub enum RetrievalEdgeDirection {
     Outgoing,
     Incoming,
     Any,
 }
+
+pub use RetrievalEdgeDirection as EdgeDirection;
 
 /// Metadata query filter
 #[derive(Debug, Clone, Default)]

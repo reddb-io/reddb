@@ -3,8 +3,7 @@
 //! collection contains the expected rows. Keeps the example
 //! from going stale — referenced by `docs/legacy/migrating-from-snowplow.md`.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

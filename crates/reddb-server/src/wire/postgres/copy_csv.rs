@@ -1581,6 +1581,27 @@ mod tests {
         (header[0], body)
     }
 
+    async fn run_copy_in(
+        rt: &std::sync::Arc<RedDBRuntime>,
+        sql: &'static str,
+        frames: &[(u8, &[u8])],
+    ) -> (u8, Vec<u8>) {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(rt);
+        let task = tokio::spawn(async move { handle(&mut server, &rt_clone, None, sql).await });
+        assert_eq!(
+            read_backend_tag_and_body(&mut client).await.0,
+            b'G',
+            "server must send CopyInResponse"
+        );
+        for (tag, payload) in frames {
+            write_client_frame(&mut client, *tag, payload).await;
+        }
+        let reply = read_backend_tag_and_body(&mut client).await;
+        assert!(task.await.unwrap().unwrap());
+        reply
+    }
+
     #[tokio::test]
     async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
         let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
@@ -1590,79 +1611,60 @@ mod tests {
         .expect("create table");
 
         // 1. Default FORMAT text with split frames + NULLs + escapes.
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let rt_clone = std::sync::Arc::clone(&rt);
-        let handle_task = tokio::spawn(async move {
-            handle(
-                &mut server,
-                &rt_clone,
-                None,
-                "COPY public.ledger (id, label, active) FROM STDIN;",
-            )
-            .await
-        });
-        let (tag, _) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'G', "server must send CopyInResponse");
-        write_client_frame(&mut client, b'd', b"1\talpha\\t1\tt\n2\tbe").await;
-        write_client_frame(&mut client, b'd', b"ta\t\\N\n").await;
-        write_client_frame(&mut client, b'c', b"").await;
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'C');
-        assert_eq!(&body, b"COPY 2\0");
-        assert!(handle_task.await.unwrap().unwrap());
+        let (tag, body) = run_copy_in(
+            &rt,
+            "COPY public.ledger (id, label, active) FROM STDIN;",
+            &[
+                (b'd', b"1\talpha\\t1\tt\n2\tbe"),
+                (b'd', b"ta\t\\N\n"),
+                (b'c', b""),
+            ],
+        )
+        .await;
+        assert_eq!((tag, body.as_slice()), (b'C', b"COPY 2\0".as_slice()));
 
         // 2. FORMAT csv with HEADER true.
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let rt_clone = std::sync::Arc::clone(&rt);
-        let handle_task = tokio::spawn(async move {
-            handle(
-                &mut server,
-                &rt_clone,
-                None,
-                "COPY ledger FROM STDIN WITH (FORMAT csv, HEADER true)",
-            )
-            .await
-        });
-        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
-        write_client_frame(&mut client, b'd', b"id,label,active\n3,\"gamma,3\",false\n").await;
-        write_client_frame(&mut client, b'c', b"").await;
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'C');
-        assert_eq!(&body, b"COPY 1\0");
-        assert!(handle_task.await.unwrap().unwrap());
+        let (tag, body) = run_copy_in(
+            &rt,
+            "COPY ledger FROM STDIN WITH (FORMAT csv, HEADER true)",
+            &[
+                (b'd', b"id,label,active\n3,\"gamma,3\",false\n"),
+                (b'c', b""),
+            ],
+        )
+        .await;
+        assert_eq!((tag, body.as_slice()), (b'C', b"COPY 1\0".as_slice()));
 
         // 3. CopyFail must roll back atomically (0 rows added).
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let rt_clone = std::sync::Arc::clone(&rt);
-        let handle_task = tokio::spawn(async move {
-            handle(&mut server, &rt_clone, None, "COPY ledger FROM STDIN").await
-        });
-        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
-        write_client_frame(&mut client, b'd', b"99\tshould_abort\tt\n").await;
-        write_client_frame(&mut client, b'f', b"client aborted\0").await;
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        let (tag, body) = run_copy_in(
+            &rt,
+            "COPY ledger FROM STDIN",
+            &[
+                (b'd', b"99\tshould_abort\tt\n"),
+                (b'f', b"client aborted\0"),
+            ],
+        )
+        .await;
         assert_eq!(tag, b'E', "CopyFail must yield ErrorResponse");
         assert!(String::from_utf8_lossy(&body).contains("57014"));
-        assert!(handle_task.await.unwrap().unwrap());
 
         // 4. Mid-stream parse error must drain trailing CopyData until CopyDone
         //    and leave 0 rows inserted from the failed COPY.
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let rt_clone = std::sync::Arc::clone(&rt);
-        let handle_task = tokio::spawn(async move {
-            handle(&mut server, &rt_clone, None, "COPY ledger FROM STDIN").await
-        });
-        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
-        write_client_frame(&mut client, b'd', b"100\tvalid_row\tt\n101\tmissing_col\n").await;
-        write_client_frame(&mut client, b'd', b"102\ttrailing_after_err\tf\n").await;
-        write_client_frame(&mut client, b'c', b"").await;
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        let (tag, body) = run_copy_in(
+            &rt,
+            "COPY ledger FROM STDIN",
+            &[
+                (b'd', b"100\tvalid_row\tt\n101\tmissing_col\n"),
+                (b'd', b"102\ttrailing_after_err\tf\n"),
+                (b'c', b""),
+            ],
+        )
+        .await;
         assert_eq!(
             tag, b'E',
             "malformed row must yield ErrorResponse after drain"
         );
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
-        assert!(handle_task.await.unwrap().unwrap());
 
         // Verify only the 3 rows from the two successful COPYs exist.
         let res = rt
@@ -1711,7 +1713,6 @@ mod tests {
         let mut opts = CopyOptions::defaults_for(CopyFormat::Text);
         opts.delimiter = b'|';
 
-        // Export must escape `|` as `\|` and `\` as `\\`.
         let mut escaped = Vec::new();
         escape_pg_text_bytes(b"azul|verde", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\|verde");
@@ -1719,7 +1720,6 @@ mod tests {
         escape_pg_text_bytes(b"azul\\", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\\\");
 
-        // Import must keep `azul\|verde` in a single column and split `azul\\|verde` into two.
         let rows = decode_with(
             &[b"1|azul\\|verde|ok\n2|azul\\\\|verde\n3|\\N|tail\\|end\n"],
             &cols,
@@ -1780,16 +1780,16 @@ mod tests {
         assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'H');
         let mut wire_payload = Vec::new();
         loop {
-            let (tag, body) = read_backend_tag_and_body(&mut client).await;
-            match tag {
-                b'd' => wire_payload.extend_from_slice(&body),
-                b'c' => break,
-                other => panic!("unexpected tag {other}"),
+            match read_backend_tag_and_body(&mut client).await {
+                (b'd', body) => wire_payload.extend_from_slice(&body),
+                (b'c', _) => break,
+                (other, _) => panic!("unexpected tag {other}"),
             }
         }
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'C');
-        assert_eq!(&body, b"COPY 3\0");
+        assert_eq!(
+            read_backend_tag_and_body(&mut client).await,
+            (b'C', b"COPY 3\0".to_vec())
+        );
         assert!(export_task.await.unwrap().unwrap());
         assert!(
             String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"),
@@ -1797,28 +1797,17 @@ mod tests {
             String::from_utf8_lossy(&wire_payload)
         );
 
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let rt_clone = std::sync::Arc::clone(&rt);
-        let import_task = tokio::spawn(async move {
-            handle(
-                &mut server,
-                &rt_clone,
-                None,
-                "COPY items_text_rt (id, status, note) FROM STDIN WITH (FORMAT text, DELIMITER '|')",
-            )
-            .await
-        });
-        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
-        write_client_frame(&mut client, b'd', &wire_payload).await;
-        write_client_frame(&mut client, b'c', b"").await;
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'C');
-        assert_eq!(&body, b"COPY 3\0");
-        assert!(import_task.await.unwrap().unwrap());
+        let (tag, body) = run_copy_in(
+            &rt,
+            "COPY items_text_rt (id, status, note) FROM STDIN WITH (FORMAT text, DELIMITER '|')",
+            &[(b'd', &wire_payload), (b'c', b"")],
+        )
+        .await;
+        assert_eq!((tag, body.as_slice()), (b'C', b"COPY 3\0".as_slice()));
 
         let got = rt
             .execute_query("SELECT id, status, note FROM items_text_rt ORDER BY id ASC")
-            .expect("select round-trip text");
+            .expect("select");
         assert_eq!(got.result.records.len(), 3);
         assert_eq!(
             got.result.records[0].get("status"),
@@ -1843,33 +1832,17 @@ mod tests {
             "CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
         )
         .expect("create csv copy table");
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let rt_clone = std::sync::Arc::clone(&rt);
-        let csv_task = tokio::spawn(async move {
-            handle(
-                &mut server,
-                &rt_clone,
-                None,
-                "COPY items_csv_rt (id, status, note) FROM STDIN WITH (FORMAT csv, QUOTE '\"', ESCAPE '!')",
-            )
-            .await
-        });
-        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
-        write_client_frame(
-            &mut client,
-            b'd',
-            b"1,\"ok\",\"literal!x\"\n2,\"ok\",\"quote!\"and!!bang\"\n",
+        let (tag, body) = run_copy_in(
+            &rt,
+            "COPY items_csv_rt (id, status, note) FROM STDIN WITH (FORMAT csv, QUOTE '\"', ESCAPE '!')",
+            &[(b'd', b"1,\"ok\",\"literal!x\"\n2,\"ok\",\"quote!\"and!!bang\"\n"), (b'c', b"")],
         )
         .await;
-        write_client_frame(&mut client, b'c', b"").await;
-        let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'C');
-        assert_eq!(&body, b"COPY 2\0");
-        assert!(csv_task.await.unwrap().unwrap());
+        assert_eq!((tag, body.as_slice()), (b'C', b"COPY 2\0".as_slice()));
 
         let got_csv = rt
             .execute_query("SELECT id, note FROM items_csv_rt ORDER BY id ASC")
-            .expect("select round-trip csv");
+            .expect("select csv");
         assert_eq!(got_csv.result.records.len(), 2);
         assert_eq!(
             got_csv.result.records[0].get("note"),

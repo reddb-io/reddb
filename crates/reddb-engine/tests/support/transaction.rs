@@ -1,18 +1,34 @@
 //! Identical volatile MVCC assertions on native hosts and inside browser workers.
 //! These fixtures do not claim durable transaction recovery or stored-data SQL.
+use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::Arc;
-
-use reddb_engine::storage::entity_id::EntityId;
-use reddb_engine::transaction::{
-    is_visible, state::TransactionState, IsolationLevel, SnapshotManager, Xid,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
-fn fallible_version_reads_and_retry() {
-    use reddb_engine::storage::entity::UnifiedEntity;
-    use reddb_engine::transaction::read::{try_resolve_logical_id, FallibleTableRowVersionStore};
-    use std::cell::Cell;
+use reddb_engine::storage::entity::UnifiedEntity;
+use reddb_engine::storage::entity_id::EntityId;
+use reddb_engine::transaction::{
+    is_visible,
+    read::{try_resolve_logical_id, FallibleTableRowVersionStore},
+    state::TransactionState,
+    IsolationLevel, SnapshotManager, Xid,
+};
 
+fn version_rows(spec: &[(u64, u64, u64)]) -> Vec<UnifiedEntity> {
+    spec.iter()
+        .map(|&(id, xmin, xmax)| {
+            let mut row = UnifiedEntity::table_row(EntityId::new(id), "versions", 7, vec![]);
+            row.set_logical_id(EntityId::new(7));
+            row.set_xmin(xmin);
+            row.set_xmax(xmax);
+            row
+        })
+        .collect()
+}
+
+fn fallible_version_reads_and_retry() {
     struct VersionStore {
         rows: Vec<UnifiedEntity>,
         failure_at: Cell<Option<usize>>,
@@ -55,18 +71,8 @@ fn fallible_version_reads_and_retry() {
             Ok(())
         }
     }
-    let rows = [(1, 1, 2), (2, 2, 0), (3, 1, 2)]
-        .into_iter()
-        .map(|(id, xmin, xmax)| {
-            let mut row = UnifiedEntity::table_row(EntityId::new(id), "versions", 7, vec![]);
-            row.set_logical_id(EntityId::new(7));
-            row.set_xmin(xmin);
-            row.set_xmax(xmax);
-            row
-        })
-        .collect();
     let store = VersionStore {
-        rows,
+        rows: version_rows(&[(1, 1, 2), (2, 2, 0), (3, 1, 2)]),
         failure_at: Cell::new(None),
         reads: Cell::new(0),
         point_failure: Cell::new(false),
@@ -114,10 +120,6 @@ fn fallible_version_reads_and_retry() {
 }
 
 fn live_head_skips_the_version_walk_only_when_visible() {
-    use reddb_engine::storage::entity::UnifiedEntity;
-    use reddb_engine::transaction::read::{try_resolve_logical_id, FallibleTableRowVersionStore};
-    use std::cell::Cell;
-
     struct HeadStore {
         rows: Vec<UnifiedEntity>,
         head: Option<UnifiedEntity>,
@@ -127,15 +129,15 @@ fn live_head_skips_the_version_walk_only_when_visible() {
         type Error = &'static str;
         fn try_get_table_row_by_logical_id(
             &self,
-            _collection: &str,
-            _logical_id: EntityId,
+            _: &str,
+            _: EntityId,
         ) -> Result<Option<UnifiedEntity>, Self::Error> {
             Ok(self.rows.iter().find(|row| row.xmax == 0).cloned())
         }
         fn try_for_each_table_row_version(
             &self,
-            _collection: &str,
-            _logical_id: EntityId,
+            _: &str,
+            _: EntityId,
             mut visit: impl FnMut(&UnifiedEntity) -> bool,
         ) -> Result<(), Self::Error> {
             self.walks.set(self.walks.get() + 1);
@@ -148,34 +150,18 @@ fn live_head_skips_the_version_walk_only_when_visible() {
         }
         fn try_live_table_row_head(
             &self,
-            _collection: &str,
-            _logical_id: EntityId,
+            _: &str,
+            _: EntityId,
         ) -> Result<Option<UnifiedEntity>, Self::Error> {
             Ok(self.head.clone())
         }
     }
     // v1 (xmin 1) was replaced by v2 (xmin 2, live).
-    let rows: Vec<UnifiedEntity> = [(1, 1, 2), (2, 2, 0)]
-        .into_iter()
-        .map(|(id, xmin, xmax)| {
-            let mut row = UnifiedEntity::table_row(EntityId::new(id), "versions", 7, vec![]);
-            row.set_logical_id(EntityId::new(7));
-            row.set_xmin(xmin);
-            row.set_xmax(xmax);
-            row
-        })
-        .collect();
-    let visible_at = |snapshot: u64| {
-        move |row: &UnifiedEntity| row.xmin <= snapshot && (row.xmax == 0 || row.xmax > snapshot)
-    };
+    let rows = version_rows(&[(1, 1, 2), (2, 2, 0)]);
     let resolve = |store: &HeadStore, snapshot: u64| {
-        try_resolve_logical_id(
-            store,
-            "versions",
-            EntityId::new(7),
-            true,
-            visible_at(snapshot),
-        )
+        try_resolve_logical_id(store, "versions", EntityId::new(7), true, move |r| {
+            r.xmin <= snapshot && (r.xmax == 0 || r.xmax > snapshot)
+        })
         .expect("resolve")
         .map(|row| row.id)
     };
@@ -184,8 +170,7 @@ fn live_head_skips_the_version_walk_only_when_visible() {
         rows: rows.clone(),
         walks: Cell::new(0),
     };
-    // A reader that sees the head gets it without walking, and it is the
-    // version the walk selects.
+    // A reader that sees the head gets it without walking, and it is the version the walk selects.
     assert_eq!(resolve(&hinted, 2), Some(EntityId::new(2)));
     assert_eq!(hinted.walks.get(), 0);
     // An older snapshot cannot see the head and still walks to its version.
@@ -290,7 +275,7 @@ fn publication_guard_covers_visibility() {
     struct Publication {
         manager: Arc<SnapshotManager>,
         xids: HashSet<Xid>,
-        released: Arc<std::sync::atomic::AtomicBool>,
+        released: Arc<AtomicBool>,
     }
     impl Drop for Publication {
         fn drop(&mut self) {
@@ -301,8 +286,7 @@ fn publication_guard_covers_visibility() {
                 );
                 assert!(!self.manager.is_aborted(*xid));
             }
-            self.released
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.released.store(true, Ordering::Release);
         }
     }
     let state = TransactionState::new();
@@ -315,7 +299,7 @@ fn publication_guard_covers_visibility() {
     let xids = HashSet::from([parent, released_child, child]);
     assert_eq!(state.own_xids(1), xids);
     let manager = state.snapshot_manager();
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
     state
         .commit(1, |context| {
             assert_eq!(context.xid, parent);
@@ -330,7 +314,7 @@ fn publication_guard_covers_visibility() {
         })
         .expect("prepare succeeds")
         .expect("transaction exists");
-    assert!(released.load(std::sync::atomic::Ordering::Acquire));
+    assert!(released.load(Ordering::Acquire));
 }
 
 fn savepoints_and_connection_isolation() {
@@ -344,10 +328,13 @@ fn savepoints_and_connection_isolation() {
     assert_eq!(state.writer_xid(1), Some(inner));
     assert_eq!(state.writer_xid(2), Some(sibling));
     assert!(state.has_savepoint(1, "outer"));
-    let error = state
-        .release_savepoint(1, "missing")
-        .expect_err("missing savepoint");
-    assert_eq!(error.to_string(), "savepoint missing does not exist");
+    assert_eq!(
+        state
+            .release_savepoint(1, "missing")
+            .expect_err("missing savepoint")
+            .to_string(),
+        "savepoint missing does not exist"
+    );
     assert_eq!(
         state.writer_xid(1),
         Some(inner),
@@ -451,8 +438,7 @@ fn serializable_write_skew() {
     let manager = state.snapshot_manager();
     let first = state.begin(1, IsolationLevel::Serializable);
     let second = state.begin(2, IsolationLevel::Serializable);
-    let row_a = EntityId::new(1024);
-    let row_b = EntityId::new(1025);
+    let (row_a, row_b) = (EntityId::new(1024), EntityId::new(1025));
     manager.record_serializable_read(first, "doctors", row_b);
     manager.record_serializable_read(second, "doctors", row_a);
     assert!(!manager.serializable_commit_would_be_dangerous(

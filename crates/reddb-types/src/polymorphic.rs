@@ -107,49 +107,26 @@ impl Substitution {
 }
 
 /// Errors raised during polymorphic resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ResolveError {
     /// Two positions of the same pseudo-type resolved to
     /// conflicting concrete types.
+    #[error("polymorphic `{pseudo:?}` bound to `{first:?}` but later seen as `{other:?}`")]
     Conflict {
         pseudo: PseudoType,
         first: DataType,
         other: DataType,
     },
     /// `AnyNonArray` matched against an array type.
+    #[error("AnyNonArray position got an array argument")]
     NonArrayGotArray,
     /// `AnyArray` matched against a non-array type.
+    #[error("AnyArray position got a non-array argument")]
     ArrayGotScalar,
     /// The signature's arity doesn't match the call site.
+    #[error("polymorphic signature expects {expected} args, got {got}")]
     ArityMismatch { expected: usize, got: usize },
 }
-
-impl std::fmt::Display for ResolveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Conflict {
-                pseudo,
-                first,
-                other,
-            } => {
-                write!(
-                    f,
-                    "polymorphic `{pseudo:?}` bound to `{first:?}` but later seen as `{other:?}`"
-                )
-            }
-            Self::NonArrayGotArray => write!(f, "AnyNonArray position got an array argument"),
-            Self::ArrayGotScalar => write!(f, "AnyArray position got a non-array argument"),
-            Self::ArityMismatch { expected, got } => {
-                write!(
-                    f,
-                    "polymorphic signature expects {expected} args, got {got}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for ResolveError {}
 
 /// Attempt to resolve a polymorphic signature against a list of
 /// concrete call-site argument types. Returns the substitution

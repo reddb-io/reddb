@@ -14,9 +14,7 @@
 //!    (four contract columns + three sweeper observability columns
 //!    added in slice 12).
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;

@@ -180,14 +180,20 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
     let q_seq = "SELECT COUNT(*) AS n FROM events WHERE seq >= 5000";
     // Warmup
     let warm = rt.execute_query(q_seq).expect("warmup seq count");
-    assert_eq!(warm.result.records[0].get("n"), Some(&Value::Integer(10_000)));
+    assert_eq!(
+        warm.result.records[0].get("n"),
+        Some(&Value::Integer(10_000))
+    );
 
     let mut samples_seq = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let t0 = Instant::now();
         let res = rt.execute_query(q_seq).expect("seq count");
         samples_seq.push(t0.elapsed());
-        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(10_000)));
+        assert_eq!(
+            res.result.records[0].get("n"),
+            Some(&Value::Integer(10_000))
+        );
     }
     let (p50, p95, mean) = stats_ms(&mut samples_seq);
     metrics.sealed_count_no_time_filter_p50_ms = Some(p50);
@@ -207,7 +213,10 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
         let t0 = Instant::now();
         let res = rt.execute_query(&q_time).expect("time count");
         samples_time.push(t0.elapsed());
-        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(18_001)));
+        assert_eq!(
+            res.result.records[0].get("n"),
+            Some(&Value::Integer(18_001))
+        );
     }
     let (p50, p95, mean) = stats_ms(&mut samples_time);
     metrics.sealed_count_with_time_filter_p50_ms = Some(p50);
@@ -440,7 +449,8 @@ fn bench_insert_on_conflict(metrics: &mut BenchMetrics) {
 
 fn bench_graph_adjacency_index(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
-    rt.execute_query("CREATE GRAPH social").expect("create graph");
+    rt.execute_query("CREATE GRAPH social")
+        .expect("create graph");
     // Insert 400 nodes first
     for i in 1..=400u64 {
         rt.execute_query(&format!(
@@ -923,9 +933,8 @@ fn bench_redwire_frame_decode(metrics: &mut BenchMetrics) {
     let payload = vec![0x5Au8; PAYLOAD_BYTES];
     let frame = Frame::new(MessageKind::Query, 42, payload);
     let wire = encode_frame(&frame);
-    let header: [u8; FRAME_HEADER_SIZE] = wire[..FRAME_HEADER_SIZE]
-        .try_into()
-        .expect("header slice");
+    let header: [u8; FRAME_HEADER_SIZE] =
+        wire[..FRAME_HEADER_SIZE].try_into().expect("header slice");
     let body = &wire[FRAME_HEADER_SIZE..];
 
     // Old path: allocate read buffer (as read_frame_async does), then decode_frame_parts clones it
@@ -1276,7 +1285,9 @@ fn bench_groupby_high_cardinality(metrics: &mut BenchMetrics) {
                 sql.push(',');
             }
             // Deterministic bijective permutation across 50k groups × 3 repeats
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let uid = if i < GROUPS {
                 ((i.wrapping_mul(2654435761)) % GROUPS) as u64
             } else {
@@ -1289,7 +1300,8 @@ fn bench_groupby_high_cardinality(metrics: &mut BenchMetrics) {
         rt.execute_query(&sql).expect("insert events batch");
     }
 
-    let query = "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total FROM events GROUP BY user_id";
+    let query =
+        "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total FROM events GROUP BY user_id";
     // Warmup + exact correctness check (sum of all cnt == ROWS!)
     let warm = rt.execute_query(query).expect("warm group by");
     let total_rows: i64 = warm

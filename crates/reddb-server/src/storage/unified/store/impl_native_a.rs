@@ -1,10 +1,7 @@
 use super::*;
 
 impl UnifiedStore {
-    pub fn update_physical_file_header(
-        &self,
-        physical: PhysicalFileHeader,
-    ) -> Result<(), StoreError> {
+    pub fn update_physical_file_header(&self, physical: PhysicalFileHeader) -> StoreResult<()> {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
@@ -25,7 +22,7 @@ impl UnifiedStore {
         &self,
         roots: &BTreeMap<String, u64>,
         existing_page: Option<u32>,
-    ) -> Result<(u32, u64), StoreError> {
+    ) -> StoreResult<(u32, u64)> {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
@@ -55,10 +52,7 @@ impl UnifiedStore {
     }
 
     /// Read native collection roots from a dedicated page in the paged file.
-    pub fn read_native_collection_roots(
-        &self,
-        page_id: u32,
-    ) -> Result<BTreeMap<String, u64>, StoreError> {
+    pub fn read_native_collection_roots(&self, page_id: u32) -> StoreResult<BTreeMap<String, u64>> {
         let Some(pager) = &self.pager else {
             return Ok(BTreeMap::new());
         };
@@ -81,7 +75,7 @@ impl UnifiedStore {
         sequence: u64,
         events: &[ManifestEvent],
         existing_page: Option<u32>,
-    ) -> Result<(u32, u64), StoreError> {
+    ) -> StoreResult<(u32, u64)> {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
@@ -111,10 +105,7 @@ impl UnifiedStore {
     }
 
     /// Read a compact native manifest summary from a dedicated page in the paged file.
-    pub fn read_native_manifest_summary(
-        &self,
-        page_id: u32,
-    ) -> Result<NativeManifestSummary, StoreError> {
+    pub fn read_native_manifest_summary(&self, page_id: u32) -> StoreResult<NativeManifestSummary> {
         let Some(pager) = &self.pager else {
             return Err(StoreError::Serialization(
                 "native manifest summary requires paged mode".to_string(),
@@ -140,7 +131,7 @@ impl UnifiedStore {
         &self,
         summary: &NativeRegistrySummary,
         existing_page: Option<u32>,
-    ) -> Result<(u32, u64), StoreError> {
+    ) -> StoreResult<(u32, u64)> {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };

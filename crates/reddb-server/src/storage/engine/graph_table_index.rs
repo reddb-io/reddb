@@ -379,20 +379,11 @@ pub struct GraphTableIndexStats {
 }
 
 /// Error type for GraphTableIndex operations
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum GraphTableIndexError {
+    #[error("Invalid data: {0}")]
     InvalidData(String),
 }
-
-impl std::fmt::Display for GraphTableIndexError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidData(msg) => write!(f, "Invalid data: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for GraphTableIndexError {}
 
 #[cfg(test)]
 mod tests {

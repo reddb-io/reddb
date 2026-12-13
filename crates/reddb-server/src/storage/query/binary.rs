@@ -152,7 +152,7 @@ impl TypeCode {
 /// Value flags for null/bulk handling
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum ValueFlag {
+pub enum GraphBinaryValueFlag {
     /// Value is present
     Present = 0x00,
     /// Value is null
@@ -161,7 +161,9 @@ pub enum ValueFlag {
     Bulk = 0x02,
 }
 
-impl ValueFlag {
+pub use GraphBinaryValueFlag as ValueFlag;
+
+impl GraphBinaryValueFlag {
     /// Convert from byte
     pub fn from_byte(b: u8) -> Self {
         match b {

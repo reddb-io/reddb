@@ -149,6 +149,9 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     prepared.flush().expect("publish prepared roots");
     drop(prepared);
 
+    // A writable boot can publish derived state. Run the child before each
+    // in-process measurement so the compact and sparse opens have the same setup.
+    measure_fresh_process(path, profile, "compact");
     let (small, small_read_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open compact file");
@@ -161,7 +164,6 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
         runtime
     });
     drop(small);
-    measure_fresh_process(path, profile, "compact");
 
     let allocated_bytes_before = allocated_bytes(&path);
     let file = std::fs::OpenOptions::new()
@@ -281,9 +283,9 @@ fn paged_startup_child() {
     drop(runtime);
 }
 
-fn embedded_fixture_payload() -> String {
+fn embedded_fixture_payload(id: i64) -> String {
     let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
-    let mut state = 0x8a5c_769d_3124_bef1u64;
+    let mut state = 0x8a5c_769d_3124_bef1u64 ^ id as u64;
     (0..256 * 1024)
         .map(|_| {
             state ^= state << 13;
@@ -311,7 +313,7 @@ fn embedded_startup_bounds_snapshot_reads() {
         let row = runtime
             .execute_query("SELECT payload FROM startup_rows WHERE id = 0")
             .unwrap();
-        let expected = embedded_fixture_payload();
+        let expected = embedded_fixture_payload(0);
         assert!(
             matches!(row.result.records[0].get("payload"), Some(Value::Text(text)) if text.as_ref() == expected.as_str())
         );
@@ -338,12 +340,12 @@ fn embedded_startup_bounds_snapshot_reads() {
         runtime
             .execute_query("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
-        let payload = Value::text(embedded_fixture_payload());
         for id in 0..32 {
+            let payload = Value::text(embedded_fixture_payload(id));
             runtime
                 .execute_query_with_params(
                     "INSERT INTO startup_rows (id, payload) VALUES ($1, $2)",
-                    &[Value::Integer(id), payload.clone()],
+                    &[Value::Integer(id), payload],
                 )
                 .unwrap();
         }
@@ -351,6 +353,7 @@ fn embedded_startup_bounds_snapshot_reads() {
         // Activating the result-cache snapshot format is a one-time migration
         // that checkpoints the embedded file and has its own regressions.
         assert!(runtime.result_cache_snapshot().0.is_some());
+        runtime.checkpoint().unwrap();
         runtime.flush().unwrap();
     }
     let artifact = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();

@@ -55,22 +55,20 @@ pub enum TransactionWalEntryPayload {
 }
 
 pub fn encode_transaction_wal_record_frame(frame: &TransactionWalRecordFrame) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(
-        TRANSACTION_WAL_RECORD_HEADER_LEN
-            + TRANSACTION_WAL_RECORD_LEN_LEN
-            + frame.entry_type_payload.len()
-            + TRANSACTION_WAL_RECORD_CHECKSUM_LEN,
-    );
-
-    buf.extend(&frame.lsn.to_le_bytes());
-    buf.extend(&frame.txn_id.to_le_bytes());
-    buf.extend(&frame.prev_lsn.unwrap_or(0).to_le_bytes());
-    buf.extend(&frame.timestamp.to_le_bytes());
+    let mut buf = Vec::with_capacity(transaction_wal_record_encoded_len(
+        frame.entry_type_payload.len(),
+    ));
+    for v in [
+        frame.lsn,
+        frame.txn_id,
+        frame.prev_lsn.unwrap_or(0),
+        frame.timestamp,
+    ] {
+        buf.extend(&v.to_le_bytes());
+    }
     buf.extend(&(frame.entry_type_payload.len() as u32).to_le_bytes());
     buf.extend(&frame.entry_type_payload);
-
-    let checksum = transaction_wal_record_checksum(&buf);
-    buf.push(checksum);
+    buf.push(transaction_wal_record_checksum(&buf));
     buf
 }
 
@@ -80,16 +78,10 @@ pub fn decode_transaction_wal_record_frame(
     if data.len() < TRANSACTION_WAL_RECORD_MIN_LEN {
         return Err(invalid("transaction WAL record too short"));
     }
-
     let mut offset = 0;
     let lsn = read_u64(data, &mut offset, "missing transaction WAL entry LSN")?;
     let txn_id = read_u64(data, &mut offset, "missing transaction WAL entry txn id")?;
-    let prev_lsn_raw = read_u64(data, &mut offset, "missing transaction WAL entry prev_lsn")?;
-    let prev_lsn = if prev_lsn_raw == 0 {
-        None
-    } else {
-        Some(prev_lsn_raw)
-    };
+    let prev_raw = read_u64(data, &mut offset, "missing transaction WAL entry prev_lsn")?;
     let timestamp = read_u64(data, &mut offset, "missing transaction WAL entry timestamp")?;
     let payload_len = read_u32(
         data,
@@ -103,48 +95,41 @@ pub fn decode_transaction_wal_record_frame(
         "truncated transaction WAL entry payload",
     )?
     .to_vec();
-
-    let stored_checksum = *data
+    let stored = *data
         .get(offset)
         .ok_or_else(|| invalid("missing transaction WAL entry checksum"))?;
-    let computed = transaction_wal_record_checksum(&data[..offset]);
-    if stored_checksum != computed {
+    if stored != transaction_wal_record_checksum(&data[..offset]) {
         return Err(invalid("transaction WAL record checksum mismatch"));
     }
-    offset += TRANSACTION_WAL_RECORD_CHECKSUM_LEN;
-    if offset != data.len() {
+    if offset + TRANSACTION_WAL_RECORD_CHECKSUM_LEN != data.len() {
         return Err(invalid("transaction WAL record has trailing bytes"));
     }
-
     Ok(TransactionWalRecordFrame {
         lsn,
         txn_id,
-        prev_lsn,
+        prev_lsn: (prev_raw != 0).then_some(prev_raw),
         timestamp,
         entry_type_payload,
     })
 }
 
 pub fn transaction_wal_record_encoded_len(payload_len: usize) -> usize {
-    TRANSACTION_WAL_RECORD_HEADER_LEN
-        + TRANSACTION_WAL_RECORD_LEN_LEN
-        + payload_len
-        + TRANSACTION_WAL_RECORD_CHECKSUM_LEN
+    TRANSACTION_WAL_RECORD_MIN_LEN + payload_len
 }
 
 pub fn encode_transaction_wal_entry_payload(payload: &TransactionWalEntryPayload) -> Vec<u8> {
+    use TransactionWalEntryPayload as P;
     let mut buf = Vec::new();
-
     match payload {
-        TransactionWalEntryPayload::Begin => buf.push(0),
-        TransactionWalEntryPayload::Commit => buf.push(1),
-        TransactionWalEntryPayload::Abort => buf.push(2),
-        TransactionWalEntryPayload::Insert { key, value } => {
+        P::Begin => buf.push(0),
+        P::Commit => buf.push(1),
+        P::Abort => buf.push(2),
+        P::Insert { key, value } => {
             buf.push(3);
             put_bytes(&mut buf, key);
             put_bytes(&mut buf, value);
         }
-        TransactionWalEntryPayload::Update {
+        P::Update {
             key,
             old_value,
             new_value,
@@ -154,43 +139,42 @@ pub fn encode_transaction_wal_entry_payload(payload: &TransactionWalEntryPayload
             put_bytes(&mut buf, old_value);
             put_bytes(&mut buf, new_value);
         }
-        TransactionWalEntryPayload::Delete { key, old_value } => {
+        P::Delete { key, old_value } => {
             buf.push(5);
             put_bytes(&mut buf, key);
             put_bytes(&mut buf, old_value);
         }
-        TransactionWalEntryPayload::Checkpoint { active_txns } => {
+        P::Checkpoint { active_txns } => {
             buf.push(6);
             buf.extend(&(active_txns.len() as u32).to_le_bytes());
             for txn in active_txns {
                 buf.extend(&txn.to_le_bytes());
             }
         }
-        TransactionWalEntryPayload::Savepoint { name } => {
+        P::Savepoint { name } => {
             buf.push(7);
             put_bytes(&mut buf, name.as_bytes());
         }
-        TransactionWalEntryPayload::RollbackToSavepoint { name } => {
+        P::RollbackToSavepoint { name } => {
             buf.push(8);
             put_bytes(&mut buf, name.as_bytes());
         }
-        TransactionWalEntryPayload::Compensate { original_lsn } => {
+        P::Compensate { original_lsn } => {
             buf.push(9);
             buf.extend(&original_lsn.to_le_bytes());
         }
-        TransactionWalEntryPayload::End => buf.push(10),
+        P::End => buf.push(10),
     }
-
     buf
 }
 
 pub fn decode_transaction_wal_entry_payload(
     data: &[u8],
 ) -> RdbFileResult<(TransactionWalEntryPayload, usize)> {
+    use TransactionWalEntryPayload as P;
     if data.is_empty() {
         return Err(invalid("empty transaction WAL entry payload"));
     }
-
     let mut offset = 0;
     let tag = read_bytes(
         data,
@@ -198,112 +182,56 @@ pub fn decode_transaction_wal_entry_payload(
         1,
         "missing transaction WAL entry payload tag",
     )?[0];
-
     let payload = match tag {
-        0 => TransactionWalEntryPayload::Begin,
-        1 => TransactionWalEntryPayload::Commit,
-        2 => TransactionWalEntryPayload::Abort,
-        3 => {
-            let key = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL insert key length",
-                "truncated transaction WAL insert key",
-            )?;
-            let value = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL insert value length",
-                "truncated transaction WAL insert value",
-            )?;
-            TransactionWalEntryPayload::Insert { key, value }
-        }
-        4 => {
-            let key = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL update key length",
-                "truncated transaction WAL update key",
-            )?;
-            let old_value = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL update old value length",
-                "truncated transaction WAL update old value",
-            )?;
-            let new_value = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL update new value length",
-                "truncated transaction WAL update new value",
-            )?;
-            TransactionWalEntryPayload::Update {
-                key,
-                old_value,
-                new_value,
-            }
-        }
-        5 => {
-            let key = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL delete key length",
-                "truncated transaction WAL delete key",
-            )?;
-            let old_value = take_len_prefixed_bytes(
-                data,
-                &mut offset,
-                "missing transaction WAL delete old value length",
-                "truncated transaction WAL delete old value",
-            )?;
-            TransactionWalEntryPayload::Delete { key, old_value }
-        }
+        0 => P::Begin,
+        1 => P::Commit,
+        2 => P::Abort,
+        3 => P::Insert {
+            key: take_field(data, &mut offset, "insert key")?,
+            value: take_field(data, &mut offset, "insert value")?,
+        },
+        4 => P::Update {
+            key: take_field(data, &mut offset, "update key")?,
+            old_value: take_field(data, &mut offset, "update old value")?,
+            new_value: take_field(data, &mut offset, "update new value")?,
+        },
+        5 => P::Delete {
+            key: take_field(data, &mut offset, "delete key")?,
+            old_value: take_field(data, &mut offset, "delete old value")?,
+        },
         6 => {
             let count = read_u32(
                 data,
                 &mut offset,
                 "missing transaction WAL checkpoint txn count",
             )? as usize;
-            let mut active_txns = Vec::with_capacity(count);
-            for _ in 0..count {
-                active_txns.push(read_u64(
-                    data,
-                    &mut offset,
-                    "truncated transaction WAL checkpoint transaction id",
-                )?);
-            }
-            TransactionWalEntryPayload::Checkpoint { active_txns }
+            let active_txns = (0..count)
+                .map(|_| {
+                    read_u64(
+                        data,
+                        &mut offset,
+                        "truncated transaction WAL checkpoint transaction id",
+                    )
+                })
+                .collect::<RdbFileResult<Vec<_>>>()?;
+            P::Checkpoint { active_txns }
         }
-        7 => {
-            let name = take_len_prefixed_string(
-                data,
-                &mut offset,
-                "missing transaction WAL savepoint name length",
-                "truncated transaction WAL savepoint name",
-            )?;
-            TransactionWalEntryPayload::Savepoint { name }
-        }
-        8 => {
-            let name = take_len_prefixed_string(
-                data,
-                &mut offset,
-                "missing transaction WAL rollback-to-savepoint name length",
-                "truncated transaction WAL rollback-to-savepoint name",
-            )?;
-            TransactionWalEntryPayload::RollbackToSavepoint { name }
-        }
-        9 => {
-            let original_lsn = read_u64(
+        7 => P::Savepoint {
+            name: take_string_field(data, &mut offset, "savepoint name")?,
+        },
+        8 => P::RollbackToSavepoint {
+            name: take_string_field(data, &mut offset, "rollback-to-savepoint name")?,
+        },
+        9 => P::Compensate {
+            original_lsn: read_u64(
                 data,
                 &mut offset,
                 "truncated transaction WAL compensate original LSN",
-            )?;
-            TransactionWalEntryPayload::Compensate { original_lsn }
-        }
-        10 => TransactionWalEntryPayload::End,
+            )?,
+        },
+        10 => P::End,
         _ => return Err(invalid("invalid transaction WAL entry payload tag")),
     };
-
     Ok((payload, offset))
 }
 
@@ -316,61 +244,55 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-fn take_len_prefixed_bytes(
-    data: &[u8],
-    offset: &mut usize,
-    len_context: &'static str,
-    bytes_context: &'static str,
-) -> RdbFileResult<Vec<u8>> {
-    let len = read_u32(data, offset, len_context)? as usize;
-    Ok(read_bytes(data, offset, len, bytes_context)?.to_vec())
-}
-
-fn take_len_prefixed_string(
-    data: &[u8],
-    offset: &mut usize,
-    len_context: &'static str,
-    bytes_context: &'static str,
-) -> RdbFileResult<String> {
-    Ok(String::from_utf8_lossy(&take_len_prefixed_bytes(
+fn take_field(data: &[u8], offset: &mut usize, field: &'static str) -> RdbFileResult<Vec<u8>> {
+    let len = u32::from_le_bytes(read_array::<4>(
         data,
         offset,
-        len_context,
-        bytes_context,
-    )?)
-    .to_string())
+        &format!("missing transaction WAL {field} length"),
+    )?) as usize;
+    Ok(read_bytes(
+        data,
+        offset,
+        len,
+        &format!("truncated transaction WAL {field}"),
+    )?
+    .to_vec())
 }
 
-fn read_u32(data: &[u8], offset: &mut usize, context: &'static str) -> RdbFileResult<u32> {
+fn take_string_field(
+    data: &[u8],
+    offset: &mut usize,
+    field: &'static str,
+) -> RdbFileResult<String> {
+    Ok(String::from_utf8_lossy(&take_field(data, offset, field)?).to_string())
+}
+
+fn read_u32(data: &[u8], offset: &mut usize, context: &str) -> RdbFileResult<u32> {
     Ok(u32::from_le_bytes(read_array::<4>(data, offset, context)?))
 }
 
-fn read_u64(data: &[u8], offset: &mut usize, context: &'static str) -> RdbFileResult<u64> {
+fn read_u64(data: &[u8], offset: &mut usize, context: &str) -> RdbFileResult<u64> {
     Ok(u64::from_le_bytes(read_array::<8>(data, offset, context)?))
 }
 
 fn read_array<const N: usize>(
     data: &[u8],
     offset: &mut usize,
-    context: &'static str,
+    context: &str,
 ) -> RdbFileResult<[u8; N]> {
-    let bytes = read_bytes(data, offset, N, context)?;
-    let mut array = [0u8; N];
-    array.copy_from_slice(bytes);
-    Ok(array)
+    Ok(read_bytes(data, offset, N, context)?
+        .try_into()
+        .expect("checked length"))
 }
 
 fn read_bytes<'a>(
     data: &'a [u8],
     offset: &mut usize,
     len: usize,
-    context: &'static str,
+    context: &str,
 ) -> RdbFileResult<&'a [u8]> {
     let end = offset.saturating_add(len);
-    if end > data.len() {
-        return Err(invalid(context));
-    }
-    let bytes = &data[*offset..end];
+    let bytes = data.get(*offset..end).ok_or_else(|| invalid(context))?;
     *offset = end;
     Ok(bytes)
 }
@@ -392,9 +314,11 @@ mod tests {
             timestamp: 1234,
             entry_type_payload: b"payload".to_vec(),
         };
-
-        let bytes = encode_transaction_wal_record_frame(&frame);
-        assert_eq!(decode_transaction_wal_record_frame(&bytes).unwrap(), frame);
+        assert_eq!(
+            decode_transaction_wal_record_frame(&encode_transaction_wal_record_frame(&frame))
+                .unwrap(),
+            frame
+        );
     }
 
     #[test]
@@ -408,48 +332,43 @@ mod tests {
         };
         let mut bytes = encode_transaction_wal_record_frame(&frame);
         *bytes.last_mut().unwrap() ^= 0xff;
-
-        let err = decode_transaction_wal_record_frame(&bytes).unwrap_err();
-        assert!(err.to_string().contains("checksum mismatch"));
+        assert!(decode_transaction_wal_record_frame(&bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch"));
     }
 
     #[test]
     fn transaction_wal_entry_payload_round_trips() {
-        let payloads = vec![
-            TransactionWalEntryPayload::Begin,
-            TransactionWalEntryPayload::Commit,
-            TransactionWalEntryPayload::Abort,
-            TransactionWalEntryPayload::Insert {
+        use TransactionWalEntryPayload as P;
+        for payload in [
+            P::Begin,
+            P::Commit,
+            P::Abort,
+            P::Insert {
                 key: b"k".to_vec(),
                 value: b"v".to_vec(),
             },
-            TransactionWalEntryPayload::Update {
+            P::Update {
                 key: b"k".to_vec(),
                 old_value: b"old".to_vec(),
                 new_value: b"new".to_vec(),
             },
-            TransactionWalEntryPayload::Delete {
+            P::Delete {
                 key: b"k".to_vec(),
                 old_value: b"v".to_vec(),
             },
-            TransactionWalEntryPayload::Checkpoint {
+            P::Checkpoint {
                 active_txns: vec![1, 2, 3],
             },
-            TransactionWalEntryPayload::Savepoint {
-                name: "sp1".to_string(),
-            },
-            TransactionWalEntryPayload::RollbackToSavepoint {
-                name: "sp1".to_string(),
-            },
-            TransactionWalEntryPayload::Compensate { original_lsn: 9 },
-            TransactionWalEntryPayload::End,
-        ];
-
-        for payload in payloads {
+            P::Savepoint { name: "sp1".into() },
+            P::RollbackToSavepoint { name: "sp1".into() },
+            P::Compensate { original_lsn: 9 },
+            P::End,
+        ] {
             let bytes = encode_transaction_wal_entry_payload(&payload);
             let (decoded, consumed) = decode_transaction_wal_entry_payload(&bytes).unwrap();
-            assert_eq!(decoded, payload);
-            assert_eq!(consumed, bytes.len());
+            assert_eq!((decoded, consumed), (payload, bytes.len()));
         }
     }
 

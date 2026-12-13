@@ -1,46 +1,12 @@
+use crate::support::{exec, in_memory_runtime as runtime, only_record, text, uint as uint_value};
 use reddb::json::Value as JsonValue;
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn text(row: &UnifiedRecord, column: &str) -> String {
-    match row.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
-    }
-}
 
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
         Some(Value::Boolean(value)) => *value,
         other => panic!("expected bool column {column}, got {other:?}"),
-    }
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
     }
 }
 

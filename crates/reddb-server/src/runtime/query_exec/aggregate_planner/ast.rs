@@ -6,8 +6,6 @@
 //! lowers the relevant subset into this shape and falls back to the
 //! legacy path otherwise.
 
-use reddb_types::Value;
-
 /// Supported aggregate operations.
 ///
 /// `STDDEV`, `PERCENTILE`, `GROUP_CONCAT`, etc. are deliberately
@@ -50,45 +48,22 @@ pub struct AggregateExpr {
 /// AST consumed by the planner.
 ///
 /// Single GROUP BY column, single output row per distinct group.
-/// `group_by_output_name` is what the planner labels the GROUP BY
-/// column on the emitted row.
 #[derive(Debug, Clone)]
 pub struct AggregateQueryAst {
-    pub group_by_output_name: String,
     pub aggregates: Vec<AggregateExpr>,
 }
 
 /// Planning and admission errors. The dispatcher propagates them; a rejected
 /// group must not retry through an unbounded fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
     /// Aggregate list is empty — at least one expression is required.
+    #[error("aggregate plan has no aggregates")]
     NoAggregates,
     /// The next distinct group would exceed the configured output ceiling.
+    #[error("aggregate group count {current} exceeds limit {limit}")]
     GroupLimitExceeded { limit: usize, current: usize },
     /// Output name collision (duplicate column name in the AST).
+    #[error("duplicate aggregate output name: {0}")]
     DuplicateOutputName(String),
-    /// Aggregate references an input slot that the scan iterator
-    /// does not expose (defensive — should never fire in production).
-    InputIndexOutOfRange { aggregate: String, index: usize },
 }
-
-impl std::fmt::Display for PlanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PlanError::GroupLimitExceeded { limit, current } => write!(f, "aggregate group count {current} exceeds limit {limit}"),
-            PlanError::NoAggregates => write!(f, "aggregate plan has no aggregates"),
-            PlanError::DuplicateOutputName(n) => write!(f, "duplicate aggregate output name: {n}"),
-            PlanError::InputIndexOutOfRange { aggregate, index } => write!(
-                f,
-                "aggregate `{aggregate}` references input slot {index} which the scan does not expose",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PlanError {}
-
-/// Helper for the dispatch site: aggregates always emit a single
-/// scalar `Value`, never structured data.
-pub type AggregateValue = Value;

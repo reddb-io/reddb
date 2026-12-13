@@ -240,7 +240,11 @@ impl WalArchiveTap {
         }
         let pending = std::mem::take(&mut state.pending);
         let header = reddb_file::ServerlessWalSegmentHeader {
-            wal_format_version: state.wal_format_version,
+            // Like the generation prefix, sealed segments have no V4 preallocated tail.
+            wal_format_version: match state.wal_format_version {
+                reddb_file::WAL_FILE_VERSION_V4 => reddb_file::WAL_FILE_VERSION,
+                version => version,
+            },
             epoch: state.epoch,
             first_lsn: pending.first_lsn,
             last_lsn: pending.first_lsn + pending.frames - 1,
@@ -388,10 +392,6 @@ impl super::UnifiedStore {
         tap: std::sync::Arc<WalArchiveTap>,
     ) -> io::Result<()> {
         self.archive_commit()?.attach_archive_tap(tap)
-    }
-
-    pub(crate) fn wal_archive_tap(&self) -> Option<std::sync::Arc<WalArchiveTap>> {
-        self.commit.as_ref().and_then(|commit| commit.archive_tap())
     }
 
     pub(crate) fn capture_wal_archive_frames(&self) -> io::Result<()> {

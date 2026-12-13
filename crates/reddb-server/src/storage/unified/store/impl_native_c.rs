@@ -1,7 +1,7 @@
 use super::*;
 
 impl UnifiedStore {
-    pub fn read_native_physical_state(&self) -> Result<NativePhysicalState, StoreError> {
+    pub fn read_native_physical_state(&self) -> StoreResult<NativePhysicalState> {
         let header = self.physical_file_header().ok_or_else(|| {
             StoreError::Serialization("native physical header is not available".to_string())
         })?;
@@ -52,7 +52,7 @@ impl UnifiedStore {
         })
     }
 
-    fn read_native_blob_chain_page_ids(&self, root_page: u32) -> Result<Vec<u32>, StoreError> {
+    fn read_native_blob_chain_page_ids(&self, root_page: u32) -> StoreResult<Vec<u32>> {
         let Some(pager) = &self.pager else {
             return Err(StoreError::Serialization(
                 "native blob chain requires paged mode".to_string(),
@@ -81,7 +81,7 @@ impl UnifiedStore {
         &self,
         payload: &[u8],
         existing_root: Option<u32>,
-    ) -> Result<(u32, u32, u64), StoreError> {
+    ) -> StoreResult<(u32, u32, u64)> {
         let Some(pager) = &self.pager else {
             return Ok((0, 0, 0));
         };
@@ -150,7 +150,7 @@ impl UnifiedStore {
         ))
     }
 
-    pub fn read_native_blob_chain(&self, root_page: u32) -> Result<Vec<u8>, StoreError> {
+    pub fn read_native_blob_chain(&self, root_page: u32) -> StoreResult<Vec<u8>> {
         let _publication = self.vault_publication_lock.lock();
         let Some(pager) = &self.pager else {
             return Err(StoreError::Serialization(
@@ -180,7 +180,7 @@ impl UnifiedStore {
         &self,
         artifacts: &[(String, String, Vec<u8>)],
         existing_page: Option<u32>,
-    ) -> Result<(u32, u64, Vec<NativeVectorArtifactPageSummary>), StoreError> {
+    ) -> StoreResult<(u32, u64, Vec<NativeVectorArtifactPageSummary>)> {
         let _publication = self.vault_publication_lock.lock();
         let Some(pager) = &self.pager else {
             return Ok((0, 0, Vec::new()));
@@ -247,7 +247,7 @@ impl UnifiedStore {
     pub fn read_native_vector_artifact_store(
         &self,
         page_id: u32,
-    ) -> Result<Vec<NativeVectorArtifactPageSummary>, StoreError> {
+    ) -> StoreResult<Vec<NativeVectorArtifactPageSummary>> {
         let Some(pager) = &self.pager else {
             return Err(StoreError::Serialization(
                 "native vector artifact store requires paged mode".to_string(),
@@ -270,7 +270,7 @@ impl UnifiedStore {
         page_id: u32,
         collection: &str,
         artifact_kind: Option<&str>,
-    ) -> Result<Option<(NativeVectorArtifactPageSummary, Vec<u8>)>, StoreError> {
+    ) -> StoreResult<Option<(NativeVectorArtifactPageSummary, Vec<u8>)>> {
         let _publication = self.vault_publication_lock.lock();
         let artifact_kind = artifact_kind.unwrap_or("hnsw");
         let summaries = self.read_native_vector_artifact_store(page_id)?;
@@ -290,7 +290,7 @@ impl UnifiedStore {
     /// Call only after the native summary and physical header have been synced.
     /// A failed publication retains these pages; a crash before ledger admission
     /// can leave conservative garbage, but never returns a live page for reuse.
-    pub(crate) fn publish_detached_native_blob_pages(&self) -> Result<(), StoreError> {
+    pub(crate) fn publish_detached_native_blob_pages(&self) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         let Some(pager) = &self.pager else {
             return Ok(());

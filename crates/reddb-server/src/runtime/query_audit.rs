@@ -22,24 +22,11 @@ impl QueryAuditRule {
         Self::default()
     }
 
-    pub fn actor(mut self, actor: impl Into<String>) -> Self {
-        self.actor = Some(actor.into());
-        self
-    }
-
-    pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
-        self.tenant = Some(tenant.into());
-        self
-    }
-
-    pub fn collection(mut self, collection: impl Into<String>) -> Self {
-        self.collection = Some(collection.into());
-        self
-    }
-
-    pub fn action(mut self, action: impl Into<String>) -> Self {
-        self.action = Some(action.into());
-        self
+    builder_methods! {
+        actor(actor: impl Into<String>) => actor = Some(actor.into());
+        tenant(tenant: impl Into<String>) => tenant = Some(tenant.into());
+        collection(collection: impl Into<String>) => collection = Some(collection.into());
+        action(action: impl Into<String>) => action = Some(action.into());
     }
 
     fn matches(&self, event: &QueryAuditEvent) -> bool {

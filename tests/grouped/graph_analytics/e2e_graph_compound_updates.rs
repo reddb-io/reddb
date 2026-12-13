@@ -1,24 +1,10 @@
+use crate::support::{exec, only_record, text as text_field};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "{:?}",
-        result.result.records
-    );
-    &result.result.records[0]
 }
 
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
@@ -41,13 +27,6 @@ fn float_field(record: &UnifiedRecord, field: &str) -> f64 {
     match record.get(field) {
         Some(Value::Float(value)) => *value,
         other => panic!("expected {field} float field, got {other:?} in {record:?}"),
-    }
-}
-
-fn text_field(record: &UnifiedRecord, field: &str) -> String {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
     }
 }
 

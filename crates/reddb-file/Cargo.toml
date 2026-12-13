@@ -20,6 +20,7 @@ default = ["full"]
 full = ["dep:fs2"]
 
 [dependencies]
+thiserror.workspace = true
 reddb-types = { workspace = true }
 blake3 = "1"
 crc32fast = "1.5"

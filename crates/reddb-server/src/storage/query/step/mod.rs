@@ -23,6 +23,40 @@
 //! - `LOOP`: Uses loop counters
 //! - `LABELS`: Uses step labels
 
+// Metadata and downcasts shared by the built-in traversal steps.
+// Steps whose names depend on their state provide name() themselves.
+macro_rules! step_metadata {
+    ($($name:literal)?) => {
+        $(fn name(&self) -> &str { $name })?
+
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn labels(&self) -> &[String] {
+            &self.labels
+        }
+
+        fn add_label(&mut self, label: String) {
+            if !self.labels.contains(&label) {
+                self.labels.push(label);
+            }
+        }
+
+        fn clone_step(&self) -> Box<dyn Step> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    };
+}
+
 pub mod barrier;
 pub mod branch;
 pub mod filter;

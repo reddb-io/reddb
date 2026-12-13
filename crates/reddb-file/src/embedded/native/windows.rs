@@ -34,6 +34,13 @@ pub(super) struct CachedProtectedState {
     pub(super) valid_bytes: u64,
 }
 
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "Move the cached file state without a heap allocation on each Windows append"
+    )
+)]
 pub(super) enum ProtectedAppend {
     Cached(CachedProtectedState),
     Fresh(File),

@@ -1,3 +1,4 @@
+use crate::support::http_request_json as http_request;
 // Issue #751 — JSON patch and path helpers for document and KV editors.
 //
 // Pins the structured patch contract that Red UI relies on so it can validate
@@ -15,20 +16,13 @@
 //      failures produce structured UI-safe errors.
 //   5. Tests cover document and KV happy paths plus validation failures.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::TcpListener;
 
 use reddb::server::RedDBServer;
 use reddb::RedDBRuntime;
 use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     let (db, rt) = support::persistent_runtime("json-patch-http");
@@ -37,45 +31,6 @@ fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     let addr = listener.local_addr().expect("local addr").to_string();
     server.serve_in_background_on(listener);
     (db, rt, addr)
-}
-
-fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -> (u16, JsonValue) {
-    let body_text = body.map(|body| body.to_string());
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    if let Some(body_text) = &body_text {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body_text.len(),
-            body_text
-        ));
-    } else {
-        request.push_str("\r\n");
-    }
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    let status = response
-        .split_whitespace()
-        .nth(1)
-        .and_then(|part| part.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or_default();
-    let parsed = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
-    (status, parsed)
 }
 
 fn ddl(addr: &str, sql: &str) {

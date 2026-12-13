@@ -182,24 +182,11 @@ impl OperationContext {
         }
     }
 
-    pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
-        self.audit_principal = principal.into();
-        self
-    }
-
-    pub fn with_connection(mut self, connection_id: u64) -> Self {
-        self.connection_id = Some(connection_id);
-        self
-    }
-
-    pub fn with_xid(mut self, xid: Xid) -> Self {
-        self.xid = Some(xid);
-        self
-    }
-
-    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
-        self.tenant = Some(tenant.into());
-        self
+    builder_methods! {
+        with_principal(principal: impl Into<String>) => audit_principal = principal.into();
+        with_connection(connection_id: u64) => connection_id = Some(connection_id);
+        with_xid(xid: Xid) => xid = Some(xid);
+        with_tenant(tenant: impl Into<String>) => tenant = Some(tenant.into());
     }
 
     pub fn require_write_consent(&self) -> Result<&WriteConsent, crate::api::RedDBError> {

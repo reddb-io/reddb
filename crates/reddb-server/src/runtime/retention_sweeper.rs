@@ -559,6 +559,7 @@ impl RetentionSweeperState {
     }
 
     /// Drop bookkeeping for a collection (DROP TABLE / DROP COLLECTION).
+    #[cfg(test)]
     pub(crate) fn forget(&mut self, collection: &str) {
         self.states.remove(collection);
         self.cursors.remove(collection);

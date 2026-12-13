@@ -132,11 +132,16 @@ test("Test Suite shards on free runners and reports one failure-propagating requ
 
   assert.ok(shards, "ci.yml must define the test-shards matrix job");
   assert.ok(shards.includes(
-    "name: Test Suite ${{ matrix.shard == 'unit' && 'unit' || format('shard ({0}/4)', matrix.shard) }}",
+    "name: Test Suite ${{ matrix.shard == 'unit' && format('unit ({0}/2)', matrix.part) || format('shard ({0}/4)', matrix.shard) }}",
   ));
   assert.match(shards, /^ {4}runs-on: ubuntu-24\.04$/m,
     "test shards must use free GitHub-hosted public runners");
-  assert.match(shards, /shard: \[unit, 1, 2, 3, 4\]/);
+  assert.deepEqual(
+    [...shards.matchAll(/^ +- \{ shard: ([^}]+) \}$/gm)].map(match => match[1]),
+    ["unit, part: 1", "unit, part: 2", "1", "2", "3", "4"],
+  );
+  assert.ok(shards.includes("-E 'not kind(test)' --partition count:${{ matrix.part }}/2"));
+  assert.match(shards, /name: Qualify bounded MCU flash profiles\n\s+if: matrix\.shard == 'unit' && matrix\.part == 1/);
   assert.match(shards, /name: Run non-integration test layer\n\s+if: matrix\.shard == 'unit'/);
   assert.match(shards, /name: Run integration-test shard\n\s+if: matrix\.shard != 'unit'/);
   assert.match(shards, /scripts\/nextest-e2e-shard\.sh "\$\{\{ matrix\.shard \}\}" 4/);

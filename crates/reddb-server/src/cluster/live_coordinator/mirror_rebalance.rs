@@ -25,7 +25,7 @@ impl RangeWriteState {
         let mut needed = match policy {
             CommitPolicy::Local => 0,
             CommitPolicy::AckN(n) => (n as usize).min(addrs.len()),
-            CommitPolicy::Quorum => ((1 + addrs.len()) / 2).max(1).min(addrs.len()),
+            CommitPolicy::Quorum => addrs.len().div_ceil(2).max(1).min(addrs.len()),
             CommitPolicy::RemoteWal => addrs.len(),
         };
         self.include_pending(range.version().value(), &mut addrs, &mut needed);

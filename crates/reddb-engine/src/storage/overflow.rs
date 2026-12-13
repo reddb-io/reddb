@@ -34,52 +34,36 @@ pub const OVERFLOW_PAYLOAD_PER_PAGE: usize = CONTENT_SIZE - OVERFLOW_PAGE_HEADER
 const _: () = assert!(OVERFLOW_PAYLOAD_PER_PAGE == PAGE_SIZE - HEADER_SIZE - OVERFLOW_PAGE_HEADER);
 
 /// Errors returned by overflow-chain operations.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum OverflowError {
     /// Underlying pager call failed.
+    #[error("pager error: {0}")]
     Pager(PagerError),
     /// A page reached while walking the chain is not an Overflow page.
+    #[error("page {page_id} is not an overflow page")]
     NotOverflowPage { page_id: u32 },
     /// A page declared a payload longer than the per-page capacity.
+    #[error(
+        "overflow page {} declares payload_len {} (max {})",
+        page_id,
+        len,
+        OVERFLOW_PAYLOAD_PER_PAGE
+    )]
     PayloadTooLarge { page_id: u32, len: u32 },
     /// The advertised `total_len` disagrees with what the chain actually holds.
+    #[error(
+        "overflow chain length mismatch: expected {} bytes, chain holds {}",
+        expected,
+        actual
+    )]
     LengthMismatch { expected: u64, actual: u64 },
     /// Caller asked to free a non-overflow page as a chain head.
+    #[error("free called with non-overflow head page {page_id}")]
     InvalidHead { page_id: u32 },
     /// A page points back to an already visited member of the same chain.
+    #[error("cyclic overflow chain repeats page {page_id}")]
     CycleDetected { page_id: u32 },
 }
-
-impl std::fmt::Display for OverflowError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Pager(e) => write!(f, "pager error: {}", e),
-            Self::NotOverflowPage { page_id } => {
-                write!(f, "page {} is not an overflow page", page_id)
-            }
-            Self::PayloadTooLarge { page_id, len } => {
-                write!(
-                    f,
-                    "overflow page {} declares payload_len {} (max {})",
-                    page_id, len, OVERFLOW_PAYLOAD_PER_PAGE
-                )
-            }
-            Self::LengthMismatch { expected, actual } => write!(
-                f,
-                "overflow chain length mismatch: expected {} bytes, chain holds {}",
-                expected, actual
-            ),
-            Self::InvalidHead { page_id } => {
-                write!(f, "free called with non-overflow head page {}", page_id)
-            }
-            Self::CycleDetected { page_id } => {
-                write!(f, "cyclic overflow chain repeats page {}", page_id)
-            }
-        }
-    }
-}
-
-impl std::error::Error for OverflowError {}
 
 impl From<PagerError> for OverflowError {
     fn from(e: PagerError) -> Self {

@@ -574,32 +574,21 @@ impl VectorCollection {
 }
 
 /// Vector store errors
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum VectorStoreError {
     /// Dimension mismatch
+    #[error("Dimension mismatch: expected {}, got {}", expected, got)]
     DimensionMismatch { expected: usize, got: usize },
     /// Segment is sealed and cannot accept writes
+    #[error("Segment is sealed")]
     SegmentSealed,
     /// Vector not found
+    #[error("Vector not found: {0}")]
     VectorNotFound(VectorId),
     /// Collection not found
+    #[error("Collection not found: {0}")]
     CollectionNotFound(String),
 }
-
-impl std::fmt::Display for VectorStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DimensionMismatch { expected, got } => {
-                write!(f, "Dimension mismatch: expected {}, got {}", expected, got)
-            }
-            Self::SegmentSealed => write!(f, "Segment is sealed"),
-            Self::VectorNotFound(id) => write!(f, "Vector not found: {}", id),
-            Self::CollectionNotFound(name) => write!(f, "Collection not found: {}", name),
-        }
-    }
-}
-
-impl std::error::Error for VectorStoreError {}
 
 /// Multi-collection vector store
 pub struct VectorStore {

@@ -38,24 +38,15 @@ impl fmt::Debug for Auth {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum HttpError {
+    #[error("network: {0}")]
     Network(String),
+    #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    #[error("decode: {0}")]
     Decode(String),
 }
-
-impl fmt::Display for HttpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Network(m) => write!(f, "network: {m}"),
-            Self::Http { status, body } => write!(f, "HTTP {status}: {body}"),
-            Self::Decode(m) => write!(f, "decode: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for HttpError {}
 
 type Result<T> = std::result::Result<T, HttpError>;
 

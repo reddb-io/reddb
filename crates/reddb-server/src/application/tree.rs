@@ -83,31 +83,13 @@ impl<'a, P: RuntimeTreePort + ?Sized> TreeUseCases<'a, P> {
         Self { runtime }
     }
 
-    pub fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.create_tree(input)
-    }
-
-    pub fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.drop_tree(input)
-    }
-
-    pub fn insert_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.insert_tree_node(input)
-    }
-
-    pub fn move_node(&self, input: MoveTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.move_tree_node(input)
-    }
-
-    pub fn delete_node(&self, input: DeleteTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.delete_tree_node(input)
-    }
-
-    pub fn validate(&self, input: ValidateTreeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.validate_tree(input)
-    }
-
-    pub fn rebalance(&self, input: RebalanceTreeInput) -> RedDBResult<RuntimeQueryResult> {
-        self.runtime.rebalance_tree(input)
+    delegate_use_case_methods! {
+        pub fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn insert_node => insert_tree_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn move_node => move_tree_node(&self, input: MoveTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn delete_node => delete_tree_node(&self, input: DeleteTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn validate => validate_tree(&self, input: ValidateTreeInput) -> RedDBResult<RuntimeQueryResult>;
+        pub fn rebalance => rebalance_tree(&self, input: RebalanceTreeInput) -> RedDBResult<RuntimeQueryResult>;
     }
 }

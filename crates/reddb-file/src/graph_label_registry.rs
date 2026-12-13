@@ -12,29 +12,13 @@ pub struct GraphLabelRegistryEntry {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GraphLabelRegistryFrameError {
+    #[error("graph label too long: {len} bytes (max {max})")]
     LabelTooLong { len: usize, max: usize },
+    #[error("malformed graph label registry at offset {offset}: {reason}")]
     Malformed { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for GraphLabelRegistryFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::LabelTooLong { len, max } => {
-                write!(f, "graph label too long: {len} bytes (max {max})")
-            }
-            Self::Malformed { offset, reason } => {
-                write!(
-                    f,
-                    "malformed graph label registry at offset {offset}: {reason}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for GraphLabelRegistryFrameError {}
 
 pub fn encode_graph_label_registry_frame(
     entries: &[GraphLabelRegistryEntry],

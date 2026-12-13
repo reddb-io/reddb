@@ -485,24 +485,15 @@ fn read_i64_compact(data: &[u8]) -> i64 {
 }
 
 /// Parquet import error
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ParquetError {
+    #[error("I/O error: {0}")]
     Io(String),
+    #[error("Format error: {0}")]
     Format(String),
+    #[error("Import error: {0}")]
     Import(String),
 }
-
-impl std::fmt::Display for ParquetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ParquetError::Io(s) => write!(f, "I/O error: {}", s),
-            ParquetError::Format(s) => write!(f, "Format error: {}", s),
-            ParquetError::Import(s) => write!(f, "Import error: {}", s),
-        }
-    }
-}
-
-impl std::error::Error for ParquetError {}
 
 #[cfg(test)]
 mod tests {

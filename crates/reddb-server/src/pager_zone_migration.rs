@@ -54,69 +54,46 @@ pub struct ZoneMigrationReport {
     pub manifest_recovered_from_shadow: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ZoneMigrationError {
     /// The data file does not exist.
+    #[error("no store at {}", .0.display())]
     MissingStore(PathBuf),
     /// No retired sidecar is present, so there is nothing to migrate.
+    #[error("{} carries no retired rdb-hdr/rdb-meta sidecar for this migration", .0.display())]
     NotALegacyStore(PathBuf),
     /// The store is already zoned (a valid superblock zone is present).
+    #[error("{} already has a valid superblock zone; migrating again would discard it", .0.display())]
     AlreadyZoned(PathBuf),
     /// No usable database header survives in page 0 or the `rdb-hdr` shadow.
-    HeaderUnrecoverable(PathBuf),
-    /// This tool cannot relocate pages from the pre-phase-3 layout.
-    PrePhase3Unsupported {
-        path: PathBuf,
-        version: u32,
-    },
-    /// A legacy DWB sidecar needs recovery before the layout can be changed.
-    LegacyDwbUnsupported(PathBuf),
-    Io(std::io::Error),
-}
-
-impl std::fmt::Display for ZoneMigrationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingStore(path) => write!(f, "no store at {}", path.display()),
-            Self::NotALegacyStore(path) => write!(
-                f,
-                "{} carries no retired rdb-hdr/rdb-meta sidecar for this migration",
-                path.display()
-            ),
-            Self::AlreadyZoned(path) => write!(
-                f,
-                "{} already has a valid superblock zone; migrating again would discard it",
-                path.display()
-            ),
-            Self::HeaderUnrecoverable(path) => write!(
-                f,
-                "neither page 0 of {} nor its rdb-hdr shadow holds a readable database \
+    #[error(
+        "neither page 0 of {} nor its rdb-hdr shadow holds a readable database \
                  header, so no superblock can be seeded from this store. This is a damaged \
                  store. Preserve the database and its recovery files; restore from a \
                  verified backup",
-                path.display()
-            ),
-            Self::PrePhase3Unsupported { path, version } => write!(
-                f,
-                "{} uses pre-phase-3 pager version {version:#010x}; this migration tool \
+        .0.display()
+    )]
+    HeaderUnrecoverable(PathBuf),
+    /// This tool cannot relocate pages from the pre-phase-3 layout.
+    #[error(
+        "{} uses pre-phase-3 pager version {version:#010x}; this migration tool \
                  cannot relocate its pages or recovery state. The source was not changed; \
                  retain its complete backup and use the original engine until a qualified \
                  conversion is available",
-                path.display()
-            ),
-            Self::LegacyDwbUnsupported(path) => write!(
-                f,
-                "{} is a legacy double-write sidecar; this migration tool cannot verify or \
+        path.display()
+    )]
+    PrePhase3Unsupported { path: PathBuf, version: u32 },
+    /// A legacy DWB sidecar needs recovery before the layout can be changed.
+    #[error(
+        "{} is a legacy double-write sidecar; this migration tool cannot verify or \
                  recover its contents. The source was not changed; retain the complete \
                  store until a qualified conversion is available",
-                path.display()
-            ),
-            Self::Io(err) => write!(f, "io error: {err}"),
-        }
-    }
+        .0.display()
+    )]
+    LegacyDwbUnsupported(PathBuf),
+    #[error("io error: {0}")]
+    Io(std::io::Error),
 }
-
-impl std::error::Error for ZoneMigrationError {}
 
 impl From<std::io::Error> for ZoneMigrationError {
     fn from(err: std::io::Error) -> Self {

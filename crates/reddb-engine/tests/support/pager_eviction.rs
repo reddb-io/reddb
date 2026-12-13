@@ -44,6 +44,16 @@ fn page(id: u32, value: &[u8], lsn: u64) -> Page {
     page
 }
 
+fn home_writes(ops: &[Operation], min_page_id: u32) -> Vec<u64> {
+    let min_offset = u64::from(min_page_id) * PAGE_SIZE as u64;
+    ops.iter()
+        .filter_map(|op| match op {
+            Operation::Write(offset, PAGE_SIZE) if *offset >= min_offset => Some(*offset),
+            _ => None,
+        })
+        .collect()
+}
+
 fn seed<W: WalBarrier>(barrier: W, lsn: u64) -> (Pager<MemoryFile, W>, Vec<u32>) {
     let pager = Pager::open_owned(
         MemoryFile::default(),
@@ -53,20 +63,21 @@ fn seed<W: WalBarrier>(barrier: W, lsn: u64) -> (Pager<MemoryFile, W>, Vec<u32>)
         true,
     )
     .expect("create pager");
-    let mut ids = Vec::new();
     // More than one cache generation leaves published pages available for
     // read/write admissions as well as new allocations. The last generation
     // fills every shard, so no test depends on the SIEVE victim choice.
-    for _ in 0..pager.cache_capacity() * 2 {
-        let id = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate source")
-            .page_id();
-        pager
-            .write_page(id, page(id, b"before", 0))
-            .expect("seed source");
-        ids.push(id);
-    }
+    let ids: Vec<_> = (0..pager.cache_capacity() * 2)
+        .map(|_| {
+            let id = pager
+                .allocate_page(PageType::BTreeLeaf)
+                .expect("allocate source")
+                .page_id();
+            pager
+                .write_page(id, page(id, b"before", 0))
+                .expect("seed source");
+            id
+        })
+        .collect();
     pager.sync().expect("publish baseline");
     let capacity = pager.cache_capacity();
     for &id in &ids[ids.len() - capacity..] {
@@ -210,16 +221,12 @@ pub fn pager_dirty_eviction_obeys_wal_barrier() {
                 assert!(
                     matches!(operations[2], Operation::Write(offset, PAGE_SIZE) if offset >= u64::from(ids[0]) * PAGE_SIZE as u64)
                 );
-                let barriers = operations
-                    .iter()
-                    .filter(|operation| **operation == Operation::Sync)
-                    .count();
                 assert_eq!(
-                    barriers, 3,
+                    super::sync_count(&operations),
+                    3,
                     "one bounded eviction frame retains every barrier"
                 );
-                let homes = operations.iter().filter(|operation| matches!(operation,
-                    Operation::Write(offset, PAGE_SIZE) if *offset >= u64::from(ids[0]) * PAGE_SIZE as u64)).count();
+                let homes = home_writes(&operations, ids[0]).len();
                 assert!(
                     (1..=pager_io::DWB_MAX_PAGES_PER_FRAME).contains(&homes),
                     "publish a bounded eviction batch, got {homes} images"
@@ -242,15 +249,14 @@ pub fn pager_sparse_dirty_pages_share_a_protected_batch() {
         true,
     )
     .expect("create sparse dirty fixture");
-    let mut ids = Vec::new();
-    for _ in 0..pager.cache_capacity() {
-        ids.push(
+    let ids: Vec<_> = (0..pager.cache_capacity())
+        .map(|_| {
             pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate baseline")
-                .page_id(),
-        );
-    }
+                .page_id()
+        })
+        .collect();
     pager.sync().expect("publish clean cache");
     let dirty: Vec<_> = ids.iter().copied().step_by(67).collect();
     for &id in &dirty {
@@ -265,12 +271,8 @@ pub fn pager_sparse_dirty_pages_share_a_protected_batch() {
     pager.flush().expect("publish sparse dirty pages");
     pager.with_file(|file| {
         let operations = file.operations.borrow();
-        let barriers = operations.iter().filter(|operation| **operation == Operation::Sync).count();
-        assert_eq!(barriers, 3, "one frame needs stage, home and clear barriers; clean cache pages must not split it");
-        let homes: Vec<_> = operations.iter().filter_map(|operation| match operation {
-            Operation::Write(offset, PAGE_SIZE) if *offset >= u64::from(ids[0]) * PAGE_SIZE as u64 => Some(*offset),
-            _ => None,
-        }).collect();
+        assert_eq!(super::sync_count(&operations), 3, "one frame needs stage, home and clear barriers; clean cache pages must not split it");
+        let homes = home_writes(&operations, ids[0]);
         assert_eq!(homes.len(), dirty.len(), "flush only dirty images");
         assert!(homes.windows(2).all(|pair| pair[0] < pair[1]), "publish homes in ascending physical order");
     }).expect("verify bounded ordered I/O");
@@ -296,15 +298,14 @@ pub fn pager_eviction_batch_stays_within_one_frame() {
         true,
     )
     .expect("create bounded eviction fixture");
-    let mut ids = Vec::new();
-    for _ in 0..pager.cache_capacity() {
-        ids.push(
+    let ids: Vec<_> = (0..pager.cache_capacity())
+        .map(|_| {
             pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate baseline")
-                .page_id(),
-        );
-    }
+                .page_id()
+        })
+        .collect();
     pager.sync().expect("publish baseline");
     for &id in &ids {
         pager
@@ -320,22 +321,9 @@ pub fn pager_eviction_batch_stays_within_one_frame() {
     pager
         .with_file(|file| {
             let operations = file.operations.borrow();
+            assert_eq!(super::sync_count(&operations), 3);
             assert_eq!(
-                operations
-                    .iter()
-                    .filter(|operation| **operation == Operation::Sync)
-                    .count(),
-                3
-            );
-            let homes = operations
-                .iter()
-                .filter(|operation| {
-                    matches!(operation,
-            Operation::Write(offset, PAGE_SIZE) if *offset >= u64::from(ids[0]) * PAGE_SIZE as u64)
-                })
-                .count();
-            assert_eq!(
-                homes,
+                home_writes(&operations, ids[0]).len(),
                 pager_io::DWB_MAX_PAGES_PER_FRAME,
                 "one victim plus a bounded resident batch"
             );

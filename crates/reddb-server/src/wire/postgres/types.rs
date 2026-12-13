@@ -14,7 +14,6 @@ use crate::runtime::query_request::ParamValue;
 use reddb_types::Value;
 
 /// A subset of PG type OIDs that cover every case we need to encode.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PgOid {
     Bool = 16,

@@ -194,12 +194,8 @@ pub(crate) fn runtime_vector_matches(
             // last-chance unblock so a SEARCH after restart on a
             // single-vector collection never spuriously 503s.
             state.ensure_populated(&db.store(), &query.collection)?;
-            if !state.is_ready() {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "NOT_READY: vector.turbo collection '{}' is rebuilding (turbo index recovery); retry shortly",
-                    query.collection
-                )));
-            }
+            reject_if!(!state.is_ready(), InvalidOperation, "NOT_READY: vector.turbo collection '{}' is rebuilding (turbo index recovery); retry shortly",
+                    query.collection);
         }
         // TurboQuant returns *approximate* (quantised) scores; on small or
         // low-dimensional collections the quantisation collapses the scores

@@ -14,7 +14,6 @@
 //!   * AES-GCM tag accidentally being split across pages without
 //!     reassembly (would surface as a Decryption error).
 
-#[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
 

@@ -7,10 +7,13 @@ use super::*;
 use crate::replication::fence::{FileTermStore, SharedTermStore, TermFence};
 use crate::replication::primary::PrimaryReplication;
 use crate::replication::quorum::QuorumCoordinator;
+#[cfg(any(windows, test))]
 use crate::replication::swap_db::ExclusiveSwapError;
 use crate::replication::ReplicationRole;
 
+#[cfg(windows)]
 const ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
 const ONLINE_REBOOTSTRAP_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 pub(super) struct ReplicaLoopHandle {
@@ -648,7 +651,7 @@ impl RedDBRuntime {
             }
             #[cfg(windows)]
             {
-                // On Windows, OS byte-range locks on the `.rdb` and `.rdb-uwal`
+                // On Windows, OS byte-range locks on the database and WAL
                 // handles prevent `fs::rename` while any `Arc<UnifiedStore>` or
                 // `Arc<RedDB>` remains alive. Detach runtime-owned store clones
                 // and run a deadlock-free exclusive cutover retry loop.

@@ -71,22 +71,13 @@ impl HnswConfig {
         }
     }
 
-    /// Set the distance metric
-    pub fn with_metric(mut self, metric: DistanceMetric) -> Self {
-        self.metric = metric;
-        self
-    }
-
-    /// Set ef_construction
-    pub fn with_ef_construction(mut self, ef: usize) -> Self {
-        self.ef_construction = ef;
-        self
-    }
-
-    /// Set ef_search
-    pub fn with_ef_search(mut self, ef: usize) -> Self {
-        self.ef_search = ef;
-        self
+    builder_methods! {
+        /// Set the distance metric
+        with_metric(metric: DistanceMetric) => metric = metric;
+        /// Set ef_construction
+        with_ef_construction(ef: usize) => ef_construction = ef;
+        /// Set ef_search
+        with_ef_search(ef: usize) => ef_search = ef;
     }
 }
 

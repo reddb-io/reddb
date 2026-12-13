@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[path = "grouped/probabilistic/e2e_issue_542_probabilistic_commands.rs"]
 mod e2e_issue_542_probabilistic_commands;
 

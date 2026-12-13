@@ -4,9 +4,7 @@
 //! `SHOW CONFIG <key>` (populated into red.config if absent). Tier B
 //! keys stay silent until a user `SET CONFIG` writes them.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{RedDBOptions, RedDBRuntime};
 

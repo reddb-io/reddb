@@ -60,140 +60,7 @@ use reddb_types::Value;
 /// Worst case O(n) where n = input length, O(1) state. No
 /// allocation beyond the output string.
 pub fn normalize_cache_key(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut last_was_space = true; // suppress leading space
-    let mut preserve_numeric_literal = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        // Whitespace collapse.
-        if b.is_ascii_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Single-quoted string: scan to matching quote, emit `?`.
-        if b == b'\'' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    // SQL escape: two consecutive quotes is a
-                    // literal quote inside the string. Skip both
-                    // and continue scanning.
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push('?');
-            last_was_space = false;
-            continue;
-        }
-
-        // Double-quoted string (identifier in SQL-92; still
-        // handled as opaque here — quoted identifiers are
-        // case-sensitive so we emit them verbatim).
-        if b == b'"' {
-            let start = i;
-            i = quoted_identifier_end(bytes, i);
-            out.push_str(&sql[start..i]);
-            last_was_space = false;
-            continue;
-        }
-
-        // Numeric literal: integer, float, or scientific.
-        // Optional leading sign is NOT consumed here because it
-        // could be a binary operator; we only canonicalise
-        // digit-led runs.
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit()
-                    || bytes[i] == b'.'
-                    || bytes[i] == b'e'
-                    || bytes[i] == b'E'
-                    || bytes[i] == b'+'
-                    || bytes[i] == b'-')
-            {
-                // Only consume + / - when immediately following
-                // e / E (scientific notation exponent sign).
-                if bytes[i] == b'+' || bytes[i] == b'-' {
-                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                    if prev != b'e' && prev != b'E' {
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            if preserve_numeric_literal {
-                out.push_str(&sql[start..i]);
-                preserve_numeric_literal = false;
-            } else {
-                out.push('?');
-            }
-            last_was_space = false;
-            continue;
-        }
-
-        // Identifier / keyword run.
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &sql[start..i];
-            // Case-insensitive keyword canonicalisation for the
-            // three literal keywords TRUE / FALSE / NULL.
-            if word.eq_ignore_ascii_case("true")
-                || word.eq_ignore_ascii_case("false")
-                || word.eq_ignore_ascii_case("null")
-            {
-                out.push('?');
-                preserve_numeric_literal = false;
-            } else if is_cache_key_keyword(word) {
-                push_uppercase(&mut out, word);
-                preserve_numeric_literal =
-                    word.eq_ignore_ascii_case("limit") || word.eq_ignore_ascii_case("offset");
-            } else {
-                out.push_str(word);
-                preserve_numeric_literal = false;
-            }
-            last_was_space = false;
-            continue;
-        }
-
-        // Everything else (punctuation, operators, parens, or non-ASCII text).
-        // Emit verbatim as valid UTF-8 scalar values (never cast raw UTF-8
-        // continuation bytes via `b as char`).
-        if b.is_ascii() {
-            out.push(b as char);
-            i += 1;
-        } else {
-            let ch = sql[i..].chars().next().expect("valid UTF-8 char boundary");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        preserve_numeric_literal = false;
-        last_was_space = false;
-    }
-
-    // Trim a single trailing space so `SELECT 1 ` and
-    // `SELECT 1` collapse.
-    if out.ends_with(' ') {
-        out.pop();
-    }
-
-    out
+    scan_cache_key::<false>(sql).0
 }
 
 /// Returns true when two raw SQL strings would hit the same
@@ -214,6 +81,11 @@ pub fn same_cache_key(a: &str, b: &str) -> bool {
 /// On the plan-cache HIT path (every UPDATE / repeat SELECT in a
 /// hot loop) this saves one full lex of the query text per hit.
 pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
+    scan_cache_key::<true>(sql)
+}
+
+// Key-only lookups skip literal allocation and numeric conversion.
+fn scan_cache_key<const BIND: bool>(sql: &str) -> (String, Vec<Value>) {
     let mut out = String::with_capacity(sql.len());
     let mut binds: Vec<Value> = Vec::new();
     let bytes = sql.as_bytes();
@@ -242,9 +114,11 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
             while i < bytes.len() {
                 if bytes[i] == b'\'' {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        let acc = literal.get_or_insert_with(String::new);
-                        acc.push_str(&sql[chunk_start..i]);
-                        acc.push('\'');
+                        if BIND {
+                            let acc = literal.get_or_insert_with(String::new);
+                            acc.push_str(&sql[chunk_start..i]);
+                            acc.push('\'');
+                        }
                         i += 2;
                         chunk_start = i;
                         continue;
@@ -253,17 +127,19 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
                 }
                 i += 1;
             }
-            let value = match literal {
-                Some(mut s) => {
-                    s.push_str(&sql[chunk_start..i]);
-                    s
-                }
-                None => sql[chunk_start..i].to_string(),
-            };
+            if BIND {
+                let value = match literal {
+                    Some(mut s) => {
+                        s.push_str(&sql[chunk_start..i]);
+                        s
+                    }
+                    None => sql[chunk_start..i].to_string(),
+                };
+                binds.push(Value::text(value));
+            }
             if i < bytes.len() && bytes[i] == b'\'' {
                 i += 1;
             }
-            binds.push(Value::text(value));
             out.push('?');
             last_was_space = false;
             continue;
@@ -301,14 +177,16 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
                 preserve_numeric_literal = false;
             } else {
                 out.push('?');
-                if lit.contains('.') || lit.contains('e') || lit.contains('E') {
-                    if let Ok(v) = lit.parse::<f64>() {
-                        binds.push(Value::Float(v));
+                if BIND {
+                    if lit.contains('.') || lit.contains('e') || lit.contains('E') {
+                        if let Ok(v) = lit.parse::<f64>() {
+                            binds.push(Value::Float(v));
+                        }
+                    } else if let Ok(v) = lit.parse::<i64>() {
+                        binds.push(Value::Integer(v));
+                    } else if let Ok(v) = lit.parse::<u64>() {
+                        binds.push(Value::UnsignedInteger(v));
                     }
-                } else if let Ok(v) = lit.parse::<i64>() {
-                    binds.push(Value::Integer(v));
-                } else if let Ok(v) = lit.parse::<u64>() {
-                    binds.push(Value::UnsignedInteger(v));
                 }
             }
             last_was_space = false;
@@ -323,15 +201,21 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
             let word = &sql[start..i];
             if word.eq_ignore_ascii_case("true") {
                 out.push('?');
-                binds.push(Value::Boolean(true));
+                if BIND {
+                    binds.push(Value::Boolean(true));
+                }
                 preserve_numeric_literal = false;
             } else if word.eq_ignore_ascii_case("false") {
                 out.push('?');
-                binds.push(Value::Boolean(false));
+                if BIND {
+                    binds.push(Value::Boolean(false));
+                }
                 preserve_numeric_literal = false;
             } else if word.eq_ignore_ascii_case("null") {
                 out.push('?');
-                binds.push(Value::Null);
+                if BIND {
+                    binds.push(Value::Null);
+                }
                 preserve_numeric_literal = false;
             } else if is_cache_key_keyword(word) {
                 push_uppercase(&mut out, word);

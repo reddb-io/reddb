@@ -18,38 +18,92 @@ use std::sync::{Mutex, RwLock};
 mod batch;
 
 /// Pager error types
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PagerError {
     /// I/O error
-    Io(std::io::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     /// Page error
-    Page(PageError),
+    #[error("Page error: {0}")]
+    Page(#[from] PageError),
     /// Invalid database file
+    #[error("Invalid database: {0}")]
     InvalidDatabase(String),
     /// Database is read-only
+    #[error("Database is read-only")]
     ReadOnly,
     /// Page not found
+    #[error("Page {0} not found")]
     PageNotFound(u32),
     /// Database is locked
+    #[error("Database is locked")]
     Locked,
     /// A Mutex or RwLock was poisoned (another thread panicked while holding it)
+    #[error("Internal lock poisoned (concurrent thread panicked)")]
     LockPoisoned,
     /// Database is encrypted but no key was supplied.
+    #[error("Database is encrypted but no key was supplied (set PagerConfig::encryption)")]
     EncryptionRequired,
     /// Plain (unencrypted) database opened with an encryption key.
+    #[error("Plain (unencrypted) database opened with an encryption key — refusing")]
     PlainDatabaseRefusesKey,
     /// Encryption key validation failed for an encrypted database.
+    #[error("Encryption key validation failed for this database")]
     InvalidKey,
     /// Both superblock copies failed validation (ADR 0074 §2).
+    #[error(
+        "superblock zone of {} is unrecoverable: both ping-pong copies failed \
+                 validation, so no generation can be trusted to root the store. The store \
+                 will not be opened. Preserve the database and its recovery files; \
+                 restore from a verified backup.",
+        .0.display()
+    )]
     SuperblockZoneUnrecoverable(PathBuf),
     /// The internal manifest zone failed its checksum (ADR 0074 §2).
+    #[error(
+        "internal manifest zone of {} failed its checksum: the zone that names \
+                 collections, indexes and the checkpoint boundary cannot be trusted, so no \
+                 rows are returned. Preserve the database and its recovery files; \
+                 restore from a verified backup.",
+        .0.display()
+    )]
     ManifestZoneCorrupt(PathBuf),
     /// The in-file double-write zone failed validation (ADR 0074 §2).
+    #[error(
+        "double-write zone of {} failed validation: page recovery cannot prove \
+                 whether the protected in-place write completed. The store will not be opened \
+                 silently. Preserve the database and its recovery files; restore from \
+                 a verified backup.",
+        .0.display()
+    )]
     DwbZoneCorrupt(PathBuf),
     /// The store still carries a retired phase-1 pager sidecar (ADR 0038 §4).
+    #[error(
+        "refusing to open a legacy sidecar-backed store: found {}. The superblock \
+                 pair, internal manifest, and double-write recovery state now live inside the \
+                 .rdb file (ADR 0038 §2/§4), \
+                 and the engine never reads the retired sidecars silently. Convert the store \
+                 first with the offline migration tool \
+                 (`reddb_server::pager_zone_migration::migrate_to_zoned`); it is reversible.",
+        sidecar.display()
+    )]
     LegacySidecarStore { sidecar: PathBuf },
     /// The store predates the phase-3 in-file DWB layout marker (ADR 0038 §4).
+    #[error(
+        "refusing to open a pre-phase-3 paged store: {} does not carry the layout marker \
+                 for the in-file double-write zone. Convert the store first with the offline \
+                 migration tool (`reddb_server::pager_zone_migration::migrate_to_zoned`); it is \
+                 reversible.",
+        path.display()
+    )]
     LegacyPagedStore { path: PathBuf },
+}
+
+fn invalid_database_if(invalid: bool, message: &str) -> Result<(), PagerError> {
+    if invalid {
+        return Err(PagerError::InvalidDatabase(message.into()));
+    }
+    Ok(())
 }
 
 /// A contiguous run of database pages reserved for vector-turbo payloads.
@@ -57,93 +111,6 @@ pub enum PagerError {
 pub struct ExtentId {
     pub start_page: u32,
     pub n_pages: u32,
-}
-
-impl std::fmt::Display for PagerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {}", e),
-            Self::Page(e) => write!(f, "Page error: {}", e),
-            Self::InvalidDatabase(msg) => write!(f, "Invalid database: {}", msg),
-            Self::ReadOnly => write!(f, "Database is read-only"),
-            Self::PageNotFound(id) => write!(f, "Page {} not found", id),
-            Self::Locked => write!(f, "Database is locked"),
-            Self::LockPoisoned => write!(f, "Internal lock poisoned (concurrent thread panicked)"),
-            Self::EncryptionRequired => write!(
-                f,
-                "Database is encrypted but no key was supplied (set PagerConfig::encryption)"
-            ),
-            Self::PlainDatabaseRefusesKey => write!(
-                f,
-                "Plain (unencrypted) database opened with an encryption key — refusing"
-            ),
-            Self::InvalidKey => write!(f, "Encryption key validation failed for this database"),
-            Self::SuperblockZoneUnrecoverable(path) => write!(
-                f,
-                "superblock zone of {} is unrecoverable: both ping-pong copies failed \
-                 validation, so no generation can be trusted to root the store. The store \
-                 will not be opened. Preserve the database and its recovery files; \
-                 restore from a verified backup.",
-                path.display()
-            ),
-            Self::ManifestZoneCorrupt(path) => write!(
-                f,
-                "internal manifest zone of {} failed its checksum: the zone that names \
-                 collections, indexes and the checkpoint boundary cannot be trusted, so no \
-                 rows are returned. Preserve the database and its recovery files; \
-                 restore from a verified backup.",
-                path.display()
-            ),
-            Self::DwbZoneCorrupt(path) => write!(
-                f,
-                "double-write zone of {} failed validation: page recovery cannot prove \
-                 whether the protected in-place write completed. The store will not be opened \
-                 silently. Preserve the database and its recovery files; restore from \
-                 a verified backup.",
-                path.display()
-            ),
-            Self::LegacySidecarStore { sidecar } => write!(
-                f,
-                "refusing to open a legacy sidecar-backed store: found {}. The superblock \
-                 pair, internal manifest, and double-write recovery state now live inside the \
-                 .rdb file (ADR 0038 §2/§4), \
-                 and the engine never reads the retired sidecars silently. Convert the store \
-                 first with the offline migration tool \
-                 (`reddb_server::pager_zone_migration::migrate_to_zoned`); it is reversible.",
-                sidecar.display()
-            ),
-            Self::LegacyPagedStore { path } => write!(
-                f,
-                "refusing to open a pre-phase-3 paged store: {} does not carry the layout marker \
-                 for the in-file double-write zone. Convert the store first with the offline \
-                 migration tool (`reddb_server::pager_zone_migration::migrate_to_zoned`); it is \
-                 reversible.",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PagerError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Page(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for PagerError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<PageError> for PagerError {
-    fn from(e: PageError) -> Self {
-        Self::Page(e)
-    }
 }
 
 impl From<pager_io::PagerIoError> for PagerError {
@@ -386,11 +353,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         wal: W,
         create: bool,
     ) -> Result<Self, PagerError> {
-        if create && file.file_len()? != 0 {
-            return Err(PagerError::InvalidDatabase(
-                "new pager file is not empty".into(),
-            ));
-        }
+        invalid_database_if(
+            create && file.file_len()? != 0,
+            "new pager file is not empty",
+        )?;
         let pager = Self {
             path,
             file: Mutex::new(file),
@@ -606,17 +572,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let (_, image) = self.newest_superblock()?;
         let header = reddb_file::decode_published_database_header(&image)
             .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
-        if header.is_recovery_read_only() && !self.config.read_only {
-            return Err(PagerError::InvalidDatabase(
-                "recovered database is read-only; export verified data into a new store".into(),
-            ));
-        }
-        if header.requires_disk_residency() && !self.config.disk_residency && !self.config.read_only
-        {
-            return Err(PagerError::InvalidDatabase(
-                "prepared disk-resident database requires a disk-resident writer".into(),
-            ));
-        }
+        invalid_database_if(
+            header.is_recovery_read_only() && !self.config.read_only,
+            "recovered database is read-only; export verified data into a new store",
+        )?;
+        invalid_database_if(
+            header.requires_disk_residency()
+                && !self.config.disk_residency
+                && !self.config.read_only,
+            "prepared disk-resident database requires a disk-resident writer",
+        )?;
         if header.version < PHASE3_DWB_ZONE_FILE_VERSION {
             return Err(PagerError::LegacyPagedStore {
                 path: self.path.clone(),
@@ -689,22 +654,19 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
-        if version == reddb_file::file_format::PAGE_RECOVERY_READ_ONLY_FILE_VERSION {
-            return Err(PagerError::InvalidDatabase(
-                "recovery read-only format is reserved".into(),
-            ));
-        }
-        if !(PHASE3_DWB_ZONE_FILE_VERSION..=reddb_file::PAGE_FILE_VERSION).contains(&version) {
-            return Err(PagerError::InvalidDatabase(
-                "unsupported file format fence".into(),
-            ));
-        }
+        invalid_database_if(
+            version == reddb_file::file_format::PAGE_RECOVERY_READ_ONLY_FILE_VERSION,
+            "recovery read-only format is reserved",
+        )?;
+        invalid_database_if(
+            !(PHASE3_DWB_ZONE_FILE_VERSION..=reddb_file::PAGE_FILE_VERSION).contains(&version),
+            "unsupported file format fence",
+        )?;
         let current = self.header_read()?.clone();
-        if version < current.version {
-            return Err(PagerError::InvalidDatabase(
-                "file format downgrade is not supported".into(),
-            ));
-        }
+        invalid_database_if(
+            version < current.version,
+            "file format downgrade is not supported",
+        )?;
         let legacy_disk_residency =
             reddb_file::file_format::page_format_is_disk_resident(current.version);
         let required_capabilities = current.required_capabilities
@@ -721,11 +683,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             } else {
                 required_capabilities & reddb_file::FILE_CAPABILITY_DISK_RESIDENCY != 0
             };
-        if requires_disk_residency && !self.config.disk_residency {
-            return Err(PagerError::InvalidDatabase(
-                "disk-residency format requires a disk-resident writer".into(),
-            ));
-        }
+        invalid_database_if(
+            requires_disk_residency && !self.config.disk_residency,
+            "disk-residency format requires a disk-resident writer",
+        )?;
         if version == current.version && required_capabilities == current.required_capabilities {
             return Ok(());
         }
@@ -783,11 +744,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         let current = self.header_read()?.clone();
-        if current.is_recovery_read_only() {
-            return Err(PagerError::InvalidDatabase(
-                "recovery read-only format cannot enable capabilities".into(),
-            ));
-        }
+        invalid_database_if(
+            current.is_recovery_read_only(),
+            "recovery read-only format cannot enable capabilities",
+        )?;
         let legacy_disk_residency =
             reddb_file::file_format::page_format_is_disk_resident(current.version);
         let required = current.required_capabilities
@@ -803,17 +763,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if required == current.required_capabilities && version == current.version {
             return Ok(());
         }
-        if required & reddb_file::FILE_CAPABILITY_DISK_RESIDENCY != 0 && !self.config.disk_residency
-        {
-            return Err(PagerError::InvalidDatabase(
-                "disk-residency capability requires a disk-resident writer".into(),
-            ));
-        }
-        if self.batch_active()? {
-            return Err(PagerError::InvalidDatabase(
-                "capability publication requires no active prepared batch".into(),
-            ));
-        }
+        invalid_database_if(
+            required & reddb_file::FILE_CAPABILITY_DISK_RESIDENCY != 0
+                && !self.config.disk_residency,
+            "disk-residency capability requires a disk-resident writer",
+        )?;
+        invalid_database_if(
+            self.batch_active()?,
+            "capability publication requires no active prepared batch",
+        )?;
 
         let _publication = self
             .superblock_publication
@@ -842,11 +800,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                             & reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION
                             == 0
                     {
-                        if !self.dwb_enabled {
-                            return Err(PagerError::InvalidDatabase(
-                                "DWB generation authority requires protected page writes".into(),
-                            ));
-                        }
+                        invalid_database_if(
+                            !self.dwb_enabled,
+                            "DWB generation authority requires protected page writes",
+                        )?;
                         reddb_file::file_format::set_database_header_dwb_publication(image, None)
                             .map_err(|error| PagerError::InvalidDatabase(error.to_string()))?;
                     }
@@ -1264,11 +1221,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                     }
                     other => other,
                 })?;
-                if trunk.page_id() != trunk_id {
-                    return Err(PagerError::InvalidDatabase(
-                        "misdirected freelist trunk".into(),
-                    ));
-                }
+                invalid_database_if(trunk.page_id() != trunk_id, "misdirected freelist trunk")?;
 
                 // Persist ownership of every page detached from the trunk
                 // before either superblock stops naming that trunk.
@@ -1280,11 +1233,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 let mut seen = std::collections::HashSet::new();
                 let page_count = self.page_count()?;
                 while let Some(id) = detached.allocate() {
-                    if id < FIRST_ALLOCATABLE_PAGE || id >= page_count || !seen.insert(id) {
-                        return Err(PagerError::InvalidDatabase(
-                            "invalid freelist trunk page".into(),
-                        ));
-                    }
+                    invalid_database_if(
+                        id < FIRST_ALLOCATABLE_PAGE || id >= page_count || !seen.insert(id),
+                        "invalid freelist trunk page",
+                    )?;
                     pages.push(id);
                 }
                 let mut journaled = false;
@@ -1403,11 +1355,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
-        if n_pages == 0 {
-            return Err(PagerError::InvalidDatabase(
-                "contiguous extent must reserve at least one page".to_string(),
-            ));
-        }
+        invalid_database_if(
+            n_pages == 0,
+            "contiguous extent must reserve at least one page",
+        )?;
 
         let start_page = {
             let mut header = self.header_write()?;
@@ -1437,11 +1388,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// Free a page (return to freelist)
     pub fn free_page(&self, page_id: u32) -> Result<(), PagerError> {
-        if self.batch_active()? {
-            return Err(PagerError::InvalidDatabase(
-                "prepared DWB batches cannot retire published pages".into(),
-            ));
-        }
+        invalid_database_if(
+            self.batch_active()?,
+            "prepared DWB batches cannot retire published pages",
+        )?;
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
         if self.config.read_only {
@@ -1453,11 +1403,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?;
         if deferred.enabled {
-            if page_id < FIRST_ALLOCATABLE_PAGE || page_id >= self.page_count()? {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid deferred free page".into(),
-                ));
-            }
+            invalid_database_if(
+                page_id < FIRST_ALLOCATABLE_PAGE || page_id >= self.page_count()?,
+                "invalid deferred free page",
+            )?;
             // The host waits for this record only once the generation is
             // published: see `WalBarrier::retire_deferred_page`.
             self.record_ownership(|wal| wal.retire_deferred_page(page_id))?;
@@ -1507,14 +1456,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn restore_deferred_reclamation(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let count = self.page_count()?;
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= count)
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid persisted deferred free page".into(),
-            ));
-        }
+        invalid_database_if(
+            pages
+                .iter()
+                .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= count),
+            "invalid persisted deferred free page",
+        )?;
         let mut deferred = self
             .deferred_reclamation
             .lock()
@@ -1575,14 +1522,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         let page_count = self.page_count()?;
         let mut seen = std::collections::HashSet::with_capacity(pages.len());
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !seen.insert(*id))
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid retirement intent".into(),
-            ));
-        }
+        invalid_database_if(
+            pages
+                .iter()
+                .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !seen.insert(*id)),
+            "invalid retirement intent",
+        )?;
         self.record_ownership(|wal| wal.retire_pages(pages))
     }
 
@@ -1610,59 +1555,43 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             return Err(PagerError::ReadOnly);
         }
         let page_count = self.page_count()?;
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count)
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid retired page range".into(),
-            ));
-        }
+        invalid_database_if(
+            pages
+                .iter()
+                .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count),
+            "invalid retired page range",
+        )?;
         let mut seen = std::collections::HashSet::with_capacity(pages.len());
-        if pages.iter().any(|id| !seen.insert(*id)) {
-            return Err(PagerError::InvalidDatabase("duplicate retired page".into()));
-        }
+        invalid_database_if(
+            pages.iter().any(|id| !seen.insert(*id)),
+            "duplicate retired page",
+        )?;
         let mut freelist = self.freelist_write()?;
-        if freelist.contains_any(&seen) {
-            return Err(PagerError::InvalidDatabase(
-                "retired page is already free".into(),
-            ));
-        }
+        invalid_database_if(freelist.contains_any(&seen), "retired page is already free")?;
         // Some free pages remain in on-disk trunks until allocation reaches
         // them. Check those too before changing the cache or the allocator.
         // The allocator lock prevents concurrent consumption or publication.
         let mut trunk_id = freelist.trunk_head();
         let mut visited = std::collections::HashSet::new();
         while trunk_id != 0 && !seen.is_empty() {
-            if trunk_id < FIRST_ALLOCATABLE_PAGE
-                || trunk_id >= page_count
-                || !visited.insert(trunk_id)
-            {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid freelist trunk chain".into(),
-                ));
-            }
+            invalid_database_if(
+                trunk_id < FIRST_ALLOCATABLE_PAGE
+                    || trunk_id >= page_count
+                    || !visited.insert(trunk_id),
+                "invalid freelist trunk chain",
+            )?;
             let trunk = self.read_page(trunk_id)?;
-            if trunk.page_id() != trunk_id {
-                return Err(PagerError::InvalidDatabase(
-                    "misdirected freelist trunk".into(),
-                ));
-            }
+            invalid_database_if(trunk.page_id() != trunk_id, "misdirected freelist trunk")?;
             let mut loaded = FreeList::new();
             let next = loaded
                 .load_from_trunk(&trunk)
                 .map_err(|error| PagerError::InvalidDatabase(format!("Freelist: {error}")))?;
             while let Some(id) = loaded.allocate() {
-                if id < FIRST_ALLOCATABLE_PAGE || id >= page_count {
-                    return Err(PagerError::InvalidDatabase(
-                        "invalid free page range".into(),
-                    ));
-                }
-                if seen.contains(&id) {
-                    return Err(PagerError::InvalidDatabase(
-                        "retired page is already free".into(),
-                    ));
-                }
+                invalid_database_if(
+                    id < FIRST_ALLOCATABLE_PAGE || id >= page_count,
+                    "invalid free page range",
+                )?;
+                invalid_database_if(seen.contains(&id), "retired page is already free")?;
             }
             trunk_id = next.unwrap_or(0);
         }
@@ -1686,14 +1615,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page_count: u32,
     ) -> Result<std::collections::HashSet<u32>, PagerError> {
         let mut remaining = std::collections::HashSet::with_capacity(pages.len());
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !remaining.insert(*id))
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid recovery page set".into(),
-            ));
-        }
+        invalid_database_if(
+            pages.iter().any(|id| {
+                *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !remaining.insert(*id)
+            }),
+            "invalid recovery page set",
+        )?;
         let requested = remaining.clone();
         freelist
             .remove_existing_from(&requested, &mut remaining)
@@ -1701,35 +1628,27 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let mut trunk_id = freelist.trunk_head();
         let mut visited = std::collections::HashSet::new();
         while trunk_id != 0 {
-            if trunk_id < FIRST_ALLOCATABLE_PAGE
-                || trunk_id >= page_count
-                || !visited.insert(trunk_id)
-            {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid freelist trunk chain".into(),
-                ));
-            }
+            invalid_database_if(
+                trunk_id < FIRST_ALLOCATABLE_PAGE
+                    || trunk_id >= page_count
+                    || !visited.insert(trunk_id),
+                "invalid freelist trunk chain",
+            )?;
             let trunk = self.read_page(trunk_id)?;
-            if trunk.page_id() != trunk_id {
-                return Err(PagerError::InvalidDatabase(
-                    "misdirected freelist trunk".into(),
-                ));
-            }
+            invalid_database_if(trunk.page_id() != trunk_id, "misdirected freelist trunk")?;
             let mut loaded = FreeList::new();
             let next = loaded
                 .load_from_trunk(&trunk)
                 .map_err(|error| PagerError::InvalidDatabase(format!("Freelist: {error}")))?;
             while let Some(id) = loaded.allocate() {
-                if id < FIRST_ALLOCATABLE_PAGE || id >= page_count {
-                    return Err(PagerError::InvalidDatabase(
-                        "invalid free page range".into(),
-                    ));
-                }
-                if requested.contains(&id) && !remaining.remove(&id) {
-                    return Err(PagerError::InvalidDatabase(
-                        "duplicate recovery page".into(),
-                    ));
-                }
+                invalid_database_if(
+                    id < FIRST_ALLOCATABLE_PAGE || id >= page_count,
+                    "invalid free page range",
+                )?;
+                invalid_database_if(
+                    requested.contains(&id) && !remaining.remove(&id),
+                    "duplicate recovery page",
+                )?;
             }
             trunk_id = next.unwrap_or(0);
         }
@@ -1768,11 +1687,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let page_count = self.page_count()?;
         let freelist = self.freelist_write()?;
         let absent = self.pages_not_in_freelist(pages, &freelist, page_count)?;
-        if absent.len() != pages.len() {
-            return Err(PagerError::InvalidDatabase(
-                "owned recovery page is free".into(),
-            ));
-        }
+        invalid_database_if(absent.len() != pages.len(), "owned recovery page is free")?;
         Ok(())
     }
 
@@ -2059,6 +1974,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ///    `header.page_count` + `header.freelist_head` to **both** superblock slots.
     /// 4. Evict `[new_page_count..old_page_count)` from cache and shrink the file via
     ///    `set_len` + `sync_all`.
+    ///
     /// Order in-memory free pages so subsequent `allocate_page()` calls pop the
     /// lowest page IDs first (used by `VACUUM FULL` to evacuate high pages so
     /// `truncate_trailing_free_pages()` can physically shrink the `.rdb` file).
@@ -2144,11 +2060,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             overflow_alloc = true;
             new_page_count
         });
-        if overflow_alloc {
-            return Err(PagerError::InvalidDatabase(
-                "freelist trunk unexpectedly extended truncated tail".into(),
-            ));
-        }
+        invalid_database_if(
+            overflow_alloc,
+            "freelist trunk unexpectedly extended truncated tail",
+        )?;
         inspected.mark_clean();
 
         let trunk_pairs: Vec<(u32, Page)> = trunks
@@ -2359,16 +2274,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
-        if reference.page_id < FIRST_ALLOCATABLE_PAGE
-            || reference.page_id >= self.page_count()?
-            || reference.digest == [0; 32]
-            || self.header_read()?.required_capabilities & reddb_file::FILE_CAPABILITY_CATALOG_ROOT
-                == 0
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid catalog generation publication".into(),
-            ));
-        }
+        invalid_database_if(
+            reference.page_id < FIRST_ALLOCATABLE_PAGE
+                || reference.page_id >= self.page_count()?
+                || reference.digest == [0; 32]
+                || self.header_read()?.required_capabilities
+                    & reddb_file::FILE_CAPABILITY_CATALOG_ROOT
+                    == 0,
+            "invalid catalog generation publication",
+        )?;
         let header = self.header_read()?.clone();
         // From here a crash may find this generation published.
         self.wal.generation_published();
@@ -2476,14 +2390,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// interrupted writing to their home locations. Re-apply them.
     fn recover_from_dwb(&self) -> Result<(), PagerError> {
         let mut file = self.file_lock()?;
-        if !self.config.read_only
-            && !self.dwb_enabled
-            && pager_io::requires_dwb_publication(&mut *file)?
-        {
-            return Err(PagerError::InvalidDatabase(
-                "DWB generation authority requires protected page writes".into(),
-            ));
-        }
+        invalid_database_if(
+            !self.config.read_only
+                && !self.dwb_enabled
+                && pager_io::requires_dwb_publication(&mut *file)?,
+            "DWB generation authority requires protected page writes",
+        )?;
         if self.config.read_only {
             for (id, page) in pager_io::read_dwb_pages(&mut *file)? {
                 // The DWB checksum seals raw bytes, which may be ciphertext.
@@ -2500,11 +2412,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// The source and ordinary mutation APIs remain read-only. Bound pinned
     /// images by the cache budget (with room for one complete DWB frame).
     pub fn restore_read_only_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
-        if !self.config.read_only || page_id == 0 || page.page_id() != page_id {
-            return Err(PagerError::InvalidDatabase(
-                "invalid read-only recovery image".into(),
-            ));
-        }
+        invalid_database_if(
+            !self.config.read_only || page_id == 0 || page.page_id() != page_id,
+            "invalid read-only recovery image",
+        )?;
         page.verify_checksum()?;
         self.install_read_only_page(page_id, page)
     }
@@ -2518,11 +2429,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .config
             .cache_size
             .max(pager_io::DWB_MAX_PAGES_PER_FRAME);
-        if images.len() >= limit && !images.contains_key(&page_id) {
-            return Err(PagerError::InvalidDatabase(
-                "read-only recovery exceeds the page cache budget".into(),
-            ));
-        }
+        invalid_database_if(
+            images.len() >= limit && !images.contains_key(&page_id),
+            "read-only recovery exceeds the page cache budget",
+        )?;
         images.insert(page_id, page);
         Ok(())
     }

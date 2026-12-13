@@ -185,22 +185,13 @@ impl LastVote {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LastVoteError {
+    #[error("last-vote io error: {0}")]
     Io(std::io::Error),
+    #[error("invalid last-vote format: {0}")]
     InvalidFormat(String),
 }
-
-impl std::fmt::Display for LastVoteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "last-vote io error: {err}"),
-            Self::InvalidFormat(msg) => write!(f, "invalid last-vote format: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for LastVoteError {}
 
 impl From<reddb_file::RdbFileError> for LastVoteError {
     fn from(value: reddb_file::RdbFileError) -> Self {

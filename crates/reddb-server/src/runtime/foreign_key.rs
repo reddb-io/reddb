@@ -43,44 +43,38 @@ impl RedDBRuntime {
                     })?
             };
             let parent_columns = key.ref_columns.as_deref().unwrap_or_default();
-            if parent_columns.is_empty()
-                || key.columns.len() != parent_columns.len()
-                || !parent.constraints.iter().any(|c| {
-                    matches!(
-                        c.constraint_type,
-                        ConstraintType::PrimaryKey | ConstraintType::Unique
-                    ) && c.columns == parent_columns
-                })
-            {
-                return Err(RedDBError::Query(format!(
-                    "foreign key '{}' requires a matching primary or unique key in '{parent_name}'",
-                    key.name
-                )));
-            }
+            reject_query_if!(
+                parent_columns.is_empty()
+                    || key.columns.len() != parent_columns.len()
+                    || !parent.constraints.iter().any(|c| {
+                        matches!(
+                            c.constraint_type,
+                            ConstraintType::PrimaryKey | ConstraintType::Unique
+                        ) && c.columns == parent_columns
+                    }),
+                "foreign key '{}' requires a matching primary or unique key in '{parent_name}'",
+                key.name
+            );
             for (local, remote) in key.columns.iter().zip(parent_columns) {
-                let column_type = |table: &TableDef, col: &str| {
-                    table.get_column(col).map(|c| c.data_type.clone())
-                };
+                let column_type =
+                    |table: &TableDef, col: &str| table.get_column(col).map(|c| c.data_type);
                 let local_type = column_type(child, local);
-                if local_type.is_none() || local_type != column_type(parent, remote) {
-                    return Err(RedDBError::Query(format!(
-                        "incompatible columns in foreign key '{}'",
-                        key.name
-                    )));
-                }
-            }
-            if child
-                .constraints
-                .iter()
-                .filter(|other| other.name == key.name)
-                .count()
-                != 1
-            {
-                return Err(RedDBError::Query(format!(
-                    "duplicate constraint '{}'",
+                reject_query_if!(
+                    local_type.is_none() || local_type != column_type(parent, remote),
+                    "incompatible columns in foreign key '{}'",
                     key.name
-                )));
+                );
             }
+            reject_query_if!(
+                child
+                    .constraints
+                    .iter()
+                    .filter(|other| other.name == key.name)
+                    .count()
+                    != 1,
+                "duplicate constraint '{}'",
+                key.name
+            );
             // A tenant key must participate in the reference on both sides.
             if let Some(discriminator) = tenant {
                 let parent_tenant = if parent_name == contract.name {
@@ -88,43 +82,38 @@ impl RedDBRuntime {
                 } else {
                     self.tenant_column(parent_name)
                 };
-                if !key.columns.iter().zip(parent_columns).any(|(a, b)| {
-                    a == discriminator && Some(b.as_str()) == parent_tenant.as_deref()
-                }) {
-                    return Err(RedDBError::Query(
-                        "foreign key must include both tenant discriminators".into(),
-                    ));
-                }
+                reject_query_if!(
+                    !key.columns.iter().zip(parent_columns).any(|(a, b)| {
+                        a == discriminator && Some(b.as_str()) == parent_tenant.as_deref()
+                    }),
+                    "foreign key must include both tenant discriminators"
+                );
             } else if self.tenant_column(parent_name).is_some() {
-                return Err(RedDBError::Query(
-                    "foreign key must include both tenant discriminators".into(),
+                return Err(query_error!(
+                    "foreign key must include both tenant discriminators"
                 ));
             }
-            if self.vcs_is_versioned(parent_name)?
-                || db.collection_default_ttl_ms(parent_name).is_some()
-                || catalog
-                    .get(parent_name)
-                    .is_some_and(|p| p.retention_duration_ms.is_some())
-                || (parent_name == contract.name && contract.default_ttl_ms.is_some())
-            {
-                return Err(RedDBError::Query(
-                    "foreign key requires an unversioned referenced table without expiration"
-                        .into(),
-                ));
-            }
+            reject_query_if!(
+                self.vcs_is_versioned(parent_name)?
+                    || db.collection_default_ttl_ms(parent_name).is_some()
+                    || catalog
+                        .get(parent_name)
+                        .is_some_and(|p| p.retention_duration_ms.is_some())
+                    || (parent_name == contract.name && contract.default_ttl_ms.is_some()),
+                "foreign key requires an unversioned referenced table without expiration"
+            );
         }
         Ok(())
     }
 
     pub(super) fn refuse_referenced_table_ddl(&self, table: &str) -> RedDBResult<()> {
-        if self.db().contract_cache_map().values().any(|contract| {
-            contract.name != table
-                && keys(contract).any(|key| key.ref_table.as_deref() == Some(table))
-        }) {
-            return Err(RedDBError::Query(format!(
-                "cannot change table '{table}' because a foreign key depends on it"
-            )));
-        }
+        reject_query_if!(
+            self.db().contract_cache_map().values().any(|contract| {
+                contract.name != table
+                    && keys(contract).any(|key| key.ref_table.as_deref() == Some(table))
+            }),
+            "cannot change table '{table}' because a foreign key depends on it"
+        );
         Ok(())
     }
 
@@ -211,10 +200,10 @@ impl RedDBRuntime {
                     if parents.contains(&bytes) {
                         return Ok(());
                     }
-                    Err(RedDBError::Query(format!(
+                    Err(query_error!(
                         "foreign key violation: constraint '{}' on '{child}' references '{parent}'",
                         key.name
-                    )))
+                    ))
                 },
             )?;
         }
@@ -273,11 +262,7 @@ impl RedDBRuntime {
             })
     }
 
-    pub(super) fn execute_delete_statement(
-        &self,
-        sql: &str,
-        query: &DeleteQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    pub(super) fn execute_delete_statement(&self, sql: &str, query: &DeleteQuery) -> CommandResult {
         if let Some(source) = &query.source {
             return self.execute_joined_delete(sql, query, source);
         }
@@ -338,11 +323,10 @@ impl RedDBRuntime {
         if roots.is_empty() || !self.cascades_from(table) {
             return Ok(());
         }
-        if self.current_xid().is_none() {
-            return Err(RedDBError::Query(
-                "cascading delete requires a transaction".into(),
-            ));
-        }
+        reject_query_if!(
+            self.current_xid().is_none(),
+            "cascading delete requires a transaction"
+        );
         let db = self.db();
         let store = db.store();
         let catalog = db.contract_cache_map();
@@ -437,11 +421,10 @@ impl RedDBRuntime {
             ids.sort_unstable();
             let events = !suppress_events && self.collection_has_delete_subscriptions(&child);
             let affected = self.delete_target_rows(&child, &ids, ids.len(), None, events, None)?;
-            if affected != ids.len() as u64 {
-                return Err(RedDBError::Query(
-                    "concurrent row change during cascading delete".into(),
-                ));
-            }
+            reject_query_if!(
+                affected != ids.len() as u64,
+                "concurrent row change during cascading delete"
+            );
         }
         Ok(())
     }

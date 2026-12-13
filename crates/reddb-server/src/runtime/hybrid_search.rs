@@ -34,31 +34,27 @@ impl RedDBRuntime {
         let query = query
             .map(|text| text.trim().to_lowercase())
             .filter(|text| !text.is_empty());
-        if vector.is_none() && query.is_none() {
-            return Err(RedDBError::Query(
-                "field 'query' or 'vector' is required for hybrid search".into(),
-            ));
-        }
-        if vector.as_ref().is_some_and(|values| {
-            values.is_empty() || values.iter().any(|value| !value.is_finite())
-        }) {
-            return Err(RedDBError::Query(
-                "hybrid search vector must contain finite values".into(),
-            ));
-        }
+        reject_query_if!(
+            vector.is_none() && query.is_none(),
+            "field 'query' or 'vector' is required for hybrid search"
+        );
+        reject_query_if!(
+            vector.as_ref().is_some_and(|values| {
+                values.is_empty() || values.iter().any(|value| !value.is_finite())
+            }),
+            "hybrid search vector must contain finite values"
+        );
         let weights = weights.unwrap_or(RuntimeQueryWeights {
             vector: 0.5,
             graph: 0.3,
             filter: 0.2,
         });
-        if [weights.vector, weights.graph, weights.filter]
-            .iter()
-            .any(|weight| !weight.is_finite() || *weight < 0.0)
-        {
-            return Err(RedDBError::Query(
-                "hybrid search weights must be finite and nonnegative".into(),
-            ));
-        }
+        reject_query_if!(
+            [weights.vector, weights.graph, weights.filter]
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0),
+            "hybrid search weights must be finite and nonnegative"
+        );
         let filters = filters
             .into_iter()
             .map(runtime_filter_to_dsl)

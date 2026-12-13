@@ -22,26 +22,15 @@ use std::sync::{Arc, Mutex};
 
 /// Errors surfaced by a persistence backend. Intentionally small —
 /// callers convert into their own error types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum MlPersistenceError {
     /// Underlying store returned an error. Message is backend-specific.
+    #[error("ml persistence backend error: {0}")]
     Backend(String),
     /// Value was expected to parse as JSON but did not.
+    #[error("ml persistence value corrupted: {0}")]
     Corruption(String),
 }
-
-impl std::fmt::Display for MlPersistenceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            MlPersistenceError::Backend(msg) => write!(f, "ml persistence backend error: {msg}"),
-            MlPersistenceError::Corruption(msg) => {
-                write!(f, "ml persistence value corrupted: {msg}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for MlPersistenceError {}
 
 pub type MlPersistenceResult<T> = Result<T, MlPersistenceError>;
 

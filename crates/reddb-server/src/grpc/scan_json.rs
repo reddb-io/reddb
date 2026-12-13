@@ -22,6 +22,7 @@ pub(crate) fn scan_entity(entity: UnifiedEntity) -> ScanEntity {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn query_reply(
     result: RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,

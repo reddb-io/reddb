@@ -10,8 +10,9 @@ use reddb_engine::transaction::{
     read::SnapshotContext,
     snapshot::{Snapshot, SnapshotManager},
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 pub const CASES: &[(&str, fn())] = &[
     ("resident_store_global_identity", global_identity),
@@ -83,10 +84,7 @@ fn cross_collection_snapshot() {
         serializable_reader: None,
     };
     let ids = |rows: Vec<(String, UnifiedEntity)>| {
-        let mut ids: Vec<_> = rows
-            .into_iter()
-            .map(|(name, entity)| (name, entity.id.raw()))
-            .collect();
+        let mut ids: Vec<_> = rows.into_iter().map(|(n, e)| (n, e.id.raw())).collect();
         ids.sort_unstable();
         ids
     };
@@ -98,7 +96,7 @@ fn cross_collection_snapshot() {
             ("a".into(), 104),
             ("b".into(), 201),
             ("b".into(), 202),
-            ("b".into(), 204),
+            ("b".into(), 204)
         ]
     );
     assert_eq!(
@@ -107,7 +105,7 @@ fn cross_collection_snapshot() {
             ("a".into(), 101),
             ("a".into(), 103),
             ("b".into(), 201),
-            ("b".into(), 203),
+            ("b".into(), 203)
         ]
     );
     assert_eq!(
@@ -142,8 +140,7 @@ fn models_and_cache() {
         assert_eq!(found.kind, entity.kind);
         assert_eq!(found.logical_id(), entity.logical_id());
     }
-    let first = &entities[0];
-    assert!(store.get_any(first.id).is_some());
+    assert!(store.get_any(entities[0].id).is_some());
     assert_eq!(store.entity_cache_stats().entries, entities.len());
     assert_eq!(store.entity_cache_stats().hits, 1);
     assert!(store.get_any(EntityId::new(u64::MAX)).is_none());
@@ -221,19 +218,12 @@ fn graph_metadata_and_references() {
 }
 
 fn reference_write_boundaries() {
-    use std::cell::Cell;
-    use std::sync::atomic::Ordering;
     let store = ResidentStore::new();
     let config = ManagerConfig::default();
-    for (collection, id) in [("source", 1), ("target", 2)] {
+    for (col, id) in [("source", 1), ("target", 2)] {
         store
-            .get_or_create_collection(collection, &config)
-            .restore_snapshot_entity(UnifiedEntity::table_row(
-                EntityId::new(id),
-                collection,
-                id,
-                vec![],
-            ))
+            .get_or_create_collection(col, &config)
+            .restore_snapshot_entity(UnifiedEntity::table_row(EntityId::new(id), col, id, vec![]))
             .expect("reference endpoint");
     }
     store.paged_registry_dirty.store(false, Ordering::Release);

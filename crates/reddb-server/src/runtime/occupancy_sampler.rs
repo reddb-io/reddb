@@ -38,9 +38,11 @@
 //! status-poll interval rather than a fixed tick, a value is only reported
 //! once two reads exist — consistent with the honesty rule above.
 
+#[cfg(any(target_os = "linux", test))]
 use std::sync::Mutex;
 
 /// Cumulative CPU jiffies from the aggregate `cpu` line of `/proc/stat`.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CpuTimes {
     /// Sum of every field on the line (busy + idle).
@@ -72,9 +74,11 @@ pub struct OccupancySample {
 #[derive(Debug, Default)]
 pub struct OccupancySampler {
     /// Previous `/proc/stat` reading. `None` before the first sample.
+    #[cfg(target_os = "linux")]
     prev_cpu: Mutex<Option<CpuTimes>>,
     /// Latest computed sample, so a consumer can read the current value
     /// without forcing a fresh measurement.
+    #[cfg(test)]
     latest: Mutex<Option<OccupancySample>>,
 }
 
@@ -86,10 +90,13 @@ impl OccupancySampler {
     /// Take one measurement, update internal state, and return the sample.
     pub fn sample(&self) -> OccupancySample {
         let sample = self.measure();
-        *self
-            .latest
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(sample);
+        #[cfg(test)]
+        {
+            *self
+                .latest
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(sample);
+        }
         sample
     }
 
@@ -97,6 +104,7 @@ impl OccupancySampler {
     /// Before the first [`sample`](Self::sample) call this reports the
     /// platform's baseline state (`NotSampled` on Linux, `Unsupported`
     /// elsewhere) so the honesty rule holds even on the cold path.
+    #[cfg(test)]
     pub fn latest(&self) -> OccupancySample {
         self.latest
             .lock()
@@ -142,7 +150,7 @@ impl OccupancySampler {
 }
 
 /// Baseline state reported before any sample exists.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn unsampled_baseline() -> OccupancySample {
     OccupancySample {
         cpu: Occupancy::NotSampled,
@@ -150,7 +158,7 @@ fn unsampled_baseline() -> OccupancySample {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, not(target_os = "linux")))]
 fn unsampled_baseline() -> OccupancySample {
     OccupancySample {
         cpu: Occupancy::Unsupported,
@@ -161,6 +169,7 @@ fn unsampled_baseline() -> OccupancySample {
 /// Parse the aggregate `cpu` line of `/proc/stat` into cumulative jiffies.
 /// Fields after the label are: `user nice system idle iowait irq softirq
 /// steal guest guest_nice`. `idle` here is `idle + iowait`.
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_stat_cpu(contents: &str) -> Option<CpuTimes> {
     let line = contents.lines().next()?;
     let mut fields = line.split_whitespace();
@@ -179,6 +188,7 @@ fn parse_proc_stat_cpu(contents: &str) -> Option<CpuTimes> {
 
 /// Busy ratio between two cumulative CPU readings. `None` when the totals
 /// did not advance (no elapsed time) or went backwards (counter reset).
+#[cfg(any(target_os = "linux", test))]
 fn cpu_busy_ratio(prev: CpuTimes, current: CpuTimes) -> Option<f64> {
     let total_delta = current.total.checked_sub(prev.total)?;
     let idle_delta = current.idle.checked_sub(prev.idle)?;
@@ -192,6 +202,7 @@ fn cpu_busy_ratio(prev: CpuTimes, current: CpuTimes) -> Option<f64> {
 /// Parse `MemTotal` / `MemAvailable` from `/proc/meminfo` into a used
 /// ratio (`(total - available) / total`). `None` if either line is missing
 /// or `MemTotal` is zero.
+#[cfg(any(target_os = "linux", test))]
 fn parse_meminfo_used_ratio(contents: &str) -> Option<f64> {
     let mut total: Option<u64> = None;
     let mut available: Option<u64> = None;

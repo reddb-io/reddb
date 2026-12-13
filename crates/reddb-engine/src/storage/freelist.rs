@@ -41,27 +41,18 @@ const COUNT_OFFSET: usize = HEADER_SIZE + 4;
 const PAGE_IDS_OFFSET: usize = HEADER_SIZE + 8;
 
 /// Free list error types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum FreeListError {
     /// Freelist is empty
+    #[error("Freelist is empty")]
     Empty,
     /// Freelist is corrupted
+    #[error("Freelist corrupted: {0}")]
     Corrupted(String),
     /// Invalid trunk page
+    #[error("Invalid trunk page: {0}")]
     InvalidTrunk(u32),
 }
-
-impl std::fmt::Display for FreeListError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => write!(f, "Freelist is empty"),
-            Self::Corrupted(msg) => write!(f, "Freelist corrupted: {}", msg),
-            Self::InvalidTrunk(id) => write!(f, "Invalid trunk page: {}", id),
-        }
-    }
-}
-
-impl std::error::Error for FreeListError {}
 
 /// In-memory freelist tracking
 ///
@@ -425,6 +416,18 @@ impl Default for FreeList {
 mod tests {
     use super::*;
 
+    fn drain_all(fl: &mut FreeList) -> Vec<u32> {
+        std::iter::from_fn(|| fl.allocate()).collect()
+    }
+
+    fn seeded(ids: impl IntoIterator<Item = u32>) -> FreeList {
+        let mut fl = FreeList::new();
+        for id in ids {
+            fl.free(id);
+        }
+        fl
+    }
+
     #[test]
     fn trunk_publication_does_not_extend_a_file_with_free_pages() {
         let mut list = FreeList::new();
@@ -434,10 +437,7 @@ mod tests {
         assert_eq!(trunks[0].page_id(), 102);
         let mut loaded = FreeList::new();
         loaded.load_from_trunk(&trunks[0]).expect("load trunk");
-        let mut pages = Vec::new();
-        while let Some(id) = loaded.allocate() {
-            pages.push(id);
-        }
+        let mut pages = drain_all(&mut loaded);
         pages.sort_unstable();
         assert_eq!(pages, [100, 101, 102]);
     }
@@ -445,31 +445,20 @@ mod tests {
     #[test]
     fn test_freelist_basic() {
         let mut fl = FreeList::new();
-
         assert!(fl.is_empty());
         assert_eq!(fl.total_free(), 0);
-
-        // Free some pages
-        fl.free(10);
-        fl.free(20);
-        fl.free(30);
-
+        for id in [10, 20, 30] {
+            fl.free(id);
+        }
         assert!(!fl.is_empty());
         assert_eq!(fl.total_free(), 3);
-
-        // Allocate
-        assert_eq!(fl.allocate(), Some(30));
-        assert_eq!(fl.allocate(), Some(20));
-        assert_eq!(fl.allocate(), Some(10));
-        assert_eq!(fl.allocate(), None);
-
+        assert_eq!(drain_all(&mut fl), [30, 20, 10]);
         assert!(fl.is_empty());
     }
 
     #[test]
     fn test_freelist_batch() {
         let mut fl = FreeList::new();
-
         fl.free_batch(&[1, 2, 3, 4, 5]);
         assert_eq!(fl.total_free(), 5);
         assert_eq!(fl.in_memory_count(), 5);
@@ -478,15 +467,11 @@ mod tests {
     #[test]
     fn test_freelist_dirty() {
         let mut fl = FreeList::new();
-
         assert!(!fl.is_dirty());
-
         fl.free(1);
         assert!(fl.is_dirty());
-
         fl.mark_clean();
         assert!(!fl.is_dirty());
-
         fl.allocate();
         assert!(fl.is_dirty());
     }
@@ -495,108 +480,62 @@ mod tests {
     fn drain_contiguous_tail_reclaims_only_tail_and_preserves_interior_holes() {
         let mut fl = FreeList::new();
         fl.free_batch(&[99, 72, 98, 97, 70, 99, 95]);
-        let new_count = fl.drain_contiguous_tail(100, 67);
-        assert_eq!(new_count, 97, "pages 97, 98, 99 form contiguous tail");
+        assert_eq!(
+            fl.drain_contiguous_tail(100, 67),
+            97,
+            "pages 97, 98, 99 form contiguous tail"
+        );
         assert_eq!(fl.total_free(), 3, "interior free pages 70, 72, 95 stay");
         assert!(fl.is_dirty());
-        // Flushing remaining free pages builds trunks that pop lowest IDs first.
         let trunks = fl.flush_to_trunks(0, || panic!("must reuse free page"));
         assert_eq!(trunks.len(), 1);
         let mut reloaded = FreeList::new();
         reloaded.load_from_trunk(&trunks[0]).expect("load trunk");
-        assert_eq!(reloaded.allocate(), Some(70));
-        assert_eq!(reloaded.allocate(), Some(72));
-        assert_eq!(reloaded.allocate(), Some(95));
-        assert_eq!(reloaded.allocate(), None);
+        assert_eq!(drain_all(&mut reloaded), [70, 72, 95]);
     }
 
     #[test]
     fn test_trunk_page_creation() {
-        let mut fl = FreeList::new();
-
-        // Add many pages
-        for i in 0..100 {
-            fl.free(i);
-        }
-
-        // Create a trunk
+        let mut fl = seeded(0..100);
         let trunk = fl.create_trunk(999, 0);
-
         assert_eq!(trunk.page_type().unwrap(), PageType::FreelistTrunk);
         assert_eq!(trunk.page_id(), 999);
-
-        // Some pages should have been moved to trunk
         assert!(fl.in_memory_count() < 100);
     }
 
     #[test]
     fn test_trunk_page_load() {
-        let mut fl = FreeList::new();
-
-        // Add pages and create trunk
-        for i in 0..50 {
-            fl.free(i);
-        }
-
+        let mut fl = seeded(0..50);
         let trunk = fl.create_trunk(999, 0);
         let pages_in_trunk = 50 - fl.in_memory_count();
-
-        // Clear in-memory list
         fl.free_pages.clear();
-
-        // Load from trunk
         fl.load_from_trunk(&trunk).unwrap();
-
         assert_eq!(fl.in_memory_count(), pages_in_trunk + 1);
     }
 
     #[test]
     fn test_trunk_page_reuse() {
-        let mut original = FreeList::new();
-
-        for i in 0..8 {
-            original.free(i);
-        }
-
-        let trunk = original.create_trunk(999, 0);
-
+        let trunk = seeded(0..8).create_trunk(999, 0);
         let mut fl = FreeList::new();
         fl.load_from_trunk(&trunk).unwrap();
-
-        let mut ids = Vec::new();
-        while let Some(id) = fl.allocate() {
-            ids.push(id);
-        }
-
-        assert!(ids.contains(&999));
+        assert!(drain_all(&mut fl).contains(&999));
     }
 
     #[test]
     fn test_trunk_chain() {
-        let mut fl = FreeList::new();
-
-        // Add lots of pages (more than one trunk can hold)
-        for i in 0..2000 {
-            fl.free(i);
-        }
-
-        // Create trunk chain
+        let mut fl = seeded(0..2000);
         let mut next_trunk_id = 10000u32;
         let trunks = fl.flush_to_trunks(100, || {
             let id = next_trunk_id;
             next_trunk_id += 1;
             id
         });
-
         assert!(!trunks.is_empty());
         assert!(fl.in_memory_count() <= 100);
     }
 
     #[test]
     fn test_free_ids_per_trunk() {
-        // Verify the constant is reasonable
-        // (16384 - 32 - 8) / 4 = 4086
-        assert_eq!(FREE_IDS_PER_TRUNK, 4086);
         assert_eq!(FREE_IDS_PER_TRUNK, 4086);
     }
 
@@ -613,8 +552,7 @@ mod tests {
             4,
             "only the consumed trunk becomes newly free"
         );
-        let ids: Vec<_> = std::iter::from_fn(|| list.allocate()).collect();
-        assert_eq!(ids.len(), 4);
+        assert_eq!(drain_all(&mut list).len(), 4);
         assert_eq!(list.total_free(), 0);
 
         let mut reopened = FreeList::from_header(trunk[0].page_id(), 0);
@@ -638,7 +576,7 @@ mod tests {
                 .expect("merge all trunks");
             assert_eq!(list.total_free(), ids.len() as u32);
             let allocated: std::collections::BTreeSet<_> =
-                std::iter::from_fn(|| list.allocate()).collect();
+                drain_all(&mut list).into_iter().collect();
             assert_eq!(allocated, ids.into_iter().collect());
             assert_eq!(list.total_free(), 0);
         }

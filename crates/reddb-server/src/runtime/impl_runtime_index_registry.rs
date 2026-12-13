@@ -168,7 +168,8 @@ impl RedDBRuntime {
     pub(crate) fn refresh_runtime_index_queryability(&self) {
         let non_queryable = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .index_statuses()
             .into_iter()
             .filter_map(|status| {
@@ -191,7 +192,8 @@ impl RedDBRuntime {
     pub(crate) fn close_runtime_index_gate(&self, name: &str) {
         if let Some(collection) = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .index_status(name)
             .and_then(|status| status.collection)
         {
@@ -230,7 +232,8 @@ impl RedDBRuntime {
         self.append_runtime_index_descriptor(&index)?;
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
@@ -377,7 +380,8 @@ impl RedDBRuntime {
         let overlay_bytes = if manager.has_backing()
             || self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .config()
                 .resident_memory_bytes_max
@@ -480,9 +484,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<usize> {
         use super::index_store::cron::CronIndex;
         let [column] = query.columns.as_slice() else {
-            return Err(RedDBError::Query(
-                "USING CRON requires exactly one column".into(),
-            ));
+            return Err(query_error!("USING CRON requires exactly one column"));
         };
         let typed_column = self
             .db()
@@ -495,11 +497,10 @@ impl RedDBRuntime {
                                 == Some(reddb_types::DataType::Cron)
                     })
             });
-        if query.unique || !typed_column {
-            return Err(RedDBError::Query(
-                "USING CRON requires a non-unique index on a declared CRON column".into(),
-            ));
-        }
+        reject_query_if!(
+            query.unique || !typed_column,
+            "USING CRON requires a non-unique index on a declared CRON column"
+        );
         let (_scratch, read_bytes_max) = self.reserve_index_scan(manager)?;
         let columns = std::collections::HashSet::from([column.clone()]);
         let mut growth = 0u64;

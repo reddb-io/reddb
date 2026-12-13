@@ -4,7 +4,6 @@
 //! runtime's `AuditLogger`, then issues filtered HTTP requests and
 //! confirms the response matches the in-memory expectation.
 
-#[allow(dead_code)]
 mod support;
 
 use std::io::{Read, Write};

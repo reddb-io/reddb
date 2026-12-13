@@ -41,10 +41,7 @@ impl<'a> Parser<'a> {
                         n as u64
                     }
                     _ => {
-                        return Err(ParseError::new(
-                            "expected positive BATCH size".to_string(),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error("expected positive BATCH size"));
                     }
                 };
                 self.expect(Token::Rows)?;
@@ -83,13 +80,7 @@ impl<'a> Parser<'a> {
         // mandatory — `consume_ident_ci` returns `Ok(false)` on a
         // miss, which previously let `APPLY m1` silently succeed by
         // treating `m1` as the migration name. Require it strictly.
-        if !self.consume_ident_ci("MIGRATION")? {
-            return Err(ParseError::expected(
-                vec!["MIGRATION"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_ident_ci("MIGRATION")?;
 
         let target = if self.consume(&Token::Star)? {
             ApplyMigrationTarget::All
@@ -107,13 +98,7 @@ impl<'a> Parser<'a> {
             // Once FOR is committed, TENANT must follow — bail
             // explicitly if it doesn't, instead of silently accepting
             // arbitrary identifiers as the tenant id.
-            if !self.consume_ident_ci("TENANT")? {
-                return Err(ParseError::expected(
-                    vec!["TENANT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_ident_ci("TENANT")?;
             Some(self.expect_string_or_ident()?)
         } else {
             None

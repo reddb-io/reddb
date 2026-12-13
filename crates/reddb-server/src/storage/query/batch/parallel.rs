@@ -20,7 +20,9 @@ use super::column_batch::ColumnBatch;
 use super::operators::aggregate::{
     batch_aggregate, AggregateOp, AggregateResult, AggregateRow, AggregateSpec, GroupKeyPart,
 };
-use super::simd::{sum_f64, sum_f64_scalar};
+use super::simd::sum_f64;
+#[cfg(test)]
+use super::simd::sum_f64_scalar;
 
 const DEFAULT_MIN_PARALLEL_LEN: usize = 4096;
 

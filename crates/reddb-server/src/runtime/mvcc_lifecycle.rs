@@ -19,6 +19,7 @@
 //! call-site edits.
 
 use super::execution_context::current_connection_id;
+use super::memory_admission::CheckpointRequest;
 use super::*;
 
 thread_local! {
@@ -26,7 +27,6 @@ thread_local! {
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_GRAPH_WRITER: std::cell::RefCell<Option<GraphInsertWriter>> = const { std::cell::RefCell::new(None) };
-    static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct GraphInsertWriter {
@@ -98,6 +98,18 @@ impl Drop for DeferredUpdate {
     }
 }
 
+fn entity_xmax(entity: &UnifiedEntity, epoch: Option<u64>) -> u64 {
+    epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch))
+}
+
+fn set_entity_xmax(entity: &mut UnifiedEntity, epoch: Option<u64>, xid: u64) {
+    if let Some(epoch) = epoch {
+        entity.set_branch_xmax(epoch, xid);
+    } else {
+        entity.set_xmax(xid);
+    }
+}
+
 struct DeferredUpdates;
 
 /// What a commit needs of a resident version of a row it wrote.
@@ -152,13 +164,11 @@ impl DeferredUpdates {
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
                 let old_owned = manager
                     .try_get(pending.old_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
-                    .is_some_and(|old| {
-                        epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == pending.update.xid
-                    });
+                    .map_err(RedDBError::internal)?
+                    .is_some_and(|old| entity_xmax(&old, epoch) == pending.update.xid);
                 let new_owned = manager
                     .try_get(pending.new_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .is_some_and(|new| new.xmin == pending.update.xid);
                 if !old_owned || !new_owned {
                     return Err(RedDBRuntime::conflict_error(
@@ -343,6 +353,35 @@ impl RedDBRuntime {
         })
     }
 
+    fn publish_autocommit_wal(
+        &self,
+        deletions: super::delete_publication::DeletePublicationScope,
+        updates: DeferredUpdates,
+        actions: crate::storage::unified::DeferredStoreWalActions,
+        mut graph_writer: Option<GraphInsertWriter>,
+        mut extra_writer: Option<&mut GraphInsertWriter>,
+    ) -> RedDBResult<()> {
+        let published = deletions.publish(self, || {
+            updates.prepare()?;
+            self.inner
+                .db
+                .snapshot()
+                .store()
+                .append_deferred_store_wal_actions(actions)
+                .map_err(RedDBError::internal)?;
+            if let Some(writer) = &mut graph_writer {
+                writer.commit();
+            }
+            if let Some(writer) = &mut extra_writer {
+                writer.commit();
+            }
+            updates.commit();
+            Ok(())
+        });
+        self.flush_deferred_cache_invalidation();
+        published
+    }
+
     /// Publish a versioned graph or vector insert after its WAL batch.
     pub(crate) fn with_versioned_graph_insert<T>(
         &self,
@@ -367,13 +406,12 @@ impl RedDBRuntime {
             return f();
         }
         if UnifiedStore::deferred_store_wal_capture_active() {
-            if DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some((identity, connection_id, false))
-                || GRAPH_INSERT_WRITER.with(|slot| slot.get().is_some())
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "versioned entity insertion cannot join an unrelated WAL capture".to_string(),
-                ));
-            }
+            reject_if!(
+                DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some((identity, connection_id, false))
+                    || GRAPH_INSERT_WRITER.with(|slot| slot.get().is_some()),
+                InvalidOperation,
+                "versioned entity insertion cannot join an unrelated WAL capture"
+            );
             let writer = GraphInsertWriter::begin(self);
             let result = f();
             DML_CAPTURE_GRAPH_WRITER.with(|slot| {
@@ -381,7 +419,7 @@ impl RedDBRuntime {
             });
             return result;
         }
-        self.checkpoint_before_statement()?;
+        self.checkpoint_when_due(CheckpointRequest::Statement)?;
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
@@ -389,28 +427,13 @@ impl RedDBRuntime {
         let result = f();
         let CapturedDmlWal {
             actions,
-            mut graph_writer,
+            graph_writer,
         } = capture.finish();
         if result.is_err() {
             self.flush_deferred_cache_invalidation();
             return result;
         }
-        let published = deletions.publish(self, || {
-            updates.prepare()?;
-            self.inner
-                .db.snapshot()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(writer) = &mut graph_writer {
-                writer.commit();
-            }
-            writer.commit();
-            updates.commit();
-            Ok(())
-        });
-        self.flush_deferred_cache_invalidation();
-        published?;
+        self.publish_autocommit_wal(deletions, updates, actions, graph_writer, Some(&mut writer))?;
         result
     }
 
@@ -540,11 +563,11 @@ impl RedDBRuntime {
             actions,
             graph_writer,
         } = capture.finish();
-        if graph_writer.is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "autocommit graph writer cannot join a transaction WAL capture".to_string(),
-            ));
-        }
+        reject_if!(
+            graph_writer.is_some(),
+            InvalidOperation,
+            "autocommit graph writer cannot join a transaction WAL capture"
+        );
         self.flush_deferred_cache_invalidation();
         match result {
             Ok(value) => {
@@ -601,47 +624,20 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, true, f)
+        self.with_deferred_store_wal(capture_autocommit_events, CheckpointRequest::Statement, f)
     }
 
-    /// One chunk of a statement that is already running. The statement took
-    /// its checkpoint by volume, if one was due, before it began; between its
-    /// chunks only memory can ask for another, unless the statement said the
-    /// collection is one a checkpoint should not be left to copy.
-    pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
-        &self,
-        f: impl FnOnce() -> RedDBResult<T>,
-    ) -> RedDBResult<T> {
-        let by_volume = CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get());
-        self.with_deferred_store_wal(true, by_volume, f)
-    }
-
-    /// Decide, for the chunks a statement is about to write, whether a
-    /// checkpoint by volume may come between them. Holds until dropped.
-    pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
-        let allowed = self
-            .inner
-            .db.snapshot()
-            .store()
-            .chunks_checkpoint_by_volume(collection, rows);
-        ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))
-    }
-
-    fn with_deferred_store_wal<T>(
+    pub(super) fn with_deferred_store_wal<T>(
         &self,
         capture_autocommit_events: bool,
-        by_volume: bool,
+        checkpoint: CheckpointRequest,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
         if self.inner.transaction_state.in_transaction(conn_id) {
             return self.with_deferred_store_wal_if_transaction(f);
         }
-        if by_volume {
-            self.checkpoint_before_statement()?;
-        } else {
-            self.drain_committed_writes_under_pressure(0)?;
-        }
+        self.checkpoint_when_due(checkpoint)?;
         if !capture_autocommit_events {
             return f();
         }
@@ -652,27 +648,13 @@ impl RedDBRuntime {
         let result = f();
         let CapturedDmlWal {
             actions,
-            mut graph_writer,
+            graph_writer,
         } = capture.finish();
         if result.is_err() && (deletions.has_pending() || graph_writer.is_some()) {
             self.flush_deferred_cache_invalidation();
             return result;
         }
-        let published = deletions.publish(self, || {
-            updates.prepare()?;
-            self.inner
-                .db.snapshot()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(writer) = &mut graph_writer {
-                writer.commit();
-            }
-            updates.commit();
-            Ok(())
-        });
-        self.flush_deferred_cache_invalidation();
-        published?;
+        self.publish_autocommit_wal(deletions, updates, actions, graph_writer, None)?;
         result
     }
 
@@ -904,7 +886,7 @@ impl RedDBRuntime {
                 let epoch = manager
                     .get(new_id)
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+                let old_xmax = entity_xmax(&old, epoch);
                 Some((
                     collection,
                     old.logical_id(),
@@ -921,7 +903,7 @@ impl RedDBRuntime {
             .into_iter()
             .filter_map(|(collection, id, xid, previous_xmax, epoch)| {
                 let entity = store.get_collection(&collection)?.get(id)?;
-                let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+                let xmax = entity_xmax(&entity, epoch);
                 Some((
                     collection,
                     entity.logical_id(),
@@ -943,47 +925,60 @@ impl RedDBRuntime {
                         .map(|tombstone| (tombstone.0.as_str(), tombstone.1)),
                 ),
         );
+        let mut check_write = |collection: String,
+                               logical_id: EntityId,
+                               excluded: &[EntityId],
+                               xid: u64,
+                               previous_xmax: u64,
+                               current_xmax: u64,
+                               epoch: Option<u64>|
+         -> RedDBResult<()> {
+            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
+                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
+            }
+            if current_xmax != xid
+                && self.xid_conflicts_with_snapshot(current_xmax, snapshot, own_xids)
+            {
+                return Err(Self::conflict_error(&collection, logical_id, current_xmax));
+            }
+            self.check_logical_row_conflict(
+                &collection,
+                logical_id,
+                excluded,
+                &versions,
+                snapshot,
+                own_xids,
+                epoch,
+            )?;
+            serializable_write_set.insert((collection, logical_id));
+            Ok(())
+        };
         for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
             versioned_updates
         {
-            serializable_write_set.insert((collection.clone(), logical_id));
-            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
-            }
-            if old_xmax != xid && self.xid_conflicts_with_snapshot(old_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, old_xmax));
-            }
-            self.check_logical_row_conflict(
-                &collection,
+            check_write(
+                collection,
                 logical_id,
                 &[old_id, new_id],
-                &versions,
-                snapshot,
-                own_xids,
+                xid,
+                previous_xmax,
+                old_xmax,
                 epoch,
             )?;
         }
-
         for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
-            serializable_write_set.insert((collection.clone(), logical_id));
-            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
-            }
-            if xmax != xid && self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, xmax));
-            }
-            self.check_logical_row_conflict(
-                &collection,
+            check_write(
+                collection,
                 logical_id,
                 &[id],
-                &versions,
-                snapshot,
-                own_xids,
+                xid,
+                previous_xmax,
+                xmax,
                 epoch,
             )?;
         }
 
-        if isolation == crate::storage::transaction::IsolationLevel::Serializable
+        reject_query_if!(isolation == crate::storage::transaction::IsolationLevel::Serializable
             && self
                 .inner
                 .transaction_state
@@ -991,12 +986,7 @@ impl RedDBRuntime {
                 .serializable_commit_would_be_dangerous(
                     *own_xids.iter().min().unwrap_or(&0),
                     &serializable_write_set,
-                )
-        {
-            return Err(RedDBError::Query(
-                "serialization conflict: serializable transaction would complete rw-antidependency dangerous structure".to_string(),
-            ));
-        }
+                ), "serialization conflict: serializable transaction would complete rw-antidependency dangerous structure");
 
         Ok(())
     }
@@ -1044,12 +1034,8 @@ impl RedDBRuntime {
                 {
                     continue;
                 }
-                if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
-                    return Err(RedDBError::Query(format!(
-                        "serialization conflict: queue dedup key {queue}/{dedup_key} was modified by concurrent transaction {}",
-                        candidate.xmin
-                    )));
-                }
+                reject_query_if!(self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids), "serialization conflict: queue dedup key {queue}/{dedup_key} was modified by concurrent transaction {}",
+                        candidate.xmin);
             }
         }
         Ok(())
@@ -1073,32 +1059,23 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        for (collection, old_id, new_id, xid, _previous_xmax) in versioned_updates {
-            if let Some(manager) = store.get_collection(&collection) {
-                let epoch = manager
-                    .get(new_id)
-                    .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                if let Some(mut entity) = manager.get(old_id) {
-                    if let Some(epoch) = epoch {
-                        entity.set_branch_xmax(epoch, xid);
-                    } else {
-                        entity.set_xmax(xid);
-                    }
+        let stamp = |collection: &str, id: EntityId, xid: u64, epoch: Option<u64>| {
+            if let Some(manager) = store.get_collection(collection) {
+                if let Some(mut entity) = manager.get(id) {
+                    set_entity_xmax(&mut entity, epoch, xid);
                     let _ = manager.update(entity);
                 }
             }
+        };
+        for (collection, old_id, new_id, xid, _previous_xmax) in versioned_updates {
+            let epoch = store
+                .get_collection(&collection)
+                .and_then(|manager| manager.get(new_id))
+                .and_then(|entity| entity.branch_version().map(|version| version.origin));
+            stamp(&collection, old_id, xid, epoch);
         }
         for (collection, id, xid, _previous_xmax, epoch) in tombstones {
-            if let Some(manager) = store.get_collection(&collection) {
-                if let Some(mut entity) = manager.get(id) {
-                    if let Some(epoch) = epoch {
-                        entity.set_branch_xmax(epoch, xid);
-                    } else {
-                        entity.set_xmax(xid);
-                    }
-                    let _ = manager.update(entity);
-                }
-            }
+            stamp(&collection, id, xid, epoch);
         }
     }
 
@@ -1183,18 +1160,12 @@ impl RedDBRuntime {
         }
         store
             .delete_batch(collection, &[new_id])
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if let Some(manager) = store.get_collection(collection) {
             if let Some(mut old) = manager.get(old_id) {
-                if epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == xid {
-                    if let Some(epoch) = epoch {
-                        old.set_branch_xmax(epoch, previous_xmax);
-                    } else {
-                        old.set_xmax(previous_xmax);
-                    }
-                    manager
-                        .update(old.clone())
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                if entity_xmax(&old, epoch) == xid {
+                    set_entity_xmax(&mut old, epoch, previous_xmax);
+                    manager.update(old.clone()).map_err(RedDBError::internal)?;
                     store.context_index().index_entity(collection, &old);
                     let fields = crate::application::ports::entity_row_fields_snapshot(&old);
                     self.index_store_ref()
@@ -1256,12 +1227,8 @@ impl RedDBRuntime {
                 continue;
             };
             if let Some(mut entity) = manager.get(id) {
-                if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == xid {
-                    if let Some(epoch) = epoch {
-                        entity.set_branch_xmax(epoch, previous_xmax);
-                    } else {
-                        entity.set_xmax(previous_xmax);
-                    }
+                if entity_xmax(&entity, epoch) == xid {
+                    set_entity_xmax(&mut entity, epoch, previous_xmax);
                     let _ = manager.update(entity);
                 }
             }
@@ -1389,12 +1356,8 @@ impl RedDBRuntime {
             }
             if let Some(manager) = store.get_collection(collection) {
                 if let Some(mut entity) = manager.get(*id) {
-                    if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == *xid {
-                        if let Some(epoch) = epoch {
-                            entity.set_branch_xmax(*epoch, *previous_xmax);
-                        } else {
-                            entity.set_xmax(*previous_xmax);
-                        }
+                    if entity_xmax(&entity, *epoch) == *xid {
+                        set_entity_xmax(&mut entity, *epoch, *previous_xmax);
                         let _ = manager.update(entity);
                         revived += 1;
                     }
@@ -1467,6 +1430,7 @@ impl RedDBRuntime {
         self.inner.transaction_state.snapshot_manager()
     }
 
+    #[cfg(test)]
     pub(crate) fn mvcc_vacuum_cutoff_xid(&self) -> crate::storage::transaction::snapshot::Xid {
         self.mvcc_cutoff_xid(true)
     }
@@ -1528,14 +1492,5 @@ impl RedDBRuntime {
         self.inner
             .transaction_state
             .own_xids(current_connection_id())
-    }
-}
-
-/// The answer of [`RedDBRuntime::chunk_checkpoints_for`], in force while it lives.
-pub(crate) struct ChunkCheckpoints(bool);
-
-impl Drop for ChunkCheckpoints {
-    fn drop(&mut self) {
-        CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.set(self.0));
     }
 }

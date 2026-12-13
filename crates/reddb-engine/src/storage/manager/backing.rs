@@ -166,6 +166,44 @@ impl Iterator for PagedEntityCursor {
     }
 }
 
+fn check_read_limit(required_bytes: usize, limit_bytes: usize) -> Result<(), StoreError> {
+    if required_bytes > limit_bytes {
+        Err(StoreError::ReadLimitExceeded {
+            required_bytes,
+            limit_bytes,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn check_entity_read_limit(entity: &UnifiedEntity, limit_bytes: usize) -> Result<(), StoreError> {
+    if limit_bytes == usize::MAX {
+        return Ok(());
+    }
+    check_read_limit(
+        crate::storage::memory_size::entity_bytes(entity),
+        limit_bytes,
+    )
+}
+
+impl BackingRead {
+    fn decode_record(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+    ) -> Result<Option<(UnifiedEntity, Option<Metadata>)>, StoreError> {
+        if self.removed.contains(&id) {
+            return Ok(None);
+        }
+        let budget = limit_bytes.min(self.read_bytes_max);
+        self.source
+            .get_record(id, budget)?
+            .map(|record| record.decode_with_budget(self.format_version, budget))
+            .transpose()
+    }
+}
+
 impl SegmentManager {
     /// Visit the physical base and resident replacements without an ID-order
     /// workspace. This is for order-independent metadata reductions, not SQL
@@ -200,12 +238,8 @@ impl SegmentManager {
         }
         let mut result = Ok(());
         self.for_each_entity(|entity| {
-            let required_bytes = crate::storage::memory_size::entity_bytes(entity);
-            if required_bytes > limit_bytes {
-                result = Err(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes,
-                });
+            if let Err(err) = check_entity_read_limit(entity, limit_bytes) {
+                result = Err(err);
                 return false;
             }
             callback(entity)
@@ -883,19 +917,8 @@ impl SegmentManager {
             .as_ref()
             .map_or(limit_bytes, |base| limit_bytes.min(base.read_bytes_max));
         if let Some(result) = self.get_with(id, |entity| {
-            let required_bytes = if limit_bytes == usize::MAX {
-                0
-            } else {
-                crate::storage::memory_size::entity_bytes(entity)
-            };
-            if required_bytes > limit_bytes {
-                Err(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes,
-                })
-            } else {
-                Ok(entity.clone())
-            }
+            check_entity_read_limit(entity, limit_bytes)?;
+            Ok::<_, StoreError>(entity.clone())
         }) {
             let mut entity = result?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
@@ -936,19 +959,8 @@ impl SegmentManager {
             .map_or(limit_bytes, |base| limit_bytes.min(base.read_bytes_max));
         let mut best = self
             .project_key_entity(key, snapshot, versioned, |entity| {
-                let required_bytes = if limit_bytes == usize::MAX {
-                    0
-                } else {
-                    crate::storage::memory_size::entity_bytes(entity)
-                };
-                if required_bytes > limit_bytes {
-                    Err(StoreError::ReadLimitExceeded {
-                        required_bytes,
-                        limit_bytes,
-                    })
-                } else {
-                    Ok((entity.xmin, project(entity)))
-                }
+                check_entity_read_limit(entity, limit_bytes)?;
+                Ok::<_, StoreError>((entity.xmin, project(entity)))
             })
             .transpose()?;
         let Some(backing) = backing.as_ref() else {
@@ -1121,18 +1133,12 @@ impl SegmentManager {
                 let result = self.get_with(id, |entity| {
                     if skip > 0 {
                         skip -= 1;
-                        return Ok(true);
+                        return Ok::<_, StoreError>(true);
                     }
                     if projected(id) {
                         return Ok(callback(id, None));
                     }
-                    let required_bytes = crate::storage::memory_size::entity_bytes(entity);
-                    if required_bytes > limit_bytes {
-                        return Err(StoreError::ReadLimitExceeded {
-                            required_bytes,
-                            limit_bytes,
-                        });
-                    }
+                    check_entity_read_limit(entity, limit_bytes)?;
                     Ok(callback(id, Some(std::borrow::Cow::Borrowed(entity))))
                 });
                 if result.transpose()? == Some(false) {
@@ -1189,51 +1195,12 @@ impl SegmentManager {
         limit: usize,
         limit_bytes: usize,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
-        let backing_guard = self.backing.read();
-        let total = self.count();
-        if offset >= total || limit == 0 {
-            return Ok((total, Vec::new()));
-        }
-        let mut items = Vec::new();
-        let mut retained_bytes = 0_usize;
-        let mut error = None;
-        let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
-            // Eager file recovery sees these named records before runtime
-            // rehydrates the declared column schema. Reproduce that layout
-            // only for decoded base rows; live overlays keep their wire shape.
-            if let std::borrow::Cow::Owned(entity) = &mut entity {
-                self.restore_recovery_row_layout(entity, None);
-            }
-            let required_bytes =
-                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(&entity));
-            if required_bytes > limit_bytes {
-                error = Some(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes,
-                });
-                return false;
-            }
-            retained_bytes = required_bytes;
-            items.push(entity.into_owned());
-            items.len() < limit
-        };
-        if let Some(backing) = backing_guard.as_ref() {
-            self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
-        } else {
-            let mut skip = offset;
-            self.for_each_entity_in_id_order(|entity| {
-                if skip > 0 {
-                    skip -= 1;
-                    return true;
-                }
-                capture(std::borrow::Cow::Borrowed(entity))
-            });
-        }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        self.restore_owned_row_schemas(items.iter_mut());
-        Ok((total, items))
+        self.collect_id_page(
+            offset,
+            limit,
+            limit_bytes,
+            None::<fn(&UnifiedEntity) -> bool>,
+        )
     }
 
     /// Page a caller-filtered logical view while keeping the visible total exact.
@@ -1260,37 +1227,78 @@ impl SegmentManager {
         limit_bytes: usize,
         mut predicate: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
-        let mut visible = 0_usize;
-        let mut retained_bytes = 0_usize;
+        self.collect_id_page(
+            offset,
+            limit,
+            limit_bytes,
+            Some(|entity: &UnifiedEntity| {
+                Self::scan_entity_visible(snapshot, entity) && predicate(entity)
+            }),
+        )
+    }
+
+    fn collect_id_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        limit_bytes: usize,
+        mut include: Option<impl FnMut(&UnifiedEntity) -> bool>,
+    ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
+        let backing_guard = self.backing.read();
+        let filtered = include.is_some();
+        let mut total = if filtered { 0 } else { self.count() };
+        if !filtered && (offset >= total || limit == 0) {
+            return Ok((total, Vec::new()));
+        }
         let mut items = Vec::new();
+        let mut retained_bytes = 0_usize;
         let mut error = None;
-        self.try_scan_for_each(snapshot, limit_bytes, |entity| {
-            if !predicate(entity) {
-                return true;
+        let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
+            if let Some(include) = include.as_mut() {
+                if !include(&entity) {
+                    return true;
+                }
+                let index = total;
+                total = total.saturating_add(1);
+                if index < offset || items.len() >= limit {
+                    return true;
+                }
             }
-            let position = visible;
-            visible = visible.saturating_add(1);
-            if position < offset || items.len() >= limit {
-                return true;
+            // Eager file recovery sees these named records before runtime
+            // rehydrates the declared column schema. Reproduce that layout
+            // only for decoded base rows; live overlays keep their wire shape.
+            if let std::borrow::Cow::Owned(entity) = &mut entity {
+                self.restore_recovery_row_layout(entity, None);
             }
             let required_bytes =
-                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(entity));
-            if required_bytes > limit_bytes {
-                error = Some(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes,
-                });
+                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(&entity));
+            if let Err(err) = check_read_limit(required_bytes, limit_bytes) {
+                error = Some(err);
                 return false;
             }
             retained_bytes = required_bytes;
-            items.push(entity.clone());
-            true
-        })?;
+            items.push(entity.into_owned());
+            filtered || items.len() < limit
+        };
+        // A logical offset counts only rows admitted by the snapshot and policy.
+        let offset = if filtered { 0 } else { offset };
+        if let Some(backing) = backing_guard.as_ref() {
+            self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
+        } else {
+            let mut skip = offset;
+            self.for_each_entity_in_id_order(|entity| {
+                if skip > 0 {
+                    skip -= 1;
+                    return true;
+                }
+                capture(std::borrow::Cow::Borrowed(entity))
+            });
+        }
         if let Some(error) = error {
             return Err(error);
         }
         self.restore_owned_row_schemas(items.iter_mut());
-        Ok((visible, items))
+        Ok((total, items))
     }
 
     /// Physical key history. Indexed bases avoid unrelated payload reads;
@@ -1431,16 +1439,8 @@ impl SegmentManager {
             if stopped {
                 return;
             }
-            let required_bytes = if read_bytes_max == usize::MAX {
-                0
-            } else {
-                crate::storage::memory_size::entity_bytes(entity)
-            };
-            if required_bytes > read_bytes_max {
-                failure = Some(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes: read_bytes_max,
-                });
+            if let Err(err) = check_entity_read_limit(entity, read_bytes_max) {
+                failure = Some(err);
                 stopped = true;
             } else {
                 stopped = !visit(position, entity);
@@ -1515,22 +1515,9 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(None);
         };
-        if backing.removed.contains(&id) {
-            return Ok(None);
-        }
-        backing
-            .source
-            .get_record(id, limit_bytes.min(backing.read_bytes_max))?
-            .map(|record| {
-                record
-                    .decode_with_budget(
-                        backing.format_version,
-                        limit_bytes.min(backing.read_bytes_max),
-                    )
-                    .map(|(_, metadata)| metadata)
-            })
-            .transpose()
-            .map(Option::flatten)
+        Ok(backing
+            .decode_record(id, limit_bytes)?
+            .and_then(|(_, metadata)| metadata))
     }
 
     /// Rebuild one legacy per-row TTL projection entry without materializing
@@ -1542,22 +1529,15 @@ impl SegmentManager {
             return Ok(());
         }
         let backing = self.backing.read();
-        let Some(backing) = backing.as_ref() else {
-            self.remove_metadata_expiry(id);
-            return Ok(());
-        };
-        if backing.removed.contains(&id) {
-            self.remove_metadata_expiry(id);
-            return Ok(());
+        let decoded = backing
+            .as_ref()
+            .map(|base| base.decode_record(id, base.read_bytes_max))
+            .transpose()?
+            .flatten();
+        match decoded {
+            Some((entity, metadata)) => self.restore_metadata_expiry(&entity, metadata.as_ref()),
+            None => self.remove_metadata_expiry(id),
         }
-        let record = backing.source.get_record(id, backing.read_bytes_max)?;
-        let Some(record) = record else {
-            self.remove_metadata_expiry(id);
-            return Ok(());
-        };
-        let (entity, metadata) =
-            record.decode_with_budget(backing.format_version, backing.read_bytes_max)?;
-        self.restore_metadata_expiry(&entity, metadata.as_ref());
         Ok(())
     }
 
@@ -1570,20 +1550,8 @@ impl SegmentManager {
             let Some(backing) = backing.as_ref() else {
                 return Ok(());
             };
-            if backing.removed.contains(&id) {
-                return Ok(());
-            }
             backing
-                .source
-                .get_record(id, backing.read_bytes_max)
-                .and_then(|record| {
-                    record
-                        .map(|record| {
-                            record
-                                .decode_with_budget(backing.format_version, backing.read_bytes_max)
-                        })
-                        .transpose()
-                })
+                .decode_record(id, backing.read_bytes_max)
                 .map_err(|error| SegmentError::BackingRead(error.to_string()))?
         };
         let Some((mut entity, metadata)) = record else {
@@ -1693,16 +1661,16 @@ impl SegmentManager {
                 _ => crate::storage::segment_key_lookup::SegmentKeyLookup::key(entity) == Some(key),
             };
             let bytes = if key_matches {
-                let required_bytes = crate::storage::memory_size::entity_bytes(entity);
-                if required_bytes > backing.read_bytes_max {
-                    failure = Some(StoreError::ReadLimitExceeded {
-                        required_bytes,
-                        limit_bytes: backing.read_bytes_max,
-                    });
+                if let Err(err) = check_entity_read_limit(entity, backing.read_bytes_max) {
+                    failure = Some(err);
                     return false;
                 }
                 let metadata = segment.get_metadata(entity.id);
-                Some(Arc::from(serialize_paged_entity_record(entity, metadata.as_ref(), backing.format_version)))
+                Some(Arc::from(serialize_paged_entity_record(
+                    entity,
+                    metadata.as_ref(),
+                    backing.format_version,
+                )))
             } else {
                 // A row renamed away from the requested key must still hide
                 // the old base candidate. No unrelated payload/metadata copy.

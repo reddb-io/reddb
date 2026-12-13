@@ -43,6 +43,7 @@ redwire-tls = [
 ]
 
 [dependencies]
+thiserror.workspace = true
 # Always-on workspace deps. The connector + bin paths only need
 # the shared gRPC stub crate, ureq, and serde_json — no engine, no reqwest, no
 # rustls. Optional features layer the heavier transports on top.

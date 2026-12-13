@@ -38,25 +38,13 @@ pub enum BTreeValueCell<'a> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BTreeValueCellError {
+    #[error("unknown B-tree value-cell flag byte: 0b{0:08b}")]
     UnknownFlag(u8),
+    #[error("B-tree value pointer cell truncated: need {POINTER_PAYLOAD_LEN} bytes after flag, got {got}")]
     TruncatedPointer { got: usize },
 }
-
-impl std::fmt::Display for BTreeValueCellError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownFlag(b) => write!(f, "unknown B-tree value-cell flag byte: 0b{b:08b}"),
-            Self::TruncatedPointer { got } => write!(
-                f,
-                "B-tree value pointer cell truncated: need {POINTER_PAYLOAD_LEN} bytes after flag, got {got}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for BTreeValueCellError {}
 
 /// Encode an inline raw value-cell payload.
 pub fn encode_btree_inline_raw(value: &[u8]) -> Vec<u8> {

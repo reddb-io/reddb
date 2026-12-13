@@ -184,7 +184,7 @@ start_stack() {
         build_args+=(--build)
     fi
     echo "==> Starting ${PROFILE} with ${COMPOSE_FILE}"
-    docker compose -f "${COMPOSE_FILE}" up -d "${build_args[@]}"
+    REDDB_TEST_NO_AUTH=true docker compose -f "${COMPOSE_FILE}" up -d "${build_args[@]}"
     for entry in "${HEALTH_URLS[@]}"; do
         local name="${entry%%|*}"
         local url="${entry#*|}"
@@ -248,7 +248,7 @@ run_shell_checks() {
 
 run_rust_tests() {
     echo "==> Running Rust external-environment tests for ${PROFILE}"
-    cargo test --test integration_external_env -- --ignored --nocapture
+    cargo test --locked --test grouped_general_multimodel integration_external_env:: -- --ignored --nocapture
 }
 
 main() {

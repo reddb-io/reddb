@@ -79,28 +79,17 @@ pub struct HnswIndexFrame {
 }
 
 /// Errors decoding an HNSW index payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HnswIndexFrameError {
+    #[error("Data too short")]
     TooShort,
+    #[error("Invalid magic number")]
     InvalidMagic,
+    #[error("Unsupported version: {0}")]
     UnsupportedVersion(u32),
+    #[error("truncated HNSW payload at offset {offset}: {reason}")]
     Truncated { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for HnswIndexFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort => write!(f, "Data too short"),
-            Self::InvalidMagic => write!(f, "Invalid magic number"),
-            Self::UnsupportedVersion(version) => write!(f, "Unsupported version: {version}"),
-            Self::Truncated { offset, reason } => {
-                write!(f, "truncated HNSW payload at offset {offset}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HnswIndexFrameError {}
 
 /// Serialize an HNSW index payload to bytes.
 pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
@@ -229,16 +218,27 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
     })
 }
 
-fn read_u8(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<u8, HnswIndexFrameError> {
-    if *pos + 1 > bytes.len() {
-        return Err(HnswIndexFrameError::Truncated {
+fn read_fixed<const N: usize>(
+    bytes: &[u8],
+    pos: &mut usize,
+    reason: &'static str,
+) -> Result<[u8; N], HnswIndexFrameError> {
+    let end = (*pos)
+        .checked_add(N)
+        .ok_or(HnswIndexFrameError::Truncated {
             offset: *pos,
             reason,
-        });
-    }
-    let value = bytes[*pos];
-    *pos += 1;
-    Ok(value)
+        })?;
+    let slice = bytes.get(*pos..end).ok_or(HnswIndexFrameError::Truncated {
+        offset: *pos,
+        reason,
+    })?;
+    *pos = end;
+    Ok(slice.try_into().expect("checked length"))
+}
+
+fn read_u8(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<u8, HnswIndexFrameError> {
+    Ok(read_fixed::<1>(bytes, pos, reason)?[0])
 }
 
 fn read_u32(
@@ -246,19 +246,7 @@ fn read_u32(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<u32, HnswIndexFrameError> {
-    if *pos + 4 > bytes.len() {
-        return Err(HnswIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = u32::from_le_bytes(
-        bytes[*pos..*pos + 4]
-            .try_into()
-            .expect("u32 length checked"),
-    );
-    *pos += 4;
-    Ok(value)
+    Ok(u32::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 fn read_u64(
@@ -266,19 +254,7 @@ fn read_u64(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<u64, HnswIndexFrameError> {
-    if *pos + 8 > bytes.len() {
-        return Err(HnswIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = u64::from_le_bytes(
-        bytes[*pos..*pos + 8]
-            .try_into()
-            .expect("u64 length checked"),
-    );
-    *pos += 8;
-    Ok(value)
+    Ok(u64::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 fn read_f32(
@@ -286,19 +262,7 @@ fn read_f32(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<f32, HnswIndexFrameError> {
-    if *pos + 4 > bytes.len() {
-        return Err(HnswIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = f32::from_le_bytes(
-        bytes[*pos..*pos + 4]
-            .try_into()
-            .expect("f32 length checked"),
-    );
-    *pos += 4;
-    Ok(value)
+    Ok(f32::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 fn read_f64(
@@ -306,19 +270,7 @@ fn read_f64(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<f64, HnswIndexFrameError> {
-    if *pos + 8 > bytes.len() {
-        return Err(HnswIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = f64::from_le_bytes(
-        bytes[*pos..*pos + 8]
-            .try_into()
-            .expect("f64 length checked"),
-    );
-    *pos += 8;
-    Ok(value)
+    Ok(f64::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 #[cfg(test)]
@@ -359,22 +311,16 @@ mod tests {
         let encoded = encode_hnsw_index_frame(&frame);
         let decoded = decode_hnsw_index_frame(&encoded).unwrap();
         assert_eq!(decoded, frame);
-        // Re-encode must be byte-identical.
         assert_eq!(encode_hnsw_index_frame(&decoded), encoded);
     }
 
     #[test]
     fn hnsw_index_frame_pins_byte_layout() {
-        let frame = sample_frame();
-        let encoded = encode_hnsw_index_frame(&frame);
-        // magic + version
+        let encoded = encode_hnsw_index_frame(&sample_frame());
         assert_eq!(&encoded[0..4], b"HNSW");
         assert_eq!(&encoded[4..8], &1u32.to_le_bytes());
-        // dimension
         assert_eq!(&encoded[8..12], &3u32.to_le_bytes());
-        // metric byte sits after the 5 u32 config words + the f64 ml.
-        let metric_off = 8 + 4 * 5 + 8;
-        assert_eq!(encoded[metric_off], 1);
+        assert_eq!(encoded[8 + 4 * 5 + 8], 1);
     }
 
     #[test]
@@ -383,13 +329,12 @@ mod tests {
         frame.entry_point = None;
         frame.nodes.clear();
         let encoded = encode_hnsw_index_frame(&frame);
-        let ep_off = HNSW_INDEX_HEADER_LEN - 8 - 8; // entry_point precedes node_count
+        let ep_off = HNSW_INDEX_HEADER_LEN - 16;
         assert_eq!(
             &encoded[ep_off..ep_off + 8],
             &HNSW_INDEX_NO_ENTRY_POINT.to_le_bytes()
         );
-        let decoded = decode_hnsw_index_frame(&encoded).unwrap();
-        assert_eq!(decoded.entry_point, None);
+        assert_eq!(decode_hnsw_index_frame(&encoded).unwrap().entry_point, None);
     }
 
     #[test]
@@ -398,19 +343,19 @@ mod tests {
             decode_hnsw_index_frame(&[0u8; 4]),
             Err(HnswIndexFrameError::TooShort)
         );
-        let mut bad_magic = encode_hnsw_index_frame(&sample_frame());
+        let encoded = encode_hnsw_index_frame(&sample_frame());
+        let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
         assert_eq!(
             decode_hnsw_index_frame(&bad_magic),
             Err(HnswIndexFrameError::InvalidMagic)
         );
-        let mut bad_version = encode_hnsw_index_frame(&sample_frame());
+        let mut bad_version = encoded.clone();
         bad_version[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(
             decode_hnsw_index_frame(&bad_version),
             Err(HnswIndexFrameError::UnsupportedVersion(2))
         );
-        let encoded = encode_hnsw_index_frame(&sample_frame());
         assert!(matches!(
             decode_hnsw_index_frame(&encoded[..encoded.len() - 1]),
             Err(HnswIndexFrameError::Truncated { .. })
@@ -422,9 +367,8 @@ mod tests {
         let mut frame = sample_frame();
         frame.nodes.clear();
         let mut encoded = encode_hnsw_index_frame(&frame);
-        let node_count_off = HNSW_INDEX_HEADER_LEN - 8;
-        encoded[node_count_off..node_count_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-
+        let off = HNSW_INDEX_HEADER_LEN - 8;
+        encoded[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(matches!(
             decode_hnsw_index_frame(&encoded),
             Err(HnswIndexFrameError::Truncated { .. })

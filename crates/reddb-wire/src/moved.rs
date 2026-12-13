@@ -21,26 +21,17 @@ pub struct MovedRedirect {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MovedRedirectError {
+    #[error("MOVED payload is not valid JSON")]
     InvalidJson,
+    #[error("MOVED payload must be a JSON object")]
     ExpectedObject,
+    #[error("MOVED payload missing field {0}")]
     MissingField(&'static str),
+    #[error("MOVED payload field {0} is invalid")]
     InvalidField(&'static str),
 }
-
-impl std::fmt::Display for MovedRedirectError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidJson => write!(f, "MOVED payload is not valid JSON"),
-            Self::ExpectedObject => write!(f, "MOVED payload must be a JSON object"),
-            Self::MissingField(field) => write!(f, "MOVED payload missing field {field}"),
-            Self::InvalidField(field) => write!(f, "MOVED payload field {field} is invalid"),
-        }
-    }
-}
-
-impl std::error::Error for MovedRedirectError {}
 
 pub fn encode_moved_redirect(payload: &MovedRedirect) -> Vec<u8> {
     let mut obj = Map::new();

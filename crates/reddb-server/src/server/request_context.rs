@@ -25,20 +25,6 @@ use crate::runtime::write_gate::WriteKind;
 use super::RedDBServer;
 
 impl RedDBServer {
-    /// Build a read-only context bound to the request id supplied by
-    /// the caller (or a freshly minted one).
-    pub(crate) fn build_read_context(
-        &self,
-        request_id: Option<&str>,
-        principal: Option<&str>,
-    ) -> OperationContext {
-        OperationContextFactory::build(OperationContextInput {
-            request_id: request_id.map(str::to_string),
-            principal: principal.map(str::to_string),
-            ..OperationContextInput::default()
-        })
-    }
-
     /// Build a writing context. Calls `WriteGate::check_consent`,
     /// which is the only way to mint a `WriteConsent` token outside
     /// the gate module — port methods that demand the token are

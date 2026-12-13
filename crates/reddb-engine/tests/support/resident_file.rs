@@ -1,9 +1,10 @@
 //! Owned native-artifact publication, also executed in browser WASM.
-use crate::pager::MemoryFile;
+use crate::pager::{BorrowedMemoryFile, MemoryFile};
 use reddb_engine::storage::{
-    entity::{EntityId, UnifiedEntity},
+    entity::{EntityData, EntityId, UnifiedEntity},
     manager::ManagerConfig,
     metadata::{Metadata, MetadataValue},
+    metadata_codec::serialize_entity_record,
     resident_file::EmbeddedResidentStore,
     store_wal::StoreWalAction,
 };
@@ -42,7 +43,7 @@ pub const CASES: &[(&str, fn())] = &[
 fn record_filter_restart_fixture() {
     let mut file = MemoryFile::default();
     for phase in 0..=2 {
-        crate::record_filters_restart::run(crate::pager::BorrowedMemoryFile(&mut file), phase)
+        crate::record_filters_restart::run(BorrowedMemoryFile(&mut file), phase)
             .expect("canonical WHERE over WAL/checkpoint recovery");
         file = MemoryFile::from_bytes(file.durable.into_inner());
     }
@@ -52,7 +53,7 @@ fn contract_write_restart_fixture() {
     let mut file = MemoryFile::default();
     for (phase, expected) in [(0, 15), (1, 20), (2, 20)] {
         assert_eq!(
-            crate::enforcement_restart::run(crate::pager::BorrowedMemoryFile(&mut file), phase)
+            crate::enforcement_restart::run(BorrowedMemoryFile(&mut file), phase)
                 .expect("canonical admission and durable publication"),
             expected
         );
@@ -71,12 +72,10 @@ fn create() -> EmbeddedResidentStore<MemoryFile> {
     )
     .expect("create resident artifact")
 }
-
 fn open(file: MemoryFile) -> EmbeddedResidentStore<MemoryFile> {
     EmbeddedResidentStore::open(file, "resident.rdb", ManagerConfig::default(), true, 1000)
         .expect("recover resident artifact")
 }
-
 fn row(id: u64, value: i64) -> StoreWalAction {
     let mut entity =
         UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::Integer(value)]);
@@ -86,7 +85,6 @@ fn row(id: u64, value: i64) -> StoreWalAction {
     entity.sequence_id = id;
     StoreWalAction::upsert_entity("rows", &entity, None, 12)
 }
-
 fn values(store: &EmbeddedResidentStore<MemoryFile>) -> Vec<Value> {
     [1, 2]
         .into_iter()
@@ -95,12 +93,19 @@ fn values(store: &EmbeddedResidentStore<MemoryFile>) -> Vec<Value> {
                 .get("rows", EntityId::new(id))
                 .expect("healthy read")
                 .expect("row");
-            let reddb_engine::storage::entity::EntityData::Row(row) = entity.data else {
+            let EntityData::Row(row) = entity.data else {
                 panic!("table row")
             };
             row.columns[0].clone()
         })
         .collect()
+}
+fn seeded_baseline() -> Vec<u8> {
+    let mut store = create();
+    store
+        .publish_actions(&[row(1, 1), row(2, 2)])
+        .expect("baseline");
+    store.into_inner().durable.into_inner()
 }
 
 fn models_and_checkpoint() {
@@ -147,16 +152,8 @@ fn models_and_checkpoint() {
             .expect("healthy store")
             .expect("persisted model");
         assert_eq!(
-            reddb_engine::storage::metadata_codec::serialize_entity_record(
-                &found,
-                restored_metadata.as_ref(),
-                12
-            ),
-            reddb_engine::storage::metadata_codec::serialize_entity_record(
-                &expected,
-                Some(&metadata),
-                12
-            ),
+            serialize_entity_record(&found, restored_metadata.as_ref(), 12),
+            serialize_entity_record(&expected, Some(&metadata), 12),
         );
     }
 }
@@ -199,11 +196,7 @@ fn rejected_batch() {
 }
 
 fn publication_failure_boundaries() {
-    let mut store = create();
-    store
-        .publish_actions(&[row(1, 1), row(2, 2)])
-        .expect("baseline");
-    let baseline = store.into_inner().durable.into_inner();
+    let baseline = seeded_baseline();
     let successful_file = MemoryFile::from_bytes(baseline.clone());
     let operations = successful_file.operations.clone();
     let mut successful = open(successful_file);
@@ -228,8 +221,7 @@ fn publication_failure_boundaries() {
         assert!(interrupted.publish_actions(&[row(1, 30)]).is_err());
         let file = interrupted.into_inner();
         for image in [file.durable.into_inner(), file.bytes.into_inner()] {
-            let reopened = open(MemoryFile::from_bytes(image));
-            let actual = values(&reopened);
+            let actual = values(&open(MemoryFile::from_bytes(image)));
             assert!(
                 actual == [Value::Integer(1), Value::Integer(2)]
                     || actual == [Value::Integer(10), Value::Integer(20)],
@@ -240,11 +232,7 @@ fn publication_failure_boundaries() {
 }
 
 fn checkpoint_failure_boundaries() {
-    let mut store = create();
-    store
-        .publish_actions(&[row(1, 1), row(2, 2)])
-        .expect("baseline");
-    let baseline = store.into_inner().durable.into_inner();
+    let baseline = seeded_baseline();
     let successful_file = MemoryFile::from_bytes(baseline.clone());
     let operations = successful_file.operations.clone();
     let mut successful = open(successful_file);
@@ -300,10 +288,10 @@ fn wal_capacity() {
         .expect("healthy")
         .expect("large row")
         .0;
-    let reddb_engine::storage::entity::EntityData::Row(found) = found.data else {
+    let EntityData::Row(found) = found.data else {
         panic!("large row")
     };
-    let reddb_engine::storage::entity::EntityData::Row(expected) = entity.data else {
+    let EntityData::Row(expected) = entity.data else {
         panic!("source row")
     };
     assert_eq!(found.columns, expected.columns);
@@ -311,16 +299,14 @@ fn wal_capacity() {
 
 fn owned_restart_fixture() {
     let mut file = MemoryFile::default();
-    crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut file), 0)
+    crate::resident_file_restart::run(BorrowedMemoryFile(&mut file), 0)
         .expect("create shared fixture");
     file.operations.borrow_mut().clear();
     file.fail_at = Some(2);
-    assert!(
-        crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut file), 1).is_err()
-    );
+    assert!(crate::resident_file_restart::run(BorrowedMemoryFile(&mut file), 1).is_err());
     let mut recovered = MemoryFile::from_bytes(file.bytes.into_inner());
-    crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut recovered), 2)
+    crate::resident_file_restart::run(BorrowedMemoryFile(&mut recovered), 2)
         .expect("resume shared fixture");
-    crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut recovered), 3)
+    crate::resident_file_restart::run(BorrowedMemoryFile(&mut recovered), 3)
         .expect("verify shared checkpoint");
 }

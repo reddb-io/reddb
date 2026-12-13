@@ -54,8 +54,6 @@
 //!   `transport::HttpRequest::read_from`; the inbound parser is a
 //!   separate concern.
 
-use std::fmt;
-
 use http::HeaderValue;
 
 /// Maximum permitted header value length, in bytes.
@@ -78,48 +76,28 @@ pub const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
 /// string. The byte payload on `ContainsNonPrintable` is the
 /// offending byte itself, useful for debug logs and for tests
 /// asserting the guard caught the right byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EscapeError {
     /// Value contained CR (`\r`) or LF (`\n`).
+    #[error("header value contains CR or LF (would smuggle a second header line)")]
     ContainsCrlf,
     /// Value contained NUL (`\0`).
+    #[error("header value contains NUL (proxies and intermediaries truncate on NUL)")]
     ContainsNull,
     /// Value contained HTAB (`\t`).
+    #[error("header value contains TAB (downstream log pipelines split on whitespace)")]
     ContainsTab,
     /// Value contained another non-printable ASCII byte
     /// (0x01–0x08, 0x0B, 0x0C, 0x0E–0x1F, or 0x7F). The payload is
     /// the offending byte for diagnostic clarity.
+    #[error("header value contains non-printable byte 0x{0:02X}")]
     ContainsNonPrintable(u8),
     /// Value exceeds [`MAX_HEADER_VALUE_BYTES`]. The payload is the
     /// observed length so the caller can include it in the error
     /// reply.
+    #[error("header value length {0} exceeds the {MAX_HEADER_VALUE_BYTES}-byte boundary limit")]
     OversizeForBoundary(usize),
 }
-
-impl fmt::Display for EscapeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ContainsCrlf => {
-                f.write_str("header value contains CR or LF (would smuggle a second header line)")
-            }
-            Self::ContainsNull => f.write_str(
-                "header value contains NUL (proxies and intermediaries truncate on NUL)",
-            ),
-            Self::ContainsTab => f.write_str(
-                "header value contains TAB (downstream log pipelines split on whitespace)",
-            ),
-            Self::ContainsNonPrintable(b) => {
-                write!(f, "header value contains non-printable byte 0x{b:02X}")
-            }
-            Self::OversizeForBoundary(n) => write!(
-                f,
-                "header value length {n} exceeds the {MAX_HEADER_VALUE_BYTES}-byte boundary limit"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for EscapeError {}
 
 /// Typed guard for HTTP response header values.
 ///

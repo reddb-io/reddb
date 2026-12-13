@@ -11,13 +11,9 @@ mod table;
 mod text;
 mod vector;
 
-pub use crossmodal::{
-    CrossModalMatch, CrossModalWeights, JoinPhase, JoinStep, ThreeWayJoinBuilder,
-};
-pub use graph::{
-    GraphQueryBuilder, GraphStartPoint, NodePatternDsl, TraversalDirection, TraversalStep,
-};
-pub use hybrid::{GraphPatternDsl, HybridQueryBuilder, QueryWeights};
+pub use crossmodal::{CrossModalMatch, JoinPhase, JoinStep, ThreeWayJoinBuilder};
+pub use graph::{GraphQueryBuilder, GraphStartPoint, TraversalDirection};
+pub use hybrid::HybridQueryBuilder;
 pub use kv::KvQueryBuilder;
 pub use refs::RefQueryBuilder;
 pub use table::{ScanQueryBuilder, SortOrder, TableQueryBuilder};

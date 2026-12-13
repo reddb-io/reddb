@@ -1,4 +1,5 @@
-use crate::json::{Map, Value as JsonValue};
+use super::{json_array, json_obj};
+use crate::json::Value as JsonValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeploymentProfileView {
@@ -8,58 +9,29 @@ pub(crate) enum DeploymentProfileView {
 }
 
 pub(crate) fn deployment_profile_json(profile: DeploymentProfileView) -> JsonValue {
-    let name = deployment_profile_name(profile);
     let (label, description, allowed, forbidden, opaque, mandatory, warmup, recommended) =
         deployment_profile_contract(profile);
-
-    let mut object = Map::new();
-    object.insert("name".to_string(), JsonValue::String(name.to_string()));
-    object.insert("label".to_string(), JsonValue::String(label.to_string()));
-    object.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    object.insert("allowed_endpoints".to_string(), string_array_json(allowed));
-    object.insert(
-        "forbidden_endpoints".to_string(),
-        string_array_json(forbidden),
-    );
-    object.insert(
-        "host_opaque_endpoints".to_string(),
-        string_array_json(opaque),
-    );
-    object.insert(
-        "mandatory_bootstrap_apis".to_string(),
-        string_array_json(mandatory),
-    );
-    object.insert(
-        "mandatory_warmup_scopes".to_string(),
-        string_array_json(warmup),
-    );
-    object.insert(
-        "recommended_before_traffic".to_string(),
-        string_array_json(recommended),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "name": deployment_profile_name(profile),
+        "label": label,
+        "description": description,
+        "allowed_endpoints": allowed,
+        "forbidden_endpoints": forbidden,
+        "host_opaque_endpoints": opaque,
+        "mandatory_bootstrap_apis": mandatory,
+        "mandatory_warmup_scopes": warmup,
+        "recommended_before_traffic": recommended,
+    }
 }
 
 pub(crate) fn deployment_profiles_catalog_json(
     profiles: &[DeploymentProfileView],
     note: &str,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "profiles".to_string(),
-        JsonValue::Array(
-            profiles
-                .iter()
-                .copied()
-                .map(deployment_profile_json)
-                .collect(),
-        ),
-    );
-    object.insert("note".to_string(), JsonValue::String(note.to_string()));
-    JsonValue::Object(object)
+    json_obj! {
+        "profiles": json_array(profiles, |profile| deployment_profile_json(*profile)),
+        "note": note,
+    }
 }
 
 fn deployment_profile_name(profile: DeploymentProfileView) -> &'static str {
@@ -68,15 +40,6 @@ fn deployment_profile_name(profile: DeploymentProfileView) -> &'static str {
         DeploymentProfileView::Server => "server",
         DeploymentProfileView::Serverless => "serverless",
     }
-}
-
-fn string_array_json(values: &[&str]) -> JsonValue {
-    JsonValue::Array(
-        values
-            .iter()
-            .map(|value| JsonValue::String((*value).to_string()))
-            .collect(),
-    )
 }
 
 fn deployment_profile_contract(

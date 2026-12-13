@@ -3,9 +3,9 @@
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
-    AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType,
-    InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem,
-    SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
+    AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, InsertEntityType, InsertQuery,
+    OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem, SqlDmlSource,
+    SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
@@ -68,13 +68,12 @@ impl<'a> Parser<'a> {
         // identifier slot so the error names the actual reason, not a
         // generic "expected identifier".
         if matches!(self.peek(), Token::Metric) {
-            return Err(ParseError::new(
+            return Err(self.syntax_error(
                 "INSERT INTO METRIC is not supported in Analytics v0 — \
                  write raw samples into an ordinary TABLE/DOCUMENT \
                  collection; the metric descriptor catalog is reached \
                  via CREATE METRIC and red.analytics.metrics \
                  (PRD #782 non-goal)",
-                self.position(),
             ));
         }
         let table = self.parse_collection_name()?;
@@ -166,7 +165,7 @@ impl<'a> Parser<'a> {
                     },
                 )
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|msg| ParseError::new(msg, self.position()))?;
+                .map_err(|msg| self.syntax_error(msg))?;
             all_value_exprs.push(row_exprs);
             all_values.push(row_values);
             if !self.consume(&Token::Comma)? {
@@ -192,16 +191,10 @@ impl<'a> Parser<'a> {
             Some(OnConflictAction::DoSelect)
         ) {
             if returning.is_none() {
-                return Err(ParseError::new(
-                    "ON CONFLICT DO SELECT requires RETURNING",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("ON CONFLICT DO SELECT requires RETURNING"));
             }
             if entity_type != InsertEntityType::Row || all_value_exprs.len() != 1 {
-                return Err(ParseError::new(
-                    "ON CONFLICT DO SELECT requires a single table row",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("ON CONFLICT DO SELECT requires a single table row"));
             }
         }
 
@@ -246,18 +239,12 @@ impl<'a> Parser<'a> {
             OnConflictAction::DoNothing
         } else if self.consume(&Token::Select)? {
             if target.as_ref().is_none_or(Vec::is_empty) {
-                return Err(ParseError::new(
-                    "ON CONFLICT DO SELECT requires a column target",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("ON CONFLICT DO SELECT requires a column target"));
             }
             OnConflictAction::DoSelect
         } else {
             if target.is_none() {
-                return Err(ParseError::new(
-                    "ON CONFLICT DO UPDATE requires a column target",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("ON CONFLICT DO UPDATE requires a column target"));
             }
             self.expect(Token::Update)?;
             self.expect(Token::Set)?;
@@ -423,11 +410,7 @@ impl<'a> Parser<'a> {
                     model,
                 });
             } else {
-                return Err(ParseError::expected(
-                    vec!["TTL", "EXPIRES AT", "METADATA", "AUTO EMBED"],
-                    self.peek(),
-                    self.position(),
-                ));
+                return Err(self.expected(vec!["TTL", "EXPIRES AT", "METADATA", "AUTO EMBED"]));
             }
         }
 
@@ -435,16 +418,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Expect a case-insensitive identifier (error if not found)
-    pub(super) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
+    pub(crate) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             Ok(())
         } else {
-            Err(ParseError::expected(
-                vec![expected],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec![expected]))
         }
+    }
+
+    pub(crate) fn expect_keyword(&mut self, token: Token, name: &str) -> Result<(), ParseError> {
+        if !self.consume(&token)? {
+            self.expect_ident_ci(name)?;
+        }
+        Ok(())
     }
 
     /// Parse an absolute expiration timestamp (unix ms or string date)
@@ -469,11 +455,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        Err(ParseError::expected(
-            vec!["timestamp (unix ms) or 'YYYY-MM-DD'"],
-            self.peek(),
-            self.position(),
-        ))
+        Err(self.expected(vec!["timestamp (unix ms) or 'YYYY-MM-DD'"]))
     }
 
     /// Parse WITH METADATA (key1 = 'value1', key2 = 42)
@@ -518,11 +500,7 @@ impl<'a> Parser<'a> {
                     Token::Slash => BinOp::Div,
                     Token::Percent => BinOp::Mod,
                     _ => {
-                        return Err(ParseError::expected(
-                            vec!["=", "+=", "-=", "*=", "/=", "%="],
-                            self.peek(),
-                            self.position(),
-                        ));
+                        return Err(self.expected(vec!["=", "+=", "-=", "*=", "/=", "%="]));
                     }
                 };
                 self.advance()?;
@@ -586,16 +564,10 @@ impl<'a> Parser<'a> {
         // a claim without a conventional LIMIT still has a deterministic bound.
         let effective_limit = limit.is_some() || claim_limit.is_some();
         if !order_by.is_empty() && !effective_limit {
-            return Err(ParseError::new(
-                "UPDATE ORDER BY requires LIMIT",
-                self.position(),
-            ));
+            return Err(self.syntax_error("UPDATE ORDER BY requires LIMIT"));
         }
         if claim_limit.is_some() && order_by.is_empty() {
-            return Err(ParseError::new(
-                "UPDATE CLAIM requires ORDER BY",
-                self.position(),
-            ));
+            return Err(self.syntax_error("UPDATE CLAIM requires ORDER BY"));
         }
         if !order_by.is_empty() && !update_order_by_mentions_rid(&order_by) {
             order_by.push(OrderByClause {
@@ -685,15 +657,12 @@ impl<'a> Parser<'a> {
     /// #1711). The catalog knows the collection's model, so the marker is
     /// redundant; the message names the unmarked form and the graph exception.
     fn removed_update_marker_error(&self, marker: &str) -> ParseError {
-        ParseError::new(
-            format!(
-                "the `{marker}` UPDATE model marker has been removed; the catalog \
+        self.syntax_error(format!(
+            "the `{marker}` UPDATE model marker has been removed; the catalog \
                  already knows the collection's model — write `UPDATE <collection> \
                  SET …` with no marker. (Graph updates still name `NODES` or `EDGES`, \
                  since a graph collection holds both record kinds.)"
-            ),
-            self.position(),
-        )
+        ))
     }
 
     /// Parse: DELETE FROM table [WHERE filter]
@@ -755,10 +724,9 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<SqlDmlSource>, ParseError> {
         if !self.consume(&keyword)? {
             if target_alias.is_some() {
-                return Err(ParseError::new(
-                    "a target alias requires FROM or USING in this mutation",
-                    self.position(),
-                ));
+                return Err(
+                    self.syntax_error("a target alias requires FROM or USING in this mutation")
+                );
             }
             return Ok(None);
         }
@@ -810,10 +778,7 @@ impl<'a> Parser<'a> {
         let values = self.parse_dml_expr_list()?;
         self.expect(Token::RParen)?;
         if columns.len() != values.len() {
-            return Err(ParseError::new(
-                "MERGE INSERT column and value counts differ",
-                self.position(),
-            ));
+            return Err(self.syntax_error("MERGE INSERT column and value counts differ"));
         }
 
         Ok(UpdateQuery {
@@ -867,10 +832,9 @@ impl<'a> Parser<'a> {
             let mut col = self.expect_update_returning_column()?;
             if qualifier.is_some() && self.consume(&Token::Dot)? {
                 if qualifier != Some(col.as_str()) {
-                    return Err(ParseError::new(
-                        "RETURNING currently supports target columns only",
-                        self.position(),
-                    ));
+                    return Err(
+                        self.syntax_error("RETURNING currently supports target columns only")
+                    );
                 }
                 if self.consume(&Token::Star)? {
                     items.push(ReturningItem::All);
@@ -887,11 +851,7 @@ impl<'a> Parser<'a> {
             }
         }
         if items.is_empty() {
-            return Err(ParseError::expected(
-                vec!["*", "column name"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["*", "column name"]));
         }
         Ok(Some(items))
     }
@@ -913,11 +873,7 @@ impl<'a> Parser<'a> {
     pub fn parse_explain_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?; // consume EXPLAIN
         if !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ASK")) {
-            return Err(ParseError::expected(
-                vec!["ASK"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["ASK"]));
         }
         self.parse_ask_query_with_explain(true)
     }
@@ -984,80 +940,57 @@ impl<'a> Parser<'a> {
                 } else if value.eq_ignore_ascii_case("OFF") {
                     strict = false;
                 } else {
-                    return Err(ParseError::new(
-                        "Expected ON or OFF after STRICT",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("Expected ON or OFF after STRICT"));
                 }
             } else if self.consume_ident_ci("STREAM")? {
                 stream = true;
             } else if self.consume_ident_ci("CACHE")? {
                 if !matches!(cache, AskCacheClause::Default) {
-                    return Err(ParseError::new(
-                        "ASK cache clause specified more than once",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("ASK cache clause specified more than once"));
                 }
                 let ttl = self.expect_ident_or_keyword()?;
                 if !ttl.eq_ignore_ascii_case("TTL") {
-                    return Err(ParseError::new("Expected TTL after CACHE", self.position()));
+                    return Err(self.syntax_error("Expected TTL after CACHE"));
                 }
                 cache = AskCacheClause::CacheTtl(self.parse_string()?);
             } else if self.consume_ident_ci("NOCACHE")? {
                 if !matches!(cache, AskCacheClause::Default) {
-                    return Err(ParseError::new(
-                        "ASK cache clause specified more than once",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("ASK cache clause specified more than once"));
                 }
                 cache = AskCacheClause::NoCache;
             } else if self.consume(&Token::As)? {
                 // Clean break (ADR 0068, #1751): `ASK ... AS RQL` was removed.
                 // Point the caller at the replacement: `PLAN` returns the
                 // typed plan and candidate query without executing.
-                return Err(ParseError::new(
+                return Err(self.syntax_error(
                     "ASK ... AS RQL was removed: use `ASK '<question>' PLAN` to return the \
                      typed plan and candidate query without executing",
-                    self.position(),
                 ));
             } else if self.consume_ident_ci("EXECUTE")? {
                 // Clean break (ADR 0068, #1751): `ASK ... EXECUTE` was removed.
                 // Read-only candidates auto-execute by default; `PLAN`
                 // inspects the query without running it.
-                return Err(ParseError::new(
+                return Err(self.syntax_error(
                     "ASK ... EXECUTE was removed: read-only candidates auto-execute by default; \
                      use `ASK '<question>' PLAN` to inspect the query without executing",
-                    self.position(),
                 ));
             } else if self.consume_ident_ci("PLAN")? {
                 if plan_only {
-                    return Err(ParseError::new(
-                        "ASK PLAN specified more than once",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("ASK PLAN specified more than once"));
                 }
                 plan_only = true;
             } else if self.consume_ident_ci("THREAD")? {
                 if thread.is_some() {
-                    return Err(ParseError::new(
-                        "ASK THREAD specified twice",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("ASK THREAD specified twice"));
                 }
                 thread = Some(self.parse_string()?);
             } else if self.consume_ident_ci("STEPS")? {
                 if steps.is_some() {
-                    return Err(ParseError::new(
-                        "ASK STEPS specified more than once",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("ASK STEPS specified more than once"));
                 }
                 let n = self.parse_integer()?;
                 if n < 1 {
-                    return Err(ParseError::new(
-                        "ASK STEPS must be a positive integer",
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("ASK STEPS must be a positive integer"));
                 }
                 steps = Some(n as usize);
             } else {
@@ -1096,15 +1029,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(idents)
-    }
-
-    /// Parse comma-separated literal values for DML statements
-    fn parse_dml_value_list(&mut self) -> Result<Vec<Value>, ParseError> {
-        self.parse_dml_expr_list()?
-            .into_iter()
-            .map(fold_expr_to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|msg| ParseError::new(msg, self.position()))
     }
 
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
@@ -1169,11 +1093,7 @@ impl<'a> Parser<'a> {
                 self.expect(Token::LParen)?;
                 let store = self.expect_ident_or_keyword()?.to_ascii_lowercase();
                 if store != "vault" {
-                    return Err(ParseError::expected(
-                        vec!["vault"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["vault"]));
                 }
                 self.expect(Token::Comma)?;
                 let (collection, key) =
@@ -1206,8 +1126,7 @@ impl<'a> Parser<'a> {
                         self.position(),
                     )
                 })?;
-                json_literal_depth_check(&json_value)
-                    .map_err(|err| ParseError::new(err, self.position()))?;
+                json_literal_depth_check(&json_value).map_err(|err| self.syntax_error(err))?;
                 let canonical = reddb_types::serde_json::Value::from(json_value);
                 let bytes = reddb_types::json::to_vec(&canonical).map_err(|err| {
                     ParseError::new(
@@ -1227,9 +1146,8 @@ impl<'a> Parser<'a> {
                     Token::Integer(n) => {
                         self.advance()?;
                         let value = if negative {
-                            n.checked_neg().ok_or_else(|| {
-                                ParseError::new("integer negation overflow", self.position())
-                            })?
+                            n.checked_neg()
+                                .ok_or_else(|| self.syntax_error("integer negation overflow"))?
                         } else {
                             n
                         };

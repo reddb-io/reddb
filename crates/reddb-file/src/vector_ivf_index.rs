@@ -68,26 +68,15 @@ pub struct IvfIndexFrame {
 }
 
 /// Errors decoding an IVF index payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IvfIndexFrameError {
+    #[error("data too short")]
     TooShort,
+    #[error("invalid IVF magic")]
     InvalidMagic,
+    #[error("truncated IVF payload at offset {offset}: {reason}")]
     Truncated { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for IvfIndexFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort => write!(f, "data too short"),
-            Self::InvalidMagic => write!(f, "invalid IVF magic"),
-            Self::Truncated { offset, reason } => {
-                write!(f, "truncated IVF payload at offset {offset}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for IvfIndexFrameError {}
 
 /// Serialize an IVF index payload to bytes.
 pub fn encode_ivf_index_frame(frame: &IvfIndexFrame) -> Vec<u8> {
@@ -191,16 +180,25 @@ pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFra
     })
 }
 
+fn read_fixed<const N: usize>(
+    bytes: &[u8],
+    pos: &mut usize,
+    reason: &'static str,
+) -> Result<[u8; N], IvfIndexFrameError> {
+    let end = (*pos).checked_add(N).ok_or(IvfIndexFrameError::Truncated {
+        offset: *pos,
+        reason,
+    })?;
+    let slice = bytes.get(*pos..end).ok_or(IvfIndexFrameError::Truncated {
+        offset: *pos,
+        reason,
+    })?;
+    *pos = end;
+    Ok(slice.try_into().expect("checked length"))
+}
+
 fn read_u8(bytes: &[u8], pos: &mut usize, reason: &'static str) -> Result<u8, IvfIndexFrameError> {
-    if *pos + 1 > bytes.len() {
-        return Err(IvfIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = bytes[*pos];
-    *pos += 1;
-    Ok(value)
+    Ok(read_fixed::<1>(bytes, pos, reason)?[0])
 }
 
 fn read_u32(
@@ -208,19 +206,7 @@ fn read_u32(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<u32, IvfIndexFrameError> {
-    if *pos + 4 > bytes.len() {
-        return Err(IvfIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = u32::from_le_bytes(
-        bytes[*pos..*pos + 4]
-            .try_into()
-            .expect("u32 length checked"),
-    );
-    *pos += 4;
-    Ok(value)
+    Ok(u32::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 fn read_u64(
@@ -228,19 +214,7 @@ fn read_u64(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<u64, IvfIndexFrameError> {
-    if *pos + 8 > bytes.len() {
-        return Err(IvfIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = u64::from_le_bytes(
-        bytes[*pos..*pos + 8]
-            .try_into()
-            .expect("u64 length checked"),
-    );
-    *pos += 8;
-    Ok(value)
+    Ok(u64::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 fn read_f32(
@@ -248,19 +222,7 @@ fn read_f32(
     pos: &mut usize,
     reason: &'static str,
 ) -> Result<f32, IvfIndexFrameError> {
-    if *pos + 4 > bytes.len() {
-        return Err(IvfIndexFrameError::Truncated {
-            offset: *pos,
-            reason,
-        });
-    }
-    let value = f32::from_le_bytes(
-        bytes[*pos..*pos + 4]
-            .try_into()
-            .expect("f32 length checked"),
-    );
-    *pos += 4;
-    Ok(value)
+    Ok(f32::from_le_bytes(read_fixed(bytes, pos, reason)?))
 }
 
 #[cfg(test)]
@@ -303,13 +265,10 @@ mod tests {
 
     #[test]
     fn ivf_index_frame_pins_byte_layout() {
-        let frame = sample_frame();
-        let encoded = encode_ivf_index_frame(&frame);
+        let encoded = encode_ivf_index_frame(&sample_frame());
         assert_eq!(&encoded[0..4], b"IVF1");
-        assert_eq!(&encoded[4..8], &4u32.to_le_bytes()); // n_lists
-                                                         // `trained` byte: after magic + 4 u32 + 1 f32.
-        let trained_off = 4 + 4 * 4 + 4;
-        assert_eq!(encoded[trained_off], 1);
+        assert_eq!(&encoded[4..8], &4u32.to_le_bytes());
+        assert_eq!(encoded[4 + 4 * 4 + 4], 1);
     }
 
     #[test]
@@ -318,13 +277,13 @@ mod tests {
             decode_ivf_index_frame(&[0u8; 8]),
             Err(IvfIndexFrameError::TooShort)
         );
-        let mut bad_magic = encode_ivf_index_frame(&sample_frame());
+        let encoded = encode_ivf_index_frame(&sample_frame());
+        let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
         assert_eq!(
             decode_ivf_index_frame(&bad_magic),
             Err(IvfIndexFrameError::InvalidMagic)
         );
-        let encoded = encode_ivf_index_frame(&sample_frame());
         assert!(matches!(
             decode_ivf_index_frame(&encoded[..encoded.len() - 1]),
             Err(IvfIndexFrameError::Truncated { .. })
@@ -336,9 +295,8 @@ mod tests {
         let mut frame = sample_frame();
         frame.lists.clear();
         let mut encoded = encode_ivf_index_frame(&frame);
-        let list_count_off = IVF_INDEX_HEADER_LEN - 4;
-        encoded[list_count_off..list_count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-
+        let off = IVF_INDEX_HEADER_LEN - 4;
+        encoded[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             decode_ivf_index_frame(&encoded),
             Err(IvfIndexFrameError::Truncated { .. })

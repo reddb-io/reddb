@@ -23,6 +23,38 @@ use std::fmt;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+macro_rules! id_methods {
+    ($id:ident, $prefix:literal) => {
+        impl $id {
+            pub const fn new(value: u64) -> Self {
+                Self(value)
+            }
+
+            pub const fn get(self) -> u64 {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $id {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!($prefix, ":{}"), self.0)
+            }
+        }
+
+        impl From<u64> for $id {
+            fn from(value: u64) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<$id> for u64 {
+            fn from(value: $id) -> Self {
+                value.0
+            }
+        }
+    };
+}
+
 // ============================================================================
 // B+ Tree IDs
 // ============================================================================
@@ -36,35 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[repr(transparent)]
 pub struct BTreeNodeId(pub u64);
 
-impl BTreeNodeId {
-    /// Create a new BTreeNodeId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for BTreeNodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "btree:{}", self.0)
-    }
-}
-
-impl From<u64> for BTreeNodeId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<BTreeNodeId> for u64 {
-    fn from(id: BTreeNodeId) -> Self {
-        id.0
-    }
-}
+id_methods!(BTreeNodeId, "btree");
 
 /// Global counter for B+ tree node IDs
 static BTREE_NODE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -87,35 +91,7 @@ pub fn next_btree_node_id() -> BTreeNodeId {
 #[repr(transparent)]
 pub struct HnswNodeId(pub u64);
 
-impl HnswNodeId {
-    /// Create a new HnswNodeId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for HnswNodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "hnsw:{}", self.0)
-    }
-}
-
-impl From<u64> for HnswNodeId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<HnswNodeId> for u64 {
-    fn from(id: HnswNodeId) -> Self {
-        id.0
-    }
-}
+id_methods!(HnswNodeId, "hnsw");
 
 // ============================================================================
 // Transaction IDs
@@ -131,41 +107,15 @@ impl From<HnswNodeId> for u64 {
 #[repr(transparent)]
 pub struct TxnId(pub u64);
 
-impl TxnId {
-    /// Create a new TxnId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
+id_methods!(TxnId, "txn");
 
+impl TxnId {
     /// The null/initial transaction ID
     pub const ZERO: TxnId = TxnId(0);
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
 
     /// Check if this is the null/initial transaction
     pub const fn is_zero(self) -> bool {
         self.0 == 0
-    }
-}
-
-impl fmt::Display for TxnId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "txn:{}", self.0)
-    }
-}
-
-impl From<u64> for TxnId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<TxnId> for u64 {
-    fn from(id: TxnId) -> Self {
-        id.0
     }
 }
 
@@ -211,35 +161,7 @@ pub fn next_txn_id() -> TxnId {
 #[repr(transparent)]
 pub struct VectorId(pub u64);
 
-impl VectorId {
-    /// Create a new VectorId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for VectorId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "vec:{}", self.0)
-    }
-}
-
-impl From<u64> for VectorId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<VectorId> for u64 {
-    fn from(id: VectorId) -> Self {
-        id.0
-    }
-}
+id_methods!(VectorId, "vec");
 
 // ============================================================================
 // Segment IDs
@@ -255,35 +177,7 @@ impl From<VectorId> for u64 {
 #[repr(transparent)]
 pub struct SegmentId(pub u64);
 
-impl SegmentId {
-    /// Create a new SegmentId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for SegmentId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "seg:{}", self.0)
-    }
-}
-
-impl From<u64> for SegmentId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<SegmentId> for u64 {
-    fn from(id: SegmentId) -> Self {
-        id.0
-    }
-}
+id_methods!(SegmentId, "seg");
 
 // ============================================================================
 // Page IDs
@@ -298,41 +192,15 @@ impl From<SegmentId> for u64 {
 #[repr(transparent)]
 pub struct PageId(pub u64);
 
-impl PageId {
-    /// Create a new PageId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
+id_methods!(PageId, "page");
 
+impl PageId {
     /// The null page ID (no page)
     pub const NULL: PageId = PageId(0);
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
 
     /// Check if this is the null page
     pub const fn is_null(self) -> bool {
         self.0 == 0
-    }
-}
-
-impl fmt::Display for PageId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "page:{}", self.0)
-    }
-}
-
-impl From<u64> for PageId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<PageId> for u64 {
-    fn from(id: PageId) -> Self {
-        id.0
     }
 }
 
@@ -348,35 +216,7 @@ impl From<PageId> for u64 {
 #[repr(transparent)]
 pub struct EntityId(pub u64);
 
-impl EntityId {
-    /// Create a new EntityId
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for EntityId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "entity:{}", self.0)
-    }
-}
-
-impl From<u64> for EntityId {
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<EntityId> for u64 {
-    fn from(id: EntityId) -> Self {
-        id.0
-    }
-}
+id_methods!(EntityId, "entity");
 
 // ============================================================================
 // Timestamp (logical clock)
@@ -390,44 +230,18 @@ impl From<EntityId> for u64 {
 #[repr(transparent)]
 pub struct Timestamp(pub u64);
 
-impl Timestamp {
-    /// Create a new Timestamp
-    pub const fn new(ts: u64) -> Self {
-        Self(ts)
-    }
+id_methods!(Timestamp, "ts");
 
+impl Timestamp {
     /// The epoch (time zero)
     pub const EPOCH: Timestamp = Timestamp(0);
 
     /// Maximum timestamp
     pub const MAX: Timestamp = Timestamp(u64::MAX);
 
-    /// Get the raw u64 value
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
     /// Check if this is the epoch
     pub const fn is_epoch(self) -> bool {
         self.0 == 0
-    }
-}
-
-impl fmt::Display for Timestamp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ts:{}", self.0)
-    }
-}
-
-impl From<u64> for Timestamp {
-    fn from(ts: u64) -> Self {
-        Self(ts)
-    }
-}
-
-impl From<Timestamp> for u64 {
-    fn from(ts: Timestamp) -> Self {
-        ts.0
     }
 }
 

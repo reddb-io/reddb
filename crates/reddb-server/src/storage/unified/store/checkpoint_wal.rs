@@ -4,19 +4,6 @@ use super::*;
 pub(super) const ROW_REFERENCES_MAX: usize = 8192;
 const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
-/// Both inline (0) and vocabulary-backed (6) table names encode a table row.
-/// Only the ID and kind are needed here. Publication compares the full image.
-pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
-    let mut position = 0;
-    let id = read_varu64(entity, &mut position).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid checkpoint WAL entity ID",
-        )
-    })?;
-    Ok(matches!(entity.get(position), Some(0 | 6)).then(|| EntityId::new(id)))
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct WalRowReference {
     pub(super) generation: u64,
@@ -36,6 +23,21 @@ pub(super) struct CheckpointWalBatch {
     rows: Vec<CheckpointWalRow>,
     bytes: usize,
     incomplete: bool,
+}
+
+pub(super) fn checkpoint_row_id(record: &[u8]) -> std::io::Result<Option<EntityId>> {
+    let frame = reddb_file::decode_native_entity_record_frame(record)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    let entity = frame.map_or(record, |frame| frame.entity);
+    let mut position = 0;
+    let id = read_varu64(entity, &mut position).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid checkpoint WAL entity ID",
+        )
+    })?;
+    // Table names are either inline (0) or interned in the RER2 vocabulary (6).
+    Ok(matches!(entity.get(position), Some(0 | 6)).then(|| EntityId::new(id)))
 }
 
 impl CheckpointWalBatch {
@@ -114,11 +116,7 @@ impl CheckpointWalBatch {
             if batch.incomplete {
                 return Ok(());
             }
-            let frame = reddb_file::decode_native_entity_record_frame(record).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?;
-            let entity = frame.map_or(record, |frame| frame.entity);
-            let Some(id) = table_row_id(entity)? else {
+            let Some(id) = checkpoint_row_id(record)? else {
                 return Ok(());
             };
             let bytes = collection.len().saturating_add(192);
@@ -167,6 +165,7 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn row_count(&self) -> usize {
         self.rows.len()
     }

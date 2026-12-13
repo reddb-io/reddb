@@ -31,13 +31,7 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CHUNK_SIZE")? || self.consume_ident_ci("CHUNKSIZE")? {
                 chunk_size = Some(self.parse_integer()? as usize);
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(ParseError::expected(
-                        vec!["COLUMNAR"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                self.expect_ident_ci("COLUMNAR")?;
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));
@@ -81,17 +75,13 @@ impl<'a> Parser<'a> {
         session_gap_ms: &mut Option<u64>,
     ) -> Result<(), ParseError> {
         if !self.consume_ident_ci("SESSION_KEY")? {
-            return Err(ParseError::new(
-                "expected SESSION_KEY after WITH on CREATE TIMESERIES".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("expected SESSION_KEY after WITH on CREATE TIMESERIES"));
         }
         let key = self.expect_ident()?;
         if !self.consume_ident_ci("SESSION_GAP")? {
-            return Err(ParseError::new(
-                "WITH SESSION_KEY requires a paired SESSION_GAP <duration>".to_string(),
-                self.position(),
-            ));
+            return Err(
+                self.syntax_error("WITH SESSION_KEY requires a paired SESSION_GAP <duration>")
+            );
         }
         let value = self.parse_float()?;
         let unit = self.parse_duration_unit()?;
@@ -186,10 +176,9 @@ impl<'a> Parser<'a> {
                 match value {
                     reddb_types::types::Value::Text(s) => query = Some(s.to_string()),
                     other => {
-                        return Err(ParseError::new(
-                            format!("derived metric QUERY expects a string literal, got {other:?}"),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error(format!(
+                            "derived metric QUERY expects a string literal, got {other:?}"
+                        )));
                     }
                 }
             } else if self.consume_ident_ci("WINDOW")? {
@@ -205,18 +194,9 @@ impl<'a> Parser<'a> {
 
         Ok(QueryExpr::CreateMetric(crate::ast::CreateMetricQuery {
             path,
-            kind: kind.ok_or_else(|| {
-                ParseError::new(
-                    "metric descriptor requires TYPE or KIND".to_string(),
-                    self.position(),
-                )
-            })?,
-            role: role.ok_or_else(|| {
-                ParseError::new(
-                    "metric descriptor requires ROLE".to_string(),
-                    self.position(),
-                )
-            })?,
+            kind: kind
+                .ok_or_else(|| self.syntax_error("metric descriptor requires TYPE or KIND"))?,
+            role: role.ok_or_else(|| self.syntax_error("metric descriptor requires ROLE"))?,
             source,
             query,
             window_ms,
@@ -241,13 +221,7 @@ impl<'a> Parser<'a> {
             path = format!("{path}.{next}");
         }
 
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(ParseError::expected(
-                vec!["SET"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_keyword(Token::Set, "SET")?;
 
         let mut set_role = None;
         let mut attempted_kind = None;
@@ -265,11 +239,7 @@ impl<'a> Parser<'a> {
             }
             attempted_path = Some(new_path);
         } else {
-            return Err(ParseError::expected(
-                vec!["ROLE", "KIND", "TYPE", "PATH"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["ROLE", "KIND", "TYPE", "PATH"]));
         }
 
         Ok(QueryExpr::AlterMetric(crate::ast::AlterMetricQuery {
@@ -300,11 +270,7 @@ impl<'a> Parser<'a> {
         }
 
         if !self.consume(&Token::On)? {
-            return Err(ParseError::expected(
-                vec!["ON"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["ON"]));
         }
 
         let mut metric_path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
@@ -331,18 +297,10 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::CreateSlo(CreateSloQuery {
             path,
             metric_path,
-            target: target.ok_or_else(|| {
-                ParseError::new(
-                    "SLO descriptor requires TARGET <number>".to_string(),
-                    self.position(),
-                )
-            })?,
-            window_ms: window_ms.ok_or_else(|| {
-                ParseError::new(
-                    "SLO descriptor requires WINDOW <duration>".to_string(),
-                    self.position(),
-                )
-            })?,
+            target: target
+                .ok_or_else(|| self.syntax_error("SLO descriptor requires TARGET <number>"))?,
+            window_ms: window_ms
+                .ok_or_else(|| self.syntax_error("SLO descriptor requires WINDOW <duration>"))?,
         }))
     }
 
@@ -384,13 +342,7 @@ impl<'a> Parser<'a> {
                 space_column = Some(self.expect_column_ident()?);
                 self.expect(Token::RParen)?;
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(ParseError::expected(
-                        vec!["COLUMNAR"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                self.expect_ident_ci("COLUMNAR")?;
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));
@@ -405,17 +357,10 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let time_column = time_column.ok_or_else(|| {
-            ParseError::new(
-                "CREATE HYPERTABLE requires TIME_COLUMN <ident>".to_string(),
-                self.position(),
-            )
-        })?;
+        let time_column = time_column
+            .ok_or_else(|| self.syntax_error("CREATE HYPERTABLE requires TIME_COLUMN <ident>"))?;
         let chunk_interval_ns = chunk_interval_ns.ok_or_else(|| {
-            ParseError::new(
-                "CREATE HYPERTABLE requires CHUNK_INTERVAL '<duration>' (e.g. '1d')".to_string(),
-                self.position(),
-            )
+            self.syntax_error("CREATE HYPERTABLE requires CHUNK_INTERVAL '<duration>' (e.g. '1d')")
         })?;
 
         Ok(QueryExpr::CreateTimeSeries(CreateTimeSeriesQuery {
@@ -511,10 +456,7 @@ impl<'a> Parser<'a> {
                 // explicitly so a stray aggregate keyword does not
                 // silently default to seconds.
                 let kw = self.peek().clone();
-                Err(ParseError::new(
-                    format!("unknown duration unit '{}', expected s/m/h/d", kw),
-                    self.position(),
-                ))
+                Err(self.syntax_error(format!("unknown duration unit '{}', expected s/m/h/d", kw)))
             }
             _ => Ok(1_000.0), // default: seconds
         }
@@ -553,13 +495,10 @@ impl<'a> Parser<'a> {
                 };
                 Ok(format!("{number}{unit}"))
             }
-            other => Err(ParseError::new(
-                format!(
-                    "expected duration literal for downsample policy, got {}",
-                    other
-                ),
-                self.position(),
-            )),
+            other => Err(self.syntax_error(format!(
+                "expected duration literal for downsample policy, got {}",
+                other
+            ))),
         }
     }
 }

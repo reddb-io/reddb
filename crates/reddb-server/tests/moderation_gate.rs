@@ -80,6 +80,24 @@ fn install_mock() -> MutexGuard<'static, ()> {
     guard
 }
 
+fn live_row_id(rt: &RedDBRuntime, collection: &str) -> reddb_server::storage::EntityId {
+    let event = rt
+        .cdc_poll(0, 64)
+        .into_iter()
+        .find(|event| {
+            event.collection == collection
+                && event.operation == reddb_server::replication::cdc::ChangeOperation::Insert
+        })
+        .expect("row insert");
+    let id = reddb_server::storage::EntityId::new(event.entity_id);
+    assert!(rt
+        .db()
+        .store()
+        .get_table_row_by_logical_id(collection, id)
+        .is_some());
+    id
+}
+
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
     rt.execute_query(sql)
         .unwrap_or_else(|e| panic!("query failed: {sql}\n  err: {e}"))
@@ -152,6 +170,9 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
         "quarantine-pending row must be hidden from normal reads"
     );
 
+    let id = live_row_id(&rt, "msgs");
+    assert!(rt.get_collection_entity("msgs", id).unwrap().is_none());
+
     // Provider recovers; CDC re-moderation runs and clears the quarantine.
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
@@ -166,6 +187,8 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
         1,
         "cleared row must surface after a clean re-moderation"
     );
+
+    assert!(rt.get_collection_entity("msgs", id).unwrap().is_some());
 
     // Re-ticking must not re-enqueue the now-cleared row (the clear write-
     // back touches only the reserved marker, never a declared field).
@@ -226,11 +249,18 @@ fn quarantine_reject_hard_delete_removes_row() {
         "INSERT INTO ephemeral (id, body) VALUES (1, 'bad {TOXIC_MARKER} stuff')"
     ))
     .expect("quarantined insert commits");
+    let id = live_row_id(&rt, "ephemeral");
 
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
     let stats = consumer.tick(&rt, 1_000).expect("tick");
     assert!(stats.attached >= 1, "re-moderation must complete");
+
+    assert!(rt
+        .db()
+        .store()
+        .get_table_row_by_logical_id("ephemeral", id)
+        .is_none());
 
     // Hard-deleted → hidden, and a second tick finds nothing to do.
     assert_eq!(row_count(&rt, "SELECT * FROM ephemeral"), 0);

@@ -1,27 +1,18 @@
 use serde_json::Value as JsonValue;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReplicationPayloadError {
+    #[error("replication payload must be JSON")]
     NotJson,
+    #[error("replication payload must be a JSON object")]
     NotObject,
+    #[error("missing replication field {0}")]
     MissingField(&'static str),
+    #[error("invalid replication field {0}")]
     InvalidField(&'static str),
+    #[error("invalid hex field {0}")]
     InvalidHex(&'static str),
 }
-
-impl std::fmt::Display for ReplicationPayloadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotJson => write!(f, "replication payload must be JSON"),
-            Self::NotObject => write!(f, "replication payload must be a JSON object"),
-            Self::MissingField(field) => write!(f, "missing replication field {field}"),
-            Self::InvalidField(field) => write!(f, "invalid replication field {field}"),
-            Self::InvalidHex(field) => write!(f, "invalid hex field {field}"),
-        }
-    }
-}
-
-impl std::error::Error for ReplicationPayloadError {}
 
 pub(crate) type Result<T> = std::result::Result<T, ReplicationPayloadError>;
 

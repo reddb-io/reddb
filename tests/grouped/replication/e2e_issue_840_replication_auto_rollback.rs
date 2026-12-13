@@ -21,9 +21,7 @@
 //! the cluster here is a deterministic in-memory model that drives the
 //! recover-to-LSN mechanism exactly as the live wiring will.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::time::Duration;

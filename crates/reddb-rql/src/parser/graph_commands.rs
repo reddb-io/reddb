@@ -20,22 +20,18 @@ impl<'a> Parser<'a> {
             Token::Clustering => self.parse_graph_clustering(),
             Token::TopologicalSort => self.parse_graph_topological_sort(),
             Token::Properties => self.parse_graph_properties(),
-            _ => Err(ParseError::expected(
-                vec![
-                    "NEIGHBORHOOD",
-                    "SHORTEST_PATH",
-                    "TRAVERSE",
-                    "CENTRALITY",
-                    "COMMUNITY",
-                    "COMPONENTS",
-                    "CYCLES",
-                    "CLUSTERING",
-                    "TOPOLOGICAL_SORT",
-                    "PROPERTIES",
-                ],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec![
+                "NEIGHBORHOOD",
+                "SHORTEST_PATH",
+                "TRAVERSE",
+                "CENTRALITY",
+                "COMMUNITY",
+                "COMPONENTS",
+                "CYCLES",
+                "CLUSTERING",
+                "TOPOLOGICAL_SORT",
+                "PROPERTIES",
+            ])),
         }
     }
 
@@ -196,11 +192,7 @@ impl<'a> Parser<'a> {
                 // RETURN ASSIGNMENTS — emit per-node node→community rows (#660)
                 let target = self.expect_ident_or_keyword()?;
                 if !target.eq_ignore_ascii_case("assignments") {
-                    return Err(ParseError::expected(
-                        vec!["ASSIGNMENTS"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["ASSIGNMENTS"]));
                 }
                 return_assignments = true;
             } else {

@@ -72,33 +72,24 @@ impl FdwOptions {
 
 /// Errors raised by wrappers. Wrapper-specific subclasses collapse into
 /// `Custom` so the runtime can surface them uniformly.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum FdwError {
     /// A required option was not set on the server or foreign table.
+    #[error("FDW option '{0}' is required")]
     MissingOption(String),
     /// The wrapper kind referenced by `CREATE SERVER` is not registered.
+    #[error("FDW wrapper '{0}' is not registered")]
     UnknownWrapper(String),
     /// The foreign table / server referenced by a statement doesn't exist.
+    #[error("FDW object '{0}' not found")]
     NotFound(String),
     /// I/O or transport failure (file read, HTTP fetch, database call).
+    #[error("FDW I/O error: {0}")]
     Io(String),
     /// Arbitrary wrapper-specific error.
+    #[error("FDW error: {0}")]
     Custom(String),
 }
-
-impl std::fmt::Display for FdwError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FdwError::MissingOption(k) => write!(f, "FDW option '{k}' is required"),
-            FdwError::UnknownWrapper(k) => write!(f, "FDW wrapper '{k}' is not registered"),
-            FdwError::NotFound(n) => write!(f, "FDW object '{n}' not found"),
-            FdwError::Io(m) => write!(f, "FDW I/O error: {m}"),
-            FdwError::Custom(m) => write!(f, "FDW error: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for FdwError {}
 
 /// Immutable per-instance state a wrapper produces once when the server
 /// is created. Stored on `ForeignServer::wrapper_state` so concurrent

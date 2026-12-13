@@ -85,8 +85,7 @@ fn run(
     inputs: &[(&str, &[i64])],
     sensitive: Option<&UnifiedRecord>,
 ) -> Result<UnifiedResult, String> {
-    let query = query(sql);
-    run_query(host, &query, inputs, sensitive)
+    run_query(host, &query(sql), inputs, sensitive)
 }
 fn run_query(
     host: &ResultHost,
@@ -117,16 +116,16 @@ fn run_query(
             slots: &slots,
             sensitivity_source: sensitive,
         },
-        groups.iter().map(|group| AggregateGroupRef {
-            group_values: &group.values,
-            state: &group.state,
+        groups.iter().map(|g| AggregateGroupRef {
+            group_values: &g.values,
+            state: &g.state,
         }),
     )
 }
 
 pub(super) fn grouped_columns_and_hidden_values() {
     let host = ResultHost::default();
-    let result = run(&host, "SELECT SUM(quantity) AS amount, tenant, COUNT(*) AS n FROM orders GROUP BY tenant HAVING MAX(quantity) >= 10 ORDER BY SUM(quantity) DESC", &[("blue", &[5,10]), ("red", &[10,20]), ("small", &[2,3])], None).expect("grouped results");
+    let result = run(&host, "SELECT SUM(quantity) AS amount, tenant, COUNT(*) AS n FROM orders GROUP BY tenant HAVING MAX(quantity) >= 10 ORDER BY SUM(quantity) DESC", &[("blue", &[5, 10]), ("red", &[10, 20]), ("small", &[2, 3])], None).expect("grouped results");
     assert_eq!(
         result.columns,
         ["tenant", "amount", "n"],
@@ -252,9 +251,11 @@ pub(super) fn wide_pagination() {
         .is_empty());
     for limit in [1u64 << 32, (1u64 << 32) + 1, i64::MAX as u64] {
         let sql = format!("SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant ORDER BY SUM(quantity) DESC LIMIT {limit}");
-        let result = run(&ResultHost::default(), &sql, inputs, None).expect("wide limit");
         assert_eq!(
-            result.records.len(),
+            run(&ResultHost::default(), &sql, inputs, None)
+                .expect("wide limit")
+                .records
+                .len(),
             2,
             "limit {limit} must not truncate to wasm32 width"
         );

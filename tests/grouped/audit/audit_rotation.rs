@@ -6,9 +6,7 @@
 //! the active file and the rotated archives; that is verified in
 //! `audit_query_endpoint.rs`.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -63,9 +61,8 @@ fn rotates_at_threshold_and_compresses() {
 fn query_reads_across_rotated_files() {
     let dir = temp_dir("rot-query");
     let path = dir.join(".audit.log");
-    let logger = AuditLogger::with_max_bytes(path.clone(), 1024);
-
-    // Drop enough events to force at least one rotation.
+    // Force rotation without pruning the first events under the 16-archive default.
+    let logger = AuditLogger::with_max_bytes(path.clone(), 4096);
     for _ in 0..50 {
         logger.record_event(
             AuditEvent::builder("auth/login.ok")
@@ -91,6 +88,13 @@ fn query_reads_across_rotated_files() {
         );
     }
     assert!(logger.wait_idle(Duration::from_secs(3)));
+
+    let archives = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".zst"))
+        .count();
+    assert!(archives >= 2, "expected multiple rotations, got {archives}");
 
     let q = AuditQuery {
         principal: Some("alice".to_string()),

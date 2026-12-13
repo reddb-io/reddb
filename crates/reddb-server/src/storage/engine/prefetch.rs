@@ -34,27 +34,20 @@ use std::os::unix::io::AsRawFd;
 /// Errors raised by the prefetch path. Most are silent — a
 /// failed prefetch is a perf miss, not a correctness bug, so
 /// callers should log and continue.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PrefetchError {
     /// posix_fadvise / madvise returned non-zero. Wrapped so
     /// the caller can decide whether to log or escalate.
+    #[cfg(target_os = "linux")]
+    #[error("prefetch syscall failed: {0}")]
     SyscallFailed(std::io::Error),
     /// Platform doesn't support read-ahead hints; the call
     /// becomes a no-op but we surface the unsupported state
     /// for diagnostics.
+    #[cfg(not(target_os = "linux"))]
+    #[error("prefetch unsupported on this platform")]
     Unsupported,
 }
-
-impl std::fmt::Display for PrefetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SyscallFailed(e) => write!(f, "prefetch syscall failed: {e}"),
-            Self::Unsupported => write!(f, "prefetch unsupported on this platform"),
-        }
-    }
-}
-
-impl std::error::Error for PrefetchError {}
 
 /// Tell the OS to start fetching the byte range
 /// `[offset, offset + length)` of `file` into the page cache.

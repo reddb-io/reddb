@@ -8,9 +8,7 @@
 //! so the operator sees who's blocking the takeover instead of a
 //! generic 409.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::replication::lease::{LeaseError, LeaseStore};
 use reddb::storage::backend::LocalBackend;

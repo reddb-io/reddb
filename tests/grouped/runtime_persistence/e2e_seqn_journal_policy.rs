@@ -1,9 +1,7 @@
 //! Legacy journal policy applies only to explicit legacy file operations.
 //! Runtime metadata stays inside the database even when the old toggle is set.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{
     seqn_journal_enabled, seqn_journal_retention, set_seqn_journal_enabled,

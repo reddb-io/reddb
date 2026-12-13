@@ -124,57 +124,44 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             let idx = plan.slot_for(AggStorageGroup::Max, &slot_key)?;
             state.maxs[idx].clone().unwrap_or(Value::Null)
         }
-        "VARIANCE" => {
+        "VARIANCE" | "STDDEV" => {
             let idx = plan.slot_for(AggStorageGroup::SumCount, &slot_key)?;
             let n = state.sum_agg_counts[idx] as f64;
             if n > 0.0 {
-                let sum = state.sums[idx];
-                let sum_sq = state.sum_squares[idx];
-                Value::Float(sum_sq / n - (sum / n).powi(2))
-            } else {
-                Value::Null
-            }
-        }
-        "STDDEV" => {
-            let idx = plan.slot_for(AggStorageGroup::SumCount, &slot_key)?;
-            let n = state.sum_agg_counts[idx] as f64;
-            if n > 0.0 {
-                let sum = state.sums[idx];
-                let sum_sq = state.sum_squares[idx];
-                let variance = sum_sq / n - (sum / n).powi(2);
-                Value::Float(variance.max(0.0).sqrt())
-            } else {
-                Value::Null
-            }
-        }
-        "MEDIAN" => {
-            let idx = plan.slot_for(AggStorageGroup::AllValues, &slot_key)?;
-            let mut values = state.all_values[idx].clone();
-            if values.is_empty() {
-                Value::Null
-            } else {
-                values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let mid = values.len() / 2;
-                if values.len().is_multiple_of(2) {
-                    Value::Float((values[mid - 1] + values[mid]) / 2.0)
+                let variance = state.sum_squares[idx] / n - (state.sums[idx] / n).powi(2);
+                Value::Float(if func_name == "STDDEV" {
+                    variance.max(0.0).sqrt()
                 } else {
-                    Value::Float(values[mid])
-                }
+                    variance
+                })
+            } else {
+                Value::Null
             }
         }
-        "PERCENTILE" => {
-            let pct = resolve_static_projection_number(host, inputs.get(1))
-                .unwrap_or(0.5)
-                .clamp(0.0, 1.0);
+        "MEDIAN" | "PERCENTILE" => {
+            let pct = (func_name == "PERCENTILE").then(|| {
+                resolve_static_projection_number(host, inputs.get(1))
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0)
+            });
             let idx = plan.slot_for(AggStorageGroup::AllValues, &slot_key)?;
             let mut values = state.all_values[idx].clone();
             if values.is_empty() {
                 Value::Null
             } else {
                 values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let index =
-                    ((pct * (values.len() as f64 - 1.0)).round() as usize).min(values.len() - 1);
-                Value::Float(values[index])
+                if let Some(pct) = pct {
+                    let index = ((pct * (values.len() as f64 - 1.0)).round() as usize)
+                        .min(values.len() - 1);
+                    Value::Float(values[index])
+                } else {
+                    let mid = values.len() / 2;
+                    Value::Float(if values.len().is_multiple_of(2) {
+                        (values[mid - 1] + values[mid]) / 2.0
+                    } else {
+                        values[mid]
+                    })
+                }
             }
         }
         "GROUP_CONCAT" | "STRING_AGG" => {
@@ -419,33 +406,15 @@ pub fn build_aggregate_group_key(values: &[Value]) -> AggregateGroupKey {
 fn group_value_key(value: &Value) -> String {
     use std::fmt::Write;
     let mut buf = String::with_capacity(32);
-    match value {
-        Value::Null => buf.push_str("null"),
-        Value::Boolean(v) => {
-            buf.push_str("b:");
-            let _ = write!(buf, "{v}");
-        }
-        Value::Integer(v) => {
-            buf.push_str("i:");
-            let _ = write!(buf, "{v}");
-        }
-        Value::UnsignedInteger(v) => {
-            buf.push_str("u:");
-            let _ = write!(buf, "{v}");
-        }
-        Value::Float(v) => {
-            buf.push_str("f:");
-            let _ = write!(buf, "{:016x}", v.to_bits());
-        }
-        Value::Text(v) => {
-            buf.push_str("t:");
-            buf.push_str(v);
-        }
-        other => {
-            buf.push_str("o:");
-            let _ = write!(buf, "{other:?}");
-        }
-    }
+    let _ = match value {
+        Value::Null => buf.write_str("null"),
+        Value::Boolean(v) => write!(buf, "b:{v}"),
+        Value::Integer(v) => write!(buf, "i:{v}"),
+        Value::UnsignedInteger(v) => write!(buf, "u:{v}"),
+        Value::Float(v) => write!(buf, "f:{:016x}", v.to_bits()),
+        Value::Text(v) => write!(buf, "t:{v}"),
+        other => write!(buf, "o:{other:?}"),
+    };
     buf
 }
 
@@ -956,85 +925,60 @@ impl SlottedAggState {
     }
     /// Merge states from the same plan in batch order, retaining native FIRST/LAST rules.
     pub fn merge_with_host<H: AggregateHost>(&mut self, host: &H, other: Self) {
-        let s = self;
-        let o = other;
-        s.count += o.count;
-        for (i, v) in o.sums.into_iter().enumerate() {
-            if i < s.sums.len() {
-                s.sums[i] += v;
+        self.count += other.count;
+        for (dst, src) in self.sums.iter_mut().zip(other.sums) {
+            *dst += src;
+        }
+        for (dst, src) in self.sum_agg_counts.iter_mut().zip(other.sum_agg_counts) {
+            *dst += src;
+        }
+        for (dst, src) in self.sum_squares.iter_mut().zip(other.sum_squares) {
+            *dst += src;
+        }
+        for (dst, src) in self.count_only.iter_mut().zip(other.count_only) {
+            *dst += src;
+        }
+        for (dst, candidate) in self.mins.iter_mut().zip(other.mins) {
+            if let Some(c) = candidate {
+                update_extreme_value_slot(host, dst, &c, std::cmp::Ordering::Less);
             }
         }
-        for (i, v) in o.sum_agg_counts.into_iter().enumerate() {
-            if i < s.sum_agg_counts.len() {
-                s.sum_agg_counts[i] += v;
+        for (dst, candidate) in self.maxs.iter_mut().zip(other.maxs) {
+            if let Some(c) = candidate {
+                update_extreme_value_slot(host, dst, &c, std::cmp::Ordering::Greater);
             }
         }
-        for (i, v) in o.sum_squares.into_iter().enumerate() {
-            if i < s.sum_squares.len() {
-                s.sum_squares[i] += v;
+        for (dst, src) in self.all_values.iter_mut().zip(other.all_values) {
+            dst.extend(src);
+        }
+        for (dst, src) in self.concat_values.iter_mut().zip(other.concat_values) {
+            dst.extend(src);
+        }
+        // FIRST: keep self (first batch wins); LAST: overwrite with other (later batch).
+        for (dst, src) in self.first_values.iter_mut().zip(other.first_values) {
+            if dst.is_none() {
+                *dst = src;
             }
         }
-        for (i, v) in o.count_only.into_iter().enumerate() {
-            if i < s.count_only.len() {
-                s.count_only[i] += v;
+        for (dst, src) in self.last_values.iter_mut().zip(other.last_values) {
+            if src.is_some() {
+                *dst = src;
             }
         }
-        for (i, candidate) in o.mins.into_iter().enumerate() {
-            if i < s.mins.len() {
-                if let Some(c) = candidate {
-                    update_extreme_value_slot(host, &mut s.mins[i], &c, std::cmp::Ordering::Less);
-                }
+        for (dst, src) in self.array_values.iter_mut().zip(other.array_values) {
+            dst.extend(src);
+        }
+        for (dst, set_opt) in self.distinct_sets.iter_mut().zip(other.distinct_sets) {
+            if let Some(set) = set_opt {
+                dst.get_or_insert_with(std::collections::HashSet::new)
+                    .extend(set);
             }
         }
-        for (i, candidate) in o.maxs.into_iter().enumerate() {
-            if i < s.maxs.len() {
-                if let Some(c) = candidate {
-                    update_extreme_value_slot(
-                        host,
-                        &mut s.maxs[i],
-                        &c,
-                        std::cmp::Ordering::Greater,
-                    );
-                }
-            }
-        }
-        for (i, v) in o.all_values.into_iter().enumerate() {
-            if i < s.all_values.len() {
-                s.all_values[i].extend(v);
-            }
-        }
-        for (i, v) in o.concat_values.into_iter().enumerate() {
-            if i < s.concat_values.len() {
-                s.concat_values[i].extend(v);
-            }
-        }
-        // FIRST: keep self (first batch wins)
-        for (i, v) in o.first_values.into_iter().enumerate() {
-            if i < s.first_values.len() && s.first_values[i].is_none() {
-                s.first_values[i] = v;
-            }
-        }
-        // LAST: overwrite with other (later batch)
-        for (i, v) in o.last_values.into_iter().enumerate() {
-            if i < s.last_values.len() && v.is_some() {
-                s.last_values[i] = v;
-            }
-        }
-        for (i, v) in o.array_values.into_iter().enumerate() {
-            if i < s.array_values.len() {
-                s.array_values[i].extend(v);
-            }
-        }
-        for (i, set_opt) in o.distinct_sets.into_iter().enumerate() {
-            if i < s.distinct_sets.len() {
-                if let Some(set) = set_opt {
-                    s.distinct_sets[i]
-                        .get_or_insert_with(std::collections::HashSet::new)
-                        .extend(set);
-                }
-            }
-        }
-        for (left, mut right) in s.sum_distinct_values.iter_mut().zip(o.sum_distinct_values) {
+        for (left, mut right) in self
+            .sum_distinct_values
+            .iter_mut()
+            .zip(other.sum_distinct_values)
+        {
             left.append(&mut right);
         }
     }

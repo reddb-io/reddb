@@ -18,7 +18,6 @@
 //! * No `ai.credential.resolve` audit event fires when the planner
 //!   denied the query.
 
-#[allow(dead_code)]
 mod support;
 
 use std::sync::Arc;

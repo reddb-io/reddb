@@ -1,5 +1,4 @@
 use super::*;
-use crate::application::entity::metadata_to_json;
 use reddb_rql::ast::{CreateTreeQuery, DropTreeQuery, TreeCommand, TreeNodeSpec, TreePosition};
 
 fn api_tree_query(label: &str, collection: &str, tree: &str) -> String {
@@ -45,7 +44,7 @@ fn tree_node_spec(input: crate::application::TreeNodeInput) -> RedDBResult<TreeN
 }
 
 impl RuntimeTreePort for RedDBRuntime {
-    fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn create_tree(&self, input: CreateTreeInput) -> CommandResult {
         let raw_query = api_tree_query("create_tree", &input.collection, &input.name);
         let query = CreateTreeQuery {
             collection: input.collection,
@@ -57,7 +56,7 @@ impl RuntimeTreePort for RedDBRuntime {
         RedDBRuntime::execute_create_tree(self, &raw_query, &query)
     }
 
-    fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn drop_tree(&self, input: DropTreeInput) -> CommandResult {
         let raw_query = api_tree_query("drop_tree", &input.collection, &input.name);
         let query = DropTreeQuery {
             collection: input.collection,
@@ -67,7 +66,7 @@ impl RuntimeTreePort for RedDBRuntime {
         RedDBRuntime::execute_drop_tree(self, &raw_query, &query)
     }
 
-    fn insert_tree_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn insert_tree_node(&self, input: InsertTreeNodeInput) -> CommandResult {
         let raw_query = api_tree_query("tree_insert", &input.collection, &input.tree_name);
         let command = TreeCommand::Insert {
             collection: input.collection,
@@ -79,7 +78,7 @@ impl RuntimeTreePort for RedDBRuntime {
         RedDBRuntime::execute_tree_command(self, &raw_query, &command)
     }
 
-    fn move_tree_node(&self, input: MoveTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn move_tree_node(&self, input: MoveTreeNodeInput) -> CommandResult {
         let raw_query = api_tree_query("tree_move", &input.collection, &input.tree_name);
         let command = TreeCommand::Move {
             collection: input.collection,
@@ -91,7 +90,7 @@ impl RuntimeTreePort for RedDBRuntime {
         RedDBRuntime::execute_tree_command(self, &raw_query, &command)
     }
 
-    fn delete_tree_node(&self, input: DeleteTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn delete_tree_node(&self, input: DeleteTreeNodeInput) -> CommandResult {
         let raw_query = api_tree_query("tree_delete", &input.collection, &input.tree_name);
         let command = TreeCommand::Delete {
             collection: input.collection,
@@ -101,7 +100,7 @@ impl RuntimeTreePort for RedDBRuntime {
         RedDBRuntime::execute_tree_command(self, &raw_query, &command)
     }
 
-    fn validate_tree(&self, input: ValidateTreeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn validate_tree(&self, input: ValidateTreeInput) -> CommandResult {
         let raw_query = api_tree_query("tree_validate", &input.collection, &input.tree_name);
         let command = TreeCommand::Validate {
             collection: input.collection,
@@ -110,7 +109,7 @@ impl RuntimeTreePort for RedDBRuntime {
         RedDBRuntime::execute_tree_command(self, &raw_query, &command)
     }
 
-    fn rebalance_tree(&self, input: RebalanceTreeInput) -> RedDBResult<RuntimeQueryResult> {
+    fn rebalance_tree(&self, input: RebalanceTreeInput) -> CommandResult {
         let raw_query = api_tree_query("tree_rebalance", &input.collection, &input.tree_name);
         let command = TreeCommand::Rebalance {
             collection: input.collection,

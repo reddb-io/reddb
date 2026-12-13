@@ -157,7 +157,7 @@ impl UnifiedStore {
 
     /// Publish the epoch marker once after a checkpoint so both embedded
     /// superblocks name the fenced snapshot before cached results are written.
-    pub(crate) fn seal_result_cache_snapshot(&self) -> Result<(), StoreError> {
+    pub(crate) fn seal_result_cache_snapshot(&self) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         let id = EntityId::new(self.result_cache_epoch.id.load(Ordering::SeqCst));
         let mut entity = self
@@ -197,7 +197,7 @@ impl UnifiedStore {
         f()
     }
 
-    fn read_result_cache_epoch_marker(&self) -> Result<Option<(EntityId, u64, bool)>, StoreError> {
+    fn read_result_cache_epoch_marker(&self) -> StoreResult<Option<(EntityId, u64, bool)>> {
         let Some(manager) = self.get_collection(CACHE_COLLECTION) else {
             return Ok(None);
         };
@@ -230,7 +230,7 @@ impl UnifiedStore {
     }
 
     /// Load only after WAL replay, before any caller can mutate the store.
-    pub(crate) fn load_result_cache_epoch(&self) -> Result<(), StoreError> {
+    pub(crate) fn load_result_cache_epoch(&self) -> StoreResult<()> {
         let _publication = self.vault_publication_lock.lock();
         self.result_cache_epoch.history.lock().clear();
         if let Some((id, epoch, marker_fenced)) = self.read_result_cache_epoch_marker()? {
@@ -374,7 +374,7 @@ impl UnifiedStore {
 
     /// Activate epoch tracking before a result can be persisted. Cache rows
     /// written by older versions have another payload format and are ignored.
-    pub(crate) fn ensure_result_cache_epoch(&self) -> Result<u64, StoreError> {
+    pub(crate) fn ensure_result_cache_epoch(&self) -> StoreResult<u64> {
         if let Some(epoch) = self.result_cache_epoch() {
             return Ok(epoch);
         }
@@ -449,10 +449,7 @@ impl UnifiedStore {
         ))
     }
 
-    pub(super) fn note_in_memory_result_mutation(
-        &self,
-        collection: &str,
-    ) -> Result<(), StoreError> {
+    pub(super) fn note_in_memory_result_mutation(&self, collection: &str) -> StoreResult<()> {
         if self.result_cache_epoch.epoch.load(Ordering::SeqCst) == 0 {
             return Ok(());
         }
@@ -472,7 +469,7 @@ impl UnifiedStore {
     pub(super) fn append_result_cache_epoch_action(
         &self,
         actions: &mut Vec<StoreWalAction>,
-    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
+    ) -> StoreResult<Option<ResultCacheEpochGuard>> {
         let mut extra = Vec::new();
         let guard = self.append_result_cache_epoch_action_for(actions, &mut extra)?;
         actions.extend(extra);
@@ -485,7 +482,7 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
         out: &mut Vec<StoreWalAction>,
-    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
+    ) -> StoreResult<Option<ResultCacheEpochGuard>> {
         let state = &self.result_cache_epoch;
         let epoch = state.epoch.load(Ordering::SeqCst);
         if BOOT_SYSTEM_INFO_UPDATE.with(Cell::get)

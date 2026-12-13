@@ -228,12 +228,10 @@ pub fn embed_local(
 /// the expected output shape before any backend round-trip.
 pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(RedDBError::Query(
-            "local embedding 'model' field cannot be empty; pass the registered local model name"
-                .to_string(),
-        ));
-    }
+    reject_query_if!(
+        name.is_empty(),
+        "local embedding 'model' field cannot be empty; pass the registered local model name"
+    );
 
     // Mirror the backend-availability gate from `embed_local_with_db`
     // so a feature-off build fails before the write phase rather than
@@ -241,19 +239,14 @@ pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
     ensure_local_embedding_available()?;
 
     let descriptor = read_model_descriptor(db, name)?;
-    if descriptor.provider != PROVIDER_LOCAL {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
-            descriptor.provider
-        )));
-    }
-    if descriptor.task != TASK_EMBEDDING {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
+    reject_query_if!(descriptor.provider != PROVIDER_LOCAL, "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
+            descriptor.provider);
+    reject_query_if!(
+        descriptor.task != TASK_EMBEDDING,
+        "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
              (prompt/generation are out of scope)",
-            descriptor.task
-        )));
-    }
+        descriptor.task
+    );
     if descriptor.status != STATUS_INSTALLED {
         let message = match descriptor.pull_policy {
             PULL_POLICY_NEVER => format!(
@@ -277,11 +270,7 @@ pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
         };
         return Err(RedDBError::NotFound(message));
     }
-    if descriptor.dimensions == 0 {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' registry entry has dimensions=0; re-register with the model's true output width"
-        )));
-    }
+    reject_query_if!(descriptor.dimensions == 0, "model '{name}' registry entry has dimensions=0; re-register with the model's true output width");
     Ok(descriptor.dimensions)
 }
 
@@ -294,18 +283,15 @@ pub fn embed_local_with_db(
     name: &str,
     inputs: Vec<String>,
 ) -> RedDBResult<LocalEmbeddingResponse> {
-    if inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "at least one input is required for local embeddings".to_string(),
-        ));
-    }
+    reject_query_if!(
+        inputs.is_empty(),
+        "at least one input is required for local embeddings"
+    );
     let name = name.trim();
-    if name.is_empty() {
-        return Err(RedDBError::Query(
-            "local embedding 'model' field cannot be empty; pass the registered local model name"
-                .to_string(),
-        ));
-    }
+    reject_query_if!(
+        name.is_empty(),
+        "local embedding 'model' field cannot be empty; pass the registered local model name"
+    );
 
     let backend = match current_backend() {
         Some(b) => b,
@@ -327,19 +313,14 @@ pub fn embed_local_with_db(
 
     let descriptor = read_model_descriptor(db, name)?;
 
-    if descriptor.provider != PROVIDER_LOCAL {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
-            descriptor.provider
-        )));
-    }
-    if descriptor.task != TASK_EMBEDDING {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
+    reject_query_if!(descriptor.provider != PROVIDER_LOCAL, "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
+            descriptor.provider);
+    reject_query_if!(
+        descriptor.task != TASK_EMBEDDING,
+        "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
              (prompt/generation are out of scope)",
-            descriptor.task
-        )));
-    }
+        descriptor.task
+    );
     if descriptor.status != STATUS_INSTALLED {
         // Operator-safe contract: query-time routing never silently
         // acquires artifacts and never falls back to a remote provider.
@@ -379,22 +360,20 @@ pub fn embed_local_with_db(
     };
     let embeddings = backend.embed(&request)?;
 
-    if embeddings.len() != request.inputs.len() {
-        return Err(RedDBError::Query(format!(
-            "local backend returned {} embeddings for {} inputs",
-            embeddings.len(),
-            request.inputs.len()
-        )));
-    }
+    reject_query_if!(
+        embeddings.len() != request.inputs.len(),
+        "local backend returned {} embeddings for {} inputs",
+        embeddings.len(),
+        request.inputs.len()
+    );
     for (idx, row) in embeddings.iter().enumerate() {
-        if row.len() != descriptor.dimensions as usize {
-            return Err(RedDBError::Query(format!(
-                "local backend returned embedding[{idx}] of length {} but model '{name}' \
+        reject_query_if!(
+            row.len() != descriptor.dimensions as usize,
+            "local backend returned embedding[{idx}] of length {} but model '{name}' \
                  was registered with dimensions={}",
-                row.len(),
-                descriptor.dimensions
-            )));
-        }
+            row.len(),
+            descriptor.dimensions
+        );
     }
 
     Ok(LocalEmbeddingResponse {
@@ -429,9 +408,9 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
     let raw = match db.get_kv(RED_CONFIG_COLLECTION, &key) {
         Some((Value::Text(text), _)) => text.to_string(),
         Some(_) => {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "local model registry entry for '{name}' is not a JSON text payload"
-            )));
+            ));
         }
         None => {
             return Err(RedDBError::NotFound(format!(

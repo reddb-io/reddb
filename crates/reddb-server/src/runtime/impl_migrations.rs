@@ -85,7 +85,7 @@ fn insert_meta_row(
                 }),
             ),
         )
-        .map_err(|e| RedDBError::Internal(e.to_string()))
+        .map_err(RedDBError::internal)
 }
 
 /// Find a migration row by name. Returns the entity and its named fields.
@@ -134,9 +134,7 @@ fn update_migration_field(
         if let EntityData::Row(ref mut row) = entity.data {
             if let Some(ref mut named) = row.named {
                 named.insert(key.to_string(), value.clone());
-                manager
-                    .update(entity)
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                manager.update(entity).map_err(RedDBError::internal)?;
                 return Ok(());
             }
         }
@@ -173,62 +171,37 @@ fn load_all_edges(store: &UnifiedStore) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Load all migration names from red.migration.definitions.
-fn load_all_migration_names(store: &UnifiedStore) -> Vec<String> {
-    let Some(manager) = store.get_collection(mc::MIGRATIONS) else {
-        return Vec::new();
-    };
-    manager
-        .query_all(|_| true)
-        .into_iter()
-        .filter_map(|entity| {
-            if let EntityData::Row(ref row) = entity.data {
-                if let Some(ref named) = row.named {
-                    return named
-                        .get("name")
-                        .and_then(|v| val_text(v))
-                        .map(|s| s.to_string());
-                }
-            }
-            None
-        })
-        .collect()
-}
-
 impl RedDBRuntime {
     /// CREATE MIGRATION — register a migration definition with status=pending.
     pub fn execute_create_migration(
         &self,
         raw_query: &str,
         q: &CreateMigrationQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
-        if find_migration(store, &q.name).is_some() {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' already exists",
-                q.name
-            )));
-        }
+        reject_query_if!(
+            find_migration(store, &q.name).is_some(),
+            "migration '{}' already exists",
+            q.name
+        );
 
         for dep in &q.depends_on {
-            if find_migration(store, dep).is_none() {
-                return Err(RedDBError::Query(format!(
-                    "migration '{dep}' referenced in DEPENDS ON does not exist"
-                )));
-            }
+            reject_query_if!(
+                find_migration(store, dep).is_none(),
+                "migration '{dep}' referenced in DEPENDS ON does not exist"
+            );
         }
 
         // Cycle detection: check that adding name → dep edges wouldn't create a cycle.
         let existing_edges = load_all_edges(store);
         for dep in &q.depends_on {
-            if migration_graph::would_create_cycle(&existing_edges, q.name.as_str(), dep) {
-                return Err(RedDBError::Query(format!(
-                    "adding DEPENDS ON '{dep}' to migration '{}' would create a dependency cycle",
-                    q.name
-                )));
-            }
+            reject_query_if!(
+                migration_graph::would_create_cycle(&existing_edges, q.name.as_str(), dep),
+                "adding DEPENDS ON '{dep}' to migration '{}' would create a dependency cycle",
+                q.name
+            );
         }
 
         let mut fields: HashMap<String, Value> = HashMap::new();
@@ -323,7 +296,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         q: &ApplyMigrationQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         // FOR TENANT * fans out to every known tenant.
         if let Some(tenant) = &q.for_tenant {
             if tenant == "*" {
@@ -346,7 +319,7 @@ impl RedDBRuntime {
         result
     }
 
-    fn apply_all_pending(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
+    fn apply_all_pending(&self, raw_query: &str) -> CommandResult {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let pending = self.collect_pending_migrations(store);
@@ -384,7 +357,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         q: &ApplyMigrationQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let tenant_ids = self.list_known_tenants();
         if tenant_ids.is_empty() {
             return Ok(RuntimeQueryResult::ok_message(
@@ -484,11 +457,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn apply_single_migration(
-        &self,
-        raw_query: &str,
-        name: &str,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    fn apply_single_migration(&self, raw_query: &str, name: &str) -> CommandResult {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
@@ -514,16 +483,15 @@ impl RedDBRuntime {
                         .get("status")
                         .and_then(|v| val_text(v))
                         .unwrap_or("");
-                    if dep_status != "applied" {
-                        return Err(RedDBError::Query(format!(
-                            "migration '{name}' depends on '{dep}' which is not yet applied"
-                        )));
-                    }
+                    reject_query_if!(
+                        dep_status != "applied",
+                        "migration '{name}' depends on '{dep}' which is not yet applied"
+                    );
                 }
                 None => {
-                    return Err(RedDBError::Query(format!(
+                    return Err(query_error!(
                         "migration '{name}' depends on '{dep}' which does not exist"
-                    )));
+                    ));
                 }
             }
         }
@@ -557,9 +525,7 @@ impl RedDBRuntime {
                 let err_msg = e.to_string();
                 let _ = update_migration_field(store, name, "status", Value::text("failed"));
                 let _ = update_migration_field(store, name, "error", Value::text(err_msg.as_str()));
-                Err(RedDBError::Query(format!(
-                    "migration '{name}' failed: {err_msg}"
-                )))
+                Err(query_error!("migration '{name}' failed: {err_msg}"))
             }
             Ok(rows_processed) => {
                 let author = migration_author(self);
@@ -582,9 +548,7 @@ impl RedDBRuntime {
                             "error",
                             Value::text(err_msg.as_str()),
                         );
-                        return Err(RedDBError::Query(format!(
-                            "migration '{name}' applied but {err_msg}"
-                        )));
+                        return Err(query_error!("migration '{name}' applied but {err_msg}"));
                     }
                 };
 
@@ -704,32 +668,29 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         q: &RollbackMigrationQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
         let (_, fields) = find_migration(store, &q.name)
             .ok_or_else(|| RedDBError::NotFound(format!("migration '{}' not found", q.name)))?;
 
-        if fields
-            .get("no_rollback")
-            .and_then(val_bool)
-            .unwrap_or(false)
-        {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' was declared NO ROLLBACK and cannot be rolled back",
-                q.name
-            )));
-        }
+        reject_query_if!(
+            fields
+                .get("no_rollback")
+                .and_then(val_bool)
+                .unwrap_or(false),
+            "migration '{}' was declared NO ROLLBACK and cannot be rolled back",
+            q.name
+        );
 
         let status = fields.get("status").and_then(|v| val_text(v)).unwrap_or("");
 
-        if status != "applied" {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' has status '{status}' — only applied migrations can be rolled back",
-                q.name
-            )));
-        }
+        reject_query_if!(
+            status != "applied",
+            "migration '{}' has status '{status}' — only applied migrations can be rolled back",
+            q.name
+        );
 
         for (migration, dep) in load_all_edges(store) {
             if dep != q.name {
@@ -738,12 +699,12 @@ impl RedDBRuntime {
             let Some((_, dependent_fields)) = find_migration(store, &migration) else {
                 continue;
             };
-            if dependent_fields.get("status").and_then(|v| val_text(v)) == Some("applied") {
-                return Err(RedDBError::Query(format!(
-                    "cannot rollback '{}' - applied migration '{}' depends on it",
-                    q.name, migration
-                )));
-            }
+            reject_query_if!(
+                dependent_fields.get("status").and_then(|v| val_text(v)) == Some("applied"),
+                "cannot rollback '{}' - applied migration '{}' depends on it",
+                q.name,
+                migration
+            );
         }
 
         let commit_hash = fields
@@ -752,12 +713,11 @@ impl RedDBRuntime {
             .unwrap_or("")
             .to_string();
 
-        if commit_hash.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' has no VCS commit hash to revert",
-                q.name
-            )));
-        }
+        reject_query_if!(
+            commit_hash.is_empty(),
+            "migration '{}' has no VCS commit hash to revert",
+            q.name
+        );
 
         let author = migration_author(self);
         self.vcs_revert(0, &commit_hash, author).map_err(|e| {
@@ -783,7 +743,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         q: &ExplainMigrationQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 

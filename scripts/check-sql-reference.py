@@ -18,22 +18,18 @@ def rust_strings(text: str) -> list[str]:
 
 
 def lexer_keywords() -> list[str]:
-    text = LEXER.read_text()
-    match = re.search(
-        r"match value\.to_uppercase\(\)\.as_str\(\) \{(?P<body>.*?)_\s*=>\s*Token::Ident",
-        text,
-        re.S,
-    )
-    if not match:
+    text = LEXER.read_text(encoding="utf-8")
+    table = re.search(r"define_tokens! \{(.*?)\n\}", text, re.S)
+    if not table:
         raise SystemExit("could not find lexer keyword table")
-    return sorted(set(rust_strings(match.group("body"))))
+    return sorted(set(rust_strings(table[1])))
 
 
 def top_level_sql_commands() -> list[str]:
-    text = SQL.read_text()
+    text = SQL.read_text(encoding="utf-8")
     matches = list(
         re.finditer(
-            r"other\s*=>\s*Err\(ParseError::expected\(\s*vec!\[(?P<body>.*?)\],\s*other,",
+            r"other\s*=>\s*Err\(ParseError::expected\(\s*vec!\[(?P<body>[^\]]*)\],\s*other,",
             text,
             re.S,
         )
@@ -62,7 +58,7 @@ def replace_block(doc: str, name: str, body: str) -> str:
 
 
 def rendered_doc() -> str:
-    doc = DOC.read_text()
+    doc = DOC.read_text(encoding="utf-8")
     doc = replace_block(
         doc,
         "lexer-keywords",
@@ -82,9 +78,9 @@ def main() -> int:
     args = parser.parse_args()
 
     expected = rendered_doc()
-    current = DOC.read_text()
+    current = DOC.read_text(encoding="utf-8")
     if args.write:
-        DOC.write_text(expected)
+        DOC.write_text(expected, encoding="utf-8")
         return 0
     if current != expected:
         print("docs/legacy/reference/sql-1-0-x.md generated blocks are stale")

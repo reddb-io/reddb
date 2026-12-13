@@ -52,11 +52,7 @@ fn analytics_view_algorithm(
     let algorithm = match view.output {
         AnalyticsOutput::Communities => {
             let algo = view.algorithm.as_deref().unwrap_or("louvain");
-            if !algo.eq_ignore_ascii_case("louvain") {
-                return Err(RedDBError::Query(format!(
-                    "analytics output 'communities' on graph '{graph}' has unsupported algorithm '{algo}' (expected louvain)"
-                )));
-            }
+            reject_query_if!(!algo.eq_ignore_ascii_case("louvain"), "analytics output 'communities' on graph '{graph}' has unsupported algorithm '{algo}' (expected louvain)");
             if let Some(resolution) = view.resolution {
                 named_args.push(("resolution".to_string(), resolution));
             }
@@ -64,13 +60,8 @@ fn analytics_view_algorithm(
         }
         AnalyticsOutput::Components => {
             if let Some(algo) = view.algorithm.as_deref() {
-                if !algo.eq_ignore_ascii_case("components")
-                    && !algo.eq_ignore_ascii_case("connected_components")
-                {
-                    return Err(RedDBError::Query(format!(
-                        "analytics output 'components' on graph '{graph}' has unsupported algorithm '{algo}' (expected connected_components)"
-                    )));
-                }
+                reject_query_if!(!algo.eq_ignore_ascii_case("components")
+                    && !algo.eq_ignore_ascii_case("connected_components"), "analytics output 'components' on graph '{graph}' has unsupported algorithm '{algo}' (expected connected_components)");
             }
             "components".to_string()
         }
@@ -96,9 +87,7 @@ fn analytics_view_algorithm(
                 }
                 "betweenness" => {}
                 other => {
-                    return Err(RedDBError::Query(format!(
-                        "analytics output 'centrality' on graph '{graph}' has unsupported algorithm '{other}' (expected pagerank, betweenness, or eigenvector)"
-                    )));
+                    return Err(query_error!("analytics output 'centrality' on graph '{graph}' has unsupported algorithm '{other}' (expected pagerank, betweenness, or eigenvector)"));
                 }
             }
             algo
@@ -110,9 +99,9 @@ fn analytics_view_algorithm(
 /// Reject any named arguments for a TVF that accepts none.
 fn reject_named_args(name: &str, named_args: &[(String, f64)]) -> RedDBResult<()> {
     if let Some((key, _)) = named_args.first() {
-        return Err(RedDBError::Query(format!(
+        return Err(query_error!(
             "table function '{name}' has no named argument '{key}'"
-        )));
+        ));
     }
     Ok(())
 }
@@ -123,16 +112,15 @@ fn louvain_resolution(named_args: &[(String, f64)]) -> RedDBResult<f64> {
     let mut resolution = 1.0_f64;
     for (key, value) in named_args {
         if key.eq_ignore_ascii_case("resolution") {
-            if !value.is_finite() || *value <= 0.0 {
-                return Err(RedDBError::Query(format!(
-                    "table function 'louvain' resolution must be > 0, got {value}"
-                )));
-            }
+            reject_query_if!(
+                !value.is_finite() || *value <= 0.0,
+                "table function 'louvain' resolution must be > 0, got {value}"
+            );
             resolution = *value;
         } else {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "table function 'louvain' has no named argument '{key}' (expected 'resolution')"
-            )));
+            ));
         }
     }
     Ok(resolution)
@@ -218,9 +206,7 @@ fn inline_node_ids(
     }
     let columns = ordered_result_columns(result);
     let Some(first_col) = columns.first() else {
-        return Err(RedDBError::Query(format!(
-            "table function '{name}' inline form: `nodes` subquery must project at least one column (the node id)"
-        )));
+        return Err(query_error!("table function '{name}' inline form: `nodes` subquery must project at least one column (the node id)"));
     };
     let mut ids = Vec::with_capacity(result.records.len());
     for record in &result.records {
@@ -249,12 +235,8 @@ fn inline_edges(
         return Ok(Vec::new());
     }
     let columns = ordered_result_columns(result);
-    if columns.len() < 2 {
-        return Err(RedDBError::Query(format!(
-            "table function '{name}' inline form: `edges` subquery must project at least two columns (source, target), got {}",
-            columns.len()
-        )));
-    }
+    reject_query_if!(columns.len() < 2, "table function '{name}' inline form: `edges` subquery must project at least two columns (source, target), got {}",
+            columns.len());
     let src_col = &columns[0];
     let dst_col = &columns[1];
     let weight_col = columns.get(2);
@@ -300,9 +282,7 @@ impl RedDBRuntime {
         edges_query: &QueryExpr,
         named_args: &[(String, f64)],
     ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
-        if !is_graph_tvf_name(name) {
-            return Err(RedDBError::Query(format!("unknown table function: {name}")));
-        }
+        reject_query_if!(!is_graph_tvf_name(name), "unknown table function: {name}");
 
         let node_result = self.execute_query_expr(nodes_query.clone())?.result;
         let nodes = inline_node_ids(name, &node_result)?;
@@ -361,7 +341,14 @@ impl RedDBRuntime {
             return Ok(None);
         };
         // A real collection literally named `g.communities` always wins.
-        if self.inner.db.snapshot().store().get_collection(full).is_some() {
+        if self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(full)
+            .is_some()
+        {
             return Ok(None);
         }
         let graph_name = &full[..dot];
@@ -384,23 +371,16 @@ impl RedDBRuntime {
         else {
             // The parent graph exists but this output was not declared — a
             // clear error beats the misleading "collection not found".
-            return Err(RedDBError::Query(format!(
-                "analytics output '{output_name}' is not enabled on graph '{graph_name}'; declare it with WITH ANALYTICS (...)"
-            )));
+            return Err(query_error!("analytics output '{output_name}' is not enabled on graph '{graph_name}'; declare it with WITH ANALYTICS (...)"));
         };
 
         // Policy inheritance (AC5): route through the parent graph collection's
         // read authorization. A policy or RLS rule that denies the parent
         // denies its analytics views transitively.
         let parent_query = TableQuery::new(graph_name);
-        if self
+        reject_query_if!(self
             .authorize_relational_table_select(parent_query, frame)?
-            .is_none()
-        {
-            return Err(RedDBError::Query(format!(
-                "permission denied: policy on graph '{graph_name}' denies analytics view '{output_name}'"
-            )));
-        }
+            .is_none(), "permission denied: policy on graph '{graph_name}' denies analytics view '{output_name}'");
 
         let (algorithm, named_args) = analytics_view_algorithm(graph_name, view)?;
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
@@ -484,11 +464,7 @@ impl RedDBRuntime {
             let mut dst: Option<String> = None;
             let mut max_hops: Option<usize> = None;
             let as_node_id = |key: &str, value: f64| -> RedDBResult<String> {
-                if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'shortest_path' argument '{key}' must be a non-negative integer node id, got {value}"
-                    )));
-                }
+                reject_query_if!(!value.is_finite() || value < 0.0 || value.fract() != 0.0, "table function 'shortest_path' argument '{key}' must be a non-negative integer node id, got {value}");
                 Ok((value as i64).to_string())
             };
             for (key, value) in named_args {
@@ -497,16 +473,10 @@ impl RedDBRuntime {
                 } else if key.eq_ignore_ascii_case("dst") {
                     dst = Some(as_node_id("dst", *value)?);
                 } else if key.eq_ignore_ascii_case("max_hops") {
-                    if !value.is_finite() || *value < 0.0 || value.fract() != 0.0 {
-                        return Err(RedDBError::Query(format!(
-                            "table function 'shortest_path' max_hops must be a non-negative integer, got {value}"
-                        )));
-                    }
+                    reject_query_if!(!value.is_finite() || *value < 0.0 || value.fract() != 0.0, "table function 'shortest_path' max_hops must be a non-negative integer, got {value}");
                     max_hops = Some(*value as usize);
                 } else {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'shortest_path' has no named argument '{key}' (expected 'src', 'dst', 'max_hops')"
-                    )));
+                    return Err(query_error!("table function 'shortest_path' has no named argument '{key}' (expected 'src', 'dst', 'max_hops')"));
                 }
             }
             let src = src.ok_or_else(|| {
@@ -563,16 +533,13 @@ impl RedDBRuntime {
                 if key.eq_ignore_ascii_case("max_iterations") {
                     max_iterations = parse_positive_iterations("eigenvector", value)?;
                 } else if key.eq_ignore_ascii_case("tolerance") {
-                    if !value.is_finite() || *value <= 0.0 {
-                        return Err(RedDBError::Query(format!(
-                            "table function 'eigenvector' tolerance must be > 0, got {value}"
-                        )));
-                    }
+                    reject_query_if!(
+                        !value.is_finite() || *value <= 0.0,
+                        "table function 'eigenvector' tolerance must be > 0, got {value}"
+                    );
                     tolerance = *value;
                 } else {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'eigenvector' has no named argument '{key}' (expected 'max_iterations' or 'tolerance')"
-                    )));
+                    return Err(query_error!("table function 'eigenvector' has no named argument '{key}' (expected 'max_iterations' or 'tolerance')"));
                 }
             }
             return Ok(Self::centrality_result(graph_algorithms::eigenvector(
@@ -589,18 +556,15 @@ impl RedDBRuntime {
             let mut max_iterations = 100_usize;
             for (key, value) in named_args {
                 if key.eq_ignore_ascii_case("damping") {
-                    if !value.is_finite() || *value <= 0.0 || *value >= 1.0 {
-                        return Err(RedDBError::Query(format!(
-                            "table function 'pagerank' damping must be in (0, 1), got {value}"
-                        )));
-                    }
+                    reject_query_if!(
+                        !value.is_finite() || *value <= 0.0 || *value >= 1.0,
+                        "table function 'pagerank' damping must be in (0, 1), got {value}"
+                    );
                     damping = *value;
                 } else if key.eq_ignore_ascii_case("max_iterations") {
                     max_iterations = parse_positive_iterations("pagerank", value)?;
                 } else {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'pagerank' has no named argument '{key}' (expected 'damping' or 'max_iterations')"
-                    )));
+                    return Err(query_error!("table function 'pagerank' has no named argument '{key}' (expected 'damping' or 'max_iterations')"));
                 }
             }
             return Ok(Self::centrality_result(graph_algorithms::pagerank(
@@ -611,88 +575,6 @@ impl RedDBRuntime {
             )));
         }
         Err(RedDBError::Query(format!("unknown table function: {name}")))
-    }
-
-    /// `components(<graph_collection>)` — returns rows `(node_id, island_id)`.
-    ///
-    /// Materializes the active graph (nodes + weighted edges) read-only and
-    /// runs the pure `graph_algorithms::connected_components`. Edges are
-    /// treated as undirected; island ids are deterministic (ascending order of
-    /// each component's smallest node).
-    fn execute_components_tvf(
-        &self,
-        _collection: &str,
-    ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
-        use crate::storage::engine::graph_algorithms;
-        use crate::storage::query::unified::UnifiedResult;
-        use reddb_types::Value;
-
-        // Read-only materialization of the full active graph. The named
-        // collection identifies the active graph scope; passing `None` for the
-        // projection uses the full graph store (the same result
-        // `active_graph_projection` yields when no projection is registered).
-        // Materialization never mutates any store.
-        let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
-
-        // Materialize abstract inputs for the pure algorithm.
-        let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-        let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
-            .iter_all_edges()
-            .into_iter()
-            .map(|e| (e.source_id, e.target_id, e.weight))
-            .collect();
-
-        let assignment = graph_algorithms::connected_components(&nodes, &edges);
-
-        // Project into a UnifiedResult with columns ["node_id", "island_id"].
-        let mut result = UnifiedResult::with_columns(vec!["node_id".into(), "island_id".into()]);
-        for (node_id, island_id) in assignment {
-            let mut record = UnifiedRecord::new();
-            record.set("node_id", Value::text(node_id));
-            record.set("island_id", Value::Integer(island_id as i64));
-            result.push(record);
-        }
-        Ok(result)
-    }
-
-    /// `louvain(<graph> [, resolution => <f64>])` — returns rows
-    /// `(node_id, community_id)` (issue #796).
-    ///
-    /// Materializes the active graph (nodes + weighted edges) read-only and
-    /// runs the pure, deterministic `graph_algorithms::louvain`. Edges are
-    /// treated as undirected; community ids are assigned in ascending order of
-    /// each community's smallest node, so identical input + resolution always
-    /// yields identical rows. Like `components`, the v0 form runs over the
-    /// whole graph store regardless of the collection argument value.
-    fn execute_louvain_tvf(
-        &self,
-        _collection: &str,
-        resolution: f64,
-    ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
-        use crate::storage::engine::graph_algorithms;
-        use crate::storage::query::unified::UnifiedResult;
-        use reddb_types::Value;
-
-        let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
-
-        let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-        let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
-            .iter_all_edges()
-            .into_iter()
-            .map(|e| (e.source_id, e.target_id, e.weight))
-            .collect();
-
-        let assignment = graph_algorithms::louvain(&nodes, &edges, resolution);
-
-        // Project into a UnifiedResult with columns ["node_id", "community_id"].
-        let mut result = UnifiedResult::with_columns(vec!["node_id".into(), "community_id".into()]);
-        for (node_id, community_id) in assignment {
-            let mut record = UnifiedRecord::new();
-            record.set("node_id", Value::text(node_id));
-            record.set("community_id", Value::Integer(community_id as i64));
-            result.push(record);
-        }
-        Ok(result)
     }
 
     /// Project `(node_id, score)` centrality rows into a `UnifiedResult` with

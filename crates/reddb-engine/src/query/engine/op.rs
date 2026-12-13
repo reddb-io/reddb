@@ -466,7 +466,7 @@ impl OpCrossJoin {
 
 /// Filter expression for filtering bindings
 #[derive(Debug, Clone)]
-pub enum FilterExpr {
+pub enum BindingFilterExpr {
     /// Equality
     Eq(ExprTerm, ExprTerm),
     /// Not equal
@@ -480,11 +480,11 @@ pub enum FilterExpr {
     /// Greater than or equal
     GtEq(ExprTerm, ExprTerm),
     /// Logical AND
-    And(Box<FilterExpr>, Box<FilterExpr>),
+    And(Box<BindingFilterExpr>, Box<BindingFilterExpr>),
     /// Logical OR
-    Or(Box<FilterExpr>, Box<FilterExpr>),
+    Or(Box<BindingFilterExpr>, Box<BindingFilterExpr>),
     /// Logical NOT
-    Not(Box<FilterExpr>),
+    Not(Box<BindingFilterExpr>),
     /// Bound check
     Bound(Var),
     /// Regex match
@@ -511,7 +511,9 @@ pub enum FilterExpr {
     False,
 }
 
-impl FilterExpr {
+pub use BindingFilterExpr as FilterExpr;
+
+impl BindingFilterExpr {
     /// Create AND expression
     pub fn and(left: FilterExpr, right: FilterExpr) -> FilterExpr {
         FilterExpr::And(Box::new(left), Box::new(right))

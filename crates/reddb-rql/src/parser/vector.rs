@@ -48,12 +48,7 @@ impl<'a> Parser<'a> {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_metadata_filter()?);
             } else if self.consume(&Token::Mode)? {
-                if mode.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate vector MODE clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                self.reject_syntax_if(mode.is_some(), "duplicate vector MODE clause")?;
                 mode = Some(self.parse_vector_search_mode()?);
             } else if self.consume(&Token::Metric)? {
                 metric = Some(self.parse_distance_metric()?);
@@ -65,11 +60,7 @@ impl<'a> Parser<'a> {
                 } else if self.consume(&Token::Metadata)? {
                     include_metadata = true;
                 } else {
-                    return Err(ParseError::expected(
-                        vec!["VECTORS", "METADATA"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["VECTORS", "METADATA"]));
                 }
             } else if self.consume(&Token::Limit)? {
                 k = self.parse_integer()? as usize;
@@ -102,11 +93,7 @@ impl<'a> Parser<'a> {
         } else if self.consume_ident_ci("APPROXIMATE")? {
             Ok(VectorSearchMode::Approximate)
         } else {
-            Err(ParseError::expected(
-                vec!["EXACT", "APPROXIMATE"],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec!["EXACT", "APPROXIMATE"]))
         }
     }
 
@@ -266,11 +253,9 @@ impl<'a> Parser<'a> {
             let value = self.parse_string()?;
             Ok(MetadataFilter::Contains(field, value))
         } else {
-            Err(ParseError::expected(
-                vec!["=", "<>", "<", "<=", ">", ">=", "IN", "NOT IN", "CONTAINS"],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec![
+                "=", "<>", "<", "<=", ">", ">=", "IN", "NOT IN", "CONTAINS",
+            ]))
         }
     }
 
@@ -284,18 +269,11 @@ impl<'a> Parser<'a> {
         let center_lon = self.parse_float()?;
         self.expect(Token::RParen)?;
         if !self.consume(&Token::Le)? && !self.consume(&Token::Lt)? {
-            return Err(ParseError::expected(
-                vec!["<", "<="],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["<", "<="]));
         }
         let radius_km = self.parse_float()?;
         if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Err(ParseError::new(
-                format!("{function} radius must be > 0"),
-                self.position(),
-            ));
+            return Err(self.syntax_error(format!("{function} radius must be > 0")));
         }
         Ok(MetadataFilter::GeoRadius {
             key: field,
@@ -371,13 +349,10 @@ impl<'a> Parser<'a> {
                     "L2" | "EUCLIDEAN" => Ok(DistanceMetric::L2),
                     "COSINE" | "COS" => Ok(DistanceMetric::Cosine),
                     "INNER_PRODUCT" | "IP" | "DOT" => Ok(DistanceMetric::InnerProduct),
-                    _ => Err(ParseError::new(
-                        format!(
-                            "Unknown distance metric: {}. Valid: L2, COSINE, INNER_PRODUCT",
-                            name_clone
-                        ),
-                        self.position(),
-                    )),
+                    _ => Err(self.syntax_error(format!(
+                        "Unknown distance metric: {}. Valid: L2, COSINE, INNER_PRODUCT",
+                        name_clone
+                    ))),
                 }
             }
             other => Err(ParseError::expected(

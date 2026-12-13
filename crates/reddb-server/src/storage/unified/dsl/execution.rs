@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::storage::engine::{DistanceMetric, HnswConfig, HnswIndex};
 use crate::storage::query::unified::ExecutionError;
 
-use super::super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
+use super::super::entity::{EntityData, EntityId, EntityKind, UnifiedEntity};
 use super::super::store::UnifiedStore;
 use super::builders::{
     CrossModalMatch, GraphQueryBuilder, GraphStartPoint, HybridQueryBuilder, JoinPhase, JoinStep,
@@ -18,8 +18,7 @@ use super::builders::{
 };
 use super::cross_modal::{
     cross_modal_entity_vectors, cross_modal_graph_neighbors, cross_modal_graph_node_matches_ref,
-    cross_modal_lookup_graph_nodes_by_ref, cross_modal_ref_matches_edge_label,
-    cross_modal_value_matches_entity, merge_cross_modal_match,
+    cross_modal_ref_matches_edge_label, cross_modal_value_matches_entity, merge_cross_modal_match,
 };
 use super::helpers::{apply_filters, calculate_entity_similarity, extract_searchable_text};
 use super::types::{MatchComponents, QueryResult, ScoredMatch};

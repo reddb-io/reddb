@@ -1376,6 +1376,7 @@ impl RedDB {
         }
     }
 
+    #[cfg(test)]
     fn index_is_declared(&self, name: &str) -> bool {
         self.physical_metadata()
             .map(|metadata| metadata.indexes.iter().any(|index| index.name == name))

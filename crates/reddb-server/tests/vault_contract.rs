@@ -1,3 +1,6 @@
+#[path = "support/vault_test.rs"]
+mod vault_test;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -6,28 +9,18 @@ use reddb_server::auth::store::PrincipalRef;
 use reddb_server::auth::vault::{Vault, VaultState};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::runtime::mvcc::{
-    clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
-    set_current_auth_identity, set_current_connection_id, set_current_tenant,
+    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    set_current_connection_id, set_current_tenant,
 };
 use reddb_server::storage::{EntityData, StorageDeployPreset};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-
-const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+use vault_test::{exec, exec_all, open_vault_runtime, query_value as value, Scope, CERTIFICATE};
 
 fn options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged storage profile")
-}
-
-struct Scope;
-impl Drop for Scope {
-    fn drop(&mut self) {
-        clear_current_auth_identity();
-        clear_current_tenant();
-        clear_current_connection_id();
-    }
 }
 
 fn scope(tenant: Option<&str>, username: Option<&str>, role: Role) -> Scope {
@@ -43,25 +36,7 @@ fn scope(tenant: Option<&str>, username: Option<&str>, role: Role) -> Scope {
 }
 
 fn open(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::with_options(options(path)).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
-    let auth = Arc::new(
-        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE)
-            .expect("vault"),
-    );
-    auth.ensure_vault_secret_key();
-    runtime.set_auth_store(Arc::clone(&auth));
-    (runtime, auth)
-}
-
-fn value(runtime: &RedDBRuntime, sql: &str, column: &str) -> Value {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
-    result.result.records[0]
-        .get(column)
-        .expect("column")
-        .clone()
+    open_vault_runtime(options(path))
 }
 
 fn grant(auth: &AuthStore, user: UserId, id: &str, statements: &str) {
@@ -86,25 +61,31 @@ fn contains_plaintext(path: &Path, probe: &[u8]) -> bool {
     })
 }
 
+fn row_count(runtime: &RedDBRuntime, sql: &str) -> usize {
+    exec(runtime, sql).result.records.len()
+}
+
 #[test]
 fn window_outputs_remain_secret_when_the_destination_row_has_null_or_public_input() {
-    let _scope = scope(None, None, Role::Admin);
+    let _scope = Scope::reset();
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = open(&directory.path().join("window-null.rdb"));
-    runtime
-        .execute_query("CREATE TABLE typed_windows (id INTEGER, token SECRET)")
-        .expect("typed windows");
+    exec(
+        &runtime,
+        "CREATE TABLE typed_windows (id INTEGER, token SECRET)",
+    );
     runtime
         .db()
         .store()
         .create_collection("mixed_windows")
         .expect("untyped windows");
     for table in ["typed_windows", "mixed_windows"] {
-        runtime
-            .execute_query(&format!(
+        exec(
+            &runtime,
+            &format!(
                 "INSERT INTO {table} (id, token) VALUES (1, SECRET('synthetic-window-value')), (2, NULL), (3, 'public')"
-            ))
-            .expect("window rows");
+            ),
+        );
         for expression in [
             "LAG(token) OVER (ORDER BY id)",
             "LEAD(token) OVER (ORDER BY id)",
@@ -112,11 +93,10 @@ fn window_outputs_remain_secret_when_the_destination_row_has_null_or_public_inpu
             "MAX(token) OVER ()",
             "LAG(CASE WHEN id = 1 THEN token ELSE 'public' END) OVER (ORDER BY id)",
         ] {
-            let result = runtime
-                .execute_query(&format!(
-                    "SELECT id, {expression} AS value FROM {table} ORDER BY id"
-                ))
-                .expect("window projection");
+            let result = exec(
+                &runtime,
+                &format!("SELECT id, {expression} AS value FROM {table} ORDER BY id"),
+            );
             assert_eq!(result.result.records.len(), 3);
             let mut has_secret_result = false;
             for record in &result.result.records {
@@ -130,28 +110,26 @@ fn window_outputs_remain_secret_when_the_destination_row_has_null_or_public_inpu
             assert!(has_secret_result, "{table}: {expression}");
         }
         assert_eq!(
-            runtime
-                .execute_query(&format!(
+            row_count(
+                &runtime,
+                &format!(
                     "WITH w AS (SELECT id, LAG(token) OVER (ORDER BY id) AS prev FROM {table}) SELECT id FROM w WHERE prev = 'synthetic-window-value'"
-                ))
-                .expect("typed masked window result remains usable")
-                .result
-                .records
-                .len(),
+                )
+            ),
             1
         );
-        let sql = format!(
-            "WITH w AS (SELECT id, LAG((SELECT token FROM {table} WHERE id = 1), 0) OVER (ORDER BY id) AS value FROM {table}) SELECT id, value FROM w WHERE value = 'synthetic-window-value'"
+        let result = exec(
+            &runtime,
+            &format!(
+                "WITH w AS (SELECT id, LAG((SELECT token FROM {table} WHERE id = 1), 0) OVER (ORDER BY id) AS value FROM {table}) SELECT id, value FROM w WHERE value = 'synthetic-window-value'"
+            ),
         );
-        let result = runtime
-            .execute_query(&sql)
-            .expect("sensitive literal window input");
         assert_eq!(result.result.records.len(), 3);
-        assert!(result
-            .result
-            .records
-            .iter()
-            .all(|record| { record.get("value").expect("value").display_string() == "***" }));
+        assert!(result.result.records.iter().all(|record| record
+            .get("value")
+            .expect("value")
+            .display_string()
+            == "***"));
     }
 }
 
@@ -160,12 +138,13 @@ fn sealed_large_tables_filter_secret_columns_in_the_statement_context() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = open(&directory.path().join("large.rdb"));
-    runtime
-        .execute_query("SET SECRET token = 'synthetic-large-filter'")
-        .expect("reference");
-    runtime
-        .execute_query("CREATE TABLE typed (id INTEGER, token SECRET)")
-        .expect("typed table");
+    exec_all(
+        &runtime,
+        &[
+            "SET SECRET token = 'synthetic-large-filter'",
+            "CREATE TABLE typed (id INTEGER, token SECRET)",
+        ],
+    );
     runtime
         .db()
         .store()
@@ -178,9 +157,10 @@ fn sealed_large_tables_filter_secret_columns_in_the_statement_context() {
                 .map(|id| format!("({id}, SECRET('synthetic-large-filter'))"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            runtime
-                .execute_query(&format!("INSERT INTO {table} (id, token) VALUES {rows}"))
-                .expect("insert batch");
+            exec(
+                &runtime,
+                &format!("INSERT INTO {table} (id, token) VALUES {rows}"),
+            );
             collection.force_seal().expect("seal segment");
         }
         assert_eq!(collection.count(), 10240);
@@ -189,15 +169,16 @@ fn sealed_large_tables_filter_secret_columns_in_the_statement_context() {
             "token LIKE 'synthetic-large%'",
             "token = $secrets.default.token",
         ] {
-            let result = runtime
-                .execute_query(&format!("SELECT id, token FROM {table} WHERE {predicate}"))
-                .expect("large filter");
+            let result = exec(
+                &runtime,
+                &format!("SELECT id, token FROM {table} WHERE {predicate}"),
+            );
             assert_eq!(result.result.records.len(), 10240, "{table}: {predicate}");
-            assert!(result
-                .result
-                .records
-                .iter()
-                .all(|record| { record.get("token").expect("token").display_string() == "***" }));
+            assert!(result.result.records.iter().all(|record| record
+                .get("token")
+                .expect("token")
+                .display_string()
+                == "***"));
         }
         assert_eq!(
             value(
@@ -215,44 +196,32 @@ fn references_and_vault_commands_share_default_and_named_entries() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = open(&directory.path().join("vault.rdb"));
-    runtime
-        .execute_query("SET SECRET acme.token = 'match-me'")
-        .expect("set");
+    exec(&runtime, "SET SECRET acme.token = 'match-me'");
     assert_eq!(
         value(&runtime, "VAULT REVEAL red.vault.acme.token", "value"),
         Value::text("match-me")
     );
-    runtime
-        .execute_query("VAULT PUT red.vault.acme.token = 'new-value'")
-        .expect("put");
-    assert_eq!(
-        value(
-            &runtime,
-            "SELECT $secrets.default.acme.token AS value",
-            "value"
-        )
-        .display_string(),
-        "***"
+    exec_all(
+        &runtime,
+        &[
+            "VAULT PUT red.vault.acme.token = 'new-value'",
+            "CREATE VAULT app WITH OWN MASTER KEY",
+            "VAULT PUT app.token = 'named-value'",
+        ],
     );
-    assert_eq!(
-        value(&runtime, "SELECT $secret.acme.token AS value", "value").display_string(),
-        "***"
-    );
-    runtime
-        .execute_query("CREATE VAULT app WITH OWN MASTER KEY")
-        .expect("create");
-    runtime
-        .execute_query("VAULT PUT app.token = 'named-value'")
-        .expect("put named");
-    assert_eq!(
-        value(&runtime, "SELECT $secrets.app.token AS value", "value").display_string(),
-        "***"
-    );
-    let names = runtime.execute_query("SHOW SECRETS").expect("list");
-    assert_eq!(names.result.records.len(), 2);
-    runtime
-        .execute_query("DELETE SECRET acme.token")
-        .expect("delete");
+    for sql in [
+        "SELECT $secrets.default.acme.token AS value",
+        "SELECT $secret.acme.token AS value",
+        "SELECT $secrets.app.token AS value",
+    ] {
+        assert_eq!(
+            value(&runtime, sql, "value").display_string(),
+            "***",
+            "{sql}"
+        );
+    }
+    assert_eq!(row_count(&runtime, "SHOW SECRETS"), 2);
+    exec(&runtime, "DELETE SECRET acme.token");
     assert_eq!(
         value(
             &runtime,
@@ -274,42 +243,31 @@ fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after
     let probe = "synthetic_reference_assignment_contract_20261003";
     {
         let (runtime, _) = open(&path);
-        runtime
-            .execute_query("CREATE TABLE accounts (id INTEGER, token SECRET)")
-            .expect("table");
-        runtime
-            .execute_query(
+        exec_all(
+            &runtime,
+            &[
+                "CREATE TABLE accounts (id INTEGER, token SECRET)",
                 "INSERT INTO accounts (id, token) VALUES (1, SECRET('original')), (2, 'plain-input')",
+                &format!("SET SECRET replacement = '{probe}'"),
+            ],
+        );
+        assert_eq!(
+            row_count(&runtime, "SELECT id FROM accounts WHERE token = 'original'"),
+            1
+        );
+        assert_eq!(
+            exec(
+                &runtime,
+                "UPDATE accounts SET token = $secrets.default.replacement WHERE id = 1"
             )
-            .expect("insert");
-        assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM accounts WHERE token = 'original'")
-                .expect("filter")
-                .result
-                .records
-                .len(),
-            1
-        );
-        runtime
-            .execute_query(&format!("SET SECRET replacement = '{probe}'"))
-            .expect("source");
-        assert_eq!(
-            runtime
-                .execute_query(
-                    "UPDATE accounts SET token = $secrets.default.replacement WHERE id = 1"
-                )
-                .expect("update")
-                .affected_rows,
+            .affected_rows,
             1
         );
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM accounts WHERE token = $secrets.default.replacement")
-                .expect("reference filter")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                "SELECT id FROM accounts WHERE token = $secrets.default.replacement"
+            ),
             1
         );
         assert_eq!(
@@ -345,12 +303,10 @@ fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after
     }
     let (runtime, _) = open(&path);
     assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM accounts WHERE token = $secrets.default.replacement")
-            .expect("restart filter")
-            .result
-            .records
-            .len(),
+        row_count(
+            &runtime,
+            "SELECT id FROM accounts WHERE token = $secrets.default.replacement"
+        ),
         1
     );
     assert_eq!(
@@ -364,80 +320,67 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = open(&directory.path().join("expressions.rdb"));
-    runtime
-        .execute_query("SET SECRET token = 'eight123'")
-        .expect("secret");
-    runtime
-        .execute_query("CREATE TABLE probes (id INTEGER, token SECRET)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO probes (id, token) VALUES (1, SECRET('eight123'))")
-        .expect("row");
-    for sql in [
-        "SELECT LENGTH($secrets.default.token) AS value FROM probes",
-        "SELECT CONCAT('prefix-', $secrets.default.token) AS value FROM probes",
-        "SELECT UPPER(token) AS value FROM probes",
-        "SELECT MIN(token) AS value FROM probes",
-        "SELECT ARRAY_AGG(token) AS value FROM probes",
-        "SELECT token AS value FROM probes GROUP BY token",
-        "SELECT LAG(token, 0) OVER (ORDER BY id) AS value FROM probes",
-        "SELECT LAG(token, 0) OVER (ORDER BY id) AS token FROM probes",
-        "SELECT ROW_NUMBER() OVER (ORDER BY token) AS value FROM probes",
+    exec_all(
+        &runtime,
+        &[
+            "SET SECRET token = 'eight123'",
+            "CREATE TABLE probes (id INTEGER, token SECRET)",
+            "INSERT INTO probes (id, token) VALUES (1, SECRET('eight123'))",
+        ],
+    );
+    for (sql, col) in [
+        (
+            "SELECT LENGTH($secrets.default.token) AS value FROM probes",
+            "value",
+        ),
+        (
+            "SELECT CONCAT('prefix-', $secrets.default.token) AS value FROM probes",
+            "value",
+        ),
+        ("SELECT UPPER(token) AS value FROM probes", "value"),
+        ("SELECT MIN(token) AS value FROM probes", "value"),
+        ("SELECT ARRAY_AGG(token) AS value FROM probes", "value"),
+        ("SELECT token AS value FROM probes GROUP BY token", "value"),
+        (
+            "SELECT LAG(token, 0) OVER (ORDER BY id) AS value FROM probes",
+            "value",
+        ),
+        (
+            "SELECT LAG(token, 0) OVER (ORDER BY id) AS token FROM probes",
+            "token",
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER (ORDER BY token) AS value FROM probes",
+            "value",
+        ),
     ] {
-        assert_eq!(
-            value(
-                &runtime,
-                sql,
-                if sql.ends_with("AS token FROM probes") {
-                    "token"
-                } else {
-                    "value"
-                }
-            )
-            .display_string(),
-            "***",
-            "{sql}"
-        );
+        assert_eq!(value(&runtime, sql, col).display_string(), "***", "{sql}");
     }
-    assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM probes WHERE LENGTH($secrets.default.token) = 8")
-            .expect("actual length")
-            .result
-            .records
-            .len(),
-        1
-    );
-    assert_eq!(
-        runtime
-            .execute_query(
-                "SELECT COUNT(*) AS value FROM probes WHERE token = $secrets.default.token"
-            )
-            .expect("aggregate predicate")
-            .result
-            .records
-            .len(),
-        1
-    );
-    assert_eq!(runtime.execute_query("WITH s AS (SELECT LENGTH($secrets.default.token) AS n FROM probes) SELECT n AS value FROM s WHERE n = 8").expect("CTE preserves type and sensitivity").result.records.len(), 1);
-    assert_eq!(value(&runtime, "WITH s AS (SELECT LENGTH($secrets.default.token) AS n FROM probes) SELECT n AS value FROM s WHERE n = 8", "value").display_string(), "***");
+    let cte = "WITH s AS (SELECT LENGTH($secrets.default.token) AS n FROM probes) SELECT n AS value FROM s WHERE n = 8";
+    for sql in [
+        "SELECT id FROM probes WHERE LENGTH($secrets.default.token) = 8",
+        "SELECT COUNT(*) AS value FROM probes WHERE token = $secrets.default.token",
+        cte,
+    ] {
+        assert_eq!(row_count(&runtime, sql), 1, "{sql}");
+    }
+    assert_eq!(value(&runtime, cte, "value").display_string(), "***");
     assert!(runtime
         .execute_query("UPDATE probes SET id = LENGTH($secrets.default.token)")
         .is_err());
 
-    runtime
-        .execute_query("CREATE TABLE matches (token TEXT)")
-        .expect("join table");
-    runtime
-        .execute_query("INSERT INTO matches (token) VALUES ('eight123')")
-        .expect("join row");
+    exec_all(
+        &runtime,
+        &[
+            "CREATE TABLE matches (token TEXT)",
+            "INSERT INTO matches (token) VALUES ('eight123')",
+        ],
+    );
     assert_eq!(
-        runtime
-            .execute_query("SELECT p.id FROM probes p JOIN matches m ON p.token = m.token")
-            .expect("join uses plaintext")
-            .result
-            .records
-            .len(),
+        row_count(
+            &runtime,
+            "SELECT p.id FROM probes p JOIN matches m ON p.token = m.token"
+        ),
         1
     );
     for predicate in [
@@ -446,12 +389,10 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
         "token BETWEEN 'eight000' AND 'eight999'",
     ] {
         assert_eq!(
-            runtime
-                .execute_query(&format!("SELECT id FROM probes WHERE {predicate}"))
-                .expect("secret predicate")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                &format!("SELECT id FROM probes WHERE {predicate}")
+            ),
             1,
             "{predicate}"
         );
@@ -463,18 +404,19 @@ fn tenant_secret_values_versions_lists_and_watch_events_are_isolated() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = open(&directory.path().join("tenants.rdb"));
-    runtime.execute_query("CREATE VAULT app").expect("vault");
-    runtime
-        .execute_query("VAULT PUT app.token = 'platform'")
-        .expect("platform secret");
+    exec_all(
+        &runtime,
+        &["CREATE VAULT app", "VAULT PUT app.token = 'platform'"],
+    );
     for (tenant, token) in [("acme", "acme-only"), ("globex", "globex-only")] {
         let _scope = scope(Some(tenant), None, Role::Admin);
-        runtime
-            .execute_query(&format!("VAULT PUT app.token = '{token}'"))
-            .expect("tenant secret");
-        runtime
-            .execute_query(&format!("SET SECRET token = '{token}'"))
-            .expect("default tenant secret");
+        exec_all(
+            &runtime,
+            &[
+                &format!("VAULT PUT app.token = '{token}'"),
+                &format!("SET SECRET token = '{token}'"),
+            ],
+        );
         assert_eq!(
             value(&runtime, "VAULT REVEAL app.token", "value"),
             Value::text(token)
@@ -483,19 +425,14 @@ fn tenant_secret_values_versions_lists_and_watch_events_are_isolated() {
             value(&runtime, "VAULT GET app.token", "version"),
             Value::Integer(1)
         );
+        assert_eq!(row_count(&runtime, "VAULT HISTORY app.token"), 1);
         assert_eq!(
             runtime
-                .execute_query("VAULT HISTORY app.token")
-                .expect("history")
-                .result
-                .records
+                .vault_watch_events_since("app", "token", 0, 100)
                 .len(),
             1
         );
-        let events = runtime.vault_watch_events_since("app", "token", 0, 100);
-        assert_eq!(events.len(), 1);
-        let listed = runtime.execute_query("SHOW SECRETS").expect("list");
-        assert_eq!(listed.result.records.len(), 2);
+        assert_eq!(row_count(&runtime, "SHOW SECRETS"), 2);
     }
     let _scope = scope(None, None, Role::Admin);
     assert_eq!(
@@ -513,19 +450,16 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, auth) = open(&directory.path().join("permissions.rdb"));
-    runtime.execute_query("CREATE VAULT acme").expect("vault");
-    runtime
-        .execute_query("VAULT PUT acme.a.b.c.token = 'allowed'")
-        .expect("descendant");
-    runtime
-        .execute_query("VAULT PUT acme.a.b.cx.token = 'outside'")
-        .expect("outside");
-    runtime
-        .execute_query("CREATE TABLE probes (id INTEGER, token TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO probes (id, token) VALUES (1, 'allowed'), (2, 'outside')")
-        .expect("rows");
+    exec_all(
+        &runtime,
+        &[
+            "CREATE VAULT acme",
+            "VAULT PUT acme.a.b.c.token = 'allowed'",
+            "VAULT PUT acme.a.b.cx.token = 'outside'",
+            "CREATE TABLE probes (id INTEGER, token TEXT)",
+            "INSERT INTO probes (id, token) VALUES (1, 'allowed'), (2, 'outside')",
+        ],
+    );
     auth.create_user("reader", "synthetic-password", Role::Read)
         .expect("reader");
     {
@@ -550,41 +484,28 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
         &auth,
         UserId::platform("reader"),
         "use-prefix",
-        r#"[
-        {"effect":"allow","actions":["select"],"resources":["*"]},
-        {"effect":"allow","actions":["vault:use"],"resources":["vault:acme.a.b.c.*"]}
-    ]"#,
+        r#"[{"effect":"allow","actions":["select"],"resources":["*"]},
+            {"effect":"allow","actions":["vault:use"],"resources":["vault:acme.a.b.c.*"]}]"#,
     );
     {
         let _scope = scope(None, Some("admin"), Role::Admin);
-        runtime
-            .execute_query("VAULT PUT acme.a.b.c.future = 'allowed'")
-            .expect("key added after prefix grant");
+        exec(&runtime, "VAULT PUT acme.a.b.c.future = 'allowed'");
     }
     {
         let _scope = scope(None, Some("reader"), Role::Read);
-        assert!(runtime
-            .execute_query("SHOW SECRETS")
-            .expect("metadata grants filter listing")
-            .result
-            .records
-            .is_empty());
+        assert_eq!(row_count(&runtime, "SHOW SECRETS"), 0);
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM probes WHERE token = $secrets.acme.a.b.c.token")
-                .expect("use")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                "SELECT id FROM probes WHERE token = $secrets.acme.a.b.c.token"
+            ),
             1
         );
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM probes WHERE token = $secrets.acme.a.b.c.future")
-                .expect("prefix grant covers future keys")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                "SELECT id FROM probes WHERE token = $secrets.acme.a.b.c.future"
+            ),
             1
         );
         assert!(runtime
@@ -612,12 +533,10 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
     {
         let _scope = scope(None, Some("reader"), Role::Read);
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM probes WHERE token = $secrets.acme.a.b.c.token")
-                .expect("revoked")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                "SELECT id FROM probes WHERE token = $secrets.acme.a.b.c.token"
+            ),
             0
         );
     }
@@ -625,10 +544,8 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
         &auth,
         UserId::platform("admin"),
         "deny-reveal",
-        r#"[
-        {"effect":"allow","actions":["*"],"resources":["*"]},
-        {"effect":"deny","actions":["vault:reveal"],"resources":["vault:acme.a.b.c.*"]}
-    ]"#,
+        r#"[{"effect":"allow","actions":["*"],"resources":["*"]},
+            {"effect":"deny","actions":["vault:reveal"],"resources":["vault:acme.a.b.c.*"]}]"#,
     );
     let _scope = scope(None, Some("admin"), Role::Admin);
     assert!(runtime
@@ -641,21 +558,18 @@ fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() 
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, auth) = open(&directory.path().join("sharing.rdb"));
-    runtime.execute_query("CREATE VAULT app").expect("vault");
-    runtime
-        .execute_query("VAULT PUT app.token = 'shared'")
-        .expect("platform");
-    runtime
-        .execute_query("CREATE TABLE probes (id INTEGER, token TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO probes (id, token) VALUES (1, 'shared'), (2, 'local')")
-        .expect("rows");
+    exec_all(
+        &runtime,
+        &[
+            "CREATE VAULT app",
+            "VAULT PUT app.token = 'shared'",
+            "CREATE TABLE probes (id INTEGER, token TEXT)",
+            "INSERT INTO probes (id, token) VALUES (1, 'shared'), (2, 'local')",
+        ],
+    );
     {
         let _scope = scope(Some("acme"), None, Role::Admin);
-        runtime
-            .execute_query("VAULT PUT app.token = 'local'")
-            .expect("local");
+        exec(&runtime, "VAULT PUT app.token = 'local'");
     }
     auth.create_user_in_tenant(Some("acme"), "a", "synthetic-password", Role::Read)
         .expect("tenant user");
@@ -663,29 +577,23 @@ fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() 
         &auth,
         UserId::from_parts(Some("acme"), "a"),
         "tenant-use",
-        r#"[
-        {"effect":"allow","actions":["select"],"resources":["*"]},
-        {"effect":"allow","actions":["vault:use"],"resources":["vault:app.*"]}
-    ]"#,
+        r#"[{"effect":"allow","actions":["select"],"resources":["*"]},
+            {"effect":"allow","actions":["vault:use"],"resources":["vault:app.*"]}]"#,
     );
     {
         let _scope = scope(Some("acme"), Some("a"), Role::Read);
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM probes WHERE token = $secrets.app.token")
-                .expect("local")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                "SELECT id FROM probes WHERE token = $secrets.app.token"
+            ),
             1
         );
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM probes WHERE token = $secrets.platform.app.token")
-                .expect("no implicit sharing")
-                .result
-                .records
-                .len(),
+            row_count(
+                &runtime,
+                "SELECT id FROM probes WHERE token = $secrets.platform.app.token"
+            ),
             0
         );
         assert!(runtime
@@ -696,21 +604,15 @@ fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() 
         &auth,
         UserId::from_parts(Some("acme"), "a"),
         "shared-use",
-        r#"[
-        {"effect":"allow","actions":["vault:use"],"resources":["vault:tenant/platform/app.token"]}
-    ]"#,
+        r#"[{"effect":"allow","actions":["vault:use"],"resources":["vault:tenant/platform/app.token"]}]"#,
     );
     let _scope = scope(Some("acme"), Some("a"), Role::Read);
-    runtime
-        .execute_query("SHOW POLICIES FOR USER a")
-        .expect("bare self user resolves inside tenant");
+    exec(&runtime, "SHOW POLICIES FOR USER a");
     assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM probes WHERE token = $secrets.platform.app.token")
-            .expect("explicit sharing")
-            .result
-            .records
-            .len(),
+        row_count(
+            &runtime,
+            "SELECT id FROM probes WHERE token = $secrets.platform.app.token"
+        ),
         1
     );
     assert!(runtime.execute_query("VAULT REVEAL app.token").is_err());
@@ -720,8 +622,8 @@ fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() 
 fn vault_administration_in_transactions_is_rejected_and_failed_creation_leaves_no_collection() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("transactions.rdb");
-    let runtime = RedDBRuntime::with_options(options(&path)).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options(&directory.path().join("transactions.rdb")))
+        .expect("runtime");
     assert!(runtime.execute_query("CREATE VAULT failed").is_err());
     assert!(runtime.db().store().get_collection("failed").is_none());
     let pager = runtime.db().store().pager().cloned().expect("pager");
@@ -730,9 +632,9 @@ fn vault_administration_in_transactions_is_rejected_and_failed_creation_leaves_n
             .expect("vault"),
     );
     runtime.set_auth_store(auth);
-    runtime.execute_query("CREATE VAULT failed").expect("retry");
+    exec(&runtime, "CREATE VAULT failed");
     set_current_connection_id(777);
-    runtime.execute_query("BEGIN").expect("begin");
+    exec(&runtime, "BEGIN");
     for sql in ["CREATE VAULT tx", "VAULT PURGE failed.token"] {
         assert!(runtime
             .execute_query(sql)
@@ -740,7 +642,7 @@ fn vault_administration_in_transactions_is_rejected_and_failed_creation_leaves_n
             .to_string()
             .contains("transaction"));
     }
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    exec(&runtime, "ROLLBACK");
     assert_eq!(
         value(&runtime, "SELECT $secrets.default.token AS value", "value"),
         Value::Null
@@ -783,12 +685,9 @@ fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_exp
     let runtime = RedDBRuntime::with_options(options(&directory.path().join("passphrase.rdb")))
         .expect("runtime");
     let pager = runtime.db().store().pager().cloned().expect("pager");
-    let auth = AuthStore::with_vault_passphrase(
-        AuthConfig::default(),
-        Arc::clone(&pager),
-        "minha senha arbitraria",
-    )
-    .expect("passphrase");
+    let pass = "minha senha arbitraria";
+    let auth = AuthStore::with_vault_passphrase(AuthConfig::default(), Arc::clone(&pager), pass)
+        .expect("passphrase");
     assert!(auth
         .bootstrap("admin", "independent-login-password")
         .expect("bootstrap")
@@ -806,21 +705,19 @@ fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_exp
         CERTIFICATE
     )
     .is_err());
-    assert!(AuthStore::with_vault_passphrase(
-        AuthConfig::default(),
-        Arc::clone(&pager),
-        "minha senha arbitraria"
-    )
-    .expect("passphrase reopen")
-    .is_bootstrapped());
-    let vault = Vault::with_passphrase(&pager, "minha senha arbitraria").expect("vault");
+    assert!(
+        AuthStore::with_vault_passphrase(AuthConfig::default(), Arc::clone(&pager), pass)
+            .expect("passphrase reopen")
+            .is_bootstrapped()
+    );
+    let vault = Vault::with_passphrase(&pager, pass).expect("vault");
     let state = VaultState {
         kv: std::collections::HashMap::from([("probe".into(), "synthetic-secret".into())]),
         ..VaultState::default()
     };
     let exported = vault.seal_logical_export(&state).expect("export");
     assert_eq!(
-        Vault::unseal_logical_export_with_passphrase(&exported, "minha senha arbitraria")
+        Vault::unseal_logical_export_with_passphrase(&exported, pass)
             .expect("import")
             .kv["probe"],
         "synthetic-secret"
@@ -833,10 +730,10 @@ fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, auth) = open(&directory.path().join("policy-tenant.rdb"));
-    runtime.execute_query("CREATE VAULT app").expect("vault");
-    runtime
-        .execute_query("VAULT PUT app.token = 'platform-only'")
-        .expect("platform");
+    exec_all(
+        &runtime,
+        &["CREATE VAULT app", "VAULT PUT app.token = 'platform-only'"],
+    );
     auth.create_user("a", "synthetic-password", Role::Read)
         .expect("platform a");
     auth.create_user_in_tenant(Some("acme"), "a", "synthetic-password", Role::Read)
@@ -845,11 +742,12 @@ fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
         .expect("tenant owner");
     {
         let _scope = scope(Some("acme"), None, Role::Admin);
-        runtime
-            .execute_query("VAULT PUT app.token = 'local-only'")
-            .expect("local");
+        exec(&runtime, "VAULT PUT app.token = 'local-only'");
     }
-    let mut policy = Policy::from_json_str(r#"{"id":"local-owner","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("policy");
+    let mut policy = Policy::from_json_str(
+        r#"{"id":"local-owner","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+    )
+    .expect("policy");
     policy.tenant = Some("acme".into());
     auth.put_policy(policy).expect("owner policy");
     auth.attach_policy(
@@ -867,10 +765,13 @@ fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
             ),
             Value::Null
         );
-        runtime.execute_query(r#"CREATE POLICY 'local-use' AS '{"id":"local-use","version":1,"statements":[{"effect":"allow","actions":["select","vault:use"],"resources":["*"]}]}'"#).expect("create local policy");
-        runtime
-            .execute_query("ATTACH POLICY 'local-use' TO USER a")
-            .expect("bare user in current tenant");
+        exec_all(
+            &runtime,
+            &[
+                r#"CREATE POLICY 'local-use' AS '{"id":"local-use","version":1,"statements":[{"effect":"allow","actions":["select","vault:use"],"resources":["*"]}]}'"#,
+                "ATTACH POLICY 'local-use' TO USER a",
+            ],
+        );
         assert!(runtime
             .execute_query("ATTACH POLICY 'local-use' TO USER globex.a")
             .expect_err("cross tenant")
@@ -910,59 +811,35 @@ fn untyped_secret_columns_preserve_encryption_and_aggregation_sensitivity() {
         .store()
         .create_collection("loose")
         .expect("untyped legacy collection");
-    runtime
-        .execute_query("INSERT INTO loose (id, token) VALUES (1, SECRET('original'))")
-        .expect("insert");
-    runtime
-        .execute_query("UPDATE loose SET token = 'replacement'")
-        .expect("update retains encryption");
+    exec_all(
+        &runtime,
+        &[
+            "INSERT INTO loose (id, token) VALUES (1, SECRET('original'))",
+            "UPDATE loose SET token = 'replacement'",
+        ],
+    );
+    for (sql, col) in [
+        ("SELECT token AS value FROM loose", "value"),
+        ("SELECT MIN(token) AS value FROM loose", "value"),
+        ("SELECT token AS value FROM loose GROUP BY token", "value"),
+        ("SELECT MIN(token) FROM loose", "min(token)"),
+    ] {
+        assert_eq!(value(&runtime, sql, col).display_string(), "***", "{sql}");
+    }
+    for sql in [
+        "SELECT COUNT(*) AS count FROM loose GROUP BY id ORDER BY MIN(token)",
+        "SELECT COUNT(*) AS count FROM loose GROUP BY id HAVING MIN(token) = 'replacement'",
+    ] {
+        let out = exec(&runtime, sql);
+        assert!(
+            !format!("{:?}", out.result.records).contains("replacement"),
+            "{sql}: {:?}",
+            out.result.records
+        );
+        assert_eq!(out.result.records.len(), 1);
+    }
     assert_eq!(
-        value(&runtime, "SELECT token AS value FROM loose", "value").display_string(),
-        "***"
-    );
-    assert_eq!(
-        value(&runtime, "SELECT MIN(token) AS value FROM loose", "value").display_string(),
-        "***"
-    );
-    assert_eq!(
-        value(
-            &runtime,
-            "SELECT token AS value FROM loose GROUP BY token",
-            "value"
-        )
-        .display_string(),
-        "***"
-    );
-    assert_eq!(
-        value(&runtime, "SELECT MIN(token) FROM loose", "min(token)").display_string(),
-        "***"
-    );
-    let ordered = runtime
-        .execute_query("SELECT COUNT(*) AS count FROM loose GROUP BY id ORDER BY MIN(token)")
-        .expect("hidden order aggregate");
-    assert!(
-        !format!("{:?}", ordered.result.records).contains("replacement"),
-        "{:?}",
-        ordered.result.records
-    );
-    let aggregate = runtime
-        .execute_query(
-            "SELECT COUNT(*) AS count FROM loose GROUP BY id HAVING MIN(token) = 'replacement'",
-        )
-        .expect("hidden secret aggregate");
-    assert!(
-        !format!("{:?}", aggregate.result.records).contains("replacement"),
-        "{:?}",
-        aggregate.result.records
-    );
-    assert_eq!(aggregate.result.records.len(), 1);
-    assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM loose WHERE token = 'replacement'")
-            .expect("filter on real value")
-            .result
-            .records
-            .len(),
+        row_count(&runtime, "SELECT id FROM loose WHERE token = 'replacement'"),
         1
     );
 }
@@ -972,7 +849,7 @@ fn concurrent_vault_writes_allocate_unique_ordered_versions() {
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = open(&directory.path().join("concurrent.rdb"));
-    runtime.execute_query("CREATE VAULT app").expect("vault");
+    exec(&runtime, "CREATE VAULT app");
     let runtime = Arc::new(runtime);
     let barrier = Arc::new(std::sync::Barrier::new(8));
     let threads: Vec<_> = (0..8)
@@ -982,11 +859,10 @@ fn concurrent_vault_writes_allocate_unique_ordered_versions() {
             std::thread::spawn(move || {
                 barrier.wait();
                 for version in 0..4 {
-                    runtime
-                        .execute_query(&format!(
-                            "VAULT PUT app.token = 'writer-{writer}-{version}'"
-                        ))
-                        .expect("write");
+                    exec(
+                        &runtime,
+                        &format!("VAULT PUT app.token = 'writer-{writer}-{version}'"),
+                    );
                 }
             })
         })
@@ -994,9 +870,7 @@ fn concurrent_vault_writes_allocate_unique_ordered_versions() {
     for thread in threads {
         thread.join().expect("writer");
     }
-    let history = runtime
-        .execute_query("VAULT HISTORY app.token")
-        .expect("history");
+    let history = exec(&runtime, "VAULT HISTORY app.token");
     let versions: Vec<_> = history
         .result
         .records
@@ -1032,20 +906,19 @@ fn legacy_platform_secrets_remain_usable_without_exposing_internal_keys_or_resur
         ),
         Value::Null
     );
-    runtime
-        .execute_query("SET SECRET old.token = 'new-value'")
-        .expect("rewrite");
-    runtime
-        .execute_query("VAULT PURGE red.vault.old.token")
-        .expect("purge");
+    exec_all(
+        &runtime,
+        &[
+            "SET SECRET old.token = 'new-value'",
+            "VAULT PURGE red.vault.old.token",
+            "CREATE TABLE public_probe (id INTEGER)",
+        ],
+    );
     assert_eq!(
         value(&runtime, "SELECT $secret.old.token AS value", "value"),
         Value::Null
     );
     assert!(auth.vault_kv_get("old.token").is_none());
-    runtime
-        .execute_query("CREATE TABLE public_probe (id INTEGER)")
-        .expect("table");
     for sql in [
         "SELECT key FROM red.vault",
         "SELECT p.id FROM public_probe p JOIN red.vault v ON p.id = v.version",
@@ -1062,20 +935,17 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
     let _scope = scope(None, None, Role::Admin);
     let directory = tempfile::tempdir().expect("directory");
     let (source, source_auth) = open(&directory.path().join("source.rdb"));
-    source
-        .execute_query("CREATE VAULT app WITH OWN MASTER KEY")
-        .expect("vault");
-    source
-        .execute_query("VAULT PUT app.token = 'platform-v1' TAGS ['scope-tag']")
-        .expect("initial version");
-    source
-        .execute_query("VAULT ROTATE app.token = 'platform-v2'")
-        .expect("rotate");
+    exec_all(
+        &source,
+        &[
+            "CREATE VAULT app WITH OWN MASTER KEY",
+            "VAULT PUT app.token = 'platform-v1' TAGS ['scope-tag']",
+            "VAULT ROTATE app.token = 'platform-v2'",
+        ],
+    );
     {
         let _scope = scope(Some("acme"), None, Role::Admin);
-        source
-            .execute_query("VAULT PUT app.token = 'tenant-value'")
-            .expect("tenant");
+        exec(&source, "VAULT PUT app.token = 'tenant-value'");
     }
     let records = source
         .export_vault_collection_records("app")
@@ -1086,24 +956,20 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
     destination_auth
         .vault_kv_try_import(source_auth.vault_kv_snapshot())
         .expect("import source keys");
+    let fmt = source.db().store().format_version();
     assert!(destination
-        .import_vault_collection_records(
-            "invalid",
-            &["00".into()],
-            source.db().store().format_version()
-        )
+        .import_vault_collection_records("invalid", &["00".into()], fmt)
         .is_err());
     assert!(destination.db().store().get_collection("invalid").is_none());
     assert_eq!(
         destination
-            .import_vault_collection_records("app", &records, source.db().store().format_version())
+            .import_vault_collection_records("app", &records, fmt)
             .expect("restore"),
         3
     );
-    let restored_history = destination
-        .execute_query("VAULT HISTORY app.token")
-        .expect("restored metadata");
+    let restored_history = exec(&destination, "VAULT HISTORY app.token");
     assert!(format!("{:?}", restored_history.result.records[0].get("tags")).contains("scope-tag"));
+    assert_eq!(restored_history.result.records.len(), 2);
     assert_eq!(
         value(&destination, "VAULT REVEAL app.token", "value"),
         Value::text("platform-v2")
@@ -1111,15 +977,6 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
     assert_eq!(
         value(&destination, "VAULT REVEAL app.token VERSION 1", "value"),
         Value::text("platform-v1")
-    );
-    assert_eq!(
-        destination
-            .execute_query("VAULT HISTORY app.token")
-            .expect("history")
-            .result
-            .records
-            .len(),
-        2
     );
     {
         let _scope = scope(Some("acme"), None, Role::Admin);
@@ -1129,7 +986,7 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
         );
     }
     assert!(destination
-        .import_vault_collection_records("app", &records, source.db().store().format_version())
+        .import_vault_collection_records("app", &records, fmt)
         .is_err());
     destination.checkpoint().expect("checkpoint");
 }

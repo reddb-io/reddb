@@ -180,9 +180,7 @@ pub struct RedWireClient {
     stream: Stream,
     next_correlation_id: u64,
     usable: bool,
-    #[allow(dead_code)]
     session_id: String,
-    #[allow(dead_code)]
     server_features: u32,
 }
 

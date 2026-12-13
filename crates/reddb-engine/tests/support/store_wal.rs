@@ -78,81 +78,97 @@ fn recovery_fixture() {
     verify_recovery(&store);
 }
 
-fn actions() -> Vec<StoreWalAction> {
+fn action_frame_pairs() -> Vec<(StoreWalAction, StoreWalActionFrame)> {
     vec![
-        StoreWalAction::CreateCollection {
-            name: "ação".into(),
-        },
-        StoreWalAction::DropCollection { name: "old".into() },
-        StoreWalAction::UpsertEntityRecord {
-            collection: "data".into(),
-            record: vec![1, 2, 3],
-        },
-        StoreWalAction::DeleteEntityRecord {
-            collection: "data".into(),
-            entity_id: u64::MAX,
-        },
-        StoreWalAction::BulkUpsertEntityRecords {
-            collection: "data".into(),
-            records: vec![vec![], vec![4]],
-        },
-        StoreWalAction::RefreshCollection {
-            collection: "data".into(),
-            records: vec![vec![5], vec![6]],
-        },
-        StoreWalAction::SetAuxMetadata {
-            bytes: vec![0, 1, 255],
-        },
-        StoreWalAction::BulkStampXmax {
-            collection: "data".into(),
-            stamp: 42,
-            branch_epoch: Some(3),
-            entity_ids: vec![1, 2],
-        },
-        StoreWalAction::BulkDeleteEntityRecords {
-            collection: "data".into(),
-            entity_ids: vec![7, 8],
-        },
+        (
+            StoreWalAction::CreateCollection {
+                name: "ação".into(),
+            },
+            StoreWalActionFrame::CreateCollection {
+                name: "ação".into(),
+            },
+        ),
+        (
+            StoreWalAction::DropCollection { name: "old".into() },
+            StoreWalActionFrame::DropCollection { name: "old".into() },
+        ),
+        (
+            StoreWalAction::UpsertEntityRecord {
+                collection: "data".into(),
+                record: vec![1, 2, 3],
+            },
+            StoreWalActionFrame::UpsertEntityRecord {
+                collection: "data".into(),
+                record: vec![1, 2, 3],
+            },
+        ),
+        (
+            StoreWalAction::DeleteEntityRecord {
+                collection: "data".into(),
+                entity_id: u64::MAX,
+            },
+            StoreWalActionFrame::DeleteEntityRecord {
+                collection: "data".into(),
+                entity_id: u64::MAX,
+            },
+        ),
+        (
+            StoreWalAction::BulkUpsertEntityRecords {
+                collection: "data".into(),
+                records: vec![vec![], vec![4]],
+            },
+            StoreWalActionFrame::BulkUpsertEntityRecords {
+                collection: "data".into(),
+                records: vec![vec![], vec![4]],
+            },
+        ),
+        (
+            StoreWalAction::RefreshCollection {
+                collection: "data".into(),
+                records: vec![vec![5], vec![6]],
+            },
+            StoreWalActionFrame::RefreshCollection {
+                collection: "data".into(),
+                records: vec![vec![5], vec![6]],
+            },
+        ),
+        (
+            StoreWalAction::SetAuxMetadata {
+                bytes: vec![0, 1, 255],
+            },
+            StoreWalActionFrame::SetAuxMetadata {
+                bytes: vec![0, 1, 255],
+            },
+        ),
+        (
+            StoreWalAction::BulkStampXmax {
+                collection: "data".into(),
+                stamp: 42,
+                branch_epoch: Some(3),
+                entity_ids: vec![1, 2],
+            },
+            StoreWalActionFrame::BulkStampXmax {
+                collection: "data".into(),
+                stamp: 42,
+                branch_epoch: Some(3),
+                entity_ids: vec![1, 2],
+            },
+        ),
+        (
+            StoreWalAction::BulkDeleteEntityRecords {
+                collection: "data".into(),
+                entity_ids: vec![7, 8],
+            },
+            StoreWalActionFrame::BulkDeleteEntityRecords {
+                collection: "data".into(),
+                entity_ids: vec![7, 8],
+            },
+        ),
     ]
 }
 
 fn canonical_action_frames() {
-    let expected = [
-        StoreWalActionFrame::CreateCollection {
-            name: "ação".into(),
-        },
-        StoreWalActionFrame::DropCollection { name: "old".into() },
-        StoreWalActionFrame::UpsertEntityRecord {
-            collection: "data".into(),
-            record: vec![1, 2, 3],
-        },
-        StoreWalActionFrame::DeleteEntityRecord {
-            collection: "data".into(),
-            entity_id: u64::MAX,
-        },
-        StoreWalActionFrame::BulkUpsertEntityRecords {
-            collection: "data".into(),
-            records: vec![vec![], vec![4]],
-        },
-        StoreWalActionFrame::RefreshCollection {
-            collection: "data".into(),
-            records: vec![vec![5], vec![6]],
-        },
-        StoreWalActionFrame::SetAuxMetadata {
-            bytes: vec![0, 1, 255],
-        },
-        StoreWalActionFrame::BulkStampXmax {
-            collection: "data".into(),
-            stamp: 42,
-            branch_epoch: Some(3),
-            entity_ids: vec![1, 2],
-        },
-        StoreWalActionFrame::BulkDeleteEntityRecords {
-            collection: "data".into(),
-            entity_ids: vec![7, 8],
-        },
-    ];
-    for (action, expected) in actions().into_iter().zip(expected) {
+    for (action, expected) in action_frame_pairs() {
         let bytes = action.encode();
         assert_eq!(
             decode_store_wal_action_frame(&bytes).expect("canonical frame"),
@@ -168,7 +184,7 @@ fn canonical_action_frames() {
 }
 
 fn impossible_counts_and_truncation() {
-    for action in actions() {
+    for (action, _) in action_frame_pairs() {
         let bytes = action.encode();
         for end in 0..bytes.len() {
             assert!(
@@ -232,51 +248,38 @@ fn entity_record_replay() {
     }
     for entity in &entities {
         let collection = format!("record_{}", entity.id.raw());
+        for _ in 0..2 {
+            replay(
+                &store,
+                StoreWalAction::DeleteEntityRecord {
+                    collection: collection.clone(),
+                    entity_id: entity.id.raw(),
+                },
+            );
+            assert!(
+                store.get_any(entity.id).is_none(),
+                "replay invalidates the entity cache"
+            );
+        }
+    }
+    assert!(store.query_all(|_| true).is_empty());
+    for _ in 0..2 {
         replay(
             &store,
-            StoreWalAction::DeleteEntityRecord {
-                collection: collection.clone(),
-                entity_id: entity.id.raw(),
-            },
-        );
-        assert!(
-            store.get_any(entity.id).is_none(),
-            "replay invalidates the entity cache"
-        );
-        replay(
-            &store,
-            StoreWalAction::DeleteEntityRecord {
-                collection,
-                entity_id: entity.id.raw(),
+            StoreWalAction::CreateCollection {
+                name: "empty".into(),
             },
         );
     }
-    assert!(store.query_all(|_| true).is_empty());
-    replay(
-        &store,
-        StoreWalAction::CreateCollection {
-            name: "empty".into(),
-        },
-    );
-    replay(
-        &store,
-        StoreWalAction::CreateCollection {
-            name: "empty".into(),
-        },
-    );
     assert!(store.get_collection("empty").is_some());
-    replay(
-        &store,
-        StoreWalAction::DropCollection {
-            name: "empty".into(),
-        },
-    );
-    replay(
-        &store,
-        StoreWalAction::DropCollection {
-            name: "empty".into(),
-        },
-    );
+    for _ in 0..2 {
+        replay(
+            &store,
+            StoreWalAction::DropCollection {
+                name: "empty".into(),
+            },
+        );
+    }
     assert!(store.get_collection("empty").is_none());
 }
 
@@ -344,17 +347,20 @@ fn host_index_boundaries() {
 
 fn atomic_resident_refresh() {
     let store = ResidentStore::new();
-    let row = |id| {
-        UnifiedEntity::table_row(
-            EntityId::new(id),
-            "view",
-            id,
-            vec![Value::Integer(id as i64)],
-        )
-    };
-    let records = |ids: &[u64]| {
+    let records = |ids: &[u64]| -> Vec<Vec<u8>> {
         ids.iter()
-            .map(|id| serialize_entity_record(&row(*id), None, 12))
+            .map(|&id| {
+                serialize_entity_record(
+                    &UnifiedEntity::table_row(
+                        EntityId::new(id),
+                        "view",
+                        id,
+                        vec![Value::Integer(id as i64)],
+                    ),
+                    None,
+                    12,
+                )
+            })
             .collect()
     };
     replay(

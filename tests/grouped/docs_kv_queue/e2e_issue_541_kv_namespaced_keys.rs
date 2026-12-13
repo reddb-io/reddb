@@ -1,3 +1,4 @@
+use crate::support::{exec, in_memory_runtime as runtime, only_record, text};
 // Regression coverage for issue #541 — KV namespaced keys (`:`).
 //
 // The implementation behind every acceptance bullet shipped under #456
@@ -5,44 +6,14 @@
 // dedicated regression suite traceable to #541 so future breakage is
 // localised. One test per acceptance bullet in the AGENT-BRIEF.
 
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::server::RedDBServer;
-use reddb::storage::query::UnifiedRecord;
-use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn text(row: &UnifiedRecord, column: &str) -> String {
-    match row.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
-    }
-}
 
 // Acceptance: "Quoted namespaced key works through SQL GET/SET KV".
 #[test]

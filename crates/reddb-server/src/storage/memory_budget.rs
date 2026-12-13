@@ -106,24 +106,15 @@ pub struct MemoryBudget {
 
 /// A configured budget that is not a positive byte count. Never silently
 /// replaced by a default — boot fails so the operator sees their typo.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "invalid memory budget `{raw}`: expected a positive byte count with an optional \
+             unit suffix (`536870912`, `512MiB`, `2GiB`, `2GB`); RedDB has no unlimited \
+             mode — omit the setting to use the detected default"
+)]
 pub struct InvalidMemoryBudget {
     pub raw: String,
 }
-
-impl std::fmt::Display for InvalidMemoryBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "invalid memory budget `{}`: expected a positive byte count with an optional \
-             unit suffix (`536870912`, `512MiB`, `2GiB`, `2GB`); RedDB has no unlimited \
-             mode — omit the setting to use the detected default",
-            self.raw
-        )
-    }
-}
-
-impl std::error::Error for InvalidMemoryBudget {}
 
 /// Everything the resolver reads, captured as plain data so the cgroup and
 /// physical-RAM probes are injectable from tests.

@@ -1,13 +1,16 @@
 use reddb_file::OperationalManifest;
 
+fn manifest_dir() -> (tempfile::TempDir, std::path::PathBuf, OperationalManifest) {
+    let dir = tempfile::tempdir().expect("temp directory");
+    let path = dir.path().join("data.rdb");
+    let manifest = OperationalManifest::for_db_path(&path);
+    (dir, path, manifest)
+}
+
 #[test]
 fn journal_appends_deltas_and_cold_boot_never_rewrites_metadata() {
-    let directory = tempfile::tempdir().expect("temp directory");
-    let path = directory.path().join("data.rdb");
-    let manifest = OperationalManifest::for_db_path(&path);
-    let names = (0..2_000)
-        .map(|id| format!("collection-{id:06}"))
-        .collect::<Vec<_>>();
+    let (_dir, path, manifest) = manifest_dir();
+    let names: Vec<_> = (0..2_000).map(|id| format!("collection-{id:06}")).collect();
     manifest.recover_or_bootstrap(&names).expect("bootstrap");
     let head_path = manifest.current_manifest_path_for_test();
     let journal_path = head_path.with_file_name("manifest.records");
@@ -15,13 +18,12 @@ fn journal_appends_deltas_and_cold_boot_never_rewrites_metadata() {
     assert!(before.len() > 128 * 1024);
     assert!(std::fs::metadata(&head_path).expect("head").len() < 512);
 
-    // A distinct writer updates the same path. The warm reader must replay only
-    // that committed suffix, not the previous 2,000 collection records.
-    let writer = OperationalManifest::for_db_path(&path);
-    writer.create_collection("new").expect("append collection");
+    // Distinct writer updates the same path; warm reader replays only the committed suffix.
+    OperationalManifest::for_db_path(&path)
+        .create_collection("new")
+        .expect("append collection");
     let after = std::fs::read(&journal_path).expect("updated journal");
-    assert!(after.starts_with(&before));
-    assert!(after.len() - before.len() < 512);
+    assert!(after.starts_with(&before) && after.len() - before.len() < 512);
     let mut reader = manifest
         .begin_incremental_read()
         .expect("open")
@@ -51,9 +53,7 @@ fn journal_appends_deltas_and_cold_boot_never_rewrites_metadata() {
 #[test]
 fn journal_ignores_unpublished_tail_but_rejects_committed_corruption() {
     use std::io::Write;
-    let directory = tempfile::tempdir().expect("temp directory");
-    let path = directory.path().join("data.rdb");
-    let manifest = OperationalManifest::for_db_path(&path);
+    let (_dir, path, manifest) = manifest_dir();
     manifest.create_collection("live").expect("create");
     let journal_path = manifest
         .current_manifest_path_for_test()
@@ -72,10 +72,8 @@ fn journal_ignores_unpublished_tail_but_rejects_committed_corruption() {
     reopened
         .create_collection("second")
         .expect("overwrite tail");
-    assert!(std::fs::read(&journal_path)
-        .expect("journal")
-        .starts_with(&committed));
     let valid = std::fs::read(&journal_path).expect("valid journal");
+    assert!(valid.starts_with(&committed));
     for truncated in [true, false] {
         let mut broken = valid.clone();
         if truncated {
@@ -86,8 +84,10 @@ fn journal_ignores_unpublished_tail_but_rejects_committed_corruption() {
         std::fs::write(&journal_path, broken).expect("inject damage");
         let cold = OperationalManifest::for_db_path(&path);
         assert!(cold.recover_or_bootstrap(&[]).is_err());
-        assert!(cold.collection_path_for_test("live").exists());
-        assert!(cold.collection_path_for_test("second").exists());
+        assert!(
+            cold.collection_path_for_test("live").exists()
+                && cold.collection_path_for_test("second").exists()
+        );
     }
     std::fs::write(&journal_path, valid).expect("restore fixture");
     OperationalManifest::for_db_path(&path)
@@ -97,9 +97,7 @@ fn journal_ignores_unpublished_tail_but_rejects_committed_corruption() {
 
 #[test]
 fn legacy_manifest_migrates_once_and_preserves_renamed_files() {
-    let directory = tempfile::tempdir().expect("temp directory");
-    let path = directory.path().join("data.rdb");
-    let manifest = OperationalManifest::for_db_path(&path);
+    let (_dir, path, manifest) = manifest_dir();
     manifest.create_collection("red_config").expect("create");
     let legacy = manifest
         .legacy_manifest_bytes_for_test()
@@ -130,9 +128,7 @@ fn legacy_manifest_migrates_once_and_preserves_renamed_files() {
 #[test]
 fn retention_proof_does_not_rewrite_large_segment_metadata() {
     use reddb_file::{encode_append_only_segment, AppendOnlySegmentCodec, AppendOnlySegmentRow};
-    let directory = tempfile::tempdir().expect("temp directory");
-    let path = directory.path().join("data.rdb");
-    let manifest = OperationalManifest::for_db_path(&path);
+    let (_dir, path, manifest) = manifest_dir();
     let bytes = encode_append_only_segment(
         AppendOnlySegmentCodec::None,
         &[AppendOnlySegmentRow {
@@ -154,7 +150,8 @@ fn retention_proof_does_not_rewrite_large_segment_metadata() {
     let head_path = manifest.current_manifest_path_for_test();
     std::fs::write(&head_path, serde_json::to_vec(&legacy).expect("legacy")).expect("fixture");
     manifest.create_collection("other").expect("migrate");
-    let before = std::fs::read(head_path.with_file_name("manifest.records")).expect("journal");
+    let journal_path = head_path.with_file_name("manifest.records");
+    let before = std::fs::read(&journal_path).expect("journal");
     assert!(before.len() > 1024 * 1024);
     let expected = manifest.append_only_segments().expect("segments").remove(0);
     let mut snapshot = manifest
@@ -165,9 +162,8 @@ fn retention_proof_does_not_rewrite_large_segment_metadata() {
     assert!(snapshot
         .publish_revalidated_append_only_bounds(&expected, "ts", (1, 1))
         .expect("proof"));
-    let after = std::fs::read(head_path.with_file_name("manifest.records")).expect("journal");
-    assert!(after.starts_with(&before));
-    assert!(after.len() - before.len() < 512);
+    let after = std::fs::read(&journal_path).expect("journal");
+    assert!(after.starts_with(&before) && after.len() - before.len() < 512);
     let cold = OperationalManifest::for_db_path(&path);
     cold.recover_or_bootstrap(&[]).expect("recovery");
     let entries = cold.append_only_segments().expect("segments");

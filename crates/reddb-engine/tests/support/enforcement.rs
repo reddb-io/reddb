@@ -1,5 +1,9 @@
 //! Native write-admission rules, executed identically in browser WASM.
-use reddb_engine::catalog::{codec::collection_contract_from_persisted, enforcement::*, *};
+use reddb_engine::catalog::{
+    codec::{collection_contract_from_persisted, declared_column_contract_from_persisted},
+    enforcement::*,
+    *,
+};
 use reddb_engine::storage::{entity::EntityId, metadata::MetadataValue};
 use reddb_file::PhysicalDeclaredColumnContract;
 use reddb_types::{ColumnDef, DataType, TableDef, Value};
@@ -63,15 +67,14 @@ fn typed_contract(data_type: DataType) -> CollectionContract {
 
 fn defaults_and_schema_modes() {
     let mut contract = contract();
-    let normalized = CollectionContractEnforcer::new(&contract)
-        .normalize_insert_at(vec![], 100)
-        .expect("defaults then generated fields");
     assert_eq!(
-        normalized,
+        CollectionContractEnforcer::new(&contract)
+            .normalize_insert_at(vec![], 100)
+            .expect("defaults then generated fields"),
         fields(&[
             ("quantity", Value::Integer(1)),
             ("total", Value::Integer(5)),
-            ("final_total", Value::Integer(6)),
+            ("final_total", Value::Integer(6))
         ])
     );
     for mode in [
@@ -83,8 +86,7 @@ fn defaults_and_schema_modes() {
         let result = CollectionContractEnforcer::new(&contract)
             .normalize_insert_at(fields(&[("extra", Value::Boolean(true))]), 100);
         if mode == SchemaMode::Strict {
-            assert_eq!(result.expect_err("strict rejection").to_string(),
-                "query error: collection 'orders' is strict and does not allow undeclared fields: extra");
+            assert_eq!(result.expect_err("strict rejection").to_string(), "query error: collection 'orders' is strict and does not allow undeclared fields: extra");
         } else {
             assert!(result
                 .expect("dynamic field")
@@ -263,31 +265,22 @@ fn update_plan_and_timestamps() {
 fn unique_keys_and_targets() {
     let mut contract = contract();
     contract.declared_columns = vec![
-        reddb_engine::catalog::codec::declared_column_contract_from_persisted(
-            PhysicalDeclaredColumnContract {
-                name: "id".into(),
-                description: None,
-                description_generated: false,
-                data_type: "integer".into(),
-                not_null: true,
-                primary_key: true,
-                ..Default::default()
-            },
-        )
+        declared_column_contract_from_persisted(PhysicalDeclaredColumnContract {
+            name: "id".into(),
+            data_type: "integer".into(),
+            not_null: true,
+            primary_key: true,
+            ..Default::default()
+        })
         .expect("primary key"),
+        declared_column_contract_from_persisted(PhysicalDeclaredColumnContract {
+            name: "email".into(),
+            data_type: "text".into(),
+            unique: true,
+            ..Default::default()
+        })
+        .expect("unique email"),
     ];
-    let email = PhysicalDeclaredColumnContract {
-        name: "email".into(),
-        description: None,
-        description_generated: false,
-        data_type: "text".into(),
-        unique: true,
-        ..Default::default()
-    };
-    contract.declared_columns.push(
-        reddb_engine::catalog::codec::declared_column_contract_from_persisted(email)
-            .expect("unique email"),
-    );
     let enforcer = CollectionContractEnforcer::new(&contract);
     let candidate = fields(&[
         ("id", Value::Integer(1)),

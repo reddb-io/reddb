@@ -2,9 +2,7 @@
 //! These tests spawn the real `red` binary so help text, flag parsing,
 //! exit status, and JSON envelopes stay wired through main().
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::net::TcpListener;
 use std::path::PathBuf;

@@ -133,32 +133,13 @@ pub const REDWIRE_WS_SUBPROTOCOL: &str = "reddb.redwire.v1";
 /// reach the RedWire-over-WebSocket edge (ADR 0036).
 pub const REDWIRE_WS_PATH: &str = "/redwire";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StartupError {
+    #[error("redwire: client did not present magic byte (got 0x{got:02x})")]
     BadMagic { got: u8 },
+    #[error("redwire: unsupported minor version {got}; max supported is {max}")]
     UnsupportedMinor { got: u8, max: u8 },
 }
-
-impl std::fmt::Display for StartupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BadMagic { got } => {
-                write!(
-                    f,
-                    "redwire: client did not present magic byte (got 0x{got:02x})"
-                )
-            }
-            Self::UnsupportedMinor { got, max } => {
-                write!(
-                    f,
-                    "redwire: unsupported minor version {got}; max supported is {max}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for StartupError {}
 
 pub fn client_preface(minor: u8) -> [u8; 2] {
     [REDWIRE_MAGIC, minor]

@@ -1,3 +1,4 @@
+use crate::support::{exec, only_record, text as text_field};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -7,33 +8,11 @@ fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "{:?}",
-        result.result.records
-    );
-    &result.result.records[0]
-}
-
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 should fit i64"),
         other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
-    }
-}
-
-fn text_field(record: &UnifiedRecord, field: &str) -> String {
-    match record.get(field) {
-        Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
     }
 }
 

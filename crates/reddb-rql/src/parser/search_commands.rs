@@ -4,9 +4,24 @@ use super::error::ParseError;
 use super::Parser;
 use crate::ast::{QueryExpr, SearchCommand};
 use crate::lexer::Token;
-use reddb_types::types::Value;
 
 impl<'a> Parser<'a> {
+    fn parse_search_limit(&mut self, default: usize) -> Result<(usize, Option<usize>), ParseError> {
+        if self.consume(&Token::Limit)? {
+            self.parse_search_limit_value()
+        } else {
+            Ok((default, None))
+        }
+    }
+
+    fn parse_search_limit_value(&mut self) -> Result<(usize, Option<usize>), ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            Ok((0, Some(self.parse_param_slot("LIMIT")?)))
+        } else {
+            Ok((self.parse_integer()? as usize, None))
+        }
+    }
+
     /// Parse: SEARCH subcommand ...
     pub fn parse_search_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Search)?;
@@ -24,19 +39,15 @@ impl<'a> Parser<'a> {
             Token::Ident(name) if name.eq_ignore_ascii_case("SPATIAL") => {
                 self.parse_search_spatial()
             }
-            _ => Err(ParseError::expected(
-                vec![
-                    "SIMILAR",
-                    "TEXT",
-                    "HYBRID",
-                    "MULTIMODAL",
-                    "INDEX",
-                    "CONTEXT",
-                    "SPATIAL",
-                ],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec![
+                "SIMILAR",
+                "TEXT",
+                "HYBRID",
+                "MULTIMODAL",
+                "INDEX",
+                "CONTEXT",
+                "SPATIAL",
+            ])),
         }
     }
 
@@ -70,17 +81,7 @@ impl<'a> Parser<'a> {
         let collection = self.parse_collection_name()?;
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            10
-        };
+        let (limit, limit_param) = self.parse_search_limit(10)?;
 
         // Optional MIN_SCORE — accepts a float literal or `$N` placeholder (#361).
         let mut min_score_param: Option<usize> = None;
@@ -136,17 +137,7 @@ impl<'a> Parser<'a> {
         };
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            10
-        };
+        let (limit, limit_param) = self.parse_search_limit(10)?;
 
         // Optional FUZZY
         let fuzzy = self.consume(&Token::Fuzzy)?;
@@ -179,10 +170,7 @@ impl<'a> Parser<'a> {
 
         // Require at least one of vector or text
         if vector.is_none() && query.is_none() {
-            return Err(ParseError::new(
-                "SEARCH HYBRID requires at least SIMILAR or TEXT".to_string(),
-                self.position(),
-            ));
+            return Err(self.syntax_error("SEARCH HYBRID requires at least SIMILAR or TEXT"));
         }
 
         // Parse COLLECTION/IN — tolerate collection names that collide
@@ -190,26 +178,16 @@ impl<'a> Parser<'a> {
         // falling back to `expect_ident_or_keyword` and lowercasing the
         // keyword form so the stored name matches the source casing.
         if !(self.consume(&Token::Collection)? || self.consume(&Token::In)?) {
-            return Err(ParseError::expected(
-                vec!["COLLECTION", "IN"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec!["COLLECTION", "IN"]));
         }
         let collection = self.expect_collection_name()?;
 
         // Optional LIMIT / K — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
-            let _ = self.consume(&Token::Eq)?;
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
+        let (limit, limit_param) = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
+            self.consume(&Token::Eq)?;
+            self.parse_search_limit_value()?
         } else {
-            10
+            (10, None)
         };
 
         Ok(QueryExpr::SearchCommand(SearchCommand::Hybrid {
@@ -234,17 +212,7 @@ impl<'a> Parser<'a> {
         };
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            25
-        };
+        let (limit, limit_param) = self.parse_search_limit(25)?;
 
         Ok(QueryExpr::SearchCommand(SearchCommand::Multimodal {
             query,
@@ -269,17 +237,7 @@ impl<'a> Parser<'a> {
         };
 
         // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
-        let mut limit_param: Option<usize> = None;
-        let limit = if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                limit_param = Some(self.parse_param_slot("LIMIT")?);
-                0
-            } else {
-                self.parse_integer()? as usize
-            }
-        } else {
-            25
-        };
+        let (limit, limit_param) = self.parse_search_limit(25)?;
 
         let fuzzy = self.consume(&Token::Fuzzy)? || self.consume_search_ident("FUZZY")?;
         if !fuzzy {
@@ -310,11 +268,7 @@ impl<'a> Parser<'a> {
         if self.consume_search_ident(expected)? {
             Ok(())
         } else {
-            Err(ParseError::expected(
-                vec![expected],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec![expected]))
         }
     }
 
@@ -420,17 +374,7 @@ impl<'a> Parser<'a> {
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
 
-                let mut limit_param: Option<usize> = None;
-                let limit = if self.consume(&Token::Limit)? {
-                    if matches!(self.peek(), Token::Dollar | Token::Question) {
-                        limit_param = Some(self.parse_param_slot("LIMIT")?);
-                        0
-                    } else {
-                        self.parse_integer()? as usize
-                    }
-                } else {
-                    100
-                };
+                let (limit, limit_param) = self.parse_search_limit(100)?;
 
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialRadius {
                     center_lat,
@@ -487,17 +431,7 @@ impl<'a> Parser<'a> {
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
 
-                let mut limit_param: Option<usize> = None;
-                let limit = if self.consume(&Token::Limit)? {
-                    if matches!(self.peek(), Token::Dollar | Token::Question) {
-                        limit_param = Some(self.parse_param_slot("LIMIT")?);
-                        0
-                    } else {
-                        self.parse_integer()? as usize
-                    }
-                } else {
-                    100
-                };
+                let (limit, limit_param) = self.parse_search_limit(100)?;
 
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialBbox {
                     min_lat,
@@ -522,17 +456,7 @@ impl<'a> Parser<'a> {
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
 
-                let mut limit_param: Option<usize> = None;
-                let limit = if self.consume(&Token::Limit)? {
-                    if matches!(self.peek(), Token::Dollar | Token::Question) {
-                        limit_param = Some(self.parse_param_slot("LIMIT")?);
-                        0
-                    } else {
-                        self.parse_integer()? as usize
-                    }
-                } else {
-                    100
-                };
+                let (limit, limit_param) = self.parse_search_limit(100)?;
 
                 Ok(QueryExpr::SearchCommand(
                     SearchCommand::SpatialWithinPolygon {
@@ -590,11 +514,7 @@ impl<'a> Parser<'a> {
                     k_param,
                 }))
             }
-            _ => Err(ParseError::expected(
-                vec!["RADIUS", "BBOX", "WITHIN", "NEAREST"],
-                self.peek(),
-                self.position(),
-            )),
+            _ => Err(self.expected(vec!["RADIUS", "BBOX", "WITHIN", "NEAREST"])),
         }
     }
 
@@ -651,10 +571,10 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(name);
         }
-        Err(ParseError::new(
-            format!("expected column name, found {}", self.current.token),
-            self.position(),
-        ))
+        Err(self.syntax_error(format!(
+            "expected column name, found {}",
+            self.current.token
+        )))
     }
 
     /// Parse a vector literal: [0.1, 0.2, 0.3]

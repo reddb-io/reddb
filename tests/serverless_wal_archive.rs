@@ -1450,8 +1450,7 @@ fn median(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// The bucket only ever holds objects under the database's serverless root
-/// and the lease prefix; nothing provider-specific is written.
+/// The authenticated node also owns one shared credential record outside the archive.
 #[test]
 fn archive_objects_stay_under_the_database_root() {
     let cluster = Cluster::new(30);
@@ -1461,9 +1460,15 @@ fn archive_objects_stay_under_the_database_root() {
     std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(2));
     let keys = cluster.s3.keys("");
     let root = format!("{DATABASE_KEY}.serverless/");
+    let owner = reddb::utils::to_hex(&reddb::crypto::sha256(br#"[null,"admin"]"#));
+    let credential = format!("{DATABASE_KEY}.credentials.v1/{owner}");
+    assert!(
+        keys.contains(&credential),
+        "missing admin credential record"
+    );
     let unexpected: BTreeSet<&String> = keys
         .iter()
-        .filter(|key| !key.starts_with(&root) && !key.starts_with("leases/"))
+        .filter(|key| !key.starts_with(&root) && !key.starts_with("leases/") && *key != &credential)
         .collect();
     assert!(unexpected.is_empty(), "{unexpected:?}");
     let head = cluster.head();

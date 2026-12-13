@@ -61,9 +61,9 @@ impl AuthorizedSearch {
                 collection = collection,
                 "denied: collection outside visible scope"
             );
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "permission denied: collection `{collection}` is not in the caller's visible scope"
-            )));
+            ));
         }
         debug!(target: "authorized_search", "scope-checked, dispatching");
         with_read_frame(runtime, scope, || {
@@ -101,9 +101,8 @@ impl AuthorizedSearch {
                 // refuse loudly rather than fall through to the global
                 // path (which would scan every collection ignoring the
                 // intent).
-                return Err(RedDBError::Query(
+                return Err(query_error!(
                     "permission denied: no requested collection is in the caller's visible scope"
-                        .to_string(),
                 ));
             }
         }
@@ -144,12 +143,10 @@ impl AuthorizedSearch {
         // intersection through.
         input.collections = constrain_collections(input.collections, visible);
         if let Some(ref c) = input.collections {
-            if c.is_empty() {
-                return Err(RedDBError::Query(
-                    "permission denied: no requested collection is in the caller's visible scope"
-                        .to_string(),
-                ));
-            }
+            reject_query_if!(
+                c.is_empty(),
+                "permission denied: no requested collection is in the caller's visible scope"
+            );
         } else {
             // No caller list — substitute the visible set so the
             // global-scan tier stays bounded by it.
@@ -241,10 +238,10 @@ fn require_visible<'a>(
                 op = op,
                 "refused: no visible-collections scope on frame"
             );
-            Err(RedDBError::Query(format!(
+            Err(query_error!(
                 "{op} requires an authenticated scope with visible_collections; \
                  none was attached to the runtime frame"
-            )))
+            ))
         }
     }
 }

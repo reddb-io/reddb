@@ -37,6 +37,7 @@ impl ValueFunctionHost for Host {
         Some(Value::text("host fallback"))
     }
 }
+
 fn call(host: &Host, name: &str, args: &[Value]) -> Option<Value> {
     evaluate_value_function_with_host(host, name, args)
 }
@@ -52,73 +53,33 @@ fn json_output(value: Option<Value>) -> reddb_engine::json::Value {
 
 fn text_and_missing() {
     let host = Host::default();
+    let (t, iv) = (Value::text, Value::Integer);
     for (name, args, expected) in [
-        (
-            "LENGTH",
-            vec![Value::text("aé🦀z")],
-            Some(Value::Integer(4)),
-        ),
-        (
-            "OCTET_LENGTH",
-            vec![Value::text("aé🦀z")],
-            Some(Value::Integer(8)),
-        ),
-        (
-            "BIT_LENGTH",
-            vec![Value::text("aé🦀z")],
-            Some(Value::Integer(64)),
-        ),
-        ("LOWER", vec![Value::text("AbC")], Some(Value::text("abc"))),
-        ("UPPER", vec![Value::Integer(3)], Some(Value::Integer(3))),
+        ("LENGTH", vec![t("aé🦀z")], Some(iv(4))),
+        ("OCTET_LENGTH", vec![t("aé🦀z")], Some(iv(8))),
+        ("BIT_LENGTH", vec![t("aé🦀z")], Some(iv(64))),
+        ("LOWER", vec![t("AbC")], Some(t("abc"))),
+        ("UPPER", vec![iv(3)], Some(iv(3))),
         (
             "SUBSTRING",
-            vec![
-                Value::text("aé🦀z"),
-                Value::Integer(2),
-                Value::Integer(4_294_967_296),
-            ],
-            Some(Value::text("é🦀z")),
+            vec![t("aé🦀z"), iv(2), iv(4_294_967_296)],
+            Some(t("é🦀z")),
         ),
-        (
-            "SUBSTRING",
-            vec![Value::text("é42z"), Value::text("é([0-9]+)z")],
-            Some(Value::text("42")),
-        ),
-        (
-            "RIGHT",
-            vec![Value::text("aé🦀z"), Value::Integer(i64::MIN)],
-            Some(Value::text("")),
-        ),
-        (
-            "TRIM",
-            vec![Value::text("xxabcxx"), Value::text("x")],
-            Some(Value::text("abc")),
-        ),
-        (
-            "CONCAT",
-            vec![Value::Null, Value::text("a"), Value::text("b")],
-            Some(Value::text("ab")),
-        ),
+        ("SUBSTRING", vec![t("é42z"), t("é([0-9]+)z")], Some(t("42"))),
+        ("RIGHT", vec![t("aé🦀z"), iv(i64::MIN)], Some(t(""))),
+        ("TRIM", vec![t("xxabcxx"), t("x")], Some(t("abc"))),
+        ("CONCAT", vec![Value::Null, t("a"), t("b")], Some(t("ab"))),
         (
             "CONCAT_WS",
-            vec![
-                Value::text(":"),
-                Value::Null,
-                Value::text("a"),
-                Value::text("b"),
-            ],
-            Some(Value::text("a:b")),
+            vec![t(":"), Value::Null, t("a"), t("b")],
+            Some(t("a:b")),
         ),
-        (
-            "COALESCE",
-            vec![Value::Null, Value::Integer(3)],
-            Some(Value::Integer(3)),
-        ),
+        ("COALESCE", vec![Value::Null, iv(3)], Some(iv(3))),
         ("COALESCE", vec![], Some(Value::Null)),
         ("LENGTH", vec![Value::Null], Some(Value::Null)),
         ("LENGTH", vec![], None),
-        ("ABS", vec![Value::Integer(i64::MIN)], None),
-        ("ABS", vec![Value::Integer(-3)], Some(Value::Integer(3))),
+        ("ABS", vec![iv(i64::MIN)], None),
+        ("ABS", vec![iv(-3)], Some(iv(3))),
         ("ROUND", vec![Value::Float(1.6)], Some(Value::Float(2.0))),
     ] {
         assert_eq!(call(&host, name, &args), expected, "{name}");
@@ -174,19 +135,7 @@ fn clock_money_and_geo() {
             Some(Value::Float(0.0))
         );
     }
-    let polygon = call(
-        &host,
-        "POLYGON",
-        &[
-            Value::Integer(0),
-            Value::Integer(0),
-            Value::Integer(0),
-            Value::Integer(2),
-            Value::Integer(2),
-            Value::Integer(0),
-        ],
-    )
-    .expect("polygon");
+    let polygon = call(&host, "POLYGON", &[0, 0, 0, 2, 2, 0].map(Value::Integer)).expect("polygon");
     assert_eq!(
         call(
             &host,
@@ -207,43 +156,42 @@ fn json_and_binary_documents() {
         &mut bytes,
     )
     .expect("canonical binary document");
-    let document = Value::Json(bytes);
-    assert_eq!(
-        call(
-            &host,
+    let doc = Value::Json(bytes);
+    for (name, args, expected) in [
+        (
             "JSON_EXTRACT_TEXT",
-            &[document.clone(), Value::text("$.score")]
+            vec![doc.clone(), Value::text("$.score")],
+            Value::text("9007199254740993"),
         ),
-        Some(Value::text("9007199254740993"))
-    );
-    assert_eq!(
-        call(
-            &host,
+        (
             "JSON_EXTRACT",
-            &[document.clone(), Value::text("$.name")]
+            vec![doc.clone(), Value::text("$.name")],
+            Value::text("\"red\""),
         ),
-        Some(Value::text("\"red\""))
-    );
-    assert_eq!(
-        call(&host, "JSON_EXTRACT", &[document, Value::text("$.missing")]),
-        Some(Value::Null)
-    );
-    assert_eq!(
-        call(&host, "JSON_ARRAY_LENGTH", &[json("[1,2,3]")]),
-        Some(Value::Integer(3))
-    );
-    assert_eq!(
-        call(&host, "JSON_TYPEOF", &[json("{\"a\":1}")]),
-        Some(Value::text("object"))
-    );
-    assert_eq!(
-        call(&host, "JSON_PARSE", &[Value::text("bad")]),
-        Some(Value::Null)
-    );
-    assert_eq!(
-        call(&host, "JSON_VALID", &[Value::text("{\"a\":1}")]),
-        Some(Value::Boolean(true))
-    );
+        (
+            "JSON_EXTRACT",
+            vec![doc, Value::text("$.missing")],
+            Value::Null,
+        ),
+        (
+            "JSON_ARRAY_LENGTH",
+            vec![json("[1,2,3]")],
+            Value::Integer(3),
+        ),
+        (
+            "JSON_TYPEOF",
+            vec![json("{\"a\":1}")],
+            Value::text("object"),
+        ),
+        ("JSON_PARSE", vec![Value::text("bad")], Value::Null),
+        (
+            "JSON_VALID",
+            vec![Value::text("{\"a\":1}")],
+            Value::Boolean(true),
+        ),
+    ] {
+        assert_eq!(call(&host, name, &args), Some(expected), "{name}");
+    }
     for (input, needle, expected) in [
         (json(r#"{"items":[{"label":"person"}]}"#), "person", true),
         (json(r#"{"person":0}"#), "person", false),
@@ -270,8 +218,8 @@ fn json_mutation() {
             Value::text("red"),
         ],
     ));
-    assert_eq!(output["a"].as_array().expect("array").len(), 3);
     let slots = output["a"].as_array().expect("array slots");
+    assert_eq!(slots.len(), 3);
     assert!(matches!(slots[0], reddb_engine::json::Value::Null));
     assert_eq!(slots[2]["name"].as_str(), Some("red"));
     assert_eq!(input, json("{}"), "JSON_SET mutates only its owned result");

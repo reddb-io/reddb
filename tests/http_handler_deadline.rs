@@ -4,7 +4,6 @@
 //! `Connection: close`, release its limiter permit on thread exit,
 //! and let subsequent requests succeed.
 
-#[allow(dead_code)]
 mod support;
 
 use std::io::{Read, Write};

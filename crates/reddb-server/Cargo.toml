@@ -17,6 +17,7 @@ name = "reddb_server"
 path = "src/lib.rs"
 
 [dependencies]
+thiserror.workspace = true
 jiff = { version = "0.2.41", default-features = false, features = ["std"] }
 reddb-engine = { workspace = true }
 # Neutral keystone: the logical type vocabulary (Value/DataType/...) re-homed

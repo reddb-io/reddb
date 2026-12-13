@@ -42,11 +42,7 @@ impl AuthResult {
     /// Back-compat constructor for password auth — callers that predate
     /// the `AuthSource` field can keep passing `(user, role)`.
     pub fn password(username: impl Into<String>, role: Role) -> Self {
-        Self::Authenticated {
-            principal: UserId::platform(username),
-            role,
-            source: AuthSource::Password,
-        }
+        Self::password_principal(UserId::platform(username), role)
     }
 
     pub fn password_principal(principal: UserId, role: Role) -> Self {
@@ -146,24 +142,15 @@ mod tests {
 
     #[test]
     fn test_admin_can_do_everything() {
-        let auth = AuthResult::Authenticated {
-            principal: UserId::platform("root"),
-            role: Role::Admin,
-            source: AuthSource::Password,
-        };
-        assert!(check_permission(&auth, false, false).is_ok());
-        assert!(check_permission(&auth, true, false).is_ok());
-        assert!(check_permission(&auth, false, true).is_ok());
-        assert!(check_permission(&auth, true, true).is_ok());
+        let auth = AuthResult::password("root", Role::Admin);
+        for (w, a) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(check_permission(&auth, w, a).is_ok());
+        }
     }
 
     #[test]
     fn test_write_role_cannot_admin() {
-        let auth = AuthResult::Authenticated {
-            principal: UserId::platform("writer"),
-            role: Role::Write,
-            source: AuthSource::Password,
-        };
+        let auth = AuthResult::password("writer", Role::Write);
         assert!(check_permission(&auth, false, false).is_ok());
         assert!(check_permission(&auth, true, false).is_ok());
         assert!(check_permission(&auth, false, true).is_err());
@@ -171,11 +158,7 @@ mod tests {
 
     #[test]
     fn test_read_role_cannot_write() {
-        let auth = AuthResult::Authenticated {
-            principal: UserId::platform("reader"),
-            role: Role::Read,
-            source: AuthSource::Password,
-        };
+        let auth = AuthResult::password("reader", Role::Read);
         assert!(check_permission(&auth, false, false).is_ok());
         assert!(check_permission(&auth, true, false).is_err());
         assert!(check_permission(&auth, false, true).is_err());
@@ -184,7 +167,6 @@ mod tests {
     #[test]
     fn test_anonymous_access() {
         let auth = AuthResult::Anonymous;
-        // When auth disabled: anonymous can read and write, but not admin
         assert!(check_permission(&auth, false, false).is_ok());
         assert!(check_permission(&auth, true, false).is_ok());
         assert!(check_permission(&auth, false, true).is_err());
@@ -199,14 +181,8 @@ mod tests {
 
     #[test]
     fn test_auth_result_summary() {
-        let auth = AuthResult::Authenticated {
-            principal: UserId::platform("alice"),
-            role: Role::Admin,
-            source: AuthSource::Password,
-        };
-        assert!(auth.summary().contains("alice"));
-        assert!(auth.is_authenticated());
-
+        let auth = AuthResult::password("alice", Role::Admin);
+        assert!(auth.summary().contains("alice") && auth.is_authenticated());
         let anon = AuthResult::Anonymous;
         assert_eq!(anon.summary(), "anonymous");
         assert!(!anon.is_authenticated());
@@ -215,10 +191,10 @@ mod tests {
     #[test]
     fn oauth_result_preserves_tenant_principal() {
         let auth = AuthResult::from_oauth(OAuthIdentity {
-            username: "alice".to_string(),
-            tenant: Some("acme".to_string()),
+            username: "alice".into(),
+            tenant: Some("acme".into()),
             role: Role::Read,
-            issuer: "https://issuer.example".to_string(),
+            issuer: "https://issuer.example".into(),
             subject: None,
             expires_at_unix_secs: None,
         });

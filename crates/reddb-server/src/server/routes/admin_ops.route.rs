@@ -8,6 +8,12 @@ use crate::server::routes::common::{
 };
 use crate::server::*;
 
+const CLUSTER_TOPOLOGY_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/cluster/topology",
+    "canonical v1 cluster topology path",
+)];
+
 const ADMIN_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public, ListenerSurface::Admin];
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::CorsPreflight,
@@ -82,499 +88,131 @@ const OPS_EC_FIELD: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const ADMIN_STATUS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/admin/status",
-    "canonical v1 admin status path",
-)];
-const CLUSTER_STATUS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/ops/cluster/status",
-    "canonical v1 ops cluster path",
-)];
-const CAPABILITIES_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/capabilities",
-    "canonical v1 capabilities path",
-)];
-
-macro_rules! admin_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 admin path",
-        )]
-    };
-}
-
-macro_rules! ops_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 ops path",
-        )]
-    };
-}
-
-const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "admin.shutdown",
-        RouteMethod::Post,
-        "/admin/shutdown",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/shutdown"),
-        admin_shutdown,
-    ),
-    RouteEntry::with_aliases(
-        "admin.drain",
-        RouteMethod::Post,
-        "/admin/drain",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/drain"),
-        admin_drain,
-    ),
-    RouteEntry::with_aliases(
-        "admin.restore",
-        RouteMethod::Post,
-        "/admin/restore",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/restore"),
-        admin_restore,
-    ),
-    RouteEntry::with_aliases(
-        "admin.backup",
-        RouteMethod::Post,
-        "/admin/backup",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/backup"),
-        admin_backup,
-    ),
-    RouteEntry::with_aliases(
-        "admin.auth.login_guard",
-        RouteMethod::Get,
-        "/admin/auth/login-guard",
-        admin_aliases!(RouteMethod::Get, "/v1/admin/auth/login-guard"),
-        admin_login_guard,
-    ),
-    RouteEntry::with_aliases(
-        "admin.auth.login_guard.release",
-        RouteMethod::Post,
-        "/admin/auth/login-guard/release",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/auth/login-guard/release"),
-        admin_login_guard_release,
-    ),
-    RouteEntry::with_aliases(
-        "admin.readonly",
-        RouteMethod::Post,
-        "/admin/readonly",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/readonly"),
-        admin_readonly,
-    ),
-    RouteEntry::with_aliases(
-        "admin.blob_cache.sweep",
-        RouteMethod::Post,
-        "/admin/blob_cache/sweep",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/blob-cache/sweep"),
-        admin_blob_cache_sweep,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cluster.join",
-        RouteMethod::Post,
-        "/cluster/join",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/join"),
-        admin_cluster_join,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cluster.split",
-        RouteMethod::Post,
-        "/cluster/split",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/split"),
-        admin_cluster_split,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cluster.rebalance",
-        RouteMethod::Post,
-        "/cluster/rebalance",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/rebalance"),
-        admin_cluster_rebalance,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cluster.range.backup",
-        RouteMethod::Post,
-        "/cluster/range/backup",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/backup"),
-        admin_cluster_range_backup,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cluster.range.restore",
-        RouteMethod::Post,
-        "/cluster/range/restore",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/restore"),
-        admin_cluster_range_restore,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cluster.tiering.policy",
-        RouteMethod::Post,
-        "/cluster/tiering/policy",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/tiering/policy"),
-        admin_cluster_tiering_policy,
-    ),
-    RouteEntry::with_aliases(
-        "admin.blob_cache.flush_namespace",
-        RouteMethod::Post,
-        "/admin/blob_cache/flush_namespace",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/blob-cache/flush-namespace"),
-        admin_blob_cache_flush_namespace,
-    ),
-    RouteEntry::with_aliases(
-        "admin.cache.compare_and_set",
-        RouteMethod::Post,
-        "/admin/cache/compare-and-set",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/cache/compare-and-set"),
-        admin_cache_compare_and_set,
-    ),
-    RouteEntry::with_aliases(
-        "admin.failover.promote",
-        RouteMethod::Post,
-        "/admin/failover/promote",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/failover/promote"),
-        admin_failover_promote,
-    ),
-    RouteEntry::with_aliases(
-        "admin.replication.confirm_rewind",
-        RouteMethod::Post,
-        "/admin/replication/rejoin/confirm-rewind",
-        admin_aliases!(
-            RouteMethod::Post,
-            "/v1/admin/replication/rejoin/confirm-rewind"
-        ),
-        admin_replication_confirm_rewind,
-    ),
+const ADMIN_MUTATION_ROUTES: &[RouteEntry] = route_table! {
+    Post "/admin/shutdown" => admin_shutdown, "admin.shutdown", "admin";
+    Post "/admin/drain" => admin_drain, "admin.drain", "admin";
+    Post "/admin/restore" => admin_restore, "admin.restore", "admin";
+    Post "/admin/backup" => admin_backup, "admin.backup", "admin";
+    Get "/admin/auth/login-guard" => admin_login_guard, "admin.auth.login_guard", "admin";
+    Post "/admin/auth/login-guard/release"
+        => admin_login_guard_release, "admin.auth.login_guard.release", "admin";
+    Post "/admin/readonly" => admin_readonly, "admin.readonly", "admin";
+    Post "/admin/blob_cache/sweep"
+        => admin_blob_cache_sweep, "admin.blob_cache.sweep", "admin", "/v1/admin/blob-cache/sweep";
+    Post "/cluster/join"
+        => admin_cluster_join, "admin.cluster.join", "admin", "/v1/admin/cluster/join";
+    Post "/cluster/split"
+        => admin_cluster_split, "admin.cluster.split", "admin", "/v1/admin/cluster/split";
+    Post "/cluster/rebalance"
+        => admin_cluster_rebalance, "admin.cluster.rebalance", "admin",
+            "/v1/admin/cluster/rebalance";
+    Post "/cluster/range/backup"
+        => admin_cluster_range_backup, "admin.cluster.range.backup", "admin",
+            "/v1/admin/cluster/range/backup";
+    Post "/cluster/range/restore"
+        => admin_cluster_range_restore, "admin.cluster.range.restore", "admin",
+            "/v1/admin/cluster/range/restore";
+    Post "/cluster/tiering/policy"
+        => admin_cluster_tiering_policy, "admin.cluster.tiering.policy", "admin",
+            "/v1/admin/cluster/tiering/policy";
+    Post "/admin/blob_cache/flush_namespace"
+        => admin_blob_cache_flush_namespace, "admin.blob_cache.flush_namespace", "admin",
+            "/v1/admin/blob-cache/flush-namespace";
+    Post "/admin/cache/compare-and-set"
+        => admin_cache_compare_and_set, "admin.cache.compare_and_set", "admin";
+    Post "/admin/failover/promote" => admin_failover_promote, "admin.failover.promote", "admin";
+    Post "/admin/replication/rejoin/confirm-rewind"
+        => admin_replication_confirm_rewind, "admin.replication.confirm_rewind", "admin";
     // Taking a replication snapshot writes to the backend; it sat in the
     // read-capability group, so any read-role bearer could trigger one.
-    RouteEntry::with_aliases(
-        "ops.replication.snapshot",
-        RouteMethod::Post,
-        "/replication/snapshot",
-        ops_aliases!(RouteMethod::Post, "/v1/ops/replication/snapshot"),
-        ops_replication_snapshot,
-    ),
-];
+    Post "/replication/snapshot"
+        => ops_replication_snapshot, "ops.replication.snapshot", "ops",
+            "/v1/ops/replication/snapshot";
+};
 
-const ADMIN_POLICY_AUDIT_ROUTES: &[RouteEntry] = &[RouteEntry::with_aliases(
-    "admin.audit",
-    RouteMethod::Get,
-    "/admin/audit",
-    admin_aliases!(RouteMethod::Get, "/v1/admin/audit"),
-    admin_audit,
-)];
+const ADMIN_POLICY_AUDIT_ROUTES: &[RouteEntry] = route_table! {
+    Get "/admin/audit" => admin_audit, "admin.audit", "admin";
+};
 
-const ADMIN_POLICY_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "admin.policies.list",
-        RouteMethod::Get,
-        "/admin/policies",
-        admin_aliases!(RouteMethod::Get, "/v1/admin/policies"),
-        admin_policies_list,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.simulate",
-        RouteMethod::Post,
-        "/admin/policies/simulate",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/policies/simulate"),
-        admin_policies_simulate,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.lint",
-        RouteMethod::Post,
-        "/admin/policies/lint",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/policies/lint"),
-        admin_policies_lint,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.migrate_mode",
-        RouteMethod::Post,
-        "/admin/policies/migrate-mode",
-        admin_aliases!(RouteMethod::Post, "/v1/admin/policies/migrate-mode"),
-        admin_policies_migrate_mode,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.actions",
-        RouteMethod::Get,
-        "/admin/policies/actions",
-        admin_aliases!(RouteMethod::Get, "/v1/admin/policies/actions"),
-        admin_policies_actions,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.put",
-        RouteMethod::Put,
-        "/admin/policies/:id",
-        admin_aliases!(RouteMethod::Put, "/v1/admin/policies/:id"),
-        admin_policies_put,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.get",
-        RouteMethod::Get,
-        "/admin/policies/:id",
-        admin_aliases!(RouteMethod::Get, "/v1/admin/policies/:id"),
-        admin_policies_get,
-    ),
-    RouteEntry::with_aliases(
-        "admin.policies.delete",
-        RouteMethod::Delete,
-        "/admin/policies/:id",
-        admin_aliases!(RouteMethod::Delete, "/v1/admin/policies/:id"),
-        admin_policies_delete,
-    ),
-    RouteEntry::with_aliases(
-        "admin.users.effective_permissions",
-        RouteMethod::Get,
-        "/admin/users/:user/effective-permissions",
-        admin_aliases!(
-            RouteMethod::Get,
-            "/v1/admin/users/:user/effective-permissions"
-        ),
-        admin_users_effective_permissions,
-    ),
-    RouteEntry::with_aliases(
-        "admin.users.groups.add",
-        RouteMethod::Put,
-        "/admin/users/:user/groups/:group",
-        admin_aliases!(RouteMethod::Put, "/v1/admin/users/:user/groups/:group"),
-        admin_users_groups_add,
-    ),
-    RouteEntry::with_aliases(
-        "admin.users.groups.remove",
-        RouteMethod::Delete,
-        "/admin/users/:user/groups/:group",
-        admin_aliases!(RouteMethod::Delete, "/v1/admin/users/:user/groups/:group"),
-        admin_users_groups_remove,
-    ),
-    RouteEntry::with_aliases(
-        "admin.users.policies.attach",
-        RouteMethod::Put,
-        "/admin/users/:user/policies/:policy",
-        admin_aliases!(RouteMethod::Put, "/v1/admin/users/:user/policies/:policy"),
-        admin_users_policies_attach,
-    ),
-    RouteEntry::with_aliases(
-        "admin.users.policies.detach",
-        RouteMethod::Delete,
-        "/admin/users/:user/policies/:policy",
-        admin_aliases!(
-            RouteMethod::Delete,
-            "/v1/admin/users/:user/policies/:policy"
-        ),
-        admin_users_policies_detach,
-    ),
-    RouteEntry::with_aliases(
-        "admin.groups.policies.attach",
-        RouteMethod::Put,
-        "/admin/groups/:group/policies/:policy",
-        admin_aliases!(RouteMethod::Put, "/v1/admin/groups/:group/policies/:policy"),
-        admin_groups_policies_attach,
-    ),
-    RouteEntry::with_aliases(
-        "admin.groups.policies.detach",
-        RouteMethod::Delete,
-        "/admin/groups/:group/policies/:policy",
-        admin_aliases!(
-            RouteMethod::Delete,
-            "/v1/admin/groups/:group/policies/:policy"
-        ),
-        admin_groups_policies_detach,
-    ),
-];
+const ADMIN_POLICY_ROUTES: &[RouteEntry] = route_table! {
+    Get "/admin/policies" => admin_policies_list, "admin.policies.list", "admin";
+    Post "/admin/policies/simulate" => admin_policies_simulate, "admin.policies.simulate", "admin";
+    Post "/admin/policies/lint" => admin_policies_lint, "admin.policies.lint", "admin";
+    Post "/admin/policies/migrate-mode"
+        => admin_policies_migrate_mode, "admin.policies.migrate_mode", "admin";
+    Get "/admin/policies/actions" => admin_policies_actions, "admin.policies.actions", "admin";
+    Put "/admin/policies/:id" => admin_policies_put, "admin.policies.put", "admin";
+    Get "/admin/policies/:id" => admin_policies_get, "admin.policies.get", "admin";
+    Delete "/admin/policies/:id" => admin_policies_delete, "admin.policies.delete", "admin";
+    Get "/admin/users/:user/effective-permissions"
+        => admin_users_effective_permissions, "admin.users.effective_permissions", "admin";
+    Put "/admin/users/:user/groups/:group"
+        => admin_users_groups_add, "admin.users.groups.add", "admin";
+    Delete "/admin/users/:user/groups/:group"
+        => admin_users_groups_remove, "admin.users.groups.remove", "admin";
+    Put "/admin/users/:user/policies/:policy"
+        => admin_users_policies_attach, "admin.users.policies.attach", "admin";
+    Delete "/admin/users/:user/policies/:policy"
+        => admin_users_policies_detach, "admin.users.policies.detach", "admin";
+    Put "/admin/groups/:group/policies/:policy"
+        => admin_groups_policies_attach, "admin.groups.policies.attach", "admin";
+    Delete "/admin/groups/:group/policies/:policy"
+        => admin_groups_policies_detach, "admin.groups.policies.detach", "admin";
+};
 
-const OPS_READ_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "admin.status",
-        RouteMethod::Get,
-        "/admin/status",
-        ADMIN_STATUS_ALIASES,
-        admin_status,
-    ),
-    RouteEntry::with_aliases(
-        "admin.blob_cache.stats",
-        RouteMethod::Get,
-        "/admin/blob_cache/stats",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/blob-cache/stats"),
-        admin_blob_cache_stats,
-    ),
-    RouteEntry::with_aliases(
-        "ops.ec.status",
-        RouteMethod::Get,
-        "/ec/status",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/ec/status"),
-        ops_ec_status,
-    ),
-    RouteEntry::with_aliases(
-        "ops.backup.status",
-        RouteMethod::Get,
-        "/backup/status",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/backup/status"),
-        ops_backup_status,
-    ),
-    RouteEntry::with_aliases(
-        "ops.backup.trigger",
-        RouteMethod::Post,
-        "/backup/trigger",
-        ops_aliases!(RouteMethod::Post, "/v1/ops/backup/trigger"),
-        ops_backup_trigger,
-    ),
-    RouteEntry::with_aliases(
-        "ops.recovery.restore_points",
-        RouteMethod::Get,
-        "/recovery/restore-points",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/recovery/restore-points"),
-        ops_recovery_restore_points,
-    ),
-    RouteEntry::with_aliases(
-        "ops.replication.status",
-        RouteMethod::Get,
-        "/replication/status",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/replication/status"),
-        ops_replication_status,
-    ),
-    RouteEntry::with_aliases(
-        "ops.topology.graph",
-        RouteMethod::Get,
-        "/v1/topology/graph",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/topology/graph"),
-        ops_topology_graph,
-    ),
-    RouteEntry::with_aliases(
-        "ops.cluster.status",
-        RouteMethod::Get,
-        "/cluster/status",
-        CLUSTER_STATUS_ALIASES,
-        ops_cluster_status,
-    ),
-    RouteEntry::with_aliases(
-        "ops.deployment.profiles",
-        RouteMethod::Get,
-        "/deployment/profiles",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/deployment/profiles"),
-        ops_deployment_profiles,
-    ),
-    RouteEntry::new(
-        "ops.grpc.discovery",
-        RouteMethod::Get,
-        "/grpc",
-        ops_grpc_discovery,
-    ),
-    RouteEntry::with_aliases(
-        "ops.cdc.changes",
-        RouteMethod::Get,
-        "/changes",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/cdc/changes"),
-        ops_cdc_changes,
-    ),
-];
+const OPS_READ_ROUTES: &[RouteEntry] = route_table! {
+    Get "/admin/status" => admin_status, "admin.status", "admin status";
+    Get "/admin/blob_cache/stats"
+        => admin_blob_cache_stats, "admin.blob_cache.stats", "ops", "/v1/ops/blob-cache/stats";
+    Get "/ec/status" => ops_ec_status, "ops.ec.status", "ops", "/v1/ops/ec/status";
+    Get "/backup/status" => ops_backup_status, "ops.backup.status", "ops", "/v1/ops/backup/status";
+    Post "/backup/trigger"
+        => ops_backup_trigger, "ops.backup.trigger", "ops", "/v1/ops/backup/trigger";
+    Get "/recovery/restore-points"
+        => ops_recovery_restore_points, "ops.recovery.restore_points", "ops",
+            "/v1/ops/recovery/restore-points";
+    Get "/replication/status"
+        => ops_replication_status, "ops.replication.status", "ops", "/v1/ops/replication/status";
+    Get "/v1/topology/graph"
+        => ops_topology_graph, "ops.topology.graph", "ops", "/v1/ops/topology/graph";
+    Get "/cluster/status"
+        => ops_cluster_status, "ops.cluster.status", "ops cluster", "/v1/ops/cluster/status";
+    Get "/deployment/profiles"
+        => ops_deployment_profiles, "ops.deployment.profiles", "ops", "/v1/ops/deployment/profiles";
+    Get "/grpc" => ops_grpc_discovery, "ops.grpc.discovery";
+    Get "/changes" => ops_cdc_changes, "ops.cdc.changes", "ops", "/v1/ops/cdc/changes";
+};
 
-const OPS_PUBLIC_PROBE_ROUTES: &[RouteEntry] = &[
-    RouteEntry::new(
-        "ops.health.aggregate",
-        RouteMethod::Get,
-        "/health",
-        ops_health_aggregate,
-    ),
-    RouteEntry::new(
-        "ops.ready.aggregate",
-        RouteMethod::Get,
-        "/ready",
-        ops_ready_aggregate,
-    ),
-    RouteEntry::new(
-        "ops.ready.query",
-        RouteMethod::Get,
-        "/ready/query",
-        ops_ready_query,
-    ),
-    RouteEntry::new(
-        "ops.ready.write",
-        RouteMethod::Get,
-        "/ready/write",
-        ops_ready_write,
-    ),
-    RouteEntry::new(
-        "ops.ready.repair",
-        RouteMethod::Get,
-        "/ready/repair",
-        ops_ready_repair,
-    ),
-    RouteEntry::new(
-        "ops.ready.serverless",
-        RouteMethod::Get,
-        "/ready/serverless",
-        ops_ready_serverless,
-    ),
-    RouteEntry::new(
-        "ops.ready.serverless.query",
-        RouteMethod::Get,
-        "/ready/serverless/query",
-        ops_ready_serverless_query,
-    ),
-    RouteEntry::new(
-        "ops.ready.serverless.write",
-        RouteMethod::Get,
-        "/ready/serverless/write",
-        ops_ready_serverless_write,
-    ),
-    RouteEntry::new(
-        "ops.ready.serverless.repair",
-        RouteMethod::Get,
-        "/ready/serverless/repair",
-        ops_ready_serverless_repair,
-    ),
-];
+const OPS_PUBLIC_PROBE_ROUTES: &[RouteEntry] = route_table! {
+    Get "/health" => ops_health_aggregate, "ops.health.aggregate";
+    Get "/ready" => ops_ready_aggregate, "ops.ready.aggregate";
+    Get "/ready/query" => ops_ready_query, "ops.ready.query";
+    Get "/ready/write" => ops_ready_write, "ops.ready.write";
+    Get "/ready/repair" => ops_ready_repair, "ops.ready.repair";
+    Get "/ready/serverless" => ops_ready_serverless, "ops.ready.serverless";
+    Get "/ready/serverless/query" => ops_ready_serverless_query, "ops.ready.serverless.query";
+    Get "/ready/serverless/write" => ops_ready_serverless_write, "ops.ready.serverless.write";
+    Get "/ready/serverless/repair" => ops_ready_serverless_repair, "ops.ready.serverless.repair";
+};
 
-const OPS_PUBLIC_ROUTES: &[RouteEntry] = &[RouteEntry::with_aliases(
-    "ops.capabilities",
-    RouteMethod::Get,
-    "/capabilities",
-    CAPABILITIES_ALIASES,
-    ops_capabilities,
-)];
+const OPS_PUBLIC_ROUTES: &[RouteEntry] = route_table! {
+    Get "/capabilities" => ops_capabilities, "ops.capabilities", "capabilities";
+};
 
-const OPS_EC_FIELD_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "ops.ec.add",
-        RouteMethod::Post,
-        "/ec/:collection/:field/add",
-        ops_aliases!(RouteMethod::Post, "/v1/ops/ec/:collection/:field/add"),
-        ops_ec_add,
-    ),
-    RouteEntry::with_aliases(
-        "ops.ec.sub",
-        RouteMethod::Post,
-        "/ec/:collection/:field/sub",
-        ops_aliases!(RouteMethod::Post, "/v1/ops/ec/:collection/:field/sub"),
-        ops_ec_add,
-    ),
-    RouteEntry::with_aliases(
-        "ops.ec.set",
-        RouteMethod::Post,
-        "/ec/:collection/:field/set",
-        ops_aliases!(RouteMethod::Post, "/v1/ops/ec/:collection/:field/set"),
-        ops_ec_add,
-    ),
-    RouteEntry::with_aliases(
-        "ops.ec.consolidate",
-        RouteMethod::Post,
-        "/ec/:collection/:field/consolidate",
-        ops_aliases!(
-            RouteMethod::Post,
-            "/v1/ops/ec/:collection/:field/consolidate"
-        ),
-        ops_ec_consolidate,
-    ),
-    RouteEntry::with_aliases(
-        "ops.ec.field_status",
-        RouteMethod::Get,
-        "/ec/:collection/:field/status",
-        ops_aliases!(RouteMethod::Get, "/v1/ops/ec/:collection/:field/status"),
-        ops_ec_field_status,
-    ),
-];
+const OPS_EC_FIELD_ROUTES: &[RouteEntry] = route_table! {
+    Post "/ec/:collection/:field/add"
+        => ops_ec_add, "ops.ec.add", "ops", "/v1/ops/ec/:collection/:field/add";
+    Post "/ec/:collection/:field/sub"
+        => ops_ec_add, "ops.ec.sub", "ops", "/v1/ops/ec/:collection/:field/sub";
+    Post "/ec/:collection/:field/set"
+        => ops_ec_add, "ops.ec.set", "ops", "/v1/ops/ec/:collection/:field/set";
+    Post "/ec/:collection/:field/consolidate"
+        => ops_ec_consolidate, "ops.ec.consolidate", "ops",
+            "/v1/ops/ec/:collection/:field/consolidate";
+    Get "/ec/:collection/:field/status"
+        => ops_ec_field_status, "ops.ec.field_status", "ops",
+            "/v1/ops/ec/:collection/:field/status";
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(
@@ -593,10 +231,11 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
                 "/v1/topology",
                 client_topology,
             ),
-            RouteEntry::new(
+            RouteEntry::with_aliases(
                 "client.cluster.topology",
                 RouteMethod::Get,
                 "/cluster/topology",
+                CLUSTER_TOPOLOGY_ALIASES,
                 client_cluster_topology,
             ),
         ],
@@ -690,7 +329,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let node_id = body
         .get("node_id")
@@ -733,7 +372,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     };
     match coord.join_member_with_options_blocking(peer, auto_rebalance) {
         Ok(_) => Some(json_response(200, coord.topology_json(""))),
-        Err(err) => Some(json_error(500, &err.to_string())),
+        Err(err) => Some(json_error(500, err.to_string())),
     }
 }
 
@@ -746,7 +385,7 @@ fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let collection = body
         .get("collection")
@@ -778,7 +417,7 @@ fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -794,7 +433,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     } else {
         match serde_json::from_slice(req.body) {
             Ok(v) => v,
-            Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+            Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
         }
     };
     let collection = body.get("collection").and_then(serde_json::Value::as_str);
@@ -813,7 +452,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
                     crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
                 ))
             }
-            Err(err) => Some(json_error(400, &err.to_string())),
+            Err(err) => Some(json_error(400, err.to_string())),
         };
     }
 
@@ -829,11 +468,14 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(500, &err.to_string())),
+        Err(err) => Some(json_error(500, err.to_string())),
     }
 }
 
-fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+fn admin_cluster_range_backup(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
     let Some(coord) = server.runtime.cluster_coordinator() else {
         return Some(json_error(
             400,
@@ -842,7 +484,7 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let collection = body
         .get("collection")
@@ -867,7 +509,11 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
     let mode = body
         .get("mode")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(if path_opt.is_some() { "file" } else { "erasure" });
+        .unwrap_or(if path_opt.is_some() {
+            "file"
+        } else {
+            "erasure"
+        });
 
     if mode.eq_ignore_ascii_case("file") {
         let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
@@ -893,7 +539,7 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
                     crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
                 ))
             }
-            Err(err) => Some(json_error(400, &err.to_string())),
+            Err(err) => Some(json_error(400, err.to_string())),
         };
     }
 
@@ -933,7 +579,7 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -949,7 +595,7 @@ fn admin_cluster_range_restore(
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let target_node_id = body
         .get("target_node_id")
@@ -1012,7 +658,7 @@ fn admin_cluster_range_restore(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -1028,7 +674,12 @@ fn admin_cluster_tiering_policy(
     };
     let policy: crate::cluster::WireTieringPolicy = match serde_json::from_slice(req.body) {
         Ok(p) => p,
-        Err(err) => return Some(json_error(400, &format!("invalid tiering policy JSON: {err}"))),
+        Err(err) => {
+            return Some(json_error(
+                400,
+                format!("invalid tiering policy JSON: {err}"),
+            ))
+        }
     };
     match coord.set_tiering_policy_blocking(policy) {
         Ok(saved) => {
@@ -1041,65 +692,27 @@ fn admin_cluster_tiering_policy(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
-fn admin_restore(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_restore(req.body.to_vec()))
-}
-
-fn admin_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_backup(req.query))
-}
-
-fn admin_login_guard(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_login_guard())
-}
-
-fn admin_login_guard_release(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_login_guard_release(req.headers, req.body.to_vec()))
-}
-
-fn admin_readonly(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_readonly(req.body.to_vec()))
-}
-
-fn admin_blob_cache_sweep(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_sweep(req.body.to_vec()))
-}
-
-fn admin_blob_cache_flush_namespace(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_flush_namespace(req.body.to_vec()))
-}
-
-fn admin_cache_compare_and_set(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_compare_and_set(req.body.to_vec()))
-}
-
-fn admin_failover_promote(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_failover_promote(req.body.to_vec()))
-}
-
-fn admin_replication_confirm_rewind(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_admin_replication_confirm_rewind(req.body.to_vec()))
-}
-
-fn admin_audit(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_audit_query(req.query))
-}
-
-fn admin_policies_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_list())
+route_handlers! {
+    admin_restore(server, req) => server.handle_admin_restore(req.body.to_vec());
+    admin_backup(server, req) => server.handle_admin_backup(req.query);
+    admin_login_guard(server, _req) => server.handle_admin_login_guard();
+    admin_login_guard_release(server, req) =>
+        server.handle_admin_login_guard_release(req.headers, req.body.to_vec());
+    admin_readonly(server, req) => server.handle_admin_readonly(req.body.to_vec());
+    admin_blob_cache_sweep(server, req) => server.handle_admin_blob_cache_sweep(req.body.to_vec());
+    admin_blob_cache_flush_namespace(server, req) =>
+        server.handle_admin_blob_cache_flush_namespace(req.body.to_vec());
+    admin_cache_compare_and_set(server, req) =>
+        server.handle_admin_blob_cache_compare_and_set(req.body.to_vec());
+    admin_failover_promote(server, req) => server.handle_admin_failover_promote(req.body.to_vec());
+    admin_replication_confirm_rewind(server, req) =>
+        server.handle_admin_replication_confirm_rewind(req.body.to_vec());
+    admin_audit(server, req) => server.handle_admin_audit_query(req.query);
+    admin_policies_list(server, _req) => server.handle_iam_policy_list();
 }
 
 fn admin_policies_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1117,23 +730,12 @@ fn admin_policies_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option
     Some(server.handle_iam_policy_delete(req.headers, id))
 }
 
-fn admin_policies_simulate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_simulate(req.body.to_vec()))
-}
-
-fn admin_policies_lint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_lint(req.body.to_vec()))
-}
-
-fn admin_policies_migrate_mode(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_migrate_mode(req.body.to_vec()))
-}
-
-fn admin_policies_actions(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_actions())
+route_handlers! {
+    admin_policies_simulate(server, req) => server.handle_iam_simulate(req.body.to_vec());
+    admin_policies_lint(server, req) => server.handle_iam_policy_lint(req.body.to_vec());
+    admin_policies_migrate_mode(server, req) =>
+        server.handle_iam_policy_migrate_mode(req.body.to_vec());
+    admin_policies_actions(server, _req) => server.handle_iam_policy_actions();
 }
 
 fn admin_users_effective_permissions(
@@ -1192,16 +794,10 @@ fn admin_groups_policies_detach(
     Some(server.handle_iam_detach_group(req.headers, group, policy))
 }
 
-fn admin_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_status())
-}
-
-fn admin_blob_cache_stats(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_blob_cache_stats(req.query))
-}
-
-fn ops_ec_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_ec::handle_ec_global_status(&server.runtime))
+route_handlers! {
+    admin_status(server, _req) => server.handle_admin_status();
+    admin_blob_cache_stats(server, req) => server.handle_admin_blob_cache_stats(req.query);
+    ops_ec_status(server, _req) => handlers_ec::handle_ec_global_status(&server.runtime);
 }
 
 fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1242,35 +838,14 @@ fn ops_ec_field_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
     ))
 }
 
-fn ops_backup_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_backup_status())
-}
-
-fn ops_backup_trigger(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_backup_trigger())
-}
-
-fn ops_recovery_restore_points(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_restore_points())
-}
-
-fn ops_replication_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_replication_status())
-}
-
-fn ops_replication_snapshot(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_replication_snapshot())
-}
-
-fn ops_topology_graph(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_topology_graph())
-}
-
-fn ops_cluster_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_cluster_status())
+route_handlers! {
+    ops_backup_status(server, _req) => server.handle_backup_status();
+    ops_backup_trigger(server, _req) => server.handle_backup_trigger();
+    ops_recovery_restore_points(server, _req) => server.handle_restore_points();
+    ops_replication_status(server, _req) => server.handle_replication_status();
+    ops_replication_snapshot(server, _req) => server.handle_replication_snapshot();
+    ops_topology_graph(server, _req) => server.handle_topology_graph();
+    ops_cluster_status(server, _req) => server.handle_cluster_status();
 }
 
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1306,12 +881,9 @@ fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     ))
 }
 
-fn ops_grpc_discovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_grpc_discovery())
-}
-
-fn ops_cdc_changes(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_cdc_poll(req.query))
+route_handlers! {
+    ops_grpc_discovery(server, _req) => server.handle_grpc_discovery();
+    ops_cdc_changes(server, req) => server.handle_cdc_poll(req.query);
 }
 
 fn ops_health_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {

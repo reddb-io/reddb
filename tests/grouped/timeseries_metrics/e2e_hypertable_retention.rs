@@ -5,13 +5,9 @@
 //! HypertableRegistry — the tests prove they're wired correctly
 //! through the scalar dispatcher.
 
+use crate::support::in_memory_runtime as rt;
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 

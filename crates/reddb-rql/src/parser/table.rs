@@ -2,8 +2,8 @@
 
 use super::error::ParseError;
 use crate::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, OrderByClause, Projection, QueryExpr,
-    QueueSelectQuery, SelectItem, Span, TableQuery, UnaryOp,
+    Expr, FieldRef, OrderByClause, Projection, QueryExpr, QueueSelectQuery, SelectItem, TableQuery,
+    UnaryOp,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{
@@ -61,60 +61,6 @@ fn lower_json_array_text_projection(query: &mut TableQuery) {
     query.select_items[0] = item;
 }
 
-fn is_scalar_function(name: &str) -> bool {
-    matches!(
-        name,
-        "GEO_DISTANCE"
-            | "GEO_DISTANCE_VINCENTY"
-            | "GEO_BEARING"
-            | "GEO_MIDPOINT"
-            | "HAVERSINE"
-            | "VINCENTY"
-            | "TIME_BUCKET"
-            | "UPPER"
-            | "LOWER"
-            | "LENGTH"
-            | "CHAR_LENGTH"
-            | "CHARACTER_LENGTH"
-            | "OCTET_LENGTH"
-            | "BIT_LENGTH"
-            | "SUBSTRING"
-            | "SUBSTR"
-            | "POSITION"
-            | "TRIM"
-            | "LTRIM"
-            | "RTRIM"
-            | "BTRIM"
-            | "CONCAT"
-            | "CONCAT_WS"
-            | "REVERSE"
-            | "LEFT"
-            | "RIGHT"
-            | "QUOTE_LITERAL"
-            | "ABS"
-            | "ROUND"
-            | "COALESCE"
-            | "STDDEV"
-            | "VARIANCE"
-            | "MEDIAN"
-            | "PERCENTILE"
-            | "GROUP_CONCAT"
-            | "STRING_AGG"
-            | "FIRST"
-            | "LAST"
-            | "ARRAY_AGG"
-            | "COUNT_DISTINCT"
-            | "SUM_DISTINCT"
-            | "MONEY"
-            | "MONEY_ASSET"
-            | "MONEY_MINOR"
-            | "MONEY_SCALE"
-            | "VERIFY_PASSWORD"
-            | "CAST"
-            | "CASE"
-    )
-}
-
 pub(super) fn is_aggregate_function(name: &str) -> bool {
     matches!(
         name,
@@ -137,26 +83,6 @@ pub(super) fn is_aggregate_function(name: &str) -> bool {
     )
 }
 
-fn aggregate_token_name(token: &Token) -> Option<&'static str> {
-    match token {
-        Token::Count => Some("COUNT"),
-        Token::Sum => Some("SUM"),
-        Token::Avg => Some("AVG"),
-        Token::Min => Some("MIN"),
-        Token::Max => Some("MAX"),
-        Token::First => Some("FIRST"),
-        Token::Last => Some("LAST"),
-        _ => None,
-    }
-}
-
-fn scalar_token_name(token: &Token) -> Option<&'static str> {
-    match token {
-        Token::Left => Some("LEFT"),
-        Token::Right => Some("RIGHT"),
-        _ => None,
-    }
-}
 use super::Parser;
 
 impl<'a> Parser<'a> {
@@ -230,24 +156,16 @@ impl<'a> Parser<'a> {
         let mut lower_precedence: Option<(QueryExpr, SqlSetOperator)> = None;
         let mut operators = 0;
         while let Some(operator) = self.select_set_operator() {
-            if !output.order_by.is_empty()
-                || output.limit.is_some()
-                || output.limit_param.is_some()
-                || output.offset.is_some()
-                || output.offset_param.is_some()
-            {
-                return Err(ParseError::new(
-                    "parenthesize a set-operation operand with ORDER BY or pagination",
-                    self.position(),
-                ));
-            }
+            self.reject_syntax_if(
+                !output.order_by.is_empty()
+                    || output.limit.is_some()
+                    || output.limit_param.is_some()
+                    || output.offset.is_some()
+                    || output.offset_param.is_some(),
+                "parenthesize a set-operation operand with ORDER BY or pagination",
+            )?;
             operators += 1;
-            if operators > MAX_SET_OPERATORS {
-                return Err(ParseError::new(
-                    "too many SQL set operators",
-                    self.position(),
-                ));
-            }
+            self.reject_syntax_if(operators > MAX_SET_OPERATORS, "too many SQL set operators")?;
             self.advance()?;
             let all = self.consume(&Token::All)?;
             if !all {
@@ -264,12 +182,10 @@ impl<'a> Parser<'a> {
                 self.take_set_output_clauses(&mut right, &mut output)?;
                 right
             };
-            if !matches!(right, QueryExpr::Table(_) | QueryExpr::Join(_)) {
-                return Err(ParseError::new(
-                    "set operations require SELECT operands",
-                    self.position(),
-                ));
-            }
+            self.reject_syntax_if(
+                !matches!(right, QueryExpr::Table(_) | QueryExpr::Join(_)),
+                "set operations require SELECT operands",
+            )?;
             if matches!(operator, SqlSetOperator::Intersect { .. }) {
                 intersect_term =
                     Self::build_set_query(intersect_term, right, SqlSetOperator::Intersect { all });
@@ -344,10 +260,7 @@ impl<'a> Parser<'a> {
                 &mut j.offset_param,
             ),
             _ => {
-                return Err(ParseError::new(
-                    "set operations require SELECT operands",
-                    self.position(),
-                ));
+                return Err(self.syntax_error("set operations require SELECT operands"));
             }
         };
         output.order_by = std::mem::take(order);
@@ -380,10 +293,9 @@ impl<'a> Parser<'a> {
     ) -> Result<(Vec<String>, Vec<(String, f64)>, Vec<(String, QueryExpr)>), ParseError> {
         // Zero-argument form `name()` is rejected with a clear message.
         if matches!(self.peek(), Token::RParen) {
-            return Err(ParseError::new(
-                format!("table function '{name}' requires at least one argument"),
-                self.position(),
-            ));
+            return Err(self.syntax_error(format!(
+                "table function '{name}' requires at least one argument"
+            )));
         }
 
         let mut args = Vec::new();
@@ -432,12 +344,9 @@ impl<'a> Parser<'a> {
             } else if named_args.is_empty() && subquery_args.is_empty() {
                 args.push(ident);
             } else {
-                return Err(ParseError::new(
-                    format!(
+                return Err(self.syntax_error(format!(
                         "table function '{name}' positional argument '{ident}' cannot follow a named argument"
-                    ),
-                    self.position(),
-                ));
+                    )));
             }
 
             // A comma continues the list; a `)` ends it (consumed by caller).
@@ -485,12 +394,9 @@ impl<'a> Parser<'a> {
         // Inline-graph form: exactly one `nodes` and one `edges` subquery, no
         // positional graph-collection argument.
         if !args.is_empty() {
-            return Err(ParseError::new(
-                format!(
+            return Err(self.syntax_error(format!(
                     "table function '{name}' inline form takes no positional graph argument; pass `nodes => (…), edges => (…)`"
-                ),
-                self.position(),
-            ));
+                )));
         }
 
         let mut nodes: Option<QueryExpr> = None;
@@ -498,41 +404,29 @@ impl<'a> Parser<'a> {
         for (key, query) in subquery_args {
             if key.eq_ignore_ascii_case("nodes") {
                 if nodes.is_some() {
-                    return Err(ParseError::new(
-                        format!(
-                            "table function '{name}' has a duplicate 'nodes' subquery argument"
-                        ),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error(format!(
+                        "table function '{name}' has a duplicate 'nodes' subquery argument"
+                    )));
                 }
                 nodes = Some(query);
             } else if key.eq_ignore_ascii_case("edges") {
                 if edges.is_some() {
-                    return Err(ParseError::new(
-                        format!(
-                            "table function '{name}' has a duplicate 'edges' subquery argument"
-                        ),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error(format!(
+                        "table function '{name}' has a duplicate 'edges' subquery argument"
+                    )));
                 }
                 edges = Some(query);
             } else {
-                return Err(ParseError::new(
-                    format!(
+                return Err(self.syntax_error(format!(
                         "table function '{name}' has no subquery argument '{key}' (expected 'nodes' or 'edges')"
-                    ),
-                    self.position(),
-                ));
+                    )));
             }
         }
 
         let (Some(nodes), Some(edges)) = (nodes, edges) else {
-            return Err(ParseError::new(
-                format!(
+            return Err(self.syntax_error(format!(
                     "table function '{name}' inline form requires both `nodes => (…)` and `edges => (…)` subqueries"
-                ),
-                self.position(),
-            ));
+                )));
         };
 
         Ok(TableSource::InlineGraphFunction {
@@ -579,12 +473,10 @@ impl<'a> Parser<'a> {
         let mut from_subquery: Option<QueryExpr> = None;
         let table = if has_from {
             if self.consume(&Token::Queue)? {
-                if !distinct_on.is_empty() {
-                    return Err(ParseError::new(
-                        "DISTINCT ON is unsupported for queue reads",
-                        self.position(),
-                    ));
-                }
+                self.reject_syntax_if(
+                    !distinct_on.is_empty(),
+                    "DISTINCT ON is unsupported for queue reads",
+                )?;
                 let queue = self.expect_ident()?;
                 let filter = if self.consume(&Token::Where)? {
                     Some(self.parse_filter()?)
@@ -605,10 +497,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&Token::LParen) {
                 self.advance()?; // consume '('
                 if !self.check(&Token::Select) {
-                    return Err(ParseError::new(
-                        "subquery in FROM must start with SELECT".to_string(),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error("subquery in FROM must start with SELECT"));
                 }
                 from_subquery = Some(self.parse_select_query()?);
                 self.expect(Token::RParen)?;
@@ -770,22 +659,18 @@ impl<'a> Parser<'a> {
         };
 
         if self.is_join_keyword() {
-            if !query.distinct_on.is_empty() {
-                return Err(ParseError::new(
-                    "DISTINCT ON across JOIN inputs is not supported",
-                    self.position(),
-                ));
-            }
+            self.reject_syntax_if(
+                !query.distinct_on.is_empty(),
+                "DISTINCT ON across JOIN inputs is not supported",
+            )?;
             let return_items = std::mem::take(&mut query.select_items);
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
             if let QueryExpr::Join(join) = &mut expr {
-                if !join.group_by.is_empty() && distinct {
-                    return Err(ParseError::new(
-                        "SELECT DISTINCT with GROUP BY on joins is unsupported",
-                        self.position(),
-                    ));
-                }
+                self.reject_syntax_if(
+                    !join.group_by.is_empty() && distinct,
+                    "SELECT DISTINCT with GROUP BY on joins is unsupported",
+                )?;
                 join.return_items = return_items;
                 join.return_ = return_;
             }
@@ -884,7 +769,7 @@ impl<'a> Parser<'a> {
             Token::Integer(n) => u64::try_from(*n).ok(),
             _ => None,
         }
-        .ok_or_else(|| ParseError::new("expected a nonnegative row count", self.position()))?;
+        .ok_or_else(|| self.syntax_error("expected a nonnegative row count"))?;
         self.advance()?;
         Ok(count)
     }
@@ -907,10 +792,9 @@ impl<'a> Parser<'a> {
                     ..
                 } = operand.as_ref()
                 {
-                    return Err(ParseError::new(
-                        format!("ORDER BY position -{position} is not in the select list"),
-                        self.position(),
-                    ));
+                    return Err(self.syntax_error(format!(
+                        "ORDER BY position -{position} is not in the select list"
+                    )));
                 }
             }
             let selected = match (&clause.expr, &clause.field) {
@@ -926,20 +810,16 @@ impl<'a> Parser<'a> {
                         .and_then(|position| position.checked_sub(1))
                         .and_then(|index| items.get(index));
                     let Some(item) = item else {
-                        return Err(ParseError::new(
-                            format!("ORDER BY position {position} is not in the select list"),
-                            self.position(),
-                        ));
+                        return Err(self.syntax_error(format!(
+                            "ORDER BY position {position} is not in the select list"
+                        )));
                     };
-                    if items
-                        .iter()
-                        .any(|item| matches!(item, SelectItem::Wildcard))
-                    {
-                        return Err(ParseError::new(
-                            "ORDER BY position with SELECT * is unsupported",
-                            self.position(),
-                        ));
-                    }
+                    self.reject_syntax_if(
+                        items
+                            .iter()
+                            .any(|item| matches!(item, SelectItem::Wildcard)),
+                        "ORDER BY position with SELECT * is unsupported",
+                    )?;
                     Some(item)
                 }
                 (None, FieldRef::TableColumn { table, column })
@@ -950,10 +830,9 @@ impl<'a> Parser<'a> {
                     });
                     let selected = aliases.next();
                     if aliases.next().is_some() {
-                        return Err(ParseError::new(
-                            format!("ORDER BY alias {column} is ambiguous"),
-                            self.position(),
-                        ));
+                        return Err(
+                            self.syntax_error(format!("ORDER BY alias {column} is ambiguous"))
+                        );
                     }
                     selected
                 }
@@ -1050,20 +929,21 @@ impl<'a> Parser<'a> {
         &mut self,
         allow_bare_alias: bool,
     ) -> Result<(SelectItem, Projection), ParseError> {
+        let starts_with_from = matches!(self.peek(), Token::From);
+        let number_end =
+            matches!(self.peek(), Token::Integer(_) | Token::Float(_)).then_some(self.current.end);
         let expr = self.parse_expr()?;
-        if contains_nested_aggregate(&expr)
-            && !is_plain_aggregate_expr(&expr)
-            && !is_computed_array_aggregate(&expr)
-            && !conditional_max_condition(&expr)
-                .is_some_and(|condition| !contains_nested_aggregate(condition))
-        {
-            return Err(ParseError::new(
-                "aggregate function is not valid inside another expression".to_string(),
-                self.position(),
-            ));
-        }
+        self.reject_syntax_if(
+            contains_nested_aggregate(&expr)
+                && !is_plain_aggregate_expr(&expr)
+                && !is_computed_array_aggregate(&expr)
+                && conditional_max_condition(&expr).is_none_or(contains_nested_aggregate),
+            "aggregate function is not valid inside another expression",
+        )?;
         let alias = if self.consume(&Token::As)?
             || (allow_bare_alias
+                && !starts_with_from
+                && number_end != Some(self.position())
                 && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
                 && !self.is_clause_keyword()
                 && !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")))
@@ -1077,10 +957,7 @@ impl<'a> Parser<'a> {
             alias: alias.clone(),
         };
         let projection = select_item_to_projection(&select_item).ok_or_else(|| {
-            ParseError::new(
-                "projection cannot yet be lowered to legacy runtime representation".to_string(),
-                self.position(),
-            )
+            self.syntax_error("projection cannot yet be lowered to legacy runtime representation")
         })?;
         Ok((select_item, projection))
     }
@@ -1173,31 +1050,6 @@ fn is_plain_aggregate_expr(expr: &Expr) -> bool {
             !args.iter().any(contains_nested_aggregate)
         }
         _ => false,
-    }
-}
-
-fn attach_projection_alias(proj: Projection, alias: Option<String>) -> Projection {
-    let Some(alias) = alias else { return proj };
-    match proj {
-        Projection::Field(field, _) => Projection::Field(field, Some(alias)),
-        Projection::Expression(filter, _) => Projection::Expression(filter, Some(alias)),
-        Projection::Function(name, args) => {
-            if name.contains(':') {
-                Projection::Function(name, args)
-            } else {
-                Projection::Function(format!("{name}:{alias}"), args)
-            }
-        }
-        Projection::Column(column) => Projection::Alias(column, alias),
-        Projection::Window {
-            name, args, window, ..
-        } => Projection::Window {
-            name,
-            args,
-            window,
-            alias: Some(alias),
-        },
-        other => other,
     }
 }
 
@@ -1367,12 +1219,7 @@ impl<'a> Parser<'a> {
             }
             "SNAPSHOT" => {
                 let value = self.parse_integer()?;
-                if value < 0 {
-                    return Err(ParseError::new(
-                        "AS OF SNAPSHOT requires non-negative xid".to_string(),
-                        self.position(),
-                    ));
-                }
+                self.reject_syntax_if(value < 0, "AS OF SNAPSHOT requires non-negative xid")?;
                 Ok(AsOfClause::Snapshot(value as u64))
             }
             other => Err(ParseError::expected(
@@ -1465,12 +1312,10 @@ impl<'a> Parser<'a> {
         const MAX_CUBE_UNITS: usize = 12;
         const MAX_EXPANDED_KEYS: usize = 24_576;
         const MAX_EXPANDED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
-        if cube && units.len() > MAX_CUBE_UNITS {
-            return Err(ParseError::new(
-                "CUBE is limited to 12 elements",
-                self.position(),
-            ));
-        }
+        self.reject_syntax_if(
+            cube && units.len() > MAX_CUBE_UNITS,
+            "CUBE is limited to 12 elements",
+        )?;
         let grouping_sets = if cube {
             1 << units.len()
         } else {
@@ -1486,14 +1331,11 @@ impl<'a> Parser<'a> {
                 .map(|(unit, copies)| unit.len().saturating_mul(copies))
                 .fold(0usize, usize::saturating_add)
         };
-        if expanded_keys > MAX_EXPANDED_KEYS
-            || source_bytes.saturating_mul(grouping_sets) > MAX_EXPANDED_SOURCE_BYTES
-        {
-            return Err(ParseError::new(
-                "ROLLUP or CUBE expands to too many grouping keys",
-                self.position(),
-            ));
-        }
+        self.reject_syntax_if(
+            expanded_keys > MAX_EXPANDED_KEYS
+                || source_bytes.saturating_mul(grouping_sets) > MAX_EXPANDED_SOURCE_BYTES,
+            "ROLLUP or CUBE expands to too many grouping keys",
+        )?;
         let sets = if cube {
             (0..grouping_sets)
                 .rev()
@@ -1521,10 +1363,8 @@ impl<'a> Parser<'a> {
         loop {
             let expr = self.parse_expr()?;
             let rendered = render_group_by_expr(&expr).ok_or_else(|| {
-                ParseError::new(
-                    "GROUP BY expression cannot yet be lowered to legacy runtime representation"
-                        .to_string(),
-                    self.position(),
+                self.syntax_error(
+                    "GROUP BY expression cannot yet be lowered to legacy runtime representation",
                 )
             })?;
             exprs.push(expr);
@@ -1599,74 +1439,6 @@ impl<'a> Parser<'a> {
         }
         Ok(clauses)
     }
-
-    fn parse_function_literal_arg(&mut self) -> Result<String, ParseError> {
-        let negative = self.consume(&Token::Dash)?;
-        let mut literal = match self.advance()? {
-            Token::Integer(n) => {
-                if negative {
-                    format!("-{n}")
-                } else {
-                    n.to_string()
-                }
-            }
-            Token::Float(n) => {
-                let value = if negative { -n } else { n };
-                if value.fract().abs() < f64::EPSILON {
-                    format!("{}", value as i64)
-                } else {
-                    value.to_string()
-                }
-            }
-            other => {
-                return Err(ParseError::new(
-                    // F-05: `other` is a `Token` whose Display arms emit raw
-                    // user bytes for `Ident` / `String` / `JsonLiteral`.
-                    // Render via `{:?}` so CR/LF/NUL/quotes are escaped
-                    // before the message reaches downstream serialization
-                    // sinks.
-                    format!("expected number, got {:?}", other),
-                    self.position(),
-                ));
-            }
-        };
-
-        if let Token::Ident(unit) = self.peek().clone() {
-            if is_duration_unit(&unit) {
-                self.advance()?;
-                literal.push_str(&unit.to_ascii_lowercase());
-            }
-        }
-
-        Ok(literal)
-    }
-}
-
-fn is_duration_unit(unit: &str) -> bool {
-    matches!(
-        unit.to_ascii_lowercase().as_str(),
-        "ms" | "msec"
-            | "millisecond"
-            | "milliseconds"
-            | "s"
-            | "sec"
-            | "secs"
-            | "second"
-            | "seconds"
-            | "m"
-            | "min"
-            | "mins"
-            | "minute"
-            | "minutes"
-            | "h"
-            | "hr"
-            | "hrs"
-            | "hour"
-            | "hours"
-            | "d"
-            | "day"
-            | "days"
-    )
 }
 
 fn render_group_by_expr(expr: &Expr) -> Option<String> {
@@ -1731,7 +1503,7 @@ fn render_group_by_function_arg(arg: &Projection) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{AsOfClause, BinOp, CompareOp, ExpandOptions, TableSource};
+    use crate::ast::{AsOfClause, BinOp, ExpandOptions, Span, TableSource};
 
     fn parse_table(sql: &str) -> TableQuery {
         let parsed = crate::parser::parse(sql).unwrap().query;
@@ -1754,59 +1526,6 @@ mod tests {
     #[test]
     fn helper_function_catalogs_cover_all_names() {
         for name in [
-            "GEO_DISTANCE",
-            "GEO_DISTANCE_VINCENTY",
-            "GEO_BEARING",
-            "GEO_MIDPOINT",
-            "HAVERSINE",
-            "VINCENTY",
-            "TIME_BUCKET",
-            "UPPER",
-            "LOWER",
-            "LENGTH",
-            "CHAR_LENGTH",
-            "CHARACTER_LENGTH",
-            "OCTET_LENGTH",
-            "BIT_LENGTH",
-            "SUBSTRING",
-            "SUBSTR",
-            "POSITION",
-            "TRIM",
-            "LTRIM",
-            "RTRIM",
-            "BTRIM",
-            "CONCAT",
-            "CONCAT_WS",
-            "REVERSE",
-            "LEFT",
-            "RIGHT",
-            "QUOTE_LITERAL",
-            "ABS",
-            "ROUND",
-            "COALESCE",
-            "STDDEV",
-            "VARIANCE",
-            "MEDIAN",
-            "PERCENTILE",
-            "GROUP_CONCAT",
-            "STRING_AGG",
-            "FIRST",
-            "LAST",
-            "ARRAY_AGG",
-            "COUNT_DISTINCT",
-            "MONEY",
-            "MONEY_ASSET",
-            "MONEY_MINOR",
-            "MONEY_SCALE",
-            "VERIFY_PASSWORD",
-            "CAST",
-            "CASE",
-        ] {
-            assert!(is_scalar_function(name), "{name}");
-        }
-        assert!(!is_scalar_function("NOT_A_FUNCTION"));
-
-        for name in [
             "COUNT",
             "AVG",
             "SUM",
@@ -1826,95 +1545,10 @@ mod tests {
             assert!(is_aggregate_function(name), "{name}");
         }
         assert!(!is_aggregate_function("LOWER"));
-
-        assert_eq!(aggregate_token_name(&Token::Count), Some("COUNT"));
-        assert_eq!(aggregate_token_name(&Token::Sum), Some("SUM"));
-        assert_eq!(aggregate_token_name(&Token::Avg), Some("AVG"));
-        assert_eq!(aggregate_token_name(&Token::Min), Some("MIN"));
-        assert_eq!(aggregate_token_name(&Token::Max), Some("MAX"));
-        assert_eq!(aggregate_token_name(&Token::First), Some("FIRST"));
-        assert_eq!(aggregate_token_name(&Token::Last), Some("LAST"));
-        assert_eq!(aggregate_token_name(&Token::Ident("COUNT".into())), None);
-
-        assert_eq!(scalar_token_name(&Token::Left), Some("LEFT"));
-        assert_eq!(scalar_token_name(&Token::Right), Some("RIGHT"));
-        assert_eq!(scalar_token_name(&Token::Ident("LEFT".into())), None);
-
-        for unit in [
-            "ms",
-            "msec",
-            "millisecond",
-            "milliseconds",
-            "s",
-            "sec",
-            "secs",
-            "second",
-            "seconds",
-            "m",
-            "min",
-            "mins",
-            "minute",
-            "minutes",
-            "h",
-            "hr",
-            "hrs",
-            "hour",
-            "hours",
-            "d",
-            "day",
-            "days",
-        ] {
-            assert!(is_duration_unit(unit), "{unit}");
-        }
-        assert!(!is_duration_unit("fortnight"));
     }
 
     #[test]
     fn projection_and_group_render_helpers_cover_aliases_and_exprs() {
-        let field = FieldRef::TableColumn {
-            table: String::new(),
-            column: "name".into(),
-        };
-        let filter = Filter::Compare {
-            field: field.clone(),
-            op: CompareOp::Eq,
-            value: Value::text("alice"),
-        };
-
-        assert_eq!(
-            attach_projection_alias(Projection::Field(field.clone(), None), Some("n".into())),
-            Projection::Field(field.clone(), Some("n".into()))
-        );
-        assert_eq!(
-            attach_projection_alias(
-                Projection::Expression(Box::new(filter.clone()), None),
-                Some("ok".into())
-            ),
-            Projection::Expression(Box::new(filter), Some("ok".into()))
-        );
-        assert_eq!(
-            attach_projection_alias(
-                Projection::Function("LOWER".into(), vec![]),
-                Some("l".into())
-            ),
-            Projection::Function("LOWER:l".into(), vec![])
-        );
-        assert_eq!(
-            attach_projection_alias(
-                Projection::Function("LOWER:l".into(), vec![]),
-                Some("ignored".into())
-            ),
-            Projection::Function("LOWER:l".into(), vec![])
-        );
-        assert_eq!(
-            attach_projection_alias(Projection::Column("name".into()), Some("n".into())),
-            Projection::Alias("name".into(), "n".into())
-        );
-        assert_eq!(
-            attach_projection_alias(Projection::All, Some("ignored".into())),
-            Projection::All
-        );
-
         assert_eq!(render_group_by_expr(&col("dept")).as_deref(), Some("dept"));
         assert_eq!(
             render_group_by_expr(&Expr::Column {
@@ -2227,13 +1861,6 @@ mod tests {
         assert!(order_by[0].nulls_first);
         assert!(order_by[1].ascending);
         assert!(!order_by[1].nulls_first);
-
-        let mut parser = Parser::new("-5 ms").unwrap();
-        assert_eq!(parser.parse_function_literal_arg().unwrap(), "-5ms");
-        let mut parser = Parser::new("2.0 H").unwrap();
-        assert_eq!(parser.parse_function_literal_arg().unwrap(), "2h");
-        let mut parser = Parser::new("bad").unwrap();
-        assert!(parser.parse_function_literal_arg().is_err());
     }
 
     #[test]

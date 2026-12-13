@@ -44,7 +44,6 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
         "crates/reddb-rql/src/core.rs",
         &[
             "crates/reddb-server/src/runtime.rs",
-            "crates/reddb-server/src/storage/query/rag/unified_adapter.rs",
             "crates/reddb-server/src/storage/unified/index.rs",
         ],
         "#2165",
@@ -58,7 +57,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "EntityType",
         "crates/reddb-rql/src/modes/natural.rs",
-        &["crates/reddb-server/src/storage/query/rag/mod.rs"],
+        &[],
         "#2165",
     ),
     concept(
@@ -79,7 +78,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "FilterExpr",
         "crates/reddb-rql/src/optimizer/filter_rank.rs",
-        &["crates/reddb-engine/src/query/engine/op.rs"],
+        &[],
         "#2165",
     ),
     concept(
@@ -97,7 +96,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "GraphQueryBuilder",
         "crates/reddb-rql/src/builders.rs",
-        &["crates/reddb-server/src/storage/unified/dsl/builders/graph.rs"],
+        &[],
         "#2165",
     ),
     concept(
@@ -133,12 +132,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
         &["crates/reddb-engine/src/storage/metadata.rs"],
         "#2127",
     ),
-    concept(
-        "NodePattern",
-        "crates/reddb-rql/src/core.rs",
-        &["crates/reddb-server/src/storage/query/rag/unified_adapter.rs"],
-        "#2165",
-    ),
+    concept("NodePattern", "crates/reddb-rql/src/core.rs", &[], "#2165"),
     concept(
         "PageHeader",
         "crates/reddb-file/src/vector_btree_page_format.rs",
@@ -172,7 +166,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "QueryIntent",
         "crates/reddb-rql/src/modes/natural.rs",
-        &["crates/reddb-server/src/storage/query/rag/mod.rs"],
+        &[],
         "#2165",
     ),
     concept(
@@ -199,7 +193,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "TableQueryBuilder",
         "crates/reddb-rql/src/builders.rs",
-        &["crates/reddb-server/src/storage/unified/dsl/builders/table.rs"],
+        &[],
         "#2165",
     ),
     concept(
@@ -217,7 +211,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "ValueFlag",
         "crates/reddb-file/src/vector_value_codec.rs",
-        &["crates/reddb-server/src/storage/query/binary.rs"],
+        &[],
         "#2113",
     ),
     concept(

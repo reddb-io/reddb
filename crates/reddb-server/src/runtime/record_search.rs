@@ -3,15 +3,13 @@ use crate::storage::query::unified::{
     sys_key_collection, sys_key_created_at, sys_key_rcollection, sys_key_updated_at,
 };
 pub(super) use reddb_engine::query::records::{
-    apply_runtime_identity_hints, fill_document_body_fields, runtime_any_record_from_entity,
-    runtime_any_record_from_entity_ref, runtime_documentish_value,
-    runtime_entity_type_and_capabilities, runtime_record_capability_list, runtime_row_capabilities,
-    runtime_row_capabilities_str, runtime_row_entity_type, runtime_row_has_document_capability,
+    apply_runtime_identity_hints, runtime_any_record_from_entity,
+    runtime_any_record_from_entity_ref, runtime_entity_type_and_capabilities,
     runtime_table_record_from_entity, runtime_table_record_from_entity_projected,
     runtime_table_record_from_entity_ref, runtime_table_record_from_entity_ref_projected,
-    runtime_table_record_from_entity_ref_with_schema, runtime_table_record_lean,
-    runtime_table_record_lean_in_collection, runtime_table_record_lean_ref,
-    runtime_table_record_with_col_indices, set_runtime_entity_metadata,
+    runtime_table_record_from_entity_ref_with_schema, runtime_table_record_lean_in_collection,
+    runtime_table_record_lean_ref, runtime_table_record_with_col_indices,
+    set_runtime_entity_metadata,
 };
 use reddb_rql::sql_lowering::effective_table_projections;
 
@@ -30,16 +28,7 @@ pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str
     }
 }
 
-#[inline(never)]
-pub(super) fn scan_runtime_table_source_records(
-    db: &RedDB,
-    table: &str,
-) -> RedDBResult<Vec<UnifiedRecord>> {
-    scan_runtime_table_source_records_limited(db, table, None)
-}
-
-/// Like `scan_runtime_table_source_records` but stops after `limit`
-/// visible rows when one is supplied. Pushes LIMIT down so that
+/// Stop after `limit` visible rows when supplied. Push LIMIT down so that
 /// `SELECT * FROM t LIMIT N` does not materialise the full table
 /// before truncating — the hot case for dashboards and `\d`-style
 /// exploration queries.
@@ -544,9 +533,7 @@ pub(super) fn resolve_runtime_vector_source(
             }
             match entity.data {
                 EntityData::Vector(data) => Ok(data.dense),
-                _ => Err(RedDBError::Query(format!(
-                    "entity {vector_id} is not a vector source"
-                ))),
+                _ => Err(query_error!("entity {vector_id} is not a vector source")),
             }
         }
         VectorSource::Text(text) => {
@@ -645,10 +632,10 @@ fn execute_runtime_vector_subquery_records(
         QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Vector(_) | QueryExpr::Hybrid(_) => {
             Ok(runtime.execute_query_expr(expr.clone())?.result.records)
         }
-        other => Err(RedDBError::Query(format!(
+        other => Err(query_error!(
             "vector source subqueries do not support {} statements",
             query_expr_name(other)
-        ))),
+        )),
     }
 }
 
@@ -758,9 +745,9 @@ fn runtime_value_array_to_vector(values: &[Value]) -> RedDBResult<Vec<f32>> {
             Value::Float(number) => Ok(*number as f32),
             Value::Integer(number) => Ok(*number as f32),
             Value::UnsignedInteger(number) => Ok(*number as f32),
-            other => Err(RedDBError::Query(format!(
+            other => Err(query_error!(
                 "vector arrays accept only numeric values, got {other:?}"
-            ))),
+            )),
         })
         .collect()
 }
@@ -1109,20 +1096,6 @@ pub(super) fn runtime_ref_target_string(target: &RefTarget) -> String {
             entity_id,
         } => format!("{collection}:{entity_id}"),
     }
-}
-
-pub(super) fn runtime_entity_vector_similarity(entity: &UnifiedEntity, query: &[f32]) -> f32 {
-    let mut best_similarity = 0.0f32;
-
-    for emb in entity.embeddings() {
-        best_similarity = best_similarity.max(cosine_similarity(query, &emb.vector));
-    }
-
-    if let EntityData::Vector(vec_data) = &entity.data {
-        best_similarity = best_similarity.max(cosine_similarity(query, &vec_data.dense));
-    }
-
-    best_similarity
 }
 
 pub(super) fn runtime_structured_score(record: &UnifiedRecord, rank: Option<usize>) -> f64 {
@@ -1486,12 +1459,8 @@ pub(super) fn canonical_join_type(
         Some("right_outer") => Ok(JoinType::RightOuter),
         Some("full_outer") => Ok(JoinType::FullOuter),
         Some("cross") => Ok(JoinType::Cross),
-        Some(other) => Err(RedDBError::Query(format!(
-            "unsupported canonical join type {other}"
-        ))),
-        None => Err(RedDBError::Query(
-            "canonical join operator is missing join_type".to_string(),
-        )),
+        Some(other) => Err(query_error!("unsupported canonical join type {other}")),
+        None => Err(query_error!("canonical join operator is missing join_type")),
     }
 }
 
@@ -1522,11 +1491,9 @@ pub(super) fn canonical_join_strategy(
         Some("graph_lookup_join") => Ok(CanonicalJoinStrategy::GraphLookupJoin),
         Some("hash_join") => Ok(CanonicalJoinStrategy::HashJoin),
         Some("nested_loop") => Ok(CanonicalJoinStrategy::NestedLoop),
-        Some(other) => Err(RedDBError::Query(format!(
-            "unsupported canonical join strategy {other}"
-        ))),
-        None => Err(RedDBError::Query(
-            "canonical join operator is missing join_strategy".to_string(),
+        Some(other) => Err(query_error!("unsupported canonical join strategy {other}")),
+        None => Err(query_error!(
+            "canonical join operator is missing join_strategy"
         )),
     }
 }

@@ -15,9 +15,7 @@ use reddb::{
     StorageLayout,
 };
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 // Tier toggles + global audit sink are process-globals — serialise the
 // two routing tests so they don't observe each other's state.

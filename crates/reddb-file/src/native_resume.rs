@@ -381,21 +381,27 @@ fn decode_secondary_indices(
 mod tests {
     use super::*;
 
-    fn catalog() -> Vec<u8> {
+    fn catalog_with(roots: &[(&str, u32)]) -> Vec<u8> {
         let mut data = Vec::new();
         encode_native_paged_metadata_header(
             &mut data,
             NativePagedMetadataHeader {
                 format_version: 11,
-                collection_count: 1,
+                collection_count: roots.len() as u32,
             },
         );
-        encode_native_paged_collection_root(&mut data, "rows", 70);
+        for &(name, page) in roots {
+            encode_native_paged_collection_root(&mut data, name, page);
+        }
         data.extend_from_slice(&0u32.to_le_bytes());
         encode_native_paged_retired_trees(&mut data, &[]).expect("retired");
         encode_native_paged_deferred_pages(&mut data, &[]).expect("deferred");
         encode_native_paged_ownership_epoch(&mut data, 7).expect("epoch");
         data
+    }
+
+    fn catalog() -> Vec<u8> {
+        catalog_with(&[("rows", 70)])
     }
 
     fn resume() -> CatalogResume {
@@ -419,15 +425,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resume_roundtrip_and_legacy_absence() {
-        let mut data = catalog();
-        assert_eq!(decode_catalog_resume(&data).expect("legacy"), None);
-        let state = resume();
-        encode_catalog_resume(&mut data, &state).expect("encode");
-        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
-    }
-
     fn secondary_resume() -> CatalogResume {
         let mut state = resume();
         state
@@ -446,23 +443,42 @@ mod tests {
         state
     }
 
-    #[test]
-    fn secondary_roots_roundtrip_and_truncation_fail_closed() {
-        let state = secondary_resume();
+    fn assert_roundtrip_and_truncation(
+        state: &CatalogResume,
+        expected_version: u32,
+    ) -> (Vec<u8>, usize) {
         let mut data = catalog();
         let start = data.len();
-        encode_catalog_resume(&mut data, &state).expect("secondary roots");
-        assert_eq!(&data[start + 4..start + 8], &5u32.to_le_bytes());
-        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        encode_catalog_resume(&mut data, state).expect("encode");
+        assert_eq!(&data[start + 4..start + 8], &expected_version.to_le_bytes());
+        assert_eq!(
+            decode_catalog_resume(&data).expect("decode"),
+            Some(state.clone())
+        );
         for end in start + 4..data.len() {
             assert!(
                 decode_catalog_resume(&data[..end]).is_err(),
                 "truncation at {end}"
             );
         }
-        // No derived roots: retain v4, so legacy prepared databases do not
-        // acquire a new compatibility requirement just by being reopened.
+        (data, start)
+    }
+
+    #[test]
+    fn resume_roundtrip_and_legacy_absence() {
         let mut data = catalog();
+        assert_eq!(decode_catalog_resume(&data).expect("legacy"), None);
+        let state = resume();
+        encode_catalog_resume(&mut data, &state).expect("encode");
+        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+    }
+
+    #[test]
+    fn secondary_roots_roundtrip_and_truncation_fail_closed() {
+        assert_roundtrip_and_truncation(&secondary_resume(), 5);
+        // No derived roots: retain v4 compatibility.
+        let mut data = catalog();
+        let start = data.len();
         encode_catalog_resume(&mut data, &resume()).expect("legacy");
         assert_eq!(&data[start + 4..start + 8], &4u32.to_le_bytes());
     }
@@ -485,27 +501,13 @@ mod tests {
                 entity_id: 8,
             },
         ];
-        let mut data = catalog();
-        let start = data.len();
-        encode_catalog_resume(&mut data, &state).expect("TTL projection");
-        assert_eq!(&data[start + 4..start + 8], &6u32.to_le_bytes());
-        assert_eq!(
-            decode_catalog_resume(&data).expect("decode"),
-            Some(state.clone())
-        );
-        for end in start + 4..data.len() {
-            assert!(
-                decode_catalog_resume(&data[..end]).is_err(),
-                "truncation at {end}"
-            );
-        }
-
-        let expiries = &mut state
+        assert_roundtrip_and_truncation(&state, 6);
+        state
             .collections
             .get_mut("rows")
             .expect("rows")
-            .metadata_expiries;
-        expiries[1].entity_id = 7;
+            .metadata_expiries[1]
+            .entity_id = 7;
         assert!(encode_catalog_resume(&mut catalog(), &state).is_err());
     }
 
@@ -533,8 +535,8 @@ mod tests {
         }
         let mut data = catalog();
         encode_catalog_resume(&mut data, &secondary_resume()).expect("secondary");
-        let root_position = data.len() - 40;
-        data[root_position..root_position + 4].copy_from_slice(&70u32.to_le_bytes());
+        let pos = data.len() - 40;
+        data[pos..pos + 4].copy_from_slice(&70u32.to_le_bytes());
         assert!(
             decode_catalog_resume(&data).is_err(),
             "corrupt alias on disk"
@@ -572,8 +574,8 @@ mod tests {
         let mut data = catalog();
         encode_catalog_resume(&mut data, &state).expect("empty secondary tree");
         assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
-        let codec_position = data.len() - 36;
-        data[codec_position..codec_position + 4].fill(0);
+        let pos = data.len() - 36;
+        data[pos..pos + 4].fill(0);
         assert!(
             decode_catalog_resume(&data).is_err(),
             "zero codec is invalid"
@@ -611,15 +613,7 @@ mod tests {
 
     #[test]
     fn resume_rejects_truncation_and_root_mismatch() {
-        let mut data = catalog();
-        let start = data.len();
-        encode_catalog_resume(&mut data, &resume()).expect("encode");
-        for end in start + 4..data.len() {
-            assert!(
-                decode_catalog_resume(&data[..end]).is_err(),
-                "truncated at {end}"
-            );
-        }
+        assert_roundtrip_and_truncation(&resume(), 4);
         let mut mismatched = resume();
         mismatched
             .collections
@@ -630,6 +624,7 @@ mod tests {
         encode_catalog_resume(&mut data, &mismatched).expect("encode mismatch");
         assert!(decode_catalog_resume(&data).is_err());
     }
+
     #[test]
     fn resume_preserves_missing_key_preparation_and_rejects_aliased_indexes() {
         let mut state = resume();
@@ -644,6 +639,7 @@ mod tests {
             decode_catalog_resume(&bytes).expect("missing key index"),
             Some(state)
         );
+
         let mut state = resume();
         state
             .collections
@@ -651,6 +647,7 @@ mod tests {
             .expect("rows")
             .key_index_root = Some(70);
         assert!(encode_catalog_resume(&mut catalog(), &state).is_err());
+
         let mut bytes = catalog();
         encode_catalog_resume(&mut bytes, &resume()).expect("paired roots");
         let end = bytes.len();
@@ -667,20 +664,7 @@ mod tests {
         let alias = state.collections.get("rows").expect("rows").clone();
         state.collections.insert("rows_alias".into(), alias);
 
-        let mut data = Vec::new();
-        encode_native_paged_metadata_header(
-            &mut data,
-            NativePagedMetadataHeader {
-                format_version: 11,
-                collection_count: 2,
-            },
-        );
-        encode_native_paged_collection_root(&mut data, "rows", 70);
-        encode_native_paged_collection_root(&mut data, "rows_alias", 70);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        encode_native_paged_retired_trees(&mut data, &[]).expect("retired");
-        encode_native_paged_deferred_pages(&mut data, &[]).expect("deferred");
-        encode_native_paged_ownership_epoch(&mut data, 7).expect("epoch");
+        let mut data = catalog_with(&[("rows", 70), ("rows_alias", 70)]);
         encode_catalog_resume(&mut data, &state).expect("encode exact aliases");
         assert_eq!(
             decode_catalog_resume(&data).expect("decode exact aliases"),

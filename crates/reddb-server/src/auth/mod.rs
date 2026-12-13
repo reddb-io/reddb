@@ -284,50 +284,29 @@ impl Default for AuthConfig {
 // ---------------------------------------------------------------------------
 
 /// Errors produced by auth operations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthError {
+    #[error("user already exists: {0}")]
     UserExists(String),
+    #[error("user not found: {0}")]
     UserNotFound(String),
+    #[error("invalid credentials")]
     InvalidCredentials,
+    #[error("api key not found: {0}")]
     KeyNotFound(String),
-    RoleExceeded {
-        requested: Role,
-        ceiling: Role,
-    },
+    #[error("requested role '{requested}' exceeds ceiling '{ceiling}'")]
+    RoleExceeded { requested: Role, ceiling: Role },
+    #[error("authentication is disabled")]
     Disabled,
+    #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("internal auth error: {0}")]
     Internal(String),
     /// A password login refused by the login token bucket before any
     /// credential was checked. See [`login_rate_limit`].
+    #[error("too many login attempts; retry after {} s", .0.retry_after_secs)]
     RateLimited(login_rate_limit::LoginRateLimited),
 }
-
-impl fmt::Display for AuthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UserExists(u) => write!(f, "user already exists: {u}"),
-            Self::UserNotFound(u) => write!(f, "user not found: {u}"),
-            Self::InvalidCredentials => write!(f, "invalid credentials"),
-            Self::KeyNotFound(k) => write!(f, "api key not found: {k}"),
-            Self::RoleExceeded { requested, ceiling } => {
-                write!(
-                    f,
-                    "requested role '{requested}' exceeds ceiling '{ceiling}'"
-                )
-            }
-            Self::Disabled => write!(f, "authentication is disabled"),
-            Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
-            Self::Internal(msg) => write!(f, "internal auth error: {msg}"),
-            Self::RateLimited(limited) => write!(
-                f,
-                "too many login attempts; retry after {} s",
-                limited.retry_after_secs
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AuthError {}
 
 // ---------------------------------------------------------------------------
 // Helpers -- timestamp

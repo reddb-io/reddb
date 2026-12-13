@@ -194,12 +194,8 @@ pub struct CostEstimator {
     default_row_count: f64,
     /// Cost per row scan
     row_scan_cost: f64,
-    /// Cost per index lookup
-    index_lookup_cost: f64,
     /// Cost per hash join probe
     hash_probe_cost: f64,
-    /// Cost per nested loop iteration
-    nested_loop_cost: f64,
     /// Cost per graph edge traversal
     edge_traversal_cost: f64,
     /// Optional stats provider. When present, `estimate_table_cardinality`
@@ -209,6 +205,103 @@ pub struct CostEstimator {
     stats: Arc<dyn StatsProvider>,
 }
 
+// Keep both estimates exhaustive when a new query variant is added.
+macro_rules! fixed_cost_commands {
+    () => {
+        QueryExpr::Insert(_)
+            | QueryExpr::Update(_)
+            | QueryExpr::Delete(_)
+            | QueryExpr::Function(_)
+            | QueryExpr::CreateTable(_)
+            | QueryExpr::CreateCollection(_)
+            | QueryExpr::CreateVector(_)
+            | QueryExpr::DropTable(_)
+            | QueryExpr::DropGraph(_)
+            | QueryExpr::DropVector(_)
+            | QueryExpr::DropDocument(_)
+            | QueryExpr::DropKv(_)
+            | QueryExpr::DropCollection(_)
+            | QueryExpr::Truncate(_)
+            | QueryExpr::AlterTable(_)
+            | QueryExpr::CreateVcsRef(_)
+            | QueryExpr::DropVcsRef(_)
+            | QueryExpr::ForkStore(_)
+            | QueryExpr::PromoteFork(_)
+            | QueryExpr::DropFork(_)
+            | QueryExpr::VcsCommand(_)
+            | QueryExpr::GraphCommand(_)
+            | QueryExpr::SearchCommand(_)
+            | QueryExpr::CreateIndex(_)
+            | QueryExpr::DropIndex(_)
+            | QueryExpr::ProbabilisticCommand(_)
+            | QueryExpr::Ask(_)
+            | QueryExpr::SetConfig { .. }
+            | QueryExpr::ShowConfig { .. }
+            | QueryExpr::Scrub { .. }
+            | QueryExpr::SetSecret { .. }
+            | QueryExpr::DeleteSecret { .. }
+            | QueryExpr::SetKv { .. }
+            | QueryExpr::DeleteKv { .. }
+            | QueryExpr::ShowSecrets { .. }
+            | QueryExpr::SetTenant(_)
+            | QueryExpr::ShowTenant
+            | QueryExpr::CreateTimeSeries(_)
+            | QueryExpr::CreateMetric(_)
+            | QueryExpr::AlterMetric(_)
+            | QueryExpr::CreateSlo(_)
+            | QueryExpr::DropTimeSeries(_)
+            | QueryExpr::CreateQueue(_)
+            | QueryExpr::AlterQueue(_)
+            | QueryExpr::DropQueue(_)
+            | QueryExpr::QueueSelect(_)
+            | QueryExpr::QueueCommand(_)
+            | QueryExpr::KvCommand(_)
+            | QueryExpr::ConfigCommand(_)
+            | QueryExpr::CreateTree(_)
+            | QueryExpr::DropTree(_)
+            | QueryExpr::TreeCommand(_)
+            | QueryExpr::ExplainAlter(_)
+            | QueryExpr::TransactionControl(_)
+            | QueryExpr::MaintenanceCommand(_)
+            | QueryExpr::CreateSchema(_)
+            | QueryExpr::DropSchema(_)
+            | QueryExpr::CreateSequence(_)
+            | QueryExpr::DropSequence(_)
+            | QueryExpr::CopyFrom(_)
+            | QueryExpr::CreateView(_)
+            | QueryExpr::DropView(_)
+            | QueryExpr::RefreshMaterializedView(_)
+            | QueryExpr::CreatePolicy(_)
+            | QueryExpr::DropPolicy(_)
+            | QueryExpr::CreateServer(_)
+            | QueryExpr::DropServer(_)
+            | QueryExpr::CreateForeignTable(_)
+            | QueryExpr::DropForeignTable(_)
+            | QueryExpr::Grant(_)
+            | QueryExpr::Revoke(_)
+            | QueryExpr::AlterUser(_)
+            | QueryExpr::CreateUser(_)
+            | QueryExpr::CreateIamPolicy { .. }
+            | QueryExpr::DropIamPolicy { .. }
+            | QueryExpr::AttachPolicy { .. }
+            | QueryExpr::DetachPolicy { .. }
+            | QueryExpr::ShowPolicies { .. }
+            | QueryExpr::ShowEffectivePermissions { .. }
+            | QueryExpr::RankOf(_)
+            | QueryExpr::ApproxRankOf(_)
+            | QueryExpr::RankRange(_)
+            | QueryExpr::SimulatePolicy { .. }
+            | QueryExpr::LintPolicy { .. }
+            | QueryExpr::MigratePolicyMode { .. }
+            | QueryExpr::CreateMigration(_)
+            | QueryExpr::ApplyMigration(_)
+            | QueryExpr::RollbackMigration(_)
+            | QueryExpr::ExplainMigration(_)
+            | QueryExpr::EventsBackfill(_)
+            | QueryExpr::EventsBackfillStatus { .. }
+    };
+}
+
 impl CostEstimator {
     /// Create a new cost estimator with default parameters and a
     /// [`NullProvider`] — no real stats, pure heuristic mode.
@@ -216,9 +309,7 @@ impl CostEstimator {
         Self {
             default_row_count: 1000.0,
             row_scan_cost: 1.0,
-            index_lookup_cost: 0.1,
             hash_probe_cost: 0.5,
-            nested_loop_cost: 2.0,
             edge_traversal_cost: 1.5,
             stats: Arc::new(NullProvider),
         }
@@ -252,97 +343,7 @@ impl CostEstimator {
             QueryExpr::Hybrid(hq) => self.estimate_hybrid(hq),
             QueryExpr::Explain(explain) => self.estimate(&explain.inner),
             // DML/DDL statements have minimal query cost
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => PlanCost::new(1.0, 1.0, 0.0),
+            fixed_cost_commands!() => PlanCost::new(1.0, 1.0, 0.0),
         }
     }
 
@@ -357,97 +358,7 @@ impl CostEstimator {
             QueryExpr::Hybrid(hq) => self.estimate_hybrid_cardinality(hq),
             QueryExpr::Explain(explain) => self.estimate_cardinality(&explain.inner),
             // DML/DDL/Command statements return affected-row count or nothing
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => CardinalityEstimate::new(1.0, 1.0),
+            fixed_cost_commands!() => CardinalityEstimate::new(1.0, 1.0),
         }
     }
 

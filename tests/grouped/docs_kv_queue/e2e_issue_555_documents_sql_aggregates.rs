@@ -1,3 +1,4 @@
+use crate::support::in_memory_runtime as runtime;
 // Regression coverage for issue #555 — Documents: SQL aggregates +
 // stable `COUNT(*) AS count` alias.
 //
@@ -13,10 +14,6 @@
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn numeric(value: &Value) -> f64 {
     match value {

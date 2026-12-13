@@ -1,3 +1,4 @@
+use crate::support::text;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
@@ -8,13 +9,6 @@ fn rt() -> RedDBRuntime {
 fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str) -> &'a Value {
     row.get(name)
         .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
-}
-
-fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
-    match field(row, name) {
-        Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
-    }
 }
 
 fn integer(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> i64 {

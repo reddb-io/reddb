@@ -11,7 +11,6 @@
 //!     exceeding `handler_timeout` yields a 503 emitted over the TLS
 //!     stream; the permit drops; a follow-up TLS request succeeds.
 
-#[allow(dead_code)]
 mod support;
 
 use std::io::{Read, Write};

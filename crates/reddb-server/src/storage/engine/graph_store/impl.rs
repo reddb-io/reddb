@@ -33,7 +33,6 @@ impl GraphStore {
             edge_pages: RwLock::new(vec![initial_edge_page]),
             current_node_page: AtomicU32::new(0),
             current_edge_page: AtomicU32::new(0),
-            stats: GraphStats::default(),
             node_count: AtomicU64::new(0),
             edge_count: AtomicU64::new(0),
         }
@@ -520,7 +519,6 @@ impl GraphStore {
             edge_pages: RwLock::new(edge_pages),
             current_node_page: AtomicU32::new(0),
             current_edge_page: AtomicU32::new(0),
-            stats: GraphStats::default(),
             node_count: AtomicU64::new(frame.node_count),
             edge_count: AtomicU64::new(frame.edge_count),
         };

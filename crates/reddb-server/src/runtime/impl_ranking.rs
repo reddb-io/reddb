@@ -49,7 +49,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &reddb_rql::ast::CreateMetricQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         super::metric_descriptor_catalog::create(
@@ -81,7 +81,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         req: super::ranking_descriptor_catalog::CreateRankingRequest,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::create(store.as_ref(), &req)?;
@@ -99,7 +99,7 @@ impl RedDBRuntime {
     /// `SHOW RANKINGS` — project the declared Ranking capabilities back as
     /// rows, so a declared capability is observable (the Analytics
     /// "prefer SELECT over admin verbs" rule).
-    pub(crate) fn execute_show_rankings(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
+    pub(crate) fn execute_show_rankings(&self, raw_query: &str) -> CommandResult {
         let store = self.inner.db.snapshot().store();
         let entries = super::ranking_descriptor_catalog::list(store.as_ref());
         let columns = vec![
@@ -143,7 +143,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         req: &reddb_rql::ast::RankOfQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
             .ok_or_else(|| {
@@ -171,7 +171,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         req: &reddb_rql::ast::RankRangeQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
             .ok_or_else(|| {
@@ -294,7 +294,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         req: &reddb_rql::ast::RankOfQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
             .ok_or_else(|| {
@@ -393,7 +393,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &reddb_rql::ast::AlterMetricQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         super::metric_descriptor_catalog::update(
@@ -415,7 +415,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &reddb_rql::ast::CreateSloQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         super::slo_descriptor_catalog::create(
@@ -437,7 +437,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: super::analytics_source_catalog::CreateAnalyticsSourceProfile,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> CommandResult {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         let profile = super::analytics_source_catalog::create(

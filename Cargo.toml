@@ -29,6 +29,7 @@ homepage = "https://github.com/reddb-io/reddb"
 repository = "https://github.com/reddb-io/reddb"
 
 [workspace.dependencies]
+thiserror = "2"
 tonic = { package = "reddb-io-tonic", version = "1.0", path = "crates/reddb-tonic", default-features = false }
 tonic-prost = { package = "reddb-io-tonic-prost", version = "1.0", path = "crates/reddb-tonic-prost" }
 reddb-client = { package = "reddb-io-client", version = "1.0", path = "crates/reddb-client" }

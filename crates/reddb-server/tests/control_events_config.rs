@@ -1,7 +1,10 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+#[path = "support/control_events.rs"]
+mod control_events_support;
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use control_events_support::{CapturingLedger, FailingLedger};
 use reddb_server::auth::policies::{EvalContext, Policy};
 use reddb_server::auth::registry::{
     ConfigRegistry, ConfigRegistryControl, ConfigRegistryDraft, EvidenceRequirement, Mutability,
@@ -10,94 +13,32 @@ use reddb_server::auth::registry::{
 use reddb_server::auth::store::{AuthStore, PrincipalRef};
 use reddb_server::auth::{AuthConfig, Role, UserId};
 use reddb_server::runtime::control_events::{
-    ActorRef, ControlEvent, ControlEventCtx, ControlEventError, ControlEventLedger, EventId,
-    EventKind, Outcome, Sensitivity,
+    ActorRef, ControlEvent, ControlEventCtx, ControlEventLedger, EventKind, Outcome, Sensitivity,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-#[derive(Debug, Clone)]
-struct CapturedEvent {
-    actor_kind: String,
-    kind: EventKind,
-    outcome: Outcome,
-    action: String,
-    resource: Option<String>,
-    reason: Option<String>,
-    fields: HashMap<String, Sensitivity>,
-}
-
-#[derive(Default)]
-struct CapturingLedger {
-    events: Mutex<Vec<CapturedEvent>>,
-}
-
-impl ControlEventLedger for CapturingLedger {
-    fn emit(
-        &self,
-        ctx: &ControlEventCtx<'_>,
-        event: ControlEvent,
-    ) -> Result<EventId, ControlEventError> {
-        self.events.lock().unwrap().push(CapturedEvent {
-            actor_kind: ctx.actor.kind_str().to_string(),
-            kind: event.kind,
-            outcome: event.outcome,
-            action: event.action.to_string(),
-            resource: event.resource,
-            reason: event.reason,
-            fields: event.fields,
-        });
-        Ok(EventId("captured".to_string()))
-    }
-}
-
-struct FailingLedger;
-
-impl ControlEventLedger for FailingLedger {
-    fn emit(
-        &self,
-        _ctx: &ControlEventCtx<'_>,
-        _event: ControlEvent,
-    ) -> Result<EventId, ControlEventError> {
-        Err(ControlEventError::Persistence("ledger down".to_string()))
-    }
-}
-
-fn runtime_with_ledger(ledger: Arc<dyn ControlEventLedger>) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
-    rt.replace_control_event_ledger_for_tests(ledger);
-    rt
-}
-
-fn compliance_runtime_with_ledger(ledger: Arc<dyn ControlEventLedger>) -> RedDBRuntime {
+fn runtime_with_ledger(ledger: Arc<dyn ControlEventLedger>, compliance: bool) -> RedDBRuntime {
     let mut options = RedDBOptions::in_memory();
-    options.control_events.compliance_mode = true;
+    options.control_events.compliance_mode = compliance;
     let rt = RedDBRuntime::with_options(options).expect("runtime");
     rt.replace_control_event_ledger_for_tests(ledger);
     rt
 }
 
-fn allow_registry_policy(id: &str) -> Policy {
-    Policy::from_json_str(&format!(
-        r#"{{
-            "id":"{id}",
-            "version":1,
-            "statements":[{{
-                "effect":"allow",
-                "actions":["red.registry:*"],
-                "resources":["registry:*"]
-            }}]
-        }}"#
-    ))
-    .unwrap()
-}
-
-fn attach_policy(auth: &AuthStore, user: &UserId, policy: Policy) {
-    let id = policy.id.clone();
+fn grant_registry_admin(auth: &AuthStore, user_name: &str) -> UserId {
+    let user = UserId::platform(user_name);
+    auth.create_admin_user(user_name, "p", Role::Admin, None)
+        .unwrap();
+    let policy = Policy::from_json_str(
+        r#"{"id":"p-registry","version":1,"statements":[{"effect":"allow","actions":["red.registry:*"],"resources":["registry:*"]}]}"#,
+    )
+    .unwrap();
     auth.put_policy(policy).expect("put policy");
-    auth.attach_policy(PrincipalRef::User(user.clone()), &id)
+    auth.attach_policy(PrincipalRef::User(user.clone()), "p-registry")
         .expect("attach policy");
+    user
 }
 
 fn registry_ctx() -> EvalContext {
@@ -122,29 +63,7 @@ fn managed_config_draft(id: &str) -> ConfigRegistryDraft {
     }
 }
 
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
-}
-
-fn last_event(ledger: &CapturingLedger) -> CapturedEvent {
-    ledger.events.lock().unwrap().last().unwrap().clone()
-}
-
-fn captured_config_events(ledger: &CapturingLedger) -> Vec<CapturedEvent> {
-    ledger
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|event| event.action.starts_with("config:"))
-        .cloned()
-        .collect()
-}
-
-fn assert_raw_field(event: &CapturedEvent, name: &str, expected: &str) {
+fn assert_raw_field(event: &ControlEvent, name: &str, expected: &str) {
     match event.fields.get(name) {
         Some(Sensitivity::Raw(value)) => assert_eq!(value, expected),
         other => panic!("expected raw {name}={expected}, got {other:?}"),
@@ -154,36 +73,43 @@ fn assert_raw_field(event: &CapturedEvent, name: &str, expected: &str) {
 #[test]
 fn put_and_delete_config_emit_allowed_events_with_hashed_payload() {
     let ledger = Arc::new(CapturingLedger::default());
-    let rt = runtime_with_ledger(ledger.clone());
+    let rt = runtime_with_ledger(ledger.clone(), false);
 
     rt.execute_query("PUT CONFIG app_settings api_key = 'hunter2'")
         .expect("put config");
     rt.execute_query("DELETE CONFIG app_settings api_key")
         .expect("delete config");
 
-    let events: Vec<_> = captured_config_events(&ledger)
-        .into_iter()
-        .filter(|event| event.resource.as_deref() == Some("config:app_settings.api_key"))
+    let guard = ledger.events.lock().unwrap();
+    let events: Vec<&ControlEvent> = guard
+        .iter()
+        .map(|(_, e)| e)
+        .filter(|e| {
+            e.action.starts_with("config:")
+                && e.resource.as_deref() == Some("config:app_settings.api_key")
+        })
         .collect();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].kind, EventKind::ConfigWrite);
-    assert_eq!(events[0].outcome, Outcome::Allowed);
-    assert_eq!(events[0].action, "config:write");
+    assert_eq!(
+        (events[0].kind, events[0].outcome, events[0].action.as_ref()),
+        (EventKind::ConfigWrite, Outcome::Allowed, "config:write")
+    );
     assert_eq!(
         events[0].resource.as_deref(),
         Some("config:app_settings.api_key")
     );
-    assert_raw_field(&events[0], "resource_type", "config_key");
-    assert_raw_field(&events[0], "id", "api_key");
-    assert_raw_field(&events[0], "managed", "false");
+    assert_raw_field(events[0], "resource_type", "config_key");
+    assert_raw_field(events[0], "id", "api_key");
+    assert_raw_field(events[0], "managed", "false");
     assert!(matches!(
         events[0].fields.get("payload"),
         Some(Sensitivity::Hashed { .. })
     ));
 
-    assert_eq!(events[1].kind, EventKind::ConfigDelete);
-    assert_eq!(events[1].outcome, Outcome::Allowed);
-    assert_eq!(events[1].action, "config:delete");
+    assert_eq!(
+        (events[1].kind, events[1].outcome, events[1].action.as_ref()),
+        (EventKind::ConfigDelete, Outcome::Allowed, "config:delete")
+    );
     assert!(matches!(
         events[1].fields.get("payload"),
         Some(Sensitivity::Hashed { .. })
@@ -193,12 +119,9 @@ fn put_and_delete_config_emit_allowed_events_with_hashed_payload() {
 #[test]
 fn managed_config_gate_denial_emits_denied_event() {
     let ledger = Arc::new(CapturingLedger::default());
-    let rt = runtime_with_ledger(ledger.clone());
+    let rt = runtime_with_ledger(ledger.clone(), false);
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-    let seeder = UserId::platform("seeder");
-    auth.create_admin_user("seeder", "p", Role::Admin, None)
-        .unwrap();
-    attach_policy(&auth, &seeder, allow_registry_policy("p-registry"));
+    let seeder = grant_registry_admin(&auth, "seeder");
     auth.create_user("alice", "p", Role::Admin).unwrap();
     rt.set_auth_store(auth.clone());
     rt.config_registry()
@@ -211,35 +134,39 @@ fn managed_config_gate_denial_emits_denied_event() {
         )
         .expect("register managed config");
 
-    let err = as_user("alice", Role::Admin, || {
-        rt.execute_query("PUT CONFIG app_settings managed_flag = true")
-    })
-    .expect_err("managed config write must be denied");
+    set_current_auth_identity("alice".to_string(), Role::Admin);
+    let err = rt
+        .execute_query("PUT CONFIG app_settings managed_flag = true")
+        .expect_err("managed config write must be denied");
+    clear_current_auth_identity();
     assert!(
         err.to_string().contains("managed config mutation blocked"),
         "{err}"
     );
 
-    let event = captured_config_events(&ledger)
-        .into_iter()
-        .find(|event| {
-            event.outcome == Outcome::Denied
-                && event
-                    .reason
+    let guard = ledger.events.lock().unwrap();
+    let (_, event) = guard
+        .iter()
+        .find(|(_, e)| {
+            e.action.starts_with("config:")
+                && e.outcome == Outcome::Denied
+                && e.reason
                     .as_deref()
                     .unwrap_or_default()
                     .contains("managed config mutation blocked")
         })
         .expect("managed denial event");
-    assert_eq!(event.kind, EventKind::ConfigWrite);
-    assert_eq!(event.outcome, Outcome::Denied);
+    assert_eq!(
+        (event.kind, event.outcome),
+        (EventKind::ConfigWrite, Outcome::Denied)
+    );
     assert!(event
         .reason
         .as_ref()
         .unwrap()
         .contains("required policy permission was denied"));
-    assert_raw_field(&event, "id", "managed_flag");
-    assert_raw_field(&event, "managed", "true");
+    assert_raw_field(event, "id", "managed_flag");
+    assert_raw_field(event, "managed", "true");
     assert!(matches!(
         event.fields.get("payload"),
         Some(Sensitivity::Hashed { .. })
@@ -249,23 +176,29 @@ fn managed_config_gate_denial_emits_denied_event() {
 #[test]
 fn config_write_validation_error_emits_error_event() {
     let ledger = Arc::new(CapturingLedger::default());
-    let rt = runtime_with_ledger(ledger.clone());
+    let rt = runtime_with_ledger(ledger.clone(), false);
 
     let err = rt
         .execute_query("PUT CONFIG app_settings callback = 'not-a-url' WITH TYPE url")
         .expect_err("invalid url should fail");
     assert!(err.to_string().contains("CONFIG value type mismatch"));
 
-    let event = last_event(&ledger);
-    assert_eq!(event.kind, EventKind::ConfigWrite);
-    assert_eq!(event.outcome, Outcome::Error);
-    assert_eq!(event.action, "config:write");
-    assert!(event.reason.unwrap().contains("CONFIG value type mismatch"));
+    let guard = ledger.events.lock().unwrap();
+    let (_, event) = guard.last().unwrap();
+    assert_eq!(
+        (event.kind, event.outcome, event.action.as_ref()),
+        (EventKind::ConfigWrite, Outcome::Error, "config:write")
+    );
+    assert!(event
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("CONFIG value type mismatch"));
 }
 
 #[test]
 fn compliance_mode_rolls_back_config_write_when_allowed_event_fails() {
-    let rt = compliance_runtime_with_ledger(Arc::new(FailingLedger));
+    let rt = runtime_with_ledger(Arc::new(FailingLedger), true);
 
     let err = rt
         .execute_query("PUT CONFIG app_settings api_key = 'hunter2'")
@@ -287,11 +220,7 @@ fn registry_supersede_emits_allowed_event_and_bootstrap_actor_is_system() {
     let store = AuthStore::new(AuthConfig::default());
     let registry = ConfigRegistry::new();
     let ledger = CapturingLedger::default();
-    let actor = UserId::platform("bootstrap");
-    store
-        .create_admin_user("bootstrap", "p", Role::Admin, None)
-        .unwrap();
-    attach_policy(&store, &actor, allow_registry_policy("p-registry"));
+    let actor = grant_registry_admin(&store, "bootstrap");
     let event_ctx = ControlEventCtx {
         actor: ActorRef::System("bootstrap"),
         scope: None,
@@ -330,14 +259,24 @@ fn registry_supersede_emits_allowed_event_and_bootstrap_actor_is_system() {
 
     let events = ledger.events.lock().unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].actor_kind, "system");
-    assert_eq!(events[0].outcome, Outcome::Allowed);
-    assert_eq!(events[0].action, "red.registry:register");
-    assert_eq!(events[1].actor_kind, "system");
-    assert_eq!(events[1].outcome, Outcome::Allowed);
-    assert_eq!(events[1].action, "red.registry:supersede");
+    assert_eq!(
+        (
+            events[0].0.as_str(),
+            events[0].1.outcome,
+            events[0].1.action.as_ref()
+        ),
+        ("system", Outcome::Allowed, "red.registry:register")
+    );
+    assert_eq!(
+        (
+            events[1].0.as_str(),
+            events[1].1.outcome,
+            events[1].1.action.as_ref()
+        ),
+        ("system", Outcome::Allowed, "red.registry:supersede")
+    );
     assert!(matches!(
-        events[1].fields.get("payload"),
+        events[1].1.fields.get("payload"),
         Some(Sensitivity::Hashed { .. })
     ));
 }

@@ -3,8 +3,6 @@
 //! Payload layout v1:
 //! `u32 sql_len` + UTF-8 SQL + `u32 param_count` + encoded values.
 
-use std::fmt;
-
 pub const FEATURE_PARAMS: u32 = 0x0000_0001;
 pub const MAX_PARAM_COUNT: usize = 65_536;
 
@@ -35,36 +33,25 @@ pub enum ParamValue {
     Uuid([u8; 16]),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParamCodecError {
+    #[error("{0} is too large for RedWire v1")]
     LengthOverflow(&'static str),
+    #[error("param_count {0} exceeds RedWire v1 limit")]
     ParamCountOverLimit(u32),
+    #[error("truncated {0}")]
     Truncated(&'static str),
+    #[error("{0} must be valid UTF-8")]
     InvalidUtf8(&'static str),
+    #[error("invalid bool payload byte {0}")]
     InvalidBool(u8),
+    #[error("unknown parameter value tag 0x{0:02x}")]
     UnknownTag(u8),
+    #[error("invalid QueryWithParams options extension")]
     InvalidOptionsMagic,
+    #[error("{0} trailing bytes after payload")]
     TrailingBytes(usize),
 }
-
-impl fmt::Display for ParamCodecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LengthOverflow(field) => write!(f, "{field} is too large for RedWire v1"),
-            Self::ParamCountOverLimit(count) => {
-                write!(f, "param_count {count} exceeds RedWire v1 limit")
-            }
-            Self::Truncated(field) => write!(f, "truncated {field}"),
-            Self::InvalidUtf8(field) => write!(f, "{field} must be valid UTF-8"),
-            Self::InvalidBool(byte) => write!(f, "invalid bool payload byte {byte}"),
-            Self::UnknownTag(tag) => write!(f, "unknown parameter value tag 0x{tag:02x}"),
-            Self::InvalidOptionsMagic => write!(f, "invalid QueryWithParams options extension"),
-            Self::TrailingBytes(count) => write!(f, "{count} trailing bytes after payload"),
-        }
-    }
-}
-
-impl std::error::Error for ParamCodecError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryWithParamsOptions {

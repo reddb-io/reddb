@@ -9,9 +9,7 @@
 //! `current()` returns one canonical holder + generation, and a
 //! refresh from the winner still works.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::replication::lease::{LeaseError, LeaseStore};
 use reddb::storage::backend::LocalBackend;

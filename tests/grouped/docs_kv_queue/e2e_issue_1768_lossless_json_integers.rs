@@ -1,10 +1,7 @@
+use crate::support::in_memory_runtime as runtime;
 use proptest::prelude::*;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn select_one(rt: &RedDBRuntime, sql: &str, alias: &str) -> Value {
     let page = rt.execute_query(sql).expect("SELECT should succeed");

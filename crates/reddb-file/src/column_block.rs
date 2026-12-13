@@ -10,33 +10,21 @@ pub const COLUMN_BLOCK_HEADER_LEN: usize = 52;
 pub const COLUMN_BLOCK_DIR_ENTRY_LEN: usize = 54;
 pub const COLUMN_BLOCK_FOOTER_LEN: usize = 24;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ColumnBlockFrameError {
+    #[error("column block truncated")]
     Truncated,
+    #[error("bad column block magic: {0:?}")]
     BadMagic([u8; 4]),
+    #[error("bad column block tail magic: {0:?}")]
     BadTailMagic([u8; 4]),
+    #[error("unsupported column block version: {0}")]
     UnsupportedVersion(u16),
+    #[error("column directory entry out of range")]
     BadDirectory,
+    #[error("column block checksum mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")]
     ChecksumMismatch { expected: u32, actual: u32 },
 }
-
-impl std::fmt::Display for ColumnBlockFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => write!(f, "column block truncated"),
-            Self::BadMagic(m) => write!(f, "bad column block magic: {m:?}"),
-            Self::BadTailMagic(m) => write!(f, "bad column block tail magic: {m:?}"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported column block version: {v}"),
-            Self::BadDirectory => write!(f, "column directory entry out of range"),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "column block checksum mismatch: expected 0x{expected:08X}, got 0x{actual:08X}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ColumnBlockFrameError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnBlockPart<'a> {
@@ -116,10 +104,31 @@ pub struct ColumnBlockGranuleBloom<'a> {
     pub blooms: Vec<&'a [u8]>,
 }
 
+fn le_u16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().expect("checked u16"))
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("checked u32"))
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("checked u64"))
+}
+
 pub fn column_block_crc32(data: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(data);
-    hasher.finalize()
+    crc32fast::hash(data)
+}
+
+fn write_opt_span(out: &mut Vec<u8>, cursor: &mut u64, slice: &[u8]) {
+    let (off, len) = if slice.is_empty() {
+        (0u64, 0u64)
+    } else {
+        (*cursor, slice.len() as u64)
+    };
+    out.extend_from_slice(&off.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    *cursor += len;
 }
 
 pub fn encode_column_block_frame(
@@ -134,72 +143,50 @@ pub fn encode_column_block_frame(
     let dir_off = COLUMN_BLOCK_HEADER_LEN;
     let dir_len = column_count * COLUMN_BLOCK_DIR_ENTRY_LEN;
     let streams_off = dir_off + dir_len;
-    let granule_region_off =
-        streams_off as u64 + columns.iter().map(|c| c.stream.len() as u64).sum::<u64>();
-    let bloom_region_off = granule_region_off
-        + columns
-            .iter()
-            .map(|c| c.granule_index.len() as u64)
-            .sum::<u64>();
+    let sum_len = |f: fn(&ColumnBlockPart<'_>) -> usize| columns.iter().map(f).sum::<usize>();
+    let (stream_bytes, granule_bytes, bloom_bytes) = (
+        sum_len(|c| c.stream.len()),
+        sum_len(|c| c.granule_index.len()),
+        sum_len(|c| c.granule_bloom.len()),
+    );
+    let granule_region_off = streams_off as u64 + stream_bytes as u64;
+    let bloom_region_off = granule_region_off + granule_bytes as u64;
 
     let mut out = Vec::with_capacity(
-        streams_off
-            + columns.iter().map(|c| c.stream.len()).sum::<usize>()
-            + columns.iter().map(|c| c.granule_index.len()).sum::<usize>()
-            + columns.iter().map(|c| c.granule_bloom.len()).sum::<usize>()
-            + COLUMN_BLOCK_FOOTER_LEN,
+        streams_off + stream_bytes + granule_bytes + bloom_bytes + COLUMN_BLOCK_FOOTER_LEN,
     );
-
     out.extend_from_slice(&COLUMN_BLOCK_MAGIC);
     out.extend_from_slice(&COLUMN_BLOCK_VERSION_V1.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&chunk_id.to_le_bytes());
-    out.extend_from_slice(&schema_ref.to_le_bytes());
-    out.extend_from_slice(&row_count.to_le_bytes());
+    for v in [chunk_id, schema_ref, row_count] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out.extend_from_slice(&(column_count as u32).to_le_bytes());
     out.extend_from_slice(&min_ts_ns.to_le_bytes());
     out.extend_from_slice(&max_ts_ns.to_le_bytes());
     debug_assert_eq!(out.len(), COLUMN_BLOCK_HEADER_LEN);
 
-    let mut cursor = streams_off as u64;
-    let mut granule_cursor = granule_region_off;
-    let mut bloom_cursor = bloom_region_off;
+    let (mut cursor, mut granule_cursor, mut bloom_cursor) =
+        (streams_off as u64, granule_region_off, bloom_region_off);
     for col in columns {
         out.extend_from_slice(&col.column_id.to_le_bytes());
         out.push(col.logical_type);
         out.push(col.codec_tag);
         out.extend_from_slice(&cursor.to_le_bytes());
         out.extend_from_slice(&(col.stream.len() as u64).to_le_bytes());
-        if col.granule_index.is_empty() {
-            out.extend_from_slice(&0u64.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        } else {
-            out.extend_from_slice(&granule_cursor.to_le_bytes());
-            out.extend_from_slice(&(col.granule_index.len() as u64).to_le_bytes());
-            granule_cursor += col.granule_index.len() as u64;
-        }
-        if col.granule_bloom.is_empty() {
-            out.extend_from_slice(&0u64.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        } else {
-            out.extend_from_slice(&bloom_cursor.to_le_bytes());
-            out.extend_from_slice(&(col.granule_bloom.len() as u64).to_le_bytes());
-            bloom_cursor += col.granule_bloom.len() as u64;
-        }
+        write_opt_span(&mut out, &mut granule_cursor, col.granule_index);
+        write_opt_span(&mut out, &mut bloom_cursor, col.granule_bloom);
         cursor += col.stream.len() as u64;
     }
     debug_assert_eq!(out.len(), streams_off);
-
     for col in columns {
         out.extend_from_slice(col.stream);
     }
     debug_assert_eq!(out.len() as u64, granule_region_off);
-
     for col in columns {
         out.extend_from_slice(col.granule_index);
     }
     debug_assert_eq!(out.len() as u64, bloom_region_off);
-
     for col in columns {
         out.extend_from_slice(col.granule_bloom);
     }
@@ -213,14 +200,12 @@ pub fn encode_column_block_frame(
 }
 
 pub fn peek_column_block_version(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() < COLUMN_BLOCK_HEADER_LEN + COLUMN_BLOCK_FOOTER_LEN {
+    if bytes.len() < COLUMN_BLOCK_HEADER_LEN + COLUMN_BLOCK_FOOTER_LEN
+        || bytes[0..4] != COLUMN_BLOCK_MAGIC
+    {
         return None;
     }
-    let magic: [u8; 4] = bytes[0..4].try_into().ok()?;
-    if magic != COLUMN_BLOCK_MAGIC {
-        return None;
-    }
-    Some(u16::from_le_bytes(bytes[4..6].try_into().ok()?))
+    Some(le_u16(bytes, 4))
 }
 
 pub fn decode_column_block_frame(
@@ -233,7 +218,7 @@ pub fn decode_column_block_frame(
     if magic != COLUMN_BLOCK_MAGIC {
         return Err(ColumnBlockFrameError::BadMagic(magic));
     }
-    let version = u16::from_le_bytes(bytes[4..6].try_into().expect("version length checked"));
+    let version = le_u16(bytes, 4);
     if version != COLUMN_BLOCK_VERSION_V1 {
         return Err(ColumnBlockFrameError::UnsupportedVersion(version));
     }
@@ -245,21 +230,9 @@ pub fn decode_column_block_frame(
     if tail_magic != COLUMN_BLOCK_MAGIC {
         return Err(ColumnBlockFrameError::BadTailMagic(tail_magic));
     }
-    let dir_off = u64::from_le_bytes(
-        bytes[footer_start..footer_start + 8]
-            .try_into()
-            .expect("footer length checked"),
-    ) as usize;
-    let dir_len = u64::from_le_bytes(
-        bytes[footer_start + 8..footer_start + 16]
-            .try_into()
-            .expect("footer length checked"),
-    ) as usize;
-    let stored_crc = u32::from_le_bytes(
-        bytes[footer_start + 16..footer_start + 20]
-            .try_into()
-            .expect("footer length checked"),
-    );
+    let dir_off = le_u64(bytes, footer_start) as usize;
+    let dir_len = le_u64(bytes, footer_start + 8) as usize;
+    let stored_crc = le_u32(bytes, footer_start + 16);
     let actual_crc = column_block_crc32(&bytes[..footer_start]);
     if actual_crc != stored_crc {
         return Err(ColumnBlockFrameError::ChecksumMismatch {
@@ -268,14 +241,10 @@ pub fn decode_column_block_frame(
         });
     }
 
-    let chunk_id = u64::from_le_bytes(bytes[8..16].try_into().expect("header length checked"));
-    let schema_ref = u64::from_le_bytes(bytes[16..24].try_into().expect("header length checked"));
-    let row_count = u64::from_le_bytes(bytes[24..32].try_into().expect("header length checked"));
-    let column_count =
-        u32::from_le_bytes(bytes[32..36].try_into().expect("header length checked")) as usize;
-    let min_ts_ns = u64::from_le_bytes(bytes[36..44].try_into().expect("header length checked"));
-    let max_ts_ns = u64::from_le_bytes(bytes[44..52].try_into().expect("header length checked"));
-
+    let (chunk_id, schema_ref, row_count) =
+        (le_u64(bytes, 8), le_u64(bytes, 16), le_u64(bytes, 24));
+    let column_count = le_u32(bytes, 32) as usize;
+    let (min_ts_ns, max_ts_ns) = (le_u64(bytes, 36), le_u64(bytes, 44));
     if dir_off != COLUMN_BLOCK_HEADER_LEN
         || dir_len != column_count * COLUMN_BLOCK_DIR_ENTRY_LEN
         || dir_off + dir_len > footer_start
@@ -286,69 +255,33 @@ pub fn decode_column_block_frame(
     let mut columns = Vec::with_capacity(column_count);
     for i in 0..column_count {
         let base = dir_off + i * COLUMN_BLOCK_DIR_ENTRY_LEN;
-        let column_id = u32::from_le_bytes(
-            bytes[base..base + 4]
-                .try_into()
-                .expect("directory length checked"),
-        );
-        let logical_type = bytes[base + 4];
-        let codec_tag = bytes[base + 5];
-        let stream_offset = u64::from_le_bytes(
-            bytes[base + 6..base + 14]
-                .try_into()
-                .expect("directory length checked"),
-        ) as usize;
-        let stream_len = u64::from_le_bytes(
-            bytes[base + 14..base + 22]
-                .try_into()
-                .expect("directory length checked"),
-        ) as usize;
-        let granule_off = u64::from_le_bytes(
-            bytes[base + 22..base + 30]
-                .try_into()
-                .expect("directory length checked"),
-        ) as usize;
-        let granule_len = u64::from_le_bytes(
-            bytes[base + 30..base + 38]
-                .try_into()
-                .expect("directory length checked"),
-        ) as usize;
-        let bloom_off = u64::from_le_bytes(
-            bytes[base + 38..base + 46]
-                .try_into()
-                .expect("directory length checked"),
-        ) as usize;
-        let bloom_len = u64::from_le_bytes(
-            bytes[base + 46..base + 54]
-                .try_into()
-                .expect("directory length checked"),
-        ) as usize;
-
+        let stream_off = le_u64(bytes, base + 6) as usize;
+        let stream_len = le_u64(bytes, base + 14) as usize;
         let stream_end =
-            checked_region_end(stream_offset, stream_len, dir_off, dir_len, footer_start)?;
-        let granule_index = if granule_len == 0 {
-            None
-        } else {
-            let end = checked_region_end(granule_off, granule_len, dir_off, dir_len, footer_start)?;
-            Some(&bytes[granule_off..end])
-        };
-        let granule_bloom = if bloom_len == 0 {
-            None
-        } else {
-            let end = checked_region_end(bloom_off, bloom_len, dir_off, dir_len, footer_start)?;
-            Some(&bytes[bloom_off..end])
-        };
-
+            checked_region_end(stream_off, stream_len, dir_off, dir_len, footer_start)?;
         columns.push(ColumnBlockColumn {
-            column_id,
-            logical_type,
-            codec_tag,
-            stream: &bytes[stream_offset..stream_end],
-            granule_index,
-            granule_bloom,
+            column_id: le_u32(bytes, base),
+            logical_type: bytes[base + 4],
+            codec_tag: bytes[base + 5],
+            stream: &bytes[stream_off..stream_end],
+            granule_index: opt_region(
+                bytes,
+                le_u64(bytes, base + 22) as usize,
+                le_u64(bytes, base + 30) as usize,
+                dir_off,
+                dir_len,
+                footer_start,
+            )?,
+            granule_bloom: opt_region(
+                bytes,
+                le_u64(bytes, base + 38) as usize,
+                le_u64(bytes, base + 46) as usize,
+                dir_off,
+                dir_len,
+                footer_start,
+            )?,
         });
     }
-
     Ok(ColumnBlockFrame {
         chunk_id,
         schema_ref,
@@ -357,6 +290,22 @@ pub fn decode_column_block_frame(
         max_ts_ns,
         columns,
     })
+}
+
+fn opt_region(
+    bytes: &[u8],
+    off: usize,
+    len: usize,
+    dir_off: usize,
+    dir_len: usize,
+    footer_start: usize,
+) -> Result<Option<&[u8]>, ColumnBlockFrameError> {
+    if len == 0 {
+        Ok(None)
+    } else {
+        let end = checked_region_end(off, len, dir_off, dir_len, footer_start)?;
+        Ok(Some(&bytes[off..end]))
+    }
 }
 
 fn checked_region_end(
@@ -376,11 +325,14 @@ fn checked_region_end(
 }
 
 pub fn encode_column_block_granule_index_blob(index: &ColumnBlockGranuleIndex) -> Vec<u8> {
-    let w = index.value_width as usize;
-    let mut out = Vec::with_capacity(12 + index.granules.len() * w * 2);
-    out.extend_from_slice(&index.granule_size.to_le_bytes());
-    out.extend_from_slice(&index.value_width.to_le_bytes());
-    out.extend_from_slice(&(index.granules.len() as u32).to_le_bytes());
+    let mut out = Vec::with_capacity(12 + index.granules.len() * index.value_width as usize * 2);
+    for v in [
+        index.granule_size,
+        index.value_width,
+        index.granules.len() as u32,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     for g in &index.granules {
         out.extend_from_slice(&g.min);
         out.extend_from_slice(&g.max);
@@ -394,28 +346,19 @@ pub fn decode_column_block_granule_index_view(
     if bytes.len() < 12 {
         return Err(ColumnBlockFrameError::BadDirectory);
     }
-    let granule_size =
-        u32::from_le_bytes(bytes[0..4].try_into().expect("index header length checked"));
-    let value_width =
-        u32::from_le_bytes(bytes[4..8].try_into().expect("index header length checked"));
-    let count = u32::from_le_bytes(
-        bytes[8..12]
-            .try_into()
-            .expect("index header length checked"),
-    ) as usize;
+    let (granule_size, value_width, count) = (
+        le_u32(bytes, 0),
+        le_u32(bytes, 4),
+        le_u32(bytes, 8) as usize,
+    );
     let w = value_width as usize;
     if w == 0 {
         return Err(ColumnBlockFrameError::BadDirectory);
     }
-    let entry_width = w
+    let need = w
         .checked_mul(2)
-        .ok_or(ColumnBlockFrameError::BadDirectory)?;
-    let need = 12usize
-        .checked_add(
-            count
-                .checked_mul(entry_width)
-                .ok_or(ColumnBlockFrameError::BadDirectory)?,
-        )
+        .and_then(|ew| count.checked_mul(ew))
+        .and_then(|n| 12usize.checked_add(n))
         .ok_or(ColumnBlockFrameError::BadDirectory)?;
     if bytes.len() < need {
         return Err(ColumnBlockFrameError::BadDirectory);
@@ -461,30 +404,18 @@ pub fn decode_column_block_granule_bloom_blob(
     if bytes.len() < 8 {
         return Err(ColumnBlockFrameError::BadDirectory);
     }
-    let granule_size =
-        u32::from_le_bytes(bytes[0..4].try_into().expect("bloom header length checked"));
-    let count =
-        u32::from_le_bytes(bytes[4..8].try_into().expect("bloom header length checked")) as usize;
+    let (granule_size, count) = (le_u32(bytes, 0), le_u32(bytes, 4) as usize);
     let mut blooms = Vec::with_capacity(count);
     let mut cur = 8;
     for _ in 0..count {
         if cur + 4 > bytes.len() {
             return Err(ColumnBlockFrameError::BadDirectory);
         }
-        let num_blocks = u32::from_le_bytes(
-            bytes[cur..cur + 4]
-                .try_into()
-                .expect("bloom block-count length checked"),
-        ) as usize;
-        let bloom_len = 4usize
-            .checked_add(
-                num_blocks
-                    .checked_mul(32)
-                    .ok_or(ColumnBlockFrameError::BadDirectory)?,
-            )
-            .ok_or(ColumnBlockFrameError::BadDirectory)?;
-        let end = cur
-            .checked_add(bloom_len)
+        let num_blocks = le_u32(bytes, cur) as usize;
+        let end = num_blocks
+            .checked_mul(32)
+            .and_then(|n| 4usize.checked_add(n))
+            .and_then(|len| cur.checked_add(len))
             .ok_or(ColumnBlockFrameError::BadDirectory)?;
         if end > bytes.len() {
             return Err(ColumnBlockFrameError::BadDirectory);
@@ -502,11 +433,24 @@ pub fn decode_column_block_granule_bloom_blob(
 mod tests {
     use super::*;
 
+    fn sample_index() -> ColumnBlockGranuleIndex {
+        ColumnBlockGranuleIndex {
+            granule_size: 128,
+            value_width: 2,
+            granules: vec![ColumnBlockGranuleStats {
+                min: vec![1, 2],
+                max: vec![3, 4],
+            }],
+        }
+    }
+
     #[test]
     fn frame_round_trips_header_directory_and_slices() {
-        let stream = b"stream";
-        let granule = b"granule";
-        let bloom = b"\x01\0\0\0................................";
+        let (stream, granule, bloom) = (
+            b"stream",
+            b"granule",
+            b"\x01\0\0\0................................",
+        );
         let encoded = encode_column_block_frame(
             42,
             7,
@@ -522,14 +466,12 @@ mod tests {
                 granule_bloom: bloom,
             }],
         );
-
         assert_eq!(
             peek_column_block_version(&encoded),
             Some(COLUMN_BLOCK_VERSION_V1)
         );
         let decoded = decode_column_block_frame(&encoded).unwrap();
-        assert_eq!(decoded.chunk_id, 42);
-        assert_eq!(decoded.columns[0].column_id, 3);
+        assert_eq!((decoded.chunk_id, decoded.columns[0].column_id), (42, 3));
         assert_eq!(decoded.columns[0].stream, stream);
         assert_eq!(decoded.columns[0].granule_index, Some(&granule[..]));
         assert_eq!(decoded.columns[0].granule_bloom, Some(&bloom[..]));
@@ -547,41 +489,39 @@ mod tests {
 
     #[test]
     fn granule_index_blob_round_trips() {
-        let index = ColumnBlockGranuleIndex {
-            granule_size: 128,
-            value_width: 2,
-            granules: vec![ColumnBlockGranuleStats {
-                min: vec![1, 2],
-                max: vec![3, 4],
-            }],
-        };
-        let encoded = encode_column_block_granule_index_blob(&index);
+        let index = sample_index();
         assert_eq!(
-            decode_column_block_granule_index_blob(&encoded).unwrap(),
+            decode_column_block_granule_index_blob(&encode_column_block_granule_index_blob(&index))
+                .unwrap(),
             index
         );
     }
 
     #[test]
     fn granule_index_view_borrows_entries_and_rejects_bad_lengths() {
-        let index = ColumnBlockGranuleIndex {
-            granule_size: 128,
-            value_width: 2,
-            granules: vec![ColumnBlockGranuleStats {
-                min: vec![1, 2],
-                max: vec![3, 4],
-            }],
-        };
+        let index = sample_index();
         let encoded = encode_column_block_granule_index_blob(&index);
         let view = decode_column_block_granule_index_view(&encoded).expect("borrowed index");
-        assert_eq!(view.granule_size(), 128);
-        assert_eq!(view.value_width(), 2);
-        assert_eq!(view.granule_count(), 1);
+        assert_eq!(
+            (
+                view.granule_size(),
+                view.value_width(),
+                view.granule_count()
+            ),
+            (128, 2, 1)
+        );
         let (min, max) = view.granules().next().expect("one entry");
-        assert_eq!(min, index.granules[0].min);
-        assert_eq!(max, index.granules[0].max);
-        assert_eq!(min.as_ptr(), encoded[12..].as_ptr());
-        assert_eq!(max.as_ptr(), encoded[14..].as_ptr());
+        assert_eq!(
+            (min, max),
+            (
+                index.granules[0].min.as_slice(),
+                index.granules[0].max.as_slice()
+            )
+        );
+        assert_eq!(
+            (min.as_ptr(), max.as_ptr()),
+            (encoded[12..].as_ptr(), encoded[14..].as_ptr())
+        );
         for length in 0..encoded.len() {
             assert!(decode_column_block_granule_index_view(&encoded[..length]).is_err());
         }
@@ -598,8 +538,7 @@ mod tests {
             granules: Vec::new(),
         });
         let view = decode_column_block_granule_index_view(&empty).expect("empty index");
-        assert_eq!(view.granule_count(), 0);
-        assert_eq!(view.granules().count(), 0);
+        assert_eq!((view.granule_count(), view.granules().count()), (0, 0));
     }
 
     #[test]
@@ -608,7 +547,6 @@ mod tests {
         one[0] = 1;
         let encoded = encode_column_block_granule_bloom_blob(64, &[&one[..]]);
         let decoded = decode_column_block_granule_bloom_blob(&encoded).unwrap();
-        assert_eq!(decoded.granule_size, 64);
-        assert_eq!(decoded.blooms, vec![&one[..]]);
+        assert_eq!((decoded.granule_size, decoded.blooms), (64, vec![&one[..]]));
     }
 }

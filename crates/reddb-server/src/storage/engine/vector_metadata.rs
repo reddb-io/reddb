@@ -43,10 +43,6 @@ struct KeyIndex {
 }
 
 impl KeyIndex {
-    fn new() -> Self {
-        Self::default()
-    }
-
     fn insert(&mut self, id: NodeId, value: &MetadataValue) {
         self.all_ids.insert(id);
         match value {

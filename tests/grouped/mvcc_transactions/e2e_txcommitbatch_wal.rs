@@ -1,10 +1,11 @@
 //! Atomic TxCommitBatch WAL recovery for autocommit table mutations.
 
-#[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
+#[path = "../../support/torn_commit.rs"]
+mod torn_commit;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -74,17 +75,6 @@ fn has_user_id(rt: &RedDBRuntime, table: &str, id: i64) -> bool {
             Some(Value::Integer(value)) if *value == id
         )
     })
-}
-
-fn truncate_wal_tail(path: &Path, bytes: u64) {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("open wal");
-    let len = file.metadata().expect("wal metadata").len();
-    file.set_len(len - bytes).expect("truncate wal");
-    file.sync_all().expect("sync truncated wal");
 }
 
 #[test]
@@ -176,7 +166,7 @@ fn truncated_commit_batch_is_absent_after_recovery() {
 
     std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
     let _ = std::fs::remove_file(&stable_db_image);
-    truncate_wal_tail(&db_wal_path(&db), 1);
+    torn_commit::tear_commit_batch(&db_wal_path(&db), "torn");
 
     {
         let rt = db_open(&db);

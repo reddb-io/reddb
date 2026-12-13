@@ -175,6 +175,10 @@ pub(crate) enum CompactPostings {
     #[default]
     Empty,
     One(EntityId),
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep singleton secondary-index postings inline in 16 bytes"
+    )]
     Many(Box<Vec<EntityId>>),
 }
 
@@ -662,44 +666,24 @@ impl HashIndex {
 }
 
 /// Hash index errors
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HashIndexError {
     /// Attempted to insert a duplicate key in a unique index
+    #[error("duplicate key in unique hash index")]
     DuplicateKey,
     /// An authoritative disk read or memory admission failed.
+    #[error("hash index read failed: {0}")]
     Read(String),
     /// A retry may reserve a larger bounded decode/candidate workspace.
+    #[error("hash index read needs {required_bytes} bytes; reserved workspace is {limit_bytes}")]
     ReadLimit {
         required_bytes: usize,
         limit_bytes: usize,
     },
     /// The requested index was not found in the manager registry.
+    #[error("hash index '{name}' was not found for collection '{collection}'")]
     MissingIndex { collection: String, name: String },
 }
-
-impl std::fmt::Display for HashIndexError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ReadLimit {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "hash index read needs {required_bytes} bytes; reserved workspace is {limit_bytes}"
-            ),
-            Self::Read(message) => write!(f, "hash index read failed: {message}"),
-            Self::DuplicateKey => write!(f, "duplicate key in unique hash index"),
-            Self::MissingIndex { collection, name } => {
-                write!(
-                    f,
-                    "hash index '{name}' was not found for collection '{collection}'"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for HashIndexError {}
 
 /// Configuration for a hash index
 #[derive(Debug, Clone)]

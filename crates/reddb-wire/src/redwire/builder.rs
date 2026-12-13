@@ -46,35 +46,20 @@ use super::frame::{Flags, Frame, MessageKind, FRAME_HEADER_SIZE, MAX_FRAME_SIZE}
 /// Distinct from [`crate::redwire::codec::FrameError`], which covers
 /// decode-side framing errors. The split keeps producer-side
 /// invariants (this) separate from consumer-side parsing (that).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BuildError {
     /// `kind()` was never called — a frame has no default kind so
     /// the builder refuses to guess.
+    #[error("FrameBuilder: kind() must be called before build()")]
     KindMissing,
     /// The encoded frame would exceed [`MAX_FRAME_SIZE`].
+    #[error("FrameBuilder: encoded frame size {encoded_len} exceeds MAX_FRAME_SIZE ({max})")]
     PayloadTooLarge { encoded_len: usize, max: u32 },
     /// Catalog cross-check failed: the requested flag set isn't in
     /// `MessageKind::allowed_flags()` for the chosen kind.
+    #[error("FrameBuilder: flag bits 0x{flags:02x} not allowed on kind {kind:?}")]
     FlagsNotAllowedForKind { kind: MessageKind, flags: u8 },
 }
-
-impl std::fmt::Display for BuildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::KindMissing => write!(f, "FrameBuilder: kind() must be called before build()"),
-            Self::PayloadTooLarge { encoded_len, max } => write!(
-                f,
-                "FrameBuilder: encoded frame size {encoded_len} exceeds MAX_FRAME_SIZE ({max})"
-            ),
-            Self::FlagsNotAllowedForKind { kind, flags } => write!(
-                f,
-                "FrameBuilder: flag bits 0x{flags:02x} not allowed on kind {kind:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for BuildError {}
 
 /// Compression intent recorded by `compress(true|false)`. The
 /// builder defers the actual zstd call to the codec but tracks

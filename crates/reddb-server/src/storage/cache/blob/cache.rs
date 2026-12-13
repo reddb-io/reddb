@@ -5,7 +5,7 @@
 //! collection backend.
 
 use super::config::{BlobCacheConfig, L2Compression, L2PromotionPolicy};
-use super::entry::{effective_expires_at_unix_ms, jitter_seed, Entry};
+use super::entry::Entry;
 use super::l2::BlobCacheL2;
 use super::l2_backend::BlobCacheL2Backend;
 use super::l2_store::StoreBlobCacheL2;
@@ -318,43 +318,19 @@ impl Default for BlobCachePolicy {
 impl BlobCachePolicy {
     // ----- builder-style setters (consuming) -----------------------------
 
-    pub fn ttl_ms(mut self, ttl_ms: u64) -> Self {
-        self.ttl_ms = Some(ttl_ms);
-        self
-    }
-
-    pub fn expires_at_unix_ms(mut self, expires_at_unix_ms: u64) -> Self {
-        self.expires_at_unix_ms = Some(expires_at_unix_ms);
-        self
-    }
-
-    pub fn max_blob_bytes(mut self, max_blob_bytes: usize) -> Self {
-        self.max_blob_bytes = Some(max_blob_bytes);
-        self
-    }
-
-    pub fn l1_admission(mut self, l1_admission: L1Admission) -> Self {
-        self.l1_admission = l1_admission;
-        self
-    }
-
-    pub fn priority(mut self, priority: u8) -> Self {
-        self.priority = priority;
-        self
-    }
-
-    pub fn version(mut self, version: u64) -> Self {
-        self.version = Some(version);
-        self
-    }
-
-    /// Replace the extended TTL knobs in one chainable call. Defaults to
-    /// [`ExtendedTtlPolicy::off`]; setting an active policy turns on the
-    /// idle / stale-serve / jitter behaviours in [`BlobCache::get`] and
-    /// [`BlobCache::put`] for entries written with this policy.
-    pub fn extended(mut self, extended: ExtendedTtlPolicy) -> Self {
-        self.extended = extended;
-        self
+    builder_methods! {
+        ttl_ms(ttl_ms: u64) => ttl_ms = Some(ttl_ms);
+        expires_at_unix_ms(expires_at_unix_ms: u64) =>
+            expires_at_unix_ms = Some(expires_at_unix_ms);
+        max_blob_bytes(max_blob_bytes: usize) => max_blob_bytes = Some(max_blob_bytes);
+        l1_admission(l1_admission: L1Admission) => l1_admission = l1_admission;
+        priority(priority: u8) => priority = priority;
+        version(version: u64) => version = Some(version);
+        /// Replace the extended TTL knobs in one chainable call. Defaults to
+        /// [`ExtendedTtlPolicy::off`]; setting an active policy turns on the
+        /// idle / stale-serve / jitter behaviours in [`BlobCache::get`] and
+        /// [`BlobCache::put`] for entries written with this policy.
+        extended(extended: ExtendedTtlPolicy) => extended = extended;
     }
 
     // ----- read-back accessors -------------------------------------------
@@ -459,32 +435,14 @@ impl BlobCacheStats {
         self.misses
     }
 
-    pub fn insertions(&self) -> u64 {
-        self.insertions
-    }
-
-    pub fn evictions(&self) -> u64 {
-        self.evictions
-    }
-
-    pub fn expirations(&self) -> u64 {
-        self.expirations
-    }
-
-    pub fn invalidations(&self) -> u64 {
-        self.invalidations
-    }
-
-    pub fn namespace_flushes(&self) -> u64 {
-        self.namespace_flushes
-    }
-
-    pub fn version_mismatches(&self) -> u64 {
-        self.version_mismatches
-    }
-
-    pub fn entries(&self) -> usize {
-        self.entries
+    accessors! {
+        insertions: u64,
+        evictions: u64,
+        expirations: u64,
+        invalidations: u64,
+        namespace_flushes: u64,
+        version_mismatches: u64,
+        entries: usize,
     }
 
     /// Bytes resident in L1. Returned as `u64` for symmetry with
@@ -493,32 +451,14 @@ impl BlobCacheStats {
         self.bytes_in_use as u64
     }
 
-    pub fn l1_bytes_max(&self) -> usize {
-        self.l1_bytes_max
-    }
-
-    pub fn namespace_bytes_max(&self) -> usize {
-        self.namespace_bytes_max
-    }
-
-    pub fn l2_bytes_in_use(&self) -> u64 {
-        self.l2_bytes_in_use
-    }
-
-    pub fn l2_bytes_max(&self) -> u64 {
-        self.l2_bytes_max
-    }
-
-    pub fn l2_full_rejections(&self) -> u64 {
-        self.l2_full_rejections
-    }
-
-    pub fn l2_metadata_reads(&self) -> u64 {
-        self.l2_metadata_reads
-    }
-
-    pub fn l2_negative_skips(&self) -> u64 {
-        self.l2_negative_skips
+    accessors! {
+        l1_bytes_max: usize,
+        namespace_bytes_max: usize,
+        l2_bytes_in_use: u64,
+        l2_bytes_max: u64,
+        l2_full_rejections: u64,
+        l2_metadata_reads: u64,
+        l2_negative_skips: u64,
     }
 
     /// Times the Bloom synopsis answered `MaybePresent` but the authoritative
@@ -800,6 +740,7 @@ impl BlobCache {
 
     /// Detach the internal store L2 backend and clear L1 entries before an
     /// online rebootstrap database swap so the old `UnifiedStore` can drop.
+    #[cfg(windows)]
     pub(crate) fn detach_internal_l2(&self) {
         *self.l2.write() = None;
         *self.internal_store.write() = None;

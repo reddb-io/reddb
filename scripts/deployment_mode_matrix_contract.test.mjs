@@ -49,15 +49,17 @@ test("CI and release both enforce the four-mode contract", () => {
   assert.match(ci, /test\/native-engine\.e2e\.test\.mjs/);
   assert.match(ci, /tests\/test_smoke\.py/);
   assert.match(ci, /cargo test --locked -p reddb-io-ffi/);
-  assert.match(ci, /Go embedded single-file journey[\s\S]*TestEmbeddedNativeABI/);
-  assert.match(ci, /\.NET embedded single-file journey[\s\S]*EmbeddedTests/);
-  assert.match(ci, /Java embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
-  assert.match(ci, /Kotlin embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
-  assert.match(ci, /Dart embedded single-file journey[\s\S]*embedded_test\.dart/);
-  assert.match(ci, /PHP embedded single-file journey[\s\S]*EmbeddedTest/);
-  assert.match(ci, /C\+\+ embedded single-file journey[\s\S]*embedded_test/);
-  assert.match(ci, /Zig connection routing contract[\s\S]*connect-contract/);
-  assert.match(ci, /Zig embedded single-file journey[\s\S]*embedded-test/);
+  assert.match(ci, /^\s*- uses: \.\/\.github\/actions\/test-native-drivers\s*$/m);
+  const nativeDrivers = read(".github/actions/test-native-drivers/action.yml");
+  assert.match(nativeDrivers, /Go embedded single-file journey[\s\S]*TestEmbeddedNativeABI/);
+  assert.match(nativeDrivers, /\.NET embedded single-file journey[\s\S]*EmbeddedTests/);
+  assert.match(nativeDrivers, /Java embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
+  assert.match(nativeDrivers, /Kotlin embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
+  assert.match(nativeDrivers, /Dart embedded single-file journey[\s\S]*embedded_test\.dart/);
+  assert.match(nativeDrivers, /PHP embedded single-file journey[\s\S]*EmbeddedTest/);
+  assert.match(nativeDrivers, /C\+\+ embedded single-file journey[\s\S]*embedded_test/);
+  assert.match(nativeDrivers, /Zig connection routing contract[\s\S]*connect-contract/);
+  assert.match(nativeDrivers, /Zig embedded single-file journey[\s\S]*embedded-test/);
   assert.match(release, /Package shared embedded ABI[\s\S]*reddb_abi_version/);
 });
 

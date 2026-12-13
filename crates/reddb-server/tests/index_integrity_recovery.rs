@@ -54,7 +54,7 @@ fn catalog_state(path: &Path) -> reddb_file::native_resume::CollectionResume {
         },
     )
     .expect("read catalog");
-    let catalog = pager.read_page(1).expect("catalog page");
+    let catalog = pager.read_manifest_page().expect("catalog page");
     let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
         .expect("decode catalog")
         .expect("resume catalog");
@@ -99,10 +99,13 @@ fn verify_rows(path: &Path, method: &str) {
             indexed.result.records[0].get("payload"),
             Some(&Value::text("current"))
         );
-        assert!(runtime
+        // User indexes can fall back to authoritative rows until the next
+        // checkpoint. Verify both the first read and the published repair.
+        runtime.checkpoint().expect("publish repaired index");
+        let findings = runtime
             .verify_persisted_indexes("records")
-            .expect("restored index must be complete, not just a scan fallback")
-            .is_empty());
+            .expect("verify repair");
+        assert!(findings.is_empty(), "{method}: {findings:?}");
         let scan = runtime
             .execute_query("SELECT id,org_id,payload FROM records ORDER BY id")
             .expect("all authoritative rows");
@@ -231,45 +234,23 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
             assert_eq!(tree.root_page_id(), root, "keep the catalog root valid");
             pager.sync().expect("persist valid checksums");
         }
-        // A structurally sound tree can be logically incomplete.
-        assert!(scrub_paged(&source)
-            .expect("physical scrub")
-            .trees
-            .findings
-            .is_empty());
-        let runtime = open(&source);
-        let findings = runtime
-            .verify_persisted_indexes("records")
-            .expect("logical scrub");
-        assert_eq!(findings.len(), 1, "{method}: {findings:?}");
-        assert_eq!(findings[0].index, "by_org");
-        assert!(
-            findings[0].reason.contains("missing or invalid posting"),
-            "{findings:?}"
-        );
-        runtime
-            .execute_query("DROP INDEX by_org ON records")
-            .expect("discard derived index");
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX by_org ON records (org_id) USING {method}"
-            ))
-            .expect("rebuild from authoritative rows");
-        runtime.checkpoint().expect("publish rebuilt index");
-        assert!(runtime
-            .verify_persisted_indexes("records")
-            .expect("verify repair")
-            .is_empty());
-        runtime
-            .graceful_shutdown(false)
-            .expect("close repaired database");
-        drop(runtime);
-        verify_rows(&source, method);
+        // Page checksums alone cannot authorize a different generation.
+        let physical = scrub_paged(&source).expect("physical scrub");
+        assert_eq!(physical.trees.findings.len(), 1, "{method}");
+        let finding = &physical.trees.findings[0];
+        assert_eq!(finding.tree, "secondary index by_org");
+        assert!(finding.reason.contains("generation proof"), "{finding:?}");
+        assert!(!physical.assets_verified);
+        let destination = directory.path().join("recovered");
+        let report = salvage_paged_indexes(&source, &destination).expect("rebuild index");
+        assert_eq!(report.indexes.len(), 1);
+        assert_eq!(report.indexes[0].index, "by_org");
+        verify_rows(&destination.join("source.rdb"), method);
     }
 }
 
 #[test]
-fn missing_persisted_index_tree_is_rebuilt_on_cold_open() {
+fn cold_open_reads_correctly_and_rebuilds_missing_index_by_checkpoint() {
     for method in ["HASH", "BTREE"] {
         let directory = tempfile::tempdir().expect("fixture");
         let source = directory.path().join("source.rdb");
@@ -292,7 +273,7 @@ fn missing_persisted_index_tree_is_rebuilt_on_cold_open() {
         assert_ne!(
             index_root(&source),
             0,
-            "cold boot must rebuild the missing tree"
+            "checkpoint must rebuild the missing tree"
         );
         let runtime = open(&source);
         assert!(runtime

@@ -98,44 +98,29 @@ pub struct CertIdentity {
 }
 
 /// Errors raised while validating a client certificate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CertAuthError {
     /// TLS layer validated the chain but the cert does not carry the
     /// identity field required by `identity_mode`.
+    #[error("client cert missing {0:?} identity field")]
     MissingIdentity(CertIdentityMode),
     /// `role_oid` was configured but the cert does not carry that
     /// extension.
+    #[error("client cert missing role extension {0}")]
     MissingRoleExtension(String),
     /// `map_to_existing_users` is on but no stored user matches.
+    #[error("cert user '{0}' not in auth store")]
     UnknownUser(String),
     /// Cert expired (wall-clock beyond `not_after`).
+    #[error("client cert expired at unix {not_after_unix_secs}")]
     Expired { not_after_unix_secs: i64 },
     /// Trust-bundle configuration failure (file missing / malformed).
+    #[error("trust bundle error: {0}")]
     TrustBundle(String),
     /// Arbitrary parse failure in the cert surface bytes.
+    #[error("cert parse error: {0}")]
     Parse(String),
 }
-
-impl std::fmt::Display for CertAuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CertAuthError::MissingIdentity(mode) => {
-                write!(f, "client cert missing {:?} identity field", mode)
-            }
-            CertAuthError::MissingRoleExtension(oid) => {
-                write!(f, "client cert missing role extension {oid}")
-            }
-            CertAuthError::UnknownUser(u) => write!(f, "cert user '{u}' not in auth store"),
-            CertAuthError::Expired {
-                not_after_unix_secs,
-            } => write!(f, "client cert expired at unix {not_after_unix_secs}"),
-            CertAuthError::TrustBundle(m) => write!(f, "trust bundle error: {m}"),
-            CertAuthError::Parse(m) => write!(f, "cert parse error: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for CertAuthError {}
 
 /// Subset of the cert surface the validator consumes. TLS listeners
 /// construct this from their `rustls::Certificate` payload via an
@@ -208,13 +193,14 @@ impl CertAuthenticator {
         };
 
         // Prefer persisted user role; fall back to cert-derived role.
-        let role = if self.config.map_to_existing_users {
-            match lookup_user(&username) {
-                Some(user) => user.role,
-                None => self.derive_role_from_cert(cert)?,
-            }
-        } else {
-            self.derive_role_from_cert(cert)?
+        let role = match self
+            .config
+            .map_to_existing_users
+            .then(|| lookup_user(&username))
+            .flatten()
+        {
+            Some(user) => user.role,
+            None => self.derive_role_from_cert(cert)?,
         };
 
         Ok(CertIdentity {
@@ -253,40 +239,44 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    const NOW: i64 = 1_000_000_000;
+
     fn base_cert() -> ParsedClientCert {
         ParsedClientCert {
-            subject_dn: "CN=alice,O=reddb,C=BR".to_string(),
-            common_name: Some("alice".to_string()),
-            san_rfc822: vec!["alice@example.com".to_string()],
-            serial_hex: "ABCDEF".to_string(),
+            subject_dn: "CN=alice,O=reddb,C=BR".into(),
+            common_name: Some("alice".into()),
+            san_rfc822: vec!["alice@example.com".into()],
+            serial_hex: "ABCDEF".into(),
             not_after_unix_secs: 2_000_000_000,
             extensions: HashMap::new(),
         }
     }
 
-    fn cfg(mode: CertIdentityMode) -> CertAuthConfig {
-        CertAuthConfig {
+    fn auth_with(
+        mode: CertIdentityMode,
+        mutate: impl FnOnce(&mut CertAuthConfig),
+    ) -> CertAuthenticator {
+        let mut config = CertAuthConfig {
             enabled: true,
             identity_mode: mode,
             ..CertAuthConfig::default()
-        }
+        };
+        mutate(&mut config);
+        CertAuthenticator::new(config)
     }
 
     #[test]
     fn common_name_maps_to_username() {
-        let auth = CertAuthenticator::new(cfg(CertIdentityMode::CommonName));
-        let id = auth
-            .validate(&base_cert(), 1_000_000_000, |_| None)
+        let id = auth_with(CertIdentityMode::CommonName, |_| {})
+            .validate(&base_cert(), NOW, |_| None)
             .unwrap();
-        assert_eq!(id.username, "alice");
-        assert_eq!(id.role, Role::Read);
+        assert_eq!((id.username.as_str(), id.role), ("alice", Role::Read));
     }
 
     #[test]
     fn san_rfc822_maps_to_email() {
-        let auth = CertAuthenticator::new(cfg(CertIdentityMode::SanRfc822Name));
-        let id = auth
-            .validate(&base_cert(), 1_000_000_000, |_| None)
+        let id = auth_with(CertIdentityMode::SanRfc822Name, |_| {})
+            .validate(&base_cert(), NOW, |_| None)
             .unwrap();
         assert_eq!(id.username, "alice@example.com");
     }
@@ -295,8 +285,9 @@ mod tests {
     fn missing_cn_field_rejected() {
         let mut cert = base_cert();
         cert.common_name = None;
-        let auth = CertAuthenticator::new(cfg(CertIdentityMode::CommonName));
-        let err = auth.validate(&cert, 1_000_000_000, |_| None).unwrap_err();
+        let err = auth_with(CertIdentityMode::CommonName, |_| {})
+            .validate(&cert, NOW, |_| None)
+            .unwrap_err();
         assert!(matches!(err, CertAuthError::MissingIdentity(_)));
     }
 
@@ -304,8 +295,9 @@ mod tests {
     fn expired_cert_rejected() {
         let mut cert = base_cert();
         cert.not_after_unix_secs = 500;
-        let auth = CertAuthenticator::new(cfg(CertIdentityMode::CommonName));
-        let err = auth.validate(&cert, 1_000, |_| None).unwrap_err();
+        let err = auth_with(CertIdentityMode::CommonName, |_| {})
+            .validate(&cert, 1_000, |_| None)
+            .unwrap_err();
         assert!(matches!(err, CertAuthError::Expired { .. }));
     }
 
@@ -313,24 +305,24 @@ mod tests {
     fn role_extension_overrides_default_role() {
         let mut cert = base_cert();
         cert.extensions
-            .insert("1.3.6.1.4.1.99999.1".to_string(), b"admin".to_vec());
-        let mut config = cfg(CertIdentityMode::CommonName);
-        config.role_oid = Some("1.3.6.1.4.1.99999.1".to_string());
-        config.map_to_existing_users = false;
-        let auth = CertAuthenticator::new(config);
-        let id = auth.validate(&cert, 1_000_000_000, |_| None).unwrap();
-        assert_eq!(id.role, Role::Admin);
+            .insert("1.3.6.1.4.1.99999.1".into(), b"admin".to_vec());
+        let auth = auth_with(CertIdentityMode::CommonName, |c| {
+            c.role_oid = Some("1.3.6.1.4.1.99999.1".into());
+            c.map_to_existing_users = false;
+        });
+        assert_eq!(
+            auth.validate(&cert, NOW, |_| None).unwrap().role,
+            Role::Admin
+        );
     }
 
     #[test]
     fn missing_role_extension_errors_when_configured() {
-        let mut config = cfg(CertIdentityMode::CommonName);
-        config.role_oid = Some("1.2.3".to_string());
-        config.map_to_existing_users = false;
-        let auth = CertAuthenticator::new(config);
-        let err = auth
-            .validate(&base_cert(), 1_000_000_000, |_| None)
-            .unwrap_err();
+        let auth = auth_with(CertIdentityMode::CommonName, |c| {
+            c.role_oid = Some("1.2.3".into());
+            c.map_to_existing_users = false;
+        });
+        let err = auth.validate(&base_cert(), NOW, |_| None).unwrap_err();
         assert!(matches!(err, CertAuthError::MissingRoleExtension(_)));
     }
 }

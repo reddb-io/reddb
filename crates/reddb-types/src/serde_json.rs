@@ -1024,7 +1024,6 @@ pub use crate::json;
 #[cfg(test)]
 mod json_macro_tests {
     use super::Value;
-    use crate::json;
 
     #[test]
     fn object_macro_supports_empty_and_non_empty_objects() {

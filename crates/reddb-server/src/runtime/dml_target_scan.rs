@@ -583,27 +583,13 @@ enum RowItemKind {
 
 fn row_item_kind(entity: &crate::storage::UnifiedEntity) -> Option<RowItemKind> {
     let row = entity.data.as_row()?;
-    let is_kv = row.named.as_ref().is_some_and(|named| {
-        (named.len() == 2 && named.contains_key("key") && named.contains_key("value"))
-            || (named.len() == 1 && (named.contains_key("key") || named.contains_key("value")))
-    });
-    if is_kv {
-        return Some(RowItemKind::Kv);
-    }
-    let is_document = row
-        .named
-        .as_ref()
-        .is_some_and(|named| named.values().any(row_value_is_documentish))
-        || row.columns.iter().any(row_value_is_documentish);
-    if is_document {
-        Some(RowItemKind::Document)
+    Some(if reddb_engine::query::records::runtime_row_is_kv(row) {
+        RowItemKind::Kv
+    } else if reddb_engine::query::records::runtime_row_has_document_capability(row) {
+        RowItemKind::Document
     } else {
-        Some(RowItemKind::Row)
-    }
-}
-
-fn row_value_is_documentish(value: &Value) -> bool {
-    matches!(value, Value::Json(_) | Value::Blob(_))
+        RowItemKind::Row
+    })
 }
 
 fn extract_document_entity_id_from_filter(filter: Option<&Filter>) -> Option<u64> {

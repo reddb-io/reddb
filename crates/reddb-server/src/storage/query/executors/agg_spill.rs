@@ -60,16 +60,19 @@ pub trait Mergeable {
 }
 
 /// Errors raised by the spill helper.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SpillError {
     /// I/O failure writing or reading a spill batch.
+    #[error("spill i/o: {0}")]
     Io(std::io::Error),
     /// A single spill batch exceeds the configured memory limit
     /// even after offloading. Caller should fall back to
     /// sort-based aggregation.
+    #[error("spill batch {size} bytes exceeds limit {limit}")]
     BatchTooLarge { size: usize, limit: usize },
     /// Encoding / decoding of a key / state failed during
     /// round-trip.
+    #[error("spill codec: {0}")]
     Codec(String),
 }
 
@@ -78,20 +81,6 @@ impl From<std::io::Error> for SpillError {
         Self::Io(e)
     }
 }
-
-impl std::fmt::Display for SpillError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "spill i/o: {e}"),
-            Self::BatchTooLarge { size, limit } => {
-                write!(f, "spill batch {size} bytes exceeds limit {limit}")
-            }
-            Self::Codec(msg) => write!(f, "spill codec: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for SpillError {}
 
 /// A file becomes owned only after create_new succeeds. Ownership stays with
 /// the aggregator through every read/error path; readers close before cleanup.

@@ -218,12 +218,18 @@ mod tests {
                     |batch| {
                         expected.extend(batch.iter().map(|id| (*id, *collection)));
                         Ok(true)
-                    },
+                    }
                 )
                 .expect("complete cursor"));
         }
         expected.sort_unstable();
         expected
+    }
+
+    fn assert_unlocked(manager: &SegmentManager, source: &Weak<RwLock<GrowingSegment>>) {
+        assert!(manager.growing.try_write().is_some());
+        assert!(manager.sealed.try_write().is_some());
+        assert!(source.upgrade().expect("source").try_write().is_some());
     }
 
     #[test]
@@ -249,7 +255,7 @@ mod tests {
                 (index, manager)
             })
             .collect();
-        let keys = [EntityId::new(10), EntityId::new(20), EntityId::new(9999)];
+        let keys = [10, 20, 9999].map(EntityId::new);
         let expected = complete(&managers, &keys);
         let mut actual = Vec::new();
         assert!(SegmentManager::visit_ordered_graph_index_batches(
@@ -286,8 +292,7 @@ mod tests {
         let managers = [(0, Arc::clone(&first)), (1, Arc::clone(&second))];
         let keys = [10, 20, 30, 9999].map(EntityId::new);
         let expected = complete(&managers, &keys);
-        let mut actual = Vec::new();
-        let mut changed = false;
+        let (mut actual, mut changed) = (Vec::new(), false);
         assert!(SegmentManager::visit_ordered_graph_index_batches(
             &managers,
             GraphEntityKind::Edge,
@@ -324,18 +329,19 @@ mod tests {
         let source = Arc::downgrade(manager.growing.read().as_ref().expect("growing source"));
         let owners = source.strong_count();
         let managers = [(0, Arc::clone(&manager))];
-        let keys = [EntityId::new(10), EntityId::new(20)];
-        let denied = SegmentManager::visit_ordered_graph_index_batches(
-            &managers,
-            GraphEntityKind::Edge,
-            &keys,
-            || true,
-            |_| Err("memory denied"),
-            |_| panic!("no delivery after admission failure"),
+        let keys = [10, 20].map(EntityId::new);
+        assert_eq!(
+            SegmentManager::visit_ordered_graph_index_batches(
+                &managers,
+                GraphEntityKind::Edge,
+                &keys,
+                || true,
+                |_| Err("memory denied"),
+                |_| panic!("no delivery after admission failure"),
+            ),
+            Err("memory denied")
         );
-        assert_eq!(denied, Err("memory denied"));
-        let mut work = 0;
-        let mut delivered = 0;
+        let (mut work, mut delivered) = (0, 0);
         assert!(!SegmentManager::visit_ordered_graph_index_batches(
             &managers,
             GraphEntityKind::Edge,
@@ -352,23 +358,23 @@ mod tests {
         )
         .expect("cancelled"));
         assert_eq!(delivered, 0, "cancelled partial batch stays private");
-        let stopped = SegmentManager::visit_ordered_graph_index_batches(
-            &managers,
-            GraphEntityKind::Edge,
-            &keys,
-            || true,
-            |_| {
-                assert!(manager.growing.try_write().is_some());
-                assert!(manager.sealed.try_write().is_some());
-                assert!(source.upgrade().expect("source").try_write().is_some());
-                Ok(())
-            },
-            |batch| {
-                delivered += batch.len();
-                Err("consumer error")
-            },
+        assert_eq!(
+            SegmentManager::visit_ordered_graph_index_batches(
+                &managers,
+                GraphEntityKind::Edge,
+                &keys,
+                || true,
+                |_| {
+                    assert_unlocked(&manager, &source);
+                    Ok(())
+                },
+                |batch| {
+                    delivered += batch.len();
+                    Err("consumer error")
+                },
+            ),
+            Err("consumer error")
         );
-        assert_eq!(stopped, Err("consumer error"));
         assert_eq!(delivered, SCAN_BATCH_SIZE);
         assert_eq!(
             source.strong_count(),
@@ -409,15 +415,12 @@ mod tests {
             manager.delete(EntityId::new(id)).expect("fragment");
         }
         let source = Arc::downgrade(&manager.sealed.read()[0]);
-        let mut changed = false;
-        let mut actual = Vec::new();
+        let (mut changed, mut actual) = (false, Vec::new());
         assert!(SegmentManager::visit_ordered_graph_index_batches(
-            &[(0, Arc::clone(&manager))], GraphEntityKind::Edge, &[EntityId::new(10), EntityId::new(20)],
+            &[(0, Arc::clone(&manager))], GraphEntityKind::Edge, &[10, 20].map(EntityId::new),
             || true, |_| Ok::<_, ()>(()),
             |batch| {
-                assert!(manager.growing.try_write().is_some());
-                assert!(manager.sealed.try_write().is_some());
-                assert!(source.upgrade().expect("source pinned").try_write().is_some());
+                assert_unlocked(&manager, &source);
                 if !changed {
                     changed = true;
                     let mut ticks = 0;
@@ -440,7 +443,8 @@ mod tests {
                 }
                 Ok(true)
             },
-        ).expect("merge with consolidation"));
+        )
+        .expect("merge with consolidation"));
         let expected: Vec<_> = (301..=1024).flat_map(|id| [id, id]).collect();
         assert_eq!(actual, expected);
         assert!(

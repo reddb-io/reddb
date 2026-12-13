@@ -18,7 +18,6 @@ pub struct TempDataPath {
 }
 
 impl TempDataPath {
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -56,7 +55,6 @@ pub fn temp_data_path(name: &str) -> TempDataPath {
     TempDataPath { _dir: dir, path }
 }
 
-#[allow(dead_code)]
 pub fn cleanup(data_path: &Path) {
     let _ = fs::remove_file(data_path);
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(data_path));
@@ -67,7 +65,6 @@ pub fn cleanup(data_path: &Path) {
     reddb_file::cleanup_rebootstrap_artifacts(data_path);
 }
 
-#[allow(dead_code)]
 pub fn show_config_value(runtime: &RedDBRuntime, key: &str) -> String {
     let config = runtime
         .execute_query(&format!("SHOW CONFIG {key}"))

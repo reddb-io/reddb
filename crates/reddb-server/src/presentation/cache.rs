@@ -130,29 +130,19 @@ pub(crate) fn validate_tags(tags: &[String]) -> Result<(), &'static str> {
 }
 
 pub(crate) fn cache_hit_json(key: &str, hit: &crate::storage::cache::BlobCacheHit) -> JsonValue {
+    let opt_i64 = |v: Option<u64>| {
+        v.and_then(|n| i64::try_from(n).ok())
+            .map(JsonValue::Integer)
+            .unwrap_or(JsonValue::Null)
+    };
     let now_ms = crate::utils::now_unix_millis();
-    let expires_at = hit
-        .expires_at_unix_ms()
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    let ttl_ms = hit
-        .remaining_ttl_ms_at(now_ms)
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    let version = hit
-        .version()
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
     crate::json!({
         "key": key,
         "value": STANDARD.encode(hit.value()),
         "size_bytes": hit.value().len(),
-        "expires_at_unix_ms": expires_at,
-        "ttl_ms": ttl_ms,
-        "version": version,
+        "expires_at_unix_ms": opt_i64(hit.expires_at_unix_ms()),
+        "ttl_ms": opt_i64(hit.remaining_ttl_ms_at(now_ms)),
+        "version": opt_i64(hit.version()),
         "stale": hit.is_stale()
     })
 }

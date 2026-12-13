@@ -1,25 +1,7 @@
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use crate::support::{exec, in_memory_runtime as runtime, only_record};
+use reddb::runtime::RedDBRuntime;
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
 
 fn float_value(row: &UnifiedRecord, column: &str) -> f64 {
     match row.get(column) {

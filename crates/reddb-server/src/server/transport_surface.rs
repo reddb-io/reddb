@@ -22,16 +22,17 @@ use reddb_wire::redwire::MessageKind;
 use crate::wire::redwire::session::redwire_command_id;
 
 const STDIO_SOURCE: &str = include_str!("../rpc_stdio.rs");
+#[cfg(test)]
 const REDWIRE_SESSION_SOURCE: &str = include_str!("../wire/redwire/session.rs");
 
 const REDWIRE_DISPATCH_KINDS: [MessageKind; 21] = [
-    MessageKind::Topology,
-    MessageKind::Bye,
-    MessageKind::Ping,
     MessageKind::Query,
     MessageKind::QueryWithParams,
     MessageKind::QueryBinary,
     MessageKind::ExecutePrepared,
+    MessageKind::Topology,
+    MessageKind::Bye,
+    MessageKind::Ping,
     MessageKind::BulkInsert,
     MessageKind::TypedInsert,
     MessageKind::BulkInsertBinary,
@@ -51,6 +52,7 @@ const REDWIRE_DISPATCH_KINDS: [MessageKind; 21] = [
 /// The stdio method name prefix whose arms are declared locally only to reject
 /// the call: embedded stdio has no auth backend, so `auth.*` is excluded from
 /// the local-versus-remote comparison.
+#[cfg(test)]
 pub(crate) const STDIO_AUTH_PREFIX: &str = "auth.";
 
 /// Catalog commands reachable over gRPC.
@@ -81,21 +83,34 @@ pub(crate) fn redwire_command_ids() -> BTreeSet<&'static str> {
 }
 
 /// RedWire `MessageKind`s with a real dispatch arm in `handle_session`.
+#[cfg(test)]
 fn redwire_frame_kinds() -> Vec<&'static str> {
-    section(
+    let blocking = section(
         REDWIRE_SESSION_SOURCE,
-        "match frame.kind {",
+        "                        match frame.kind {",
+        "\n                            _ => {",
+    );
+    let session = section(
+        REDWIRE_SESSION_SOURCE,
+        "\n        match frame.kind {",
         "\n            other => {",
-    )
-    .lines()
-    .filter_map(|line| line.strip_prefix("            "))
-    .map(|rest| rest.strip_prefix("| ").unwrap_or(rest))
-    .filter_map(|rest| rest.strip_prefix("MessageKind::"))
-    .filter_map(|rest| rest.split_whitespace().next())
-    .collect()
+    );
+    blocking
+        .lines()
+        .filter_map(|line| line.strip_prefix("                            "))
+        .chain(
+            session
+                .lines()
+                .filter_map(|line| line.strip_prefix("            ")),
+        )
+        .map(|rest| rest.strip_prefix("| ").unwrap_or(rest))
+        .filter_map(|rest| rest.strip_prefix("MessageKind::"))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .collect()
 }
 
 /// Catalog commands with an explicit stdio disposition.
+#[cfg(test)]
 pub(crate) fn stdio_command_ids() -> BTreeSet<&'static str> {
     crate::rpc_stdio::stdio_method_catalog()
         .iter()
@@ -201,6 +216,7 @@ pub(crate) fn stdio_remote_unsupported_methods() -> Vec<(&'static str, &'static 
 
 /// Locally served stdio methods that have no remote-mode arm. `auth.*` is
 /// excluded because those arms exist locally only to return an error.
+#[cfg(test)]
 pub(crate) fn stdio_remote_gap() -> Vec<&'static str> {
     let remote = stdio_remote_methods();
     stdio_local_methods()

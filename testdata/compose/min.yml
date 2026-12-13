@@ -5,10 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: reddb-server-min
     ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-      - "55555:55555"
+      - "127.0.0.1:5050:5050"
+      - "127.0.0.1:55055:55055"
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:55555:55555"
     volumes:
       - server-data:/data
     environment:
@@ -20,6 +20,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "false"
+      REDDB_NO_AUTH: "${REDDB_TEST_NO_AUTH:-false}"
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s

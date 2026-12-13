@@ -8,7 +8,6 @@
 //! backing-collection count (mirroring the slice-10 invariant on
 //! `queue_pending_gauge` in #527).
 
-#[allow(dead_code)]
 mod support;
 
 use reddb::{RedDBOptions, RedDBRuntime};

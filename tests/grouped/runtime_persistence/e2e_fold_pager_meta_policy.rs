@@ -8,9 +8,7 @@
 //!  - free list overflow works for > N pages (one trunk holds 1014 ids);
 //!  - tests cover massive allocation forcing overflow.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use std::path::{Path, PathBuf};

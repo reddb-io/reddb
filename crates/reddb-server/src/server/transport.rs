@@ -29,6 +29,7 @@ pub(crate) struct HttpRequest {
 }
 
 impl HttpRequest {
+    #[cfg(test)]
     pub(crate) fn read_from<S: Read>(stream: &mut S, max_body_bytes: usize) -> io::Result<Self> {
         let mut buffer = Vec::with_capacity(4096);
         let mut chunk = [0_u8; 2048];
@@ -181,7 +182,7 @@ fn cors_allow_origin() -> Option<String> {
     #[cfg(not(test))]
     {
         static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        return CACHED.get_or_init(resolve_cors_allow_origin).clone();
+        CACHED.get_or_init(resolve_cors_allow_origin).clone()
     }
     #[cfg(test)]
     {
@@ -279,7 +280,6 @@ impl HttpResponse {
     /// the only callers that can reach this method are ones who
     /// routed through `HeaderEscapeGuard::header_value`. There is no
     /// raw-string overload by design (#176 / ADR 0010).
-    #[allow(dead_code)]
     pub(crate) fn with_header(mut self, name: &'static str, value: http::HeaderValue) -> Self {
         self.extra_headers.push((name, value));
         self
@@ -694,6 +694,7 @@ mod transport_tests {
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
 }
+#[cfg(test)]
 pub(crate) fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
     match target.split_once('?') {
         Some((path, raw_query)) => (path.to_string(), query_for_path(path, raw_query)),

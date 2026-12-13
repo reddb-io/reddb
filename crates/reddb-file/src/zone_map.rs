@@ -15,12 +15,17 @@ pub struct PersistedZone {
     pub row_count: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ZoneMapPersistError {
+    #[error("zone-map i/o: {0}")]
     Io(std::io::Error),
+    #[error("zone-map bad magic: expected {MAGIC:#x}, got {found:#x}")]
     BadMagic { found: u32 },
+    #[error("zone-map version {found} not supported (max {VERSION})")]
     BadVersion { found: u32 },
+    #[error("zone-map file ended unexpectedly")]
     Truncated,
+    #[error("zone-map utf8 error: {0}")]
     InvalidUtf8(std::string::FromUtf8Error),
 }
 
@@ -35,24 +40,6 @@ impl From<std::string::FromUtf8Error> for ZoneMapPersistError {
         Self::InvalidUtf8(e)
     }
 }
-
-impl std::fmt::Display for ZoneMapPersistError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "zone-map i/o: {e}"),
-            Self::BadMagic { found } => {
-                write!(f, "zone-map bad magic: expected {MAGIC:#x}, got {found:#x}")
-            }
-            Self::BadVersion { found } => {
-                write!(f, "zone-map version {found} not supported (max {VERSION})")
-            }
-            Self::Truncated => write!(f, "zone-map file ended unexpectedly"),
-            Self::InvalidUtf8(e) => write!(f, "zone-map utf8 error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ZoneMapPersistError {}
 
 pub fn write_zone_map_sidecar(
     path: &Path,

@@ -15,33 +15,15 @@ pub struct GraphTableIndexEntry {
     pub table_ref: GraphTableRef,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GraphTableIndexFrameError {
+    #[error("too many graph-table index entries: {len} (max {max})")]
     TooManyEntries { len: usize, max: usize },
+    #[error("graph-table node id too long: {len} bytes (max {max})")]
     NodeIdTooLong { len: usize, max: usize },
+    #[error("malformed graph-table index at offset {offset}: {reason}")]
     Malformed { offset: usize, reason: &'static str },
 }
-
-impl std::fmt::Display for GraphTableIndexFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooManyEntries { len, max } => {
-                write!(f, "too many graph-table index entries: {len} (max {max})")
-            }
-            Self::NodeIdTooLong { len, max } => {
-                write!(f, "graph-table node id too long: {len} bytes (max {max})")
-            }
-            Self::Malformed { offset, reason } => {
-                write!(
-                    f,
-                    "malformed graph-table index at offset {offset}: {reason}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for GraphTableIndexFrameError {}
 
 pub fn encode_graph_table_index_frame(
     entries: &[GraphTableIndexEntry],

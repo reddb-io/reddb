@@ -48,18 +48,10 @@ pub(crate) fn secret_sql_value_to_string(value: &Value) -> RedDBResult<String> {
         Value::UnsignedInteger(n) => Ok(n.to_string()),
         Value::Float(n) => Ok(n.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
-        Value::Null => Err(RedDBError::Query(
-            "SET SECRET key = NULL deletes the secret; use DELETE SECRET for explicit deletes"
-                .to_string(),
-        )),
-        Value::Password(_) | Value::Secret(_) => Err(RedDBError::Query(
-            "SET SECRET accepts plain scalar literals; PASSWORD() and SECRET() are for typed columns"
-                .to_string(),
-        )),
-        _ => Err(RedDBError::Query(format!(
-            "SET SECRET does not support value type {:?} yet",
-            value.data_type()
-        ))),
+        Value::Null => Err(query_error!("SET SECRET key = NULL deletes the secret; use DELETE SECRET for explicit deletes")),
+        Value::Password(_) | Value::Secret(_) => Err(query_error!("SET SECRET accepts plain scalar literals; PASSWORD() and SECRET() are for typed columns")),
+        _ => Err(query_error!("SET SECRET does not support value type {:?} yet",
+            value.data_type())),
     }
 }
 

@@ -2952,6 +2952,7 @@ dependencies = [
  "rustls-pemfile",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -2994,6 +2995,7 @@ dependencies = [
  "reddb-io-rql",
  "reddb-io-types",
  "regex",
+ "thiserror",
  "wasm-bindgen",
  "zeroize",
 ]
@@ -3023,6 +3025,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror",
  "toml",
  "windows-sys 0.61.2",
  "zstd",
@@ -3058,6 +3061,7 @@ dependencies = [
  "proptest",
  "reddb-io-types",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -3117,6 +3121,7 @@ dependencies = [
  "strsim",
  "tar",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -3190,6 +3195,7 @@ dependencies = [
  "criterion",
  "jiff",
  "proptest",
+ "thiserror",
  "zstd",
 ]
 
@@ -3218,6 +3224,7 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2",
+ "thiserror",
  "tokio",
  "url",
  "wasm-bindgen",

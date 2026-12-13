@@ -1,6 +1,8 @@
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support::exec_ok as exec;
 
+use crate::support::prometheus::{
+    encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
+};
 use reddb::catalog::CollectionModel;
 use reddb::storage::{
     EntityData, EntityId, EntityKind, TimeSeriesData, TimeSeriesPointKind, UnifiedEntity,
@@ -8,14 +10,6 @@ use reddb::storage::{
 use reddb::RedDBRuntime;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
-use support::prometheus::{
-    encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
-};
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"));
-}
 
 fn ingest(rt: &RedDBRuntime, collection: &str, samples: Vec<(f64, i64)>) {
     let request = WriteRequest {

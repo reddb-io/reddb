@@ -8,9 +8,7 @@
 //!   - the legacy no-param path still works
 //!   - arity errors surface clearly
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

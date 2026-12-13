@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::application::OperationContext;
+#[cfg(test)]
 use crate::auth::policies::{self, EvalContext, Policy, ResourceRef};
 
 use super::{transport_surface, HttpResponse, RedDBServer};
@@ -85,6 +87,7 @@ pub(crate) enum CommandAudience {
     Internal,
 }
 
+#[cfg(test)]
 impl CommandAudience {
     fn as_str(self) -> &'static str {
         match self {
@@ -146,20 +149,17 @@ pub(crate) type RouteStability = CommandStability;
 /// Transport-neutral payload shape carried by one command declaration.
 ///
 /// Dispatchers may translate these shapes into HTTP bodies, protobuf
-/// messages, MCP values, or wire frames. `Unspecified` is accepted by the
-/// Rust type so catalog construction can report a useful error instead of
-/// forcing every declaration through a macro.
+/// messages, MCP values, or wire frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandShape {
-    Unspecified,
     Empty,
     Structured,
-    Stream,
 }
 
+#[cfg(test)]
 impl CommandShape {
     pub(crate) const fn is_declared(self) -> bool {
-        !matches!(self, Self::Unspecified)
+        true
     }
 }
 
@@ -167,7 +167,6 @@ impl CommandShape {
 pub(crate) enum RouteMiddleware {
     CorsPreflight,
     ListenerSurfaceGate,
-    UiStaticAssetBypass,
     AuthGate,
     QuotaGate,
     QuotaBypass,
@@ -193,19 +192,6 @@ impl RouteAlias {
             method,
             pattern,
             stability: RouteStability::Stable,
-            note,
-        }
-    }
-
-    pub(crate) const fn compatibility(
-        method: RouteMethod,
-        pattern: &'static str,
-        note: &'static str,
-    ) -> Self {
-        Self {
-            method,
-            pattern,
-            stability: RouteStability::Compatibility,
             note,
         }
     }
@@ -368,9 +354,6 @@ impl CommandCatalog {
             if spec.auth == CommandAuthRequirement::Undeclared {
                 return Err(RouteCatalogError::UndeclaredCommandAuth { id: spec.id });
             }
-            if !spec.input_shape.is_declared() || !spec.output_shape.is_declared() {
-                return Err(RouteCatalogError::UndeclaredCommandShape { id: spec.id });
-            }
 
             let pattern = RoutePattern::parse(spec.pattern).map_err(|reason| {
                 RouteCatalogError::InvalidPattern {
@@ -459,6 +442,7 @@ impl CommandCatalog {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn routes(&self) -> impl Iterator<Item = &RouteSpec> {
         self.routes.iter().map(|route| &route.spec)
     }
@@ -650,16 +634,19 @@ pub(crate) trait CommandPolicyEngine {
 }
 
 /// Adapter from command declarations to the ADR 0021 IAM evaluator.
+#[cfg(test)]
 pub(crate) struct IamCommandPolicyEngine<'a> {
     policies: &'a [Arc<Policy>],
 }
 
+#[cfg(test)]
 impl<'a> IamCommandPolicyEngine<'a> {
     pub(crate) fn new(policies: &'a [Arc<Policy>]) -> Self {
         Self { policies }
     }
 }
 
+#[cfg(test)]
 impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
     fn allows(&self, ctx: &OperationContext, command: &CommandSpec) -> bool {
         let policy = command_policy(command);
@@ -696,6 +683,7 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
     }
 }
 
+#[cfg(test)]
 struct CommandPolicy {
     action: &'static str,
     /// Commands whose auth requirement is `Public`/`OptionalUser` need no
@@ -704,6 +692,7 @@ struct CommandPolicy {
     default_allow: bool,
 }
 
+#[cfg(test)]
 fn command_policy(command: &CommandSpec) -> CommandPolicy {
     let method_action = match command.method {
         RouteMethod::Get | RouteMethod::Options | RouteMethod::Head => "select",
@@ -772,50 +761,39 @@ impl<'a, P: CommandPolicyEngine + ?Sized> CommandAuthorizer<'a, P> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum CommandAuthorizationError {
+    #[error("unknown command {0}")]
     UnknownCommand(String),
+    #[error("command {command_id} denied by policy")]
     Denied { command_id: &'static str },
 }
-
-impl fmt::Display for CommandAuthorizationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownCommand(id) => write!(f, "unknown command {id}"),
-            Self::Denied { command_id } => write!(f, "command {command_id} denied by policy"),
-        }
-    }
-}
-
-impl std::error::Error for CommandAuthorizationError {}
 
 pub(crate) struct RouteMatch<'a> {
     pub(crate) spec: &'a RouteSpec,
     pub(crate) params: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum RouteCatalogError {
-    UndeclaredCommandAuth {
-        id: &'static str,
-    },
-    UndeclaredCommandShape {
-        id: &'static str,
-    },
+    #[error("command {id} has no authorization decision")]
+    UndeclaredCommandAuth { id: &'static str },
+    #[error("route {route_id} has invalid pattern {pattern}: {reason}")]
     InvalidPattern {
         route_id: &'static str,
         pattern: &'static str,
         reason: String,
     },
-    DuplicateRouteId {
-        id: &'static str,
-    },
+    #[error("duplicate route id {id}")]
+    DuplicateRouteId { id: &'static str },
+    #[error("duplicate route {method} {pattern}: {first_id} conflicts with {second_id}")]
     DuplicateRoute {
         method: RouteMethod,
         pattern: &'static str,
         first_id: &'static str,
         second_id: &'static str,
     },
+    #[error("ambiguous dynamic route for {method}: {first_id} {first_pattern} overlaps {second_id} {second_pattern}")]
     AmbiguousDynamicRoutes {
         method: RouteMethod,
         first_id: &'static str,
@@ -824,46 +802,6 @@ pub(crate) enum RouteCatalogError {
         second_pattern: &'static str,
     },
 }
-
-impl fmt::Display for RouteCatalogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UndeclaredCommandAuth { id } => {
-                write!(f, "command {id} has no authorization decision")
-            }
-            Self::UndeclaredCommandShape { id } => {
-                write!(f, "command {id} has an undeclared input or output shape")
-            }
-            Self::InvalidPattern {
-                route_id,
-                pattern,
-                reason,
-            } => write!(f, "route {route_id} has invalid pattern {pattern}: {reason}"),
-            Self::DuplicateRouteId { id } => write!(f, "duplicate route id {id}"),
-            Self::DuplicateRoute {
-                method,
-                pattern,
-                first_id,
-                second_id,
-            } => write!(
-                f,
-                "duplicate route {method} {pattern}: {first_id} conflicts with {second_id}"
-            ),
-            Self::AmbiguousDynamicRoutes {
-                method,
-                first_id,
-                first_pattern,
-                second_id,
-                second_pattern,
-            } => write!(
-                f,
-                "ambiguous dynamic route for {method}: {first_id} {first_pattern} overlaps {second_id} {second_pattern}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RouteCatalogError {}
 
 #[derive(Clone, Debug)]
 struct CompiledRoute {

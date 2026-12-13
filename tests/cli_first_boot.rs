@@ -6,7 +6,6 @@
 //! place, apply the preset, and serve — no separate `red bootstrap` and
 //! no "vault requires a paged database" abort.
 
-#[allow(dead_code)]
 mod support;
 
 use std::fs::File;

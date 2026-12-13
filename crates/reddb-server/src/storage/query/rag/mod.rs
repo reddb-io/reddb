@@ -193,7 +193,7 @@ pub struct QueryAnalysis {
 
 /// Query intent classification
 #[derive(Debug, Clone, PartialEq)]
-pub enum QueryIntent {
+pub enum RetrievalIntent {
     /// Find similar items (e.g., "similar CVEs")
     Similarity,
     /// Find paths/relationships (e.g., "how to reach X")
@@ -208,9 +208,11 @@ pub enum QueryIntent {
     General,
 }
 
+pub use RetrievalIntent as QueryIntent;
+
 /// Types of entities in the security domain
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EntityType {
+pub enum SecurityEntityType {
     Host,
     Service,
     Port,
@@ -225,7 +227,9 @@ pub enum EntityType {
     Unknown,
 }
 
-impl EntityType {
+pub use SecurityEntityType as EntityType;
+
+impl SecurityEntityType {
     /// Convert from string
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {

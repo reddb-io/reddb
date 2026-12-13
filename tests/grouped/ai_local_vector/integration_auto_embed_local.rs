@@ -17,6 +17,7 @@
 //!     match existing OpenAI-path semantics, so the assertion is on
 //!     the deterministic error variant.
 
+use crate::support::{exec, in_memory_runtime as rt};
 use std::sync::{Arc, Mutex};
 
 use reddb::application::ExecuteQueryInput;
@@ -29,17 +30,6 @@ use reddb::{RedDBError, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 use super::support::backend_lock;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> RedDBError {
     rt.execute(ExecuteQueryInput {

@@ -175,8 +175,8 @@ pub fn ordered_records(
     };
     let mut records: Vec<_> = records
         .iter()
-        .filter(|record| {
-            super::record_filters::matches_where(record, query, contract).expect("WHERE verdict")
+        .filter(|r| {
+            super::record_filters::matches_where(r, query, contract).expect("WHERE verdict")
         })
         .cloned()
         .collect();
@@ -194,6 +194,10 @@ pub fn ordered_records(
     records.into_iter().skip(offset).take(limit).collect()
 }
 
+fn ordered_ids(rows: &[UnifiedRecord], suffix: &str) -> Vec<u64> {
+    ids(&ordered_records(rows, &query(suffix), None, false))
+}
+
 fn exact_integer_keys() {
     let rows = vec![
         row(0, Value::UnsignedInteger(9_007_199_254_740_993)),
@@ -203,21 +207,11 @@ fn exact_integer_keys() {
         row(4, Value::UnsignedInteger(0)),
     ];
     assert_eq!(
-        ids(&ordered_records(
-            &rows,
-            &query("ORDER BY o.quantity ASC"),
-            None,
-            false
-        )),
+        ordered_ids(&rows, "ORDER BY o.quantity ASC"),
         [1, 4, 3, 0, 2]
     );
     assert_eq!(
-        ids(&ordered_records(
-            &rows,
-            &query("ORDER BY o.quantity DESC LIMIT 2"),
-            None,
-            false
-        )),
+        ordered_ids(&rows, "ORDER BY o.quantity DESC LIMIT 2"),
         [2, 0]
     );
 }
@@ -239,12 +233,7 @@ fn nullable_keys() {
         ("DESC NULLS LAST", vec![1, 2, 0, 3]),
     ] {
         assert_eq!(
-            ids(&ordered_records(
-                &rows,
-                &query(&format!("ORDER BY o.quantity {suffix}")),
-                None,
-                false
-            )),
+            ordered_ids(&rows, &format!("ORDER BY o.quantity {suffix}")),
             expected
         );
     }
@@ -260,7 +249,7 @@ fn nullable_keys() {
 }
 
 fn text_prefixes_and_stable_ties() {
-    let rows = [
+    let rows: Vec<_> = [
         "abcdefghz",
         "é",
         "abcdefgha",
@@ -272,17 +261,12 @@ fn text_prefixes_and_stable_ties() {
     .into_iter()
     .enumerate()
     .map(|(id, text)| row(id as u64, Value::text(text)))
-    .collect::<Vec<_>>();
+    .collect();
     assert_eq!(
-        ids(&ordered_records(
-            &rows,
-            &query("ORDER BY quantity ASC"),
-            None,
-            false
-        )),
+        ordered_ids(&rows, "ORDER BY quantity ASC"),
         [4, 6, 2, 3, 0, 5, 1]
     );
-    let mut selected = rows.clone();
+    let mut selected = rows;
     let query = query("ORDER BY quantity ASC");
     let host = Host::new(&query, None);
     top_k_records_by_order_by_with_host(
@@ -302,10 +286,10 @@ fn text_prefixes_and_stable_ties() {
 }
 
 fn expression_keys_once() {
-    let rows = (0..20)
+    let rows: Vec<_> = (0..20)
         .rev()
         .map(|id| row(id, Value::Integer(id as i64)))
-        .collect::<Vec<_>>();
+        .collect();
     let query = query("ORDER BY o.quantity * 2 DESC, o.quantity ASC");
     let host = Host::new(&query, None);
     let mut sorted = rows.clone();
@@ -317,11 +301,7 @@ fn expression_keys_once() {
         Some("o"),
     );
     assert_eq!(ids(&sorted), (0..20).rev().collect::<Vec<_>>());
-    let expression_count = query
-        .order_by
-        .iter()
-        .filter(|clause| clause.expr.is_some())
-        .count();
+    let expression_count = query.order_by.iter().filter(|c| c.expr.is_some()).count();
     assert!(expression_count > 0);
     assert_eq!(host.evaluations.get(), rows.len() * expression_count);
     host.evaluations.set(0);
@@ -340,14 +320,14 @@ fn expression_keys_once() {
 
 fn topk_matches_stable_sort() {
     let mut state = 0x9E3779B97F4A7C15u64;
-    let rows = (0..80)
+    let rows: Vec<_> = (0..80)
         .map(|id| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             row(id, Value::Integer((state % 11) as i64))
         })
-        .collect::<Vec<_>>();
+        .collect();
     for suffix in ["ORDER BY quantity ASC", "ORDER BY quantity DESC, rid ASC"] {
         let query = query(suffix);
         let host = Host::new(&query, None);
@@ -372,6 +352,7 @@ fn topk_matches_stable_sort() {
             assert_eq!(ids(&selected), ids(&sorted[..count.min(sorted.len())]));
         }
     }
+    let full = ordered_records(&rows, &query("ORDER BY quantity ASC, rid ASC"), None, true);
     for disabled in [false, true] {
         assert_eq!(
             ids(&ordered_records(
@@ -380,20 +361,16 @@ fn topk_matches_stable_sort() {
                 None,
                 disabled
             )),
-            {
-                let sorted =
-                    ordered_records(&rows, &query("ORDER BY quantity ASC, rid ASC"), None, true);
-                ids(&sorted[2..5])
-            }
+            ids(&full[2..5])
         );
     }
 }
 
 fn limit_offset_width() {
-    let rows = (0..10)
+    let rows: Vec<_> = (0..10)
         .rev()
         .map(|id| row(id, Value::UnsignedInteger(id)))
-        .collect::<Vec<_>>();
+        .collect();
     let query = query("ORDER BY quantity ASC");
     let host = Host::new(&query, None);
     for (offset, limit) in [
@@ -418,20 +395,8 @@ fn limit_offset_width() {
             "wide bounds must not truncate to a small top-K on wasm32"
         );
     }
-    assert!(ordered_records(
-        &rows,
-        &self::query("ORDER BY quantity LIMIT 0"),
-        None,
-        false
-    )
-    .is_empty());
-    assert!(ordered_records(
-        &rows,
-        &self::query("ORDER BY quantity LIMIT 1 OFFSET 4294967296"),
-        None,
-        false
-    )
-    .is_empty());
+    assert!(ordered_ids(&rows, "ORDER BY quantity LIMIT 0").is_empty());
+    assert!(ordered_ids(&rows, "ORDER BY quantity LIMIT 1 OFFSET 4294967296").is_empty());
 }
 
 fn identity_and_secret_callbacks() {
@@ -464,11 +429,11 @@ fn identity_and_secret_callbacks() {
         ),
         Ordering::Equal
     );
-    let admission = |value| {
-        Some(if matches!(value, Value::Secret(_)) {
+    let admission = |v| {
+        Some(if matches!(v, Value::Secret(_)) {
             Value::Integer(2)
         } else {
-            value
+            v
         })
     };
     assert_eq!(
@@ -667,7 +632,7 @@ fn fallible_keys_and_retry_for_query(query: &TableQuery) {
     assert_eq!(host.evaluations.get(), 2);
     host.evaluations.set(0);
     host.failure_at.set(Some(1));
-    let mut selected = rows.clone();
+    let mut selected = rows;
     try_top_k_records_by_order_by_with_host(
         &host,
         &mut selected,

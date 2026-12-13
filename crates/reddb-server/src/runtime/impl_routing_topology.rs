@@ -5,7 +5,7 @@ use reddb_wire::topology::{Endpoint, Topology};
 
 use super::RedDBRuntime;
 use crate::auth::middleware::AuthResult;
-use crate::replication::{LagConfig, ReplicationRole, TopologyAdvertiser};
+use crate::replication::{LagConfig, TopologyAdvertiser};
 
 impl RedDBRuntime {
     /// Operators advertise reachable addresses explicitly: listener bind

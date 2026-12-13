@@ -17,9 +17,7 @@
 //! WAL writer implementation; every assertion here must still hold.
 //! If one fails, Phase 2 has lost data on recovery.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -237,7 +237,10 @@ impl DurableControlPlane {
         self.has_quorum = has_quorum;
     }
 
-    pub fn commit_up_to(&self, index: ControlPlaneLogIndex) -> Result<ControlPlaneLogIndex, String> {
+    pub fn commit_up_to(
+        &self,
+        index: ControlPlaneLogIndex,
+    ) -> Result<ControlPlaneLogIndex, String> {
         self.log
             .advance_commit_index(index)
             .map_err(|err| err.to_string())
@@ -301,46 +304,6 @@ mod tests {
         ControlPlanePayload(vec![1, 2, 3])
     }
 
-    #[test]
-    fn entry_kind_maps_each_variant() {
-        assert_eq!(
-            ControlPlaneEntry::MembershipChange(payload()).kind(),
-            ControlPlaneEntryKind::MembershipChange,
-        );
-        assert_eq!(
-            ControlPlaneEntry::OwnershipTransition(payload()).kind(),
-            ControlPlaneEntryKind::OwnershipTransition,
-        );
-    }
-
-    #[test]
-    fn entry_payload_is_accessible_for_both_kinds() {
-        let m = ControlPlaneEntry::MembershipChange(payload());
-        let o = ControlPlaneEntry::OwnershipTransition(payload());
-        assert_eq!(m.payload().as_bytes(), &[1, 2, 3]);
-        assert_eq!(o.payload().as_bytes(), &[1, 2, 3]);
-    }
-
-    /// The control-plane entry set is closed over exactly the two control-plane
-    /// concerns — there is no user-data variant to match. This exhaustive match
-    /// fails to compile if a non-control-plane variant is ever added, which is
-    /// the type-level enforcement of ADR 0052's data/control isolation.
-    #[test]
-    fn entry_set_is_closed_over_control_plane_only() {
-        let kinds = [
-            ControlPlaneEntryKind::MembershipChange,
-            ControlPlaneEntryKind::OwnershipTransition,
-        ];
-        for kind in kinds {
-            match kind {
-                ControlPlaneEntryKind::MembershipChange
-                | ControlPlaneEntryKind::OwnershipTransition => {}
-            }
-        }
-    }
-
-    /// A minimal seam implementation, proving the trait expresses leader-only
-    /// `propose` and the role/term/leader/committed reads a slice will rely on.
     struct FakeConsensus {
         role: ControlPlaneRole,
         term: u64,
@@ -382,63 +345,79 @@ mod tests {
     }
 
     #[test]
-    fn follower_propose_is_refused_with_leader_hint() {
-        let mut node = FakeConsensus {
+    fn entry_variants_closed_and_payload_accessible() {
+        let m = ControlPlaneEntry::MembershipChange(payload());
+        let o = ControlPlaneEntry::OwnershipTransition(payload());
+        assert_eq!(
+            (m.kind(), o.kind()),
+            (
+                ControlPlaneEntryKind::MembershipChange,
+                ControlPlaneEntryKind::OwnershipTransition
+            )
+        );
+        assert_eq!(
+            (m.payload().as_bytes(), o.payload().as_bytes()),
+            (&[1, 2, 3][..], &[1, 2, 3][..])
+        );
+        for kind in [
+            ControlPlaneEntryKind::MembershipChange,
+            ControlPlaneEntryKind::OwnershipTransition,
+        ] {
+            match kind {
+                ControlPlaneEntryKind::MembershipChange
+                | ControlPlaneEntryKind::OwnershipTransition => {}
+            }
+        }
+    }
+
+    #[test]
+    fn consensus_propose_enforces_leader_and_quorum() {
+        let mut follower = FakeConsensus {
             role: ControlPlaneRole::Follower,
             term: 7,
-            leader: Some("n1".to_string()),
+            leader: Some("n1".into()),
             committed: 42,
             next_index: 43,
             has_quorum: true,
         };
-        assert!(!node.is_leader());
-        assert_eq!(node.term(), 7);
-        assert_eq!(node.committed_index(), 42);
-        let refusal = node
-            .propose(ControlPlaneEntry::OwnershipTransition(payload()))
-            .unwrap_err();
+        assert!(!follower.is_leader() && follower.term() == 7 && follower.committed_index() == 42);
         assert_eq!(
-            refusal,
+            follower
+                .propose(ControlPlaneEntry::OwnershipTransition(payload()))
+                .unwrap_err(),
             ProposeRefusal::NotLeader {
-                leader: Some("n1".to_string())
+                leader: Some("n1".into())
             }
         );
-    }
 
-    #[test]
-    fn leader_propose_assigns_increasing_indexes() {
-        let mut node = FakeConsensus {
+        let mut leader = FakeConsensus {
             role: ControlPlaneRole::Leader,
             term: 9,
-            leader: Some("self".to_string()),
+            leader: Some("self".into()),
             committed: 10,
             next_index: 11,
             has_quorum: true,
         };
-        assert!(node.is_leader());
-        let a = node
-            .propose(ControlPlaneEntry::OwnershipTransition(payload()))
-            .unwrap();
-        let b = node
-            .propose(ControlPlaneEntry::MembershipChange(payload()))
-            .unwrap();
-        assert_eq!(a, 11);
-        assert_eq!(b, 12);
-    }
+        assert!(leader.is_leader());
+        assert_eq!(
+            leader
+                .propose(ControlPlaneEntry::OwnershipTransition(payload()))
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            leader
+                .propose(ControlPlaneEntry::MembershipChange(payload()))
+                .unwrap(),
+            12
+        );
 
-    #[test]
-    fn leader_without_quorum_self_fences() {
-        let mut node = FakeConsensus {
-            role: ControlPlaneRole::Leader,
-            term: 9,
-            leader: Some("self".to_string()),
-            committed: 10,
-            next_index: 11,
-            has_quorum: false,
-        };
-        let refusal = node
-            .propose(ControlPlaneEntry::MembershipChange(payload()))
-            .unwrap_err();
-        assert_eq!(refusal, ProposeRefusal::NoQuorum);
+        leader.has_quorum = false;
+        assert_eq!(
+            leader
+                .propose(ControlPlaneEntry::MembershipChange(payload()))
+                .unwrap_err(),
+            ProposeRefusal::NoQuorum
+        );
     }
 }

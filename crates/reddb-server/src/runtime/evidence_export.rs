@@ -132,9 +132,9 @@ impl RedDBRuntime {
     fn check_evidence_export_policy(&self) -> RedDBResult<()> {
         let tenant = current_tenant();
         let Some((username, role)) = current_auth_identity() else {
-            return Err(RedDBError::Query(format!(
+            return Err(query_error!(
                 "{EVIDENCE_EXPORT_ACTION} requires an authenticated principal"
-            )));
+            ));
         };
         let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
             RedDBError::Query(format!("{EVIDENCE_EXPORT_ACTION} requires an auth store"))
@@ -163,10 +163,8 @@ impl RedDBRuntime {
         ) {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "principal=`{principal}` action=`{EVIDENCE_EXPORT_ACTION}` resource=`{}:{}` denied by IAM policy",
-                resource.kind, resource.name
-            )))
+            Err(query_error!("principal=`{principal}` action=`{EVIDENCE_EXPORT_ACTION}` resource=`{}:{}` denied by IAM policy",
+                resource.kind, resource.name))
         }
     }
 
@@ -197,9 +195,9 @@ fn apply_scope_guard(filter: &mut EvidenceExportFilter) -> RedDBResult<()> {
         return Ok(());
     };
     match filter.scope.as_deref() {
-        Some(scope) if scope != active_scope => Err(RedDBError::Query(format!(
+        Some(scope) if scope != active_scope => Err(query_error!(
             "evidence export scope `{scope}` is outside active tenant `{active_scope}`"
-        ))),
+        )),
         Some(_) => Ok(()),
         None => {
             filter.scope = Some(active_scope);

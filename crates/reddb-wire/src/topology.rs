@@ -106,38 +106,17 @@ pub struct ReplicaInfo {
 /// is reported as `Ok(None)` on `decode_topology` so the consumer
 /// can fall back to URI-only routing without branching on an
 /// error variant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TopologyError {
+    #[error("topology blob truncated (< 5-byte header)")]
     Truncated,
+    #[error("topology body length mismatch: declared {declared}, available {available}")]
     BodyLengthMismatch { declared: u32, available: usize },
+    #[error("topology string field is not valid UTF-8")]
     InvalidUtf8,
+    #[error("topology string length {declared} exceeds remaining body bytes {remaining}")]
     StringTooLong { declared: u32, remaining: usize },
 }
-
-impl std::fmt::Display for TopologyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => write!(f, "topology blob truncated (< 5-byte header)"),
-            Self::BodyLengthMismatch {
-                declared,
-                available,
-            } => write!(
-                f,
-                "topology body length mismatch: declared {declared}, available {available}"
-            ),
-            Self::InvalidUtf8 => write!(f, "topology string field is not valid UTF-8"),
-            Self::StringTooLong {
-                declared,
-                remaining,
-            } => write!(
-                f,
-                "topology string length {declared} exceeds remaining body bytes {remaining}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TopologyError {}
 
 /// Encode `topology` to the canonical version-tagged byte string.
 /// Same bytes consumed by both RedWire HelloAck (after base64

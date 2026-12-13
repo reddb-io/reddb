@@ -225,63 +225,131 @@ pub enum OperatorEvent {
     },
 }
 
-impl OperatorEvent {
-    /// All variant names as CamelCase strings, in declaration order.
-    pub fn all_variant_names() -> &'static [&'static str] {
-        &[
-            "ReplicationBroken",
-            "Divergence",
-            "WalFsyncFailed",
-            "DiskSpaceCritical",
-            "AuthBypass",
-            "AdminCapabilityGranted",
-            "SecretRotationFailed",
-            "ConfigChanged",
-            "FailoverProfileChanged",
-            "StartupFailed",
-            "ShutdownForced",
-            "SchemaCorruption",
-            "CheckpointFailed",
-            "DanglingAdminIntent",
-            "ConfigChangeRequiresRestart",
-            "SubscriptionSchemaChange",
-            "OutboxDlqActivated",
-            "QueueDlqPromoted",
-            "DeposedPrimaryRollback",
-            "OwnershipFenced",
-            "CooperativeLeaseHandoff",
-            "ReplicaAuthorityDivergence",
-        ]
-    }
+// The order of fields is part of the audit record. Keep the route names,
+// actions and escaped fields together so they cannot drift apart.
+macro_rules! operator_events {
+    ($($variant:ident { $($field:ident $(=> $value:expr)?),+ } => $action:literal, $summary:literal;)+) => {
+        impl OperatorEvent {
+            /// All variant names as CamelCase strings, in declaration order.
+            pub fn all_variant_names() -> &'static [&'static str] {
+                &[$(stringify!($variant)),+]
+            }
 
-    /// Return the CamelCase variant name for routing table lookup.
-    pub(super) fn variant_name(&self) -> &'static str {
-        match self {
-            Self::ReplicationBroken { .. } => "ReplicationBroken",
-            Self::Divergence { .. } => "Divergence",
-            Self::WalFsyncFailed { .. } => "WalFsyncFailed",
-            Self::DiskSpaceCritical { .. } => "DiskSpaceCritical",
-            Self::AuthBypass { .. } => "AuthBypass",
-            Self::AdminCapabilityGranted { .. } => "AdminCapabilityGranted",
-            Self::SecretRotationFailed { .. } => "SecretRotationFailed",
-            Self::ConfigChanged { .. } => "ConfigChanged",
-            Self::FailoverProfileChanged { .. } => "FailoverProfileChanged",
-            Self::StartupFailed { .. } => "StartupFailed",
-            Self::ShutdownForced { .. } => "ShutdownForced",
-            Self::SchemaCorruption { .. } => "SchemaCorruption",
-            Self::CheckpointFailed { .. } => "CheckpointFailed",
-            Self::DanglingAdminIntent { .. } => "DanglingAdminIntent",
-            Self::ConfigChangeRequiresRestart { .. } => "ConfigChangeRequiresRestart",
-            Self::SubscriptionSchemaChange { .. } => "SubscriptionSchemaChange",
-            Self::OutboxDlqActivated { .. } => "OutboxDlqActivated",
-            Self::QueueDlqPromoted { .. } => "QueueDlqPromoted",
-            Self::DeposedPrimaryRollback { .. } => "DeposedPrimaryRollback",
-            Self::OwnershipFenced { .. } => "OwnershipFenced",
-            Self::CooperativeLeaseHandoff { .. } => "CooperativeLeaseHandoff",
-            Self::ReplicaAuthorityDivergence { .. } => "ReplicaAuthorityDivergence",
+            pub(super) fn variant_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => stringify!($variant)),+
+                }
+            }
+
+            pub(super) fn decompose(self) -> (&'static str, Vec<AuditField>, String) {
+                match self {
+                    $(Self::$variant { $($field),+ } => {
+                        let summary = format!($summary);
+                        let fields = vec![$(
+                            AuditFieldEscaper::field(
+                                stringify!($field),
+                                operator_events!(@value $field $(=> $value)?),
+                            )
+                        ),+];
+                        ($action, fields, summary)
+                    }),+
+                }
+            }
         }
-    }
+    };
+    (@value $field:ident) => { $field };
+    (@value $field:ident => $value:expr) => { $value };
+}
 
+operator_events! {
+    ReplicationBroken { peer, reason } => "operator/replication_broken",
+        "replication broken: peer={peer} reason={reason}";
+    Divergence { peer, leader_lsn, follower_lsn } => "operator/divergence",
+        "replication divergence: peer={peer} leader_lsn={leader_lsn} follower_lsn={follower_lsn}";
+    WalFsyncFailed { path, error } => "operator/wal_fsync_failed",
+        "WAL fsync failed: path={path} error={error}";
+    DiskSpaceCritical { path, available_bytes, threshold_bytes } => "operator/disk_space_critical",
+        "disk space critical: path={path} available={available_bytes} threshold={threshold_bytes}";
+    AuthBypass { principal, resource, detail } => "operator/auth_bypass",
+        "auth bypass detected: principal={principal} resource={resource}";
+    AdminCapabilityGranted { granted_to, capability, granted_by } => "operator/admin_capability_granted",
+        "admin capability granted: to={granted_to} capability={capability} by={granted_by}";
+    SecretRotationFailed { secret_ref, error } => "operator/secret_rotation_failed",
+        "secret rotation failed: ref={secret_ref} error={error}";
+    ConfigChanged { key, old_value, new_value, changed_by } => "operator/config_changed",
+        "config changed: key={key} old={old_value} new={new_value} by={changed_by}";
+    FailoverProfileChanged { old_profile, new_profile, changed_by } => "operator/failover_profile_changed",
+        "failover profile changed: old={old_profile} new={new_profile} by={changed_by}";
+    StartupFailed { phase, error } => "operator/startup_failed",
+        "startup failed: phase={phase} error={error}";
+    ShutdownForced { reason } => "operator/shutdown_forced",
+        "shutdown forced: reason={reason}";
+    SchemaCorruption { collection, detail } => "operator/schema_corruption",
+        "schema corruption: collection={collection} detail={detail}";
+    CheckpointFailed { lsn, error } => "operator/checkpoint_failed",
+        "checkpoint failed: lsn={lsn} error={error}";
+    DanglingAdminIntent {
+        id => id.to_string(),
+        op => op.to_string(),
+        started_at_ms,
+        last_phase => last_phase.to_string()
+    } => "operator/dangling_admin_intent",
+        "dangling admin intent: id={id} op={op} started_at_ms={started_at_ms} last_phase={last_phase}";
+    ConfigChangeRequiresRestart { fields_changed } => "operator/config_change_requires_restart",
+        "config change requires restart: fields={fields_changed}";
+    SubscriptionSchemaChange {
+        collection,
+        subscription_names,
+        fields_added,
+        fields_removed,
+        lsn
+    } => "operator/subscription_schema_change",
+        "subscription schema change: collection={collection} subscriptions=[{subscription_names}] added=[{fields_added}] removed=[{fields_removed}] lsn={lsn}";
+    OutboxDlqActivated { queue, dlq, reason } => "operator/outbox_dlq_activated",
+        "outbox DLQ activated: queue={queue} dlq={dlq} reason={reason}";
+    QueueDlqPromoted { queue, group, dlq, message_id, attempts => attempts as u64, reason } => "operator/queue_dlq_promoted",
+        "queue DLQ promoted: queue={queue} group={group} dlq={dlq} message_id={message_id} attempts={attempts} reason={reason}";
+    DeposedPrimaryRollback {
+        common_point_lsn,
+        tail_to_lsn,
+        tail_lsns,
+        commit_watermark,
+        rollback_file,
+        new_primary_addr,
+        new_term
+    } => "operator/deposed_primary_rollback",
+        "deposed primary auto-rollback: recovered to common_point_lsn={common_point_lsn} \
+         (commit_watermark={commit_watermark}); discarded divergent tail of {tail_lsns} LSN(s) \
+         up to {tail_to_lsn} saved to {rollback_file}; rejoining as replica of \
+         {new_primary_addr} under term {new_term}";
+    OwnershipFenced { reason, ownership_epoch, range_identity } => "operator/ownership_fenced",
+        "ownership fenced: reason={reason} ownership_epoch={ownership_epoch} range={range_identity}";
+    CooperativeLeaseHandoff {
+        range_identity,
+        previous_owner,
+        new_owner,
+        previous_epoch,
+        new_epoch,
+        commit_watermark,
+        target_lsn
+    } => "operator/cooperative_lease_handoff",
+        "cooperative lease handoff: range={range_identity} previous_owner={previous_owner} \
+         new_owner={new_owner} epoch={previous_epoch}->{new_epoch} \
+         commit_watermark={commit_watermark} target_lsn={target_lsn}";
+    ReplicaAuthorityDivergence {
+        range_identity,
+        expected_term,
+        expected_ownership_epoch,
+        observed_term,
+        observed_ownership_epoch,
+        lsn
+    } => "operator/replica_authority_divergence",
+        "replica authority divergence: range={range_identity} lsn={lsn} \
+         expected=({expected_term},{expected_ownership_epoch}) \
+         observed=({observed_term},{observed_ownership_epoch})";
+}
+
+impl OperatorEvent {
     /// Emit the event.
     ///
     /// Execution order (per issue #202):
@@ -331,317 +399,6 @@ impl OperatorEvent {
         //    is unhealthy (e.g. disk full, writer thread dead).
         if !audit_ok {
             eprintln!("[reddb::operator] {summary}");
-        }
-    }
-
-    /// Decompose `self` into `(action, audit_fields, human_summary)`.
-    pub(super) fn decompose(self) -> (&'static str, Vec<AuditField>, String) {
-        match self {
-            Self::ReplicationBroken { peer, reason } => {
-                let summary = format!("replication broken: peer={peer} reason={reason}");
-                let fields = vec![
-                    AuditFieldEscaper::field("peer", peer),
-                    AuditFieldEscaper::field("reason", reason),
-                ];
-                ("operator/replication_broken", fields, summary)
-            }
-            Self::Divergence {
-                peer,
-                leader_lsn,
-                follower_lsn,
-            } => {
-                let summary = format!(
-                    "replication divergence: peer={peer} leader_lsn={leader_lsn} follower_lsn={follower_lsn}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("peer", peer),
-                    AuditFieldEscaper::field("leader_lsn", leader_lsn),
-                    AuditFieldEscaper::field("follower_lsn", follower_lsn),
-                ];
-                ("operator/divergence", fields, summary)
-            }
-            Self::WalFsyncFailed { path, error } => {
-                let summary = format!("WAL fsync failed: path={path} error={error}");
-                let fields = vec![
-                    AuditFieldEscaper::field("path", path),
-                    AuditFieldEscaper::field("error", error),
-                ];
-                ("operator/wal_fsync_failed", fields, summary)
-            }
-            Self::DiskSpaceCritical {
-                path,
-                available_bytes,
-                threshold_bytes,
-            } => {
-                let summary = format!(
-                    "disk space critical: path={path} available={available_bytes} threshold={threshold_bytes}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("path", path),
-                    AuditFieldEscaper::field("available_bytes", available_bytes),
-                    AuditFieldEscaper::field("threshold_bytes", threshold_bytes),
-                ];
-                ("operator/disk_space_critical", fields, summary)
-            }
-            Self::AuthBypass {
-                principal,
-                resource,
-                detail,
-            } => {
-                let summary =
-                    format!("auth bypass detected: principal={principal} resource={resource}");
-                let fields = vec![
-                    AuditFieldEscaper::field("principal", principal),
-                    AuditFieldEscaper::field("resource", resource),
-                    AuditFieldEscaper::field("detail", detail),
-                ];
-                ("operator/auth_bypass", fields, summary)
-            }
-            Self::AdminCapabilityGranted {
-                granted_to,
-                capability,
-                granted_by,
-            } => {
-                let summary = format!(
-                    "admin capability granted: to={granted_to} capability={capability} by={granted_by}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("granted_to", granted_to),
-                    AuditFieldEscaper::field("capability", capability),
-                    AuditFieldEscaper::field("granted_by", granted_by),
-                ];
-                ("operator/admin_capability_granted", fields, summary)
-            }
-            Self::SecretRotationFailed { secret_ref, error } => {
-                let summary = format!("secret rotation failed: ref={secret_ref} error={error}");
-                let fields = vec![
-                    AuditFieldEscaper::field("secret_ref", secret_ref),
-                    AuditFieldEscaper::field("error", error),
-                ];
-                ("operator/secret_rotation_failed", fields, summary)
-            }
-            Self::ConfigChanged {
-                key,
-                old_value,
-                new_value,
-                changed_by,
-            } => {
-                let summary = format!(
-                    "config changed: key={key} old={old_value} new={new_value} by={changed_by}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("key", key),
-                    AuditFieldEscaper::field("old_value", old_value),
-                    AuditFieldEscaper::field("new_value", new_value),
-                    AuditFieldEscaper::field("changed_by", changed_by),
-                ];
-                ("operator/config_changed", fields, summary)
-            }
-            Self::FailoverProfileChanged {
-                old_profile,
-                new_profile,
-                changed_by,
-            } => {
-                let summary = format!(
-                    "failover profile changed: old={old_profile} new={new_profile} by={changed_by}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("old_profile", old_profile),
-                    AuditFieldEscaper::field("new_profile", new_profile),
-                    AuditFieldEscaper::field("changed_by", changed_by),
-                ];
-                ("operator/failover_profile_changed", fields, summary)
-            }
-            Self::StartupFailed { phase, error } => {
-                let summary = format!("startup failed: phase={phase} error={error}");
-                let fields = vec![
-                    AuditFieldEscaper::field("phase", phase),
-                    AuditFieldEscaper::field("error", error),
-                ];
-                ("operator/startup_failed", fields, summary)
-            }
-            Self::ShutdownForced { reason } => {
-                let summary = format!("shutdown forced: reason={reason}");
-                let fields = vec![AuditFieldEscaper::field("reason", reason)];
-                ("operator/shutdown_forced", fields, summary)
-            }
-            Self::SchemaCorruption { collection, detail } => {
-                let summary = format!("schema corruption: collection={collection} detail={detail}");
-                let fields = vec![
-                    AuditFieldEscaper::field("collection", collection),
-                    AuditFieldEscaper::field("detail", detail),
-                ];
-                ("operator/schema_corruption", fields, summary)
-            }
-            Self::CheckpointFailed { lsn, error } => {
-                let summary = format!("checkpoint failed: lsn={lsn} error={error}");
-                let fields = vec![
-                    AuditFieldEscaper::field("lsn", lsn),
-                    AuditFieldEscaper::field("error", error),
-                ];
-                ("operator/checkpoint_failed", fields, summary)
-            }
-            Self::DanglingAdminIntent {
-                id,
-                op,
-                started_at_ms,
-                last_phase,
-            } => {
-                let summary = format!(
-                    "dangling admin intent: id={id} op={op} started_at_ms={started_at_ms} last_phase={last_phase}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("id", id.to_string()),
-                    AuditFieldEscaper::field("op", op.to_string()),
-                    AuditFieldEscaper::field("started_at_ms", started_at_ms),
-                    AuditFieldEscaper::field("last_phase", last_phase.to_string()),
-                ];
-                ("operator/dangling_admin_intent", fields, summary)
-            }
-            Self::ConfigChangeRequiresRestart { fields_changed } => {
-                let summary = format!("config change requires restart: fields={fields_changed}");
-                let fields = vec![AuditFieldEscaper::field("fields_changed", fields_changed)];
-                ("operator/config_change_requires_restart", fields, summary)
-            }
-            Self::SubscriptionSchemaChange {
-                collection,
-                subscription_names,
-                fields_added,
-                fields_removed,
-                lsn,
-            } => {
-                let summary = format!(
-                    "subscription schema change: collection={collection} subscriptions=[{subscription_names}] added=[{fields_added}] removed=[{fields_removed}] lsn={lsn}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("collection", collection),
-                    AuditFieldEscaper::field("subscription_names", subscription_names),
-                    AuditFieldEscaper::field("fields_added", fields_added),
-                    AuditFieldEscaper::field("fields_removed", fields_removed),
-                    AuditFieldEscaper::field("lsn", lsn),
-                ];
-                ("operator/subscription_schema_change", fields, summary)
-            }
-            Self::OutboxDlqActivated { queue, dlq, reason } => {
-                let summary =
-                    format!("outbox DLQ activated: queue={queue} dlq={dlq} reason={reason}");
-                let fields = vec![
-                    AuditFieldEscaper::field("queue", queue),
-                    AuditFieldEscaper::field("dlq", dlq),
-                    AuditFieldEscaper::field("reason", reason),
-                ];
-                ("operator/outbox_dlq_activated", fields, summary)
-            }
-            Self::QueueDlqPromoted {
-                queue,
-                group,
-                dlq,
-                message_id,
-                attempts,
-                reason,
-            } => {
-                let summary = format!(
-                    "queue DLQ promoted: queue={queue} group={group} dlq={dlq} message_id={message_id} attempts={attempts} reason={reason}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("queue", queue),
-                    AuditFieldEscaper::field("group", group),
-                    AuditFieldEscaper::field("dlq", dlq),
-                    AuditFieldEscaper::field("message_id", message_id),
-                    AuditFieldEscaper::field("attempts", attempts as u64),
-                    AuditFieldEscaper::field("reason", reason),
-                ];
-                ("operator/queue_dlq_promoted", fields, summary)
-            }
-            Self::DeposedPrimaryRollback {
-                common_point_lsn,
-                tail_to_lsn,
-                tail_lsns,
-                commit_watermark,
-                rollback_file,
-                new_primary_addr,
-                new_term,
-            } => {
-                let summary = format!(
-                    "deposed primary auto-rollback: recovered to common_point_lsn={common_point_lsn} \
-                     (commit_watermark={commit_watermark}); discarded divergent tail of {tail_lsns} LSN(s) \
-                     up to {tail_to_lsn} saved to {rollback_file}; rejoining as replica of \
-                     {new_primary_addr} under term {new_term}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("common_point_lsn", common_point_lsn),
-                    AuditFieldEscaper::field("tail_to_lsn", tail_to_lsn),
-                    AuditFieldEscaper::field("tail_lsns", tail_lsns),
-                    AuditFieldEscaper::field("commit_watermark", commit_watermark),
-                    AuditFieldEscaper::field("rollback_file", rollback_file),
-                    AuditFieldEscaper::field("new_primary_addr", new_primary_addr),
-                    AuditFieldEscaper::field("new_term", new_term),
-                ];
-                ("operator/deposed_primary_rollback", fields, summary)
-            }
-            Self::OwnershipFenced {
-                reason,
-                ownership_epoch,
-                range_identity,
-            } => {
-                let summary = format!(
-                    "ownership fenced: reason={reason} ownership_epoch={ownership_epoch} range={range_identity}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("reason", reason),
-                    AuditFieldEscaper::field("ownership_epoch", ownership_epoch),
-                    AuditFieldEscaper::field("range_identity", range_identity),
-                ];
-                ("operator/ownership_fenced", fields, summary)
-            }
-            Self::CooperativeLeaseHandoff {
-                range_identity,
-                previous_owner,
-                new_owner,
-                previous_epoch,
-                new_epoch,
-                commit_watermark,
-                target_lsn,
-            } => {
-                let summary = format!(
-                    "cooperative lease handoff: range={range_identity} previous_owner={previous_owner} \
-                     new_owner={new_owner} epoch={previous_epoch}->{new_epoch} \
-                     commit_watermark={commit_watermark} target_lsn={target_lsn}"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("range_identity", range_identity),
-                    AuditFieldEscaper::field("previous_owner", previous_owner),
-                    AuditFieldEscaper::field("new_owner", new_owner),
-                    AuditFieldEscaper::field("previous_epoch", previous_epoch),
-                    AuditFieldEscaper::field("new_epoch", new_epoch),
-                    AuditFieldEscaper::field("commit_watermark", commit_watermark),
-                    AuditFieldEscaper::field("target_lsn", target_lsn),
-                ];
-                ("operator/cooperative_lease_handoff", fields, summary)
-            }
-            Self::ReplicaAuthorityDivergence {
-                range_identity,
-                expected_term,
-                expected_ownership_epoch,
-                observed_term,
-                observed_ownership_epoch,
-                lsn,
-            } => {
-                let summary = format!(
-                    "replica authority divergence: range={range_identity} lsn={lsn} \
-                     expected=({expected_term},{expected_ownership_epoch}) \
-                     observed=({observed_term},{observed_ownership_epoch})"
-                );
-                let fields = vec![
-                    AuditFieldEscaper::field("range_identity", range_identity),
-                    AuditFieldEscaper::field("expected_term", expected_term),
-                    AuditFieldEscaper::field("expected_ownership_epoch", expected_ownership_epoch),
-                    AuditFieldEscaper::field("observed_term", observed_term),
-                    AuditFieldEscaper::field("observed_ownership_epoch", observed_ownership_epoch),
-                    AuditFieldEscaper::field("lsn", lsn),
-                ];
-                ("operator/replica_authority_divergence", fields, summary)
-            }
         }
     }
 }

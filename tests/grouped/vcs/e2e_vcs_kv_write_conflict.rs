@@ -13,6 +13,7 @@
 //! interleaving primitive the table-row first-committer-wins tests use),
 //! so there is no thread-timing flakiness.
 
+use crate::support::exec_ok as exec;
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -20,11 +21,6 @@ use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {

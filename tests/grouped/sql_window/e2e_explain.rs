@@ -8,6 +8,7 @@
 //! `EXPLAIN ALTER FOR CREATE TABLE ...` is a separate schema-diff
 //! command and stays on the regular SQL path.
 
+use crate::support::{exec_ok as exec, uint as uint_value};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -27,11 +28,6 @@ fn rt() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn explain_plan_ops(result: &reddb::runtime::RuntimeQueryResult) -> Vec<&str> {
     result
         .result
@@ -42,14 +38,6 @@ fn explain_plan_ops(result: &reddb::runtime::RuntimeQueryResult) -> Vec<&str> {
             _ => None,
         })
         .collect()
-}
-
-fn uint_value(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => *value as u64,
-        other => panic!("{column} must be an integer count, got {other:?}"),
-    }
 }
 
 fn analyze_dml(rt: &RedDBRuntime, sql: &str, expected_rows: u64) {

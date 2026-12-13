@@ -31,109 +31,48 @@ const LEFTOVERS_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const LEFTOVER_ROUTES: &[RouteEntry] = &[
+const LEFTOVER_ROUTES: &[RouteEntry] = route_table! {
     // Root / discovery. `GET /` serves the UI bundle index when `--ui` is
     // on, otherwise the API discovery document (handled inside the arm).
-    RouteEntry::new("root.index", RouteMethod::Get, "/", root_index),
+    Get "/" => root_index, "root.index";
     // Config document import/export + per-key store. `/config/*` is a
     // terminal wildcard so multi-segment (`a/b`) config keys parse exactly
     // as the legacy `strip_prefix("/config/")` did; bare `/config` is the
     // exact export/import route and wins in the catalog's exact index.
-    RouteEntry::new("config.export", RouteMethod::Get, "/config", config_export),
-    RouteEntry::new("config.import", RouteMethod::Post, "/config", config_import),
-    RouteEntry::new("config.key", RouteMethod::Any, "/config/*", config_key),
+    Get "/config" => config_export, "config.export";
+    Post "/config" => config_import, "config.import";
+    Any "/config/*" => config_key, "config.key";
     // `/v1/{kv,config,vault}/*` keyed sub-routers. The handlers own their
     // own multi-segment parsing, so a terminal wildcard preserves behavior.
-    RouteEntry::new("keyed.v1.kv", RouteMethod::Any, "/v1/kv/*", keyed_v1_kv),
-    RouteEntry::new(
-        "keyed.v1.config",
-        RouteMethod::Any,
-        "/v1/config/*",
-        keyed_v1_kv,
-    ),
-    RouteEntry::new(
-        "keyed.v1.vault",
-        RouteMethod::Any,
-        "/v1/vault/*",
-        keyed_v1_kv,
-    ),
+    Any "/v1/kv/*" => keyed_v1_kv, "keyed.v1.kv";
+    Any "/v1/config/*" => keyed_v1_kv, "keyed.v1.config";
+    Any "/v1/vault/*" => keyed_v1_kv, "keyed.v1.vault";
     // KV collection surface. Wildcards keep the legacy helper parsing
     // (percent-decode + multi-segment keys, `/kv/` watch alias).
-    RouteEntry::new(
-        "kv.dynamic.kvs",
-        RouteMethod::Any,
-        "/collections/:collection/kvs/*",
-        kv_dynamic_kvs,
-    ),
-    RouteEntry::new(
-        "kv.dynamic.kv",
-        RouteMethod::Any,
-        "/collections/:collection/kv/*",
-        kv_dynamic_kvs,
-    ),
+    Any "/collections/:collection/kvs/*" => kv_dynamic_kvs, "kv.dynamic.kvs";
+    Any "/collections/:collection/kv/*" => kv_dynamic_kvs, "kv.dynamic.kv";
     // Log append/query/retention verbs: `/logs/:name/:action`.
-    RouteEntry::new(
-        "logs.dynamic",
-        RouteMethod::Any,
-        "/logs/:name/:action",
-        logs_dynamic,
-    ),
+    Any "/logs/:name/:action" => logs_dynamic, "logs.dynamic";
     // Index lifecycle actions: `/indexes/:name/:action` (POST only in the
     // handler; other methods fall through to the canonical 404).
-    RouteEntry::new(
-        "indexes.action",
-        RouteMethod::Any,
-        "/indexes/:name/:action",
-        indexes_action,
-    ),
+    Any "/indexes/:name/:action" => indexes_action, "indexes.action";
     // Vector clustering compute endpoint.
-    RouteEntry::new(
-        "vectors.cluster",
-        RouteMethod::Post,
-        "/vectors/cluster",
-        vectors_cluster,
-    ),
+    Post "/vectors/cluster" => vectors_cluster, "vectors.cluster";
     // Serverless lifecycle verbs.
-    RouteEntry::new(
-        "serverless.attach",
-        RouteMethod::Post,
-        "/serverless/attach",
-        serverless_attach,
-    ),
-    RouteEntry::new(
-        "serverless.warmup",
-        RouteMethod::Post,
-        "/serverless/warmup",
-        serverless_warmup,
-    ),
-    RouteEntry::new(
-        "serverless.reclaim",
-        RouteMethod::Post,
-        "/serverless/reclaim",
-        serverless_reclaim,
-    ),
-    RouteEntry::new(
-        "serverless.tick",
-        RouteMethod::Post,
-        "/tick",
-        serverless_reclaim,
-    ),
+    Post "/serverless/attach" => serverless_attach, "serverless.attach";
+    Post "/serverless/warmup" => serverless_warmup, "serverless.warmup";
+    Post "/serverless/reclaim" => serverless_reclaim, "serverless.reclaim";
+    Post "/tick" => serverless_reclaim, "serverless.tick";
     // Per-collection native-vector-artifact inspect/warmup. The exact
     // `/physical/native-vector-artifacts/{inspect,warmup}` routes keep
     // priority via the catalog's exact index.
-    RouteEntry::new(
-        "physical.native_vector_artifacts.by_collection",
-        RouteMethod::Get,
-        "/physical/native-vector-artifacts/:collection",
-        physical_native_vector_artifacts_by_collection,
-    ),
-    RouteEntry::new(
-        "physical.native_vector_artifacts.by_collection.warmup",
-        RouteMethod::Post,
-        "/physical/native-vector-artifacts/:collection/warmup",
-        physical_native_vector_artifacts_by_collection_warmup,
-    ),
-];
+    Get "/physical/native-vector-artifacts/:collection"
+        => physical_native_vector_artifacts_by_collection,
+            "physical.native_vector_artifacts.by_collection";
+    Post "/physical/native-vector-artifacts/:collection/warmup"
+        => physical_native_vector_artifacts_by_collection_warmup,
+            "physical.native_vector_artifacts.by_collection.warmup";
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(LEFTOVERS_USER, LEFTOVER_ROUTES);
@@ -150,12 +89,9 @@ fn root_index(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpRespo
     })
 }
 
-fn config_export(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_config_export())
-}
-
-fn config_import(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_config_import(req.body.to_vec()))
+route_handlers! {
+    config_export(server, _req) => server.handle_config_export();
+    config_import(server, req) => server.handle_config_import(req.body.to_vec());
 }
 
 fn config_key(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -189,23 +125,12 @@ fn indexes_action(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRe
     server.handle_index_action_route(req.method, name, action)
 }
 
-fn vectors_cluster(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_vector::handle_vector_cluster(
-        &server.runtime,
-        req.body.to_vec(),
-    ))
-}
-
-fn serverless_attach(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_serverless_attach(req.body.to_vec()))
-}
-
-fn serverless_warmup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_serverless_warmup(req.body.to_vec()))
-}
-
-fn serverless_reclaim(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_serverless_reclaim(req.body.to_vec()))
+route_handlers! {
+    vectors_cluster(server, req) =>
+        handlers_vector::handle_vector_cluster( &server.runtime, req.body.to_vec(), );
+    serverless_attach(server, req) => server.handle_serverless_attach(req.body.to_vec());
+    serverless_warmup(server, req) => server.handle_serverless_warmup(req.body.to_vec());
+    serverless_reclaim(server, req) => server.handle_serverless_reclaim(req.body.to_vec());
 }
 
 fn physical_native_vector_artifacts_by_collection(

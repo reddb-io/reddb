@@ -1,10 +1,10 @@
+use crate::support::{exec, in_memory_runtime as rt, text};
 use reddb::application::{CreateVectorInput, EntityUseCases, ExecuteQueryInput};
 use reddb::runtime::ai::cdc_enrichment::CdcEnrichmentConsumer;
 use reddb::runtime::ai::local_embedding::{
     clear_local_embedding_backend_for_tests, install_local_embedding_backend,
     LocalEmbeddingBackend, LocalEmbeddingRequest,
 };
-use reddb::storage::query::UnifiedRecord;
 use reddb::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 use std::collections::BTreeMap;
@@ -14,24 +14,6 @@ use std::sync::Arc;
 use std::thread;
 
 use super::support::{backend_lock, env_lock};
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
-
-fn text(record: &UnifiedRecord, column: &str) -> String {
-    match record.get(column) {
-        Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text value for {column}, got {other:?}"),
-    }
-}
 
 struct EnvGuard {
     saved: Vec<(&'static str, Option<String>)>,

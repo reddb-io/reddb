@@ -27,11 +27,10 @@ impl RedDBRuntime {
         sql: &str,
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        if self.connection_in_transaction(current_connection_id()) {
-            return Err(RedDBError::Query(
-                "CREATE INDEX CONCURRENTLY cannot run inside a transaction block".into(),
-            ));
-        }
+        reject_query_if!(
+            self.connection_in_transaction(current_connection_id()),
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block"
+        );
         let table = &query.table;
         let live = self.index_store_ref();
         let topology = live.collection_topology_lock(table);
@@ -53,10 +52,7 @@ impl RedDBRuntime {
                     "create",
                 ))
             } else {
-                Err(RedDBError::Query(format!(
-                    "index '{}' already exists",
-                    query.name
-                )))
+                Err(query_error!("index '{}' already exists", query.name))
             }
         };
         if exists() {
@@ -83,10 +79,9 @@ impl RedDBRuntime {
             .iter()
             .find(|c| !definition.columns.iter().any(|d| d.name == **c))
         {
-            return Err(RedDBError::Query(format!(
-                "column '{missing}' does not exist"
-            )));
+            return Err(query_error!("column '{missing}' does not exist"));
         }
+        let _tracking = manager.track_index_build();
         let revisions = manager.checkpoint_revisions();
         let base = manager.backing_source();
         let removed: HashSet<_> = manager.backing_removed_rows().into_iter().collect();
@@ -191,16 +186,13 @@ impl RedDBRuntime {
         }
         if query.columns.len() == 1 {
             let equality_name = descriptor.hash_lookup_name();
-            if live
-                .hash
-                .list_indices(table)
-                .iter()
-                .any(|name| name == equality_name.as_ref())
-            {
-                return Err(RedDBError::Query(format!(
-                    "index backing '{equality_name}' already exists"
-                )));
-            }
+            reject_query_if!(
+                live.hash
+                    .list_indices(table)
+                    .iter()
+                    .any(|name| name == equality_name.as_ref()),
+                "index backing '{equality_name}' already exists"
+            );
         }
         match (base.as_ref(), manager.backing_source()) {
             (Some(old), Some(current)) if Arc::ptr_eq(old, &current) => {}

@@ -1,7 +1,6 @@
 //! RedWire legacy cursor payload codec.
 
 use crate::legacy::{encode_column_name, encode_value, WireValue};
-use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclareCursorPayload {
@@ -20,42 +19,29 @@ pub struct CloseCursorPayload {
     pub cursor_id: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CursorPayloadError {
+    #[error("truncated declare cursor_id")]
     TruncatedDeclareCursorId,
+    #[error("truncated declare sql_len")]
     TruncatedDeclareSqlLen,
+    #[error("truncated declare sql")]
     TruncatedDeclareSql,
+    #[error("invalid UTF-8 in declare sql")]
     InvalidDeclareSql,
+    #[error("truncated fetch cursor_id")]
     TruncatedFetchCursorId,
+    #[error("truncated fetch max_rows")]
     TruncatedFetchMaxRows,
+    #[error("truncated close cursor_id")]
     TruncatedCloseCursorId,
+    #[error("declare sql is too large for RedWire cursor payload")]
     SqlTooLarge,
+    #[error("column count is too large for RedWire cursor payload")]
     ColumnCountOverflow,
+    #[error("row count is too large for RedWire cursor payload")]
     RowCountOverflow,
 }
-
-impl fmt::Display for CursorPayloadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TruncatedDeclareCursorId => write!(f, "truncated declare cursor_id"),
-            Self::TruncatedDeclareSqlLen => write!(f, "truncated declare sql_len"),
-            Self::TruncatedDeclareSql => write!(f, "truncated declare sql"),
-            Self::InvalidDeclareSql => write!(f, "invalid UTF-8 in declare sql"),
-            Self::TruncatedFetchCursorId => write!(f, "truncated fetch cursor_id"),
-            Self::TruncatedFetchMaxRows => write!(f, "truncated fetch max_rows"),
-            Self::TruncatedCloseCursorId => write!(f, "truncated close cursor_id"),
-            Self::SqlTooLarge => write!(f, "declare sql is too large for RedWire cursor payload"),
-            Self::ColumnCountOverflow => {
-                write!(f, "column count is too large for RedWire cursor payload")
-            }
-            Self::RowCountOverflow => {
-                write!(f, "row count is too large for RedWire cursor payload")
-            }
-        }
-    }
-}
-
-impl std::error::Error for CursorPayloadError {}
 
 pub fn encode_declare_cursor_payload(
     cursor_id: u32,

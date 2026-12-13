@@ -30,11 +30,7 @@ pub const CASES: &[(&str, fn())] = &[
 ];
 
 pub fn plaintext(value: Value) -> Option<Value> {
-    if matches!(value, Value::Secret(_)) {
-        None
-    } else {
-        Some(value)
-    }
+    (!matches!(value, Value::Secret(_))).then_some(value)
 }
 
 pub fn matches_where(
@@ -85,7 +81,7 @@ impl FilterHost for ReadHost<'_> {
                             && contract
                                 .declared_columns
                                 .iter()
-                                .any(|column| column.name == name && !column.not_null)
+                                .any(|c| c.name == name && !c.not_null)
                     })
                 },
             )
@@ -105,7 +101,7 @@ fn aliases_and_identity() {
     let mut record = UnifiedRecord::new();
     record.set("rid", Value::UnsignedInteger(9_007_199_254_740_993));
     record.set("quantity", Value::Integer(3));
-    let resolve = |field| resolve_runtime_field(&record, &field, Some("orders"), Some("o"));
+    let resolve = |f| resolve_runtime_field(&record, &f, Some("orders"), Some("o"));
     for qualifier in ["", "orders", "o"] {
         assert_eq!(
             resolve(field(qualifier, "quantity")),
@@ -191,46 +187,38 @@ fn graph_bindings() {
         "e".into(),
         MatchedEdge::from_tuple("node-1", "knows", "node-2", 0.5),
     );
-    assert_eq!(
-        resolve_runtime_field(
-            &record,
-            &FieldRef::NodeProperty {
+    for (f, expected) in [
+        (
+            FieldRef::NodeProperty {
                 alias: "n".into(),
-                property: "age".into()
+                property: "age".into(),
             },
-            None,
-            None
+            Value::Integer(42),
         ),
-        Some(Value::Integer(42))
-    );
-    assert_eq!(
-        resolve_runtime_field(&record, &FieldRef::NodeId { alias: "n".into() }, None, None),
-        Some(Value::NodeRef("node-1".into()))
-    );
-    assert_eq!(
-        resolve_runtime_field(
-            &record,
-            &FieldRef::EdgeProperty {
+        (
+            FieldRef::NodeId { alias: "n".into() },
+            Value::NodeRef("node-1".into()),
+        ),
+        (
+            FieldRef::EdgeProperty {
                 alias: "e".into(),
-                property: "weight".into()
+                property: "weight".into(),
             },
-            None,
-            None
+            Value::Float(0.5),
         ),
-        Some(Value::Float(0.5))
-    );
-    assert_eq!(
-        resolve_runtime_field(
-            &record,
-            &FieldRef::EdgeProperty {
+        (
+            FieldRef::EdgeProperty {
                 alias: "e".into(),
-                property: "target".into()
+                property: "target".into(),
             },
-            None,
-            None
+            Value::NodeRef("node-2".into()),
         ),
-        Some(Value::NodeRef("node-2".into()))
-    );
+    ] {
+        assert_eq!(
+            resolve_runtime_field(&record, &f, None, None),
+            Some(expected)
+        );
+    }
 }
 
 fn nullable_column_lookup() {
@@ -242,15 +230,18 @@ fn nullable_column_lookup() {
         lookups.set(lookups.get() + 1);
         collection == "orders" && column == "nickname"
     };
-    assert_eq!(
+    let resolve = |rec: &UnifiedRecord, tbl, col, ctx, alias| {
         resolve_filter_row_value(
-            &record,
-            &field("o", "quantity"),
-            Some("orders"),
-            Some("o"),
+            rec,
+            &field(tbl, col),
+            Some(ctx),
+            alias,
             &plaintext,
-            nullable
-        ),
+            nullable,
+        )
+    };
+    assert_eq!(
+        resolve(&record, "o", "quantity", "orders", Some("o")),
         Some(Value::Integer(3))
     );
     assert_eq!(
@@ -259,38 +250,14 @@ fn nullable_column_lookup() {
         "hot field resolution does not consult the catalog"
     );
     assert_eq!(
-        resolve_filter_row_value(
-            &record,
-            &field("", "nickname"),
-            Some("any"),
-            None,
-            &plaintext,
-            nullable
-        ),
+        resolve(&record, "", "nickname", "any", None),
         Some(Value::Null),
         "universal records retain their source collection"
     );
-    assert_eq!(
-        resolve_filter_row_value(
-            &record,
-            &field("", "unknown"),
-            Some("orders"),
-            None,
-            &plaintext,
-            nullable
-        ),
-        None
-    );
+    assert_eq!(resolve(&record, "", "unknown", "orders", None), None);
     let before = lookups.get();
     assert_eq!(
-        resolve_filter_row_value(
-            &record,
-            &field("foreign", "nickname"),
-            Some("orders"),
-            Some("o"),
-            &plaintext,
-            nullable
-        ),
+        resolve(&record, "foreign", "nickname", "orders", Some("o")),
         None
     );
     assert_eq!(
@@ -300,14 +267,7 @@ fn nullable_column_lookup() {
     );
     record.set("kind", Value::text("document"));
     assert_eq!(
-        resolve_filter_row_value(
-            &record,
-            &field("", "missing"),
-            Some("orders"),
-            None,
-            &plaintext,
-            nullable
-        ),
+        resolve(&record, "", "missing", "orders", None),
         Some(Value::Null)
     );
     assert_eq!(
@@ -318,34 +278,37 @@ fn nullable_column_lookup() {
 }
 
 fn exact_values_and_metadata() {
-    assert!(compare_runtime_values(
-        &Value::UnsignedInteger(9_007_199_254_740_993),
-        &Value::Integer(9_007_199_254_740_992),
-        CompareOp::Gt,
-        &plaintext
-    ));
-    assert!(!compare_runtime_values(
-        &Value::UnsignedInteger(u64::MAX),
-        &Value::Integer(-1),
-        CompareOp::Eq,
-        &plaintext
-    ));
-    assert!(compare_runtime_values(
-        &Value::Integer(-1),
-        &Value::UnsignedInteger(0),
-        CompareOp::Lt,
-        &plaintext
-    ));
-    assert!(!compare_runtime_values(
-        &Value::Float(f64::NAN),
-        &Value::Integer(1),
-        CompareOp::Lt,
-        &plaintext
-    ));
-    let capability = field("any", "red_capabilities");
+    for (lhs, op, rhs, expected) in [
+        (
+            Value::UnsignedInteger(9_007_199_254_740_993),
+            CompareOp::Gt,
+            Value::Integer(9_007_199_254_740_992),
+            true,
+        ),
+        (
+            Value::UnsignedInteger(u64::MAX),
+            CompareOp::Eq,
+            Value::Integer(-1),
+            false,
+        ),
+        (
+            Value::Integer(-1),
+            CompareOp::Lt,
+            Value::UnsignedInteger(0),
+            true,
+        ),
+        (
+            Value::Float(f64::NAN),
+            CompareOp::Lt,
+            Value::Integer(1),
+            false,
+        ),
+    ] {
+        assert_eq!(compare_runtime_values(&lhs, &rhs, op, &plaintext), expected);
+    }
     assert_eq!(
         evaluate_metadata_field_compare(
-            &capability,
+            &field("any", "red_capabilities"),
             &Value::text("table, document"),
             CompareOp::Eq,
             &Value::text("DOCUMENT")
@@ -413,14 +376,20 @@ fn predicates_and_errors() {
             "{predicate}"
         );
     }
-    let query = table_query("SELECT * FROM orders WHERE quantity / 0 > 1");
     assert!(matches!(
-        matches_where(&record, &query, None),
+        matches_where(
+            &record,
+            &table_query("SELECT * FROM orders WHERE quantity / 0 > 1"),
+            None
+        ),
         Err(EvalError::DivisionByZero)
     ));
-    let query = table_query("SELECT * FROM orders WHERE missing + 1 > 0");
     assert!(matches!(
-        matches_where(&record, &query, None),
+        matches_where(
+            &record,
+            &table_query("SELECT * FROM orders WHERE missing + 1 > 0"),
+            None
+        ),
         Err(EvalError::UnknownColumn(_))
     ));
 }
@@ -444,16 +413,14 @@ fn short_circuit_and_host_errors() {
     };
     let mut record = UnifiedRecord::new();
     record.set("quantity", Value::Integer(3));
-    let expression = || {
-        reddb_rql::schema_expression::SchemaExpression::parse("1 / 0".into())
-            .expect("expression")
-            .expression()
-            .clone()
-    };
+    let expr = reddb_rql::schema_expression::SchemaExpression::parse("1 / 0".into())
+        .expect("expression")
+        .expression()
+        .clone();
     let fail = Filter::CompareExpr {
-        lhs: expression(),
+        lhs: expr.clone(),
         op: CompareOp::Gt,
-        rhs: expression(),
+        rhs: expr,
     };
     let no = Filter::Compare {
         field: field("", "quantity"),
@@ -491,11 +458,11 @@ fn secret_admission() {
         &plaintext
     ));
     assert!(runtime_partial_cmp(&secret, &Value::Integer(7), &plaintext).is_none());
-    let admitted = |value| {
-        Some(if matches!(value, Value::Secret(_)) {
+    let admitted = |v| {
+        Some(if matches!(v, Value::Secret(_)) {
             Value::Integer(7)
         } else {
-            value
+            v
         })
     };
     assert!(compare_runtime_values(

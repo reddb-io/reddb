@@ -30,6 +30,8 @@ fn unreachable_storage_modules_stay_retired() {
         "transaction/log.rs",
         "transaction/savepoint.rs",
         "unified/index/incremental.rs",
+        "unified/tokenization.rs",
+        "unified/visibility_map.rs",
     ] {
         assert!(
             !root.join(retired).exists(),
@@ -38,15 +40,16 @@ fn unreachable_storage_modules_stay_retired() {
         );
     }
 
-    for live in ["engine/prefetch.rs", "unified/visibility_map.rs"] {
-        assert!(
-            root.join(live).is_file(),
-            "live storage leaf is missing: {}",
-            live
-        );
-    }
+    assert!(root.join("engine/prefetch.rs").is_file());
 
-    for shared in ["crc32.rs", "page.rs", "page_cache.rs", "freelist.rs"] {
+    for shared in [
+        "crc32.rs",
+        "page.rs",
+        "page_cache.rs",
+        "freelist.rs",
+        "tokenization.rs",
+        "visibility_map.rs",
+    ] {
         assert!(
             manifest
                 .join("../reddb-engine/src/storage")

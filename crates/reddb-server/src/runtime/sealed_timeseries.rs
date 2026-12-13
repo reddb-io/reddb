@@ -127,7 +127,8 @@ impl RedDBRuntime {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract_arc(collection)
             .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
         if !matches!(
@@ -217,7 +218,8 @@ impl RedDBRuntime {
         for bytes in document.as_bytes().chunks(ARCHIVE_PAGE_BYTES) {
             let page = self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .write_column_block_page(bytes)
                 .map_err(|error| {
                     RedDBError::Internal(format!("write sealed time-series page: {error}"))
@@ -303,7 +305,8 @@ impl RedDBRuntime {
             let length = (location.size - bytes.len()).min(ARCHIVE_PAGE_BYTES) as u32;
             bytes.extend(
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .read_column_block_page(PageLocation::new(page, 0, length))
                     .ok()??,
             );

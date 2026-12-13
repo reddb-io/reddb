@@ -4,48 +4,6 @@
 //! directory refactor (parent re-exports the whole module).
 use super::*;
 
-pub(crate) fn compare_runtime_order(
-    left: &UnifiedRecord,
-    right: &UnifiedRecord,
-    clauses: &[OrderByClause],
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) -> Ordering {
-    compare_runtime_order_with_db(None, left, right, clauses, table_name, table_alias)
-}
-
-pub(crate) fn compare_runtime_order_with_db(
-    db: Option<&RedDB>,
-    left: &UnifiedRecord,
-    right: &UnifiedRecord,
-    clauses: &[OrderByClause],
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) -> Ordering {
-    let host = RuntimeOrderingHost {
-        db,
-        table_name,
-        table_alias,
-    };
-    reddb_engine::query::runtime::ordering::compare_runtime_order_with_host(
-        &host,
-        left,
-        right,
-        clauses,
-        table_name,
-        table_alias,
-    )
-}
-
-pub(crate) fn sort_records_by_order_by(
-    records: &mut Vec<UnifiedRecord>,
-    order_by: &[OrderByClause],
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) {
-    sort_records_by_order_by_with_db(None, records, order_by, table_name, table_alias)
-}
-
 pub(crate) fn sort_records_by_order_by_with_db(
     db: Option<&RedDB>,
     records: &mut Vec<UnifiedRecord>,
@@ -80,31 +38,7 @@ pub(crate) fn topk_disabled() -> bool {
     })
 }
 
-pub(crate) fn sort_or_top_k_records_with_db(
-    db: Option<&RedDB>,
-    records: &mut Vec<UnifiedRecord>,
-    order_by: &[OrderByClause],
-    offset: Option<u64>,
-    limit: Option<u64>,
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) {
-    let host = RuntimeOrderingHost {
-        db,
-        table_name,
-        table_alias,
-    };
-    reddb_engine::query::runtime::ordering::sort_or_top_k_records_with_host(
-        &host,
-        records,
-        order_by,
-        offset,
-        limit,
-        table_name,
-        table_alias,
-    )
-}
-
+#[cfg(test)]
 pub(crate) fn top_k_records_by_order_by_with_db(
     db: Option<&RedDB>,
     records: &mut Vec<UnifiedRecord>,

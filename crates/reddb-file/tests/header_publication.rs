@@ -5,7 +5,8 @@ use reddb_file::file_format::{
     decode_published_database_header, encode_database_header, set_database_header_dwb_publication,
     set_database_header_manifest_reference, DatabaseHeader, DatabaseHeaderError, DwbPhase,
     DwbPublication, HeaderPublicationError, PhysicalFileHeader, FILE_CAPABILITY_CATALOG_ROOT,
-    FILE_CAPABILITY_DWB_PUBLICATION, PAGED_DWB_ENTRY_SIZE, PAGED_DWB_HEADER_SIZE, PAGED_PAGE_SIZE,
+    FILE_CAPABILITY_DWB_PUBLICATION, FILE_CAPABILITY_RECOVERY_READ_ONLY,
+    FILE_CAPABILITY_TREE_PROOFS, PAGED_DWB_ENTRY_SIZE, PAGED_DWB_HEADER_SIZE, PAGED_PAGE_SIZE,
     PAGE_FILE_VERSION,
 };
 use reddb_file::page_proof::PageReference;
@@ -23,8 +24,7 @@ fn classify_header_error(error: DatabaseHeaderError) -> &'static str {
 
 #[test]
 fn existing_header_api_supports_publication_aware_updates() {
-    // Keep the complete pre-extension field list: downstream struct literals
-    // must continue compiling without adopting the new publication API.
+    // Keep the complete pre-extension field list so downstream struct literals stay valid.
     let mut header = DatabaseHeader {
         version: PAGE_FILE_VERSION,
         page_size: PAGED_PAGE_SIZE as u32,
@@ -41,11 +41,12 @@ fn existing_header_api_supports_publication_aware_updates() {
     encode_database_header(&mut slot, &header).expect("existing client creates header");
     header = decode_database_header(&slot)
         .map_err(classify_header_error)
-        .expect("existing client reads its legacy file");
+        .expect("legacy read");
     header.checkpoint_lsn = 8;
-    encode_database_header(&mut slot, &header).expect("existing client updates its legacy file");
+    encode_database_header(&mut slot, &header).expect("legacy update");
     header.required_capabilities = FILE_CAPABILITY_CATALOG_ROOT | FILE_CAPABILITY_DWB_PUBLICATION;
-    encode_database_header(&mut slot, &header).expect("new owner declares publication protocols");
+    encode_database_header(&mut slot, &header).expect("publication protocols");
+
     let reference = PageReference {
         page_id: 70,
         digest: [3; 32],
@@ -57,10 +58,10 @@ fn existing_header_api_supports_publication_aware_updates() {
     };
     set_database_header_manifest_reference(&mut slot, reference).expect("publish catalog");
     set_database_header_dwb_publication(&mut slot, Some(publication)).expect("publish recovery");
-    header = decode_published_database_header(&slot)
-        .expect("participating owner validates publication before updating fields");
+    header =
+        decode_published_database_header(&slot).expect("participating owner validates publication");
     header.checkpoint_lsn = 9;
-    encode_database_header(&mut slot, &header).expect("participating owner updates checkpoint");
+    encode_database_header(&mut slot, &header).expect("update checkpoint");
     assert_eq!(
         decode_published_database_header(&slot).expect("updated header"),
         header
@@ -90,14 +91,11 @@ fn existing_header_api_supports_publication_aware_updates() {
 
 #[test]
 fn legacy_decoder_rejects_publication_capabilities_it_cannot_expose() {
-    // Old engines can depend on a newer compatible file crate while retaining
-    // their fixed page-1 catalog and legacy DWB replay code. The unchanged API
-    // must not silently authorize those readers to consume the new protocols.
     for capability in [
         FILE_CAPABILITY_CATALOG_ROOT,
         FILE_CAPABILITY_DWB_PUBLICATION,
-        reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS,
-        reddb_file::file_format::FILE_CAPABILITY_RECOVERY_READ_ONLY,
+        FILE_CAPABILITY_TREE_PROOFS,
+        FILE_CAPABILITY_RECOVERY_READ_ONLY,
     ] {
         let mut slot = vec![0; PAGED_PAGE_SIZE];
         encode_database_header(
@@ -110,15 +108,12 @@ fn legacy_decoder_rejects_publication_capabilities_it_cannot_expose() {
         )
         .expect("new file protocol declaration");
         assert!(
-            matches!(
-                decode_database_header(&slot),
-                Err(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits)) if bits == capability
-            ),
+            matches!(decode_database_header(&slot), Err(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits)) if bits == capability),
             "legacy decoder accepted unrepresented capability {capability:#x}"
         );
         assert_eq!(
             decode_published_database_header(&slot)
-                .expect("participating reader admits a conservatively declared capability")
+                .expect("participating reader")
                 .required_capabilities,
             capability
         );
@@ -133,8 +128,8 @@ fn legacy_decoder_rejects_publication_capabilities_it_cannot_expose() {
         },
     )
     .expect("future capability declaration");
-    assert!(matches!(decode_published_database_header(&slot),
-        Err(HeaderPublicationError::Header(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits)))
-        if bits == 1 << 63
+    assert!(matches!(
+        decode_published_database_header(&slot),
+        Err(HeaderPublicationError::Header(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits))) if bits == 1 << 63
     ));
 }

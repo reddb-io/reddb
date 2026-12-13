@@ -43,13 +43,7 @@ impl<'a> Parser<'a> {
     /// Parse `CREATE USER name [WITH] PASSWORD 'plaintext' [ROLE role]`.
     /// `role` defaults to `read`, the least-privileged RedDB role.
     pub fn parse_create_user_statement(&mut self) -> Result<CreateUserStmt, ParseError> {
-        if !self.consume_ident_ci("USER")? {
-            return Err(ParseError::expected(
-                vec!["USER"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_ident_ci("USER")?;
         let (tenant, username) = self.parse_user_name()?;
 
         let mut password = None;
@@ -66,8 +60,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let password = password
-            .ok_or_else(|| ParseError::expected(vec!["PASSWORD"], self.peek(), self.position()))?;
+        let password = password.ok_or_else(|| self.expected(vec!["PASSWORD"]))?;
 
         Ok(CreateUserStmt {
             tenant,
@@ -135,35 +128,17 @@ impl<'a> Parser<'a> {
     /// `Token::Alter`.
     pub fn parse_alter_user_statement(&mut self) -> Result<AlterUserStmt, ParseError> {
         // `ALTER` was already consumed by the dispatcher; expect USER ident.
-        if !self.consume_ident_ci("USER")? {
-            return Err(ParseError::expected(
-                vec!["USER"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_ident_ci("USER")?;
         let (tenant, username) = self.parse_user_name()?;
 
         let mut attributes = Vec::new();
         loop {
             if self.consume_ident_ci("VALID")? {
-                if !self.consume_ident_ci("UNTIL")? {
-                    return Err(ParseError::expected(
-                        vec!["UNTIL"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                self.expect_ident_ci("UNTIL")?;
                 let ts = self.parse_string()?;
                 attributes.push(AlterUserAttribute::ValidUntil(ts));
             } else if self.consume_ident_ci("CONNECTION")? {
-                if !self.consume(&Token::Limit)? && !self.consume_ident_ci("LIMIT")? {
-                    return Err(ParseError::expected(
-                        vec!["LIMIT"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                self.expect_keyword(Token::Limit, "LIMIT")?;
                 let n = self.parse_integer()?;
                 attributes.push(AlterUserAttribute::ConnectionLimit(n));
             } else if self.consume(&Token::Enable)? {
@@ -173,39 +148,19 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Set)? {
                 // SET search_path = 'csv'  |  SET search_path TO 'csv'
                 if !self.consume_ident_ci("SEARCH_PATH")? {
-                    return Err(ParseError::expected(
-                        vec!["search_path"],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["search_path"]));
                 }
                 if !self.consume(&Token::Eq)? && !self.consume(&Token::To)? {
-                    return Err(ParseError::expected(
-                        vec!["="],
-                        self.peek(),
-                        self.position(),
-                    ));
+                    return Err(self.expected(vec!["="]));
                 }
                 let value = self.parse_string()?;
                 attributes.push(AlterUserAttribute::SetSearchPath(value));
             } else if self.consume(&Token::Add)? || self.consume_ident_ci("ADD")? {
-                if !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")? {
-                    return Err(ParseError::expected(
-                        vec!["GROUP"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                self.expect_keyword(Token::Group, "GROUP")?;
                 let group = self.expect_ident()?;
                 attributes.push(AlterUserAttribute::AddGroup(group));
             } else if self.consume(&Token::Drop)? || self.consume_ident_ci("DROP")? {
-                if !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")? {
-                    return Err(ParseError::expected(
-                        vec!["GROUP"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                self.expect_keyword(Token::Group, "GROUP")?;
                 let group = self.expect_ident()?;
                 attributes.push(AlterUserAttribute::DropGroup(group));
             } else if self.consume_ident_ci("PASSWORD")? {
@@ -217,20 +172,16 @@ impl<'a> Parser<'a> {
         }
 
         if attributes.is_empty() {
-            return Err(ParseError::expected(
-                vec![
-                    "VALID",
-                    "CONNECTION",
-                    "ENABLE",
-                    "DISABLE",
-                    "SET",
-                    "ADD",
-                    "DROP",
-                    "PASSWORD",
-                ],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec![
+                "VALID",
+                "CONNECTION",
+                "ENABLE",
+                "DISABLE",
+                "SET",
+                "ADD",
+                "DROP",
+                "PASSWORD",
+            ]));
         }
 
         Ok(AlterUserStmt {
@@ -250,13 +201,7 @@ impl<'a> Parser<'a> {
     /// `QueryExpr::CreateIamPolicy` variant.
     pub fn parse_create_iam_policy_after_keywords(&mut self) -> Result<QueryExpr, ParseError> {
         let id = self.parse_string()?;
-        if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
-            return Err(ParseError::expected(
-                vec!["AS"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_keyword(Token::As, "AS")?;
         let json = self.parse_string()?;
         Ok(QueryExpr::CreateIamPolicy { id, json })
     }
@@ -273,13 +218,7 @@ impl<'a> Parser<'a> {
     /// the token stream.
     pub fn parse_attach_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?; // ATTACH
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_keyword(Token::Policy, "POLICY")?;
         let policy_id = self.parse_string()?;
         self.expect(Token::To)?;
         let principal = self.parse_iam_principal_kind()?;
@@ -292,13 +231,7 @@ impl<'a> Parser<'a> {
     /// Parse `DETACH POLICY '<id>' FROM { USER | GROUP } <name>`.
     pub fn parse_detach_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?; // DETACH
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_keyword(Token::Policy, "POLICY")?;
         let policy_id = self.parse_string()?;
         self.expect(Token::From)?;
         let principal = self.parse_iam_principal_kind()?;
@@ -312,13 +245,7 @@ impl<'a> Parser<'a> {
     pub fn parse_simulate_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?; // ident "SIMULATE"
         let user = self.parse_iam_user_ref()?;
-        if !self.consume_ident_ci("ACTION")? {
-            return Err(ParseError::expected(
-                vec!["ACTION"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_ident_ci("ACTION")?;
         let action = self.parse_iam_action_token()?;
         self.expect(Token::On)?;
         let resource = self.parse_iam_resource_ref()?;
@@ -334,36 +261,12 @@ impl<'a> Parser<'a> {
     /// queued. Issue #714.
     pub fn parse_migrate_policy_mode(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?; // ident "MIGRATE"
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume(&Token::Mode)? && !self.consume_ident_ci("MODE")? {
-            return Err(ParseError::expected(
-                vec!["MODE"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume(&Token::To)? && !self.consume_ident_ci("TO")? {
-            return Err(ParseError::expected(
-                vec!["TO"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_keyword(Token::Policy, "POLICY")?;
+        self.expect_keyword(Token::Mode, "MODE")?;
+        self.expect_keyword(Token::To, "TO")?;
         let target = self.parse_string()?;
         let dry_run = if self.consume_ident_ci("DRY")? {
-            if !self.consume_ident_ci("RUN")? {
-                return Err(ParseError::expected(
-                    vec!["RUN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_ident_ci("RUN")?;
             true
         } else {
             false
@@ -376,13 +279,7 @@ impl<'a> Parser<'a> {
     /// queued. Issue #710.
     pub fn parse_lint_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?; // ident "LINT"
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        self.expect_keyword(Token::Policy, "POLICY")?;
         // Disambiguate the two forms by the next token:
         //   * `JSON '<...>'`     → lint the supplied JSON literal.
         //   * `'<id>'`           → fetch by id from the AuthStore.
@@ -414,20 +311,8 @@ impl<'a> Parser<'a> {
             return Ok(Some(QueryExpr::ShowPolicies { filter: None }));
         }
         if self.consume_ident_ci("EFFECTIVE")? {
-            if !self.consume_ident_ci("PERMISSIONS")? {
-                return Err(ParseError::expected(
-                    vec!["PERMISSIONS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            if !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")? {
-                return Err(ParseError::expected(
-                    vec!["FOR"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_ident_ci("PERMISSIONS")?;
+            self.expect_keyword(Token::For, "FOR")?;
             let user = self.parse_iam_user_ref()?;
             let resource = if self.consume(&Token::On)? || self.consume_ident_ci("ON")? {
                 Some(self.parse_iam_resource_ref()?)
@@ -449,11 +334,7 @@ impl<'a> Parser<'a> {
             let g = self.expect_ident()?;
             Ok(PolicyPrincipalRef::Group(g))
         } else {
-            Err(ParseError::expected(
-                vec!["USER", "GROUP"],
-                self.peek(),
-                self.position(),
-            ))
+            Err(self.expected(vec!["USER", "GROUP"]))
         }
     }
 
@@ -488,11 +369,7 @@ impl<'a> Parser<'a> {
         // tokens were cased / promoted by the lexer.
         let kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         if !self.consume(&Token::Colon)? {
-            return Err(ParseError::expected(
-                vec![":"],
-                self.peek(),
-                self.position(),
-            ));
+            return Err(self.expected(vec![":"]));
         }
         // Accept dotted resource names — `public.orders` arrives as
         // `Ident("public")`, `Dot`, `Ident("orders")` from the lexer.
@@ -739,20 +616,8 @@ impl<'a> Parser<'a> {
     /// Recognise the optional `WITH GRANT OPTION` suffix on a GRANT.
     fn consume_grant_option_suffix(&mut self) -> Result<bool, ParseError> {
         if self.consume(&Token::With)? {
-            if !self.consume_ident_ci("GRANT")? {
-                return Err(ParseError::expected(
-                    vec!["GRANT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            if !self.consume_ident_ci("OPTION")? {
-                return Err(ParseError::expected(
-                    vec!["OPTION"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            self.expect_ident_ci("GRANT")?;
+            self.expect_ident_ci("OPTION")?;
             Ok(true)
         } else {
             Ok(false)

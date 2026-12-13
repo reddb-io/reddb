@@ -252,15 +252,24 @@ mod tests {
         }
     }
 
-    // ---- key: determinism & scope separation -------------------------
+    fn settings(enabled: bool, ttl: Option<u64>) -> Settings {
+        Settings {
+            enabled,
+            default_ttl: ttl.map(Duration::from_secs),
+            max_entries: 100,
+        }
+    }
+
+    fn key_with(f: impl FnOnce(&mut Inputs<'static>)) -> String {
+        let mut i = inputs();
+        f(&mut i);
+        derive_key(scope(), i)
+    }
 
     #[test]
     fn key_is_deterministic_across_calls() {
-        let k1 = derive_key(scope(), inputs());
-        let k2 = derive_key(scope(), inputs());
-        assert_eq!(k1, k2);
-        // sha256 hex is 64 chars.
-        assert_eq!(k1.len(), 64);
+        let (k1, k2) = (derive_key(scope(), inputs()), derive_key(scope(), inputs()));
+        assert_eq!((&k1, k1.len()), (&k2, 64));
         assert!(k1
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
@@ -268,184 +277,141 @@ mod tests {
 
     #[test]
     fn key_changes_with_tenant() {
-        let a = derive_key(
-            Scope {
-                tenant: "acme",
-                user: "alice",
-            },
-            inputs(),
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            derive_key(
+                Scope {
+                    tenant: "globex",
+                    user: "alice"
+                },
+                inputs()
+            )
         );
-        let b = derive_key(
-            Scope {
-                tenant: "globex",
-                user: "alice",
-            },
-            inputs(),
-        );
-        assert_ne!(a, b, "per-tenant scope must isolate cache keys");
     }
 
     #[test]
     fn key_changes_with_user() {
-        let a = derive_key(
-            Scope {
-                tenant: "acme",
-                user: "alice",
-            },
-            inputs(),
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            derive_key(
+                Scope {
+                    tenant: "acme",
+                    user: "bob"
+                },
+                inputs()
+            )
         );
-        let b = derive_key(
-            Scope {
-                tenant: "acme",
-                user: "bob",
-            },
-            inputs(),
-        );
-        assert_ne!(a, b);
     }
 
     #[test]
     fn empty_user_is_distinct_from_named_user() {
-        let anon = derive_key(
-            Scope {
-                tenant: "acme",
-                user: "",
-            },
-            inputs(),
+        assert_ne!(
+            derive_key(
+                Scope {
+                    tenant: "acme",
+                    user: ""
+                },
+                inputs()
+            ),
+            derive_key(scope(), inputs())
         );
-        let named = derive_key(scope(), inputs());
-        assert_ne!(anon, named);
     }
-
-    // ---- key: every input field actually feeds the digest ------------
 
     #[test]
     fn key_changes_with_question() {
-        let mut i = inputs();
-        let base = derive_key(scope(), i);
-        i.question = "different question";
-        let other = derive_key(scope(), i);
-        assert_ne!(base, other);
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.question = "different question")
+        );
     }
 
     #[test]
     fn key_changes_with_provider() {
-        let mut i = inputs();
-        let base = derive_key(scope(), i);
-        i.provider = "anthropic";
-        let other = derive_key(scope(), i);
-        assert_ne!(base, other);
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.provider = "anthropic")
+        );
     }
 
     #[test]
     fn key_changes_with_model() {
-        let mut i = inputs();
-        let base = derive_key(scope(), i);
-        i.model = "gpt-4o";
-        let other = derive_key(scope(), i);
-        assert_ne!(base, other);
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.model = "gpt-4o")
+        );
     }
 
     #[test]
     fn key_changes_with_temperature() {
-        let mut i = inputs();
-        let base = derive_key(scope(), i);
-        i.temperature = Some(0.7);
-        let other = derive_key(scope(), i);
-        assert_ne!(base, other);
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.temperature = Some(0.7))
+        );
     }
 
     #[test]
     fn key_changes_with_seed() {
-        let mut i = inputs();
-        let base = derive_key(scope(), i);
-        i.seed = Some(43);
-        let other = derive_key(scope(), i);
-        assert_ne!(base, other);
+        assert_ne!(
+            derive_key(scope(), inputs()),
+            key_with(|i| i.seed = Some(43))
+        );
     }
 
     #[test]
     fn key_changes_with_fingerprint() {
-        let mut i = inputs();
-        let base = derive_key(scope(), i);
-        i.sources_fingerprint = "def456";
-        let other = derive_key(scope(), i);
         assert_ne!(
-            base, other,
-            "different sources must miss cache even for identical question"
+            derive_key(scope(), inputs()),
+            key_with(|i| i.sources_fingerprint = "def456")
         );
     }
 
-    // ---- key: None vs Some(0) for optional knobs ---------------------
-
     #[test]
     fn temperature_none_distinct_from_zero() {
-        let mut i = inputs();
-        i.temperature = None;
-        let none = derive_key(scope(), i);
-        i.temperature = Some(0.0);
-        let zero = derive_key(scope(), i);
         assert_ne!(
-            none, zero,
-            "None and Some(0.0) must not collide — a provider that ignores temperature is not the same as one that received zero"
+            key_with(|i| i.temperature = None),
+            key_with(|i| i.temperature = Some(0.0))
         );
     }
 
     #[test]
     fn seed_none_distinct_from_zero() {
-        let mut i = inputs();
-        i.seed = None;
-        let none = derive_key(scope(), i);
-        i.seed = Some(0);
-        let zero = derive_key(scope(), i);
-        assert_ne!(none, zero);
+        assert_ne!(key_with(|i| i.seed = None), key_with(|i| i.seed = Some(0)));
     }
-
-    // ---- key: pin the canonical form against accidental change ------
 
     #[test]
     fn key_pinned_against_known_value() {
-        // If the canonical form ever changes (delimiter, field order,
-        // float/seed serialization), this test will fail loudly. Update
-        // the literal only on a deliberate schema bump and bump
-        // ask.cache.max_entries-style call sites accordingly.
-        let scope = Scope {
-            tenant: "t",
-            user: "u",
-        };
-        let i = Inputs {
-            question: "q",
-            provider: "p",
-            model: "m",
-            temperature: Some(0.0),
-            seed: Some(1),
-            sources_fingerprint: "f",
-        };
-        let key = derive_key(scope, i);
-        // Computed by `printf 't\x1fu\x1fq\x1fp\x1fm\x1f0\x1f1\x1ff' | sha256sum`.
+        let key = derive_key(
+            Scope {
+                tenant: "t",
+                user: "u",
+            },
+            Inputs {
+                question: "q",
+                provider: "p",
+                model: "m",
+                temperature: Some(0.0),
+                seed: Some(1),
+                sources_fingerprint: "f",
+            },
+        );
         assert_eq!(
             key,
             "ca47974209a1e07b9890aa73b5bdbcc2fda1bae0ba1d77f186c9dc168b54f903"
         );
     }
 
-    // ---- decide(): TTL policy ---------------------------------------
-
     #[test]
     fn decide_nocache_always_bypasses() {
-        let s = Settings {
-            enabled: true,
-            default_ttl: Some(Duration::from_secs(60)),
-            max_entries: 100,
-        };
-        assert_eq!(decide(Mode::NoCache, s), Decision::Bypass);
+        assert_eq!(
+            decide(Mode::NoCache, settings(true, Some(60))),
+            Decision::Bypass
+        );
     }
 
     #[test]
     fn decide_per_query_cache_wins_over_disabled_setting() {
-        let s = Settings::default();
         assert_eq!(
-            decide(Mode::Cache(Duration::from_secs(300)), s),
+            decide(Mode::Cache(Duration::from_secs(300)), Settings::default()),
             Decision::Use {
                 ttl: Duration::from_secs(300)
             }
@@ -454,33 +420,24 @@ mod tests {
 
     #[test]
     fn decide_default_bypass_when_disabled() {
-        let s = Settings {
-            enabled: false,
-            default_ttl: Some(Duration::from_secs(60)),
-            max_entries: 100,
-        };
-        assert_eq!(decide(Mode::Default, s), Decision::Bypass);
+        assert_eq!(
+            decide(Mode::Default, settings(false, Some(60))),
+            Decision::Bypass
+        );
     }
 
     #[test]
     fn decide_default_bypass_when_no_default_ttl() {
-        let s = Settings {
-            enabled: true,
-            default_ttl: None,
-            max_entries: 100,
-        };
-        assert_eq!(decide(Mode::Default, s), Decision::Bypass);
+        assert_eq!(
+            decide(Mode::Default, settings(true, None)),
+            Decision::Bypass
+        );
     }
 
     #[test]
     fn decide_default_uses_setting_ttl_when_enabled_and_ttl_set() {
-        let s = Settings {
-            enabled: true,
-            default_ttl: Some(Duration::from_secs(120)),
-            max_entries: 100,
-        };
         assert_eq!(
-            decide(Mode::Default, s),
+            decide(Mode::Default, settings(true, Some(120))),
             Decision::Use {
                 ttl: Duration::from_secs(120)
             }
@@ -489,20 +446,16 @@ mod tests {
 
     #[test]
     fn decide_per_query_cache_overrides_setting_default() {
-        let s = Settings {
-            enabled: true,
-            default_ttl: Some(Duration::from_secs(60)),
-            max_entries: 100,
-        };
         assert_eq!(
-            decide(Mode::Cache(Duration::from_secs(900)), s),
+            decide(
+                Mode::Cache(Duration::from_secs(900)),
+                settings(true, Some(60))
+            ),
             Decision::Use {
                 ttl: Duration::from_secs(900)
             }
         );
     }
-
-    // ---- parse_ttl() ------------------------------------------------
 
     #[test]
     fn parse_ttl_seconds() {
@@ -531,8 +484,6 @@ mod tests {
 
     #[test]
     fn parse_ttl_zero_rejected() {
-        // 0s is a foot-gun: an entry that expires the instant it's
-        // written. Refuse it so misconfiguration shows up at parse time.
         assert_eq!(parse_ttl("0s"), Err(TtlParseError::ZeroTtl));
     }
 
@@ -548,28 +499,33 @@ mod tests {
 
     #[test]
     fn parse_ttl_unknown_unit_rejected() {
-        assert_eq!(parse_ttl("5x"), Err(TtlParseError::UnknownUnit));
-        assert_eq!(parse_ttl("5ms"), Err(TtlParseError::UnknownUnit));
+        assert_eq!(
+            (parse_ttl("5x"), parse_ttl("5ms")),
+            (
+                Err(TtlParseError::UnknownUnit),
+                Err(TtlParseError::UnknownUnit)
+            )
+        );
     }
 
     #[test]
     fn parse_ttl_whitespace_rejected() {
-        // The SQL surface strips quotes already; we should not be
-        // lenient about embedded whitespace inside the literal.
-        assert_eq!(parse_ttl("5 m"), Err(TtlParseError::UnknownUnit));
-        assert_eq!(parse_ttl(" 5m"), Err(TtlParseError::MissingNumber));
+        assert_eq!(
+            (parse_ttl("5 m"), parse_ttl(" 5m")),
+            (
+                Err(TtlParseError::UnknownUnit),
+                Err(TtlParseError::MissingNumber)
+            )
+        );
     }
 
     #[test]
     fn parse_ttl_negative_rejected() {
-        // Leading '-' is not a digit, so position(!is_ascii_digit) =
-        // 0 → MissingNumber. Pinned for clarity.
         assert_eq!(parse_ttl("-5m"), Err(TtlParseError::MissingNumber));
     }
 
     #[test]
     fn parse_ttl_invalid_number_rejected() {
-        // u64 overflow at the integer parse step.
         assert_eq!(
             parse_ttl("99999999999999999999s"),
             Err(TtlParseError::InvalidNumber)
@@ -578,21 +534,16 @@ mod tests {
 
     #[test]
     fn parse_ttl_overflow_on_unit_multiplication() {
-        // Large number that fits in u64 but overflows once multiplied
-        // by 86_400.
-        let max_d = u64::MAX / 86_400 + 1;
-        let lit = format!("{}d", max_d);
-        assert_eq!(parse_ttl(&lit), Err(TtlParseError::Overflow));
+        assert_eq!(
+            parse_ttl(&format!("{}d", u64::MAX / 86_400 + 1)),
+            Err(TtlParseError::Overflow)
+        );
     }
-
-    // ---- mode default ----------------------------------------------
 
     #[test]
     fn mode_default_is_inherit() {
         assert_eq!(Mode::default(), Mode::Default);
     }
-
-    // ---- determinism across modes ----------------------------------
 
     #[test]
     fn decide_is_deterministic_across_calls() {
@@ -601,14 +552,12 @@ mod tests {
             default_ttl: Some(Duration::from_secs(60)),
             max_entries: 10,
         };
-        for mode in [
+        for m in [
             Mode::Default,
             Mode::NoCache,
             Mode::Cache(Duration::from_secs(120)),
         ] {
-            let d1 = decide(mode, s);
-            let d2 = decide(mode, s);
-            assert_eq!(d1, d2);
+            assert_eq!(decide(m, s), decide(m, s));
         }
     }
 }

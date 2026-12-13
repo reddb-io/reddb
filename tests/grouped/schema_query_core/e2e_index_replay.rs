@@ -6,9 +6,7 @@
 //!   2. equality queries on the indexed column hit the index
 //!      (correctness — they must return the right rows)
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
+use crate::support;
 
 use reddb::{RedDBOptions, RedDBRuntime};
 

@@ -9,7 +9,7 @@
 //! All types support efficient binary serialization for storage.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 /// Structured SQL type name used by the parser/analyzer boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,132 +199,186 @@ fn split_type_modifiers(input: &str) -> Vec<String> {
     parts
 }
 
-/// Type identifier for column definitions
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum DataType {
+// The tag is part of the on-disk format. Keep it explicit even if the
+// declaration order changes. SQL display and catalog names are distinct.
+macro_rules! data_types {
+    ($($(#[$doc:meta])* $name:ident = $tag:literal =>
+        $category:ident, $size:expr, $sql:literal, $catalog:literal;)*) => {
+        /// Type identifier for column definitions
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum DataType {
+            $($(#[$doc])* $name = $tag,)*
+        }
+
+        impl DataType {
+            /// Deserialize a stored type. Tag zero denotes a null value,
+            /// not the polymorphic Unknown type used in signatures.
+            pub fn from_byte(b: u8) -> Option<Self> {
+                if b == 0 {
+                    return None;
+                }
+                match b {
+                    $($tag => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
+
+            /// Type category used by the coercion resolver.
+            pub fn category(&self) -> TypeCategory {
+                match self {
+                    $(Self::$name => TypeCategory::$category,)*
+                }
+            }
+
+            /// Fixed storage size in bytes, or None for variable-length types.
+            pub fn fixed_size(&self) -> Option<usize> {
+                match self {
+                    $(Self::$name => $size,)*
+                }
+            }
+
+            /// Stable catalog spelling, including the plain names for compressed values.
+            pub fn catalog_name(self) -> &'static str {
+                match self {
+                    $(Self::$name => $catalog,)*
+                }
+            }
+        }
+
+        impl fmt::Display for DataType {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    $(Self::$name => f.write_str($sql),)*
+                }
+            }
+        }
+    };
+}
+
+data_types! {
     /// Polymorphic / "any" placeholder. Used by function-catalog
     /// signatures (e.g. `JSON_SET(json, path, value)` where `value`
     /// accepts any scalar) so the resolver can skip concrete type
     /// checking for that argument. Never appears in stored schemas.
-    Unknown = 0,
+    Unknown = 0 => Unknown, None, "UNKNOWN", "unknown";
     /// Signed 64-bit integer
-    Integer = 1,
+    Integer = 1 => Numeric, Some(8), "INTEGER", "integer";
     /// Unsigned 64-bit integer
-    UnsignedInteger = 2,
+    UnsignedInteger = 2 => Numeric, Some(8), "UNSIGNED INTEGER", "unsigned_integer";
     /// 64-bit floating point
-    Float = 3,
+    Float = 3 => Numeric, Some(8), "FLOAT", "float";
     /// Variable-length UTF-8 text
-    Text = 4,
+    Text = 4 => String, None, "TEXT", "text";
     /// Variable-length binary data
-    Blob = 5,
+    Blob = 5 => String, None, "BLOB", "blob";
     /// Boolean (true/false)
-    Boolean = 6,
+    Boolean = 6 => Boolean, Some(1), "BOOLEAN", "boolean";
     /// Unix timestamp (seconds since epoch)
-    Timestamp = 7,
+    Timestamp = 7 => DateTime, Some(8), "TIMESTAMP", "timestamp";
     /// Duration in milliseconds
-    Duration = 8,
+    Duration = 8 => TimeSpan, Some(8), "DURATION", "duration";
     /// IPv4 or IPv6 address
-    IpAddr = 9,
+    IpAddr = 9 => Network, None, "IPADDR", "ipaddr";
     /// MAC address (6 bytes)
-    MacAddr = 10,
+    MacAddr = 10 => Network, Some(6), "MACADDR", "macaddr";
     /// Fixed-dimension float vector (for similarity search)
-    Vector = 11,
+    Vector = 11 => Vector, None, "VECTOR", "vector";
     /// Nullable wrapper (stores inner type in high nibble)
-    Nullable = 12,
+    Nullable = 12 => Unknown, None, "NULLABLE", "nullable";
     /// JSON-like structured data
-    Json = 13,
+    Json = 13 => Json, None, "JSON", "json";
     /// UUID (16 bytes)
-    Uuid = 14,
+    Uuid = 14 => Uuid, Some(16), "UUID", "uuid";
     /// Reference to a graph node (for unified queries)
-    NodeRef = 15,
+    NodeRef = 15 => Reference, None, "NODEREF", "noderef";
     /// Reference to a graph edge
-    EdgeRef = 16,
+    EdgeRef = 16 => Reference, None, "EDGEREF", "edgeref";
     /// Reference to a vector in vector store
-    VectorRef = 17,
+    VectorRef = 17 => Reference, Some(8), "VECTORREF", "vectorref";
     /// Reference to a table row (table_id, row_id)
-    RowRef = 18,
+    RowRef = 18 => Reference, None, "ROWREF", "rowref";
     /// RGB color (3 bytes)
-    Color = 19,
+    Color = 19 => Domain, Some(3), "COLOR", "color";
     /// Email address (validated, stored lowercase)
-    Email = 20,
+    Email = 20 => Domain, None, "EMAIL", "email";
     /// URL (validated)
-    Url = 21,
+    Url = 21 => Domain, None, "URL", "url";
     /// Phone number (stored as u64 digits)
-    Phone = 22,
+    Phone = 22 => Domain, Some(8), "PHONE", "phone";
     /// Semantic version (packed u32: major*1M + minor*1K + patch)
-    Semver = 23,
+    Semver = 23 => Domain, Some(4), "SEMVER", "semver";
     /// CIDR notation (IPv4 u32 + prefix u8 = 5 bytes)
-    Cidr = 24,
+    Cidr = 24 => Network, Some(5), "CIDR", "cidr";
     /// Date only (i32 days since Unix epoch, no time)
-    Date = 25,
+    Date = 25 => DateTime, Some(4), "DATE", "date";
     /// Time only (u32 milliseconds since midnight)
-    Time = 26,
+    Time = 26 => DateTime, Some(4), "TIME", "time";
     /// Fixed-point decimal (i64 with configurable precision)
-    Decimal = 27,
+    Decimal = 27 => Numeric, Some(8), "DECIMAL", "decimal";
     /// Enumerated type (u8 index into variant list)
-    Enum = 28,
+    Enum = 28 => Domain, Some(1), "ENUM", "enum";
     /// Array of values (homogeneous)
-    Array = 29,
+    Array = 29 => Array, None, "ARRAY", "array";
     /// Timestamp with millisecond precision (i64 ms since epoch)
-    TimestampMs = 30,
+    TimestampMs = 30 => DateTime, Some(8), "TIMESTAMP_MS", "timestamp_ms";
     /// IPv4 address (u32)
-    Ipv4 = 31,
+    Ipv4 = 31 => Network, Some(4), "IPV4", "ipv4";
     /// IPv6 address ([u8; 16])
-    Ipv6 = 32,
+    Ipv6 = 32 => Network, Some(16), "IPV6", "ipv6";
     /// Network subnet (ip u32 + mask u32)
-    Subnet = 33,
+    Subnet = 33 => Network, Some(8), "SUBNET", "subnet";
     /// TCP/UDP port number (u16)
-    Port = 34,
+    Port = 34 => Numeric, Some(2), "PORT", "port";
     /// Geographic latitude (i32 microdegrees)
-    Latitude = 35,
+    Latitude = 35 => Numeric, Some(4), "LATITUDE", "latitude";
     /// Geographic longitude (i32 microdegrees)
-    Longitude = 36,
+    Longitude = 36 => Numeric, Some(4), "LONGITUDE", "longitude";
     /// Geographic point (lat i32 + lon i32)
-    GeoPoint = 37,
+    GeoPoint = 37 => Geo, Some(8), "GEOPOINT", "geopoint";
     /// ISO 3166-1 alpha-2 country code ([u8; 2])
-    Country2 = 38,
+    Country2 = 38 => Domain, Some(2), "COUNTRY2", "country2";
     /// ISO 3166-1 alpha-3 country code ([u8; 3])
-    Country3 = 39,
+    Country3 = 39 => Domain, Some(3), "COUNTRY3", "country3";
     /// ISO 639-1 language code ([u8; 2])
-    Lang2 = 40,
+    Lang2 = 40 => Domain, Some(2), "LANG2", "lang2";
     /// IETF language tag, e.g. "pt-BR" ([u8; 5])
-    Lang5 = 41,
+    Lang5 = 41 => Domain, Some(5), "LANG5", "lang5";
     /// ISO 4217 currency code ([u8; 3])
-    Currency = 42,
+    Currency = 42 => Domain, Some(3), "CURRENCY", "currency";
     /// RGBA color with alpha ([u8; 4])
-    ColorAlpha = 43,
+    ColorAlpha = 43 => Domain, Some(4), "COLOR_ALPHA", "color_alpha";
     /// Signed 64-bit integer (alias for large numbers)
-    BigInt = 44,
+    BigInt = 44 => Numeric, Some(8), "BIGINT", "bigint";
     /// Reference to a KV pair (collection, key string)
-    KeyRef = 45,
+    KeyRef = 45 => Reference, None, "KEY_REF", "keyref";
     /// Reference to a document (collection, entity_id)
-    DocRef = 46,
+    DocRef = 46 => Reference, None, "DOC_REF", "docref";
     /// Reference to a table/collection by name
-    TableRef = 47,
+    TableRef = 47 => Reference, None, "TABLE_REF", "tableref";
     /// Reference to a physical storage page
-    PageRef = 48,
+    PageRef = 48 => Reference, Some(4), "PAGE_REF", "pageref";
     /// Encrypted secret (AES-256-GCM ciphertext, keyed by vault AES key)
-    Secret = 49,
+    Secret = 49 => Opaque, None, "SECRET", "secret";
     /// Argon2id password hash
-    Password = 50,
+    Password = 50 => Opaque, None, "PASSWORD", "password";
     /// C3 TOAST: zstd-compressed UTF-8 text (> TOAST_THRESHOLD bytes).
     /// In-memory representation is always `Value::Text` — compression is
     /// transparent to all callers above the serialization layer.
-    TextZstd = 51,
+    TextZstd = 51 => String, None, "TEXT", "text";
     /// C3 TOAST: zstd-compressed binary blob (> TOAST_THRESHOLD bytes).
     /// In-memory representation is always `Value::Blob`.
-    BlobZstd = 52,
+    BlobZstd = 52 => String, None, "BLOB", "blob";
     /// General asset code (fiat or crypto), validated and normalized uppercase text
-    AssetCode = 53,
+    AssetCode = 53 => Domain, None, "ASSET_CODE", "asset_code";
     /// Monetary amount represented as minor units + scale + asset code
-    Money = 54,
+    Money = 54 => Domain, None, "MONEY", "money";
     /// Exact JSON numeric literal stored as canonical decimal text
-    DecimalText = 55,
+    DecimalText = 55 => Numeric, None, "DECIMAL_TEXT", "decimal_text";
     /// Exact measured temperature with explicit C/F/K unit.
-    Temperature = 56,
+    Temperature = 56 => Domain, Some(10), "TEMPERATURE", "temperature";
     /// Validated five-field recurrence with an IANA time zone.
-    Cron = 57,
+    Cron = 57 => Domain, None, "CRON", "cron";
 }
 
 /// Type categories used by the Fase 3 coercion resolver. Mirrors
@@ -385,71 +439,6 @@ pub enum TypeCategory {
 }
 
 impl DataType {
-    /// Return the coercion category this type belongs to. Used by
-    /// the Fase 3 operator / function resolver to group candidate
-    /// types when picking an overload.
-    pub fn category(&self) -> TypeCategory {
-        match self {
-            DataType::Integer
-            | DataType::UnsignedInteger
-            | DataType::Float
-            | DataType::Decimal
-            | DataType::DecimalText
-            | DataType::BigInt
-            | DataType::Port
-            | DataType::Latitude
-            | DataType::Longitude => TypeCategory::Numeric,
-            DataType::Text | DataType::Blob => TypeCategory::String,
-            DataType::Boolean => TypeCategory::Boolean,
-            DataType::Timestamp | DataType::TimestampMs | DataType::Date | DataType::Time => {
-                TypeCategory::DateTime
-            }
-            DataType::Duration => TypeCategory::TimeSpan,
-            DataType::Array => TypeCategory::Array,
-            DataType::IpAddr
-            | DataType::Ipv4
-            | DataType::Ipv6
-            | DataType::Cidr
-            | DataType::Subnet
-            | DataType::MacAddr => TypeCategory::Network,
-            DataType::GeoPoint => TypeCategory::Geo,
-            DataType::Email
-            | DataType::Url
-            | DataType::Phone
-            | DataType::Semver
-            | DataType::Color
-            | DataType::ColorAlpha
-            | DataType::Country2
-            | DataType::Country3
-            | DataType::Lang2
-            | DataType::Lang5
-            | DataType::Currency
-            | DataType::AssetCode
-            | DataType::Money
-            | DataType::Temperature
-            | DataType::Cron
-            | DataType::Enum => TypeCategory::Domain,
-            DataType::Uuid => TypeCategory::Uuid,
-            DataType::Secret | DataType::Password => TypeCategory::Opaque,
-            DataType::NodeRef
-            | DataType::EdgeRef
-            | DataType::VectorRef
-            | DataType::RowRef
-            | DataType::KeyRef
-            | DataType::DocRef
-            | DataType::TableRef
-            | DataType::PageRef => TypeCategory::Reference,
-            DataType::Vector => TypeCategory::Vector,
-            DataType::Json => TypeCategory::Json,
-            DataType::Nullable | DataType::Unknown => TypeCategory::Unknown,
-            // C3 TOAST compressed variants — same category as their uncompressed originals.
-            // Callers see Value::Text / Value::Blob after decompression; the DataType is an
-            // on-disk-only detail.
-            DataType::TextZstd => TypeCategory::String,
-            DataType::BlobZstd => TypeCategory::String,
-        }
-    }
-
     /// Is this type the *preferred* representative of its category?
     /// When the Fase 3 resolver has two equally-good candidates after
     /// exact-match counting, it picks the preferred one. Preferences
@@ -480,70 +469,6 @@ impl DataType {
     /// Serialize type to byte
     pub fn to_byte(&self) -> u8 {
         *self as u8
-    }
-
-    /// Deserialize type from byte
-    pub fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(DataType::Integer),
-            2 => Some(DataType::UnsignedInteger),
-            3 => Some(DataType::Float),
-            4 => Some(DataType::Text),
-            5 => Some(DataType::Blob),
-            6 => Some(DataType::Boolean),
-            7 => Some(DataType::Timestamp),
-            8 => Some(DataType::Duration),
-            9 => Some(DataType::IpAddr),
-            10 => Some(DataType::MacAddr),
-            11 => Some(DataType::Vector),
-            12 => Some(DataType::Nullable),
-            13 => Some(DataType::Json),
-            14 => Some(DataType::Uuid),
-            15 => Some(DataType::NodeRef),
-            16 => Some(DataType::EdgeRef),
-            17 => Some(DataType::VectorRef),
-            18 => Some(DataType::RowRef),
-            19 => Some(DataType::Color),
-            20 => Some(DataType::Email),
-            21 => Some(DataType::Url),
-            22 => Some(DataType::Phone),
-            23 => Some(DataType::Semver),
-            24 => Some(DataType::Cidr),
-            25 => Some(DataType::Date),
-            26 => Some(DataType::Time),
-            27 => Some(DataType::Decimal),
-            28 => Some(DataType::Enum),
-            29 => Some(DataType::Array),
-            30 => Some(DataType::TimestampMs),
-            31 => Some(DataType::Ipv4),
-            32 => Some(DataType::Ipv6),
-            33 => Some(DataType::Subnet),
-            34 => Some(DataType::Port),
-            35 => Some(DataType::Latitude),
-            36 => Some(DataType::Longitude),
-            37 => Some(DataType::GeoPoint),
-            38 => Some(DataType::Country2),
-            39 => Some(DataType::Country3),
-            40 => Some(DataType::Lang2),
-            41 => Some(DataType::Lang5),
-            42 => Some(DataType::Currency),
-            43 => Some(DataType::ColorAlpha),
-            44 => Some(DataType::BigInt),
-            45 => Some(DataType::KeyRef),
-            46 => Some(DataType::DocRef),
-            47 => Some(DataType::TableRef),
-            48 => Some(DataType::PageRef),
-            49 => Some(DataType::Secret),
-            50 => Some(DataType::Password),
-            51 => Some(DataType::TextZstd),
-            52 => Some(DataType::BlobZstd),
-            53 => Some(DataType::AssetCode),
-            54 => Some(DataType::Money),
-            55 => Some(DataType::DecimalText),
-            56 => Some(DataType::Temperature),
-            57 => Some(DataType::Cron),
-            _ => None,
-        }
     }
 
     /// Resolve a DataType from an SQL-level type name (case-insensitive).
@@ -624,72 +549,6 @@ impl DataType {
         })
     }
 
-    /// Returns the fixed size in bytes if known, None for variable-length types
-    pub fn fixed_size(&self) -> Option<usize> {
-        match self {
-            DataType::Integer => Some(8),
-            DataType::UnsignedInteger => Some(8),
-            DataType::Float => Some(8),
-            DataType::Boolean => Some(1),
-            DataType::Timestamp => Some(8),
-            DataType::Duration => Some(8),
-            DataType::MacAddr => Some(6),
-            DataType::Uuid => Some(16),
-            // Variable-length types
-            DataType::Text => None,
-            DataType::Blob => None,
-            DataType::IpAddr => None, // 4 or 16 bytes
-            DataType::Vector => None, // depends on dimensions
-            DataType::Nullable => None,
-            DataType::Unknown => None,
-            DataType::Json => None,
-            // Cross-references (variable-length IDs)
-            DataType::NodeRef => None,
-            DataType::EdgeRef => None,
-            DataType::VectorRef => Some(8),    // u64 vector ID
-            DataType::RowRef => None,          // table_id (varint) + row_id (u64)
-            DataType::Color => Some(3),        // RGB
-            DataType::Email => None,           // variable-length string
-            DataType::Url => None,             // variable-length string
-            DataType::Phone => Some(8),        // u64
-            DataType::Semver => Some(4),       // u32
-            DataType::Cidr => Some(5),         // u32 + u8
-            DataType::Date => Some(4),         // i32
-            DataType::Time => Some(4),         // u32
-            DataType::Decimal => Some(8),      // i64
-            DataType::DecimalText => None,     // variable-length exact decimal text
-            DataType::Enum => Some(1),         // u8
-            DataType::Array => None,           // variable-length
-            DataType::TimestampMs => Some(8),  // i64
-            DataType::Ipv4 => Some(4),         // u32
-            DataType::Ipv6 => Some(16),        // [u8; 16]
-            DataType::Subnet => Some(8),       // u32 + u32
-            DataType::Port => Some(2),         // u16
-            DataType::Latitude => Some(4),     // i32
-            DataType::Longitude => Some(4),    // i32
-            DataType::GeoPoint => Some(8),     // i32 + i32
-            DataType::Country2 => Some(2),     // [u8; 2]
-            DataType::Country3 => Some(3),     // [u8; 3]
-            DataType::Lang2 => Some(2),        // [u8; 2]
-            DataType::Lang5 => Some(5),        // [u8; 5]
-            DataType::Currency => Some(3),     // [u8; 3]
-            DataType::ColorAlpha => Some(4),   // [u8; 4]
-            DataType::BigInt => Some(8),       // i64
-            DataType::AssetCode => None,       // variable-length normalized code
-            DataType::Temperature => Some(10), // unit + scale + i64 minor units
-            DataType::Cron => None,            // variable-length expression and time zone
-            DataType::Money => None,           // variable-length asset + scale + i64
-            DataType::KeyRef => None,          // variable-length (collection + key)
-            DataType::DocRef => None,          // variable-length (collection + u64)
-            DataType::TableRef => None,        // variable-length (table name)
-            DataType::PageRef => Some(4),      // u32
-            DataType::Secret => None,          // variable-length ciphertext
-            DataType::Password => None,        // variable-length hash string
-            DataType::TextZstd => None,        // variable-length compressed text
-            DataType::BlobZstd => None,        // variable-length compressed blob
-        }
-    }
-
     /// Check if this type supports indexing
     pub fn is_indexable(&self) -> bool {
         matches!(
@@ -757,71 +616,6 @@ impl DataType {
                 | DataType::BigInt
                 | DataType::AssetCode
         )
-    }
-}
-
-impl fmt::Display for DataType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DataType::Integer => write!(f, "INTEGER"),
-            DataType::UnsignedInteger => write!(f, "UNSIGNED INTEGER"),
-            DataType::Float => write!(f, "FLOAT"),
-            DataType::Text => write!(f, "TEXT"),
-            DataType::Blob => write!(f, "BLOB"),
-            DataType::Boolean => write!(f, "BOOLEAN"),
-            DataType::Timestamp => write!(f, "TIMESTAMP"),
-            DataType::Duration => write!(f, "DURATION"),
-            DataType::IpAddr => write!(f, "IPADDR"),
-            DataType::MacAddr => write!(f, "MACADDR"),
-            DataType::Vector => write!(f, "VECTOR"),
-            DataType::Nullable => write!(f, "NULLABLE"),
-            DataType::Unknown => write!(f, "UNKNOWN"),
-            DataType::Json => write!(f, "JSON"),
-            DataType::Uuid => write!(f, "UUID"),
-            DataType::NodeRef => write!(f, "NODEREF"),
-            DataType::EdgeRef => write!(f, "EDGEREF"),
-            DataType::VectorRef => write!(f, "VECTORREF"),
-            DataType::RowRef => write!(f, "ROWREF"),
-            DataType::Color => write!(f, "COLOR"),
-            DataType::Email => write!(f, "EMAIL"),
-            DataType::Url => write!(f, "URL"),
-            DataType::Phone => write!(f, "PHONE"),
-            DataType::Semver => write!(f, "SEMVER"),
-            DataType::Cidr => write!(f, "CIDR"),
-            DataType::Date => write!(f, "DATE"),
-            DataType::Time => write!(f, "TIME"),
-            DataType::Decimal => write!(f, "DECIMAL"),
-            DataType::Enum => write!(f, "ENUM"),
-            DataType::Array => write!(f, "ARRAY"),
-            DataType::TimestampMs => write!(f, "TIMESTAMP_MS"),
-            DataType::Ipv4 => write!(f, "IPV4"),
-            DataType::Ipv6 => write!(f, "IPV6"),
-            DataType::Subnet => write!(f, "SUBNET"),
-            DataType::Port => write!(f, "PORT"),
-            DataType::Latitude => write!(f, "LATITUDE"),
-            DataType::Longitude => write!(f, "LONGITUDE"),
-            DataType::GeoPoint => write!(f, "GEOPOINT"),
-            DataType::Country2 => write!(f, "COUNTRY2"),
-            DataType::Country3 => write!(f, "COUNTRY3"),
-            DataType::Lang2 => write!(f, "LANG2"),
-            DataType::Lang5 => write!(f, "LANG5"),
-            DataType::Currency => write!(f, "CURRENCY"),
-            DataType::AssetCode => write!(f, "ASSET_CODE"),
-            DataType::Money => write!(f, "MONEY"),
-            DataType::Temperature => write!(f, "TEMPERATURE"),
-            DataType::Cron => write!(f, "CRON"),
-            DataType::DecimalText => write!(f, "DECIMAL_TEXT"),
-            DataType::ColorAlpha => write!(f, "COLOR_ALPHA"),
-            DataType::BigInt => write!(f, "BIGINT"),
-            DataType::KeyRef => write!(f, "KEY_REF"),
-            DataType::DocRef => write!(f, "DOC_REF"),
-            DataType::TableRef => write!(f, "TABLE_REF"),
-            DataType::PageRef => write!(f, "PAGE_REF"),
-            DataType::Secret => write!(f, "SECRET"),
-            DataType::Password => write!(f, "PASSWORD"),
-            DataType::TextZstd => write!(f, "TEXT"), // presents as TEXT externally
-            DataType::BlobZstd => write!(f, "BLOB"), // presents as BLOB externally
-        }
     }
 }
 
@@ -1320,68 +1114,14 @@ impl Value {
     /// Human-readable display string for rich types
     pub fn display_string(&self) -> String {
         match self {
-            Value::Color([r, g, b]) => format!("#{:02X}{:02X}{:02X}", r, g, b),
             Value::Email(s) => s.clone(),
             Value::Url(s) => s.clone(),
-            Value::Phone(n) => format!("+{}", n),
-            Value::Semver(packed) => format!(
-                "{}.{}.{}",
-                packed / 1_000_000,
-                (packed / 1_000) % 1_000,
-                packed % 1_000
-            ),
-            Value::Cidr(ip, prefix) => format!(
-                "{}.{}.{}.{}/{}",
-                (ip >> 24) & 0xFF,
-                (ip >> 16) & 0xFF,
-                (ip >> 8) & 0xFF,
-                ip & 0xFF,
-                prefix
-            ),
             Value::Date(days) => format_civil_date(*days),
-            Value::Time(ms) => {
-                let total_secs = ms / 1000;
-                format!(
-                    "{:02}:{:02}:{:02}",
-                    total_secs / 3600,
-                    (total_secs / 60) % 60,
-                    total_secs % 60
-                )
-            }
             Value::Decimal(v) => format_scaled_i64(*v, 4),
             Value::DecimalText(v) => v.clone(),
-            Value::EnumValue(i) => format!("enum({})", i),
             Value::Array(elems) => {
                 let items: Vec<String> = elems.iter().map(|e| e.display_string()).collect();
                 format!("[{}]", items.join(", "))
-            }
-            Value::TimestampMs(ms) => {
-                let secs = ms / 1000;
-                let millis = (ms % 1000).unsigned_abs() as u32;
-                let days = (secs / 86400) as i32;
-                let day_secs = (secs % 86400) as u32;
-                let h = day_secs / 3600;
-                let m = (day_secs / 60) % 60;
-                let s = day_secs % 60;
-                format!(
-                    "{}T{:02}:{:02}:{:02}.{:03}Z",
-                    format_civil_date(days),
-                    h,
-                    m,
-                    s,
-                    millis
-                )
-            }
-            Value::Ipv4(ip) => format!(
-                "{}.{}.{}.{}",
-                (ip >> 24) & 0xFF,
-                (ip >> 16) & 0xFF,
-                (ip >> 8) & 0xFF,
-                ip & 0xFF
-            ),
-            Value::Ipv6(bytes) => {
-                let addr = std::net::Ipv6Addr::from(*bytes);
-                format!("{}", addr)
             }
             Value::Subnet(ip, mask) => {
                 let ip_str = format!(
@@ -1407,25 +1147,12 @@ impl Value {
                 }
             }
             Value::Port(p) => p.to_string(),
-            Value::Latitude(micro) => format!("{:.6}", *micro as f64 / 1_000_000.0),
-            Value::Longitude(micro) => format!("{:.6}", *micro as f64 / 1_000_000.0),
-            Value::GeoPoint(lat, lon) => format!(
-                "{:.6},{:.6}",
-                *lat as f64 / 1_000_000.0,
-                *lon as f64 / 1_000_000.0
-            ),
             Value::Country2(c) => String::from_utf8_lossy(c).to_string(),
             Value::Country3(c) => String::from_utf8_lossy(c).to_string(),
             Value::Lang2(c) => String::from_utf8_lossy(c).to_string(),
             Value::Lang5(c) => String::from_utf8_lossy(c).to_string(),
             Value::Currency(c) => String::from_utf8_lossy(c).to_string(),
             Value::AssetCode(code) => code.clone(),
-            Value::Money(money) => format!(
-                "{} {}",
-                money.asset_code,
-                format_scaled_i64(money.minor_units, money.scale)
-            ),
-            Value::ColorAlpha([r, g, b, a]) => format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a),
             Value::BigInt(v) => v.to_string(),
             Value::KeyRef(pair) => format!("{}:{}", pair.0, pair.1),
             Value::DocRef(c, id) => format!("{}#{}", c, id),
@@ -1657,58 +1384,39 @@ impl fmt::Display for Value {
 }
 
 /// Errors that can occur during value operations
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ValueError {
     /// No data to parse
+    #[error("empty data")]
     EmptyData,
     /// Invalid type byte
+    #[error("invalid type byte: {0}")]
     InvalidType(u8),
     /// Data was truncated
+    #[error("truncated data")]
     TruncatedData,
     /// Invalid UTF-8 in text
+    #[error("invalid UTF-8")]
     InvalidUtf8,
     /// Invalid IP version byte
+    #[error("invalid IP version: {0}")]
     InvalidIpVersion(u8),
     /// Varint overflow
+    #[error("varint overflow")]
     VarintOverflow,
     /// Input plus decoded allocations exceed the caller's read allowance.
+    #[error("read needs {required_bytes} bytes over read memory limit {limit_bytes}")]
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
     /// Nested arrays exceed the same depth accepted by JSON input.
+    #[error("value nesting depth exceeds {maximum}")]
     NestingLimitExceeded { maximum: u32 },
     /// Type mismatch
+    #[error("type mismatch: expected {}, found {}", expected, found)]
     TypeMismatch { expected: DataType, found: DataType },
 }
-
-impl fmt::Display for ValueError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ValueError::EmptyData => write!(f, "empty data"),
-            ValueError::InvalidType(t) => write!(f, "invalid type byte: {}", t),
-            ValueError::TruncatedData => write!(f, "truncated data"),
-            ValueError::InvalidUtf8 => write!(f, "invalid UTF-8"),
-            ValueError::InvalidIpVersion(v) => write!(f, "invalid IP version: {}", v),
-            ValueError::VarintOverflow => write!(f, "varint overflow"),
-            ValueError::ReadLimitExceeded {
-                required_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "read needs {required_bytes} bytes over read memory limit {limit_bytes}"
-            ),
-            ValueError::NestingLimitExceeded { maximum } => {
-                write!(f, "value nesting depth exceeds {maximum}")
-            }
-            ValueError::TypeMismatch { expected, found } => {
-                write!(f, "type mismatch: expected {}, found {}", expected, found)
-            }
-        }
-    }
-}
-
-impl std::error::Error for ValueError {}
 
 /// Write a variable-length integer (LEB128 encoding)
 pub(super) fn write_varint(buf: &mut Vec<u8>, mut value: u64) {

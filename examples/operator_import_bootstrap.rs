@@ -222,7 +222,7 @@ fn insert_rows(runtime: &reddb::RedDBRuntime, collection: &str, rows: &[Json]) -
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(decode_fields(row)?),
+                named: Some(Box::new(decode_fields(row)?)),
                 schema: None,
             }),
         );

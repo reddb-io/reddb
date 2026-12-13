@@ -12,6 +12,10 @@ use super::entity::{EntityData, EntityId, UnifiedEntity};
 /// key (24 B inline + 32–48 B heap block per key).
 enum UniqueKeyPostings {
     One(EntityId),
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep singleton unique-key postings inline in 16 bytes"
+    )]
     Many(Box<Vec<EntityId>>),
 }
 

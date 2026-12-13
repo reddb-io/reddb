@@ -1,7 +1,6 @@
 //! RedWire legacy prepared-statement payload codec.
 
 use crate::legacy::{encode_value, try_decode_value, WireValue};
-use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparePayload {
@@ -26,43 +25,29 @@ pub struct PreparedOkPayload {
     pub param_count: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PreparedPayloadError {
+    #[error("truncated prepare stmt_id")]
     TruncatedPrepareStmtId,
+    #[error("truncated prepare sql_len")]
     TruncatedPrepareSqlLen,
+    #[error("truncated prepare sql")]
     TruncatedPrepareSql,
+    #[error("invalid UTF-8 in prepare sql")]
     InvalidPrepareSql,
+    #[error("truncated execute stmt_id")]
     TruncatedExecuteStmtId,
+    #[error("truncated execute nparams")]
     TruncatedExecuteParamCount,
+    #[error("{0}")]
     ExecuteParamValue(&'static str),
+    #[error("truncated deallocate stmt_id")]
     TruncatedDeallocateStmtId,
+    #[error("prepare sql is too large for RedWire prepared payload")]
     SqlTooLarge,
+    #[error("parameter count is too large for RedWire prepared payload")]
     ParamCountOverflow,
 }
-
-impl fmt::Display for PreparedPayloadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TruncatedPrepareStmtId => write!(f, "truncated prepare stmt_id"),
-            Self::TruncatedPrepareSqlLen => write!(f, "truncated prepare sql_len"),
-            Self::TruncatedPrepareSql => write!(f, "truncated prepare sql"),
-            Self::InvalidPrepareSql => write!(f, "invalid UTF-8 in prepare sql"),
-            Self::TruncatedExecuteStmtId => write!(f, "truncated execute stmt_id"),
-            Self::TruncatedExecuteParamCount => write!(f, "truncated execute nparams"),
-            Self::ExecuteParamValue(err) => write!(f, "{err}"),
-            Self::TruncatedDeallocateStmtId => write!(f, "truncated deallocate stmt_id"),
-            Self::SqlTooLarge => write!(f, "prepare sql is too large for RedWire prepared payload"),
-            Self::ParamCountOverflow => {
-                write!(
-                    f,
-                    "parameter count is too large for RedWire prepared payload"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for PreparedPayloadError {}
 
 pub fn encode_prepare_payload(stmt_id: u32, sql: &str) -> Result<Vec<u8>, PreparedPayloadError> {
     let sql_len = u32::try_from(sql.len()).map_err(|_| PreparedPayloadError::SqlTooLarge)?;

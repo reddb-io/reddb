@@ -23,340 +23,92 @@ const COLLECTIONS_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-macro_rules! collections_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 collections path",
-        )]
-    };
-}
+const PUBLICATION_ROUTES: &[RouteEntry] = route_table! {
+    Get "/collections/:collection/rest-publication"
+        => admin_rest, "admin.rest.describe", "collections";
+    Put "/collections/:collection/rest-publication"
+        => admin_rest, "admin.rest.publish", "collections";
+    Put "/collections/:collection/rest-publication/visitor"
+        => admin_rest, "admin.rest.allow_visitor", "collections";
+    Delete "/collections/:collection/rest-publication/visitor"
+        => admin_rest, "admin.rest.revoke_visitor", "collections";
+};
 
-const PUBLICATION_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "admin.rest.describe",
-        RouteMethod::Get,
-        "/collections/:collection/rest-publication",
-        collections_aliases!(
-            RouteMethod::Get,
-            "/v1/collections/:collection/rest-publication"
-        ),
-        admin_rest,
-    ),
-    RouteEntry::with_aliases(
-        "admin.rest.publish",
-        RouteMethod::Put,
-        "/collections/:collection/rest-publication",
-        collections_aliases!(
-            RouteMethod::Put,
-            "/v1/collections/:collection/rest-publication"
-        ),
-        admin_rest,
-    ),
-    RouteEntry::with_aliases(
-        "admin.rest.allow_visitor",
-        RouteMethod::Put,
-        "/collections/:collection/rest-publication/visitor",
-        collections_aliases!(
-            RouteMethod::Put,
-            "/v1/collections/:collection/rest-publication/visitor"
-        ),
-        admin_rest,
-    ),
-    RouteEntry::with_aliases(
-        "admin.rest.revoke_visitor",
-        RouteMethod::Delete,
-        "/collections/:collection/rest-publication/visitor",
-        collections_aliases!(
-            RouteMethod::Delete,
-            "/v1/collections/:collection/rest-publication/visitor"
-        ),
-        admin_rest,
-    ),
-];
-
-const COLLECTIONS_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "collections.rest",
-        RouteMethod::Any,
-        "/rest/v1/*",
-        collections_aliases!(RouteMethod::Any, "/v1/rest/*"),
-        rest_collections,
-    ),
+const COLLECTIONS_ROUTES: &[RouteEntry] = route_table! {
+    Any "/rest/v1/*" => rest_collections, "collections.rest", "collections", "/v1/rest/*";
     // Collection-level DDL / listing.
-    RouteEntry::with_aliases(
-        "collections.list",
-        RouteMethod::Get,
-        "/collections",
-        collections_aliases!(RouteMethod::Get, "/v1/collections"),
-        collections_list,
-    ),
-    RouteEntry::with_aliases(
-        "collections.create",
-        RouteMethod::Post,
-        "/collections",
-        collections_aliases!(RouteMethod::Post, "/v1/collections"),
-        collections_create,
-    ),
-    RouteEntry::with_aliases(
-        "collections.drop",
-        RouteMethod::Delete,
-        "/collections/:collection",
-        collections_aliases!(RouteMethod::Delete, "/v1/collections/:collection"),
-        collections_drop,
-    ),
+    Get "/collections" => collections_list, "collections.list", "collections";
+    Post "/collections" => collections_create, "collections.create", "collections";
+    Delete "/collections/:collection" => collections_drop, "collections.drop", "collections";
     // Per-collection reads. (`/exports`, `/export`, `/checkpoint`,
     // `/indexes/rebuild`, `/collections/:collection/indexes` and
     // `/collections/:collection/indexes/rebuild` are already owned by the
     // physical route family — see physical.route.rs — so they are not
     // re-declared here.)
-    RouteEntry::with_aliases(
-        "collections.schema",
-        RouteMethod::Get,
-        "/collections/:collection/schema",
-        collections_aliases!(RouteMethod::Get, "/v1/collections/:collection/schema"),
-        collections_schema,
-    ),
-    RouteEntry::with_aliases(
-        "collections.scan",
-        RouteMethod::Get,
-        "/collections/:collection/scan",
-        collections_aliases!(RouteMethod::Get, "/v1/collections/:collection/scan"),
-        collections_scan,
-    ),
-    RouteEntry::with_aliases(
-        "collections.chain_tip",
-        RouteMethod::Get,
-        "/collections/:collection/chain-tip",
-        collections_aliases!(RouteMethod::Get, "/v1/collections/:collection/chain-tip"),
-        collections_chain_tip,
-    ),
+    Get "/collections/:collection/schema"
+        => collections_schema, "collections.schema", "collections";
+    Get "/collections/:collection/scan" => collections_scan, "collections.scan", "collections";
+    Get "/collections/:collection/chain-tip"
+        => collections_chain_tip, "collections.chain_tip", "collections";
     // Entity CRUD (`/collections/:collection/entities/:id`).
-    RouteEntry::with_aliases(
-        "collections.entities.get",
-        RouteMethod::Get,
-        "/collections/:collection/entities/:id",
-        collections_aliases!(RouteMethod::Get, "/v1/collections/:collection/entities/:id"),
-        collections_entities_get,
-    ),
-    RouteEntry::with_aliases(
-        "collections.entities.patch",
-        RouteMethod::Patch,
-        "/collections/:collection/entities/:id",
-        collections_aliases!(
-            RouteMethod::Patch,
-            "/v1/collections/:collection/entities/:id"
-        ),
-        collections_entities_patch,
-    ),
-    RouteEntry::with_aliases(
-        "collections.entities.put",
-        RouteMethod::Put,
-        "/collections/:collection/entities/:id",
-        collections_aliases!(RouteMethod::Put, "/v1/collections/:collection/entities/:id"),
-        collections_entities_put,
-    ),
-    RouteEntry::with_aliases(
-        "collections.entities.delete",
-        RouteMethod::Delete,
-        "/collections/:collection/entities/:id",
-        collections_aliases!(
-            RouteMethod::Delete,
-            "/v1/collections/:collection/entities/:id"
-        ),
-        collections_entities_delete,
-    ),
+    Get "/collections/:collection/entities/:id"
+        => collections_entities_get, "collections.entities.get", "collections";
+    Patch "/collections/:collection/entities/:id"
+        => collections_entities_patch, "collections.entities.patch", "collections";
+    Put "/collections/:collection/entities/:id"
+        => collections_entities_put, "collections.entities.put", "collections";
+    Delete "/collections/:collection/entities/:id"
+        => collections_entities_delete, "collections.entities.delete", "collections";
     // Integrity / chain admin actions (admin-token gated inside the handler).
-    RouteEntry::with_aliases(
-        "collections.verify_chain",
-        RouteMethod::Post,
-        "/collections/:collection/verify-chain",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/verify-chain"
-        ),
-        collections_verify_chain,
-    ),
-    RouteEntry::with_aliases(
-        "collections.clear_integrity_flag",
-        RouteMethod::Post,
-        "/collections/:collection/clear-integrity-flag",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/clear-integrity-flag"
-        ),
-        collections_clear_integrity_flag,
-    ),
+    Post "/collections/:collection/verify-chain"
+        => collections_verify_chain, "collections.verify_chain", "collections";
+    Post "/collections/:collection/clear-integrity-flag"
+        => collections_clear_integrity_flag, "collections.clear_integrity_flag", "collections";
     // Tree endpoints.
-    RouteEntry::with_aliases(
-        "collections.trees.create",
-        RouteMethod::Post,
-        "/collections/:collection/trees",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/trees"),
-        collections_trees_create,
-    ),
-    RouteEntry::with_aliases(
-        "collections.trees.nodes.insert",
-        RouteMethod::Post,
-        "/collections/:collection/trees/:tree/nodes",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/trees/:tree/nodes"
-        ),
-        collections_trees_nodes_insert,
-    ),
-    RouteEntry::with_aliases(
-        "collections.trees.move",
-        RouteMethod::Post,
-        "/collections/:collection/trees/:tree/move",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/trees/:tree/move"
-        ),
-        collections_trees_move,
-    ),
-    RouteEntry::with_aliases(
-        "collections.trees.validate",
-        RouteMethod::Post,
-        "/collections/:collection/trees/:tree/validate",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/trees/:tree/validate"
-        ),
-        collections_trees_validate,
-    ),
-    RouteEntry::with_aliases(
-        "collections.trees.rebalance",
-        RouteMethod::Post,
-        "/collections/:collection/trees/:tree/rebalance",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/trees/:tree/rebalance"
-        ),
-        collections_trees_rebalance,
-    ),
-    RouteEntry::with_aliases(
-        "collections.trees.nodes.delete",
-        RouteMethod::Delete,
-        "/collections/:collection/trees/:tree/nodes/:node",
-        collections_aliases!(
-            RouteMethod::Delete,
-            "/v1/collections/:collection/trees/:tree/nodes/:node"
-        ),
-        collections_trees_nodes_delete,
-    ),
-    RouteEntry::with_aliases(
-        "collections.trees.drop",
-        RouteMethod::Delete,
-        "/collections/:collection/trees/:tree",
-        collections_aliases!(
-            RouteMethod::Delete,
-            "/v1/collections/:collection/trees/:tree"
-        ),
-        collections_trees_drop,
-    ),
+    Post "/collections/:collection/trees"
+        => collections_trees_create, "collections.trees.create", "collections";
+    Post "/collections/:collection/trees/:tree/nodes"
+        => collections_trees_nodes_insert, "collections.trees.nodes.insert", "collections";
+    Post "/collections/:collection/trees/:tree/move"
+        => collections_trees_move, "collections.trees.move", "collections";
+    Post "/collections/:collection/trees/:tree/validate"
+        => collections_trees_validate, "collections.trees.validate", "collections";
+    Post "/collections/:collection/trees/:tree/rebalance"
+        => collections_trees_rebalance, "collections.trees.rebalance", "collections";
+    Delete "/collections/:collection/trees/:tree/nodes/:node"
+        => collections_trees_nodes_delete, "collections.trees.nodes.delete", "collections";
+    Delete "/collections/:collection/trees/:tree"
+        => collections_trees_drop, "collections.trees.drop", "collections";
     // Bulk create endpoints.
-    RouteEntry::with_aliases(
-        "collections.bulk.documents",
-        RouteMethod::Post,
-        "/collections/:collection/bulk/documents",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/bulk/documents"
-        ),
-        collections_bulk_documents,
-    ),
-    RouteEntry::with_aliases(
-        "collections.bulk.rows",
-        RouteMethod::Post,
-        "/collections/:collection/bulk/rows",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/bulk/rows"),
-        collections_bulk_rows,
-    ),
-    RouteEntry::with_aliases(
-        "collections.bulk.nodes",
-        RouteMethod::Post,
-        "/collections/:collection/bulk/nodes",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/bulk/nodes"),
-        collections_bulk_nodes,
-    ),
-    RouteEntry::with_aliases(
-        "collections.bulk.edges",
-        RouteMethod::Post,
-        "/collections/:collection/bulk/edges",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/bulk/edges"),
-        collections_bulk_edges,
-    ),
-    RouteEntry::with_aliases(
-        "collections.bulk.vectors",
-        RouteMethod::Post,
-        "/collections/:collection/bulk/vectors",
-        collections_aliases!(
-            RouteMethod::Post,
-            "/v1/collections/:collection/bulk/vectors"
-        ),
-        collections_bulk_vectors,
-    ),
+    Post "/collections/:collection/bulk/documents"
+        => collections_bulk_documents, "collections.bulk.documents", "collections";
+    Post "/collections/:collection/bulk/rows"
+        => collections_bulk_rows, "collections.bulk.rows", "collections";
+    Post "/collections/:collection/bulk/nodes"
+        => collections_bulk_nodes, "collections.bulk.nodes", "collections";
+    Post "/collections/:collection/bulk/edges"
+        => collections_bulk_edges, "collections.bulk.edges", "collections";
+    Post "/collections/:collection/bulk/vectors"
+        => collections_bulk_vectors, "collections.bulk.vectors", "collections";
     // Single-item create endpoints.
-    RouteEntry::with_aliases(
-        "collections.rows.create",
-        RouteMethod::Post,
-        "/collections/:collection/rows",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/rows"),
-        collections_rows_create,
-    ),
-    RouteEntry::with_aliases(
-        "collections.batch.insert",
-        RouteMethod::Post,
-        "/collections/:collection/batch",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/batch"),
-        collections_batch_insert,
-    ),
-    RouteEntry::with_aliases(
-        "collections.nodes.create",
-        RouteMethod::Post,
-        "/collections/:collection/nodes",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/nodes"),
-        collections_nodes_create,
-    ),
-    RouteEntry::with_aliases(
-        "collections.edges.create",
-        RouteMethod::Post,
-        "/collections/:collection/edges",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/edges"),
-        collections_edges_create,
-    ),
-    RouteEntry::with_aliases(
-        "collections.vectors.create",
-        RouteMethod::Post,
-        "/collections/:collection/vectors",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/vectors"),
-        collections_vectors_create,
-    ),
-    RouteEntry::with_aliases(
-        "collections.documents.create",
-        RouteMethod::Post,
-        "/collections/:collection/documents",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/documents"),
-        collections_documents_create,
-    ),
+    Post "/collections/:collection/rows"
+        => collections_rows_create, "collections.rows.create", "collections";
+    Post "/collections/:collection/batch"
+        => collections_batch_insert, "collections.batch.insert", "collections";
+    Post "/collections/:collection/nodes"
+        => collections_nodes_create, "collections.nodes.create", "collections";
+    Post "/collections/:collection/edges"
+        => collections_edges_create, "collections.edges.create", "collections";
+    Post "/collections/:collection/vectors"
+        => collections_vectors_create, "collections.vectors.create", "collections";
+    Post "/collections/:collection/documents"
+        => collections_documents_create, "collections.documents.create", "collections";
     // Vector search endpoints.
-    RouteEntry::with_aliases(
-        "collections.similar",
-        RouteMethod::Post,
-        "/collections/:collection/similar",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/similar"),
-        collections_similar,
-    ),
-    RouteEntry::with_aliases(
-        "collections.ivf.search",
-        RouteMethod::Post,
-        "/collections/:collection/ivf/search",
-        collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/ivf/search"),
-        collections_ivf_search,
-    ),
-];
+    Post "/collections/:collection/similar"
+        => collections_similar, "collections.similar", "collections";
+    Post "/collections/:collection/ivf/search"
+        => collections_ivf_search, "collections.ivf.search", "collections";
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(

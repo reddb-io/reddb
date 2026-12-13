@@ -16,7 +16,7 @@ use super::super::types::QueryResult;
 
 /// Builder for graph traversal queries
 #[derive(Debug, Clone)]
-pub struct GraphQueryBuilder {
+pub struct GraphTraversalBuilder {
     pub(crate) start: GraphStartPoint,
     pub(crate) traversals: Vec<TraversalStep>,
     pub(crate) filters: Vec<Filter>,
@@ -24,6 +24,8 @@ pub struct GraphQueryBuilder {
     pub(crate) ranking_vector: Option<Vec<f32>>,
     pub(crate) limit: Option<usize>,
 }
+
+pub use GraphTraversalBuilder as GraphQueryBuilder;
 
 #[derive(Debug, Clone)]
 pub enum GraphStartPoint {
@@ -52,7 +54,7 @@ pub struct NodePatternDsl {
     pub properties: HashMap<String, Value>,
 }
 
-impl GraphQueryBuilder {
+impl GraphTraversalBuilder {
     pub fn from_node(label: impl Into<String>) -> Self {
         Self {
             start: GraphStartPoint::NodeLabel(label.into()),

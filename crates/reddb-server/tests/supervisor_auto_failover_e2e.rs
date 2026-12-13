@@ -1,12 +1,4 @@
-//! End-to-end live TCP gRPC tests & timing measurements for Milestone B.2:
-//! - Automatic failover (`2 Data + 1 Witness`, zero `RedDBRuntime` on Witness,
-//!   zero committed write loss under `ack_n=1`, exact failover ms measured)
-//! - 3-Data-Node failover with automatic surviving-replica re-pointing &
-//!   revived ex-primary split-brain fencing + auto-demotion + convergence
-//! - Partitioned primary lease self-fencing (`WriteGate` fail-closed)
-//! - Planned `CoordinatedSwitchover`, quorum-replicated `ProposeControlPlaneEntry`,
-//!   ADR 0073 `ExchangeSignals`, ADR 0058 `SystemRangeOwnerProof`, and Witness
-//!   auth & zero-data-plane structural guarantees.
+//! End-to-end live TCP gRPC tests & timing measurements for Milestone B.2.
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -40,8 +32,8 @@ use tonic::Request;
 
 fn bind_free_tcp() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp port");
-    let addr = listener.local_addr().expect("local addr");
-    (listener, format!("http://127.0.0.1:{}", addr.port()))
+    let port = listener.local_addr().expect("local addr").port();
+    (listener, format!("http://127.0.0.1:{port}"))
 }
 
 fn fast_supervisor_config(
@@ -55,13 +47,16 @@ fn fast_supervisor_config(
         peers,
         FailoverProfile::AGGRESSIVE,
     )
-    .with_timings(
-        40,   // heartbeat_interval_ms
-        240,  // election_timeout_base_ms
-        60,   // election_timeout_jitter_ms
-        1600, // lease_window_ms
-        1200, // lease_safety_margin_ms
-    )
+    .with_timings(40, 240, 60, 1600, 1200)
+}
+
+fn auth_req<T>(secret: Option<&str>, msg: T) -> Request<T> {
+    let mut req = Request::new(msg);
+    if let Some(tok) = secret {
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {tok}").parse().unwrap());
+    }
+    req
 }
 
 struct LiveDataNode {
@@ -130,14 +125,13 @@ async fn spawn_data_node(
         .expect("join runtime open")
         .expect("open data runtime");
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-    let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
             bind_addr: bind_str,
             tls: None,
         },
-        auth_store,
+        Arc::new(AuthStore::new(AuthConfig::default())),
     )
     .with_supervisor(Arc::clone(&supervisor));
     let server_task = tokio::spawn(async move {
@@ -155,12 +149,11 @@ async fn wait_for_supervisor_ready(addr: &str, secret: Option<&str>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(mut client) = RedDbSupervisorClient::connect(addr.to_string()).await {
-            let mut req = Request::new(SupervisorStatusRequest {});
-            if let Some(tok) = secret {
-                req.metadata_mut()
-                    .insert("authorization", format!("Bearer {tok}").parse().unwrap());
-            }
-            if client.supervisor_status(req).await.is_ok() {
+            if client
+                .supervisor_status(auth_req(secret, SupervisorStatusRequest {}))
+                .await
+                .is_ok()
+            {
                 return;
             }
         }
@@ -174,76 +167,75 @@ async fn wait_for_row_count(runtime: &RedDBRuntime, table: &str, expected: i64, 
     let query = format!("SELECT COUNT(*) AS cnt FROM {table}");
     while Instant::now() < deadline {
         if let Ok(res) = runtime.execute_query(&query) {
-            if let Some(Value::Integer(n)) = res.result.records.first().and_then(|r| r.get("cnt")) {
-                if *n >= expected {
-                    return;
-                }
+            if matches!(res.result.records.first().and_then(|r| r.get("cnt")), Some(Value::Integer(n)) if *n >= expected)
+            {
+                return;
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let last = runtime.execute_query(&query);
     let store = runtime.db().store();
     panic!(
         "table `{table}` did not reach {expected} rows within {timeout:?} \
-         (role={:?}, term={}, state={:?}, err={:?}, applied_lsn={}, last={last:?})",
+         (role={:?}, term={}, state={:?}, err={:?}, applied_lsn={}, last={:?})",
         runtime.replication_role(),
         runtime.current_replication_term(),
         store.get_config("replication.state"),
         store.get_config("replication.last_error"),
         runtime.current_durable_logical_lsn(),
+        runtime.execute_query(&query),
     );
+}
+
+async fn wait_until(
+    timeout: Duration,
+    poll_ms: u64,
+    msg: impl Fn() -> String,
+    mut pred: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while !pred() {
+        assert!(Instant::now() < deadline, "{}", msg());
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
-    let dir = tempfile::tempdir().expect("cluster tempdir");
-    let primary_path = dir.path().join("primary.rdb");
-    let replica_path = dir.path().join("replica.rdb");
+    let dir = tempfile::tempdir().unwrap();
     let witness_dir = dir.path().join("witness_state");
-
-    let (primary_tcp, primary_addr) = bind_free_tcp();
-    let (replica_tcp, replica_addr) = bind_free_tcp();
-    let (witness_tcp, witness_addr) = bind_free_tcp();
-
+    let ((p_tcp, p_addr), (r_tcp, r_addr), (w_tcp, w_addr)) =
+        (bind_free_tcp(), bind_free_tcp(), bind_free_tcp());
     let peers = vec![
-        SupervisorPeer::data("node-primary", &primary_addr),
-        SupervisorPeer::data("node-replica", &replica_addr),
-        SupervisorPeer::witness("node-witness", &witness_addr),
+        SupervisorPeer::data("node-primary", &p_addr),
+        SupervisorPeer::data("node-replica", &r_addr),
+        SupervisorPeer::witness("node-witness", &w_addr),
     ];
-
-    // 1. Boot Witness (ZERO RedDBRuntime, ZERO .rdb file)
     let witness = spawn_witness(
         &witness_dir,
-        fast_supervisor_config("node-witness", &witness_addr, peers.clone()),
-        witness_tcp,
+        fast_supervisor_config("node-witness", &w_addr, peers.clone()),
+        w_tcp,
     )
     .await;
-
-    // 2. Boot Primary with sync ack_n=1 quorum
     let primary = spawn_data_node(
-        RedDBOptions::persistent(&primary_path)
+        RedDBOptions::persistent(dir.path().join("primary.rdb"))
             .with_replication(ReplicationConfig::primary().with_quorum(QuorumConfig::sync(1))),
-        fast_supervisor_config("node-primary", &primary_addr, peers.clone()),
-        primary_tcp,
+        fast_supervisor_config("node-primary", &p_addr, peers.clone()),
+        p_tcp,
     )
     .await;
-
-    // 3. Boot Replica pointing at Primary
     let replica = spawn_data_node(
-        RedDBOptions::persistent(&replica_path)
-            .with_replication(ReplicationConfig::replica(&primary_addr)),
-        fast_supervisor_config("node-replica", &replica_addr, peers.clone()),
-        replica_tcp,
+        RedDBOptions::persistent(dir.path().join("replica.rdb"))
+            .with_replication(ReplicationConfig::replica(&p_addr)),
+        fast_supervisor_config("node-replica", &r_addr, peers.clone()),
+        r_tcp,
     )
     .await;
 
-    // 4. Write schema + 50 committed rows (ack_n=1 sync quorum!)
     primary
         .runtime
         .execute_query("CREATE TABLE ha_orders (id INT, payload TEXT)")
-        .expect("create table");
-
+        .unwrap();
     let pre_failover_rows = 50i64;
     for i in 1..=pre_failover_rows {
         primary
@@ -251,7 +243,7 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
             .execute_query(&format!(
                 "INSERT INTO ha_orders (id, payload) VALUES ({i}, 'committed-{i}')"
             ))
-            .expect("sync committed insert");
+            .unwrap();
     }
     wait_for_row_count(
         &replica.runtime,
@@ -261,96 +253,71 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     )
     .await;
 
-    // Wait briefly so at least one primary heartbeat propagates the committed
-    // watermark to the Witness durably.
     let wm_deadline = Instant::now() + Duration::from_secs(3);
     while witness.supervisor.current_watermark() == 0 && Instant::now() < wm_deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let witness_wm_before = witness.supervisor.current_watermark();
-    assert!(
-        witness_wm_before > 0,
-        "witness must receive and persist monotonic commit watermark"
-    );
+    assert!(witness_wm_before > 0);
 
-    // 5. HARD KILL PRIMARY (simulating SIGKILL / power loss) and measure exact
-    //    automatic failover latency until Replica wins election and accepts
-    //    its first post-failover write!
     let t_kill = Instant::now();
     primary.kill();
-
-    let elect_deadline = Instant::now() + Duration::from_secs(5);
-    while !matches!(replica.runtime.replication_role(), ReplicationRole::Primary) {
-        assert!(
-            Instant::now() < elect_deadline,
-            "replica did not automatically promote to primary with witness quorum (status={:?})",
-            replica.supervisor.handle_status()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until(
+        Duration::from_secs(5),
+        10,
+        || {
+            format!(
+                "replica did not promote (status={:?})",
+                replica.supervisor.handle_status()
+            )
+        },
+        || matches!(replica.runtime.replication_role(), ReplicationRole::Primary),
+    )
+    .await;
     let election_ms = t_kill.elapsed().as_millis();
-
-    // Execute first post-failover write immediately on the newly promoted Primary.
     replica
         .runtime
         .execute_query("INSERT INTO ha_orders (id, payload) VALUES (51, 'post-failover-1')")
-        .expect("promoted primary must immediately accept writes");
+        .expect("promoted primary must accept writes");
     let first_write_ms = t_kill.elapsed().as_millis();
-
     println!(
         "[BENCHMARK][2-Data+1-Witness] automatic_failover_election_ms={election_ms} first_post_failover_write_ms={first_write_ms} new_term={} witness_watermark_before={witness_wm_before}",
         replica.runtime.current_replication_term()
     );
 
-    // 6. Verify ZERO committed write loss + higher term + ADR 0058 owner proof + zero .rdb on Witness!
-    assert!(
-        replica.runtime.current_replication_term() >= 2,
-        "elected primary must advance term >= 2"
-    );
+    assert!(replica.runtime.current_replication_term() >= 2);
     let count_res = replica
         .runtime
         .execute_query("SELECT COUNT(*) AS cnt FROM ha_orders")
-        .expect("count after failover");
+        .unwrap();
     assert_eq!(
         count_res.result.records[0].get("cnt"),
-        Some(&Value::Integer(pre_failover_rows + 1)),
-        "ZERO committed rows may be lost during automatic failover"
+        Some(&Value::Integer(pre_failover_rows + 1))
     );
 
-    // ADR 0058: newly promoted primary holds an authoritative `system.global/0` owner proof!
     let proof = replica
         .supervisor
         .system_range_owner_proof()
-        .expect("promoted primary must produce ADR 0058 owner proof");
-    assert!(
-        proof.is_authoritative(),
-        "owner proof must be authoritative"
-    );
+        .expect("ADR 0058 owner proof");
+    assert!(proof.is_authoritative());
     assert_eq!(
         authorize_with_owner_proof(
             DeployProfile::Cluster,
             false,
             AuthBootstrapInput::Env,
             false,
-            Some(&proof),
+            Some(&proof)
         )
-        .expect("ADR 0058 must unlock with valid leased proof"),
+        .unwrap(),
         BootstrapDisposition::ProceedLocal
     );
 
-    // Witness must never expose RedDb data-plane RPCs and must never create a `.rdb` file!
-    let mut data_client = RedDbClient::connect(witness.addr.clone())
-        .await
-        .expect("connect witness tcp");
+    let mut data_client = RedDbClient::connect(witness.addr.clone()).await.unwrap();
     let data_err = data_client
         .health(Request::new(Empty {}))
         .await
-        .expect_err("witness must reject data-plane RedDb RPCs");
-    assert_eq!(
-        data_err.code(),
-        tonic::Code::Unimplemented,
-        "witness must return UNIMPLEMENTED for data-plane service"
-    );
+        .unwrap_err();
+    assert_eq!(data_err.code(), tonic::Code::Unimplemented);
     let has_rdb = std::fs::read_dir(&witness_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -363,21 +330,15 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived_ex_primary() {
-    let dir = tempfile::tempdir().expect("3-node tempdir");
+    let dir = tempfile::tempdir().unwrap();
     let n1_path = dir.path().join("node1.rdb");
-    let n2_path = dir.path().join("node2.rdb");
-    let n3_path = dir.path().join("node3.rdb");
-
-    let (n1_tcp, n1_addr) = bind_free_tcp();
-    let (n2_tcp, n2_addr) = bind_free_tcp();
-    let (n3_tcp, n3_addr) = bind_free_tcp();
-
+    let ((n1_tcp, n1_addr), (n2_tcp, n2_addr), (n3_tcp, n3_addr)) =
+        (bind_free_tcp(), bind_free_tcp(), bind_free_tcp());
     let peers = vec![
         SupervisorPeer::data("node-1", &n1_addr),
         SupervisorPeer::data("node-2", &n2_addr),
         SupervisorPeer::data("node-3", &n3_addr),
     ];
-
     let n1 = spawn_data_node(
         RedDBOptions::persistent(&n1_path).with_replication(ReplicationConfig::primary()),
         fast_supervisor_config("node-1", &n1_addr, peers.clone()),
@@ -385,37 +346,35 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     )
     .await;
     let n2 = spawn_data_node(
-        RedDBOptions::persistent(&n2_path).with_replication(ReplicationConfig::replica(&n1_addr)),
+        RedDBOptions::persistent(dir.path().join("node2.rdb"))
+            .with_replication(ReplicationConfig::replica(&n1_addr)),
         fast_supervisor_config("node-2", &n2_addr, peers.clone()),
         n2_tcp,
     )
     .await;
     let n3 = spawn_data_node(
-        RedDBOptions::persistent(&n3_path).with_replication(ReplicationConfig::replica(&n1_addr)),
+        RedDBOptions::persistent(dir.path().join("node3.rdb"))
+            .with_replication(ReplicationConfig::replica(&n1_addr)),
         fast_supervisor_config("node-3", &n3_addr, peers.clone()),
         n3_tcp,
     )
     .await;
 
-    // Replicate 10 initial rows to both replicas.
     n1.runtime
         .execute_query("CREATE TABLE cluster_items (id INT, note TEXT)")
-        .expect("create table");
+        .unwrap();
     for i in 1..=10 {
         n1.runtime
             .execute_query(&format!(
                 "INSERT INTO cluster_items (id, note) VALUES ({i}, 'before-{i}')"
             ))
-            .expect("insert initial row");
+            .unwrap();
     }
     wait_for_row_count(&n2.runtime, "cluster_items", 10, Duration::from_secs(5)).await;
     wait_for_row_count(&n3.runtime, "cluster_items", 10, Duration::from_secs(5)).await;
 
-    // Kill node-1 (original primary).
     let t_kill = Instant::now();
     n1.kill();
-
-    // Wait for either node-2 or node-3 to win election automatically.
     let deadline = Instant::now() + Duration::from_secs(6);
     let winner_is_n2 = loop {
         if matches!(n2.runtime.replication_role(), ReplicationRole::Primary) {
@@ -426,7 +385,7 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         }
         assert!(
             Instant::now() < deadline,
-            "neither surviving replica promoted in 3-node failover"
+            "neither surviving replica promoted"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
@@ -438,19 +397,14 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         "[BENCHMARK][3-Data] automatic_failover_ms={failover_ms} winner={} new_term={new_term}",
         new_primary.supervisor.node_id()
     );
-
-    // Write 10 post-failover rows on the new Primary.
     for i in 11..=20 {
         new_primary
             .runtime
             .execute_query(&format!(
                 "INSERT INTO cluster_items (id, note) VALUES ({i}, 'after-{i}')"
             ))
-            .expect("post-failover write on winner");
+            .unwrap();
     }
-
-    // Surviving replica MUST automatically re-point to the new primary WITHOUT
-    // restarting and converge on all 20 rows!
     wait_for_row_count(
         &surviving_replica.runtime,
         "cluster_items",
@@ -459,9 +413,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     )
     .await;
 
-    // Now revive ex-primary node-1 STILL configured with boot role Primary (term=1)!
-    // Its supervisor heartbeats MUST collide with term >= 2, fence it immediately,
-    // auto-demote it to Replica pointing at `new_primary.addr`, and converge all 20 rows!
     let (revived_tcp, revived_addr) = bind_free_tcp();
     let revived_peers = vec![
         SupervisorPeer::data("node-1", &revived_addr),
@@ -474,27 +425,23 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         revived_tcp,
     )
     .await;
-
-    let demote_deadline = Instant::now() + Duration::from_secs(5);
-    while !revived_n1.runtime.is_replica() {
-        assert!(
-            Instant::now() < demote_deadline,
-            "revived ex-primary failed to auto-fence and demote to replica (status={:?})",
-            revived_n1.supervisor.handle_status()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        revived_n1.runtime.current_replication_term() >= new_term,
-        "revived ex-primary must adopt new term"
-    );
-    assert!(
-        revived_n1
-            .runtime
-            .execute_query("INSERT INTO cluster_items (id, note) VALUES (999, 'split-brain')")
-            .is_err(),
-        "fenced ex-primary MUST reject split-brain writes"
-    );
+    wait_until(
+        Duration::from_secs(5),
+        20,
+        || {
+            format!(
+                "revived ex-primary failed to demote (status={:?})",
+                revived_n1.supervisor.handle_status()
+            )
+        },
+        || revived_n1.runtime.is_replica(),
+    )
+    .await;
+    assert!(revived_n1.runtime.current_replication_term() >= new_term);
+    assert!(revived_n1
+        .runtime
+        .execute_query("INSERT INTO cluster_items (id, note) VALUES (999, 'split-brain')")
+        .is_err());
     wait_for_row_count(
         &revived_n1.runtime,
         "cluster_items",
@@ -510,11 +457,8 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
-    let dir = tempfile::tempdir().expect("partition tempdir");
-    let primary_path = dir.path().join("isolated_primary.rdb");
+    let dir = tempfile::tempdir().unwrap();
     let (primary_tcp, primary_addr) = bind_free_tcp();
-
-    // Two unreachable peers simulate a complete network partition of the primary.
     let peers = vec![
         SupervisorPeer::data("node-primary", &primary_addr),
         SupervisorPeer::data("dead-peer-1", "http://127.0.0.1:1"),
@@ -527,146 +471,114 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
         FailoverProfile::AGGRESSIVE,
     )
     .with_timings(30, 150, 50, 400, 220);
-
     let primary = spawn_data_node(
-        RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
+        RedDBOptions::persistent(dir.path().join("isolated_primary.rdb"))
+            .with_replication(ReplicationConfig::primary()),
         cfg,
         primary_tcp,
     )
     .await;
-
     primary
         .runtime
         .execute_query("CREATE TABLE fence_test (id INT)")
-        .expect("initial write succeeds within initial lease window");
+        .unwrap();
 
-    // Wait beyond `lease_safety_margin_ms` (220ms) with zero reachable quorum.
-    let fence_deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if primary
-            .runtime
-            .execute_query("INSERT INTO fence_test (id) VALUES (1)")
-            .is_err()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < fence_deadline,
-            "partitioned primary failed to self-fence writes after losing quorum"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    let status = primary.supervisor.handle_status();
-    assert!(
-        !status.lease_valid,
-        "fenced primary must report lease_valid=false"
-    );
+    wait_until(
+        Duration::from_secs(3),
+        25,
+        || "partitioned primary failed to self-fence writes".to_string(),
+        || {
+            primary
+                .runtime
+                .execute_query("INSERT INTO fence_test (id) VALUES (1)")
+                .is_err()
+        },
+    )
+    .await;
+    assert!(!primary.supervisor.handle_status().lease_valid);
     primary.kill();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth() {
-    let dir = tempfile::tempdir().expect("switchover tempdir");
-    let p_path = dir.path().join("p.rdb");
-    let r_path = dir.path().join("r.rdb");
-    let w_dir = dir.path().join("w");
-
-    let (p_tcp, p_addr) = bind_free_tcp();
-    let (r_tcp, r_addr) = bind_free_tcp();
-    let (w_tcp, w_addr) = bind_free_tcp();
-
+    let dir = tempfile::tempdir().unwrap();
+    let ((p_tcp, p_addr), (r_tcp, r_addr), (w_tcp, w_addr)) =
+        (bind_free_tcp(), bind_free_tcp(), bind_free_tcp());
     let secret = "cluster-supervisor-secret-test-token";
     let peers = vec![
         SupervisorPeer::data("node-a", &p_addr),
         SupervisorPeer::data("node-b", &r_addr),
         SupervisorPeer::witness("node-w", &w_addr),
     ];
-
     let witness = spawn_witness(
-        &w_dir,
+        &dir.path().join("w"),
         fast_supervisor_config("node-w", &w_addr, peers.clone()).with_shared_secret(secret),
         w_tcp,
     )
     .await;
     let node_a = spawn_data_node(
-        RedDBOptions::persistent(&p_path).with_replication(ReplicationConfig::primary()),
+        RedDBOptions::persistent(dir.path().join("p.rdb"))
+            .with_replication(ReplicationConfig::primary()),
         fast_supervisor_config("node-a", &p_addr, peers.clone()).with_shared_secret(secret),
         p_tcp,
     )
     .await;
     let node_b = spawn_data_node(
-        RedDBOptions::persistent(&r_path).with_replication(ReplicationConfig::replica(&p_addr)),
+        RedDBOptions::persistent(dir.path().join("r.rdb"))
+            .with_replication(ReplicationConfig::replica(&p_addr)),
         fast_supervisor_config("node-b", &r_addr, peers.clone()).with_shared_secret(secret),
         r_tcp,
     )
     .await;
 
-    // 1. Unauthenticated supervisor RPC MUST fail closed with PERMISSION_DENIED!
-    let mut unauth_client = RedDbSupervisorClient::connect(w_addr.clone())
+    let mut unauth = RedDbSupervisorClient::connect(w_addr.clone())
         .await
-        .expect("connect witness");
-    let unauth_err = unauth_client
-        .supervisor_status(Request::new(SupervisorStatusRequest {}))
-        .await
-        .expect_err("unauthenticated supervisor RPC must be rejected");
-    assert_eq!(unauth_err.code(), tonic::Code::PermissionDenied);
+        .unwrap();
+    assert_eq!(
+        unauth
+            .supervisor_status(Request::new(SupervisorStatusRequest {}))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
 
-    fn auth_req<T>(secret: &str, msg: T) -> Request<T> {
-        let mut req = Request::new(msg);
-        req.metadata_mut()
-            .insert("authorization", format!("Bearer {secret}").parse().unwrap());
-        req
-    }
-
-    // 2. Propose a durable control-plane OwnershipTransition on the leader and verify
-    //    quorum commit propagates to both Replica and Witness.
     let mut leader_client = RedDbSupervisorClient::connect(p_addr.clone())
         .await
-        .expect("connect leader supervisor");
+        .unwrap();
     let cp_reply = leader_client
         .propose_control_plane_entry(auth_req(
-            secret,
+            Some(secret),
             SupervisorControlPlaneProposal {
-                kind: 2, // OwnershipTransition
+                kind: 2,
                 payload: b"range=0;owner=node-a;epoch=2".to_vec(),
             },
         ))
         .await
-        .expect("propose control plane entry")
+        .unwrap()
         .into_inner();
-    assert!(
-        cp_reply.committed,
-        "entry must commit on quorum: {cp_reply:?}"
-    );
-    assert!(cp_reply.index >= 1);
-    assert!(
-        witness.supervisor.control_plane_commit_index() >= cp_reply.index,
-        "witness must replicate committed control-plane index"
-    );
+    assert!(cp_reply.committed && cp_reply.index >= 1);
+    assert!(witness.supervisor.control_plane_commit_index() >= cp_reply.index);
 
-    // Follower must refuse control-plane proposals with leader hint.
     let mut follower_client = RedDbSupervisorClient::connect(r_addr.clone())
         .await
-        .expect("connect follower supervisor");
-    let follower_refusal = follower_client
+        .unwrap();
+    let refusal = follower_client
         .propose_control_plane_entry(auth_req(
-            secret,
+            Some(secret),
             SupervisorControlPlaneProposal {
                 kind: 1,
                 payload: b"admit=node-x".to_vec(),
             },
         ))
         .await
-        .expect("follower proposal reply")
+        .unwrap()
         .into_inner();
-    assert!(!follower_refusal.committed);
-    assert_eq!(follower_refusal.leader_id, "node-a");
+    assert!(!refusal.committed && refusal.leader_id == "node-a");
 
-    // 3. Exchange ADR 0073 SignalPlane gossip messages over live gRPC.
     let sig_reply = follower_client
         .exchange_signals(auth_req(
-            secret,
+            Some(secret),
             SupervisorSignalFrame {
                 from_member: "node-a".into(),
                 to_member: "node-b".into(),
@@ -681,28 +593,26 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
             },
         ))
         .await
-        .expect("exchange signals")
+        .unwrap()
         .into_inner();
-    assert!(sig_reply.accepted);
-    assert_eq!(sig_reply.received_count, 1);
+    assert!(sig_reply.accepted && sig_reply.received_count == 1);
     assert_eq!(node_b.supervisor.drain_received_signals().len(), 1);
 
-    // 4. Write rows on node-a, execute planned CoordinatedSwitchover -> node-b!
     node_a
         .runtime
         .execute_query("CREATE TABLE sw_items (id INT)")
-        .expect("create sw_items");
+        .unwrap();
     for i in 1..=5 {
         node_a
             .runtime
             .execute_query(&format!("INSERT INTO sw_items (id) VALUES ({i})"))
-            .expect("insert before switchover");
+            .unwrap();
     }
     wait_for_row_count(&node_b.runtime, "sw_items", 5, Duration::from_secs(5)).await;
 
     let sw = leader_client
         .coordinated_switchover(auth_req(
-            secret,
+            Some(secret),
             SupervisorSwitchoverRequest {
                 target_node_id: "node-b".into(),
                 target_addr: r_addr.clone(),
@@ -710,25 +620,19 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
             },
         ))
         .await
-        .expect("coordinated switchover rpc")
+        .unwrap()
         .into_inner();
-    assert!(sw.ok, "coordinated switchover must succeed: {sw:?}");
-    assert_eq!(sw.new_leader_id, "node-b");
-    assert!(sw.new_term >= 2);
-    assert!(
-        node_a.runtime.is_replica(),
-        "old primary must demote in-process"
-    );
-    assert!(
-        matches!(node_b.runtime.replication_role(), ReplicationRole::Primary),
-        "target replica must promote in-process"
-    );
+    assert!(sw.ok && sw.new_leader_id == "node-b" && sw.new_term >= 2);
+    assert!(node_a.runtime.is_replica());
+    assert!(matches!(
+        node_b.runtime.replication_role(),
+        ReplicationRole::Primary
+    ));
 
-    // Write on new Primary (node-b) and verify old Primary (node-a) replicates it cleanly!
     node_b
         .runtime
         .execute_query("INSERT INTO sw_items (id) VALUES (6)")
-        .expect("write on switched-over primary");
+        .unwrap();
     wait_for_row_count(&node_a.runtime, "sw_items", 6, Duration::from_secs(5)).await;
 
     node_a.kill();

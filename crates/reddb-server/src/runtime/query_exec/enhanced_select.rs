@@ -102,21 +102,18 @@ pub(super) fn execute_distinct_on(
     index_store: Option<&IndexStore>,
 ) -> RedDBResult<UnifiedResult> {
     let projections = effective_table_projections(query);
-    if super::has_aggregate_projections(&projections)
-        || !effective_table_group_by_exprs(query).is_empty()
-        || query.having.is_some()
-        || query.having_expr.is_some()
-        || query.expand.is_some()
-        || query.sessionize.is_some()
-        || projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::Window { .. }))
-    {
-        return Err(RedDBError::Query(
-            "DISTINCT ON with aggregation, windows, expansion or sessionization is unsupported"
-                .into(),
-        ));
-    }
+    reject_query_if!(
+        super::has_aggregate_projections(&projections)
+            || !effective_table_group_by_exprs(query).is_empty()
+            || query.having.is_some()
+            || query.having_expr.is_some()
+            || query.expand.is_some()
+            || query.sessionize.is_some()
+            || projections
+                .iter()
+                .any(|projection| matches!(projection, Projection::Window { .. })),
+        "DISTINCT ON with aggregation, windows, expansion or sessionization is unsupported"
+    );
     let mut keys = query.distinct_on.clone();
     for key in &mut keys {
         if let Expr::Literal {
@@ -129,8 +126,8 @@ pub(super) fn execute_distinct_on(
                 .and_then(|position| position.checked_sub(1))
                 .and_then(|index| query.select_items.get(index));
             let Some(SelectItem::Expr { expr, .. }) = selected else {
-                return Err(RedDBError::Query(
-                    "DISTINCT ON position is not in the select list".into(),
+                return Err(query_error!(
+                    "DISTINCT ON position is not in the select list"
                 ));
             };
             *key = expr.clone();
@@ -148,9 +145,7 @@ pub(super) fn execute_distinct_on(
                     _ => None,
                 });
                 if let Some(expr) = aliases.next() {
-                    if aliases.next().is_some() {
-                        return Err(RedDBError::Query("DISTINCT ON alias is ambiguous".into()));
-                    }
+                    reject_query_if!(aliases.next().is_some(), "DISTINCT ON alias is ambiguous");
                     *key = expr.clone();
                 }
             }
@@ -169,8 +164,8 @@ pub(super) fn execute_distinct_on(
         {
             unmatched.swap_remove(index);
         } else if !keys.iter().any(|key| equivalent(key, &order, query)) {
-            return Err(RedDBError::Query(
-                "SELECT DISTINCT ON expressions must match initial ORDER BY expressions".into(),
+            return Err(query_error!(
+                "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
             ));
         }
     }
@@ -224,17 +219,14 @@ pub(super) fn execute_grouping_sets(
     index_store: Option<&IndexStore>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
-    if query.distinct
-        || query.expand.is_some()
-        || query.sessionize.is_some()
-        || query.having.is_some()
-        || query.having_expr.is_some()
-    {
-        return Err(RedDBError::Query(
-            "GROUPING SETS with DISTINCT, HAVING, expansion or sessionization is unsupported"
-                .into(),
-        ));
-    }
+    reject_query_if!(
+        query.distinct
+            || query.expand.is_some()
+            || query.sessionize.is_some()
+            || query.having.is_some()
+            || query.having_expr.is_some(),
+        "GROUPING SETS with DISTINCT, HAVING, expansion or sessionization is unsupported"
+    );
 
     let projections = effective_table_projections(query);
     let columns: Vec<_> = projections
@@ -263,20 +255,16 @@ pub(super) fn execute_grouping_sets(
             continue;
         }
         let Some((expr, _)) = projection_to_expr(projection) else {
-            return Err(RedDBError::Query(
-                "unsupported GROUPING SETS projection".into(),
-            ));
+            return Err(query_error!("unsupported GROUPING SETS projection"));
         };
-        if !query
-            .grouping_sets
-            .iter()
-            .flatten()
-            .any(|key| equivalent(key, &expr, query))
-        {
-            return Err(RedDBError::Query(
-                "GROUPING SETS projections must be grouping expressions or aggregates".into(),
-            ));
-        }
+        reject_query_if!(
+            !query
+                .grouping_sets
+                .iter()
+                .flatten()
+                .any(|key| equivalent(key, &expr, query)),
+            "GROUPING SETS projections must be grouping expressions or aggregates"
+        );
         grouped_keys.push(Some(expr));
     }
 

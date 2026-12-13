@@ -6,7 +6,6 @@
 
 use super::frame::MessageKind;
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertDispatchPayload {
@@ -30,52 +29,30 @@ pub struct BulkOkPayload {
     pub ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OperationPayloadError {
+    #[error("{op}: invalid JSON: {message}")]
     InvalidJson { op: &'static str, message: String },
+    #[error("{op}: payload must be a JSON object")]
     ExpectedObject { op: &'static str },
+    #[error("{op}: missing 'collection' string")]
     MissingCollection { op: &'static str },
+    #[error("{op}: missing 'id' string")]
     MissingId { op: &'static str },
+    #[error("BulkOk truncated: expected 8-byte count")]
     TruncatedBulkOkCount,
 }
 
-impl fmt::Display for OperationPayloadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidJson { op, message } => write!(f, "{op}: invalid JSON: {message}"),
-            Self::ExpectedObject { op } => write!(f, "{op}: payload must be a JSON object"),
-            Self::MissingCollection { op } => {
-                write!(f, "{op}: missing 'collection' string")
-            }
-            Self::MissingId { op } => write!(f, "{op}: missing 'id' string"),
-            Self::TruncatedBulkOkCount => write!(f, "BulkOk truncated: expected 8-byte count"),
-        }
-    }
-}
-
-impl std::error::Error for OperationPayloadError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OperationReplyError {
+    #[error("{0}")]
     Engine(String),
+    #[error("expected {expected}, got {actual:?}")]
     UnexpectedKind {
         expected: &'static str,
         actual: MessageKind,
     },
 }
-
-impl fmt::Display for OperationReplyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Engine(message) => write!(f, "{message}"),
-            Self::UnexpectedKind { expected, actual } => {
-                write!(f, "expected {expected}, got {actual:?}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for OperationReplyError {}
 
 pub fn encode_insert_payload(collection: &str, payload: JsonValue) -> Vec<u8> {
     let mut obj = JsonMap::new();

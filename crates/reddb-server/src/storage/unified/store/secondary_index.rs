@@ -104,7 +104,7 @@ pub trait SecondaryIndexProjector: Send + Sync {
         &self,
         entity: &UnifiedEntity,
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
-    ) -> Result<Option<usize>, StoreError>;
+    ) -> StoreResult<Option<usize>>;
 }
 
 #[derive(Clone)]
@@ -187,7 +187,7 @@ impl UnifiedStore {
         collection: &str,
         name: &str,
         limit_bytes: usize,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> StoreResult<Option<String>> {
         use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
         let _publication = self.vault_publication_lock.lock();
         let specs = self.secondary_index_specs.read();
@@ -260,7 +260,7 @@ impl UnifiedStore {
         name: &str,
         identity: SecondaryIndexIdentity,
         projector: Arc<dyn SecondaryIndexProjector>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
     }
 
@@ -275,7 +275,7 @@ impl UnifiedStore {
         identity: SecondaryIndexIdentity,
         predecessors: Vec<SecondaryIndexIdentity>,
         projector: Arc<dyn SecondaryIndexProjector>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
     }
 
@@ -287,7 +287,7 @@ impl UnifiedStore {
         name: &str,
         identity: SecondaryIndexIdentity,
         projector: Arc<dyn SecondaryIndexProjector>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, true)
     }
 
@@ -304,7 +304,7 @@ impl UnifiedStore {
         identity: SecondaryIndexIdentity,
         predecessors: Vec<SecondaryIndexIdentity>,
         projector: Arc<dyn SecondaryIndexProjector>,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, true)
     }
 
@@ -316,7 +316,7 @@ impl UnifiedStore {
         predecessors: Vec<SecondaryIndexIdentity>,
         projector: Arc<dyn SecondaryIndexProjector>,
         optional: bool,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         let collection = Self::canonical_collection(collection);
         if name.is_empty() || name.len() > 1024 || identity.codec_version == 0 {
             return Err(StoreError::Serialization(
@@ -362,7 +362,7 @@ impl UnifiedStore {
     ///
     /// Preparation is a full ownership/checkpoint epoch, not merely a catalog
     /// flush. Reopened compatible roots need no source scan or publication.
-    pub(crate) fn checkpoint_missing_secondary_indices(&self) -> Result<(), StoreError> {
+    pub(crate) fn checkpoint_missing_secondary_indices(&self) -> StoreResult<()> {
         let missing = {
             let _publication = self.vault_publication_lock.lock();
             let specs = self.secondary_index_specs.read();
@@ -484,7 +484,7 @@ impl UnifiedStore {
         previous: Option<&PublishedKeyIndex>,
         pager: &Arc<Pager>,
         limit_bytes: usize,
-    ) -> Result<BTreeMap<String, PublishedSecondaryIndex>, StoreError> {
+    ) -> StoreResult<BTreeMap<String, PublishedSecondaryIndex>> {
         use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
         let same_generation = previous.filter(|index| index.source.ptr_eq(&Arc::downgrade(data)));
         let mut next = same_generation
@@ -611,7 +611,7 @@ impl PostingRun {
     }
 
     /// Set the postings collected so far aside, sorted, in a tree of their own.
-    pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> Result<(), StoreError> {
+    pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> StoreResult<()> {
         if self.spans.is_empty() {
             return Ok(());
         }
@@ -629,7 +629,7 @@ impl PostingRun {
         store: &UnifiedStore,
         pager: &Arc<Pager>,
         tree: &BTree,
-    ) -> Result<(), StoreError> {
+    ) -> StoreResult<()> {
         if self.spilled.is_empty() {
             return self.write_sorted(tree);
         }
@@ -670,7 +670,7 @@ impl PostingRun {
         }
     }
 
-    fn write_sorted(&mut self, tree: &BTree) -> Result<(), StoreError> {
+    fn write_sorted(&mut self, tree: &BTree) -> StoreResult<()> {
         let failed = |error: reddb_engine::storage::btree::BTreeError| {
             StoreError::Io(std::io::Error::other(error.to_string()))
         };

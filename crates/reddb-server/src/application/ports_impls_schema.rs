@@ -50,7 +50,7 @@ fn to_partition_spec(spec: CreateTablePartitionSpec) -> PartitionSpec {
 }
 
 impl RuntimeSchemaPort for RedDBRuntime {
-    fn create_table(&self, input: CreateTableInput) -> RedDBResult<RuntimeQueryResult> {
+    fn create_table(&self, input: CreateTableInput) -> CommandResult {
         let CreateTableInput {
             name,
             columns,
@@ -87,7 +87,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
         RedDBRuntime::execute_create_table(self, &raw_query, &query)
     }
 
-    fn drop_table(&self, input: DropTableInput) -> RedDBResult<RuntimeQueryResult> {
+    fn drop_table(&self, input: DropTableInput) -> CommandResult {
         let raw_query = api_query("drop_table", &input.name);
         let query = DropTableQuery {
             name: input.name,
@@ -96,7 +96,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
         RedDBRuntime::execute_drop_table(self, &raw_query, &query)
     }
 
-    fn create_timeseries(&self, input: CreateTimeSeriesInput) -> RedDBResult<RuntimeQueryResult> {
+    fn create_timeseries(&self, input: CreateTimeSeriesInput) -> CommandResult {
         let CreateTimeSeriesInput {
             name,
             retention_ms,
@@ -121,7 +121,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
         RedDBRuntime::execute_create_timeseries(self, &raw_query, &query)
     }
 
-    fn drop_timeseries(&self, input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult> {
+    fn drop_timeseries(&self, input: DropTimeSeriesInput) -> CommandResult {
         let raw_query = api_query("drop_timeseries", &input.name);
         let query = DropTimeSeriesQuery {
             name: input.name,

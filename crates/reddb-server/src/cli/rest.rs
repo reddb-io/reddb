@@ -40,8 +40,7 @@ fn resource(flags: &Flags) -> Result<Value, String> {
                 if !spec["relations"][alias].is_null() {
                     return Err(format!("Duplicate relation {alias}"));
                 }
-                spec["relations"][alias] =
-                    json!({"local":local,"target":target,"foreign":foreign,"one":flag=="to-one"});
+                spec["relations"][alias] = json!({"local": local, "target": target, "foreign": foreign, "one": flag == "to-one"});
             }
         }
     }
@@ -52,7 +51,7 @@ fn resource(flags: &Flags) -> Result<Value, String> {
     ) {
         (Some(relation), Some(open), Some(dedup)) => {
             spec["visitor_insert"] =
-                json!({"relation":relation,"open_field":open,"deduplicate_by":dedup});
+                json!({"relation": relation, "open_field": open, "deduplicate_by": dedup});
         }
         (None, None, None) => {}
         _ => {
@@ -78,10 +77,16 @@ fn describe(doc: &Value) -> String {
     let name = doc["collection"].as_str().unwrap_or_default();
     let scalar = |value: &Value| value.as_str().unwrap_or("unavailable").to_owned();
     if let Some(group) = doc["queue_group"].as_str() {
-        return format!("/rest/v1/{name}  (REST enabled: {})\nQueue group: {group}\nPublished operations: reserve, acknowledge", doc["enabled"]);
+        return format!(
+            "/rest/v1/{name}  (REST enabled: {})\nQueue group: {group}\nPublished operations: reserve, acknowledge",
+            doc["enabled"]
+        );
     }
     if let Some(namespace) = doc["cache_namespace"].as_str() {
-        return format!("/rest/v1/{name}  (REST enabled: {})\nCache namespace: {namespace}\nPublished operations: GET, PUT, DELETE", doc["enabled"]);
+        return format!(
+            "/rest/v1/{name}  (REST enabled: {})\nCache namespace: {namespace}\nPublished operations: GET, PUT, DELETE",
+            doc["enabled"]
+        );
     }
     let mut lines = vec![
         format!("/rest/v1/{name}  (REST enabled: {})", doc["enabled"]),
@@ -134,7 +139,7 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
             "--tenant applies only to describe. Publication changes apply to the database.".into(),
         );
     }
-    let publish_flags = [
+    const PUBLISH_FLAGS: &[&str] = &[
         "fields",
         "key",
         "generate-key",
@@ -148,7 +153,7 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         "deduplicate-by",
     ];
     if verb != "publish"
-        && publish_flags
+        && PUBLISH_FLAGS
             .iter()
             .any(|k| flags.get(*k).is_some_and(FlagValue::is_truthy))
     {
@@ -240,7 +245,7 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         });
     }
     Ok(if json_output {
-        json!({"ok":true,"collection":name,"operation":verb}).to_string()
+        json!({"ok": true, "collection": name, "operation": verb}).to_string()
     } else {
         format!("{name}: {verb} completed")
     })

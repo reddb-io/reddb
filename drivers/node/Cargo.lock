@@ -2257,6 +2257,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde_json",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "ureq",
@@ -2287,6 +2288,7 @@ dependencies = [
  "reddb-io-rql",
  "reddb-io-types",
  "regex",
+ "thiserror",
  "wasm-bindgen",
  "zeroize",
 ]
@@ -2307,6 +2309,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
  "windows-sys 0.61.2",
  "zstd",
 ]
@@ -2339,6 +2342,7 @@ name = "reddb-io-rql"
 version = "1.57.1"
 dependencies = [
  "reddb-io-types",
+ "thiserror",
 ]
 
 [[package]]
@@ -2392,6 +2396,7 @@ dependencies = [
  "strsim",
  "tar",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -2451,6 +2456,7 @@ name = "reddb-io-types"
 version = "1.57.1"
 dependencies = [
  "jiff",
+ "thiserror",
  "zstd",
 ]
 
@@ -2462,6 +2468,7 @@ dependencies = [
  "reddb-io-types",
  "serde_json",
  "sha2",
+ "thiserror",
  "tokio",
  "url",
  "zstd",

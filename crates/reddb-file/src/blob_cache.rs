@@ -69,9 +69,10 @@ impl L2Control {
         let mut file = File::open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        if bytes.len() < 16 || &bytes[0..4] != L2_CONTROL_MAGIC {
-            return Err(invalid_data("invalid blob-cache L2 control file"));
-        }
+        invalid_data_if!(
+            bytes.len() < 16 || &bytes[0..4] != L2_CONTROL_MAGIC,
+            "invalid blob-cache L2 control file"
+        );
         Ok(Self {
             metadata_root: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
             bytes_in_use: u64::from_le_bytes([
@@ -138,15 +139,11 @@ pub fn encode_l2_v2_frame(frame: &L2BlobFrame) -> Vec<u8> {
 }
 
 pub fn decode_l2_v2_frame(bytes: &[u8]) -> io::Result<L2BlobFrame> {
-    if bytes.is_empty() {
-        return Err(invalid_data("empty blob-cache L2 v2 frame"));
-    }
+    invalid_data_if!(bytes.is_empty(), "empty blob-cache L2 v2 frame");
     match bytes[0] {
         L2_FRAME_TAG_RAW => Ok(L2BlobFrame::Raw(bytes[1..].to_vec())),
         L2_FRAME_TAG_ZSTD => {
-            if bytes.len() < 5 {
-                return Err(invalid_data("truncated blob-cache L2 zstd frame"));
-            }
+            invalid_data_if!(bytes.len() < 5, "truncated blob-cache L2 zstd frame");
             let original_len = u32::from_le_bytes(bytes[1..5].try_into().expect("len checked"));
             Ok(L2BlobFrame::Zstd {
                 bytes: bytes[5..].to_vec(),
@@ -178,15 +175,14 @@ impl L2Record {
     }
 
     pub fn decode(mut bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() < 4 || &bytes[0..4] != L2_METADATA_MAGIC {
-            return Err(invalid_data("invalid blob-cache L2 metadata"));
-        }
+        invalid_data_if!(
+            bytes.len() < 4 || &bytes[0..4] != L2_METADATA_MAGIC,
+            "invalid blob-cache L2 metadata"
+        );
         bytes = &bytes[4..];
         let namespace = read_l2_string(&mut bytes)?;
         let key = read_l2_string(&mut bytes)?;
-        if bytes.len() < 41 {
-            return Err(invalid_data("truncated blob-cache L2 metadata"));
-        }
+        invalid_data_if!(bytes.len() < 41, "truncated blob-cache L2 metadata");
         let expires_at = u64::from_le_bytes(bytes[0..8].try_into().expect("len checked"));
         let namespace_generation =
             u64::from_le_bytes(bytes[8..16].try_into().expect("len checked"));
@@ -247,14 +243,10 @@ fn write_l2_string(out: &mut Vec<u8>, value: &str) {
 }
 
 fn read_l2_string(bytes: &mut &[u8]) -> io::Result<String> {
-    if bytes.len() < 2 {
-        return Err(invalid_data("truncated blob-cache L2 string"));
-    }
+    invalid_data_if!(bytes.len() < 2, "truncated blob-cache L2 string");
     let len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
     *bytes = &bytes[2..];
-    if bytes.len() < len {
-        return Err(invalid_data("truncated blob-cache L2 string"));
-    }
+    invalid_data_if!(bytes.len() < len, "truncated blob-cache L2 string");
     let value = std::str::from_utf8(&bytes[..len])
         .map_err(|err| invalid_data(err.to_string()))?
         .to_string();
@@ -272,19 +264,16 @@ mod tests {
 
     #[test]
     fn control_round_trips() {
-        let path = std::env::temp_dir().join(format!(
-            "reddb-file-blob-cache-control-{}-{}.ctl",
-            std::process::id(),
-            unique_nanos()
-        ));
-        let control = L2Control {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.ctl");
+        L2Control {
             metadata_root: 42,
             bytes_in_use: 8192,
-        };
-        control.write(&path).unwrap();
-        assert_eq!(L2Control::read(&path).unwrap().metadata_root, 42);
-        assert_eq!(L2Control::read(&path).unwrap().bytes_in_use, 8192);
-        let _ = std::fs::remove_file(path);
+        }
+        .write(&path)
+        .unwrap();
+        let read = L2Control::read(&path).unwrap();
+        assert_eq!((read.metadata_root, read.bytes_in_use), (42, 8192));
     }
 
     #[test]
@@ -302,20 +291,30 @@ mod tests {
             checksum: 23,
             format_version: L2_FORMAT_V2_FRAMED,
         };
-        let decoded = L2Record::decode(&record.encode()).unwrap();
-        assert_eq!(decoded.namespace, "ns");
-        assert_eq!(decoded.key, "key");
-        assert_eq!(decoded.expires_at_unix_ms, Some(123));
-        assert_eq!(decoded.namespace_generation, 7);
-        assert_eq!(decoded.priority, 9);
-        assert_eq!(decoded.version, Some(11));
-        assert_eq!(decoded.root_page, 13);
-        assert_eq!(decoded.page_count, 17);
-        assert_eq!(decoded.byte_len, 19);
-        assert_eq!(decoded.checksum, 23);
-        assert_eq!(decoded.format_version, L2_FORMAT_V2_FRAMED);
-
-        let mut legacy = record.encode();
+        let encoded = record.encode();
+        let d = L2Record::decode(&encoded).unwrap();
+        assert_eq!(
+            (
+                d.namespace.as_str(),
+                d.key.as_str(),
+                d.expires_at_unix_ms,
+                d.namespace_generation,
+                d.priority
+            ),
+            ("ns", "key", Some(123), 7, 9)
+        );
+        assert_eq!(
+            (
+                d.version,
+                d.root_page,
+                d.page_count,
+                d.byte_len,
+                d.checksum,
+                d.format_version
+            ),
+            (Some(11), 13, 17, 19, 23, L2_FORMAT_V2_FRAMED)
+        );
+        let mut legacy = encoded;
         legacy.pop();
         assert_eq!(
             L2Record::decode(&legacy).unwrap().format_version,
@@ -325,17 +324,18 @@ mod tests {
 
     #[test]
     fn v2_frame_round_trips_raw_and_zstd_payloads() {
-        let raw = L2BlobFrame::Raw(b"payload".to_vec());
-        assert_eq!(decode_l2_v2_frame(&encode_l2_v2_frame(&raw)).unwrap(), raw);
-
-        let zstd = L2BlobFrame::Zstd {
-            bytes: b"compressed".to_vec(),
-            original_len: 1024,
-        };
-        assert_eq!(
-            decode_l2_v2_frame(&encode_l2_v2_frame(&zstd)).unwrap(),
-            zstd
-        );
+        for frame in [
+            L2BlobFrame::Raw(b"payload".to_vec()),
+            L2BlobFrame::Zstd {
+                bytes: b"compressed".to_vec(),
+                original_len: 1024,
+            },
+        ] {
+            assert_eq!(
+                decode_l2_v2_frame(&encode_l2_v2_frame(&frame)).unwrap(),
+                frame
+            );
+        }
     }
 
     #[test]
@@ -348,12 +348,5 @@ mod tests {
             blob_cache_double_write_path(Path::new("/tmp/cache.rdb")),
             PathBuf::from("/tmp/cache.dwb")
         );
-    }
-
-    fn unique_nanos() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
     }
 }

@@ -14,24 +14,15 @@ use crate::storage::backend::{
     AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalPut,
 };
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SnapshotPublicationError {
+    #[error("snapshot publication backend error: {0}")]
     Backend(BackendError),
+    #[error("snapshot publication state error: {0}")]
     InvalidState(String),
+    #[error("snapshot publication fenced: {0}")]
     Fenced(String),
 }
-
-impl std::fmt::Display for SnapshotPublicationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Backend(err) => write!(f, "snapshot publication backend error: {err}"),
-            Self::InvalidState(message) => write!(f, "snapshot publication state error: {message}"),
-            Self::Fenced(message) => write!(f, "snapshot publication fenced: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for SnapshotPublicationError {}
 
 impl From<BackendError> for SnapshotPublicationError {
     fn from(value: BackendError) -> Self {

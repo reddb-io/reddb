@@ -33,7 +33,9 @@
 //! `passport`, `PASSPORT`, and `pässpört` all normalise to `passport`.
 //! Pinned by `tests::normalisation_*`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 
 /// Stable identifier alias used by issue #120's public API. Matches the
 /// `String`-keyed collections used elsewhere in the runtime.
@@ -359,12 +361,6 @@ impl SchemaVocabulary {
             .collect()
     }
 }
-
-// `HashSet` is used by test-only helpers; the import has to stay
-// outside the `cfg(test)` block so doc-builds do not trip an unused
-// import warning when tests are off.
-#[allow(dead_code)]
-fn _force_hashset_use(_: HashSet<String>) {}
 
 /// Normalise a raw token to its index key. Returns `None` when the
 /// resulting string would be empty (e.g. caller passed `"---"`).

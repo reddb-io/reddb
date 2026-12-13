@@ -2634,6 +2634,13 @@ impl Projection {
 
 /// Filter condition
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "Boxing CompareExpr changes the public AST and allocates on each expression predicate"
+    )
+)]
 pub enum Filter {
     /// Comparison: field op value
     Compare {

@@ -51,16 +51,11 @@ impl Relation {
     fn validate_assignments<'a>(&self, columns: impl Iterator<Item = &'a str>) -> RedDBResult<()> {
         let mut seen = HashSet::new();
         for column in columns {
-            if !self.columns.iter().any(|declared| declared == column) {
-                return Err(RedDBError::Query(format!(
-                    "unknown target column '{column}'"
-                )));
-            }
-            if !seen.insert(column) {
-                return Err(RedDBError::Query(format!(
-                    "duplicate assignment to '{column}'"
-                )));
-            }
+            reject_query_if!(
+                !self.columns.iter().any(|declared| declared == column),
+                "unknown target column '{column}'"
+            );
+            reject_query_if!(!seen.insert(column), "duplicate assignment to '{column}'");
         }
         Ok(())
     }
@@ -111,12 +106,11 @@ impl JoinedRelations {
     fn load(runtime: &RedDBRuntime, target: &str, source: &SqlDmlSource) -> RedDBResult<Self> {
         let target = Relation::load(runtime, target, source.target_alias.as_deref())?;
         let source = Relation::load(runtime, &source.table, source.alias.as_deref())?;
-        if target.name == source.name {
-            return Err(RedDBError::Query(format!(
-                "table name '{}' specified more than once",
-                target.name
-            )));
-        }
+        reject_query_if!(
+            target.name == source.name,
+            "table name '{}' specified more than once",
+            target.name
+        );
         Ok(Self { target, source })
     }
 
@@ -128,17 +122,9 @@ impl JoinedRelations {
         match (target, source) {
             (true, false) => Ok(Side::Target),
             (false, true) => Ok(Side::Source),
-            (true, true) => Err(RedDBError::Query(format!(
-                "column reference '{column}' is ambiguous"
-            ))),
-            (false, false) => Err(RedDBError::Query(format!(
-                "unknown column '{}'",
-                if table.is_empty() {
-                    column.to_owned()
-                } else {
-                    format!("{table}.{column}")
-                }
-            ))),
+            (true, true) => Err(query_error!("column reference '{column}' is ambiguous")),
+            (false, false) if table.is_empty() => Err(query_error!("unknown column '{column}'")),
+            (false, false) => Err(query_error!("unknown column '{table}.{column}'")),
         }
     }
 
@@ -155,8 +141,8 @@ impl JoinedRelations {
                 } => self.side(table, column).and_then(|side| {
                     let relation = match side {
                         Side::Target if source_only => {
-                            return Err(RedDBError::Query(
-                                "MERGE WHEN NOT MATCHED values cannot reference the target".into(),
+                            return Err(query_error!(
+                                "MERGE WHEN NOT MATCHED values cannot reference the target"
                             ))
                         }
                         Side::Target => &mut self.target,
@@ -166,9 +152,7 @@ impl JoinedRelations {
                     Ok(())
                 }),
                 Expr::Column { .. } | Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => {
-                    Err(RedDBError::Query(
-                        "unsupported expression in joined mutation".into(),
-                    ))
+                    Err(query_error!("unsupported expression in joined mutation"))
                 }
                 _ => Ok(()),
             };
@@ -179,11 +163,10 @@ impl JoinedRelations {
     fn read_returning(&mut self, returning: &[ReturningItem]) -> RedDBResult<()> {
         for item in returning {
             if let ReturningItem::Column(column) = item {
-                if !self.target.has_column(column) {
-                    return Err(RedDBError::Query(format!(
-                        "unknown target column '{column}'"
-                    )));
-                }
+                reject_query_if!(
+                    !self.target.has_column(column),
+                    "unknown target column '{column}'"
+                );
                 self.target.read_columns.insert(column.clone());
             }
         }
@@ -280,14 +263,11 @@ impl RedDBRuntime {
         let result =
             execute_runtime_table_query(self.db().as_ref(), &query, Some(self.index_store_ref()))?;
         for row in &result.records {
-            if row
-                .iter_fields()
-                .any(|(_, value)| matches!(value, Value::Secret(_) | Value::Password(_)))
-            {
-                return Err(RedDBError::Query(
-                    "joined mutations cannot read secret or password columns".into(),
-                ));
-            }
+            reject_query_if!(
+                row.iter_fields()
+                    .any(|(_, value)| matches!(value, Value::Secret(_) | Value::Password(_))),
+                "joined mutations cannot read secret or password columns"
+            );
         }
         Ok(result.records)
     }
@@ -330,13 +310,13 @@ impl RedDBRuntime {
         if let Some(insert) = &source.merge_insert {
             return self.execute_sql_merge(sql, query, source, insert);
         }
-        if query.target != UpdateTarget::Rows
-            || query.claim_limit.is_some()
-            || query.limit.is_some()
-            || query.compound_assignment_ops.iter().any(Option::is_some)
-        {
-            return Err(RedDBError::Query("unsupported UPDATE FROM modifier".into()));
-        }
+        reject_query_if!(
+            query.target != UpdateTarget::Rows
+                || query.claim_limit.is_some()
+                || query.limit.is_some()
+                || query.compound_assignment_ops.iter().any(Option::is_some),
+            "unsupported UPDATE FROM modifier"
+        );
         let mut relations = JoinedRelations::load(self, &query.table, source)?;
         relations.target.validate_assignments(
             query
@@ -388,11 +368,10 @@ impl RedDBRuntime {
                         self.update_may_emit_events(&update),
                         || self.execute_update(sql, &update),
                     )?;
-                    if applied.affected_rows != 1 {
-                        return Err(RedDBError::Query(
-                            "serialization conflict: joined UPDATE target changed".into(),
-                        ));
-                    }
+                    reject_query_if!(
+                        applied.affected_rows != 1,
+                        "serialization conflict: joined UPDATE target changed"
+                    );
                     response.affected_rows += applied.affected_rows;
                     response.result.records.append(&mut applied.result.records);
                     // UPDATE FROM updates each target once. PostgreSQL does
@@ -467,11 +446,10 @@ impl RedDBRuntime {
                 });
                 self.execute_delete_statement(sql, &delete)?
             };
-            if response.affected_rows != expected {
-                return Err(RedDBError::Query(
-                    "serialization conflict: joined DELETE target changed".into(),
-                ));
-            }
+            reject_query_if!(
+                response.affected_rows != expected,
+                "serialization conflict: joined DELETE target changed"
+            );
             response.engine = "runtime-joined-dml";
             response.result = build_returning_result(&returning, &snapshots, None);
             Ok(response)
@@ -552,11 +530,10 @@ impl RedDBRuntime {
                     }
                     matched = true;
                     let rid = rid(target)?;
-                    if !updated_targets.insert(rid) {
-                        return Err(RedDBError::Query(
-                            "MERGE command cannot affect row a second time".into(),
-                        ));
-                    }
+                    reject_query_if!(
+                        !updated_targets.insert(rid),
+                        "MERGE command cannot affect row a second time"
+                    );
                     updates.push((rid, row.assignment_values(query)?));
                 }
                 if !matched {
@@ -585,11 +562,10 @@ impl RedDBRuntime {
                     self.update_may_emit_events(&update),
                     || self.execute_update(sql, &update),
                 )?;
-                if result.affected_rows != 1 {
-                    return Err(RedDBError::Query(
-                        "serialization conflict: MERGE target changed".into(),
-                    ));
-                }
+                reject_query_if!(
+                    result.affected_rows != 1,
+                    "serialization conflict: MERGE target changed"
+                );
                 affected += 1;
             }
             if !insert.values.is_empty() {

@@ -4,7 +4,7 @@ use reddb_engine::storage::{
     page::{Page, PageType, PAGE_SIZE},
     pager::{NoWal, Pager, PagerConfig},
 };
-use reddb_file::page_proof::PageProofRoot;
+use reddb_file::page_proof::{page_digest, PageProofRoot, PageReference};
 use std::sync::Arc;
 
 type TestPager = Pager<MemoryFile, NoWal>;
@@ -32,7 +32,7 @@ fn open(bytes: Option<Vec<u8>>) -> Arc<TestPager> {
     )
 }
 
-fn durable(pager: &Pager<MemoryFile, NoWal>) -> Vec<u8> {
+fn durable(pager: &TestPager) -> Vec<u8> {
     pager.sync().expect("persist data and proof paths");
     pager
         .with_file(|file| file.durable.borrow().clone())
@@ -41,6 +41,32 @@ fn durable(pager: &Pager<MemoryFile, NoWal>) -> Vec<u8> {
 
 fn value(key: u64) -> Vec<u8> {
     vec![u8::try_from(key % 251).expect("bounded byte"); 128]
+}
+
+fn prng_bytes(len: usize) -> Vec<u8> {
+    let mut state = 0x4d595df4d0f33173_u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+fn replace(bytes: &mut [u8], page_id: u32, page: &Page) {
+    assert_eq!(page.page_id(), page_id);
+    page.verify_checksum().expect("fault must pass its own CRC");
+    let offset = usize::try_from(page_id).expect("page address") * PAGE_SIZE;
+    bytes[offset..offset + PAGE_SIZE].copy_from_slice(page.as_bytes());
+}
+
+fn restored(bytes: Vec<u8>, root: u32, proof: PageProofRoot) -> (Arc<TestPager>, BTree<TestPager>) {
+    let pager = open(Some(bytes));
+    let tree =
+        BTree::with_verified_root(Arc::clone(&pager), root, proof).expect("sealed generation");
+    (pager, tree)
 }
 
 #[test]
@@ -52,15 +78,7 @@ fn legacy_preparation_keeps_data_addresses_and_existing_reader_pins() {
             .insert(&key.to_be_bytes(), &value(key))
             .expect("legacy row");
     }
-    let mut state = 0x4d595df4d0f33173_u64;
-    let large = (0..48_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[0]
-        })
-        .collect::<Vec<_>>();
+    let large = prng_bytes(48_000);
     legacy
         .insert(&999_u64.to_be_bytes(), &large)
         .expect("legacy overflow");
@@ -128,20 +146,6 @@ fn legacy_preparation_keeps_data_addresses_and_existing_reader_pins() {
     );
 }
 
-fn replace(bytes: &mut [u8], page_id: u32, page: &Page) {
-    assert_eq!(page.page_id(), page_id);
-    page.verify_checksum().expect("fault must pass its own CRC");
-    let offset = usize::try_from(page_id).expect("page address") * PAGE_SIZE;
-    bytes[offset..offset + PAGE_SIZE].copy_from_slice(page.as_bytes());
-}
-
-fn restored(bytes: Vec<u8>, root: u32, proof: PageProofRoot) -> (Arc<TestPager>, BTree<TestPager>) {
-    let pager = open(Some(bytes));
-    let tree =
-        BTree::with_verified_root(Arc::clone(&pager), root, proof).expect("sealed generation");
-    (pager, tree)
-}
-
 #[test]
 fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
     let pager = open(None);
@@ -164,9 +168,8 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         .expect("reachable ownership")
         .into_iter()
         .map(|id| pager.read_page(id).expect("healthy page"))
-        .find(|page| {
-            page.page_type().expect("page type") == PageType::BTreeLeaf
-                && page.content()[..4] == [0; 4]
+        .find(|p| {
+            p.page_type().expect("page type") == PageType::BTreeLeaf && p.content()[..4] == [0; 4]
         })
         .expect("first leaf");
     let _ = durable(&pager);
@@ -188,15 +191,7 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         tree.insert(&key.to_be_bytes(), &value(key))
             .expect("append across leaves");
     }
-    let mut random = 0x4d595df4d0f33173_u64;
-    let large: Vec<u8> = (0..32_000)
-        .map(|_| {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random.to_le_bytes()[0]
-        })
-        .collect();
+    let large = prng_bytes(32_000);
     tree.insert(&999_u64.to_be_bytes(), &large)
         .expect("overflow row");
     let (root, proof) = tree
@@ -223,14 +218,13 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         .expect("complete ownership")
         .into_iter()
         .map(|id| pager.read_page(id).expect("healthy owned page"))
-        .find(|page| page.page_type().expect("owned type") == PageType::Overflow)
+        .find(|p| p.page_type().expect("owned type") == PageType::Overflow)
         .expect("overflow fixture must spill");
     let proof_page = pager
         .read_page(proof.reference.page_id)
         .expect("proof root image");
     let bytes = durable(&pager);
-    drop(tree);
-    drop(pager);
+    drop((tree, pager));
 
     let (healthy_pager, healthy) = restored(bytes.clone(), root, proof);
     assert_eq!(
@@ -258,9 +252,7 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         Some((999_u64.to_be_bytes().to_vec(), large.clone()))
     );
     assert_eq!(cursor.next().expect("complete scan"), None);
-    drop(cursor);
-    drop(healthy);
-    drop(healthy_pager);
+    drop((cursor, healthy, healthy_pager));
 
     let mut damaged_overflow = overflow;
     damaged_overflow.content_mut()[8] ^= 1;
@@ -288,12 +280,11 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         );
         assert_eq!(
             reopened_pager
-                .with_file(|file| file.bytes.borrow().clone())
+                .with_file(|f| f.bytes.borrow().clone())
                 .expect("source evidence"),
             damaged
         );
-        drop(reopened);
-        drop(reopened_pager);
+        drop((reopened, reopened_pager));
 
         let offset = usize::try_from(image.page_id()).expect("page offset") * PAGE_SIZE;
         let current =
@@ -315,8 +306,7 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
             Some(expected)
         );
         let stable = durable(&recovered_pager);
-        drop(recovered);
-        drop(recovered_pager);
+        drop((recovered, recovered_pager));
         let (_, again) = restored(stable, root, proof);
         assert!(again
             .get(&key.to_be_bytes())
@@ -328,15 +318,7 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
 #[test]
 fn emptied_verified_tree_reclaims_proofs_and_can_be_recreated_after_reopen() {
     let mut pager = open(None);
-    let mut random = 0x4d595df4d0f33173_u64;
-    let large: Vec<u8> = (0..32_000)
-        .map(|_| {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random.to_le_bytes()[0]
-        })
-        .collect();
+    let large = prng_bytes(32_000);
     let mut stable_page_count = None;
     for cycle in 0..4 {
         let tree = BTree::new_verified(Arc::clone(&pager)).expect("new verified collection");
@@ -352,8 +334,7 @@ fn emptied_verified_tree_reclaims_proofs_and_can_be_recreated_after_reopen() {
             "an empty root cannot hide allocated proof ownership"
         );
         let bytes = durable(&pager);
-        drop(tree);
-        drop(pager);
+        drop((tree, pager));
         let (reopened, tree) = restored(bytes, root, proof);
         pager = reopened;
         assert_eq!(
@@ -399,8 +380,7 @@ fn emptied_verified_tree_reclaims_proofs_and_can_be_recreated_after_reopen() {
             );
         }
         stable_page_count = Some(count);
-        drop(tree);
-        drop(pager);
+        drop((tree, pager));
         let (reopened, empty) = restored(bytes, root, proof);
         assert_eq!(empty.get(b"record").expect("cold empty lookup"), None);
         assert_eq!(
@@ -427,9 +407,9 @@ fn catalog_publication_fences_fallback_headers_and_failed_updates() {
             .expect("new catalog root");
         page.content_mut()[..payload.len()].copy_from_slice(payload);
         page.update_checksum();
-        let reference = reddb_file::page_proof::PageReference {
+        let reference = PageReference {
             page_id: page.page_id(),
-            digest: reddb_file::page_proof::page_digest(page.as_bytes()),
+            digest: page_digest(page.as_bytes()),
         };
         pager
             .write_page(page.page_id(), page)
@@ -454,15 +434,14 @@ fn catalog_publication_fences_fallback_headers_and_failed_updates() {
         .expect("publish both replacement headers");
     let boundaries = healthy
         .with_file(|file| {
-            let operations = file.operations.borrow();
+            let ops = file.operations.borrow();
             assert_eq!(
-                operations
-                    .iter()
-                    .filter(|operation| matches!(operation, Operation::Write(_, _)))
+                ops.iter()
+                    .filter(|op| matches!(op, Operation::Write(_, _)))
                     .count(),
                 2
             );
-            operations.len()
+            ops.len()
         })
         .expect("publication boundaries");
     let published = durable(&healthy);
@@ -517,10 +496,7 @@ fn catalog_publication_fences_fallback_headers_and_failed_updates() {
                 let root = reopened
                     .read_manifest_page()
                     .expect("complete selected root");
-                assert_eq!(
-                    reddb_file::page_proof::page_digest(root.as_bytes()),
-                    reference.digest
-                );
+                assert_eq!(page_digest(root.as_bytes()), reference.digest);
                 reopened
                     .publish_manifest_reference(replacement)
                     .expect("healthy publication makes progress");

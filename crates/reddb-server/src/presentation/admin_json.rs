@@ -1,178 +1,58 @@
-use crate::json::{Map, Value as JsonValue};
+use super::{json_array, json_obj, opt_string, string_map_json};
+use crate::json::Value as JsonValue;
 
 pub(crate) fn indexes_json(indexes: &[crate::PhysicalIndexState]) -> JsonValue {
-    JsonValue::Array(indexes.iter().map(index_json).collect())
+    json_array(indexes, index_json)
 }
 
 pub(crate) fn index_json(index: &crate::PhysicalIndexState) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("name".to_string(), JsonValue::String(index.name.clone()));
-    object.insert(
-        "kind".to_string(),
-        JsonValue::String(index.kind.as_str().to_string()),
-    );
-    object.insert(
-        "collection".to_string(),
-        match &index.collection {
-            Some(collection) => JsonValue::String(collection.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert("enabled".to_string(), JsonValue::Bool(index.enabled));
-    object.insert(
-        "entries".to_string(),
-        JsonValue::Number(index.entries as f64),
-    );
-    object.insert(
-        "estimated_memory_bytes".to_string(),
-        JsonValue::String(index.estimated_memory_bytes.to_string()),
-    );
-    object.insert(
-        "last_refresh_ms".to_string(),
-        match index.last_refresh_ms {
-            Some(value) => JsonValue::String(value.to_string()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "backend".to_string(),
-        JsonValue::String(index.backend.clone()),
-    );
-    object.insert(
-        "artifact_kind".to_string(),
-        match &index.artifact_kind {
-            Some(value) => JsonValue::String(value.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "artifact_root_page".to_string(),
-        match index.artifact_root_page {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "artifact_checksum".to_string(),
-        match index.artifact_checksum {
-            Some(value) => JsonValue::String(value.to_string()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "build_state".to_string(),
-        JsonValue::String(index.build_state.clone()),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "name": &index.name,
+        "kind": index.kind.as_str(),
+        "collection": &index.collection,
+        "enabled": index.enabled,
+        "entries": index.entries,
+        "estimated_memory_bytes": index.estimated_memory_bytes.to_string(),
+        "last_refresh_ms": opt_string(index.last_refresh_ms),
+        "backend": &index.backend,
+        "artifact_kind": &index.artifact_kind,
+        "artifact_root_page": index.artifact_root_page,
+        "artifact_checksum": opt_string(index.artifact_checksum),
+        "build_state": &index.build_state,
+    }
 }
 
 pub(crate) fn graph_projections_json(projections: &[crate::PhysicalGraphProjection]) -> JsonValue {
-    JsonValue::Array(projections.iter().map(graph_projection_json).collect())
+    json_array(projections, graph_projection_json)
 }
 
 pub(crate) fn graph_projection_json(projection: &crate::PhysicalGraphProjection) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "name".to_string(),
-        JsonValue::String(projection.name.clone()),
-    );
-    object.insert(
-        "created_at_unix_ms".to_string(),
-        JsonValue::String(projection.created_at_unix_ms.to_string()),
-    );
-    object.insert(
-        "updated_at_unix_ms".to_string(),
-        JsonValue::String(projection.updated_at_unix_ms.to_string()),
-    );
-    object.insert(
-        "state".to_string(),
-        JsonValue::String(projection.state.clone()),
-    );
-    object.insert(
-        "source".to_string(),
-        JsonValue::String(projection.source.clone()),
-    );
-    object.insert(
-        "node_labels".to_string(),
-        JsonValue::Array(
-            projection
-                .node_labels
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    object.insert(
-        "node_types".to_string(),
-        JsonValue::Array(
-            projection
-                .node_types
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    object.insert(
-        "edge_labels".to_string(),
-        JsonValue::Array(
-            projection
-                .edge_labels
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    object.insert(
-        "last_materialized_sequence".to_string(),
-        projection
-            .last_materialized_sequence
-            .map(|value| JsonValue::String(value.to_string()))
-            .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "name": &projection.name,
+        "created_at_unix_ms": projection.created_at_unix_ms.to_string(),
+        "updated_at_unix_ms": projection.updated_at_unix_ms.to_string(),
+        "state": &projection.state,
+        "source": &projection.source,
+        "node_labels": &projection.node_labels,
+        "node_types": &projection.node_types,
+        "edge_labels": &projection.edge_labels,
+        "last_materialized_sequence": opt_string(projection.last_materialized_sequence),
+    }
 }
 
 pub(crate) fn analytics_jobs_json(jobs: &[crate::PhysicalAnalyticsJob]) -> JsonValue {
-    JsonValue::Array(jobs.iter().map(analytics_job_json).collect())
+    json_array(jobs, analytics_job_json)
 }
 
 pub(crate) fn analytics_job_json(job: &crate::PhysicalAnalyticsJob) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(job.id.clone()));
-    object.insert("kind".to_string(), JsonValue::String(job.kind.clone()));
-    object.insert("state".to_string(), JsonValue::String(job.state.clone()));
-    object.insert(
-        "projection".to_string(),
-        match &job.projection {
-            Some(projection) => JsonValue::String(projection.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "created_at_unix_ms".to_string(),
-        JsonValue::String(job.created_at_unix_ms.to_string()),
-    );
-    object.insert(
-        "updated_at_unix_ms".to_string(),
-        JsonValue::String(job.updated_at_unix_ms.to_string()),
-    );
-    object.insert(
-        "last_run_sequence".to_string(),
-        job.last_run_sequence
-            .map(|value| JsonValue::String(value.to_string()))
-            .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "metadata".to_string(),
-        JsonValue::Object(
-            job.metadata
-                .iter()
-                .map(|(key, value)| (key.clone(), JsonValue::String(value.clone())))
-                .collect(),
-        ),
-    );
-    JsonValue::Object(object)
+    json_obj! {
+        "id": &job.id,
+        "kind": &job.kind,
+        "state": &job.state,
+        "projection": &job.projection,
+        "created_at_unix_ms": job.created_at_unix_ms.to_string(),
+        "updated_at_unix_ms": job.updated_at_unix_ms.to_string(),
+        "last_run_sequence": opt_string(job.last_run_sequence),
+        "metadata": string_map_json(&job.metadata),
+    }
 }
