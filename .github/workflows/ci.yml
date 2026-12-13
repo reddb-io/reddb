@@ -3,6 +3,10 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      nano_only:
+        description: Run only the Nano ESP32 firmware and MCU recovery checks
+        type: boolean
+        default: false
       full_ci:
         description: Run expensive cross-platform and release-adjacent jobs
         type: boolean
@@ -104,7 +108,7 @@ jobs:
     name: gate
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    if: ${{ !inputs.preview_platforms && needs.platforms.outputs.any == 'true' }}
+    if: ${{ !inputs.nano_only && !inputs.preview_platforms && needs.platforms.outputs.any == 'true' }}
     outputs:
       run_heavy: ${{ steps.classify.outputs.run_heavy }}
     steps:
@@ -118,6 +122,11 @@ jobs:
     needs: gate
     if: inputs.full_ci && needs.gate.outputs.run_heavy == 'true'
     uses: ./.github/workflows/browser-release.yml
+
+  nano:
+    needs: platforms
+    if: ${{ !inputs.preview_platforms && (inputs.nano_only || inputs.full_ci) && needs.platforms.outputs.linux_x64 == 'true' }}
+    uses: ./.github/workflows/nano-release.yml
 
   serialization-lint:
     # Issue #180 / ADR 0010 — grep-based preflight that flags new

@@ -29,6 +29,7 @@ const MIN_SPIRAM_HEADROOM_BYTES: usize = 512 * 1024;
 
 fn main() {
     sys::link_patches();
+    println!(concat!("REDB_MCU_VERSION ", env!("CARGO_PKG_VERSION")));
     if let Err(error) = run() {
         panic!("RedDB MCU firmware failed: {error}");
     }

@@ -45,6 +45,11 @@ macro_rules! invalid_data_if {
     };
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::AtomicU64;
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+
 pub mod ai_model_cache;
 pub mod append_only_segment;
 pub mod audit_log;

@@ -27,6 +27,9 @@ hex = "0.4"
 parking_lot = "0.12"
 regex = "1"
 
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1"
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = "0.2"
 

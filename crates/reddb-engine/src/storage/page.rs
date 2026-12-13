@@ -302,7 +302,11 @@ pub enum PageError {
 /// This is the core data structure for the storage engine.
 #[derive(Clone)]
 pub struct Page {
-    /// Raw page data
+    // Several pages can be live across nested B-tree calls. Keep their
+    // buffers off the ESP-IDF task stack, where they can exhaust it on INSERT.
+    #[cfg(target_os = "espidf")]
+    data: Box<[u8; PAGE_SIZE]>,
+    #[cfg(not(target_os = "espidf"))]
     data: [u8; PAGE_SIZE],
 }
 

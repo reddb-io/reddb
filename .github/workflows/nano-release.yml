@@ -1,0 +1,62 @@
+name: Build and verify Nano ESP32 firmware
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Match the release plan and check firmware dependencies
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -n "$VERSION" ]]; then
+            node -e "const fs=require('node:fs');const p=require('./package.json');p.version=process.env.VERSION;fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
+            node scripts/sync-version.js
+          fi
+          bash scripts/check-versions.sh
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+      - name: Exercise bounded SQL, flash capacity and recovery on the host
+        run: |
+          cargo test --locked --release -p reddb-io-mcu --features host-flash-model --tests
+          cargo test --locked --release -p reddb-io-engine --no-default-features --test mcu_paged_sql
+      - uses: esp-rs/xtensa-toolchain@7e0506d8fb6bb8b1e0c7f543d97d4edebaf33d22
+        with:
+          version: '1.100.0.0'
+          buildtargets: esp32s3
+          ldproxy: true
+      - name: Build the standalone ESP-IDF project
+        working-directory: crates/reddb-mcu/firmware/nano-esp32
+        run: cargo +esp build --locked --release --target-dir "$RUNNER_TEMP/nano"
+      - name: Package the merged 16 MiB image, ELF and partition layout
+        working-directory: crates/reddb-mcu/firmware/nano-esp32
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/esp-rs/espflash/releases/download/v4.7.0/espflash-x86_64-unknown-linux-gnu.zip -o espflash.zip
+          echo '8ab3bafeb212ccb1d7a9c422936b9bc86f8b00fe2731053ed8ab875c8d2f0c4d  espflash.zip' | sha256sum -c -
+          unzip -q espflash.zip
+          chmod +x espflash
+          mkdir -p build "$RUNNER_TEMP/nano-dist"
+          name=reddb-mcu-nano-esp32
+          cp "$RUNNER_TEMP/nano/xtensa-esp32s3-espidf/release/$name" "build/$name.elf"
+          ./espflash save-image --chip esp32s3 --partition-table partitions.csv \
+            --flash-size 16mb --merge "build/$name.elf" "build/$name.bin"
+          grep -aFq "REDB_MCU_VERSION $VERSION" "build/$name.bin"
+          tar -czf "$RUNNER_TEMP/nano-dist/reddb-nano-esp32-$VERSION.tar.gz" \
+            "build/$name.bin" "build/$name.elf" partitions.csv README.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nano-esp32-firmware
+          path: ${{ runner.temp }}/nano-dist/reddb-nano-esp32-*.tar.gz
+          if-no-files-found: error

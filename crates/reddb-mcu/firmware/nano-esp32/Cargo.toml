@@ -1,6 +1,6 @@
 [package]
 name = "reddb-mcu-nano-esp32"
-version = "0.1.0"
+version = "1.56.1"
 edition = "2021"
 publish = false
 
@@ -13,3 +13,10 @@ embuild = "0.33.7"
 
 # Keep the target firmware isolated from the canonical workspace build.
 [workspace]
+
+# Keep the firmware in the existing 4 MiB app partition without shrinking data.rdb.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

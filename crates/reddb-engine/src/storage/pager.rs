@@ -9,6 +9,7 @@ use super::freelist::FreeList;
 use super::page::{Page, PageError, PageType, PAGE_SIZE};
 use super::page_cache::PageCache;
 use super::pager_io::{self, FIRST_ALLOCATABLE_PAGE};
+use super::AtomicU64;
 use reddb_file::VfsFile;
 pub use reddb_file::{DatabaseHeader, PhysicalFileHeader};
 use std::path::{Path, PathBuf};
@@ -271,7 +272,7 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     deferred_reclamation: Mutex<DeferredPageReclamation>,
     /// Evicted dirty images that have reached the file. Equal to the cache's
     /// count of dirty evictions when none is between the cache and the file.
-    evictions_written: std::sync::atomic::AtomicU64,
+    evictions_written: AtomicU64,
     /// Excludes page ownership changes while a host publishes an epoch.
     /// Reentrant so the publishing thread can use ordinary pager methods.
     ownership_mutations: parking_lot::ReentrantMutex<()>,
@@ -288,7 +289,7 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     header: RwLock<DatabaseHeader>,
     /// Lock-free mirror of `header.required_capabilities` updated whenever the
     /// header is loaded or fenced, avoiding RwLock+clone on every write.
-    required_capabilities_cache: std::sync::atomic::AtomicU64,
+    required_capabilities_cache: AtomicU64,
     /// Serialize read-select-write sequences for the superblock pair.
     superblock_publication: Mutex<()>,
     /// Configuration
@@ -366,13 +367,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             read_only_recovery: RwLock::new(std::collections::HashMap::new()),
             freelist: RwLock::new(FreeList::new()),
             deferred_reclamation: Mutex::new(DeferredPageReclamation::default()),
-            evictions_written: std::sync::atomic::AtomicU64::new(0),
+            evictions_written: AtomicU64::new(0),
             ownership_mutations: parking_lot::ReentrantMutex::new(()),
             allocation_reused: std::sync::atomic::AtomicBool::new(false),
             allocation_fence_pending: std::sync::atomic::AtomicBool::new(false),
             evacuate_to_tail: std::sync::atomic::AtomicBool::new(false),
             header: RwLock::new(DatabaseHeader::default()),
-            required_capabilities_cache: std::sync::atomic::AtomicU64::new(0),
+            required_capabilities_cache: AtomicU64::new(0),
             superblock_publication: Mutex::new(()),
             config,
             header_dirty: Mutex::new(false),
