@@ -196,6 +196,22 @@ impl<'a> VaultImportReader<'a> {
             self.variable(64)?; // xmin
             self.variable(64)?; // xmax
         }
+        if format_version >= reddb_file::STORE_VERSION_V14 {
+            // Unlike WAL replay, an import must contain the entire declared format.
+            match self.byte()? {
+                0 => {}
+                1 => {
+                    self.variable(64)?; // branch origin
+                    let count = self.count_variable()?;
+                    self.charge_expansion(count.saturating_mul(std::mem::size_of::<(u64, u64)>()))?;
+                    for _ in 0..count {
+                        self.variable(64)?; // epoch
+                        self.variable(64)?; // deletion xid
+                    }
+                }
+                _ => return Err(vault_import_error("invalid branch provenance flag")),
+            }
+        }
         self.finish()
     }
 
@@ -408,7 +424,17 @@ mod tests {
                 MetadataValue::String("backup".into()),
             )]))]),
         )]));
-        for format_version in [STORE_VERSION_V8, STORE_VERSION_V9, STORE_VERSION_CURRENT] {
+        for (format_version, branched) in [
+            (STORE_VERSION_V8, false),
+            (STORE_VERSION_V9, false),
+            (STORE_VERSION_CURRENT, false),
+            (STORE_VERSION_CURRENT, true),
+        ] {
+            if branched {
+                entity.set_branch_origin(1);
+                entity.set_branch_xmax(7, 42);
+                entity.set_branch_xmax(9, 71);
+            }
             let bytes =
                 UnifiedStore::serialize_entity_record(&entity, Some(&metadata), format_version);
             let (decoded, metadata) =
