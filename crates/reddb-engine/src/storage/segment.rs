@@ -2265,6 +2265,7 @@ impl GrowingSegment {
 
         // A collection may receive a mixed-model batch. Index each item's actual
         // type while retaining batched lookup/reservation for homogeneous input.
+        let mut pending: Option<&[UnifiedEntity]> = None;
         for run in
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
         {
@@ -2283,6 +2284,13 @@ impl GrowingSegment {
                 }
             }
             self.record_kind_batch(kind, run);
+            if let Some(first) = pending.take() {
+                // Promotion indexed the resident rows. The first run of this
+                // batch is still outside the segment until the storage loop.
+                self.record_kind_batch(first[0].kind.storage_type(), first);
+            } else if matches!(self.kind_index, SegmentKindIndex::Homogeneous(_)) {
+                pending = Some(run);
+            }
         }
 
         let now = current_unix_secs();
