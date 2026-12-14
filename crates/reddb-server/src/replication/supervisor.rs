@@ -1760,6 +1760,7 @@ impl SupervisorNode {
             control_plane_commit_index: self.control_plane_commit_index(),
             peers_reachable,
             lease_valid,
+            ..Default::default()
         }
     }
 
@@ -2690,28 +2691,36 @@ impl SupervisorNode {
     /// Probe only preconfigured endpoints. A legacy peer (no inventory echo)
     /// or a different process behind a recycled DNS address cannot be admitted.
     pub(crate) async fn matches_inventory(&self, peer: &SupervisorPeer) -> bool {
-        let Some(expected) = self.inventory_id() else {
-            return false;
-        };
-        let timeout = Duration::from_millis(750);
-        let status = async {
-            let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
-            let mut client = RedDbSupervisorClient::new(channel);
-            let reply = client
-                .supervisor_status(self.decorate_outbound(Default::default()))
-                .await
-                .ok()?;
-            let digest = reply.metadata().get("x-reddb-inventory")?;
-            let status = reply.get_ref();
-            Some(digest.as_bytes() == expected.as_bytes()
-                && status.node_id == peer.id
-                && status.profile == "data")
-        };
-        let matched = matches!(tokio::time::timeout(timeout, status).await, Ok(Some(true)));
+        let matched = self.inventory_status(peer, false).await.is_some();
         if !matched {
             self.evict_peer_channel(&peer.addr);
         }
         matched
+    }
+
+    pub(crate) async fn inventory_status(
+        &self,
+        peer: &SupervisorPeer,
+        observe: bool,
+    ) -> Option<SupervisorStatusReply> {
+        let expected = self.inventory_id()?;
+        let timeout = Duration::from_millis(750);
+        let status = async {
+            let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
+            let mut client = RedDbSupervisorClient::new(channel);
+            let mut request = self.decorate_outbound(Default::default());
+            if observe {
+                request.metadata_mut().insert("x-reddb-observe", "1".parse().ok()?);
+            }
+            let reply = client.supervisor_status(request).await.ok()?;
+            let digest = reply.metadata().get("x-reddb-inventory")?;
+            let status = reply.get_ref();
+            (digest.as_bytes() == expected.as_bytes()
+                && status.node_id == peer.id
+                && status.profile == "data")
+                .then(|| reply.into_inner())
+        };
+        tokio::time::timeout(timeout, status).await.ok().flatten()
     }
 
     pub async fn send_get_cluster_topology_rpc(

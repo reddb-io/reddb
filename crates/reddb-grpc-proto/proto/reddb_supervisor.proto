@@ -206,6 +206,10 @@ message SupervisorStatusReply {
   uint64 control_plane_commit_index = 10;
   uint32 peers_reachable = 11;
   bool lease_valid = 12;
+  // Only for an authenticated operator observation, never a heartbeat.
+  optional bool ready_to_route = 13;
+  optional uint64 volume_total_bytes = 14;
+  optional uint64 volume_available_bytes = 15;
 }
 
 message ClusterPeerEndpoint {

@@ -5,6 +5,8 @@ use crate::replication::supervisor::SupervisorConfig;
 
 type Object = crate::json::Map<String, crate::json::Value>;
 
+mod observations;
+
 impl ClusterConfig {
     pub(crate) fn prepare_inventory(&self, sup: &mut SupervisorConfig) -> Result<String, String> {
         let voters = std::env::var("REDDB_CLUSTER_VOTERS").map_err(|e| e.to_string())?;
@@ -101,6 +103,7 @@ impl ClusterConfig {
 
 #[derive(Default)]
 pub(super) struct Reconciliation {
+    observations: Mutex<observations::Samples>,
     next_probe: AtomicU64,
     cursor: AtomicU64,
     stable_since: AtomicU64,

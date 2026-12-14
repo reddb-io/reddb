@@ -1269,8 +1269,8 @@ fn ops_topology_graph(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<H
     Some(server.handle_topology_graph())
 }
 
-fn ops_cluster_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_cluster_status())
+fn ops_cluster_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_cluster_status(req.query.get("members").is_some_and(|s| s == "1")))
 }
 
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

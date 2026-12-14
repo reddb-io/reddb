@@ -281,7 +281,7 @@ impl RedDBServer {
     /// today are returned as a structured
     /// `{ "available": false, "reason": "..." }` envelope rather than
     /// fabricated — see the #738 thread-discussion decision.
-    pub(crate) fn handle_cluster_status(&self) -> HttpResponse {
+    pub(crate) fn handle_cluster_status(&self, members: bool) -> HttpResponse {
         use crate::presentation::cluster_status_json::{
             cluster_status_json, ClusterStatusInputs, ConnectionSnapshot, DeploymentShapeView,
             LatencySample, OccupancyView, ProcessRoleView, ReplicaView, ReplicationSnapshot,
@@ -310,14 +310,7 @@ impl RedDBServer {
             .map(|m| m.len());
         // Probe on operator reads only. A local cache of a remote database
         // does not describe the capacity of its storage backend.
-        #[cfg(not(target_family = "wasm"))]
-        let volume_bytes = db
-            .path()
-            .filter(|_| db.options().remote_backend.is_none())
-            .and_then(|path| fs2::statvfs(path).ok())
-            .map(|stats| (stats.total_space(), stats.available_space()));
-        #[cfg(target_family = "wasm")]
-        let volume_bytes = None;
+        let volume_bytes = self.runtime.local_volume_bytes();
         let remote_backend = db
             .options()
             .remote_backend
@@ -483,6 +476,16 @@ impl RedDBServer {
             load,
         };
 
-        json_response(200, cluster_status_json(&inputs))
+        let mut status = cluster_status_json(&inputs);
+        if members {
+            if let crate::json::Value::Object(ref mut object) = status {
+                if let Some(coord) = self.runtime.cluster_coordinator() {
+                    coord.describe_members(object);
+                } else {
+                    object.insert("node_id".into(), crate::json::Value::String(self.runtime.node_id()));
+                }
+            }
+        }
+        json_response(200, status)
     }
 }

@@ -10,6 +10,19 @@
 use super::*;
 
 impl RedDBRuntime {
+    /// The filesystem holding a local database, excluding caches of remote backends.
+    pub(crate) fn local_volume_bytes(&self) -> Option<(u64, u64)> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let db = self.db();
+            let path = db.path().filter(|_| db.options().remote_backend.is_none())?;
+            let stats = fs2::statvfs(path).ok()?;
+            Some((stats.total_space(), stats.available_space()))
+        }
+        #[cfg(target_family = "wasm")]
+        None
+    }
+
     pub(crate) fn query_budget_scope(&self) -> crate::RedDBResult<super::query_budget::Scope<'_>> {
         super::query_budget::Scope::enter(self.resource_limits(), &self.inner.query_budget_slots)
     }
