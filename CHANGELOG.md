@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.60.1
+
+### Patch Changes
+
+- [#3388](https://github.com/reddb-io/reddb/pull/3388) [`f5cbbd7`](https://github.com/reddb-io/reddb/commit/f5cbbd76caafb6747b1f0a4f384d6b004a6e6d6b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL growth on the published file after checkpoint rotation and protect recovery against interrupted resets. Bound cluster snapshot requests by size, reject incomplete transfers and enforce the requested write quorum when mirrors are missing. Keep time-series fields intact when bootstrapping replicas of a new paged primary. Preserve replica errors and acknowledge only records that were applied. Retry distributed reads on conflicting range ownership and return a temporary error if the nodes cannot agree. Keep cluster heartbeats responsive during data publication.
+
 ## 1.60.0
 
 ### Minor Changes
