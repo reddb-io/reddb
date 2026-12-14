@@ -5,6 +5,7 @@
 //! the other's implementation details.
 
 pub(crate) mod execution_admission;
+pub(crate) mod ingress_connection;
 pub(crate) mod overload;
 
 /// Largest gRPC message accepted on the way in or produced on the way
