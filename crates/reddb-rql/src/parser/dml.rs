@@ -137,16 +137,25 @@ impl<'a> Parser<'a> {
             self.expect(Token::Values)?;
             None
         };
-        let mut all_values = Vec::new();
-        let mut all_value_exprs = Vec::new();
+        let super::InsertRowBuffers {
+            exprs: mut all_value_exprs,
+            values: mut all_values,
+        } = std::mem::take(&mut self.insert_rows);
+        let mut row = 0;
         while source.is_none() {
             self.expect(Token::LParen)?;
-            // Use the previous row as a hint only. Rows may have different widths.
-            let width = all_value_exprs.last().map_or(0, Vec::len);
-            let row_exprs = self.parse_dml_expr_list_with_capacity(width)?;
+            if row == all_value_exprs.len() {
+                let width = all_value_exprs.last().map_or(0, Vec::len);
+                all_value_exprs.push(Vec::with_capacity(width));
+            }
+            let row_exprs = &mut all_value_exprs[row];
+            self.parse_dml_expr_list_into(row_exprs)?;
             self.expect(Token::RParen)?;
-            let mut row_values = Vec::with_capacity(row_exprs.len());
-            for expr in &row_exprs {
+            if row == all_values.len() {
+                all_values.push(Vec::with_capacity(row_exprs.len()));
+            }
+            let row_values = &mut all_values[row];
+            for expr in row_exprs.iter() {
                 // Keep the expression for binding. A bare parameter needs no
                 // attempt to fold it (and no temporary error string). #355.
                 let value = match expr {
@@ -160,12 +169,13 @@ impl<'a> Parser<'a> {
                 };
                 row_values.push(value);
             }
-            all_value_exprs.push(row_exprs);
-            all_values.push(row_values);
+            row += 1;
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
+        all_value_exprs.truncate(row);
+        all_values.truncate(row);
 
         // ADR 0067 (#1709): a document body is an inline strict-JSON
         // literal. Reject the removed quoted-string coercion
@@ -1101,18 +1111,19 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
-        self.parse_dml_expr_list_with_capacity(0)
+        let mut values = Vec::new();
+        self.parse_dml_expr_list_into(&mut values)?;
+        Ok(values)
     }
 
-    fn parse_dml_expr_list_with_capacity(&mut self, width: usize) -> Result<Vec<Expr>, ParseError> {
-        let mut values = Vec::with_capacity(width);
+    fn parse_dml_expr_list_into(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
         loop {
             values.push(self.parse_expr()?);
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
-        Ok(values)
+        Ok(())
     }
 
     /// Parse a single literal value (string, number, true, false, null, array)
@@ -1513,6 +1524,64 @@ mod tests {
             panic!("expected ask query");
         };
         query
+    }
+
+    #[test]
+    fn recycled_rows_match_owned_inserts_across_batch_shapes_and_errors() {
+        let mut buffers = crate::InsertRowBuffers::default();
+        for sql in [
+            "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+            "INSERT INTO t VALUES ($1)",
+            "INSERT INTO t VALUES (1), (2, 3, 4, 5), (6, ''), (7, 'á')",
+            "INSERT INTO t VALUES (1, ?), (2, ?), (3, ?)",
+            "INSERT INTO t VALUES (1) ON CONFLICT (id) DO SELECT RETURNING id",
+            "INSERT INTO t VALUES (1), (2) ON CONFLICT (id) DO SELECT RETURNING id",
+            "INSERT INTO t VALUES (4), (5)",
+            "INSERT INTO t SELECT id FROM s",
+            "INSERT INTO t DOCUMENT VALUES ({\"id\":1})",
+            "INSERT INTO t DOCUMENT VALUES ('bad')",
+            "INSERT INTO t VALUES (4, CURRENT_TIMESTAMP)",
+            "INSERT INTO t VALUES (1), (2, )",
+            "INSERT INTO t VALUES (9, -1)",
+        ] {
+            let parsed = buffers.parse(sql);
+            assert_eq!(
+                format!("{parsed:?}"),
+                format!("{:?}", crate::parse(sql)),
+                "{sql}"
+            );
+            if let Ok(parsed) = parsed {
+                let QueryExpr::Insert(query) = parsed.query else {
+                    panic!("expected INSERT");
+                };
+                buffers.recycle(query);
+            }
+        }
+    }
+
+    #[test]
+    fn recycling_drops_payloads_and_limits_spare_capacity() {
+        use std::sync::Arc;
+
+        let mut buffers = crate::InsertRowBuffers::default();
+        let query = insert("INSERT INTO t VALUES ('a long value outside the short text cache')");
+        let Value::Text(text) = &query.values[0][0] else {
+            panic!("expected text");
+        };
+        let weak = Arc::downgrade(text);
+        buffers.recycle(query);
+        assert!(weak.upgrade().is_none());
+        buffers.parse_frontend("SELECT 1").unwrap();
+        assert_eq!(buffers.exprs.len(), 1);
+        assert!(buffers.exprs[0].is_empty() && buffers.values[0].is_empty());
+
+        let QueryExpr::Insert(mut query) = buffers.parse("INSERT INTO t VALUES (1)").unwrap().query
+        else {
+            panic!("expected INSERT");
+        };
+        query.value_exprs[0].reserve(128 * 1024 / size_of::<Expr>() + 1);
+        buffers.recycle(query);
+        assert!(buffers.exprs.is_empty() && buffers.values.is_empty());
     }
 
     #[test]

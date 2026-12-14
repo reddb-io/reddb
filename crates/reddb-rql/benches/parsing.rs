@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-fn batch(sql: &str, run: fn(&str), iterations: u32) -> Duration {
+fn batch(sql: &str, run: &mut dyn FnMut(&str), iterations: u32) -> Duration {
     let start = Instant::now();
     for _ in 0..iterations {
         run(black_box(sql));

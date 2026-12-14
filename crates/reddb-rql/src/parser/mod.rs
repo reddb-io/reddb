@@ -71,14 +71,61 @@ mod tests;
 pub use error::{ParseError, ParseErrorKind, SafeTokenDisplay};
 pub use limits::ParserLimits;
 
-use crate::ast::{QueryExpr, QueryWithCte, Span};
+use crate::ast::{Expr, InsertQuery, QueryExpr, QueryWithCte, Span};
 use crate::lexer::{Lexer, Position, Spanned, Token};
 use limits::DepthCounter;
 use reddb_types::types::Value;
 
+/// Optional storage for repeated INSERTs. Results still own their rows. Call
+/// `recycle` only after the caller has finished using an INSERT.
+#[derive(Default)]
+pub struct InsertRowBuffers {
+    exprs: Vec<Vec<Expr>>,
+    values: Vec<Vec<Value>>,
+}
+
+impl InsertRowBuffers {
+    fn parser<'a>(&mut self, input: &'a str) -> Result<Parser<'a>, ParseError> {
+        let mut parser = Parser::new(input)?;
+        if parser.check(&Token::Insert) {
+            parser.insert_rows = std::mem::take(self);
+        }
+        Ok(parser)
+    }
+
+    /// Equivalent to [`parse`] with optional row reuse.
+    pub fn parse(&mut self, input: &str) -> Result<QueryWithCte, ParseError> {
+        self.parser(input)?.parse_with_cte()
+    }
+
+    /// Equivalent to [`crate::parse_frontend`] with optional row reuse.
+    pub fn parse_frontend(&mut self, input: &str) -> Result<crate::FrontendStatement, ParseError> {
+        crate::sql::finish_frontend(self.parser(input)?)
+    }
+
+    /// Drop all row contents. Keep at most 128 KiB of vector storage per
+    /// instance, including unused capacity, even after an unusually wide batch.
+    pub fn recycle(&mut self, mut insert: InsertQuery) {
+        fn clear_rows<T>(rows: &mut Vec<Vec<T>>) -> usize {
+            let mut bytes = rows.capacity() * size_of::<Vec<T>>();
+            for row in rows {
+                row.clear();
+                bytes += row.capacity() * size_of::<T>();
+            }
+            bytes
+        }
+
+        if clear_rows(&mut insert.value_exprs) + clear_rows(&mut insert.values) <= 128 * 1024 {
+            self.exprs = insert.value_exprs;
+            self.values = insert.values;
+        }
+    }
+}
+
 /// RQL Parser
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
+    insert_rows: InsertRowBuffers,
     /// Current token
     pub(crate) current: Spanned,
     /// Recursion-depth tracker. Each enter/exit of a recursive
@@ -135,6 +182,7 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             lexer,
+            insert_rows: InsertRowBuffers::default(),
             current,
             depth: DepthCounter::new(limits.max_depth),
             placeholder_mode: PlaceholderMode::None,

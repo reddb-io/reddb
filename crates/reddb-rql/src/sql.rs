@@ -1738,7 +1738,10 @@ impl FrontendStatement {
 }
 
 pub fn parse_frontend(input: &str) -> Result<FrontendStatement, ParseError> {
-    let mut parser = Parser::new(input)?;
+    finish_frontend(Parser::new(input)?)
+}
+
+pub(crate) fn finish_frontend(mut parser: Parser<'_>) -> Result<FrontendStatement, ParseError> {
     let statement = parser.parse_frontend_statement()?;
     if !parser.check(&Token::Eof) {
         return Err(ParseError::new(

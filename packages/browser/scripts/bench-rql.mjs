@@ -50,7 +50,8 @@ async function compile(wasm) {
 
 function combine(timing, memory) {
   const pairs = new Set(timing.map(row => row.case + '/' + row.stage))
-  assert.equal(pairs.size, 49, 'Expected ten SQL inputs and five stages except CTE frontend')
+  assert.equal(pairs.size, 50, 'Expected the 49 SQL measurements plus INSERT row reuse')
+  assert(pairs.has('insert100/parse_reuse'))
   assert.equal(timing.length, pairs.size)
   assert.equal(memory.length, timing.length)
   return timing.map((row, i) => {
