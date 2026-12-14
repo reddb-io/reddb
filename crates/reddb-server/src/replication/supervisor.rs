@@ -1834,6 +1834,7 @@ impl SupervisorNode {
         let mut last_seen_applied_lsn = self.local_applied_lsn();
         let mut current_election_timeout = self.next_election_timeout();
         let mut retry_after = Instant::now();
+        let mut predecessor: Option<(String, Instant, Instant)> = None;
 
         while !self.shutdown.load(Ordering::Acquire) {
             let started = Instant::now();
@@ -1846,6 +1847,9 @@ impl SupervisorNode {
                     let needed = quorum_threshold(&self.voting_members());
                     let now = Instant::now();
                     if acks >= needed {
+                        if let Some((id, contact, first_poll)) = predecessor.take() {
+                            self.retain_leader_contact(&id, contact, first_poll);
+                        }
                         let deadline =
                             now + Duration::from_millis(self.config.lease_safety_margin_ms);
                         {
@@ -1887,8 +1891,13 @@ impl SupervisorNode {
                         }
                     }
                 } else {
-                    let elapsed = self.tracker.lock().last_leader_contact.elapsed();
-                    if elapsed >= current_election_timeout && started >= retry_after {
+                    let election = {
+                        let tracker = self.tracker.lock();
+                        let contact = tracker.last_leader_contact;
+                        (contact.elapsed() >= current_election_timeout && started >= retry_after)
+                            .then(|| (tracker.leader_id.clone(), contact))
+                    };
+                    if let Some((previous, contact)) = election {
                         let outcome = self.run_election_round().await;
                         match outcome {
                             ElectionOutcome::Elected { term, .. } => {
@@ -1898,6 +1907,9 @@ impl SupervisorNode {
                                     term,
                                     "cluster supervisor leader elected"
                                 );
+                                predecessor = previous
+                                    .filter(|_| self.inventory_id.is_some())
+                                    .map(|id| (id, contact, Instant::now()));
                                 let _ = self.broadcast_heartbeat_once().await;
                             }
                             _ => {
@@ -1999,6 +2011,27 @@ impl SupervisorNode {
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = self.wake.notified() => {}
+            }
+        }
+    }
+
+    // Only the previous leader was directly observable while following.
+    // Count its silence during the election only after every other member
+    // has reported fresh watermarks. Otherwise keep the full grace period.
+    fn retain_leader_contact(&self, previous: &str, contact: Instant, first_poll: Instant) {
+        let peers = self.remote_peers();
+        let mut tracker = self.tracker.lock();
+        if !tracker.is_control_leader
+            || peers.iter().any(|p| {
+                p.id != previous
+                    && tracker.peer_last_seen.get(&p.id).is_none_or(|t| *t < first_poll)
+            })
+        {
+            return;
+        }
+        if let Some(seen) = tracker.peer_last_seen.get_mut(previous) {
+            if *seen < first_poll {
+                *seen = contact;
             }
         }
     }
@@ -3110,6 +3143,41 @@ mod tests {
         assert!(!vote("c", 3, false).granted);
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(vote("c", 3, false).granted);
+    }
+
+    #[tokio::test]
+    async fn leader_failover_credits_only_observed_silence_after_fresh_peer_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("leader.rdb")))
+                .unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            ["a", "b", "c"]
+                .map(|id| SupervisorPeer::data(id, format!("http://{id}:5001")))
+                .into(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
+        let poll = Instant::now();
+        let grace = poll - Duration::from_millis(1);
+        let contact = poll - Duration::from_secs(2);
+        {
+            let mut tracker = node.tracker.lock();
+            tracker.is_control_leader = true;
+            tracker.peer_last_seen.insert("b".into(), grace);
+            tracker.peer_last_seen.insert("c".into(), grace);
+        }
+        node.retain_leader_contact("b", contact, poll);
+        assert_eq!(node.tracker.lock().peer_last_seen["b"], grace);
+        node.tracker.lock().peer_last_seen.insert("c".into(), poll);
+        node.retain_leader_contact("b", contact, poll);
+        assert_eq!(node.tracker.lock().peer_last_seen["b"], contact);
+        node.tracker.lock().peer_last_seen.insert("b".into(), poll);
+        node.retain_leader_contact("b", contact, poll);
+        assert_eq!(node.tracker.lock().peer_last_seen["b"], poll);
     }
 
     #[tokio::test]
