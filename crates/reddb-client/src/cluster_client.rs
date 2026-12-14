@@ -227,6 +227,7 @@ impl ClusterHttpClient {
             attempts += 1;
             match self.send_query_to(&target, sql, commit_policy) {
                 Ok(QueryAttempt::Ok(json)) => return Ok(json),
+                Ok(QueryAttempt::Uncertain(err)) => return Err(err),
                 Ok(QueryAttempt::Moved(moved)) => {
                     let retry_addr = {
                         let mut cache = self.cache.write().expect("routing cache lock");
@@ -282,27 +283,61 @@ impl ClusterHttpClient {
 
     /// Execute a DDL or scatter-gather query against any reachable seed node.
     pub fn query_any(&self, sql: &str, commit_policy: Option<&str>) -> Result<SerdeValue> {
+        self.query_seeds(sql, commit_policy, false)
+    }
+
+    /// Retry even after a lost response. Only use for operations whose repeated
+    /// execution is safe, such as an immutable, uniquely keyed INSERT with
+    /// ON CONFLICT DO NOTHING. A retry can return a different affected count.
+    pub fn query_any_idempotent(
+        &self,
+        sql: &str,
+        commit_policy: Option<&str>,
+    ) -> Result<SerdeValue> {
+        self.query_seeds(sql, commit_policy, true)
+    }
+
+    fn query_seeds(
+        &self,
+        sql: &str,
+        commit_policy: Option<&str>,
+        replay: bool,
+    ) -> Result<SerdeValue> {
         let seeds = self.seeds.read().expect("seeds lock").clone();
-        let mut last_err = None;
-        for seed in &seeds {
-            match self.send_query_to(seed, sql, commit_policy) {
-                Ok(QueryAttempt::Ok(json)) => return Ok(json),
+        let deadline = Instant::now() + self.failover_retry_budget;
+        for (i, seed) in seeds.iter().cycle().enumerate() {
+            let result = match self.send_query_to(seed, sql, commit_policy) {
                 Ok(QueryAttempt::Moved(moved)) => {
                     let retry_addr = {
                         let mut cache = self.cache.write().expect("routing cache lock");
                         normalize_http_base(cache.retry_owner_after_moved(&moved))
                     };
-                    if let Ok(QueryAttempt::Ok(json)) =
-                        self.send_query_to(&retry_addr, sql, commit_policy)
-                    {
-                        return Ok(json);
-                    }
+                    self.send_query_to(&retry_addr, sql, commit_policy)
                 }
-                Err(err) => last_err = Some(err),
+                other => other,
+            };
+            let err = match result {
+                Ok(QueryAttempt::Ok(json)) => return Ok(json),
+                Ok(QueryAttempt::Uncertain(err)) if !replay => return Err(err),
+                Ok(QueryAttempt::Uncertain(err)) => err,
+                Ok(QueryAttempt::Moved(_)) => ClientError::new(ErrorCode::Protocol, "MOVED twice"),
+                Err(err) if err.code == ErrorCode::Network => err,
+                Err(err) => return Err(err),
+            };
+            if !replay && i + 1 == seeds.len() {
+                return Err(err);
+            }
+            if replay {
+                if deadline.saturating_duration_since(Instant::now()) <= FAILOVER_RETRY_BACKOFF {
+                    return Err(err);
+                }
+                std::thread::sleep(FAILOVER_RETRY_BACKOFF);
             }
         }
-        Err(last_err
-            .unwrap_or_else(|| ClientError::new(ErrorCode::Network, "no cluster seeds reachable")))
+        Err(ClientError::new(
+            ErrorCode::Network,
+            "no cluster seeds reachable",
+        ))
     }
 
     fn send_query_to(
@@ -327,19 +362,38 @@ impl ClusterHttpClient {
         if let Some(token) = &self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {token}"));
         }
-        let mut resp = req
-            .send(body_str.as_bytes())
-            .map_err(|e| ClientError::new(ErrorCode::Network, format!("{url}: {e}")))?;
+        let mut resp = match req.send(body_str.as_bytes()) {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = ClientError::new(ErrorCode::Network, format!("{url}: {e}"));
+                // A reset or a timeout after dispatch does not prove rollback.
+                if matches!(
+                    e,
+                    ureq::Error::HostNotFound
+                        | ureq::Error::ConnectionFailed
+                        | ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve)
+                ) || matches!(&e, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused)
+                {
+                    return Err(err);
+                }
+                return Ok(QueryAttempt::Uncertain(err));
+            }
+        };
         let status = resp.status().as_u16();
         let moved_header = resp
             .headers()
             .get("x-reddb-moved")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| ClientError::new(ErrorCode::Network, format!("read reply: {e}")))?;
+        let text = match resp.body_mut().read_to_string() {
+            Ok(text) => text,
+            Err(e) => {
+                return Ok(QueryAttempt::Uncertain(ClientError::new(
+                    ErrorCode::Network,
+                    format!("read reply: {e}"),
+                )))
+            }
+        };
 
         if status == 421 {
             if let Some(hdr) = moved_header {
@@ -362,6 +416,13 @@ impl ClusterHttpClient {
             ));
         }
 
+        // A forwarded pre-execution admission refusal is wrapped as a query
+        // error by the owner. Do not classify arbitrary 400/403s as failover.
+        if status == 400 && serde_json::from_str::<SerdeValue>(&text).is_ok_and(|body| {
+            body["error"] == "query error: read-only violation: waiting for cluster admission and a valid lease"
+        }) {
+            return Err(ClientError::new(ErrorCode::Network, "cluster not admitted"));
+        }
         if status == 401 || status == 403 {
             return Err(ClientError::new(
                 ErrorCode::AuthRefused,
@@ -374,11 +435,26 @@ impl ClusterHttpClient {
                 format!("HTTP {status} from {url}: {text}"),
             ));
         }
-        if status == 502 || status == 503 || status == 504 {
+        // A no-op on conflict cannot prove that a previous local commit
+        // reached the requested replication quorum.
+        if status == 504 && text.contains("commit_uncertain") {
             return Err(ClientError::new(
-                ErrorCode::Network,
+                ErrorCode::QueryError,
                 format!("HTTP {status} from {url}: {text}"),
             ));
+        }
+        if matches!(status, 502..=504) {
+            let err = ClientError::new(
+                ErrorCode::Network,
+                format!("HTTP {status} from {url}: {text}"),
+            );
+            if status == 503
+                && serde_json::from_str::<SerdeValue>(&text)
+                    .is_ok_and(|body| body["code"] == "cluster_unavailable")
+            {
+                return Err(err);
+            }
+            return Ok(QueryAttempt::Uncertain(err));
         }
         if status != 200 {
             return Err(ClientError::new(
@@ -396,6 +472,7 @@ impl ClusterHttpClient {
 enum QueryAttempt {
     Ok(SerdeValue),
     Moved(MovedRedirect),
+    Uncertain(ClientError),
 }
 
 fn is_retryable_http_failover_error(err: &ClientError) -> bool {
@@ -410,7 +487,8 @@ fn is_retryable_http_failover_error(err: &ClientError) -> bool {
             let msg = err.message.to_ascii_lowercase();
             // Retry only transient cluster ownership/failover errors — NEVER
             // syntax errors, unique violations, or application-level rejections.
-            if msg.contains("unique")
+            if msg.contains("commit_uncertain")
+                || msg.contains("unique")
                 || msg.contains("primary key")
                 || msg.contains("syntax")
                 || msg.contains("constraint")
@@ -420,11 +498,8 @@ fn is_retryable_http_failover_error(err: &ClientError) -> bool {
             msg.contains("fenced")
                 || msg.contains("not owner")
                 || msg.contains("ownership epoch")
-                || msg.contains("quorum")
                 || msg.contains("moved")
                 || msg.contains("connection refused")
-                || msg.contains("connection reset")
-                || msg.contains("broken pipe")
         }
         _ => false,
     }
@@ -489,6 +564,8 @@ mod tests {
         let live_addr = format!("http://127.0.0.1:{live_port}");
         let topo_polls = Arc::new(AtomicUsize::new(0));
         let bad_queries = Arc::new(AtomicUsize::new(0));
+        let uncertain = Arc::new(AtomicUsize::new(0));
+        let uncertain_srv = Arc::clone(&uncertain);
         let topo_polls_srv = Arc::clone(&topo_polls);
         let bad_queries_srv = Arc::clone(&bad_queries);
         let live_addr_srv = live_addr.clone();
@@ -496,7 +573,7 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             live_listener.set_nonblocking(false).unwrap();
-            for _ in 0..8 {
+            for _ in 0..16 {
                 let Ok((mut stream, _)) = live_listener.accept() else {
                     break;
                 };
@@ -542,6 +619,23 @@ mod tests {
                         r#"{{"ranges":[{{"collection":"kv","range_id":0,"slot_start":0,"slot_end":16384,"owner_id":"n1","owner_http_addr":"{owner}","ownership_epoch":{epoch},"catalog_version":{epoch},"shard_column":"id"}}],"peers":[{{"http_addr":"{live_addr_srv}"}}]}}"#
                     );
                     ("200 OK", json)
+                } else if req.contains("LEASE_PENDING")
+                    && bad_queries_srv.fetch_add(1, Ordering::SeqCst) == 3
+                {
+                    ("400 Bad Request", r#"{"ok":false,"error":"query error: read-only violation: waiting for cluster admission and a valid lease"}"#.into())
+                } else if req.contains("QUORUM_UNKNOWN") {
+                    bad_queries_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "504 Gateway Timeout",
+                        r#"{"ok":false,"code":"commit_uncertain"}"#.into(),
+                    )
+                } else if req.contains("LOST_REPLY")
+                    && uncertain_srv.fetch_add(1, Ordering::SeqCst) < 3
+                {
+                    (
+                        "504 Gateway Timeout",
+                        r#"{"ok":false,"code":"forward_uncertain"}"#.into(),
+                    )
                 } else if req.contains("SYNTAX_BROKEN") {
                     bad_queries_srv.fetch_add(1, Ordering::SeqCst);
                     ("400 Bad Request", r#"{"ok":false,"error":"syntax error"}"#.into())
@@ -576,6 +670,28 @@ mod tests {
             .expect_err("syntax error must fail immediately");
         assert_eq!(err.code, ErrorCode::QueryError);
         assert_eq!(bad_queries.load(Ordering::SeqCst), 1);
+
+        // A cached owner and a seed can both lose the acknowledgement.
+        // Neither API may replay implicitly, even with another seed available.
+        client
+            .query_for_key("kv", b"k1", "LOST_REPLY", None)
+            .unwrap_err();
+        assert_eq!(uncertain.load(Ordering::SeqCst), 1);
+        let seeds = ClusterHttpClient::new([&live_addr, &live_addr]);
+        seeds.query_any("LOST_REPLY", None).unwrap_err();
+        assert_eq!(uncertain.load(Ordering::SeqCst), 2);
+        seeds.query_any_idempotent("LOST_REPLY", None).unwrap();
+        assert_eq!(uncertain.load(Ordering::SeqCst), 4);
+        seeds
+            .query_any_idempotent("SYNTAX_BROKEN", None)
+            .unwrap_err();
+        assert_eq!(bad_queries.load(Ordering::SeqCst), 2);
+        seeds
+            .query_any_idempotent("QUORUM_UNKNOWN", None)
+            .unwrap_err();
+        assert_eq!(bad_queries.load(Ordering::SeqCst), 3);
+        seeds.query_any_idempotent("LEASE_PENDING", None).unwrap();
+        assert_eq!(bad_queries.load(Ordering::SeqCst), 5);
 
         drop(server);
     }
