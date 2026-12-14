@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+# Check the catalog before the unrelated metrics filter can exit.
+if ! git diff --cached --quiet -- crates/reddb-types/src/function_catalog.rs crates/reddb-types/src/coercion_spine.rs
+then
+    cargo test --locked -p reddb-io-types --lib -- function_catalog:: coercion_spine::
+fi
+
 # Keep unrelated commits independent of the Rust build.
 if git diff --cached --quiet -- \
     .githooks/pre-commit \
