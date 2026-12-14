@@ -553,6 +553,7 @@ function restoreEnv(previousEnv) {
 }
 
 function startAskProvider() {
+  let planned = false
   const server = createServer(async (req, res) => {
     await drain(req)
     res.setHeader('content-type', 'application/json')
@@ -567,6 +568,16 @@ function startAskProvider() {
       return
     }
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      // The planner asks for a read-only query before synthesis requests the cited answer.
+      if (!planned) {
+        planned = true
+        const content = JSON.stringify({ intent: 'factual', query: 'SELECT notes FROM travel WHERE id = 1' })
+        res.end(JSON.stringify({
+          model: 'mock-ask',
+          choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+        }))
+        return
+      }
       res.end(
         JSON.stringify({
           model: 'mock-ask',
