@@ -5,6 +5,7 @@
 //! the other's implementation details.
 
 pub(crate) mod execution_admission;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod ingress_connection;
 pub(crate) mod overload;
 
