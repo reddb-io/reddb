@@ -32,6 +32,11 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if query.temporary {
+            return Err(RedDBError::Query(
+                "temporary tables require a PostgreSQL session".to_string(),
+            ));
+        }
         if query.collection_model != CollectionModel::Table {
             if query.columns.iter().any(|column| {
                 column.generated.is_some() || column.check.is_some() || column.identity.is_some()
@@ -500,6 +505,7 @@ impl RedDBRuntime {
             }
         };
         let create = CreateTableQuery {
+            temporary: false,
             collection_model: model,
             name: query.name.clone(),
             description: query.description.clone(),

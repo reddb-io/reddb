@@ -694,9 +694,14 @@ pub struct Lexer<'a> {
     putback: Option<(char, Position)>,
     /// Maximum identifier characters (DoS limit, issue #87).
     max_identifier_chars: usize,
+    fold_identifiers: bool,
 }
 
 impl<'a> Lexer<'a> {
+    pub(crate) fn fold_unquoted_identifiers(&mut self) {
+        self.fold_identifiers = true;
+    }
+
     /// Raw source text. Lets parsers recover a keyword-colliding
     /// identifier's typed spelling from its token span (keywords are
     /// matched case-insensitively, so the token alone has lost it).
@@ -720,6 +725,7 @@ impl<'a> Lexer<'a> {
             peeked: None,
             putback: None,
             max_identifier_chars: limits.max_identifier_chars,
+            fold_identifiers: false,
         }
     }
 
@@ -1377,6 +1383,9 @@ impl<'a> Lexer<'a> {
             "FOLLOWING" => Token::Following,
             "UNBOUNDED" => Token::Unbounded,
             "CURRENT" => Token::Current,
+            _ if self.fold_identifiers && word.bytes().any(|c| c.is_ascii_uppercase()) => {
+                Token::Ident(word.to_ascii_lowercase())
+            }
             _ => return Ok(TokenRef::Ident(word)),
         };
 

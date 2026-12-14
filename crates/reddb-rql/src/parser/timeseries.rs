@@ -138,6 +138,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
+            temporary: false,
             collection_model: CollectionModel::Metrics,
             name,
             description: None,

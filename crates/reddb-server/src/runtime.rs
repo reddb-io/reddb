@@ -1963,6 +1963,7 @@ mod impl_sql_joined_dml;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 mod store_forks;
+pub(crate) mod temporary_tables;
 mod transactional_replication;
 pub(crate) use impl_queue::RedwireWaitOutcome;
 pub(crate) mod claim_telemetry;
