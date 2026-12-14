@@ -55,6 +55,14 @@ jobs:
           set -euo pipefail
           base="$PWD/target/perf-base"
           echo "Base $(git -C "$base" rev-parse HEAD) · Candidate $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          # Record the resources behind the absolute EntityCache scaling check.
+          {
+            echo "Available logical CPUs $(nproc)"
+            LC_ALL=C lscpu | sed -n -E '/Model name|per core|per socket/p'
+            if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+              echo "CPU quota and period $(cat /sys/fs/cgroup/cpu.max)"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           # Only replace the benchmark in the ephemeral base checkout.
           bench=crates/reddb-server/benches/audit_hotpaths_bench.rs
           cp "$bench" "$base/$bench"
@@ -86,3 +94,9 @@ jobs:
             args+=(--strict-timing)
           fi
           python3 scripts/perf_gate.py "${args[@]}"
+      - name: Run the base truth gate on the same runner
+        if: "!cancelled() && inputs.compare_base != '' && hashFiles('target/pairs.json') != ''"
+        working-directory: target/perf-base
+        run: |
+          echo "## Base truth gate" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/perf_gate.py ${{ inputs.strict_timing && '--strict-timing' || '' }}

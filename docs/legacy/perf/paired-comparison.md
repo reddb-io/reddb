@@ -36,6 +36,8 @@ gh workflow run perf-gate.yml --ref "$(git branch --show-current)" \
   -f compare_base="$(git merge-base origin/main HEAD)"
 ```
 
+The workflow records the runner's visible CPU resources. In comparison mode it also runs the base revision's performance and space gate on the same runner, even if the candidate gate fails after sampling. A failure on either side keeps the job red. Check the absolute EntityCache scaling result against both revisions before drawing conclusions about a change.
+
 The paired run builds the same hot-path benchmark source against each tree on one Ubuntu runner. The temporary base checkout receives only the benchmark file from the candidate. Review that file when it changes. The script discards one warm-up per binary, then alternates order for six pairs. Each run starts a new process. The `paired-hotpaths` artifact stores pairs in base, candidate order. Save it with the job summary, which identifies the revisions.
 
 The same artifact includes `writes.json` for the isolated ON CONFLICT and graph insert probes. Each has 24 same-binary pairs (AA) interleaved with 24 base/candidate pairs (AB). Compare the median of within-pair percentage changes and the number of slower samples. These diagnostics help interpret variance. They do not override the full-suite checks.
