@@ -1201,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_data_is_used_when_wal_size_is_unchanged() {
+    fn sync_skips_the_barrier_when_the_wal_is_already_durable() {
         let (_guard, path) = temp_wal("sync_data_unchanged");
         let mut writer = WalWriter::open(&path).expect("open() should succeed");
 
@@ -1210,9 +1210,15 @@ mod tests {
             .expect("append() should succeed");
         writer.sync().expect("sync() should succeed");
         let synced_size = writer.last_synced_size;
+        assert!(writer.last_sync_method.take().is_some());
+        assert_eq!(writer.durable_lsn(), writer.current_lsn());
+        if !writer.fs_profile.is_volatile {
+            assert_eq!(writer.next_sync_method(), WalSyncMethod::Data);
+        }
         writer.sync().expect("sync() should succeed");
 
-        assert_eq!(writer.last_sync_method, Some(WalSyncMethod::Data));
+        // No new bytes. A redundant sync must not issue another barrier.
+        assert_eq!(writer.last_sync_method, None);
         assert_eq!(writer.last_synced_size, synced_size);
         assert_eq!(writer.durable_lsn(), writer.current_lsn());
     }
