@@ -7758,7 +7758,40 @@ impl LiveClusterCoordinator {
 
         let mirror = self.range_mirror_state(&req.collection, req.range_id);
         let mut state = mirror.state.lock();
-        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        // A returning mirror may still need a full base across several ranges.
+        // Use the writer's existing budget only for recovery, keeping the short
+        // reorder window for live mirrors and a single deadline for both waits.
+        let wait_ms = if state.applier.last_applied_lsn() == 0
+            || matches!(state.snapshot, SnapshotInstall::Receiving { .. })
+        {
+            CLUSTER_RPC_TIMEOUT_MS
+        } else {
+            500
+        };
+        let wait_deadline = Instant::now() + Duration::from_millis(wait_ms);
+        // Waiting drops the mirror lock. An LSN from another owner, term or
+        // mirror installation cannot stand in for the batch we received.
+        let still_current = |state: &RangeMirrorState| {
+            let Ok(id) = CollectionId::new(&req.collection) else {
+                return false;
+            };
+            let catalog = self.catalog.read();
+            let Some(range) = catalog.range(&id, RangeId::new(req.range_id)) else {
+                return false;
+            };
+            let wire = WireRangeOwnership::from_range(range);
+            req.ownership_epoch == state.last_epoch
+                && req.term == state.last_term
+                && wire.ownership_epoch == req.ownership_epoch
+                && wire.owner_id == req.owner_id
+                && Some((wire.slot_start, wire.slot_end)) == range_slots
+                && range.hot_mirror_replicas().contains(&self.local_identity)
+                && self
+                    .range_mirrors
+                    .lock()
+                    .get(&(req.collection.clone(), req.range_id))
+                    .is_some_and(|current| Arc::ptr_eq(current, &mirror))
+        };
         // An interrupted reset has no complete base for live WAL. Bound the wait
         // without growing the reorder buffer while a replacement is offline.
         while !req.is_range_snapshot && !matches!(state.snapshot, SnapshotInstall::Idle) {
@@ -7766,6 +7799,7 @@ impl LiveClusterCoordinator {
                 .applied_cv
                 .wait_until(&mut state, wait_deadline)
                 .timed_out()
+                || !still_current(&state)
             {
                 return ClusterRangeBatchReply {
                     error: "waiting for range snapshot to finish".into(),
@@ -7920,7 +7954,7 @@ impl LiveClusterCoordinator {
                 state.snapshot = SnapshotInstall::Receiving {
                     watermark,
                     rows: offset + decoded.len() as u64,
-                    owner: req.owner_id,
+                    owner: req.owner_id.clone(),
                 };
                 return ClusterRangeBatchReply {
                     accepted: true,
@@ -8019,8 +8053,11 @@ impl LiveClusterCoordinator {
             if target_lsn == 0 || state.applier.last_applied_lsn() >= target_lsn {
                 break;
             }
-            let now = Instant::now();
-            if now >= wait_deadline {
+            if mirror
+                .applied_cv
+                .wait_until(&mut state, wait_deadline)
+                .timed_out()
+            {
                 return ClusterRangeBatchReply {
                     accepted: false,
                     range_applied_lsn: state.applier.last_applied_lsn(),
@@ -8031,7 +8068,13 @@ impl LiveClusterCoordinator {
                     ),
                 };
             }
-            mirror.applied_cv.wait_until(&mut state, wait_deadline);
+            // Report uncertainty, never a definitive fence that could trigger rollback.
+            if !still_current(&state) || !matches!(state.snapshot, SnapshotInstall::Idle) {
+                return ClusterRangeBatchReply {
+                    error: "range changed while waiting for preceding LSN".into(),
+                    ..Default::default()
+                };
+            }
         }
 
         let applied = state.applier.last_applied_lsn();
@@ -11229,6 +11272,92 @@ mod tests {
             change_records_binary: encode_change_batch_binary(records),
             ..Default::default()
         }
+    }
+
+    fn wait_for_missing_predecessor(
+        peer: &Arc<LiveClusterCoordinator>,
+    ) -> std::thread::JoinHandle<ClusterRangeBatchReply> {
+        let waiter = Arc::clone(peer);
+        let ack = std::thread::spawn(move || {
+            waiter.handle_replicate_range_batch(mirror_batch(&[mirror_row(2, 1)], 1))
+        });
+        let mirror = peer.range_mirror_state("kv", 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mirror.state.lock().pending.contains_key(&2) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ack
+    }
+
+    #[test]
+    fn restarting_mirror_waits_for_its_snapshot_before_acknowledging_live_wal() {
+        let peer = mirror_replica();
+        let ack = wait_for_missing_predecessor(&peer);
+        std::thread::sleep(Duration::from_millis(650));
+        let snapshot = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 1,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        });
+        assert!(snapshot.accepted, "{}", snapshot.error);
+        let ack = ack.join().unwrap();
+        assert!(ack.accepted, "{}", ack.error);
+        assert_eq!(ack.range_applied_lsn, 2);
+        assert_eq!(
+            peer.runtime_ref()
+                .unwrap()
+                .db()
+                .store()
+                .get_collection("kv")
+                .unwrap()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn newer_snapshot_cannot_acknowledge_a_waiting_write_from_an_old_epoch() {
+        let peer = mirror_replica();
+        let ack = wait_for_missing_predecessor(&peer);
+        let snapshot = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 2)], 2)
+        });
+        assert!(snapshot.accepted, "{}", snapshot.error);
+        let ack = ack.join().unwrap();
+        assert!(
+            !ack.accepted && !ack.fenced,
+            "expected uncertain outcome, got {ack:?}"
+        );
+    }
+
+    #[test]
+    fn removed_mirror_cannot_publish_progress_after_waking_up() {
+        let peer = mirror_replica();
+        let ack = wait_for_missing_predecessor(&peer);
+        let mirror = peer.range_mirror_state("kv", 0);
+        let mut state = mirror.state.lock();
+        let catalog = peer.catalog_snapshot();
+        let range = catalog
+            .range(&CollectionId::new("kv").unwrap(), RangeId::new(0))
+            .unwrap()
+            .update_replicas(vec![node_identity_for_id("node-3")]);
+        peer.apply_range_updates_batch(vec![WireRangeOwnership::from_range(&range)]);
+        state.last_epoch = 1;
+        state.last_term = 1;
+        state.applier.set_snapshot_watermark(1, 2);
+        state.pending.clear();
+        mirror.applied_cv.notify_all();
+        drop(state);
+        let ack = ack.join().unwrap();
+        assert!(!ack.accepted && !ack.fenced);
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
     }
 
     #[test]
