@@ -11,6 +11,7 @@
 
 pub(super) use super::arrays::pg_array_oid;
 use crate::runtime::query_request::ParamValue;
+use reddb_types::coerce::trim_integer_whitespace;
 use reddb_types::Value;
 
 /// A subset of PG type OIDs that cover every case we need to encode.
@@ -139,6 +140,7 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
             _ => Err(format!("invalid bool parameter {text:?}")),
         },
         PgOid::Int2 | PgOid::Int4 | PgOid::Int8 => {
+            let text = trim_integer_whitespace(text);
             let value = match oid {
                 PgOid::Int2 => text.parse::<i16>().map(i64::from),
                 PgOid::Int4 => text.parse::<i32>().map(i64::from),
@@ -456,10 +458,13 @@ mod tests {
             pg_param_to_param_value(PgOid::Bool.as_u32(), 0, Some(b"t")).unwrap(),
             ParamValue::Bool(true)
         );
-        assert_eq!(
-            pg_param_to_param_value(PgOid::Int4.as_u32(), 0, Some(b"42")).unwrap(),
-            ParamValue::Int64(42)
-        );
+        for oid in [PgOid::Int2, PgOid::Int4, PgOid::Int8] {
+            assert_eq!(
+                pg_param_to_param_value(oid.as_u32(), 0, Some(b"\x0b -42 \r")).unwrap(),
+                ParamValue::Int64(-42)
+            );
+            assert!(pg_param_to_param_value(oid.as_u32(), 0, Some(b"4 2")).is_err());
+        }
         assert_eq!(
             pg_param_to_param_value(PgOid::Float8.as_u32(), 0, Some(b"1.5")).unwrap(),
             ParamValue::Float64(1.5)
