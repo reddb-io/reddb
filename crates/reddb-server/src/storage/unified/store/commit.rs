@@ -1507,7 +1507,15 @@ impl StoreCommitCoordinator {
             self.runtime_wal_state
                 .store(if has_runtime { 2 } else { 1 }, Ordering::Release);
         } else {
-            wal.truncate()?;
+            if let Err(err) = wal.truncate() {
+                // Async writers acknowledge at enqueue. Fence them before
+                // releasing the epoch if the WAL can no longer be appended.
+                drop(wal);
+                let (state_lock, cond) = &*self.state;
+                state_lock.lock().last_error = Some(format!("WAL failed; reopen required: {err}"));
+                cond.notify_all();
+                return Err(err);
+            }
             self.runtime_wal_state.store(1, Ordering::Release);
             let new_gen = self.wal_generation.load(Ordering::Acquire);
             *self.ownership_validated.lock() = Some((new_gen, wal.current_lsn(), 0));
@@ -1642,7 +1650,7 @@ impl StoreCommitCoordinator {
             if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(211);
             }
-            std::fs::rename(&temporary, &self.wal_path)?;
+            retained.rename_to(&self.wal_path)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(212);
@@ -3454,6 +3462,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
+        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let path = directory.path().join("data.wal");
+        // The legacy header rewrite lets us inject a failure inside truncate
+        // itself, after the coordinator's pre-checkpoint sync succeeded.
+        std::fs::write(&path, reddb_file::encode_wal_file_header()).expect("legacy WAL");
+        let coordinator = StoreCommitCoordinator::open(
+            &path,
+            DurabilityMode::Async,
+            GroupCommitOptions::default(),
+        )
+        .expect("async coordinator");
+        coordinator.wal.lock().test_fail_flush_after(1);
+        assert_eq!(
+            coordinator.truncate().expect_err("torn header").kind(),
+            io::ErrorKind::StorageFull
+        );
+        let error = coordinator
+            .append_single_record(WalRecord::Commit { tx_id: 1 })
+            .expect_err("a failed WAL cannot accept another async commit");
+        assert!(error.to_string().contains("reopen required"));
+        assert!(!coordinator.queue.has_pending());
+    }
+
+    #[test]
     fn runtime_wal_retention_serializes_concurrent_appends() {
         let directory = tempfile::tempdir().expect("temporary WAL directory");
         let path = directory.path().join("data.wal");
@@ -3714,6 +3747,44 @@ mod tests {
                 reddb_file::encode_wal_file_header()
             );
         }
+    }
+
+    #[test]
+    fn runtime_wal_rewrite_preserves_large_acknowledged_appends() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.wal");
+        let coordinator = StoreCommitCoordinator::open(
+            &path,
+            DurabilityMode::Strict,
+            GroupCommitOptions::default(),
+        )
+        .unwrap();
+        let delta = |size| WalRecord::ProbabilisticDelta {
+            kind: 1,
+            operation: 1,
+            name: "visitors".into(),
+            operands: vec![vec![42; size]],
+        };
+        let first = delta(16);
+        coordinator.append_single_record(first.clone()).unwrap();
+        coordinator.truncate().expect("publish retained WAL");
+
+        // Crossing the V4 reserve reopens a buffered handle on write-through
+        // filesystems. A subsequent small frame uses the original handle.
+        let large = delta(300 * 1024);
+        let last = delta(32);
+        coordinator.append_single_record(large.clone()).unwrap();
+        coordinator.append_single_record(last.clone()).unwrap();
+        drop(coordinator);
+        let records = WalReader::open(&path)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.map(|(_, record)| record))
+            .collect::<io::Result<Vec<_>>>()
+            .expect("no holes between acknowledged frames after a WAL rewrite");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records, vec![first, large, last]);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

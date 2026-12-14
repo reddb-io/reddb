@@ -1250,8 +1250,14 @@ fn aggregate_rows(
             sensitivity_source: sensitive_query.then_some(&sensitivity_source),
         },
     );
-    if sensitive_query {
+    // Until the first flush the input map already owns every complete group.
+    if spill_agg.in_memory_groups() == 0 && spill_agg.spilled_batch_count() == 0 {
         results.extend(groups.values().map(AggregateGroup::as_ref))?;
+    } else if sensitive_query {
+        // A schemaless row can reveal a secret after earlier groups were flushed.
+        return Err(RedDBError::Query(
+            "secret aggregation exceeded its in-memory group limit".into(),
+        ));
     } else {
         for (key, state) in groups {
             spill_agg

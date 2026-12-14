@@ -1606,11 +1606,19 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             by_id.result.records[0].get("payload"),
             Some(&Value::text("committed"))
         );
-        let by_org = runtime
-            .execute_query(
-                "SELECT id FROM checkpoint_full_rows WHERE org_id >= 'org-a' AND org_id < 'org-d'",
-            )
-            .expect("BTREE read");
+        let by_org = runtime.execute_query(
+            "SELECT id FROM checkpoint_full_rows WHERE org_id >= 'org-a' AND org_id < 'org-d'",
+        );
+        if std::env::var(CHILD_TARGET).as_deref() == Ok("seal") {
+            // A failed generation proof fences this tree, including reads, until reopen.
+            let error = by_org.expect_err("must not read through a failed proof seal");
+            assert!(
+                error.to_string().contains("proof mutation failed"),
+                "{error}"
+            );
+            return;
+        }
+        let by_org = by_org.expect("BTREE read");
         assert_eq!(by_org.result.records.len(), 3);
         let rejected = runtime
             .execute_query("SELECT id FROM checkpoint_full_rows WHERE id = 4")
@@ -1636,7 +1644,22 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         match std::env::var(CHILD_TARGET).expect("target").as_str() {
             // The catalog is published to a newly allocated root on each generation.
             "catalog" => std::env::set_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX", &prefix),
-            "page" => crate::storage::engine::pager::test_fail_next_pager_write(
+            "page" => {
+                // This single-leaf table is rewritten in place. Earlier I/O can belong
+                // to the proof seal, which has a different read fence.
+                let leaf = runtime
+                    .db()
+                    .store()
+                    .get_collection("checkpoint_full_rows")
+                    .expect("collection")
+                    .backing_root_page()
+                    .expect("leaf");
+                crate::storage::engine::pager::test_fail_next_pager_write(
+                    Some(u64::from(leaf) * crate::storage::engine::PAGE_SIZE as u64),
+                    prefix.parse().expect("prefix bytes"),
+                );
+            }
+            "seal" => crate::storage::engine::pager::test_fail_next_pager_write(
                 None,
                 prefix.parse().expect("prefix bytes"),
             ),
@@ -1665,7 +1688,7 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         std::process::exit(198);
     }
 
-    for target in ["page", "catalog"] {
+    for target in ["page", "catalog", "seal"] {
         for prefix_bytes in [0, 17] {
             let directory = tempfile::tempdir().expect("checkpoint full fixture");
             let path = directory.path().join("checkpoint-full.rdb");

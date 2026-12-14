@@ -332,6 +332,7 @@ fn parse_env_u64(name: &str) -> Result<Option<u64>, String> {
 enum SupervisorProfileInner {
     Data {
         runtime: RedDBRuntime,
+        standalone_heartbeat_lsn: Option<u64>,
         voter: Voter<FileLastVoteStore>,
         last_vote_store: FileLastVoteStore,
         watermark_store: FileWatermarkStore,
@@ -441,6 +442,11 @@ impl SupervisorNode {
             }
         }
         let persisted_wm = watermark_store.load_file().unwrap_or(0);
+        // Standalone has no replica loop advancing the global cursor. Preserve
+        // any inherited value once; sharded writes advance per-range watermarks.
+        let standalone_heartbeat_lsn = (config.mode == SupervisorMode::ShardedCluster
+            && matches!(runtime.replication_role(), ReplicationRole::Standalone))
+        .then(|| runtime.current_durable_logical_lsn());
         let initial_cp_commit_index = control_log
             .load_state()
             .map(|s| s.commit_index)
@@ -507,6 +513,7 @@ impl SupervisorNode {
             managed_ballot: Mutex::new(None),
             profile: SupervisorProfileInner::Data {
                 runtime,
+                standalone_heartbeat_lsn,
                 voter,
                 last_vote_store,
                 watermark_store,
@@ -1275,7 +1282,7 @@ impl SupervisorNode {
     /// Handle inbound `RedDbSupervisor::Heartbeat` from a leader.
     pub fn handle_heartbeat(&self, req: SupervisorHeartbeatRequest) -> SupervisorHeartbeatReply {
         let local_term = self.current_term();
-        let local_applied = self.local_applied_lsn();
+        let local_applied = self.heartbeat_applied_lsn();
 
         if req.term < local_term || !self.is_voter(&req.leader_id) {
             let (known_leader_id, known_leader_addr) = {
@@ -1289,7 +1296,7 @@ impl SupervisorNode {
                 accepted: false,
                 peer_term: local_term,
                 peer_applied_lsn: local_applied,
-                peer_watermark: self.current_watermark(),
+                peer_watermark: self.heartbeat_watermark(),
                 peer_control_plane_last_index: self
                     .control_log()
                     .load_state()
@@ -1400,7 +1407,7 @@ impl SupervisorNode {
         SupervisorHeartbeatReply {
             accepted: true,
             peer_term: self.current_term(),
-            peer_applied_lsn: self.local_applied_lsn(),
+            peer_applied_lsn: self.heartbeat_applied_lsn(),
             peer_watermark: new_watermark,
             peer_control_plane_last_index: cp_last_index,
             peer_id: self.config.node_id.clone(),
@@ -1771,6 +1778,32 @@ impl SupervisorNode {
         }
     }
 
+    // Reading replication.last_applied_lsn takes the data publication lock.
+    // Keep that read off sharded heartbeats, including the commit watermark
+    // that falls back to the same cursor. Votes and status still read live state.
+    fn standalone_heartbeat_lsn(&self) -> Option<u64> {
+        match &self.profile {
+            SupervisorProfileInner::Data {
+                runtime,
+                standalone_heartbeat_lsn: Some(lsn),
+                ..
+            } if matches!(runtime.replication_role(), ReplicationRole::Standalone) => Some(*lsn),
+            _ => None,
+        }
+    }
+
+    fn heartbeat_applied_lsn(&self) -> u64 {
+        self.standalone_heartbeat_lsn()
+            .unwrap_or_else(|| self.local_applied_lsn())
+    }
+
+    fn heartbeat_watermark(&self) -> u64 {
+        match self.standalone_heartbeat_lsn() {
+            Some(lsn) => self.tracker.lock().commit_watermark_cache.max(lsn),
+            None => self.current_watermark(),
+        }
+    }
+
     fn voting_members(&self) -> Vec<Member> {
         if self.inventory_id.is_some() {
             return self.config.peers.iter().map(SupervisorPeer::to_member).collect();
@@ -1841,7 +1874,7 @@ impl SupervisorNode {
 
     async fn run_supervisor_loop(self: Arc<Self>) {
         let interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(10));
-        let mut last_seen_applied_lsn = self.local_applied_lsn();
+        let mut last_seen_applied_lsn = self.heartbeat_applied_lsn();
         let mut current_election_timeout = self.next_election_timeout();
         let mut retry_after = Instant::now();
         let mut predecessor: Option<(String, Instant, Instant)> = None;
@@ -2106,8 +2139,8 @@ impl SupervisorNode {
     /// total acknowledgments including self (`1 + accepted_peers`).
     pub async fn broadcast_heartbeat_once(self: &Arc<Self>) -> usize {
         let term = self.current_term();
-        let watermark = self.advance_watermark(self.current_watermark());
-        let head_lsn = self.local_applied_lsn();
+        let watermark = self.advance_watermark(self.heartbeat_watermark());
+        let head_lsn = self.heartbeat_applied_lsn();
         let cp_state = self.control_log().load_state().unwrap_or_default();
         let cp_entries: Vec<SupervisorControlPlaneEntry> = cp_state
             .entries
@@ -3138,6 +3171,55 @@ mod tests {
             peers[3],
             SupervisorPeer::witness("w2", "http://127.0.0.1:5004")
         );
+    }
+
+    #[tokio::test]
+    async fn sharded_heartbeats_do_not_wait_on_standalone_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("node.rdb")))
+                .unwrap();
+        let store = runtime.db().store();
+        // A former replica can retain its last global cursor after redeployment.
+        store
+            .try_set_config_tree("replication", &crate::json!({"last_applied_lsn": 7}))
+            .unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            vec![],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(runtime, cfg);
+        assert_eq!(node.advance_watermark(42), 42);
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let publication = store.vault_publication_lock.lock();
+        let worker = std::thread::spawn(move || {
+            let heartbeat = |term| SupervisorHeartbeatRequest {
+                leader_id: "b".into(),
+                term,
+                commit_watermark: 20,
+                ..Default::default()
+            };
+            let term = node.current_term();
+            let accepted = node.handle_heartbeat(heartbeat(term));
+            let stale = node.handle_heartbeat(heartbeat(term - 1));
+            let acks = handle.block_on(node.broadcast_heartbeat_once());
+            tx.send((accepted, stale, acks)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(publication);
+        worker.join().unwrap();
+        let (accepted, stale, acks) = result.expect("heartbeat blocked by data publication");
+        assert!(accepted.accepted);
+        assert!(!stale.accepted);
+        for reply in [accepted, stale] {
+            assert_eq!(reply.peer_applied_lsn, 7);
+            assert_eq!(reply.peer_watermark, 42);
+        }
+        assert_eq!(acks, 1);
     }
 
     #[tokio::test]

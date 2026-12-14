@@ -107,6 +107,12 @@ impl ResidentStore {
                 Ok(())
             }
 
+            fn verified_uuid_table(&mut self, name: &str, signature: [u8; 32]) {
+                if let Some(manager) = self.store.get_collection(name) {
+                    manager.remember_verified_uuid(signature);
+                }
+            }
+
             fn cross_ref(
                 &mut self,
                 cross_ref: reddb_file::NativeDumpCrossRef,
@@ -244,10 +250,12 @@ impl ResidentStore {
 
         let fv = reddb_file::STORE_VERSION_CURRENT;
         let mut compact = false;
+        let mut verified = std::collections::BTreeMap::new();
         let mut ordered: Vec<_> = collections.iter().collect();
         ordered.sort_unstable_by_key(|(name, _)| *name);
         for (name, manager) in ordered {
             let name = super::system_collection_names::canonical_or_self(name);
+            let signature = manager.verified_uuid();
             let dense_rows = select(name);
             // Keep the first-use dictionary and record order stable across reconstruction.
             let mut names = reddb_file::native_store::SnapshotNamesWriter::default();
@@ -303,6 +311,11 @@ impl ResidentStore {
             });
             reddb_file::encode_native_dump_collection_header(&mut buf, name, count);
             buf.extend_from_slice(&records);
+            if let Some(signature) = signature {
+                if manager.verified_uuid() == Some(signature) {
+                    verified.insert(name.to_owned(), signature);
+                }
+            }
         }
 
         // Write cross-references
@@ -349,6 +362,7 @@ impl ResidentStore {
             reddb_file::encode_native_dump_entity_record(&mut buf, &aux);
         }
 
+        reddb_file::native_resume::encode_verified_uuid_tables(&mut buf, &verified);
         before_footer();
 
         let envelope = if self

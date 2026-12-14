@@ -9,7 +9,9 @@ use std::hash::{BuildHasher, Hash, RandomState};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const PARTITION_COUNT: usize = 32;
+// At 64 MiB / 256 bytes per group, 32 partitions average 8192 groups
+// and need 16384 buckets apiece. 48 average 5461 and fit in 8192.
+const PARTITION_COUNT: usize = 48;
 
 /// Trait implemented by any aggregation state that can absorb
 /// another value of its own type. Used by the drain step to merge
@@ -290,7 +292,7 @@ impl SpillDirectory {
 
 /// Hash aggregation table with optional spill-to-disk overflow.
 ///
-/// Owns the in-memory `HashMap<K, S>` plus a list of `PathBuf`s
+/// Owns the in-memory partitions plus a list of `PathBuf`s
 /// pointing at spilled batch files. The caller drives the
 /// lifecycle by calling `accumulate` for each input row and
 /// `drain` once the input is exhausted.
@@ -299,15 +301,16 @@ where
     K: Hash + Eq + Clone + SpillCodec,
     S: Clone + Mergeable + SpillCodec,
 {
-    /// In-memory hash table. Cleared after each spill.
-    table: HashMap<K, S>,
+    /// Keep each partition contiguous at write time without a second index.
+    partitions: Vec<HashMap<K, S>>,
+    groups: usize,
     // A query-local seed routes equal keys to the same partition in every batch.
     partition_hash: RandomState,
     /// Estimated bytes-per-(key, state) pair. Used to compute
     /// when to spill — a rough proxy for actual heap usage.
     /// Callers can tune by passing a more accurate value.
     avg_entry_bytes: usize,
-    /// Soft limit on `table.len() * avg_entry_bytes`. Crossing
+    /// Soft limit on `groups * avg_entry_bytes`. Crossing
     /// this triggers a spill.
     mem_limit_bytes: usize,
     /// Directory where spill batches land. Each batch is a single
@@ -358,7 +361,8 @@ where
         avg_entry_bytes: usize,
     ) -> Self {
         Self {
-            table: HashMap::new(),
+            partitions: Vec::new(),
+            groups: 0,
             partition_hash: RandomState::new(),
             avg_entry_bytes,
             mem_limit_bytes,
@@ -374,10 +378,17 @@ where
     /// `accumulate` triggers a spill when the in-memory table's
     /// estimated footprint exceeds the configured limit.
     pub fn accumulate(&mut self, key: K, increment: S) -> Result<(), SpillError> {
-        match self.table.get_mut(&key) {
-            Some(existing) => existing.merge(increment),
-            None => {
-                self.table.insert(key, increment);
+        use std::collections::hash_map::Entry;
+        // The SQL path leaves the spill helper unused until work_mem fills.
+        if self.partitions.is_empty() {
+            self.partitions.resize_with(PARTITION_COUNT, HashMap::new);
+        }
+        let index = Self::partition_index(&self.partition_hash, &key);
+        match self.partitions[index].entry(key) {
+            Entry::Occupied(mut entry) => entry.get_mut().merge(increment),
+            Entry::Vacant(entry) => {
+                entry.insert(increment);
+                self.groups += 1;
                 if self.should_spill() {
                     self.spill_partition()?;
                 }
@@ -394,7 +405,7 @@ where
         if self.mem_limit_bytes == 0 {
             return false;
         }
-        let estimated = self.table.len().saturating_mul(self.avg_entry_bytes);
+        let estimated = self.groups.saturating_mul(self.avg_entry_bytes);
         estimated > self.mem_limit_bytes
     }
 
@@ -407,7 +418,7 @@ where
     /// is free to keep accumulating after this returns — the
     /// batch will be merged back during `drain`.
     pub fn spill_partition(&mut self) -> Result<(), SpillError> {
-        if self.table.is_empty() {
+        if self.groups == 0 {
             return Ok(());
         }
         let path = self
@@ -425,15 +436,12 @@ where
             partitions: [SpillRange::default(); PARTITION_COUNT],
             _space: None,
         };
-        let mut writer = BufWriter::new(file);
-        let mut partitions: [Vec<_>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
-        // Borrow the entries so a failed encode or flush leaves the groups available for retry.
-        for (key, state) in &self.table {
-            partitions[Self::partition_index(&self.partition_hash, key)].push((key, state));
-        }
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        // Borrow until flush and scratch admission both succeed, so a failed
+        // write leaves all groups available for retry.
         let mut bytes_written = 0usize;
         let overflow = || SpillError::Codec("spill byte count overflow".into());
-        for (range, entries) in batch.partitions.iter_mut().zip(partitions) {
+        for (range, entries) in batch.partitions.iter_mut().zip(&self.partitions) {
             let offset = bytes_written;
             range.entries = entries.len();
             for (key, state) in entries {
@@ -456,7 +464,10 @@ where
             .total_spilled_bytes
             .checked_add(batch.bytes)
             .ok_or_else(|| SpillError::Codec("spill byte count overflow".into()))?;
-        self.table.clear();
+        for partition in &mut self.partitions {
+            partition.clear();
+        }
+        self.groups = 0;
         self.total_spilled_bytes = total_bytes;
         self.spill_count += 1;
         self.spilled_batches.push(batch);
@@ -465,10 +476,7 @@ where
 
     /// Collect all groups for callers that require an owned map.
     pub fn drain(self) -> Result<HashMap<K, S>, SpillError> {
-        if self.spilled_batches.is_empty() {
-            return Ok(self.table);
-        }
-        let mut groups = HashMap::new();
+        let mut groups = HashMap::with_capacity(self.groups);
         self.drain_partitions(
             None,
             |partition| {
@@ -486,9 +494,12 @@ where
     pub fn try_drain_partitions<E>(
         self,
         groups_max: usize,
-        visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
+        mut visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
         spill_error: impl Fn(SpillError) -> E,
     ) -> Result<(), E> {
+        if self.spilled_batches.is_empty() {
+            return visit(self.drain().map_err(spill_error)?);
+        }
         self.drain_partitions(Some(groups_max), visit, spill_error)
     }
 
@@ -498,14 +509,6 @@ where
         mut visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
         spill_error: impl Fn(SpillError) -> E,
     ) -> Result<(), E> {
-        if self.spilled_batches.is_empty() {
-            return visit(self.table);
-        }
-
-        let mut residual: [Vec<_>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
-        for (key, state) in self.table {
-            residual[Self::partition_index(&self.partition_hash, &key)].push((key, state));
-        }
         let decode_limit = if self.mem_limit_bytes == 0 {
             DEFAULT_SPILL_DECODE_BYTES
         } else {
@@ -522,13 +525,13 @@ where
                 SpillDecodeBudget::new(decode_limit)
             });
         }
-        for (index, residual) in residual.into_iter().enumerate() {
-            if residual.len() > groups_max {
+        let mut buffer = Vec::new();
+        for (index, mut groups) in self.partitions.into_iter().enumerate() {
+            if groups.len() > groups_max {
                 return Err(spill_error(SpillError::PartitionTooLarge {
                     limit: groups_max,
                 }));
             }
-            let mut groups = HashMap::<K, S>::from_iter(residual);
             for (batch_index, batch) in self.spilled_batches.iter().enumerate() {
                 let mut range_budget = SpillDecodeBudget::new(decode_limit);
                 let budget = batch_budgets
@@ -546,7 +549,7 @@ where
                         limit: self.mem_limit_bytes,
                     }));
                 }
-                Self::merge_range(batch, index, groups_max, budget, &mut groups)
+                Self::merge_range(batch, index, groups_max, budget, &mut groups, &mut buffer)
                     .map_err(&spill_error)?;
             }
             if !groups.is_empty() {
@@ -562,9 +565,8 @@ where
         groups_max: usize,
         budget: &mut SpillDecodeBudget,
         groups: &mut HashMap<K, S>,
+        buffer: &mut Vec<u8>,
     ) -> Result<(), SpillError> {
-        use std::collections::hash_map::Entry;
-
         let range = batch.partitions[index];
         if range.entries == 0 {
             return Ok(());
@@ -577,8 +579,32 @@ where
             ));
         }
         file.seek(SeekFrom::Start(range.offset))?;
-        let mut reader = BufReader::new(file.take(range.bytes));
-        for _ in 0..range.entries {
+        // Amortize small reads across the whole drain. Large ranges stay streamed.
+        if range.bytes <= 512 * 1024 {
+            buffer.resize(range.bytes as usize, 0);
+            file.read_exact(buffer)?;
+            return Self::merge_entries(
+                buffer.as_slice(),
+                range.entries,
+                groups_max,
+                budget,
+                groups,
+            );
+        }
+        let reader = BufReader::with_capacity(64 * 1024, file.take(range.bytes));
+        Self::merge_entries(reader, range.entries, groups_max, budget, groups)
+    }
+
+    fn merge_entries(
+        mut reader: impl Read,
+        entries: usize,
+        groups_max: usize,
+        budget: &mut SpillDecodeBudget,
+        groups: &mut HashMap<K, S>,
+    ) -> Result<(), SpillError> {
+        use std::collections::hash_map::Entry;
+
+        for _ in 0..entries {
             let key = K::decode_with_budget(&mut reader, budget)?.ok_or_else(|| {
                 SpillError::Codec("spill batch ended before its published entry count".into())
             })?;
@@ -610,7 +636,7 @@ where
 
     /// Number of groups currently held in memory.
     pub fn in_memory_groups(&self) -> usize {
-        self.table.len()
+        self.groups
     }
 }
 
@@ -839,9 +865,11 @@ mod temporary_directory_tests {
             };
         }
         let mut rows = Vec::new();
+        let mut visits = 0;
         agg.try_drain_partitions(
             1,
             |groups| {
+                visits += 1;
                 rows.extend(groups.into_iter().map(|(key, state)| (key, state.0)));
                 Ok(())
             },
@@ -849,6 +877,7 @@ mod temporary_directory_tests {
         )
         .unwrap();
         rows.sort_unstable();
+        assert_eq!(visits, 2);
         assert_eq!(rows, [(1, 10), (2, 20)]);
         assert!(!path.exists());
     }

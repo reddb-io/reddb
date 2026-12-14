@@ -9,7 +9,9 @@ import { createHash } from "node:crypto";
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
 function read(relativePath) {
-  return fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
+  // Compare text against Git's LF representation on Windows checkouts with autocrlf.
+  const text = fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
+  return process.platform === "win32" ? text.replaceAll("\r\n", "\n") : text;
 }
 
 test("gRPC compatibility runtimes retain upstream Rust sources and fixed compression bindings", () => {
@@ -457,7 +459,8 @@ test("on-demand parser fuzz runs as one bounded smoke check", () => {
 
   assert.equal(workflowJob(workflow, "fuzz-targets"), "", "fuzz smoke must not fan out into separate runners");
   assert.match(fuzzParsers, /name: Fuzz Parsers/);
-  assert.match(fuzzParsers, /needs: gate/);
+  assert.match(fuzzParsers, /needs:\s*\n\s*- gate\s*\n\s*- platforms\b/);
+  assert.match(fuzzParsers, /needs\.platforms\.outputs\.linux_x64 == 'true'/);
   // The job also sits behind the `run_heavy` gate; the contract this test
   // pins is that it stays dispatch-only and opt-in, not the exact prefix.
   assert.match(
@@ -477,11 +480,12 @@ test("on-demand parser fuzz runs as one bounded smoke check", () => {
   );
 });
 
-test("weekly parser fuzz keeps bounded coverage for every smoke target", () => {
+test("manual parser fuzz keeps bounded coverage for every smoke target", () => {
   const workflow = read(".github/workflows/parser-fuzz-nightly.yml");
   const fuzz = workflowJob(workflow, "fuzz");
 
-  assert.match(workflow, /cron: "17 3 \* \* 6"/);
+  assert.match(workflow, /^on:\s*\n  workflow_dispatch:/m);
+  assert.doesNotMatch(workflow, /^  schedule:/m);
   assert.match(workflow, /duration_minutes:[\s\S]*- '15'[\s\S]*- '45'[\s\S]*- '60'/);
   assert.match(fuzz, /runs-on: ubuntu-24\.04/);
   assert.match(fuzz, /timeout-minutes: 75/);
@@ -509,9 +513,9 @@ test("vendored asset-fetcher copies match the source package byte for byte", () 
     for (const file of files) {
       const vendoredPath = path.join(repoRoot, dir, file);
       if (!fs.existsSync(vendoredPath)) continue;
-      assert.equal(
-        read(`${dir}/${file}`),
-        read(`${sourceDir}/${file}`),
+      assert.deepEqual(
+        fs.readFileSync(vendoredPath),
+        fs.readFileSync(path.join(repoRoot, sourceDir, file)),
         `${dir}/${file} has drifted from ${sourceDir}/${file}`,
       );
     }

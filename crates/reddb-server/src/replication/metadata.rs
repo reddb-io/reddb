@@ -2,6 +2,10 @@
 use crate::storage::unified::UnifiedStore;
 use std::io;
 
+// The portable dump has its own version. A replica converted back to pages
+// must decode future logical records using the originating pager's version.
+pub(crate) const SOURCE_CODEC: &str = "replication.basebackup.source_codec";
+
 pub(crate) fn read(store: &UnifiedStore, key: &str) -> io::Result<Option<Vec<u8>>> {
     match store
         .try_get_storage_metadata(key)

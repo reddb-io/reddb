@@ -26,6 +26,79 @@ fn remove_pruned_relay_segments(paths: &[std::path::PathBuf]) {
     }
 }
 
+fn replica_relay_wal_key(replica_id: &str) -> String {
+    format!("replication.relay.pending.{}", hex::encode(replica_id))
+}
+
+struct PendingReplicaRelay {
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    segment: reddb_file::ReplicaRelayLogSegment,
+}
+
+impl PendingReplicaRelay {
+    fn materialize(&self) -> RedDBResult<()> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) if bytes == self.bytes => return Ok(()),
+            Ok(_) => {
+                return Err(RedDBError::Internal(
+                    "replica relay file differs from its WAL-backed segment".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.segment
+            .write_verified_to_path(&self.path)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_replica_relay_distinguishes_pruned_and_missing_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime =
+        RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("relay.rdb"))).unwrap();
+    let replica = "replica-pending";
+    let plan = runtime.primary_replica_file_plan().unwrap();
+    runtime
+        .record_replica_relay_batch(replica, &[(2, b"retained".to_vec())], 2)
+        .unwrap();
+    let store = runtime.db().store();
+    let set_pending = |lsn, data: &[u8]| {
+        let segment = reddb_file::ReplicaRelayLogSegment::from_records(
+            plan.timeline,
+            vec![reddb_file::ReplicaRelayLogRecord::new(lsn, data)],
+        )
+        .unwrap();
+        crate::replication::metadata::write(
+            &store,
+            &replica_relay_wal_key(replica),
+            &segment.encode().unwrap(),
+        )
+        .unwrap();
+    };
+    set_pending(1, b"retired");
+    runtime.validate_replica_relay_history(replica).unwrap();
+    assert!(!plan
+        .relay_dir(replica)
+        .join(reddb_file::layout::relay_segment_relative_path(1, 1))
+        .exists());
+    set_pending(2, b"wrong bytes");
+    assert!(runtime.validate_replica_relay_history(replica).is_err());
+    set_pending(3, b"not published");
+    assert!(runtime.validate_replica_relay_history(replica).is_err());
+    set_pending(2, b"retained");
+    let path = plan
+        .relay_dir(replica)
+        .join(reddb_file::layout::relay_segment_relative_path(2, 2));
+    std::fs::remove_file(&path).unwrap();
+    runtime.validate_replica_relay_history(replica).unwrap();
+    assert!(path.is_file());
+}
+
 impl RedDBRuntime {
     pub fn replica_relay_manifest_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
         let plan = self.primary_replica_file_plan()?;
@@ -86,8 +159,12 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn validate_replica_relay_history(&self, replica_id: &str) -> RedDBResult<()> {
+        let _relay = self.inner.replica_relay_materialization.lock();
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
+        if let Some(pending) = self.pending_replica_relay(replica_id)? {
+            pending.materialize()?;
+        }
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(());
         };
@@ -98,6 +175,63 @@ impl RedDBRuntime {
                     "validate replica {replica_id} relay history: {err}"
                 ))
             })
+    }
+
+    // The manifest and the restart copy of its segment share a durable commit.
+    // Copy them under the publication lock, then write the file outside it.
+    pub(super) fn materialize_pending_replica_relay(&self, replica_id: &str) -> RedDBResult<()> {
+        let _relay = self.inner.replica_relay_materialization.lock();
+        let Some(pending) = self.pending_replica_relay(replica_id)? else {
+            return Ok(());
+        };
+        pending.materialize()
+    }
+
+    fn pending_replica_relay(&self, replica_id: &str) -> RedDBResult<Option<PendingReplicaRelay>> {
+        let store = self.inner.db.snapshot().store();
+        let _publication = store.vault_publication_lock.lock();
+        let Some(bytes) =
+            crate::replication::metadata::read(&store, &replica_relay_wal_key(replica_id))?
+        else {
+            return Ok(None);
+        };
+        let plan = self
+            .primary_replica_file_plan_result()?
+            .ok_or_else(|| RedDBError::Internal("WAL-backed relay requires a file plan".into()))?;
+        let segment = reddb_file::ReplicaRelayLogSegment::decode(&bytes)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
+        // A later synchronous batch can retire the last WAL-backed singleton.
+        // Never recreate a retired file or ignore a hole inside retained history.
+        if segment.timeline == manifest.timeline
+            && segment.records.len() == 1
+            && segment.end_lsn < manifest.applied_lsn
+            && manifest
+                .segments
+                .first()
+                .is_some_and(|first| segment.end_lsn < first.start_lsn)
+        {
+            return Ok(None);
+        }
+        let path = manifest
+            .segments
+            .iter()
+            .find(|entry| {
+                entry.start_lsn == segment.start_lsn
+                    && entry.end_lsn == segment.end_lsn
+                    && entry.checksum == crc32fast::hash(&bytes)
+            })
+            .filter(|_| segment.timeline == manifest.timeline && segment.records.len() == 1)
+            .ok_or_else(|| {
+                RedDBError::Internal("WAL-backed relay does not match its manifest".into())
+            })?
+            .relative_path
+            .clone();
+        Ok(Some(PendingReplicaRelay {
+            path: plan.relay_dir(replica_id).join(path),
+            bytes,
+            segment,
+        }))
     }
 
     pub fn primary_replica_file_plan(&self) -> Option<reddb_file::PrimaryReplicaFilePlan> {
@@ -172,7 +306,14 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             return Ok(Some(manifest));
         }
-        let snapshot = store.to_binary_dump_bytes();
+        if store.is_paged() && self.primary_replication().is_some() {
+            use crate::replication::metadata::{read, write, SOURCE_CODEC};
+            let codec = store.format_version().to_le_bytes();
+            if read(&store, SOURCE_CODEC)?.as_deref() != Some(codec.as_slice()) {
+                write(&store, SOURCE_CODEC, &codec)?;
+            }
+        }
+        let snapshot = store.basebackup_dump_bytes();
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -763,6 +904,7 @@ impl RedDBRuntime {
         replica_id: &str,
         applied_lsn: u64,
     ) -> RedDBResult<reddb_file::TimelineHistory> {
+        let _relay = self.inner.replica_relay_materialization.lock();
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.validate_replica_relay_history(replica_id)?;
@@ -775,8 +917,13 @@ impl RedDBRuntime {
         replica_id: &str,
         applied_lsn: u64,
     ) -> RedDBResult<reddb_file::TimelineHistory> {
+        let _relay = self.inner.replica_relay_materialization.lock();
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
+        // Replay may have published another WAL-backed segment since validation.
+        if let Some(pending) = self.pending_replica_relay(replica_id)? {
+            pending.materialize()?;
+        }
         let Some(history) = self.primary_replica_timeline_history()? else {
             return Ok(reddb_file::TimelineHistory::new(
                 crate::utils::now_unix_millis(),
@@ -848,7 +995,9 @@ impl RedDBRuntime {
             applied_lsn,
             None,
             crate::storage::unified::DeferredStoreWalActions::default(),
+            false,
         )
+        .map(|_| ())
     }
 
     pub(super) fn record_replica_relay_batch_with_cursor<T: AsRef<[u8]>>(
@@ -858,20 +1007,22 @@ impl RedDBRuntime {
         applied_lsn: u64,
         cursor: Option<&crate::serde_json::Value>,
         replay_wal: crate::storage::unified::DeferredStoreWalActions,
-    ) -> RedDBResult<()> {
+        defer_segment: bool,
+    ) -> RedDBResult<bool> {
         assert!(cursor.is_some() || replay_wal.is_empty());
+        assert!(!defer_segment || (records.len() == 1 && !replay_wal.is_empty()));
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             if let Some(cursor) = cursor {
-                store.publish_replica_control_with_wal(None, cursor, replay_wal)?;
+                store.publish_replica_control_with_wal(&[], cursor, replay_wal)?;
             }
-            return Ok(());
+            return Ok(false);
         };
         let path = plan.relay_manifest_path(replica_id);
         let Some((first_lsn, _)) = records.first() else {
             assert!(replay_wal.is_empty());
-            return Ok(());
+            return Ok(false);
         };
         let end_lsn = records
             .iter()
@@ -879,6 +1030,7 @@ impl RedDBRuntime {
             .max()
             .unwrap_or(*first_lsn);
         let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
+        let mut pending = None;
 
         if end_lsn > manifest.flushed_lsn {
             let new_records = records
@@ -894,9 +1046,18 @@ impl RedDBRuntime {
             let start_lsn = segment.start_lsn;
             let end_lsn = segment.end_lsn;
             let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
-            let checksum = segment
-                .write_verified_to_path(&plan.relay_dir(replica_id).join(&relative_path))
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let checksum = if defer_segment {
+                let bytes = segment
+                    .encode()
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                let checksum = crc32fast::hash(&bytes);
+                pending = Some(crate::json!(hex::encode(bytes)));
+                checksum
+            } else {
+                segment
+                    .write_verified_to_path(&plan.relay_dir(replica_id).join(&relative_path))
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+            };
             let segment_ref =
                 reddb_file::RelayLogSegmentRef::new(relative_path, start_lsn, end_lsn, checksum)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -931,23 +1092,210 @@ impl RedDBRuntime {
                 super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
                 applied_lsn,
             );
-            store.publish_replica_control_with_wal(
-                Some((&key, &crate::json!(hex::encode(bytes)))),
-                cursor,
-                replay_wal,
-            )?;
+            let manifest = crate::json!(hex::encode(bytes));
+            let pending_key = replica_relay_wal_key(replica_id);
+            let mut metadata = vec![(key.as_str(), &manifest)];
+            if let Some(value) = pending.as_ref() {
+                metadata.push((pending_key.as_str(), value));
+            }
+            store.publish_replica_control_with_wal(&metadata, cursor, replay_wal)?;
             remove_pruned_relay_segments(&pruned_segment_paths);
             // Recovery prefers the committed native manifest. A failed cleanup
             // cannot make the already committed cursor pending again.
             if let Err(error) = crate::replication::metadata::retire_legacy(&path) {
                 tracing::warn!(%error, "failed to retire legacy replica relay manifest");
             }
-            return Ok(());
+            return Ok(pending.is_some());
         }
         crate::replication::metadata::write(&store, &key, &bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_pruned_relay_segments(&pruned_segment_paths);
         crate::replication::metadata::retire_legacy(&path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthConfig, AuthStore};
+    use crate::replication::ReplicationConfig;
+    use crate::storage::StorageDeployPreset;
+    use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions};
+    use std::time::Duration;
+
+    #[test]
+    fn basebackup_preserves_existing_v11_primary_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("primary.rdb");
+        let store = UnifiedStore::open(&path).expect("legacy store");
+        let row = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![Value::Integer(7)]);
+        let id = store.insert_auto("items", row).expect("seed row");
+        store.persist().expect("persist legacy data");
+        let legacy = reddb_file::STORE_VERSION_V11;
+        assert_eq!(store.format_version(), legacy);
+        drop(store);
+
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+            .expect("primary/replica profile")
+            .with_replication(ReplicationConfig::primary());
+        let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+        assert_eq!(primary.db().store().format_version(), legacy);
+        let backup = primary
+            .create_primary_replica_basebackup(64 * 1024)
+            .expect("basebackup")
+            .expect("manifest");
+        let plan = primary.primary_replica_file_plan().expect("plan");
+        let bytes = backup
+            .read_snapshot_parts(plan.basebackup_dir())
+            .expect("dump");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("load dump");
+        assert_eq!(restored.format_version(), reddb_file::STORE_VERSION_CURRENT);
+        assert!(restored.get("items", id).is_some());
+        assert_eq!(primary.db().store().format_version(), legacy);
+        primary.checkpoint().expect("checkpoint");
+        drop(primary);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(reopened.db().store().format_version(), legacy);
+        assert!(reopened.db().store().get("items", id).is_some());
+    }
+
+    #[test]
+    fn paged_basebackup_restore_preserves_timeseries_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = |name: &str| {
+            RedDBOptions::persistent(dir.path().join(name))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .unwrap()
+        };
+        let primary = RedDBRuntime::with_options(
+            options("primary.rdb").with_replication(ReplicationConfig::primary()),
+        )
+        .unwrap();
+        primary.execute_query("CREATE TIMESERIES latency").unwrap();
+        let id = primary
+            .insert_timeseries_point(
+                "latency",
+                vec![
+                    ("metric".into(), Value::text("sale_ms")),
+                    ("value".into(), Value::Integer(21)),
+                    ("region".into(), Value::text("south")),
+                ],
+                vec![],
+            )
+            .unwrap();
+        let backup = primary
+            .create_primary_replica_basebackup(64 * 1024)
+            .unwrap()
+            .unwrap();
+        let plan = primary.primary_replica_file_plan().unwrap();
+        primary
+            .materialize_primary_replica_basebackup_snapshot(
+                &backup,
+                plan.basebackup_dir(),
+                dir.path().join("restored.rdb"),
+            )
+            .unwrap();
+        let restored = RedDBRuntime::with_options(
+            options("restored.rdb")
+                .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"))
+                .with_replica_loop_enabled(false),
+        )
+        .unwrap();
+        let point = restored.db().store().get("latency", id).unwrap();
+        let EntityData::TimeSeries(data) = &point.data else {
+            panic!("expected a time-series point");
+        };
+        assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
+        assert_eq!(
+            restored.db().store().format_version(),
+            primary.db().store().format_version()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paged_replica_bootstrap_preserves_timeseries_fields_on_both_followers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = |name: &str| {
+            RedDBOptions::persistent(dir.path().join(name))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary/replica profile")
+        };
+        let primary = RedDBRuntime::with_options(
+            options("primary.rdb").with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        primary
+            .execute_query("CREATE TIMESERIES latency")
+            .expect("series");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+        // The first snapshot creates a basebackup. The second reuses its manifest.
+        let mut replicas = Vec::new();
+        for name in ["first.rdb", "second.rdb"] {
+            let config = ReplicationConfig::replica(format!("http://{address}"));
+            let opts = options(name).with_replication(config);
+            let replica = tokio::task::spawn_blocking(move || {
+                RedDBRuntime::with_options(opts).expect("bootstrap replica")
+            })
+            .await
+            .expect("bootstrap task");
+            replicas.push(replica);
+        }
+        let id = primary
+            .insert_timeseries_point(
+                "latency",
+                vec![
+                    ("metric".into(), Value::text("sale_ms")),
+                    ("value".into(), Value::Integer(21)),
+                    ("region".into(), Value::text("south")),
+                ],
+                vec![],
+            )
+            .expect("insert point");
+        let head = primary.primary_logical_head_lsn();
+        assert!(head > 0);
+        for replica in &replicas {
+            let ready = tokio::time::timeout(Duration::from_secs(10), async {
+                while replica.config_u64("replication.last_applied_lsn", 0) < head {
+                    if replica.config_string("replication.state", "") == "apply_error" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(
+                ready.is_ok() && replica.config_u64("replication.last_applied_lsn", 0) == head,
+                "primary v{}, replica v{}: {}",
+                primary.db().store().format_version(),
+                replica.db().store().format_version(),
+                replica.config_string("replication.last_error", "")
+            );
+            let point = replica.db().store().get("latency", id).expect("point");
+            let EntityData::TimeSeries(data) = &point.data else {
+                panic!("expected a time-series point");
+            };
+            assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
+        }
+        task.abort();
     }
 }

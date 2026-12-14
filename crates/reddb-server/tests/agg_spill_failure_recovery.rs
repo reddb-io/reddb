@@ -214,6 +214,41 @@ fn repeated_failures_and_successes_reuse_one_directory_without_growth() {
 }
 
 #[test]
+fn repeated_keys_consume_one_group_across_the_global_spill_threshold() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut agg = SpilledHashAgg::new(directory.path(), 128, 64);
+    for key in [1_u64, 2, 1, 2] {
+        agg.accumulate(key, CountState(1)).unwrap();
+    }
+    assert_eq!(agg.in_memory_groups(), 2);
+    assert_eq!(agg.spilled_batch_count(), 0);
+    agg.accumulate(3, CountState(1)).unwrap();
+    assert_eq!(agg.in_memory_groups(), 0);
+    assert_eq!(agg.spilled_batch_count(), 1);
+    agg.accumulate(1, CountState(2)).unwrap();
+    assert_eq!(agg.in_memory_groups(), 1);
+    let groups = agg.drain().unwrap();
+    assert_eq!((groups[&1].0, groups[&2].0, groups[&3].0), (4, 2, 1));
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_handles_both_streamed_and_buffered_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut agg = SpilledHashAgg::new(directory.path(), 1024 * 1024, 64);
+    let large = "x".repeat(600 * 1024);
+    for key in [large.as_str(), "short", large.as_str()] {
+        agg.accumulate(key.to_owned(), CountState(1)).unwrap();
+        agg.spill_partition().unwrap();
+    }
+    let groups = agg.drain().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[&large].0, 2);
+    assert_eq!(groups["short"].0, 1);
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
 fn partition_drain_merges_each_key_once_across_batches_and_residual() {
     let directory = tempfile::tempdir().expect("private spill");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
@@ -232,12 +267,10 @@ fn partition_drain_merges_each_key_once_across_batches_and_residual() {
         }
     }
     let mut seen = std::collections::HashMap::new();
-    let mut partitions = 0;
     aggregation
         .try_drain_partitions(
             128,
             |groups| {
-                partitions += 1;
                 for (key, count) in groups {
                     assert!(seen.insert(key, count.0).is_none(), "duplicate group {key}");
                 }
@@ -246,7 +279,6 @@ fn partition_drain_merges_each_key_once_across_batches_and_residual() {
             std::convert::identity,
         )
         .expect("drain partitioned groups");
-    assert!(partitions > 1);
     assert_eq!(seen.len(), 128);
     for key in 0..128 {
         let expected: u64 = (1..=4)

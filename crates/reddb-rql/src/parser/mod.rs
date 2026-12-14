@@ -755,3 +755,17 @@ pub fn parse(input: &str) -> Result<QueryWithCte, ParseError> {
     let mut parser = Parser::new(input)?;
     parser.parse_with_cte()
 }
+
+/// Parse for the PostgreSQL temporary relation namespace. Preserve quoted
+/// identifier case and leave the native SQL parser's naming rules unchanged.
+pub fn parse_pg_temporary_sql(
+    input: &str,
+    has_temporary_tables: bool,
+) -> Result<Option<QueryWithCte>, ParseError> {
+    let mut parser = Parser::new(input)?;
+    if !has_temporary_tables && !parser.check(&Token::Create) {
+        return Ok(None);
+    }
+    parser.lexer.fold_unquoted_identifiers();
+    parser.parse_with_cte().map(Some)
+}
