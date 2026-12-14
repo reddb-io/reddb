@@ -964,7 +964,18 @@ impl<'a> Lexer<'a> {
         Ok(Spanned::new(token, start, end))
     }
 
-    /// Simple whitespace skip (no comment handling to avoid complexity)
+    /// Use the lexer's comment rules when inspecting a statement before parsing.
+    pub(crate) fn after_trivia(input: &'a str) -> &'a str {
+        let input = input.trim_start();
+        if !input.starts_with("--") && !input.starts_with("/*") {
+            return input;
+        }
+        let mut lexer = Self::new(input);
+        lexer.skip_whitespace_simple();
+        &input[lexer.offset as usize..]
+    }
+
+    /// Skip whitespace, line comments and block comments.
     fn skip_whitespace_simple(&mut self) {
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {

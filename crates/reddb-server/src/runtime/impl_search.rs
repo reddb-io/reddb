@@ -245,11 +245,7 @@ impl RedDBRuntime {
         // renderer, and inline the WITH clause before planning. The
         // plan tree then reflects the post-inlining body; CTE markers
         // are surfaced via `cte_materializations` for `EXPLAIN` output.
-        let trimmed = query.trim_start();
-        let head_end = trimmed
-            .find(|c: char| c.is_whitespace() || c == '(')
-            .unwrap_or(trimmed.len());
-        let (expr, cte_names) = if trimmed[..head_end].eq_ignore_ascii_case("WITH") {
+        let (expr, cte_names) = if super::impl_core::has_with_prefix(query) {
             let parsed =
                 reddb_rql::parser::parse(query).map_err(|e| RedDBError::Query(e.to_string()))?;
             let names = parsed
