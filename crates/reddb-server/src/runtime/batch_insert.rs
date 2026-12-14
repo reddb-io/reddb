@@ -280,7 +280,7 @@ pub(crate) fn insert_receipt_by_digest(
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(fields),
+            named: Some(Box::new(fields)),
             schema: None,
         }),
     );

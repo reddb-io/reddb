@@ -1,7 +1,8 @@
 # ADR 0086 — Hypertables and sealed time-series storage
 
 Status: Native sealed scalar history and append-only row blocks are
-implemented for paged checkpoint trees. Block-level query pruning remains proposed.
+implemented for paged checkpoint trees. Disk-backed dashboard scans can use
+sealed timestamp bounds to skip decompression outside the requested window.
 
 ## Model
 
@@ -125,12 +126,31 @@ range queries across reopen.
 ## Native sealed scalar history
 
 A paged checkpoint that builds a primary tree can pack up to eight consecutive
-scalar samples from the same series and event day into one LZ4 block. This
-native layout reuses the leaf's shared-value dictionary. The index still
+scalar samples from the same series and event day into one LZ4 block.
+For interleaved RedDB remote-write metrics, adjacent samples on the same
+event day can also share a block across metrics and histogram buckets.
+They must have the same nonempty `__tenant_id`, `__namespace`,
+`organization_id`, `database_id`, `environment`, `park` and `instance`.
+Missing dimensions and interned series keep the original per-series grouping.
+This compression key never participates in lookups or access control.
+
+The native layout reuses the leaf's shared-value dictionary. The index still
 stores each sample's physical key, with only a selector in its value cell.
 The block stores the complete portable record for every selected sample,
 including its MVCC state and exact float bits. Oversized records and groups
 that do not save space keep their ordinary encoding.
+
+The `metrics_scrape_space_and_roundtrip` test measures the growth of a
+checkpointed `.rdb` relative to an empty checkpoint, excluding WAL and
+replication. It checks every recovered point and caps growth at 192 bytes
+per sample for its 64 scrapes of 48 histogram series. It reports HTTP
+ingestion throughput and p95 separately from the final checkpoint.
+Run `cargo test --locked --test grouped_analytics_metrics metrics_scrape -- --nocapture --test-threads=1`
+locally. The versioned pre-commit hook runs this test for relevant paths
+when `core.hooksPath` is set to `.githooks`. The manual performance gate
+runs it in release mode. On a quiet runner, set `REDDB_METRICS_SCRAPE_MIN_SPS`
+to an integer floor calibrated with repeated runs on that machine and build
+profile to block a throughput regression.
 
 The published root is authoritative. The regular page-retirement protocol
 returns the replaced tree's pages to the allocator after a later publication
@@ -144,8 +164,7 @@ capability, so older binaries reject files that use it.
 Logical backup and replication continue to exchange ordinary sample records.
 The backup reads the published tree through the normal entity codec. A
 restored replica can serve those records and replay newer logical writes
-without the original file's page addresses. This slice leaves time-range
-pruning to a later change.
+without the original file's page addresses.
 
 ## Native sealed append-only rows
 
@@ -166,6 +185,27 @@ Backups and the logical WAL still carry complete rows.
 eligible rows. Incrementally checkpointed tail writes can stay in ordinary
 row form until a later full checkpoint or explicit compaction.
 
+## Querying sealed time ranges
+
+New packs can carry inclusive minimum and maximum event timestamps before
+the LZ4 payload. Scalar packs use the native sample timestamp. A hypertable
+pack names the declared time column and records its integer nanosecond
+bounds. If the bounds add too much overhead, a smaller pack without bounds
+can still be used. The new reader capability covers only files that emit
+packs with bounds. Existing packs without bounds remain readable.
+
+Disk-backed Prometheus selectors pass their evaluation span, including
+lookback when relevant. SQL uses the bound time predicate for supported
+integer comparisons on the registered hypertable's time column. The scanner checks the
+bounds before decoding cold durable rows. It still applies exact query
+predicates and visibility to the overlapping rows and checks the resident
+tail. Page access and the logical WAL protocol are unchanged. Tables without
+a declared time axis and fully resident reads follow their usual scan paths.
+For count scans that expose physical metrics, `EXPLAIN ANALYZE` reports
+`sealed_rows_pruned` and `sealed_block_decompressions`. A time-bounded
+scan keeps its last expanded block while consecutive records share the
+compressed payload. It still checks each record's visibility and predicate.
+
 ## Operational errors
 
 Keep client validation errors actionable and bounded in scope, with the sample
@@ -175,3 +215,28 @@ event with the operation, status, request byte count, and error. Return a short
 explanation to the client and keep sample bodies and labels out of the log
 event. A raw log hypertable can use the same partition lifecycle to retain and
 query those events.
+
+## Cluster 2D Space×Time Sharding & Cold-Tier Erasure Archival
+
+In multi-writer sharded clusters (`LiveClusterCoordinator`), hypertables avoid
+timestamp-only write hotspots by combining horizontal hash sharding on the space
+dimension (`CREATE HYPERTABLE ... TIME_COLUMN <ts> CHUNK_INTERVAL '...'
+PARTITION BY HASH (<space_col>)`) with local event-time chunking and pruning on
+every owning node:
+
+- **Multi-writer ingestion:** concurrent telemetry batches fan out across all
+  cluster range owners by hashing the space key (e.g. `tenant_id` or `db_id`)
+  into the 16,384-slot map, replicating per-range deltas to `RF-1` hot mirrors
+  via coalesced binary + zstd (`RDCB`) batches.
+- **Distributed metrics aggregations:** `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+  `GROUP BY`, `ORDER BY`, `OFFSET`, and `LIMIT` execute as two-phase
+  partial-state queries across range owners (applying local time-chunk pruning
+  on each node and merging exact partial states at the coordinator with zero
+  RF=3 double-counting).
+- **Cold-tier Reed-Solomon `k+m` archival:** immutable sealed ranges can be
+  archived into `GF(2^8)` systematic Cauchy Reed-Solomon shards (`2+1`, `4+2`,
+  etc.) via `POST /cluster/range/backup` (`crates/reddb-server/src/cluster/erasure.rs`),
+  cutting cold storage amplification from `3.0x` (RF=3) to `1.5x` while
+  surviving up to `m` simultaneous node losses or silent on-disk shard bit-rot
+  (detected via per-shard CRC32) and restoring via `ArchivedRangeReplica`
+  (`POST /cluster/range/restore`).

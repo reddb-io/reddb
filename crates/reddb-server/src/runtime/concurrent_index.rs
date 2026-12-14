@@ -36,7 +36,7 @@ impl RedDBRuntime {
         let live = self.index_store_ref();
         let topology = live.collection_topology_lock(table);
         let guard = topology.write();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(table)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{table}' not found")))?;

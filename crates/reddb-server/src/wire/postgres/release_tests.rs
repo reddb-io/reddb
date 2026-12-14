@@ -5,6 +5,114 @@ use super::protocol::{
 };
 use super::types::{pg_param_to_param_value, PgOid};
 use crate::runtime::query_request::ParamValue;
+use reddb_types::Value;
+
+#[tokio::test]
+async fn reused_rows_preserve_null_empty_nul_and_text_encodings() {
+    use super::returning::encode_row;
+    let values = [
+        Value::Null,
+        Value::text(""),
+        Value::text("ação\0x"),
+        Value::Boolean(false),
+        Value::BigInt(i64::MIN),
+        Value::UnsignedInteger(u64::MAX),
+        Value::Float(f64::NAN),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Float(f64::INFINITY),
+        Value::Float(1.25),
+        Value::Blob(vec![0, 10, 255]),
+        Value::Vector(vec![0.5, -1.0]),
+        Value::TimestampMs(-1),
+    ];
+    let mut expected = vec![None];
+    for text in [
+        "",
+        "ação\0x",
+        "f",
+        "-9223372036854775808",
+        "18446744073709551615",
+        "NaN",
+        "-Infinity",
+        "Infinity",
+        "1.25",
+        "\\x000aff",
+        "[0.5,-1]",
+        "1969-12-31 23:59:59.999+00",
+    ] {
+        expected.push(Some(text.as_bytes().to_vec()));
+    }
+    let mut reference = Vec::new();
+    write_frame(&mut reference, &Back::DataRow(expected))
+        .await
+        .unwrap();
+    let mut row = Vec::new();
+    encode_row(&mut row, values.iter().map(|v| (None, Some(v)))).unwrap();
+    assert_eq!(row, reference);
+    let capacity = row.capacity();
+    encode_row(&mut row, [(None, None)].into_iter()).unwrap();
+    assert_eq!(row, b"D\0\0\0\x0a\0\x01\xff\xff\xff\xff");
+    assert_eq!(row.capacity(), capacity);
+}
+
+#[tokio::test]
+async fn mixed_row_formats_recover_after_a_failed_conversion() {
+    use super::returning::{column_descriptor, encode_row};
+    let binary = |oid: PgOid| {
+        let mut col = column_descriptor("x", oid.as_u32());
+        col.format = 1;
+        col
+    };
+    let small = binary(PgOid::Int2);
+    let mut row = Vec::new();
+    let invalid = [
+        (None, Some(&Value::Integer(42))),
+        (Some(&small), Some(&Value::Integer(32768))),
+    ];
+    assert!(encode_row(&mut row, invalid.into_iter()).is_err());
+    let cols = [
+        small,
+        column_descriptor("text_number", PgOid::Int4.as_u32()),
+        binary(PgOid::Bool),
+        binary(PgOid::Bytea),
+        binary(PgOid::Jsonb),
+        binary(PgOid::TimestampTz),
+        binary(PgOid::Int4),
+    ];
+    let values = [
+        Value::Integer(-2),
+        Value::Integer(-2),
+        Value::Boolean(true),
+        Value::Blob(vec![0, 255]),
+        Value::Json(b"{}".to_vec()),
+        Value::TimestampMs(946_684_800_001),
+        Value::Null,
+    ];
+    let fields = cols.iter().zip(&values).map(|(c, v)| (Some(c), Some(v)));
+    encode_row(&mut row, fields).unwrap();
+    let mut expected = Vec::new();
+    write_frame(
+        &mut expected,
+        &Back::DataRow(vec![
+            Some(vec![255, 254]),
+            Some(b"-2".to_vec()),
+            Some(vec![1]),
+            Some(vec![0, 255]),
+            Some(b"\x01{}".to_vec()),
+            Some(1000i64.to_be_bytes().to_vec()),
+            None,
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row, expected);
+}
+
+#[test]
+fn row_field_count_cannot_wrap() {
+    let fields = std::iter::repeat_n((None, None), usize::from(u16::MAX) + 1);
+    assert!(super::returning::encode_row(&mut Vec::new(), fields).is_err());
+}
 
 macro_rules! backend_cases {
     ($($name:ident: $message:expr, $tag:expr, $body:expr;)*) => {$(

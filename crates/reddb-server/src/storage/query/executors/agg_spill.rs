@@ -73,6 +73,8 @@ struct SpillBatch {
     path: PathBuf,
     bytes: u64,
     partitions: [SpillRange; PARTITION_COUNT],
+    /// Scratch-space accounting for this file; released when it is removed.
+    _space: Option<reddb_file::host::ScratchReservation>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -274,9 +276,11 @@ impl SpillDirectory {
             Self::Temporary(directory) => {
                 let dir = match directory {
                     Some(dir) => dir,
-                    None => {
-                        directory.insert(tempfile::Builder::new().prefix("reddb-agg-").tempdir()?)
-                    }
+                    None => directory.insert(
+                        tempfile::Builder::new()
+                            .prefix("reddb-agg-")
+                            .tempdir_in(reddb_file::host::scratch_dir())?,
+                    ),
                 };
                 Ok(dir.path())
             }
@@ -419,6 +423,7 @@ where
             path,
             bytes: 0,
             partitions: [SpillRange::default(); PARTITION_COUNT],
+            _space: None,
         };
         let mut writer = BufWriter::new(file);
         let mut partitions: [Vec<_>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
@@ -444,6 +449,9 @@ where
         }
         writer.flush()?;
         batch.bytes = u64::try_from(bytes_written).map_err(|_| overflow())?;
+        // Past the scratch cap the batch is dropped (and its file removed)
+        // and the query fails, leaving the volume to the database's writes.
+        batch._space = Some(reddb_file::host::ScratchReservation::reserve(batch.bytes)?);
         let total_bytes = self
             .total_spilled_bytes
             .checked_add(batch.bytes)
@@ -810,6 +818,40 @@ where
 #[cfg(test)]
 mod temporary_directory_tests {
     use super::*;
+
+    #[test]
+    fn partition_drain_admits_a_batch_larger_than_its_decoded_window() {
+        let mut agg = SpilledHashAgg::<u64, CountState>::temporary(16, 1);
+        agg.accumulate(1, CountState(10)).unwrap();
+        agg.accumulate(2, CountState(20)).unwrap();
+        agg.spill_partition().unwrap();
+        let batch = &mut agg.spilled_batches[0];
+        assert_eq!(batch.bytes, 32);
+        let path = batch.path.clone();
+        // Each key and state pair is 16 bytes. Set the two ranges explicitly
+        // so the test never depends on the distribution of a random hash.
+        batch.partitions.fill(SpillRange::default());
+        for (index, range) in batch.partitions[..2].iter_mut().enumerate() {
+            *range = SpillRange {
+                offset: index as u64 * 16,
+                bytes: 16,
+                entries: 1,
+            };
+        }
+        let mut rows = Vec::new();
+        agg.try_drain_partitions(
+            1,
+            |groups| {
+                rows.extend(groups.into_iter().map(|(key, state)| (key, state.0)));
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .unwrap();
+        rows.sort_unstable();
+        assert_eq!(rows, [(1, 10), (2, 20)]);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn creates_directory_only_on_spill_and_removes_it_after_drain() {

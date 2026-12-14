@@ -1,10 +1,10 @@
 pub(crate) const RESERVED_PUBLIC_ITEM_FIELDS: &[&str] = &[
     "rid",
-    "collection",
-    "kind",
-    "tenant",
-    "created_at",
-    "updated_at",
+    "rcollection",
+    "rkind",
+    "rtenant",
+    "rcreated_at",
+    "rupdated_at",
     // Moderation visibility marker (#1274, ADR 0057). The moderation gate
     // and re-moderation lane set this to hide quarantine-pending and
     // rejected-tombstone rows from normal reads; users cannot declare or
@@ -13,7 +13,7 @@ pub(crate) const RESERVED_PUBLIC_ITEM_FIELDS: &[&str] = &[
 ];
 
 const RESERVED_PUBLIC_ENVELOPE_FIELDS_MESSAGE: &str =
-    "rid, collection, kind, tenant, created_at, updated_at";
+    "rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at";
 
 pub(crate) fn is_reserved_public_item_field(field: &str) -> bool {
     RESERVED_PUBLIC_ITEM_FIELDS

@@ -165,6 +165,8 @@ pub struct CollectionContract {
     /// retention_duration_ms` by the collection's timestamp column.
     /// Issue #580 — DeclarativeRetention slice 1.
     pub retention_duration_ms: Option<u64>,
+    /// Explicit anchor for new policies. Absent on legacy policies that infer the column.
+    pub retention_column: Option<String>,
     /// Analytical-storage seam (PRD #850, Phase 1). When present and
     /// `columnar = true`, sealing this collection's hypertable chunks
     /// routes to the columnar `ColumnBlock` writer; `None` (the default)

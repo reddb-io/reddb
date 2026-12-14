@@ -8,8 +8,6 @@
   import type { HTMLAttributes } from "svelte/elements";
   import Alert from "./Alert.svelte";
   import Button from "./Button.svelte";
-  import type { AlertFeedbackRole } from "./alert.variants";
-  import { warnDeprecated } from "./deprecation";
   import { notification } from "./notification.variants";
   import { feedbackTone } from "./core/feedback";
   import type { Tone } from "./tone";
@@ -17,8 +15,6 @@
   interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "class" | "title"> {
     /** What the notification means, announced with Alert's canonical urgency. Defaults to `neutral`. */
     tone?: Tone;
-    /** @deprecated Renamed `tone` (ADR 0026); removed next release. */
-    feedback?: AlertFeedbackRole;
     /** Required announcement text. */
     title: string;
     /** Optional caller-owned detail. */
@@ -33,7 +29,6 @@
 
   const {
     tone,
-    feedback,
     title,
     children,
     dismissLabel = "Dismiss",
@@ -44,11 +39,7 @@
 
   let visible = $state(true);
   const slots = $derived(notification());
-  const resolvedTone = $derived<Tone>(feedbackTone(tone, feedback));
-
-  $effect(() => {
-    if (feedback !== undefined) warnDeprecated("Notification", `feedback="${feedback}"`, `tone="${feedback}"`);
-  });
+  const resolvedTone = $derived<Tone>(feedbackTone(tone));
 
   function dismiss(): void {
     visible = false;

@@ -38,14 +38,16 @@ impl RedDBServer {
                     }
                     return response;
                 }
-                let value = crate::presentation::query_result_json::runtime_query_json(
-                    &result,
-                    &entity_types,
-                    &capabilities,
-                );
                 if result.statement_type == "select" {
                     use crate::runtime::memory_buffers::QueryBufferError;
-                    return match self.runtime.serialize_query_json(&value) {
+                    return match self.runtime.serialize_query_json_with(|out| {
+                        crate::presentation::query_result_json::write_runtime_query_json(
+                            &result,
+                            &entity_types,
+                            &capabilities,
+                            out,
+                        )
+                    }) {
                         Ok(body) => HttpResponse {
                             status: 200,
                             body,
@@ -67,7 +69,20 @@ impl RedDBServer {
                 }
                 // Acknowledgements follow committed DML/DDL. Do not turn a
                 // successful write into a late memory-admission failure.
-                json_response(200, value)
+                let mut body = String::with_capacity(384);
+                crate::presentation::query_result_json::write_runtime_query_json(
+                    &result,
+                    &entity_types,
+                    &capabilities,
+                    &mut body,
+                )
+                .expect("writing JSON to String cannot fail");
+                HttpResponse {
+                    status: 200,
+                    body: body.into_bytes().into(),
+                    content_type: "application/json",
+                    extra_headers: Vec::new(),
+                }
             }
             Err(err) => {
                 if stream_ask {
@@ -100,8 +115,49 @@ impl RedDBServer {
                     object.insert("validation".to_string(), validation.clone());
                     return json_response(422, crate::json::Value::Object(object));
                 }
-                if matches!(&err, RedDBError::CommitUncertain { .. }) {
-                    return json_error(504, err.to_string());
+                use crate::cluster::live_coordinator::{
+                    CLUSTER_NOT_READY, FORWARD_UNCERTAIN, OWNER_UNAVAILABLE,
+                };
+                match &err {
+                    RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
+                        return json_error_code(503, "cluster_unavailable", msg);
+                    }
+                    RedDBError::Query(msg) if msg == OWNER_UNAVAILABLE => {
+                        return json_error_code(503, "cluster_unavailable", msg);
+                    }
+                    RedDBError::Query(msg) if msg == FORWARD_UNCERTAIN => {
+                        return json_error_code(504, "forward_uncertain", msg);
+                    }
+                    RedDBError::CommitUncertain { .. } => {
+                        return json_error_code(504, "commit_uncertain", err.to_string());
+                    }
+                    _ => {}
+                }
+                if let RedDBError::MovedRedirect(moved) = &err {
+                    let encoded_bytes = reddb_wire::encode_moved_redirect(moved);
+                    let encoded_str = String::from_utf8(encoded_bytes).unwrap_or_default();
+                    let moved_val =
+                        crate::json::from_str(&encoded_str).unwrap_or(crate::json::Value::Null);
+                    let mut object = crate::json::Map::new();
+                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
+                    object.insert(
+                        "code".to_string(),
+                        crate::json::Value::String(reddb_wire::MOVED_CODE.to_string()),
+                    );
+                    object.insert(
+                        "error".to_string(),
+                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
+                    );
+                    object.insert("moved".to_string(), moved_val);
+                    let mut response = json_response(421, crate::json::Value::Object(object));
+                    if let Ok(header_val) =
+                        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
+                            &encoded_str,
+                        )
+                    {
+                        response.extra_headers.push(("X-RedDB-Moved", header_val));
+                    }
+                    return response;
                 }
                 // Issue #769 — an aggregating executor blew its
                 // materialization ceiling. Emit a structured envelope so
@@ -1905,6 +1961,7 @@ pub(crate) fn ndjson_error_code(err: &crate::api::RedDBError) -> &'static str {
     use crate::api::RedDBError::*;
     match err {
         CommitUncertain { .. } => "commit_uncertain",
+        MovedRedirect(_) => "moved",
         NotFound(_) => "not_found",
         ReadOnly(_) => "read_only",
         InvalidConfig(_) => "invalid_config",
@@ -2176,12 +2233,27 @@ pub(crate) fn maybe_audit_token_expired_during_lease(
 }
 
 pub(crate) fn is_stream_ask_query_body(body: &[u8]) -> bool {
+    // Fast rejection: an `ASK ... STREAM` query must contain both `ask` and
+    // `stream` (case-insensitive) somewhere in the request bytes.
+    if body.len() < 10
+        || !body.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
+        || !body.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
+    {
+        return false;
+    }
     extract_query_request(body)
         .map(|request| is_stream_ask_query(&request.query))
         .unwrap_or(false)
 }
 
 fn is_stream_ask_query(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    if bytes.len() < 10
+        || !bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
+        || !bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
+    {
+        return false;
+    }
     matches!(
         reddb_rql::modes::parse_multi(query),
         Ok(reddb_rql::ast::QueryExpr::Ask(ask)) if ask.stream

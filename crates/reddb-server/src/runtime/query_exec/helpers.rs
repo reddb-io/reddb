@@ -14,6 +14,27 @@
 use super::json_writers::timeseries_tags_json_value;
 use super::*;
 
+/// A sealed SQL bound describes the physical row column. A runtime field
+/// that resolves to a system field, positional slot, or path can differ.
+pub(super) fn sealed_time_filter<'a>(
+    spec: &'a crate::storage::timeseries::HypertableSpec,
+    query: &TableQuery,
+    filter: &Filter,
+) -> Option<reddb_engine::storage::metadata_codec::SealedTimeFilter<'a>> {
+    if crate::runtime::function_budget::stored_function_active() {
+        return None;
+    }
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let field = FieldRef::column("", &spec.time_column);
+    if !matches!(
+        super::filter_compiled::classify_field(&field, &query.table, alias),
+        super::filter_compiled::EntityFieldKind::RowField(_)
+    ) {
+        return None;
+    }
+    crate::storage::query::planner::hypertable_pruning::sealed_time_filter(spec, alias, filter)
+}
+
 /// Extract the first equality condition from an AND filter for fast pre-filtering.
 /// For `WHERE city = 'NYC' AND age > 30`, returns Some(("city", Value::text("NYC"))).
 /// This lets us do a direct HashMap lookup before the full filter evaluation.
@@ -72,6 +93,49 @@ pub(crate) fn extract_entity_id_from_filter(
             .or_else(|| extract_entity_id_from_filter(&Some(*right.clone()))),
         _ => None,
     }
+}
+
+/// Extract candidate `EntityId`s from `WHERE rid IN (...)` (or `entity_id IN (...)`)
+/// for O(k) direct lookup instead of a full collection scan.
+pub(crate) fn extract_entity_ids_in_from_filter(
+    filter: &Option<reddb_rql::ast::Filter>,
+) -> Option<Vec<EntityId>> {
+    use reddb_rql::ast::{FieldRef, Filter};
+    fn collect_in_ids(filter: &Filter) -> Option<Vec<EntityId>> {
+        match filter {
+            Filter::In { field, values } => {
+                let FieldRef::TableColumn { column, .. } = field else {
+                    return None;
+                };
+                if column != "rid" && column != "entity_id" {
+                    return None;
+                }
+                let mut ids = Vec::with_capacity(values.len());
+                for value in values {
+                    match value {
+                        Value::Integer(n) if *n >= 0 => ids.push(EntityId::new(*n as u64)),
+                        Value::UnsignedInteger(n) => ids.push(EntityId::new(*n)),
+                        Value::Text(s) => {
+                            if let Ok(n) = s.parse::<u64>() {
+                                ids.push(EntityId::new(n));
+                            }
+                        }
+                        Value::Null => {}
+                        // Non-numeric literal cannot match an entity_id.
+                        _ => {}
+                    }
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                Some(ids)
+            }
+            Filter::And(left, right) => {
+                collect_in_ids(left).or_else(|| collect_in_ids(right))
+            }
+            _ => None,
+        }
+    }
+    collect_in_ids(filter.as_ref()?)
 }
 
 /// Extract a bloom filter key hint from an internal-PK equality filter.
@@ -250,7 +314,11 @@ fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Va
         Filter::Compare { field, op, value } if *op == CompareOp::Eq => match (field, value) {
             (
                 FieldRef::TableColumn { column, .. },
-                Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_) | Value::Uuid(_),
+                Value::Text(_)
+                | Value::Integer(_)
+                | Value::BigInt(_)
+                | Value::UnsignedInteger(_)
+                | Value::Uuid(_),
             ) => Some((column.as_str(), value)),
             _ => None,
         },
@@ -294,9 +362,50 @@ pub(crate) fn hash_miss_answers_filter(
             | (Some(DataType::Text), Value::Text(_))
             | (
                 Some(DataType::Integer | DataType::BigInt),
-                Value::Integer(_) | Value::UnsignedInteger(_)
+                Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_)
             )
     )
+}
+
+/// Whether "no candidates" from a HASH `IN (...)` lookup answers the filter.
+/// True only when the filter is a top-level `IN` on a declared column and every
+/// literal matches that column's declared type.
+pub(crate) fn hash_in_miss_answers_filter(
+    db: &RedDB,
+    table: &str,
+    filter: &reddb_rql::ast::Filter,
+) -> bool {
+    use reddb_rql::ast::{FieldRef, Filter};
+    use reddb_types::DataType;
+    let Filter::In {
+        field: FieldRef::TableColumn { column, .. },
+        values,
+    } = filter
+    else {
+        return false;
+    };
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return false;
+    };
+    let Some(declared) = contract
+        .declared_columns
+        .iter()
+        .find(|declared| declared.name == *column)
+    else {
+        return false;
+    };
+    let resolved = reddb_types::knowledge::resolve_type_name(&declared.data_type);
+    values.iter().all(|literal| {
+        matches!(
+            (resolved, literal),
+            (Some(DataType::Uuid), Value::Uuid(_))
+                | (Some(DataType::Text), Value::Text(_))
+                | (
+                    Some(DataType::Integer | DataType::BigInt),
+                    Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_)
+                )
+        )
+    })
 }
 
 /// Extract ALL equality predicates from an AND-tree, one per indexed column.
@@ -678,7 +787,7 @@ pub(crate) fn resolve_entity_document_path(
 
 // Integer keys stay inline and text borrows the parsed value; preparing an IN
 // iterator must not allocate an unbudgeted vector of keys.
-enum HashLookupKey<'a> {
+pub(crate) enum HashLookupKey<'a> {
     Borrowed(&'a [u8]),
     Inline([u8; 8]),
 }
@@ -692,11 +801,13 @@ impl AsRef<[u8]> for HashLookupKey<'_> {
     }
 }
 
-fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
+pub(crate) fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
     match value {
         Value::Text(text) => Some(HashLookupKey::Borrowed(text.as_bytes())),
         Value::Uuid(bytes) => Some(HashLookupKey::Borrowed(bytes)),
-        Value::Integer(value) => Some(HashLookupKey::Inline(value.to_le_bytes())),
+        Value::Integer(value) | Value::BigInt(value) => {
+            Some(HashLookupKey::Inline(value.to_le_bytes()))
+        }
         Value::UnsignedInteger(value) => Some(HashLookupKey::Inline(value.to_le_bytes())),
         _ => None,
     }

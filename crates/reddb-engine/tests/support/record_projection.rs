@@ -961,11 +961,7 @@ fn scalar_text_and_lengths() {
 }
 
 fn scalar_money() {
-    let money = Value::Money {
-        asset_code: "BRL".into(),
-        minor_units: 1099,
-        scale: 2,
-    };
+    let money = Value::money("BRL", 1099, 2);
     for values in [
         vec![Value::text("BRL 10.99")],
         vec![Value::AssetCode("BRL".into()), Value::text("10.99")],

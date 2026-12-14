@@ -10,7 +10,7 @@ use super::*;
 
 impl RedDBRuntime {
     pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if self.tenant_column(table).is_some() {
             store.try_set_config_tree(
                 &format!("tenant_tables.{table}.column"),
@@ -45,7 +45,7 @@ impl RedDBRuntime {
     pub(crate) fn rehydrate_tenant_tables(&self) -> RedDBResult<()> {
         use reddb_types::Value;
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection("red.config") else {
             return Ok(());
         };
@@ -115,7 +115,7 @@ impl RedDBRuntime {
     /// skipped with a `SchemaCorruption` operator event so a single
     /// bad entry does not block startup.
     pub(crate) fn rehydrate_materialized_view_descriptors(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let descriptors = crate::runtime::continuous_materialized_view::load_all(store.as_ref())?;
         for descriptor in descriptors {
             let parsed = match reddb_rql::parser::parse(&descriptor.source_sql) {
@@ -184,8 +184,8 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn rehydrate_declared_column_schemas(&self) {
-        let store = self.inner.db.store();
-        for contract in self.inner.db.collection_contracts() {
+        let store = self.inner.db.snapshot().store();
+        for contract in self.inner.db.snapshot().collection_contracts() {
             let columns: Vec<String> = contract
                 .declared_columns
                 .iter()
@@ -290,7 +290,7 @@ impl RedDBRuntime {
             return;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(table) else {
             return;
         };
@@ -354,6 +354,122 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
     }
 
+    /// Auto-create a unique hash index backing a table's declared `PRIMARY KEY`.
+    /// Skipped when:
+    ///   * `pk_columns` is empty or contains dotted nested paths
+    ///   * `__pk_idx_{table}` already exists (idempotent on rehydrate)
+    ///   * an existing hash/btree index already covers the exact same column set
+    pub(super) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
+        self.ensure_primary_key_index_inner(table, pk_columns, true);
+    }
+
+    fn ensure_primary_key_index_inner(&self, table: &str, pk_columns: &[String], persist: bool) {
+        if pk_columns.is_empty() || pk_columns.iter().any(|c| c.contains('.')) {
+            return;
+        }
+        let topology_lock = self.inner.index_store.collection_topology_lock(table);
+        let topology_guard = topology_lock.write();
+        let index_name = format!("__pk_idx_{table}");
+        let registry = self.inner.index_store.list_indices(table);
+        if registry.iter().any(|idx| idx.name == index_name) {
+            return;
+        }
+        if registry.iter().any(|idx| {
+            matches!(
+                idx.method,
+                super::index_store::IndexMethodKind::Hash
+                    | super::index_store::IndexMethodKind::BTree
+            ) && idx.columns.len() == pk_columns.len()
+                && idx
+                    .columns
+                    .iter()
+                    .zip(pk_columns.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        }) {
+            return;
+        }
+
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(table) else {
+            return;
+        };
+        if manager.has_backing() && store.config().resident_memory_bytes_max.is_some() {
+            return;
+        }
+        let entities = manager.query_all(|_| true);
+        let entity_fields: Vec<(
+            crate::storage::unified::EntityId,
+            Vec<(String, reddb_types::Value)>,
+        )> = entities
+            .iter()
+            .map(|e| {
+                let fields = match &e.data {
+                    crate::storage::EntityData::Row(row) => row
+                        .iter_fields()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (e.id, fields)
+            })
+            .collect();
+
+        let columns = pk_columns.to_vec();
+        self.inner.index_store.bind_uuid_columns(table, &self.db());
+        if self
+            .inner
+            .index_store
+            .create_index(
+                &index_name,
+                table,
+                &columns,
+                super::index_store::IndexMethodKind::Hash,
+                // HASH postings retain superseded committed MVCC versions;
+                // snapshot-aware runtime admission enforces logical UNIQUE.
+                false,
+                &entity_fields,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let descriptor = super::index_store::RegisteredIndex {
+            name: index_name.clone(),
+            collection: table.to_string(),
+            columns,
+            method: super::index_store::IndexMethodKind::Hash,
+            unique: true,
+        };
+        self.inner.index_store.register(descriptor.clone());
+        drop(topology_guard);
+        if persist {
+            if self.persist_runtime_index_descriptor(descriptor).is_err() {
+                let _guard = topology_lock.write();
+                self.inner.index_store.drop_index(&index_name, table);
+                return;
+            }
+        }
+        self.invalidate_plan_cache();
+    }
+
+    /// Rehydrate auto-generated primary-key unique indexes for declared tables
+    /// on runtime open.
+    pub(crate) fn rehydrate_primary_key_indexes(&self) {
+        let contracts = self.inner.db.snapshot().collection_contracts();
+        for contract in contracts {
+            if contract.declared_model != crate::catalog::CollectionModel::Table {
+                continue;
+            }
+            let Some(table_def) = &contract.table_def else {
+                continue;
+            };
+            if table_def.primary_key.is_empty() {
+                continue;
+            }
+            self.ensure_primary_key_index_inner(&contract.name, &table_def.primary_key, false);
+        }
+    }
+
     /// Drop the auto-generated tenant index, if one exists. Called from
     /// `unregister_tenant_table` so DISABLE TENANCY / DROP TABLE clean up.
     fn drop_tenant_index(&self, table: &str) {
@@ -393,7 +509,16 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn refresh_table_planner_stats(&self, table: &str) {
-        let store = self.inner.db.store();
+        // Never analyze `red.query.stats_catalog` or `red.cache.blob_l2`:
+        // `stats_catalog` writes advance the result-cache epoch marker inside
+        // `red.cache.blob_l2`, so analyzing either internal table creates an
+        // infinite self-referential stats <-> epoch loop on every VACUUM FULL.
+        if table == crate::storage::query::planner::stats_catalog::STATS_COLLECTION
+            || table == crate::storage::cache::blob::INTERNAL_L2_COLLECTION
+        {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
         if let Some(stats) =
             crate::storage::query::planner::stats_catalog::analyze_collection(store.as_ref(), table)
         {

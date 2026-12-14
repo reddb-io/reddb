@@ -23,7 +23,10 @@ def parse(name="", sql="SELECT $1", oids=(23,)):
 
 def bind(statement="", data=(b"42",), *, portal="", binary=False):
     formats = struct.pack("!HH", 1, 1) if binary else bytes(2)
-    values = b"".join(struct.pack("!I", len(value)) + value for value in data)
+    values = b"".join(
+        struct.pack("!i", -1) if value is None else struct.pack("!I", len(value)) + value
+        for value in data
+    )
     return frame(b"B", cstring(portal) + cstring(statement) + formats
                  + struct.pack("!H", len(data)) + values + formats)
 
@@ -74,6 +77,9 @@ def scenarios():
         "describe_portal": parse() + bind() + target(b"D", b"P") + execute(),
         "missing_statement": bind("missing") + execute(),
         "binary_parameter_and_result": parse() + bind(data=(struct.pack("!i", 42),), binary=True) + execute(),
+        "nullable_pagination_parameters":
+            parse(sql="SELECT $3 AS answer LIMIT $1 OFFSET $2", oids=(20, 20, 23))
+            + bind(data=(None, None, b"42")) + target(b"D", b"P") + execute(),
         "multiple_commands_in_parse": parse(sql="SELECT 1; SELECT 2", oids=()),
         "duplicate_statement": parse("s1", "SELECT $1 AS renamed"),
         "original_statement_after_error": bind("s1") + execute(),

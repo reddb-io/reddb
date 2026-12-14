@@ -40,7 +40,7 @@ pub fn serverless_writer_lease_temp_path(
     now_unix_nanos: u128,
     unique: u64,
 ) -> PathBuf {
-    crate::host::temp_dir().join(format!(
+    crate::host::scratch_dir().join(format!(
         "reddb-lease-{kind}-{process_id}-{now_unix_nanos}-{unique}.json"
     ))
 }

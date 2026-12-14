@@ -1,12 +1,1911 @@
-//! Fast-path entity lookup, plan-cache invalidation, and DDL epoch.
+//! Fast-path entity lookup, compiled indexed point lookup, plan-cache invalidation, and DDL epoch.
 //!
 //! Extracted verbatim from `impl_core.rs` (impl_core slice 9/10, issue #1630).
-//! Houses the string-pattern `try_fast_entity_lookup`, `invalidate_plan_cache`,
-//! the monotonic `ddl_epoch` reader, and `clear_table_planner_stats`.
-use super::execution_context::entity_visible_under_current_snapshot;
+//! Houses the string-pattern `try_fast_entity_lookup`, the compiled
+//! `try_fast_param_indexed_lookup` / `try_fast_literal_indexed_lookup`,
+//! `invalidate_plan_cache`, the monotonic `ddl_epoch` reader, and
+//! `clear_table_planner_stats`.
+use super::execution_context::{
+    current_auth_identity, current_tenant, entity_visible_under_current_snapshot,
+};
+use super::impl_core::has_scope_override_active;
+use super::mvcc::current_connection_id;
 use super::*;
+use reddb_rql::ast::{
+    BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource,
+};
+use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
+use reddb_types::{DataType, Value};
+
+const FAST_POINT_LOOKUP_CACHE_MAX: usize = 512;
+const FAST_IN_LITERAL_MAX: usize = 256;
+const FAST_RANGE_LIMIT_MAX_WINDOW: usize = 4096;
+
+#[derive(Clone)]
+pub(super) struct FastPointLookupCacheEntry {
+    epoch: u64,
+    plan: Option<Arc<FastPointLookupPlan>>,
+}
+
+#[derive(Clone)]
+pub(super) struct FastRangeLimitCacheEntry {
+    epoch: u64,
+    plan: Option<Arc<FastRangeLimitPlan>>,
+}
+
+enum RangeAccessPlan {
+    CompositeBTree {
+        columns: [String; 2],
+        descending: bool,
+    },
+    EqHashTopK {
+        hash_index_name: Arc<str>,
+        descending: bool,
+    },
+}
+
+pub(super) struct FastRangeLimitPlan {
+    table: String,
+    access: RangeAccessPlan,
+    eq_col_idx: usize,
+    eq_col_type: Option<DataType>,
+    eq_param_idx: usize,
+    range_col_idx: usize,
+    range_col_type: Option<DataType>,
+    lo_param_idx: usize,
+    hi_param_idx: usize,
+    /// Optional secondary tie-breaker `(col_idx, ascending)` for e.g.
+    /// `ORDER BY score DESC, id ASC`.
+    tie_break: Option<(usize, bool)>,
+    out_columns: Vec<String>,
+    out_schema: Arc<Vec<Arc<str>>>,
+    out_col_indices: Vec<usize>,
+    expected_row_schema: Arc<Vec<String>>,
+    limit: usize,
+    offset: usize,
+}
+
+pub(super) struct FastPointLookupPlan {
+    table: String,
+    hash_index_name: Arc<str>,
+    is_unique_index: bool,
+    filter_col_idx: usize,
+    filter_col_type: Option<DataType>,
+    out_columns: Vec<String>,
+    out_schema: Arc<Vec<Arc<str>>>,
+    out_col_indices: Vec<usize>,
+    expected_row_schema: Arc<Vec<String>>,
+    limit: Option<usize>,
+}
+
+enum StackHashKey<'a> {
+    Bytes8([u8; 8]),
+    Bytes16([u8; 16]),
+    Byte1([u8; 1]),
+    Slice(&'a [u8]),
+}
+
+impl<'a> StackHashKey<'a> {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes8(b) => b,
+            Self::Bytes16(b) => b,
+            Self::Byte1(b) => b,
+            Self::Slice(s) => s,
+        }
+    }
+}
+
+/// Split an autocommit SQL literal point lookup of the form
+/// `SELECT ... FROM ... WHERE <col> = <integer>[;]` into `(template_with_$1, Value::Integer(n))`
+/// without parsing the whole query. The resulting template is validated by the real
+/// RQL parser once when compiled into `fast_point_lookup_cache`.
+fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
+    let trimmed = query.trim().trim_end_matches(';').trim_end();
+    if trimmed.len() < 16 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == bytes.len() {
+        return None;
+    }
+    if i > 0 && bytes[i - 1] == b'-' {
+        i -= 1;
+    }
+    let num_str = &trimmed[i..];
+    let n: i64 = num_str.parse().ok()?;
+    let before_num = trimmed[..i].trim_end();
+    if !before_num.ends_with('=') {
+        return None;
+    }
+    // Reject `!=`, `<=`, `>=`, `<>`
+    let before_eq = before_num[..before_num.len() - 1].as_bytes();
+    if matches!(before_eq.last(), Some(b'!' | b'<' | b'>' | b'=')) {
+        return None;
+    }
+    let mut template = String::with_capacity(before_num.len() + 3);
+    template.push_str(before_num);
+    template.push_str(" $1");
+    Some((template, Value::Integer(n)))
+}
+
+/// Split an autocommit SQL literal `IN` lookup of the form
+/// `SELECT ... FROM ... WHERE <col> IN (<int>, <int>, ...)[;]` into
+/// `(template_with_= $1, Vec<i64>)` without parsing the query.
+/// Explicitly rejects `NOT IN`, empty lists, non-integers, and lists > 256 items.
+fn split_trailing_int_in_literals(query: &str) -> Option<(String, Vec<i64>)> {
+    let trimmed = query.trim().trim_end_matches(';').trim_end();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 20 || *bytes.last()? != b')' {
+        return None;
+    }
+    let open_paren = trimmed.rfind('(')?;
+    let inside = &trimmed[open_paren + 1..trimmed.len() - 1];
+    if inside.is_empty() {
+        return None;
+    }
+    let before_paren = trimmed[..open_paren].trim_end();
+    if before_paren.len() < 4 {
+        return None;
+    }
+    let in_start = before_paren.len() - 2;
+    if !before_paren[in_start..].eq_ignore_ascii_case("IN") {
+        return None;
+    }
+    let before_in_raw = &before_paren[..in_start];
+    if !before_in_raw
+        .as_bytes()
+        .last()
+        .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let before_in = before_in_raw.trim_end();
+    // Reject `NOT IN (...)`.
+    if before_in.len() >= 3
+        && before_in[before_in.len() - 3..].eq_ignore_ascii_case("NOT")
+        && (before_in.len() == 3 || before_in.as_bytes()[before_in.len() - 4].is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let mut values = Vec::with_capacity(32);
+    for part in inside.split(',') {
+        let token = part.trim();
+        if token.is_empty() || values.len() >= FAST_IN_LITERAL_MAX {
+            return None;
+        }
+        let n: i64 = token.parse().ok()?;
+        values.push(n);
+    }
+    if values.is_empty() {
+        return None;
+    }
+
+    let mut template = String::with_capacity(before_in.len() + 5);
+    template.push_str(before_in);
+    template.push_str(" = $1");
+    Some((template, values))
+}
+
+fn coerce_range_param<'a>(
+    param: &'a Value,
+    col_type: Option<DataType>,
+) -> Option<std::borrow::Cow<'a, Value>> {
+    use std::borrow::Cow;
+    if param.is_null() {
+        return None;
+    }
+    match col_type {
+        Some(DataType::Float) => {
+            let f = match param {
+                Value::Float(f) => *f,
+                Value::Integer(n) | Value::BigInt(n) => *n as f64,
+                Value::UnsignedInteger(u) => *u as f64,
+                Value::Text(s) => s.trim().parse::<f64>().ok()?,
+                _ => return None,
+            };
+            if !f.is_finite() {
+                return None;
+            }
+            Some(Cow::Owned(Value::Float(f)))
+        }
+        Some(DataType::BigInt) => match param {
+            Value::Text(s) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .map(|n| Cow::Owned(Value::BigInt(n))),
+            _ => coerce_point_param(param, col_type),
+        },
+        Some(DataType::Integer) => match param {
+            Value::Text(s) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .map(|n| Cow::Owned(Value::Integer(n))),
+            _ => coerce_point_param(param, col_type),
+        },
+        _ => coerce_point_param(param, col_type),
+    }
+}
+
+#[inline]
+fn row_col_val<'a>(
+    row: &'a crate::storage::unified::RowData,
+    expected_schema: &Arc<Vec<String>>,
+    col_idx: usize,
+) -> Option<&'a Value> {
+    if row.named.is_none() {
+        if row.columns.len() != expected_schema.len()
+            || !row.schema.as_ref().is_none_or(|s| {
+                Arc::ptr_eq(s, expected_schema) || s.as_slice() == expected_schema.as_slice()
+            })
+        {
+            return None;
+        }
+        return row.columns.get(col_idx);
+    }
+    row.get_field(&expected_schema[col_idx])
+}
+
+#[inline]
+fn extract_int_value(val: &Value) -> Option<i64> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) => Some(*n),
+        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn compare_values_ordering(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
+        (Value::Integer(x) | Value::BigInt(x), Value::Integer(y) | Value::BigInt(y)) => x.cmp(y),
+        (Value::UnsignedInteger(x), Value::UnsignedInteger(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        _ => {
+            if crate::runtime::join_filter::compare_runtime_values(a, b, CompareOp::Lt) {
+                std::cmp::Ordering::Less
+            } else if crate::runtime::join_filter::compare_runtime_values(a, b, CompareOp::Gt) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+    }
+}
+
+fn coerce_point_param<'a>(
+    param: &'a Value,
+    col_type: Option<DataType>,
+) -> Option<std::borrow::Cow<'a, Value>> {
+    use std::borrow::Cow;
+    if param.is_null() {
+        return None;
+    }
+    match (col_type, param) {
+        (Some(DataType::BigInt), Value::Integer(n)) => Some(Cow::Owned(Value::BigInt(*n))),
+        (Some(DataType::BigInt), Value::BigInt(_)) => Some(Cow::Borrowed(param)),
+        (Some(DataType::BigInt), Value::UnsignedInteger(u)) => {
+            i64::try_from(*u).ok().map(|n| Cow::Owned(Value::BigInt(n)))
+        }
+        (Some(DataType::Integer), Value::Integer(_)) => Some(Cow::Borrowed(param)),
+        (Some(DataType::Integer), Value::BigInt(n)) => Some(Cow::Owned(Value::Integer(*n))),
+        (Some(DataType::UnsignedInteger), Value::UnsignedInteger(_)) => Some(Cow::Borrowed(param)),
+        (Some(DataType::UnsignedInteger), Value::Integer(n)) if *n >= 0 => {
+            Some(Cow::Owned(Value::UnsignedInteger(*n as u64)))
+        }
+        (Some(DataType::Uuid), Value::Uuid(_)) => Some(Cow::Borrowed(param)),
+        (Some(DataType::Uuid), Value::Text(text)) => {
+            reddb_types::coerce::coerce(text, DataType::Uuid, None)
+                .ok()
+                .map(Cow::Owned)
+        }
+        (Some(DataType::Text), Value::Text(_)) => Some(Cow::Borrowed(param)),
+        (Some(DataType::Boolean), Value::Boolean(_)) => Some(Cow::Borrowed(param)),
+        (
+            None,
+            Value::Integer(_)
+            | Value::BigInt(_)
+            | Value::UnsignedInteger(_)
+            | Value::Text(_)
+            | Value::Uuid(_)
+            | Value::Boolean(_),
+        ) => Some(Cow::Borrowed(param)),
+        _ => None,
+    }
+}
+
+fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) => Some(StackHashKey::Bytes8(n.to_le_bytes())),
+        Value::UnsignedInteger(n) => Some(StackHashKey::Bytes8(n.to_le_bytes())),
+        Value::Uuid(bytes) => Some(StackHashKey::Bytes16(*bytes)),
+        Value::Boolean(b) => Some(StackHashKey::Byte1([u8::from(*b)])),
+        Value::Text(s) => Some(StackHashKey::Slice(s.as_bytes())),
+        _ => None,
+    }
+}
 
 impl RedDBRuntime {
+    /// Compiled zero-AST-clone fast path for single-equality hash-indexed point lookups:
+    /// `SELECT <cols> FROM <table> WHERE <indexed_col> = $1 [LIMIT N]`.
+    ///
+    /// Bypasses per-call AST cloning, `StatementExecutionFrame` allocation, and
+    /// `SnapshotManager::state.write()` horizon locks while preserving MVCC visibility,
+    /// schema/DDL invalidation, cancellation, RLS, IAM/auth, tenant isolation, and
+    /// exact hash-collision verification.
+    pub(crate) fn try_fast_param_indexed_lookup(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if params.len() != 1 {
+            return None;
+        }
+        if !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let plan = self.resolve_fast_point_lookup_plan(query)?;
+        self.execute_fast_point_lookup_plan(query, &plan, &params[0])
+    }
+
+    /// Ad-hoc SQL companion to [`Self::try_fast_param_indexed_lookup`] for
+    /// `SELECT <cols> FROM <table> WHERE <indexed_col> = <integer>`.
+    pub(crate) fn try_fast_literal_indexed_lookup(
+        &self,
+        query: &str,
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let (template, literal_val) = split_trailing_int_eq_literal(query)?;
+        let plan = self.resolve_fast_point_lookup_plan(&template)?;
+        self.execute_fast_point_lookup_plan(query, &plan, &literal_val)
+    }
+
+    /// Compiled zero-AST-clone fast path for 3-parameter indexed range pagination:
+    /// `SELECT <cols> FROM <table> WHERE <eq_col> = $p1 AND <range_col> BETWEEN $p2 AND $p3
+    ///  [ORDER BY <range_col> [ASC|DESC] [, <tie_col> [ASC|DESC]]] LIMIT L [OFFSET O]`.
+    pub(crate) fn try_fast_param_range_limit_lookup(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if params.len() != 3 {
+            return None;
+        }
+        if !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let plan = self.resolve_fast_range_limit_plan(query)?;
+        self.execute_fast_range_limit_plan(query, &plan, params)
+    }
+
+    /// Ad-hoc SQL fast path for `SELECT <cols> FROM <table> WHERE <indexed_col> IN (<i1>, ...)`.
+    /// Reuses [`FastPointLookupPlan`] compilation & DDL-epoch caching while probing the
+    /// resident hash index in a single lock acquisition and single pass.
+    pub(crate) fn try_fast_literal_in_lookup(
+        &self,
+        query: &str,
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let (template, mut ints) = split_trailing_int_in_literals(query)?;
+        let plan = self.resolve_fast_point_lookup_plan(&template)?;
+        ints.sort_unstable();
+        ints.dedup();
+        self.execute_fast_int_in_lookup_plan(query, &plan, &ints)
+    }
+
+    #[inline]
+    fn fast_point_lookup_context_eligible(&self) -> bool {
+        if has_scope_override_active()
+            || self.inner.query_audit.has_rules()
+            || self.resource_limits().read_execution_limits_enabled()
+            || crate::runtime::function_budget::stored_function_active()
+            || current_tenant().is_some()
+            || current_auth_identity().is_some()
+            || self.graph_insert_xid().is_some()
+        {
+            return false;
+        }
+        let conn_id = current_connection_id();
+        if self.inner.transaction_state.in_transaction(conn_id)
+            || self.inner.transaction_state.local_tenant(conn_id).is_some()
+        {
+            return false;
+        }
+        if self
+            .inner
+            .auth_store
+            .read()
+            .as_ref()
+            .is_some_and(|auth| auth.iam_authorization_enabled())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn resolve_fast_point_lookup_plan(&self, template: &str) -> Option<Arc<FastPointLookupPlan>> {
+        let epoch = self.ddl_epoch();
+        {
+            let cache = self.inner.fast_point_lookup_cache.read();
+            if let Some(entry) = cache.get(template) {
+                if entry.epoch == epoch {
+                    return entry.plan.clone();
+                }
+            }
+        }
+        enum CompileOutcome {
+            Eligible(Arc<FastPointLookupPlan>),
+            Ineligible,
+            RetryLater,
+        }
+        let outcome = match self.compile_fast_point_lookup_plan(template) {
+            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
+            Some(Err(())) => CompileOutcome::RetryLater,
+            None => CompileOutcome::Ineligible,
+        };
+        match outcome {
+            CompileOutcome::RetryLater => None,
+            CompileOutcome::Eligible(plan) => {
+                let mut cache = self.inner.fast_point_lookup_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
+                    cache.clear();
+                }
+                cache.insert(
+                    template.to_string(),
+                    FastPointLookupCacheEntry {
+                        epoch,
+                        plan: Some(Arc::clone(&plan)),
+                    },
+                );
+                Some(plan)
+            }
+            CompileOutcome::Ineligible => {
+                let mut cache = self.inner.fast_point_lookup_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
+                    cache.clear();
+                }
+                cache.insert(
+                    template.to_string(),
+                    FastPointLookupCacheEntry { epoch, plan: None },
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns `Some(Ok(plan))` if eligible, `Some(Err(()))` if runtime state (e.g.
+    /// empty table before first insert) is transient and should not be negatively
+    /// cached, or `None` if the query shape is permanently ineligible for this DDL epoch.
+    fn compile_fast_point_lookup_plan(
+        &self,
+        template: &str,
+    ) -> Option<Result<Arc<FastPointLookupPlan>, ()>> {
+        let trimmed = template.trim();
+        let head = trimmed.get(..6)?;
+        if !head.eq_ignore_ascii_case("SELECT") {
+            return None;
+        }
+        let parsed = reddb_rql::modes::parse_multi(template).ok()?;
+        let QueryExpr::Table(tq) = parsed else {
+            return None;
+        };
+        if !matches!(tq.source, None | Some(TableSource::Name(_))) {
+            return None;
+        }
+        if tq.table.is_empty()
+            || tq.table.eq_ignore_ascii_case("any")
+            || tq.table.starts_with("red.")
+            || tq.table.starts_with("information_schema.")
+            || tq.table.starts_with("pg_")
+        {
+            return None;
+        }
+        if !tq.group_by.is_empty()
+            || !tq.group_by_exprs.is_empty()
+            || tq.having.is_some()
+            || tq.having_expr.is_some()
+            || !tq.order_by.is_empty()
+            || tq.offset.is_some()
+            || tq.offset_param.is_some()
+            || tq.limit_param.is_some()
+            || tq.distinct
+            || !tq.distinct_on.is_empty()
+            || tq.expand.is_some()
+            || tq.as_of.is_some()
+            || tq.sessionize.is_some()
+            || !tq.grouping_sets.is_empty()
+        {
+            return None;
+        }
+        if matches!(tq.limit, Some(0)) {
+            return None;
+        }
+        if self.inner.views.read().contains_key(&tq.table)
+            || self.inner.foreign_tables.is_foreign_table(&tq.table)
+            || self.is_rls_enabled(&tq.table)
+            || self.vcs_is_versioned(&tq.table).unwrap_or(true)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&tq.table)
+        {
+            return None;
+        }
+
+        // Verify the WHERE clause is strictly `<col> = $1` (or `$1 = <col>`).
+        let table_name = tq.table.as_str();
+        let table_alias = tq.alias.as_deref();
+        let matches_table = |qualifier: &str| -> bool {
+            qualifier.is_empty() || qualifier == table_name || table_alias == Some(qualifier)
+        };
+        let filter_col = if let Some(expr) = tq.where_expr.as_ref() {
+            match expr {
+                Expr::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                    ..
+                } => match (lhs.as_ref(), rhs.as_ref()) {
+                    (
+                        Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        },
+                        Expr::Parameter { index: 0, .. },
+                    )
+                    | (
+                        Expr::Parameter { index: 0, .. },
+                        Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        },
+                    ) if matches_table(table)
+                        && !column.contains('.')
+                        && !column.starts_with('_') =>
+                    {
+                        column.clone()
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        } else if let Some(Filter::Compare { .. }) = effective_table_filter(&tq) {
+            return None;
+        } else {
+            return None;
+        };
+
+        // Ensure no other parameters appear in SELECT items.
+        if tq
+            .select_items
+            .iter()
+            .any(|item| matches!(item, reddb_rql::ast::SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
+        {
+            return None;
+        }
+
+        let contract = self.inner.db.snapshot().collection_contract_arc(&tq.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || contract.declared_columns.is_empty()
+            || contract
+                .declared_columns
+                .iter()
+                .any(|c| c.data_type.eq_ignore_ascii_case("secret"))
+        {
+            return None;
+        }
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(&tq.table) else {
+            return Some(Err(()));
+        };
+        if manager.has_backing() {
+            return None;
+        }
+        let row_schema = manager.column_schema().unwrap_or_else(|| {
+            Arc::new(
+                contract
+                    .declared_columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect(),
+            )
+        });
+        let filter_col_idx = row_schema.iter().position(|c| c == &filter_col)?;
+        let filter_col_type = contract
+            .declared_columns
+            .iter()
+            .find(|c| c.name == filter_col)
+            .and_then(|c| {
+                DataType::from_sql_name(&c.data_type)
+                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
+            });
+
+        let idx_store = self.index_store_ref();
+        let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
+        let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
+
+        let projections = effective_table_projections(&tq);
+        if projections.is_empty() {
+            return None;
+        }
+        let mut out_columns = Vec::with_capacity(projections.len());
+        let mut out_schema_names: Vec<Arc<str>> = Vec::with_capacity(projections.len());
+        let mut out_col_indices = Vec::with_capacity(projections.len());
+        for proj in &projections {
+            match proj {
+                Projection::All => {
+                    for (si, col_name) in row_schema.iter().enumerate() {
+                        out_columns.push(col_name.clone());
+                        out_schema_names.push(Arc::from(col_name.as_str()));
+                        out_col_indices.push(si);
+                    }
+                }
+                Projection::Column(col)
+                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
+                {
+                    let si = row_schema.iter().position(|c| c == col)?;
+                    out_columns.push(col.clone());
+                    out_schema_names.push(Arc::from(col.as_str()));
+                    out_col_indices.push(si);
+                }
+                Projection::Alias(col, alias)
+                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
+                {
+                    let si = row_schema.iter().position(|c| c == col)?;
+                    out_columns.push(alias.clone());
+                    out_schema_names.push(Arc::from(alias.as_str()));
+                    out_col_indices.push(si);
+                }
+                Projection::Field(FieldRef::TableColumn { table, column }, alias)
+                    if matches_table(table)
+                        && !column.contains('.')
+                        && !column.starts_with('_') =>
+                {
+                    let si = row_schema.iter().position(|c| c == column)?;
+                    let label = alias
+                        .clone()
+                        .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
+                    out_columns.push(label.clone());
+                    out_schema_names.push(Arc::from(label.as_str()));
+                    out_col_indices.push(si);
+                }
+                _ => return None,
+            }
+        }
+        if out_columns.is_empty() {
+            return None;
+        }
+
+        Some(Ok(Arc::new(FastPointLookupPlan {
+            table: tq.table,
+            hash_index_name,
+            is_unique_index: idx.unique,
+            filter_col_idx,
+            filter_col_type,
+            out_columns,
+            out_schema: Arc::new(out_schema_names),
+            out_col_indices,
+            expected_row_schema: row_schema,
+            limit: tq.limit.map(|l| l as usize),
+        })))
+    }
+
+    fn execute_fast_point_lookup_plan(
+        &self,
+        query: &str,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if self.is_rls_enabled(&plan.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
+        {
+            return None;
+        }
+        let idx_store = self.index_store_ref();
+        if !idx_store.collection_indexes_queryable(&plan.table) {
+            return None;
+        }
+        let coerced = coerce_point_param(raw_param, plan.filter_col_type)?;
+        let key = encode_stack_hash_key(coerced.as_ref())?;
+
+        let store = self.inner.db.snapshot().store();
+        let manager = store.get_collection(&plan.table)?;
+        if manager.has_backing() {
+            return None;
+        }
+        if let Some(current_schema) = manager.column_schema() {
+            if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
+                && current_schema.as_slice() != plan.expected_row_schema.as_slice()
+            {
+                return None;
+            }
+        }
+
+        let snap_mgr = self.snapshot_manager();
+        let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
+
+        // Copy candidate EntityIds out under the hash-index read lock so we never
+        // nest segment locks inside hash-index locks. Stack array handles up to 4
+        // candidates (covers 99.99% of PK lookups with zero heap allocation).
+        let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
+        let mut stack_len = 0usize;
+        let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
+        let resident_ok = idx_store
+            .hash
+            .lookup_resident_with(
+                &plan.table,
+                &plan.hash_index_name,
+                key.as_bytes(),
+                |slice| {
+                    if slice.len() <= stack_ids.len() {
+                        stack_ids[..slice.len()].copy_from_slice(slice);
+                        stack_len = slice.len();
+                    } else {
+                        spill_ids = Some(slice.to_vec());
+                    }
+                },
+            )
+            .ok()?;
+        resident_ok?;
+
+        let candidates: &[crate::storage::unified::EntityId] = match spill_ids.as_deref() {
+            Some(v) => v,
+            None => &stack_ids[..stack_len],
+        };
+
+        let row_limit = plan.limit.unwrap_or(usize::MAX);
+        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> =
+            Vec::with_capacity(candidates.len().min(row_limit).min(4));
+        let mut fallback = false;
+        let mut scanned = 0u64;
+
+        for &id in candidates {
+            if records.len() >= row_limit {
+                break;
+            }
+            let Some(outcome) = manager.get_with(id, |entity| {
+                scanned += 1;
+                let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
+                else {
+                    return Err(());
+                };
+                if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                    return Ok(None);
+                }
+                let Some(row) = entity.data.as_row() else {
+                    return Err(());
+                };
+                let Some(filter_val) =
+                    row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
+                else {
+                    return Err(());
+                };
+                if !crate::runtime::join_filter::compare_runtime_values(
+                    filter_val,
+                    coerced.as_ref(),
+                    CompareOp::Eq,
+                ) {
+                    return Ok(None);
+                }
+                let mut values = Vec::with_capacity(plan.out_col_indices.len());
+                for &ci in &plan.out_col_indices {
+                    let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
+                        return Err(());
+                    };
+                    values.push(v.clone());
+                }
+                Ok(Some(
+                    crate::storage::query::unified::UnifiedRecord::with_schema(
+                        Arc::clone(&plan.out_schema),
+                        values,
+                    ),
+                ))
+            }) else {
+                continue;
+            };
+            match outcome {
+                Ok(Some(rec)) => {
+                    records.push(rec);
+                    if plan.is_unique_index {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    fallback = true;
+                    break;
+                }
+            }
+        }
+
+        if fallback {
+            return None;
+        }
+        if (!plan.is_unique_index || records.is_empty())
+            && (!snap_mgr.is_idle_for_point_read()
+                || idx_store.indexed_mutation_active_for(&plan.table))
+        {
+            return None;
+        }
+        if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
+            return None;
+        }
+
+        Some(Ok(RuntimeQueryResult {
+            query: query.to_string(),
+            mode: reddb_rql::modes::QueryMode::Sql,
+            statement: "select",
+            engine: "runtime-table",
+            result: crate::storage::query::unified::UnifiedResult {
+                columns: plan.out_columns.clone(),
+                records,
+                stats: crate::storage::query::unified::QueryStats {
+                    rows_scanned: scanned,
+                    ..Default::default()
+                },
+                pre_serialized_json: None,
+            },
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        }))
+    }
+
+    fn execute_fast_int_in_lookup_plan(
+        &self,
+        query: &str,
+        plan: &FastPointLookupPlan,
+        sorted_ints: &[i64],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if sorted_ints.is_empty() {
+            return None;
+        }
+        if self.is_rls_enabled(&plan.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
+        {
+            return None;
+        }
+        let idx_store = self.index_store_ref();
+        if !idx_store.collection_indexes_queryable(&plan.table) {
+            return None;
+        }
+        // Only integer/bigint/uint columns can use the direct i64 key path.
+        match plan.filter_col_type {
+            Some(DataType::Integer | DataType::BigInt) | None => {}
+            Some(DataType::UnsignedInteger) => {
+                if sorted_ints[0] < 0 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let store = self.inner.db.snapshot().store();
+        let manager = store.get_collection(&plan.table)?;
+        if manager.has_backing() {
+            return None;
+        }
+        if let Some(current_schema) = manager.column_schema() {
+            if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
+                && current_schema.as_slice() != plan.expected_row_schema.as_slice()
+            {
+                return None;
+            }
+        }
+
+        let snap_mgr = self.snapshot_manager();
+        let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
+
+        // Encode all integer keys on stack (8 bytes each) and probe the hash
+        // index under ONE read lock in ONE pass.
+        let encoded_keys: Vec<[u8; 8]> = sorted_ints.iter().map(|n| n.to_le_bytes()).collect();
+        let mut candidates: Vec<crate::storage::unified::EntityId> =
+            Vec::with_capacity(sorted_ints.len());
+        let resident_ok = idx_store
+            .hash
+            .lookup_resident_many_with(
+                &plan.table,
+                &plan.hash_index_name,
+                encoded_keys.iter().map(|k| k.as_slice()),
+                |slice| candidates.extend_from_slice(slice),
+            )
+            .ok()?;
+        resident_ok?;
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+
+        let row_limit = plan.limit.unwrap_or(usize::MAX);
+        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> =
+            Vec::with_capacity(candidates.len().min(row_limit));
+        let mut seen_logical: Vec<crate::storage::unified::EntityId> =
+            Vec::with_capacity(candidates.len().min(row_limit));
+        let mut fallback = false;
+        let mut scanned = 0u64;
+
+        manager.for_each_id(&candidates, |_, entity| {
+            if fallback || records.len() >= row_limit {
+                return;
+            }
+            scanned += 1;
+            let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
+            else {
+                fallback = true;
+                return;
+            };
+            if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                return;
+            }
+            let Some(row) = entity.data.as_row() else {
+                fallback = true;
+                return;
+            };
+            let Some(filter_val) = row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
+            else {
+                fallback = true;
+                return;
+            };
+            let Some(col_int) = extract_int_value(filter_val) else {
+                return;
+            };
+            if sorted_ints.binary_search(&col_int).is_err() {
+                return;
+            }
+            let logical = entity.logical_id();
+            if seen_logical.contains(&logical) {
+                return;
+            }
+            seen_logical.push(logical);
+            let mut values = Vec::with_capacity(plan.out_col_indices.len());
+            for &ci in &plan.out_col_indices {
+                let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
+                    fallback = true;
+                    return;
+                };
+                values.push(v.clone());
+            }
+            records.push(crate::storage::query::unified::UnifiedRecord::with_schema(
+                Arc::clone(&plan.out_schema),
+                values,
+            ));
+        });
+
+        if fallback {
+            return None;
+        }
+        if (!plan.is_unique_index || records.len() < sorted_ints.len())
+            && (!snap_mgr.is_idle_for_point_read()
+                || idx_store.indexed_mutation_active_for(&plan.table)
+                || idx_store.has_pending_insert_publications(&plan.table))
+        {
+            return None;
+        }
+        if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
+            return None;
+        }
+
+        Some(Ok(RuntimeQueryResult {
+            query: query.to_string(),
+            mode: reddb_rql::modes::QueryMode::Sql,
+            statement: "select",
+            engine: "runtime-table",
+            result: crate::storage::query::unified::UnifiedResult {
+                columns: plan.out_columns.clone(),
+                records,
+                stats: crate::storage::query::unified::QueryStats {
+                    rows_scanned: scanned,
+                    ..Default::default()
+                },
+                pre_serialized_json: None,
+            },
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        }))
+    }
+
+    fn resolve_fast_range_limit_plan(&self, template: &str) -> Option<Arc<FastRangeLimitPlan>> {
+        let epoch = self.ddl_epoch();
+        {
+            let cache = self.inner.fast_range_limit_cache.read();
+            if let Some(entry) = cache.get(template) {
+                if entry.epoch == epoch {
+                    return entry.plan.clone();
+                }
+            }
+        }
+        enum CompileOutcome {
+            Eligible(Arc<FastRangeLimitPlan>),
+            Ineligible,
+            RetryLater,
+        }
+        let outcome = match self.compile_fast_range_limit_plan(template) {
+            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
+            Some(Err(())) => CompileOutcome::RetryLater,
+            None => CompileOutcome::Ineligible,
+        };
+        match outcome {
+            CompileOutcome::RetryLater => None,
+            CompileOutcome::Eligible(plan) => {
+                let mut cache = self.inner.fast_range_limit_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
+                    cache.clear();
+                }
+                cache.insert(
+                    template.to_string(),
+                    FastRangeLimitCacheEntry {
+                        epoch,
+                        plan: Some(Arc::clone(&plan)),
+                    },
+                );
+                Some(plan)
+            }
+            CompileOutcome::Ineligible => {
+                let mut cache = self.inner.fast_range_limit_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
+                    cache.clear();
+                }
+                cache.insert(
+                    template.to_string(),
+                    FastRangeLimitCacheEntry { epoch, plan: None },
+                );
+                None
+            }
+        }
+    }
+
+    fn compile_fast_range_limit_plan(
+        &self,
+        template: &str,
+    ) -> Option<Result<Arc<FastRangeLimitPlan>, ()>> {
+        let trimmed = template.trim();
+        let head = trimmed.get(..6)?;
+        if !head.eq_ignore_ascii_case("SELECT") {
+            return None;
+        }
+        let parsed = reddb_rql::modes::parse_multi(template).ok()?;
+        let QueryExpr::Table(tq) = parsed else {
+            return None;
+        };
+        if !matches!(tq.source, None | Some(TableSource::Name(_))) {
+            return None;
+        }
+        if tq.table.is_empty()
+            || tq.table.eq_ignore_ascii_case("any")
+            || tq.table.starts_with("red.")
+            || tq.table.starts_with("information_schema.")
+            || tq.table.starts_with("pg_")
+        {
+            return None;
+        }
+        if !tq.group_by.is_empty()
+            || !tq.group_by_exprs.is_empty()
+            || tq.having.is_some()
+            || tq.having_expr.is_some()
+            || tq.offset_param.is_some()
+            || tq.limit_param.is_some()
+            || tq.distinct
+            || !tq.distinct_on.is_empty()
+            || tq.expand.is_some()
+            || tq.as_of.is_some()
+            || tq.sessionize.is_some()
+            || !tq.grouping_sets.is_empty()
+        {
+            return None;
+        }
+        let limit = usize::try_from(tq.limit?).ok()?;
+        let offset = usize::try_from(tq.offset.unwrap_or(0)).ok()?;
+        if limit == 0 || offset.saturating_add(limit) > FAST_RANGE_LIMIT_MAX_WINDOW {
+            return None;
+        }
+        if self.inner.views.read().contains_key(&tq.table)
+            || self.inner.foreign_tables.is_foreign_table(&tq.table)
+            || self.is_rls_enabled(&tq.table)
+            || self.vcs_is_versioned(&tq.table).unwrap_or(true)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&tq.table)
+        {
+            return None;
+        }
+
+        let table_name = tq.table.as_str();
+        let table_alias = tq.alias.as_deref();
+        let matches_table = |qualifier: &str| -> bool {
+            qualifier.is_empty() || qualifier == table_name || table_alias == Some(qualifier)
+        };
+        let extract_col = |expr: &Expr| -> Option<String> {
+            match expr {
+                Expr::Column {
+                    field: FieldRef::TableColumn { table, column },
+                    ..
+                } if matches_table(table) && !column.contains('.') && !column.starts_with('_') => {
+                    Some(column.clone())
+                }
+                _ => None,
+            }
+        };
+        let extract_eq_param = |expr: &Expr| -> Option<(String, usize)> {
+            let Expr::BinaryOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } = expr
+            else {
+                return None;
+            };
+            match (lhs.as_ref(), rhs.as_ref()) {
+                (col_expr, Expr::Parameter { index, .. })
+                | (Expr::Parameter { index, .. }, col_expr)
+                    if *index < 3 =>
+                {
+                    Some((extract_col(col_expr)?, *index))
+                }
+                _ => None,
+            }
+        };
+        let extract_between_params = |expr: &Expr| -> Option<(String, usize, usize)> {
+            let inner = match expr {
+                Expr::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                    ..
+                } => match (lhs.as_ref(), rhs.as_ref()) {
+                    (
+                        other,
+                        Expr::Literal {
+                            value: Value::Boolean(true),
+                            ..
+                        },
+                    )
+                    | (
+                        Expr::Literal {
+                            value: Value::Boolean(true),
+                            ..
+                        },
+                        other,
+                    ) => other,
+                    _ => expr,
+                },
+                _ => expr,
+            };
+            let Expr::Between {
+                target,
+                low,
+                high,
+                negated: false,
+                ..
+            } = inner
+            else {
+                return None;
+            };
+            let col = extract_col(target)?;
+            let (Expr::Parameter { index: lo_idx, .. }, Expr::Parameter { index: hi_idx, .. }) =
+                (low.as_ref(), high.as_ref())
+            else {
+                return None;
+            };
+            if *lo_idx < 3 && *hi_idx < 3 {
+                Some((col, *lo_idx, *hi_idx))
+            } else {
+                None
+            }
+        };
+
+        let Expr::BinaryOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } = tq.where_expr.as_ref()?
+        else {
+            return None;
+        };
+        let ((eq_col, eq_param_idx), (range_col, lo_param_idx, hi_param_idx)) =
+            if let (Some(eq), Some(bw)) = (extract_eq_param(lhs), extract_between_params(rhs)) {
+                (eq, bw)
+            } else if let (Some(bw), Some(eq)) =
+                (extract_between_params(lhs), extract_eq_param(rhs))
+            {
+                (eq, bw)
+            } else {
+                return None;
+            };
+        if eq_param_idx == lo_param_idx
+            || eq_param_idx == hi_param_idx
+            || lo_param_idx == hi_param_idx
+        {
+            return None;
+        }
+
+        // Validate ORDER BY: empty, `<range_col> [ASC|DESC]`, or
+        // `<range_col> [ASC|DESC], <tie_col> [ASC|DESC]`.
+        // Note: `BETWEEN $lo AND $hi` guarantees `range_col IS NOT NULL`, so
+        // `primary.nulls_first` (which defaults to `true` for `DESC`) cannot
+        // affect ordering; for `secondary`, NULL tie-break values fall back at
+        // execution time so both `NULLS FIRST` and `NULLS LAST` stay exact.
+        let (descending, tie_break_col) = match tq.order_by.as_slice() {
+            [] => (false, None),
+            [primary] => {
+                if primary.expr.is_some() {
+                    return None;
+                }
+                let FieldRef::TableColumn { table, column } = &primary.field else {
+                    return None;
+                };
+                if !matches_table(table) || column != &range_col {
+                    return None;
+                }
+                (!primary.ascending, None)
+            }
+            [primary, secondary] => {
+                if primary.expr.is_some() || secondary.expr.is_some() {
+                    return None;
+                }
+                let FieldRef::TableColumn {
+                    table: t1,
+                    column: c1,
+                } = &primary.field
+                else {
+                    return None;
+                };
+                let FieldRef::TableColumn {
+                    table: t2,
+                    column: c2,
+                } = &secondary.field
+                else {
+                    return None;
+                };
+                if !matches_table(t1)
+                    || c1 != &range_col
+                    || !matches_table(t2)
+                    || c2.contains('.')
+                    || c2.starts_with('_')
+                {
+                    return None;
+                }
+                (!primary.ascending, Some((c2.clone(), secondary.ascending)))
+            }
+            _ => return None,
+        };
+
+        if tq
+            .select_items
+            .iter()
+            .any(|item| matches!(item, reddb_rql::ast::SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
+        {
+            return None;
+        }
+
+        let contract = self.inner.db.snapshot().collection_contract_arc(&tq.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || contract.declared_columns.is_empty()
+            || contract
+                .declared_columns
+                .iter()
+                .any(|c| c.data_type.eq_ignore_ascii_case("secret"))
+        {
+            return None;
+        }
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(&tq.table) else {
+            return Some(Err(()));
+        };
+        if manager.has_backing() {
+            return None;
+        }
+        let row_schema = manager.column_schema().unwrap_or_else(|| {
+            Arc::new(
+                contract
+                    .declared_columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect(),
+            )
+        });
+        let eq_col_idx = row_schema.iter().position(|c| c == &eq_col)?;
+        let range_col_idx = row_schema.iter().position(|c| c == &range_col)?;
+        let tie_break = match tie_break_col {
+            Some((col, asc)) => Some((row_schema.iter().position(|c| c == &col)?, asc)),
+            None => None,
+        };
+        let resolve_col_type = |col_name: &str| {
+            contract
+                .declared_columns
+                .iter()
+                .find(|c| c.name == col_name)
+                .and_then(|c| {
+                    DataType::from_sql_name(&c.data_type)
+                        .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
+                })
+        };
+        let eq_col_type = resolve_col_type(&eq_col);
+        let range_col_type = resolve_col_type(&range_col);
+        if !matches!(
+            range_col_type,
+            Some(
+                DataType::Float | DataType::Integer | DataType::BigInt | DataType::UnsignedInteger
+            )
+        ) {
+            return None;
+        }
+
+        let idx_store = self.index_store_ref();
+        let comp_cols = [eq_col.clone(), range_col.clone()];
+        let access = if idx_store.sorted.has_composite_index(&tq.table, &comp_cols) {
+            RangeAccessPlan::CompositeBTree {
+                columns: comp_cols,
+                descending,
+            }
+        } else if let Some(idx) = idx_store.find_hash_index_for_column(&tq.table, &eq_col) {
+            RangeAccessPlan::EqHashTopK {
+                hash_index_name: Arc::from(idx.hash_lookup_name().as_ref()),
+                descending,
+            }
+        } else {
+            return None;
+        };
+
+        let projections = effective_table_projections(&tq);
+        if projections.is_empty() {
+            return None;
+        }
+        let mut out_columns = Vec::with_capacity(projections.len());
+        let mut out_schema_names: Vec<Arc<str>> = Vec::with_capacity(projections.len());
+        let mut out_col_indices = Vec::with_capacity(projections.len());
+        for proj in &projections {
+            match proj {
+                Projection::All => {
+                    for (si, col_name) in row_schema.iter().enumerate() {
+                        out_columns.push(col_name.clone());
+                        out_schema_names.push(Arc::from(col_name.as_str()));
+                        out_col_indices.push(si);
+                    }
+                }
+                Projection::Column(col)
+                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
+                {
+                    let si = row_schema.iter().position(|c| c == col)?;
+                    out_columns.push(col.clone());
+                    out_schema_names.push(Arc::from(col.as_str()));
+                    out_col_indices.push(si);
+                }
+                Projection::Alias(col, alias)
+                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
+                {
+                    let si = row_schema.iter().position(|c| c == col)?;
+                    out_columns.push(alias.clone());
+                    out_schema_names.push(Arc::from(alias.as_str()));
+                    out_col_indices.push(si);
+                }
+                Projection::Field(FieldRef::TableColumn { table, column }, alias)
+                    if matches_table(table)
+                        && !column.contains('.')
+                        && !column.starts_with('_') =>
+                {
+                    let si = row_schema.iter().position(|c| c == column)?;
+                    let label = alias
+                        .clone()
+                        .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
+                    out_columns.push(label.clone());
+                    out_schema_names.push(Arc::from(label.as_str()));
+                    out_col_indices.push(si);
+                }
+                _ => return None,
+            }
+        }
+        if out_columns.is_empty() {
+            return None;
+        }
+
+        Some(Ok(Arc::new(FastRangeLimitPlan {
+            table: tq.table,
+            access,
+            eq_col_idx,
+            eq_col_type,
+            eq_param_idx,
+            range_col_idx,
+            range_col_type,
+            lo_param_idx,
+            hi_param_idx,
+            tie_break,
+            out_columns,
+            out_schema: Arc::new(out_schema_names),
+            out_col_indices,
+            expected_row_schema: row_schema,
+            limit,
+            offset,
+        })))
+    }
+
+    fn execute_fast_range_limit_plan(
+        &self,
+        query: &str,
+        plan: &FastRangeLimitPlan,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if self.is_rls_enabled(&plan.table)
+            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
+        {
+            return None;
+        }
+        let idx_store = self.index_store_ref();
+        if !idx_store.collection_indexes_queryable(&plan.table) {
+            return None;
+        }
+        let eq_val = coerce_range_param(&params[plan.eq_param_idx], plan.eq_col_type)?;
+        let lo_val = coerce_range_param(&params[plan.lo_param_idx], plan.range_col_type)?;
+        let hi_val = coerce_range_param(&params[plan.hi_param_idx], plan.range_col_type)?;
+
+        let store = self.inner.db.snapshot().store();
+        let manager = store.get_collection(&plan.table)?;
+        if manager.has_backing() {
+            return None;
+        }
+        if let Some(current_schema) = manager.column_schema() {
+            if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
+                && current_schema.as_slice() != plan.expected_row_schema.as_slice()
+            {
+                return None;
+            }
+        }
+
+        let snap_mgr = self.snapshot_manager();
+        if !snap_mgr.is_idle_for_point_read()
+            || idx_store.indexed_mutation_active_for(&plan.table)
+            || idx_store.has_pending_insert_publications(&plan.table)
+        {
+            return None;
+        }
+        let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
+
+        // Empty range (`lo > hi`) returns 0 rows immediately.
+        if compare_values_ordering(lo_val.as_ref(), hi_val.as_ref()) == std::cmp::Ordering::Greater
+        {
+            return Some(Ok(RuntimeQueryResult {
+                query: query.to_string(),
+                mode: reddb_rql::modes::QueryMode::Sql,
+                statement: "select",
+                engine: "runtime-table",
+                result: crate::storage::query::unified::UnifiedResult {
+                    columns: plan.out_columns.clone(),
+                    records: Vec::new(),
+                    stats: crate::storage::query::unified::QueryStats::default(),
+                    pre_serialized_json: None,
+                },
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            }));
+        }
+
+        let need = plan.offset.saturating_add(plan.limit);
+        let mut scanned = 0u64;
+        let mut fallback = false;
+        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> =
+            Vec::with_capacity(plan.limit);
+
+        match &plan.access {
+            RangeAccessPlan::CompositeBTree {
+                columns,
+                descending,
+            } => {
+                let eq_key = crate::runtime::index_store::value_to_sorted_key(eq_val.as_ref())?;
+                let lo_key = crate::runtime::index_store::value_to_sorted_key(lo_val.as_ref())?;
+                let hi_key = crate::runtime::index_store::value_to_sorted_key(hi_val.as_ref())?;
+                let prefix = [eq_key];
+
+                // Collect visible matching `(range_val, optional_tie_val, EntityId)`
+                // stopping as soon as we have `need` rows AND have finished any
+                // tie group at the boundary (so `ORDER BY score DESC, id ASC` is
+                // 100% exact even when multiple rows share the boundary score).
+                let mut winners: Vec<(Value, Option<Value>, crate::storage::unified::EntityId)> =
+                    Vec::with_capacity(need.min(64) + 8);
+                let mut seen_logical: Vec<crate::storage::unified::EntityId> =
+                    Vec::with_capacity(need.min(64) + 8);
+                let mut boundary_val: Option<Value> = None;
+                let mut skip = 0usize;
+                let mut batch = [crate::storage::unified::EntityId::new(0); 64];
+                let mut batch_hits: Vec<(
+                    usize,
+                    Value,
+                    Option<Value>,
+                    crate::storage::unified::EntityId,
+                    crate::storage::unified::EntityId,
+                )> = Vec::with_capacity(64);
+
+                'scan: loop {
+                    let window_len = if boundary_val.is_some() {
+                        16
+                    } else {
+                        (need.saturating_sub(winners.len()).saturating_add(8)).clamp(16, 64)
+                    };
+                    let Some((copied, exhausted)) = idx_store.sorted.composite_prefix_range_window(
+                        &plan.table,
+                        columns,
+                        &prefix,
+                        lo_key.clone(),
+                        hi_key.clone(),
+                        *descending,
+                        skip,
+                        &mut batch[..window_len],
+                    ) else {
+                        return None;
+                    };
+                    if copied == 0 {
+                        break;
+                    }
+                    skip += copied;
+                    batch_hits.clear();
+
+                    manager.for_each_id(&batch[..copied], |pos, entity| {
+                        if fallback {
+                            return;
+                        }
+                        scanned += 1;
+                        let Some(visible) =
+                            snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
+                        else {
+                            fallback = true;
+                            return;
+                        };
+                        if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                            return;
+                        }
+                        let Some(row) = entity.data.as_row() else {
+                            fallback = true;
+                            return;
+                        };
+                        let Some(eq_field) =
+                            row_col_val(row, &plan.expected_row_schema, plan.eq_col_idx)
+                        else {
+                            fallback = true;
+                            return;
+                        };
+                        if !crate::runtime::join_filter::compare_runtime_values(
+                            eq_field,
+                            eq_val.as_ref(),
+                            CompareOp::Eq,
+                        ) {
+                            return;
+                        }
+                        let Some(rv) =
+                            row_col_val(row, &plan.expected_row_schema, plan.range_col_idx)
+                        else {
+                            fallback = true;
+                            return;
+                        };
+                        if rv.is_null()
+                            || compare_values_ordering(rv, lo_val.as_ref())
+                                == std::cmp::Ordering::Less
+                            || compare_values_ordering(rv, hi_val.as_ref())
+                                == std::cmp::Ordering::Greater
+                        {
+                            return;
+                        }
+                        let tie = match plan.tie_break {
+                            Some((ci, _)) => {
+                                let Some(tv) = row_col_val(row, &plan.expected_row_schema, ci)
+                                else {
+                                    fallback = true;
+                                    return;
+                                };
+                                if tv.is_null() {
+                                    fallback = true;
+                                    return;
+                                }
+                                Some(tv.clone())
+                            }
+                            None => None,
+                        };
+                        batch_hits.push((pos, rv.clone(), tie, entity.logical_id(), entity.id));
+                    });
+                    if fallback {
+                        return None;
+                    }
+                    batch_hits.sort_unstable_by_key(|(pos, _, _, _, _)| *pos);
+
+                    for (_, rv, tie, logical, eid) in batch_hits.drain(..) {
+                        if seen_logical.contains(&logical) {
+                            continue;
+                        }
+                        if let Some(ref bval) = boundary_val {
+                            if compare_values_ordering(&rv, bval) != std::cmp::Ordering::Equal {
+                                break 'scan;
+                            }
+                            seen_logical.push(logical);
+                            winners.push((rv, tie, eid));
+                        } else {
+                            seen_logical.push(logical);
+                            if winners.len() + 1 >= need {
+                                if plan.tie_break.is_some() {
+                                    boundary_val = Some(rv.clone());
+                                    winners.push((rv, tie, eid));
+                                } else {
+                                    winners.push((rv, tie, eid));
+                                    break 'scan;
+                                }
+                            } else {
+                                winners.push((rv, tie, eid));
+                            }
+                        }
+                    }
+                    if exhausted {
+                        break;
+                    }
+                }
+
+                if let Some((_, tie_asc)) = plan.tie_break {
+                    if winners.len() > 1 {
+                        let desc = *descending;
+                        winners.sort_by(|a, b| {
+                            let primary = compare_values_ordering(&a.0, &b.0);
+                            let primary = if desc { primary.reverse() } else { primary };
+                            if primary != std::cmp::Ordering::Equal {
+                                return primary;
+                            }
+                            match (&a.1, &b.1) {
+                                (Some(ta), Some(tb)) => {
+                                    let ord = compare_values_ordering(ta, tb);
+                                    if tie_asc {
+                                        ord
+                                    } else {
+                                        ord.reverse()
+                                    }
+                                }
+                                _ => std::cmp::Ordering::Equal,
+                            }
+                        });
+                    }
+                }
+
+                let start = plan.offset.min(winners.len());
+                let end = need.min(winners.len());
+                let chosen_ids: Vec<crate::storage::unified::EntityId> =
+                    winners[start..end].iter().map(|(_, _, id)| *id).collect();
+                let mut materialized: Vec<(usize, crate::storage::query::unified::UnifiedRecord)> =
+                    Vec::with_capacity(chosen_ids.len());
+                manager.for_each_id(&chosen_ids, |pos, entity| {
+                    if fallback {
+                        return;
+                    }
+                    let Some(row) = entity.data.as_row() else {
+                        fallback = true;
+                        return;
+                    };
+                    let mut values = Vec::with_capacity(plan.out_col_indices.len());
+                    for &ci in &plan.out_col_indices {
+                        let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
+                            fallback = true;
+                            return;
+                        };
+                        values.push(v.clone());
+                    }
+                    materialized.push((
+                        pos,
+                        crate::storage::query::unified::UnifiedRecord::with_schema(
+                            Arc::clone(&plan.out_schema),
+                            values,
+                        ),
+                    ));
+                });
+                if fallback || materialized.len() != chosen_ids.len() {
+                    return None;
+                }
+                materialized.sort_unstable_by_key(|(pos, _)| *pos);
+                records.extend(materialized.into_iter().map(|(_, rec)| rec));
+            }
+            RangeAccessPlan::EqHashTopK {
+                hash_index_name,
+                descending,
+            } => {
+                let eq_hash_key = encode_stack_hash_key(eq_val.as_ref())?;
+                let mut candidates = Vec::new();
+                let resident_ok = idx_store
+                    .hash
+                    .lookup_resident_with(
+                        &plan.table,
+                        hash_index_name,
+                        eq_hash_key.as_bytes(),
+                        |slice| candidates.extend_from_slice(slice),
+                    )
+                    .ok()?;
+                resident_ok?;
+
+                let mut matched: Vec<(Value, Option<Value>, crate::storage::unified::EntityId)> =
+                    Vec::with_capacity(candidates.len().min(need * 2));
+                let mut seen_logical: Vec<crate::storage::unified::EntityId> =
+                    Vec::with_capacity(candidates.len().min(need * 2));
+                manager.for_each_id(&candidates, |_, entity| {
+                    if fallback {
+                        return;
+                    }
+                    scanned += 1;
+                    let Some(visible) =
+                        snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
+                    else {
+                        fallback = true;
+                        return;
+                    };
+                    if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                        return;
+                    }
+                    let Some(row) = entity.data.as_row() else {
+                        fallback = true;
+                        return;
+                    };
+                    let Some(eq_field) =
+                        row_col_val(row, &plan.expected_row_schema, plan.eq_col_idx)
+                    else {
+                        fallback = true;
+                        return;
+                    };
+                    if !crate::runtime::join_filter::compare_runtime_values(
+                        eq_field,
+                        eq_val.as_ref(),
+                        CompareOp::Eq,
+                    ) {
+                        return;
+                    }
+                    let Some(rv) = row_col_val(row, &plan.expected_row_schema, plan.range_col_idx)
+                    else {
+                        fallback = true;
+                        return;
+                    };
+                    if rv.is_null()
+                        || compare_values_ordering(rv, lo_val.as_ref()) == std::cmp::Ordering::Less
+                        || compare_values_ordering(rv, hi_val.as_ref())
+                            == std::cmp::Ordering::Greater
+                    {
+                        return;
+                    }
+                    let logical = entity.logical_id();
+                    if seen_logical.contains(&logical) {
+                        return;
+                    }
+                    seen_logical.push(logical);
+                    let tie = match plan.tie_break {
+                        Some((ci, _)) => {
+                            let Some(tv) = row_col_val(row, &plan.expected_row_schema, ci) else {
+                                fallback = true;
+                                return;
+                            };
+                            if tv.is_null() {
+                                fallback = true;
+                                return;
+                            }
+                            Some(tv.clone())
+                        }
+                        None => None,
+                    };
+                    matched.push((rv.clone(), tie, entity.id));
+                });
+                if fallback {
+                    return None;
+                }
+                let desc = *descending;
+                let tie_asc = plan.tie_break.map(|(_, asc)| asc).unwrap_or(true);
+                let cmp = |a: &(Value, Option<Value>, crate::storage::unified::EntityId),
+                           b: &(Value, Option<Value>, crate::storage::unified::EntityId)| {
+                    let primary = compare_values_ordering(&a.0, &b.0);
+                    let primary = if desc { primary.reverse() } else { primary };
+                    if primary != std::cmp::Ordering::Equal {
+                        return primary;
+                    }
+                    match (&a.1, &b.1) {
+                        (Some(ta), Some(tb)) => {
+                            let ord = compare_values_ordering(ta, tb);
+                            if tie_asc { ord } else { ord.reverse() }
+                        }
+                        _ => std::cmp::Ordering::Equal,
+                    }
+                };
+                if matched.len() > need {
+                    matched.select_nth_unstable_by(need, cmp);
+                    matched.truncate(need);
+                }
+                matched.sort_by(cmp);
+
+                let start = plan.offset.min(matched.len());
+                let end = need.min(matched.len());
+                let chosen_ids: Vec<crate::storage::unified::EntityId> =
+                    matched[start..end].iter().map(|(_, _, id)| *id).collect();
+                let mut materialized: Vec<(usize, crate::storage::query::unified::UnifiedRecord)> =
+                    Vec::with_capacity(chosen_ids.len());
+                manager.for_each_id(&chosen_ids, |pos, entity| {
+                    if fallback {
+                        return;
+                    }
+                    let Some(row) = entity.data.as_row() else {
+                        fallback = true;
+                        return;
+                    };
+                    let mut values = Vec::with_capacity(plan.out_col_indices.len());
+                    for &ci in &plan.out_col_indices {
+                        let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
+                            fallback = true;
+                            return;
+                        };
+                        values.push(v.clone());
+                    }
+                    materialized.push((
+                        pos,
+                        crate::storage::query::unified::UnifiedRecord::with_schema(
+                            Arc::clone(&plan.out_schema),
+                            values,
+                        ),
+                    ));
+                });
+                if fallback || materialized.len() != chosen_ids.len() {
+                    return None;
+                }
+                materialized.sort_unstable_by_key(|(pos, _)| *pos);
+                records.extend(materialized.into_iter().map(|(_, rec)| rec));
+            }
+        }
+
+        if !snap_mgr.is_idle_for_point_read()
+            || idx_store.indexed_mutation_active_for(&plan.table)
+            || idx_store.has_pending_insert_publications(&plan.table)
+            || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
+        {
+            return None;
+        }
+
+        Some(Ok(RuntimeQueryResult {
+            query: query.to_string(),
+            mode: reddb_rql::modes::QueryMode::Sql,
+            statement: "select",
+            engine: "runtime-table",
+            result: crate::storage::query::unified::UnifiedResult {
+                columns: plan.out_columns.clone(),
+                records,
+                stats: crate::storage::query::unified::QueryStats {
+                    rows_scanned: scanned,
+                    ..Default::default()
+                },
+                pre_serialized_json: None,
+            },
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        }))
+    }
+
     /// Ultra-fast path: detect `SELECT * FROM table WHERE _entity_id = N` by string pattern
     /// and execute it without SQL parsing or planning. Returns None if pattern doesn't match.
     pub(crate) fn try_fast_entity_lookup(
@@ -50,14 +1949,14 @@ impl RedDBRuntime {
         // `execute_query` guarantees no scope override / no
         // transaction context is active. MVCC visibility is still
         // honoured against the current snapshot.
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let entity = store
             .get(
                 table_name,
                 crate::storage::unified::EntityId::new(entity_id),
             )
             .filter(entity_visible_under_current_snapshot)
-            .filter(|entity| self.inner.db.entity_visible_at_read(table_name, entity));
+            .filter(|entity| self.inner.db.snapshot().entity_visible_at_read(table_name, entity));
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
@@ -101,6 +2000,8 @@ impl RedDBRuntime {
 
     pub(crate) fn clear_cached_query_plans(&self) {
         self.inner.query_cache.write().clear();
+        self.inner.fast_point_lookup_cache.write().clear();
+        self.inner.fast_range_limit_cache.write().clear();
     }
 
     pub(crate) fn invalidate_plan_cache(&self) {
@@ -120,8 +2021,773 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn clear_table_planner_stats(&self, table: &str) {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         crate::storage::query::planner::stats_catalog::clear_table_stats(store.as_ref(), table);
         self.invalidate_plan_cache();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_indexed_point_lookup_honors_mvcc_ddl_null_and_cancellation() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE fp_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL)",
+        )
+        .expect("create");
+        // Querying before first insert must not negatively cache the plan.
+        let empty = rt
+            .execute_query_with_params(
+                "SELECT id, title FROM fp_items WHERE id = $1",
+                &[Value::BigInt(1)],
+            )
+            .expect("empty lookup");
+        assert!(empty.result.records.is_empty());
+
+        rt.execute_query(
+            "INSERT INTO fp_items (id, org_id, title, payload) VALUES \
+             (1, 10, 'alpha', 'p1'), (2, 10, 'beta', 'p2'), (3, 20, 'gamma', 'p3')",
+        )
+        .expect("seed");
+
+        // Parameterized lookup (both BigInt and coerced Integer).
+        let sql = "SELECT id, title FROM fp_items WHERE id = $1";
+        let r1 = rt
+            .execute_query_with_params(sql, &[Value::BigInt(2)])
+            .expect("param bigint");
+        assert_eq!(r1.result.columns, vec!["id", "title"]);
+        assert_eq!(r1.result.records.len(), 1);
+        assert_eq!(r1.result.records[0].get("id"), Some(&Value::BigInt(2)));
+        assert_eq!(
+            r1.result.records[0].get("title"),
+            Some(&Value::text("beta"))
+        );
+        let r2 = rt
+            .execute_query_with_params(sql, &[Value::Integer(3)])
+            .expect("param integer coerced");
+        assert_eq!(
+            r2.result.records[0].get("title"),
+            Some(&Value::text("gamma"))
+        );
+
+        // Literal ad-hoc lookup reuses the compiled fast point plan.
+        let lit = rt
+            .execute_query("SELECT id, title FROM fp_items WHERE id = 1")
+            .expect("literal lookup");
+        assert_eq!(lit.result.records.len(), 1);
+        assert_eq!(
+            lit.result.records[0].get("title"),
+            Some(&Value::text("alpha"))
+        );
+
+        // NULL parameter must never match.
+        let null_res = rt
+            .execute_query_with_params(sql, &[Value::Null])
+            .expect("null param");
+        assert!(null_res.result.records.is_empty());
+
+        // Missing key returns 0 rows.
+        let miss = rt
+            .execute_query_with_params(sql, &[Value::BigInt(999)])
+            .expect("miss");
+        assert!(miss.result.records.is_empty());
+
+        // Active uncommitted transaction on another connection must not leak
+        // uncommitted changes to autocommit reads, and must be visible to itself.
+        crate::runtime::mvcc::set_current_connection_id(910_001);
+        rt.execute_query("BEGIN").expect("begin");
+        rt.execute_query("UPDATE fp_items SET title = 'beta-tx' WHERE id = 2")
+            .expect("tx update");
+        let own = rt
+            .execute_query_with_params(sql, &[Value::BigInt(2)])
+            .expect("own tx read");
+        assert_eq!(
+            own.result.records[0].get("title"),
+            Some(&Value::text("beta-tx"))
+        );
+
+        crate::runtime::mvcc::set_current_connection_id(910_002);
+        let other = rt
+            .execute_query_with_params(sql, &[Value::BigInt(2)])
+            .expect("other read");
+        assert_eq!(
+            other.result.records[0].get("title"),
+            Some(&Value::text("beta"))
+        );
+
+        crate::runtime::mvcc::set_current_connection_id(910_001);
+        rt.execute_query("ROLLBACK").expect("rollback");
+        crate::runtime::mvcc::clear_current_connection_id();
+
+        // DELETE immediately hides the row.
+        rt.execute_query("DELETE FROM fp_items WHERE id = 1")
+            .expect("delete");
+        let after_del = rt
+            .execute_query("SELECT id, title FROM fp_items WHERE id = 1")
+            .expect("after delete");
+        assert!(after_del.result.records.is_empty());
+
+        // Cancelled RequestCancellation must abort the fast point lookup.
+        let cancel = crate::runtime::query_budget::RequestCancellation::new();
+        cancel.cancel();
+        let _scope = cancel.install();
+        let err = rt
+            .execute_query_with_params(sql, &[Value::BigInt(2)])
+            .expect_err("cancelled fast point lookup must fail");
+        assert!(matches!(
+            err,
+            RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")
+        ));
+    }
+
+    #[test]
+    fn hoisted_bulk_insert_uniqueness_and_medium_group_by_parity() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE gb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
+        )
+        .expect("create");
+
+        // Duplicate PK inside the same batch must fail cleanly.
+        let dup_batch = rt
+            .execute_query(
+                "INSERT INTO gb_items (id, org_id, score) VALUES (1, 1, 10.0), (1, 2, 20.0)",
+            )
+            .expect_err("duplicate in batch must fail");
+        assert!(
+            dup_batch
+                .to_string()
+                .contains("batch insert violates uniqueness rule"),
+            "unexpected error: {dup_batch}"
+        );
+
+        for base in (1..=2_000i64).step_by(500) {
+            let mut vals = Vec::with_capacity(500);
+            for i in base..=(base + 499).min(2_000) {
+                let org_id = (i % 50) + 1;
+                let score = (i % 100) as f64;
+                vals.push(format!("({i}, {org_id}, {score:.1})"));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO gb_items (id, org_id, score) VALUES {}",
+                vals.join(", ")
+            ))
+            .expect("seed 500");
+        }
+
+        // Duplicate PK against existing row must fail cleanly.
+        let dup_existing = rt
+            .execute_query("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)")
+            .expect_err("duplicate against existing must fail");
+        assert!(
+            dup_existing.to_string().to_lowercase().contains("unique")
+                || dup_existing.to_string().to_lowercase().contains("primary"),
+            "unexpected error: {dup_existing}"
+        );
+
+        // Single-pass L1 GROUP BY must match exact oracle (50 groups, 40 rows each).
+        let res = rt
+            .execute_query(
+                "SELECT org_id, COUNT(*) AS cnt, SUM(score) AS sum_s, AVG(score) AS avg_s \
+                 FROM gb_items GROUP BY org_id",
+            )
+            .expect("group by");
+        assert_eq!(res.result.records.len(), 50);
+        let total_cnt: i64 = res
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("cnt") {
+                Some(Value::Integer(n)) => *n,
+                other => panic!("unexpected cnt: {other:?}"),
+            })
+            .sum();
+        assert_eq!(total_cnt, 2_000);
+    }
+
+    #[test]
+    fn sql_table_update_preserves_columnar_schema_and_direct_join_fast_path() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE upd_orgs (id BIGINT PRIMARY KEY, plan VARCHAR(32) NOT NULL)",
+        )
+        .expect("create orgs");
+        rt.execute_query(
+            "CREATE TABLE upd_items (\
+                id BIGINT PRIMARY KEY, \
+                org_id BIGINT NOT NULL, \
+                score DOUBLE PRECISION NOT NULL, \
+                title VARCHAR(128) NOT NULL\
+            )",
+        )
+        .expect("create items");
+        rt.execute_query("INSERT INTO upd_orgs (id, plan) VALUES (1, 'pro'), (2, 'enterprise')")
+            .expect("insert orgs");
+        rt.execute_query(
+            "INSERT INTO upd_items (id, org_id, score, title) VALUES \
+             (1, 1, 100.0, 'a'), (2, 1, 600.0, 'b'), (3, 2, 700.0, 'c')",
+        )
+        .expect("insert items");
+
+        // Perform SQL UPDATEs — previously `kv_key` injected a phantom `"key"`
+        // field and downgraded `RowData` from shared `Arc<RowSchema>` to `HashMap`.
+        rt.execute_query("UPDATE upd_items SET score = 800.0 WHERE id = 1")
+            .expect("update id=1");
+        rt.execute_query("UPDATE upd_items SET score = 900.0 WHERE id = 3")
+            .expect("update id=3");
+
+        let store = rt.db().store();
+        let mgr = store.get_collection("upd_items").expect("upd_items mgr");
+        let expected_schema = mgr.column_schema().expect("column schema");
+        let mut live_checked = 0usize;
+        mgr.scan_for_each(None, |entity| {
+            if entity.xmax != 0 {
+                return true;
+            }
+            let row = entity
+                .data
+                .as_row()
+                .expect("SQL table row must remain EntityData::Row after UPDATE");
+            assert!(
+                row.named.is_none(),
+                "UPDATE must not downgrade columnar RowData into row.named HashMap: {:?}",
+                row.named
+            );
+            assert!(
+                row.get_field("key").is_none(),
+                "UPDATE must not inject synthetic 'key' column into SQL table"
+            );
+            assert!(
+                row.schema
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &expected_schema)),
+                "UPDATE must preserve shared Arc<RowSchema>"
+            );
+            live_checked += 1;
+            true
+        });
+        assert_eq!(live_checked, 3);
+
+        // Updated row lookup must still hit the compiled fast path & return updated value.
+        let fast = rt
+            .try_fast_param_indexed_lookup(
+                "SELECT id, score, title FROM upd_items WHERE id = $1",
+                &[Value::BigInt(1)],
+            )
+            .expect("fast point lookup must stay eligible after UPDATE")
+            .expect("lookup ok");
+        assert_eq!(fast.result.records.len(), 1);
+        assert_eq!(
+            fast.result.records[0].get("score"),
+            Some(&Value::Float(800.0))
+        );
+
+        // Direct INNER JOIN + WHERE + GROUP BY must return exact updated aggregates.
+        let join = rt
+            .execute_query(
+                "SELECT o.plan AS plan, COUNT(*) AS cnt, AVG(i.score) AS avg_s \
+                 FROM upd_items i INNER JOIN upd_orgs o ON i.org_id = o.id \
+                 WHERE i.score > 500.0 GROUP BY o.plan",
+            )
+            .expect("join after update");
+        assert_eq!(join.result.records.len(), 2);
+        let mut by_plan = std::collections::HashMap::new();
+        for rec in &join.result.records {
+            let plan = match rec.get("plan") {
+                Some(Value::Text(s)) => s.to_string(),
+                other => panic!("unexpected plan: {other:?}"),
+            };
+            let cnt = match rec.get("cnt") {
+                Some(Value::Integer(n)) => *n,
+                Some(Value::BigInt(n)) => *n,
+                other => panic!("unexpected cnt: {other:?}"),
+            };
+            by_plan.insert(plan, cnt);
+        }
+        assert_eq!(by_plan.get("pro"), Some(&2));
+        assert_eq!(by_plan.get("enterprise"), Some(&1));
+    }
+
+    #[test]
+    fn fast_point_lookup_stays_lock_free_on_untouched_rows_under_active_writer() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE conc_pk (id BIGINT PRIMARY KEY, name TEXT)")
+            .expect("create");
+        rt.execute_query("INSERT INTO conc_pk (id, name) VALUES (1, 'one'), (2, 'two')")
+            .expect("seed");
+
+        // Warm fast path cache.
+        let sql = "SELECT id, name FROM conc_pk WHERE id = $1";
+        let warm = rt
+            .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
+            .expect("warm fast path")
+            .expect("warm ok");
+        assert_eq!(warm.result.records.len(), 1);
+
+        // Simulate an active concurrent writer XID.
+        let snap_mgr = rt.snapshot_manager();
+        let active_xid = snap_mgr.begin();
+
+        // Reading untouched row id=2 via unique PK fast path must succeed without
+        // blocking or falling back even while `active_xid` is in flight.
+        let hit = rt
+            .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
+            .expect("unique PK lookup of untouched row must stay on fast path under active writer")
+            .expect("hit ok");
+        assert_eq!(hit.result.records.len(), 1);
+        assert_eq!(hit.result.records[0].get("name"), Some(&Value::text("two")));
+
+        // `await_real_writers_of` must wake via Condvar promptly on commit.
+        let snap_mgr_bg = Arc::clone(&snap_mgr);
+        let t0 = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            snap_mgr_bg.commit(active_xid);
+        });
+        assert!(snap_mgr.await_real_writers_of("conc_pk", std::time::Duration::from_secs(2)));
+        handle.join().expect("join writer");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "Condvar wakeup took unexpectedly long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn serverless_paged_vacuum_full_after_updates_and_80pct_delete_shrinks_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("svl_vac.rdb");
+        let opts = crate::RedDBOptions::persistent(&db_path)
+            .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+            .expect("serverless profile");
+        let rt = RedDBRuntime::with_options(opts).expect("open serverless");
+
+        rt.execute_query(
+            "CREATE TABLE sv_items (\
+                id BIGINT PRIMARY KEY, \
+                org_id BIGINT NOT NULL, \
+                score DOUBLE PRECISION NOT NULL, \
+                payload TEXT NOT NULL\
+            )",
+        )
+        .expect("create");
+        rt.execute_query("CREATE INDEX sv_items_org_score_idx ON sv_items (org_id, score)")
+            .expect("index");
+
+        for base in (1..=2_000i64).step_by(500) {
+            let mut vals = Vec::with_capacity(500);
+            for i in base..=(base + 499) {
+                vals.push(format!(
+                    "({i}, {}, {:.1}, 'payload-record-number-{i}-padding-for-multi-page-btree')",
+                    (i % 50) + 1,
+                    (i % 1000) as f64
+                ));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO sv_items (id, org_id, score, payload) VALUES {}",
+                vals.join(", ")
+            ))
+            .expect("insert 500");
+        }
+        rt.execute_query("VACUUM FULL").expect("initial compact");
+        let size_full = std::fs::metadata(&db_path).expect("meta full").len();
+
+        for i in 1..=30i64 {
+            rt.execute_query(&format!(
+                "UPDATE sv_items SET score = {}.5 WHERE id = {i}",
+                i * 10
+            ))
+            .expect("update");
+        }
+        rt.execute_query("DELETE FROM sv_items WHERE id > 400")
+            .expect("delete 80%");
+        rt.execute_query("VACUUM FULL").expect("vacuum full");
+
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM sv_items")
+            .expect("count");
+        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(400)));
+
+        let size_after = std::fs::metadata(&db_path).expect("meta after").len();
+        assert!(
+            size_after < size_full,
+            "serverless VACUUM FULL after UPDATE + 80% DELETE must shrink .rdb \
+             (before={size_full} bytes, after={size_after} bytes)"
+        );
+    }
+
+    #[test]
+    fn embedded_write_through_concurrent_point_updates_coalesce_and_survive_cold_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("embedded_concurrent_upd.rdb");
+        let opts = RedDBOptions::persistent(&db_path);
+
+        {
+            let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open embedded"));
+            rt.execute_query(
+                "CREATE TABLE emb_items (\
+                    id BIGINT PRIMARY KEY, \
+                    org_id BIGINT NOT NULL, \
+                    score DOUBLE PRECISION NOT NULL, \
+                    note TEXT NOT NULL\
+                )",
+            )
+            .expect("create");
+            rt.execute_query("CREATE INDEX emb_items_org_idx ON emb_items (org_id)")
+                .expect("idx");
+            let mut vals = Vec::with_capacity(200);
+            for i in 1..=200i64 {
+                vals.push(format!("({i}, {}, {i}.0, 'init-{i}')", (i % 10) + 1));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO emb_items (id, org_id, score, note) VALUES {}",
+                vals.join(", ")
+            ))
+            .expect("seed 200");
+
+            // 2 concurrent writers updating disjoint PK ranges + 2 concurrent readers.
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut handles = Vec::new();
+            for w in 0..2i64 {
+                let rt = Arc::clone(&rt);
+                handles.push(std::thread::spawn(move || {
+                    let start = w * 100 + 1;
+                    for id in start..(start + 100) {
+                        rt.execute_query(&format!(
+                            "UPDATE emb_items SET score = {}.5, note = 'upd-{id}' WHERE id = {id}",
+                            id * 10
+                        ))
+                        .expect("concurrent embedded point update");
+                    }
+                }));
+            }
+            let mut reader_handles = Vec::new();
+            for r in 0..2i64 {
+                let rt = Arc::clone(&rt);
+                let done = Arc::clone(&done);
+                reader_handles.push(std::thread::spawn(move || {
+                    let mut reads = 0usize;
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let id = ((reads as i64 + r * 37) % 200) + 1;
+                        let res = rt
+                            .execute_query(&format!(
+                                "SELECT id, score, note FROM emb_items WHERE id = {id}"
+                            ))
+                            .expect("concurrent embedded point read");
+                        assert_eq!(res.result.records.len(), 1);
+                        reads += 1;
+                    }
+                    assert!(reads > 0);
+                }));
+            }
+            for h in handles {
+                h.join().expect("writer join");
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            for h in reader_handles {
+                h.join().expect("reader join");
+            }
+        }
+
+        // Cold reopen from disk (replays embedded WAL + snapshot) and verify 100% durability.
+        let rt = RedDBRuntime::with_options(opts).expect("cold reopen embedded");
+        for id in [1i64, 50, 100, 101, 150, 200] {
+            let res = rt
+                .execute_query(&format!(
+                    "SELECT score, note FROM emb_items WHERE id = {id}"
+                ))
+                .expect("verify reopened row");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(
+                res.result.records[0].get("score"),
+                Some(&Value::Float((id * 10) as f64 + 0.5))
+            );
+            assert_eq!(
+                res.result.records[0].get("note"),
+                Some(&Value::text(format!("upd-{id}")))
+            );
+        }
+    }
+
+    #[test]
+    fn batched_boot_seeding_preserves_configs_and_contracts_across_cold_reopen() {
+        for (label, preset) in [
+            ("embedded", None),
+            (
+                "serverless",
+                Some(crate::storage::StorageDeployPreset::Serverless),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join(format!("boot_{label}.rdb"));
+            let mut opts = RedDBOptions::persistent(&db_path);
+            if let Some(p) = preset {
+                opts = opts
+                    .with_storage_profile(p.selection())
+                    .expect("storage profile");
+            }
+            {
+                let rt = RedDBRuntime::with_options(opts.clone()).expect("fresh boot");
+                assert_eq!(
+                    rt.db().store().get_config("storage.deploy.profile"),
+                    Some(Value::text(label)),
+                    "{label}: storage.deploy.profile must reflect active profile"
+                );
+                assert!(
+                    rt.db()
+                        .store()
+                        .get_config("ai.max_embedding_inputs")
+                        .is_some(),
+                    "{label}: ai config must be seeded"
+                );
+                assert!(
+                    rt.db().store().get_config("vcs.default_branch").is_some(),
+                    "{label}: vcs config must be seeded"
+                );
+                assert!(
+                    rt.db().store().get_config("durability.mode").is_some(),
+                    "{label}: critical matrix keys must be healed"
+                );
+                for sys_col in ["red.config", "red.vault", "red.control_events"] {
+                    assert!(
+                        rt.db().collection_contract(sys_col).is_some(),
+                        "{label}: system contract {sys_col} must be persisted"
+                    );
+                }
+            }
+            // Cold reopen and verify every seeded config and contract survived durably.
+            let reopened = RedDBRuntime::with_options(opts).expect("cold reopen");
+            assert_eq!(
+                reopened.db().store().get_config("storage.deploy.profile"),
+                Some(Value::text(label))
+            );
+            assert!(reopened
+                .db()
+                .store()
+                .get_config("ai.max_embedding_inputs")
+                .is_some());
+            assert!(reopened
+                .db()
+                .store()
+                .get_config("vcs.default_branch")
+                .is_some());
+            for sys_col in ["red.config", "red.vault", "red.control_events"] {
+                assert!(
+                    reopened.db().collection_contract(sys_col).is_some(),
+                    "{label}: system contract {sys_col} must survive cold reopen"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_canonical_key_and_change_event_stay_compact() {
+        assert!(
+            std::mem::size_of::<reddb_types::CanonicalKey>() <= 32,
+            "CanonicalKey regressed above 32B: {}",
+            std::mem::size_of::<reddb_types::CanonicalKey>()
+        );
+        assert!(
+            std::mem::size_of::<crate::replication::cdc::ChangeEvent>() <= 128,
+            "ChangeEvent regressed above 128B: {}",
+            std::mem::size_of::<crate::replication::cdc::ChangeEvent>()
+        );
+    }
+
+    #[test]
+    fn fast_range_limit_with_tie_breaker_matches_full_executor_after_updates() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
+        )
+        .expect("create table");
+        rt.execute_query("CREATE INDEX items_org_score_idx ON items (org_id, score)")
+            .expect("create composite index");
+
+        // Insert 120 rows for org_id=7 with deliberate duplicate scores so
+        // tie-breaking (`ORDER BY score DESC, id ASC`) across the LIMIT/OFFSET
+        // boundary is thoroughly exercised.
+        for i in 1..=120i64 {
+            let score = ((i % 25) as f64) * 10.0 + 50.0; // 50.0..290.0 with 4-5 ties per score
+            rt.execute_query(&format!(
+                "INSERT INTO items (id, org_id, score, title) VALUES ({i}, 7, {score}, 'item-{i}')"
+            ))
+            .expect("insert");
+        }
+        // Perform real UPDATEs and DELETEs to generate MVCC versions and index updates.
+        rt.execute_query("UPDATE items SET score = 260.0, title = 'updated-10' WHERE id = 10")
+            .expect("update");
+        rt.execute_query("DELETE FROM items WHERE id IN (2, 15, 25)")
+            .expect("delete");
+
+        let sql = "SELECT id, title, score FROM items WHERE org_id = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC, id ASC LIMIT 12 OFFSET 5";
+        let params = [Value::BigInt(7), Value::Float(100.0), Value::Float(270.0)];
+        let fast = rt
+            .try_fast_param_range_limit_lookup(sql, &params)
+            .expect("composite range fast path must fire")
+            .expect("fast range ok");
+        assert!(
+            fast.result.stats.rows_scanned < 90,
+            "composite .rev() scan must stop early (scanned={})",
+            fast.result.stats.rows_scanned
+        );
+
+        let full = rt
+            .execute_query(
+                "SELECT id, title, score FROM items WHERE org_id = 7 AND score BETWEEN 100.0 AND 270.0 ORDER BY score DESC, id ASC LIMIT 12 OFFSET 5",
+            )
+            .expect("full sql");
+        assert_eq!(fast.result.records.len(), full.result.records.len());
+        assert_eq!(fast.result.records.len(), 12);
+        for (idx, (f_rec, e_rec)) in fast
+            .result
+            .records
+            .iter()
+            .zip(full.result.records.iter())
+            .enumerate()
+        {
+            for col in ["id", "title", "score"] {
+                assert_eq!(
+                    f_rec.get(col),
+                    e_rec.get(col),
+                    "row {idx} col {col} mismatch between fast range and full SQL"
+                );
+            }
+        }
+
+        // Inside an explicit transaction, the fast path must return None so
+        // uncommitted writes are visible through the snapshot-retained executor.
+        rt.execute_query("BEGIN").expect("begin");
+        assert!(
+            rt.try_fast_param_range_limit_lookup(sql, &params).is_none(),
+            "fast range path must yield inside explicit transaction"
+        );
+        rt.execute_query("ROLLBACK").expect("rollback");
+    }
+
+    #[test]
+    fn fast_literal_in_lookup_matches_full_executor_and_rejects_not_in() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, title TEXT NOT NULL, score DOUBLE PRECISION NOT NULL)",
+        )
+        .expect("create table");
+        for i in 1..=50i64 {
+            rt.execute_query(&format!(
+                "INSERT INTO items (id, title, score) VALUES ({i}, 't-{i}', {}.5)",
+                i * 2
+            ))
+            .expect("insert");
+        }
+        rt.execute_query("UPDATE items SET title = 'changed-12' WHERE id = 12")
+            .expect("update");
+        rt.execute_query("DELETE FROM items WHERE id = 20")
+            .expect("delete");
+
+        // Includes duplicates (12 twice) and missing IDs (20 deleted, 999 absent).
+        let in_sql = "SELECT id, title FROM items WHERE id IN (3, 12, 12, 20, 35, 999, 1)";
+        let fast = rt
+            .try_fast_literal_in_lookup(in_sql)
+            .expect("literal IN fast path must fire")
+            .expect("fast IN ok");
+        let mut fast_rows: Vec<(i64, String)> = fast
+            .result
+            .records
+            .iter()
+            .map(|r| {
+                let id = extract_int_value(r.get("id").unwrap()).unwrap();
+                let title = match r.get("title").unwrap() {
+                    Value::Text(s) => s.to_string(),
+                    other => panic!("expected text title, got {other:?}"),
+                };
+                (id, title)
+            })
+            .collect();
+        fast_rows.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            fast_rows,
+            vec![
+                (1, "t-1".to_string()),
+                (3, "t-3".to_string()),
+                (12, "changed-12".to_string()),
+                (35, "t-35".to_string()),
+            ]
+        );
+
+        // `NOT IN` must never match the IN fast path.
+        assert!(
+            rt.try_fast_literal_in_lookup("SELECT id, title FROM items WHERE id NOT IN (1, 2, 3)")
+                .is_none(),
+            "NOT IN must fall back to the full SQL executor"
+        );
+        let not_in = rt
+            .execute_query("SELECT id FROM items WHERE id NOT IN (1, 2, 3)")
+            .expect("NOT IN full sql");
+        assert_eq!(not_in.result.records.len(), 46); // 50 - 1 deleted (20) - 3 excluded
+    }
+
+    #[test]
+    fn wave4_update_plan_cache_hits_and_bigint_point_update_preserves_columnar() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
+        )
+        .expect("create table");
+        for id in 1..=20i64 {
+            rt.execute_query(&format!(
+                "INSERT INTO accounts (id, balance, note) VALUES ({id}, {}, 'n-{id}')",
+                id * 100
+            ))
+            .expect("insert");
+        }
+        // Single-row INSERTs should already be stored in columnar layout (named == None).
+        let manager = rt
+            .db()
+            .store()
+            .get_collection("accounts")
+            .expect("accounts");
+        let mut columnar_rows = 0usize;
+        manager.for_each_entity(|e| {
+            if let crate::storage::EntityData::Row(row) = &e.data {
+                if row.named.is_none() && row.schema.is_some() {
+                    columnar_rows += 1;
+                }
+            }
+            true
+        });
+        assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
+
+        // Repeated normalized UPDATEs with different BIGINT PK literals must populate
+        // and reuse the normalized plan cache (`PlanCache::peek` on the read-lock hot
+        // path does not mutate `hits`, so verify the normalized shape entry exists
+        // and carries `parameter_count == 2` across all 10 varying literal updates).
+        for id in 1..=10i64 {
+            rt.execute_query(&format!(
+                "UPDATE accounts SET balance = {} WHERE id = {id}",
+                id * 1000
+            ))
+            .expect("update");
+        }
+        let (shape, binds) = crate::storage::query::planner::cache_key::normalize_and_extract(
+            "UPDATE accounts SET balance = 7000 WHERE id = 7",
+        );
+        assert_eq!(binds.len(), 2);
+        let cache = rt.inner.query_cache.read();
+        let cached = cache
+            .peek(&shape)
+            .expect("normalized UPDATE shape must be cached (not bypassed as volatile)");
+        assert_eq!(cached.parameter_count, 2);
+        drop(cache);
+        let check = rt
+            .execute_query("SELECT balance FROM accounts WHERE id = 7")
+            .expect("select updated");
+        assert_eq!(check.result.records.len(), 1);
+        assert_eq!(
+            check.result.records[0].get("balance"),
+            Some(&Value::BigInt(7000))
+        );
     }
 }

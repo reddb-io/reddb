@@ -49,6 +49,7 @@ pub(super) fn resolve_graph_node_properties(
             continue;
         };
         super::graph_tvf::visit_graph_materialization_entities(
+            &store,
             &manager,
             snapshot.as_ref(),
             crate::storage::unified::segment::GraphEntityKind::Node,

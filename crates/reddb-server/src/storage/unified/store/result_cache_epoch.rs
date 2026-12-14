@@ -473,6 +473,19 @@ impl UnifiedStore {
         &self,
         actions: &mut Vec<StoreWalAction>,
     ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
+        let mut extra = Vec::new();
+        let guard = self.append_result_cache_epoch_action_for(actions, &mut extra)?;
+        actions.extend(extra);
+        Ok(guard)
+    }
+
+    /// Borrowing variant that avoids cloning large `actions` slices (e.g.
+    /// 25k-row `BulkUpsertEntityRecords`) in embedded/grouped WAL commits.
+    pub(super) fn append_result_cache_epoch_action_for(
+        &self,
+        actions: &[StoreWalAction],
+        out: &mut Vec<StoreWalAction>,
+    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
         let state = &self.result_cache_epoch;
         let epoch = state.epoch.load(Ordering::SeqCst);
         if BOOT_SYSTEM_INFO_UPDATE.with(Cell::get)
@@ -483,6 +496,8 @@ impl UnifiedStore {
                 StoreWalAction::UpsertEntityRecord { collection, .. }
                 | StoreWalAction::DeleteEntityRecord { collection, .. }
                 | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
                 | StoreWalAction::RefreshCollection { collection, .. } => {
                     collection != CACHE_COLLECTION
                 }
@@ -516,13 +531,23 @@ impl UnifiedStore {
         entity.data = Self::result_cache_epoch_data(next, fenced);
         let action =
             StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
-        self.apply_replayed_action(&action, true)?;
+        if self.pager.is_none() || self.immutable_paged_base().unwrap_or(false) {
+            if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
+                manager.update(entity)?;
+            } else {
+                self.apply_replayed_action(&action, true)?;
+            }
+        } else {
+            self.apply_replayed_action(&action, true)?;
+        }
         let mut changed = HashSet::new();
         let scoped = actions.iter().all(|action| {
             let collection = match action {
                 StoreWalAction::UpsertEntityRecord { collection, .. }
                 | StoreWalAction::DeleteEntityRecord { collection, .. }
                 | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
                 | StoreWalAction::RefreshCollection { collection, .. } => collection,
                 StoreWalAction::CreateCollection { .. }
                 | StoreWalAction::DropCollection { .. }
@@ -558,7 +583,7 @@ impl UnifiedStore {
             history.pop_front();
         }
         state.epoch.store(next, Ordering::SeqCst);
-        actions.push(action);
+        out.push(action);
         drop(history);
         #[cfg(test)]
         let hook = state.on_pending.lock().clone();

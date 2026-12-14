@@ -22,14 +22,23 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter, Registry};
 
-/// Non-blocking buffer size — higher than the `tracing-appender`
-/// default of 128k because under log-heavy bursts (bulk imports,
-/// CDC storms) 128k drops lines silently via `DropCurrent`.
+/// Default non-blocking log channel capacity (lines per sink).
 ///
-/// 1M entries × ~200 bytes per event ≈ 200 MB worst-case RAM —
-/// fine for a server process, and dropped log lines are far more
-/// painful than the memory.
-const LOG_BUFFER_LINES: usize = 1_000_000;
+/// `crossbeam_channel::bounded` eagerly faults every 32-byte slot upfront, so
+/// 1,000,000 lines × 2 sinks (stderr + file) consumed 61 MiB of private USS
+/// even on an idle server. 8,192 lines (~256 KiB per sink, 512 KiB total)
+/// absorbs heavy log bursts while saving ~60.5 MiB of idle RAM per instance.
+/// Operators running extreme log volumes can override via
+/// `REDDB_LOG_BUFFER_LINES`.
+const DEFAULT_LOG_BUFFER_LINES: usize = 8_192;
+
+fn resolved_log_buffer_lines() -> usize {
+    std::env::var("REDDB_LOG_BUFFER_LINES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(DEFAULT_LOG_BUFFER_LINES)
+}
 
 pub mod admin_intent_log;
 pub mod janitor;
@@ -133,12 +142,13 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level_filter));
 
+    let log_buffer_lines = resolved_log_buffer_lines();
     // stderr — wrapped in `non_blocking` so the hot path never
     // blocks on `write(2)` syscalls. A dedicated thread owns the
     // stderr file descriptor and drains an MPSC channel; on a
     // full buffer we'd rather drop a line than stall a request.
     let (stderr_writer, stderr_worker) = NonBlockingBuilder::default()
-        .buffered_lines_limit(LOG_BUFFER_LINES)
+        .buffered_lines_limit(log_buffer_lines)
         .lossy(true)
         .finish(std::io::stderr());
 
@@ -158,7 +168,7 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
             } else {
                 let file_appender = tracing_appender::rolling::daily(dir, &cfg.file_prefix);
                 let (writer, guard) = NonBlockingBuilder::default()
-                    .buffered_lines_limit(LOG_BUFFER_LINES)
+                    .buffered_lines_limit(log_buffer_lines)
                     .lossy(true)
                     .finish(file_appender);
 

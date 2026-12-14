@@ -5,6 +5,34 @@ The browser package compiles the embedded Rust driver (`reddb-ffi` and
 as Node. The Worker hosts WASI file I/O, clocks and Web Crypto. Named
 databases hold an exclusive OPFS access handle until close.
 
+## Check the browser before opening a file
+
+The source build exposes `probeBrowser()`. It starts a disposable in-memory
+engine and checks Web Locks and synchronous OPFS write, flush and read in a
+dedicated Worker. It closes and removes its temporary file. Call it when
+choosing a storage mode, before opening an application database.
+
+```js
+import { probeBrowser } from '@reddb-io/browser'
+
+const { memory, persistent, reason } = await probeBrowser()
+if (!persistent) console.log('File storage unavailable', reason)
+```
+
+`memory` means the embedded engine could start. `persistent` means the
+file probe succeeded on this origin. Quota, retention and concurrent file
+ownership can still change. The probe does not request a persistent storage
+grant. It consumes a supplied `worker`, so use a fresh one for `connect`.
+Missing APIs, access denial, quota exhaustion and short I/O report
+`STORAGE_UNSUPPORTED`, `STORAGE_DENIED`, `STORAGE_QUOTA` and `STORAGE_IO`.
+Unexpected worker, asset and ABI failures reject the promise.
+
+Offer `memory://` only with the user's consent to lose changes on close.
+Retry `FILE_BUSY` after the other owner closes. The [SQL console](examples/embedded.html)
+demonstrates this choice. Serve it over HTTPS or trusted localhost.
+
+## Open a local file
+
 ```js
 import { connect } from '@reddb-io/browser'
 
@@ -66,6 +94,59 @@ query evaluator in a dedicated WebAssembly worker, persisting through a real
 OPFS sync access handle.
 Artifact storage requires a secure context, module workers, OPFS and Web Locks.
 The storage-independent runtime only needs module workers and WebAssembly.
+
+## Use the same engine outside a browser
+
+```js
+import { connectMemory } from '@reddb-io/browser/portable'
+
+const db = await connectMemory()
+try {
+  console.log((await db.query('SELECT $1 AS answer', 42)).rows)
+} finally {
+  await db.close()
+}
+```
+
+Node.js, Bun and Deno compile the bundled engine once per loaded SDK module,
+even for concurrent connections. Give Deno read permission for the installed
+package. Each call creates an isolated in-memory database. Calling `db.close()`
+releases the SDK's reference to that instance so its memory can be collected
+even if you keep the closed handle. There is no OPFS, native addon, provider access or
+background Worker. Queries execute on the calling thread. Move expensive
+queries to a dedicated worker in latency-sensitive applications.
+
+Hosts that import WASM as a compiled `WebAssembly.Module` can supply
+`connectMemory({ module })` with `@reddb-io/browser/engine.wasm` from the same
+package. Share the trusted module across requests and close each request's
+database. The [edge example](examples/edge/worker.js) uses this path. Run
+`pnpm exec workerd test examples/edge/test.capnp` from `packages/browser` after
+building the package. Managed edge platforms have their own size, CPU and
+memory limits. This check runs locally without a network binding.
+
+## Offline edits
+
+Use `syncTable` from `@reddb-io/browser/sync` for existing rows with an
+`id TEXT PRIMARY KEY`, a unique `revision TEXT NOT NULL` per edit and a
+nullable `body TEXT`. The embedded Rust engine reconciles one row at a time.
+It keeps pending drafts in the local database. Only `sync` needs a remote
+connection. Call it outside transactions with an authenticated RedDB client.
+
+```js
+import { syncTable } from '@reddb-io/browser/sync'
+
+const notes = syncTable(local, { table: 'notes', drafts: 'note_drafts' })
+await notes.prepare()
+await notes.sync(remote, 'one')
+await notes.edit(await notes.read('one'), 'Edited offline')
+const result = await notes.sync(remote, 'one')
+if (result.status === 'conflict') showBoth(result.draft, result.server)
+```
+
+Use a separate local file per server and account. Give each remote table
+its own draft table. See the [notes example](examples/offline-notes.md) for
+retries, tombstones and resolution. The general replication capability
+`sync` remains false.
 
 The target is a fully offline local database with a JavaScript/TypeScript API.
 The Rust/WASM engine ships with the package; local operation must not require a
@@ -276,6 +357,10 @@ profiles lack working CacheStorage, so Safari/iOS qualification remains pending.
 These adapters do not expose artifact storage or qualify complete offline apps.
 
 ## Build and verify
+
+The package follows the RedDB engine version. Stable releases test the packed
+tarball in Chromium before publishing it with the native drivers. To check the
+running engine, call `await db.invoke('version')` on an `openEmbedded()` session.
 
 Install the repository-pinned Rust toolchain, its `wasm32-unknown-unknown` target,
 and `wasm-bindgen-cli` **0.2.120**. Install workspace dependencies with pnpm.

@@ -265,6 +265,16 @@ pub struct RedDBOptions {
     /// the file upgrades its writer format; retain an unconverted downgrade copy.
     /// This is not a guarantee that every server workspace is memory-bounded.
     pub bounded_disk_residency: bool,
+    /// Directory this runtime owns for transient files (aggregate spill,
+    /// backup and lease staging). Claimed exclusively and emptied at open.
+    /// `None` uses `REDDB_TEMP_DIR`, else the system temp dir. A server sets
+    /// it on its data volume.
+    pub scratch_dir: Option<PathBuf>,
+    /// Maximum number of change events retained in the in-memory CDC ring
+    /// buffer. `None` checks `REDDB_CDC_BUFFER_CAPACITY`, falling back to
+    /// 16,384 for `Embedded`/`Serverless` profiles and 100,000 for
+    /// `PrimaryReplica`/`Cluster`.
+    pub cdc_buffer_capacity: Option<usize>,
 }
 
 impl fmt::Debug for RedDBOptions {
@@ -306,6 +316,8 @@ impl fmt::Debug for RedDBOptions {
             .field("storage_profile", &self.storage_profile)
             .field("memory_budget_bytes", &self.memory_budget_bytes)
             .field("bounded_disk_residency", &self.bounded_disk_residency)
+            .field("scratch_dir", &self.scratch_dir)
+            .field("cdc_buffer_capacity", &self.cdc_buffer_capacity)
             .finish()
     }
 }
@@ -346,6 +358,8 @@ impl Clone for RedDBOptions {
             layout_explicit: self.layout_explicit,
             memory_budget_bytes: self.memory_budget_bytes,
             bounded_disk_residency: self.bounded_disk_residency,
+            scratch_dir: self.scratch_dir.clone(),
+            cdc_buffer_capacity: self.cdc_buffer_capacity,
         }
     }
 }
@@ -394,6 +408,8 @@ impl Default for RedDBOptions {
             layout_explicit: false,
             memory_budget_bytes: None,
             bounded_disk_residency: false,
+            scratch_dir: None,
+            cdc_buffer_capacity: None,
         }
     }
 }
@@ -410,7 +426,9 @@ pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
 impl RedDBOptions {
     /// Whether the process opted into anonymous access at boot.
     pub(crate) fn no_auth_active(&self) -> bool {
-        self.metadata.get(NO_AUTH_META).is_some_and(|value| value == "true")
+        self.metadata
+            .get(NO_AUTH_META)
+            .is_some_and(|value| value == "true")
     }
 
     pub fn persistent<P: Into<PathBuf>>(path: P) -> Self {
@@ -569,6 +587,11 @@ impl RedDBOptions {
 
     pub fn with_export_retention(mut self, limit: usize) -> Self {
         self.export_retention = limit.max(1);
+        self
+    }
+
+    pub fn with_cdc_buffer_capacity(mut self, capacity: usize) -> Self {
+        self.cdc_buffer_capacity = Some(capacity);
         self
     }
 
@@ -904,6 +927,11 @@ pub enum RedDBError {
         lsn: u64,
         detail: String,
     },
+    /// Stale-ownership / non-owner cluster redirect (`MOVED`). Carries the
+    /// structured [`reddb_wire::MovedRedirect`] payload so HTTP (421), RedWire
+    /// (`MessageKind::MovedRedirect` 0x31), and gRPC (`FAILED_PRECONDITION` +
+    /// `x-reddb-moved` metadata) all emit canonical typed redirects.
+    MovedRedirect(reddb_wire::MovedRedirect),
     InvalidOperation(String),
     Engine(String),
     Catalog(String),
@@ -965,6 +993,16 @@ impl fmt::Display for RedDBError {
             Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
             Self::CommitUncertain { lsn, detail } => write!(f,
                 "commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed"),
+            Self::MovedRedirect(moved) => write!(
+                f,
+                "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
+                moved.collection,
+                moved.range_id,
+                moved.owner_addr,
+                moved.ownership_epoch,
+                moved.catalog_version,
+                moved.reason
+            ),
             Self::InvalidOperation(msg) => write!(f, "INVALID_OPERATION: {msg}"),
             Self::Engine(msg) => write!(f, "engine error: {msg}"),
             Self::Catalog(msg) => write!(f, "catalog error: {msg}"),

@@ -19,6 +19,7 @@ if (!env.CC_wasm32_wasip1 || !env.AR_wasm32_wasip1 || !env.WASI_SYSROOT) {
   env.WASI_SYSROOT ??= join(sdk, 'share', 'wasi-sysroot')
 }
 const args = ['rustc', '--locked', '-p', 'reddb-io-ffi', '--lib', '--release', '--target', 'wasm32-wasip1', '--',
+  '-C', 'strip=symbols',
   '-C', 'link-arg=-zstack-size=8388608', '-C', 'link-arg=--export=malloc', '-C', 'link-arg=--export=free']
 execFileSync('cargo', ['+' + toolchain, ...args], { cwd: root, stdio: 'inherit', env })
 mkdirSync(out, { recursive: true })

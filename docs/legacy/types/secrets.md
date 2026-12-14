@@ -73,7 +73,7 @@ Because the hash cannot be reversed, you compare a candidate against a stored
 check. It takes the `Password` column and a candidate `Text` value and returns
 a boolean.
 
-```
+```sql
 VERIFY_PASSWORD(password_column, 'candidate')
 ```
 

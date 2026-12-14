@@ -5,7 +5,12 @@ mod budget;
 mod sealed_series;
 use super::entity::{EntityId, UnifiedEntity};
 use super::metadata::{Metadata, MetadataValue};
-pub use sealed_series::{pack_checkpoint_records, AppendOnlyBlockPolicy};
+use reddb_file::native_value::ReplicaCompression;
+pub(super) use sealed_series::SealedBlockCache;
+pub use sealed_series::{
+    pack_checkpoint_records, sealed_record_outside_time_range, AppendOnlyBlockPolicy,
+    SealedTimeFilter,
+};
 
 fn read_entity(data: &[u8], version: u32) -> Result<UnifiedEntity, String> {
     super::entity_codec::read_entity_binary(data, &mut 0, version).map_err(invalid)
@@ -46,11 +51,25 @@ pub fn serialize_paged_entity_record(
     metadata: Option<&Metadata>,
     version: u32,
 ) -> Vec<u8> {
-    let mut writer = reddb_file::native_value::StorageValueWriter::default();
+    serialize_paged_entity_record_with_compression(entity, metadata, version, None)
+}
+
+pub type DenseCheckpointRows =
+    Box<dyn Fn(&UnifiedEntity) -> Option<ReplicaCompression> + Send + Sync>;
+
+/// Select the native value writer without changing entity or metadata framing.
+pub fn serialize_paged_entity_record_with_compression(
+    entity: &UnifiedEntity,
+    metadata: Option<&Metadata>,
+    version: u32,
+    compression: Option<ReplicaCompression>,
+) -> Vec<u8> {
+    use reddb_file::native_value::StorageValueWriter;
+    let mut writer = compression
+        .map(StorageValueWriter::for_replica)
+        .unwrap_or_default();
     let mut body = Vec::with_capacity(256);
-    super::entity_codec::write_entity_values(&mut body, entity, version, |out, v| {
-        writer.write(out, v)
-    });
+    super::entity_codec::write_entity_paged(&mut body, entity, version, &mut writer);
     let metadata = metadata
         .filter(|m| !m.is_empty())
         .map(|m| serialize_metadata(Some(m)));
@@ -75,7 +94,8 @@ pub fn deserialize_entity_record(
             &mut reddb_file::native_value::DecodeBudget::new(usize::MAX),
         )
         .map_err(invalid)?;
-        let selected = sealed_series::select_record(&block, frame.entity[0]).map_err(invalid)?;
+        let selected = sealed_series::select_record(&block, sealed_series::record_selector(&frame))
+            .map_err(invalid)?;
         return deserialize_entity_frame(selected, version);
     }
     deserialize_entity_frame(frame, version)
@@ -387,12 +407,29 @@ pub fn deserialize_entity_record_with_budget(
     version: u32,
     budget: &mut reddb_file::native_value::DecodeBudget,
 ) -> Result<(UnifiedEntity, Option<Metadata>), super::error::StoreError> {
+    deserialize_entity_record_with_sealed_cache(data, version, budget, None)
+}
+
+pub(super) fn deserialize_entity_record_with_sealed_cache(
+    data: &[u8],
+    version: u32,
+    budget: &mut reddb_file::native_value::DecodeBudget,
+    cache: Option<&mut SealedBlockCache>,
+) -> Result<(UnifiedEntity, Option<Metadata>), super::error::StoreError> {
     use super::error::StoreError;
     let frame = reddb_file::decode_native_entity_record_frame(data).map_err(decode_error)?;
     let unpacked;
     let frame = if let Some(frame) = frame.filter(sealed_series::is_sealed) {
-        unpacked = sealed_series::decompress(frame, budget)?;
-        Some(sealed_series::select_record(&unpacked, frame.entity[0])?)
+        let block = if let Some(cache) = cache {
+            cache.decode(frame, budget)?
+        } else {
+            unpacked = sealed_series::decompress(frame, budget)?;
+            &unpacked
+        };
+        Some(sealed_series::select_record(
+            block,
+            sealed_series::record_selector(&frame),
+        )?)
     } else {
         frame
     };

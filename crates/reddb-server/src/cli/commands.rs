@@ -141,17 +141,16 @@ pub fn all_commands() -> Vec<CommandDef> {
       flags: vec![
         FlagSchema::new("source").with_description("Closed, checkpointed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
-        FlagSchema::boolean("retain-canonical-system-config").with_description("Migrate a populated red_config tree into an empty red.config identity and retire the obsolete name"),
       ],
     },
     CommandDef {
       name: "recover-paged-wal",
       summary: "Replay a supported pending WAL against an isolated copy",
-      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--json]",
+      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--reconcile-legacy-runtime-catalogs] [--json]",
       flags: vec![
         FlagSchema::new("source").with_description("Closed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
-        FlagSchema::boolean("retain-canonical-system-config").with_description("On the isolated copy, retain red.config and reject WAL actions for red_config"),
+        FlagSchema::boolean("reconcile-legacy-runtime-catalogs").with_description("On the isolated copy, reconcile duplicate legacy/canonical runtime catalogs (planner stats, index descriptors, queue groups, materialized-view definitions); also runs without pending WAL"),
       ],
     },
     CommandDef {
@@ -443,6 +442,12 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("http-tls-key").with_description("Path to HTTPS server private key PEM"),
         FlagSchema::new("http-tls-client-ca")
             .with_description("Path to PEM CA bundle for client cert verification (mTLS)"),
+        FlagSchema::new("ws-allowed-origins").with_description(
+            "Comma-separated Origin allowlist for RedWire-over-WSS (/redwire); env REDDB_WS_ALLOWED_ORIGINS (default-deny when unset)",
+        ),
+        FlagSchema::new("ws-allowed-origin").with_description(
+            "Alias for --ws-allowed-origins (single or comma-separated Origin allowlist for /redwire)",
+        ),
         FlagSchema::new("wire-bind")
             .with_description("Explicit wire bind address (host:port or unix:///path/to/socket)"),
         FlagSchema::new("wire-tls-bind")
@@ -457,7 +462,13 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("role")
             .with_short('r')
             .with_description("Replication role")
-            .with_choices(&["standalone", "primary", "replica"])
+            .with_choices(&[
+                "standalone",
+                "primary",
+                "replica",
+                "witness",
+                "cluster-member",
+            ])
             .with_default("standalone"),
         storage_profile_flag(),
         storage_packaging_flag(),

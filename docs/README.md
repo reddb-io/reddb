@@ -2,13 +2,19 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
-The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) have receipts for the pinned RedDB Design System release. The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
+The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
+
+Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
+
+Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for images and tagged links. Both use the version of the Browser package in the build. A manual documentation rebuild sets `REDDB_SERVER_VERSION` to the latest published server version when `main` is ahead.
+
+Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
 
 ## Flight directory
 
 The documentation sample opens a browser-owned RedDB file with the full flight network. The itinerary and graph guides read directed edges from the local `flight_network` graph. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)
 
-To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the pinned browser Wasm writes a compressed native database image. The Data Explorer asks before downloading and restoring the sample into OPFS. After reload it reconnects to the local file. Deleting a database clears its queries from the current tab, and deleting the last file clears the session history. Existing documentation files import missing records in resumable transactions. The explorer reads collection models from `red.collections`. Countries use the `country_names` key–value collection and arrival guides use the `airport_guides` document collection. Opening an older sample copies its current rows into these collections once, including local edits. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Route edges store fares in euro cents and durations in minutes.
+To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the workspace Browser build writes a compressed native database image. The Data Explorer asks before downloading and restoring the sample into OPFS. After reload it reconnects to the local file. Deleting a database clears its queries from the current tab, and deleting the last file clears the session history. Existing documentation files import missing records in resumable transactions. The explorer reads collection models from `red.collections`. Countries use the `country_names` key–value collection and arrival guides use the `airport_guides` document collection. Opening an older sample copies its current rows into these collections once, including local edits. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Route edges store fares in euro cents and durations in minutes.
 
 ### Flight fare lab
 
@@ -18,22 +24,39 @@ The airport map reads `GEOPOINT` values from `flight_airport_points`. Its eight 
 
 The fare chart queries its local native time series and computes the three-quote moving average using the RedDB SQL window aggregate.
 
+## Consent
+
+The landing site and docs use the Svelte component and consent store from rio-lair’s `packages/consent/src/`. To update both vendored files and their receipt, run `node scripts/vendor-docs-consent.mjs <rio-lair-checkout> <full-commit-sha>`. Make component and persistence changes upstream. The docs configure analytics-only consent and load their GTM container after opt-in.
+
 ## Preview
 
-From the repository root, build the browser tools and serve the assembled site locally.
+Install the [Browser build prerequisites](../packages/browser/README.md#build-and-verify). From the repository root, build the browser tools and serve the assembled site locally.
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
+pnpm --filter @reddb-io/browser build
 pnpm --filter @reddb-io/browser-example build
 node packages/docs-site/build.mjs
 python -m http.server 8000 --bind 127.0.0.1 --directory dist/docs
 ```
 
-Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/docs.yml) tests the assembled pages and their Wasm examples before deployment.
+Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/release.yml) builds the playground from the tested npm tarball and checks the site in Chromium and Firefox. The [Pages workflow](../.github/workflows/docs.yml) deploys the verified site archive from `main`. To retry that deployment, dispatch it on `main` with `release_tag` set to the latest stable tag. Leave the tag blank for a documentation-only rebuild. On a topic branch, the workflow only builds and tests the site.
 
 ## Section search
 
-Pagefind builds one record per published heading under `types/`, `algorithms/`, `reference/directed-path-edges/` and `getting-started/postgresql/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
+Pagefind builds one record per published heading under `guide/`, `types/`, `algorithms/`, `reference/`, `engine/` and `deployment/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
+
+### WebMCP tools
+
+On HTTPS or localhost, browsers with WebMCP enabled can discover the following tools from the open documentation tab.
+
+| Tool | Inputs | Result |
+| --- | --- | --- |
+| `search_reddb_docs` | `query` (1–256 characters) | Up to five matching headings, section IDs and source URLs from this build's Pagefind index. |
+| `read_reddb_section` | `section` from a search hit | The indexed section text, its source URL and a lab link when the section provides one. Search again after a new build if an ID expires. |
+| `run_reddb_route_lab` | On the route selection page, choose `algorithm`, `source`, `targets` and the `direct` fare in euro cents. | Submits the same form as the reader, opens the drawer and returns SQL, native edge columns and rows, and the console's timing phases. Each run uses a fresh in-memory graph. |
+
+To try it, enable WebMCP testing in a compatible Chromium browser and open the docs. Ask your browser agent to find the signature of `directed_path_edges`, follow the linked lab and compare BFS with Dijkstra for LIS to either Rome airport at 16,000 cents. The reader and lab also work in browsers without WebMCP. [Chrome's WebMCP guide](https://developer.chrome.com/docs/ai/webmcp)
 
 ### Enable hosted DocSearch on docs.reddb.io
 
@@ -41,8 +64,8 @@ Pagefind builds one record per published heading under `types/`, `algorithms/`, 
 2. Create a dedicated documentation index. In the crawler created by onboarding, use the section URLs below as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
 
 ```js
-const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/reference/directed-path-edges/', 'https://docs.reddb.io/getting-started/postgresql/']
-const discoveryPatterns = startUrls.map(url => url + '**')
+const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/reference/', 'https://docs.reddb.io/engine/', 'https://docs.reddb.io/deployment/', 'https://docs.reddb.io/guide/getting-started/']
+const discoveryPatterns = startUrls.map(url => url.replace('/guide/getting-started/', '/guide/') + '**')
 const actions = [{
   indexName: 'YOUR_ASSIGNED_INDEX',
   pathsToMatch: discoveryPatterns,

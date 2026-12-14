@@ -49,10 +49,10 @@ pub fn push_value_tokens(tokens: &mut BTreeSet<String>, value: &Value) {
             push_text_tokens(tokens, &format!("e{id}"), false);
             push_text_tokens(tokens, &format!("{collection}:{id}"), false);
         }
-        Value::KeyRef(collection, key) => {
-            push_text_tokens(tokens, collection, false);
-            push_text_tokens(tokens, key, true);
-            push_text_tokens(tokens, &format!("{collection}:{key}"), true);
+        Value::KeyRef(pair) => {
+            push_text_tokens(tokens, &pair.0, false);
+            push_text_tokens(tokens, &pair.1, true);
+            push_text_tokens(tokens, &format!("{}:{}", pair.0, pair.1), true);
         }
         Value::TableRef(table) => push_text_tokens(tokens, table, false),
         Value::Json(bytes) => push_json_tokens(tokens, bytes),

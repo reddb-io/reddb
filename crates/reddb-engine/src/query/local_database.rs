@@ -17,6 +17,7 @@ use crate::{
 };
 use reddb_file::VfsFile;
 use reddb_rql::ast::{QueryExpr, TxnControl};
+use reddb_rql::InsertRowBuffers;
 use reddb_types::Value;
 use std::collections::HashMap;
 #[cfg(feature = "full")]
@@ -51,6 +52,7 @@ struct Transaction<T> {
 #[cfg(feature = "full")]
 pub struct LocalDatabase<F: VfsFile> {
     database: Database<ResidentStrategy<F>>,
+    insert_rows: InsertRowBuffers,
 }
 
 /// Bounded-page local SQL over the canonical `.rdb` pager and B-tree.
@@ -71,17 +73,19 @@ impl<F: VfsFile> LocalDatabase<F> {
     pub fn create(file: F, name: impl Into<PathBuf>, now_ms: u64) -> Result<Self> {
         Ok(Self {
             database: Database::create(ResidentStrategy::create(file, name, now_ms)?),
+            insert_rows: InsertRowBuffers::default(),
         })
     }
 
     pub fn open(file: F, name: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
             database: Database::open(ResidentStrategy::open(file, name)?)?,
+            insert_rows: InsertRowBuffers::default(),
         })
     }
 
     pub fn query(&mut self, sql: &str, now_ms: u64) -> Result<ScalarResult> {
-        self.database.query(sql, now_ms)
+        self.query_with_params(sql, &[], now_ms)
     }
 
     /// Host-side read operations honor the interrupted-publication fence.
@@ -119,7 +123,8 @@ impl<F: VfsFile> LocalDatabase<F> {
         parameters: &[Value],
         now_ms: u64,
     ) -> Result<ScalarResult> {
-        self.database.query_with_params(sql, parameters, now_ms)
+        self.database
+            .query_with_params(sql, parameters, now_ms, Some(&mut self.insert_rows))
     }
 
     pub fn into_inner(self) -> F {
@@ -141,7 +146,7 @@ impl<F: VfsFile + 'static> PagedLocalDatabase<F> {
     }
 
     pub fn query(&mut self, sql: &str, now_ms: u64) -> Result<ScalarResult> {
-        self.database.query(sql, now_ms)
+        self.query_with_params(sql, &[], now_ms)
     }
 
     pub fn query_with_params(
@@ -150,7 +155,9 @@ impl<F: VfsFile + 'static> PagedLocalDatabase<F> {
         parameters: &[Value],
         now_ms: u64,
     ) -> Result<ScalarResult> {
-        self.database.query_with_params(sql, parameters, now_ms)
+        // The bounded pager must not retain a batch of rows between calls.
+        self.database
+            .query_with_params(sql, parameters, now_ms, None)
     }
 
     pub fn catalog(&self) -> Result<ScalarResult> {
@@ -214,10 +221,6 @@ impl<S: StorageStrategy> Database<S> {
             contracts,
             transaction: None,
         })
-    }
-
-    fn query(&mut self, sql: &str, now_ms: u64) -> Result<ScalarResult> {
-        self.query_with_params(sql, &[], now_ms)
     }
 
     /// Host-side read operations must honor the same interrupted-publication fence.
@@ -342,8 +345,9 @@ impl<S: StorageStrategy> Database<S> {
         sql: &str,
         parameters: &[Value],
         now_ms: u64,
+        insert_rows: Option<&mut InsertRowBuffers>,
     ) -> Result<ScalarResult> {
-        let result = self.query_inner(sql, parameters, now_ms);
+        let result = self.query_inner(sql, parameters, now_ms, insert_rows);
         if result.is_err() {
             if let Some(transaction) = &mut self.transaction {
                 transaction.aborted = true;
@@ -357,17 +361,21 @@ impl<S: StorageStrategy> Database<S> {
         sql: &str,
         parameters: &[Value],
         now_ms: u64,
+        mut insert_rows: Option<&mut InsertRowBuffers>,
     ) -> Result<ScalarResult> {
         // Also fence staged reads after an ambiguous durable commit.
         self.check_healthy()?;
         if parameters.len() > MAX_QUERY_PARAMETERS {
             return Err(query_error("local SQL accepts at most 65536 parameters"));
         }
-        let statement = reddb_rql::parse_frontend(sql)
-            .map_err(LocalReadError::Parse)?
-            .into_query_expr();
-        let statement =
-            super::parameters::bind(&statement, parameters).map_err(LocalReadError::Parameters)?;
+        let statement = match insert_rows.as_deref_mut() {
+            Some(rows) => rows.parse_frontend(sql),
+            None => reddb_rql::parse_frontend(sql),
+        }
+        .map_err(LocalReadError::Parse)?
+        .into_query_expr();
+        let statement = super::parameters::bind_owned(statement, parameters)
+            .map_err(LocalReadError::Parameters)?;
         self.storage.admit(&statement)?;
         if matches!(
             statement,
@@ -395,6 +403,9 @@ impl<S: StorageStrategy> Database<S> {
             QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_) => {
                 let (resident, contracts) = self.visible()?;
                 let actions = mutation::plan(&statement, resident, contracts, now_ms)?;
+                if let (Some(rows), QueryExpr::Insert(insert)) = (insert_rows, statement) {
+                    rows.recycle(insert);
+                }
                 let count = actions.len();
                 if let Some(transaction) = &mut self.transaction {
                     if transaction.actions.len().checked_add(count).is_none_or(|count| count > super::local_read::LOCAL_READ_ROWS_MAX) {

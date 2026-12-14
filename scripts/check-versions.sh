@@ -64,6 +64,11 @@ check "crates/reddb-crypto"      "$(grep -m1 '^version' crates/reddb-crypto/Carg
 check "crates/reddb-file"        "$(grep -m1 '^version' crates/reddb-file/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-engine"      "$(grep -m1 '^version' crates/reddb-engine/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-mcu"         "$(grep -m1 '^version' crates/reddb-mcu/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+nano=crates/reddb-mcu/firmware/nano-esp32
+check "$nano" "$(grep -m1 '^version' "$nano/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+for package in reddb-mcu-nano-esp32 reddb-io-{mcu,engine,file,rql,types}; do
+  check "$nano/Cargo.lock $package" "$(lock_version "$nano/Cargo.lock" "$package")"
+done
 check "crates/reddb-rql"         "$(grep -m1 '^version' crates/reddb-rql/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-wire"        "$(grep -m1 '^version' crates/reddb-wire/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-grpc-proto"  "$(grep -m1 '^version' crates/reddb-grpc-proto/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -106,6 +111,7 @@ check "drivers/python/Cargo.lock reddb-io-client" "$(lock_version drivers/python
 check_optional "drivers/python/Cargo.lock reddb-io-client-connector" "$(lock_version drivers/python/Cargo.lock reddb-io-client-connector)"
 check "drivers/python/Cargo.lock reddb-io-python" "$(lock_version drivers/python/Cargo.lock reddb-io-python)"
 check "drivers/js (@reddb-io/sdk)"  "$(grep -m1 '"version"' drivers/js/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
+check "packages/browser (@reddb-io/browser)" "$(grep -m1 '"version"' packages/browser/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "drivers/bun (@reddb-io/client-bun)"  "$(grep -m1 '"version"' drivers/bun/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "packages/internal-asset-fetcher" "$(grep -m1 '"version"' packages/internal-asset-fetcher/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "packages/internal-bin-resolver"  "$(grep -m1 '"version"' packages/internal-bin-resolver/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"

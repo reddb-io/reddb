@@ -210,22 +210,25 @@ fn value_heap_bytes(value: &Value) -> usize {
 
 fn scalar_heap_bytes(value: &Value) -> usize {
     match value {
-        Value::Text(value) => arc_text_bytes(value),
+        Value::Text(value)
+        | Value::VectorRef(value, _)
+        | Value::RowRef(value, _)
+        | Value::DocRef(value, _) => arc_text_bytes(value),
         Value::Blob(value) | Value::Json(value) | Value::Secret(value) => value.capacity(),
         Value::Vector(value) => vector_slots(value),
         Value::NodeRef(value)
         | Value::EdgeRef(value)
-        | Value::VectorRef(value, _)
-        | Value::RowRef(value, _)
-        | Value::DocRef(value, _)
         | Value::TableRef(value)
         | Value::Email(value)
         | Value::Url(value)
         | Value::Password(value)
         | Value::DecimalText(value)
         | Value::AssetCode(value) => value.capacity(),
-        Value::KeyRef(collection, key) => collection.capacity().saturating_add(key.capacity()),
-        Value::Money { asset_code, .. } => asset_code.capacity(),
+        Value::KeyRef(pair) => std::mem::size_of::<(String, String)>()
+            .saturating_add(pair.0.capacity())
+            .saturating_add(pair.1.capacity()),
+        Value::Money(money) => std::mem::size_of::<reddb_types::MoneyValue>()
+            .saturating_add(money.asset_code.capacity()),
         Value::Array(_) => unreachable!("arrays use the bounded stack"),
         Value::Null
         | Value::Integer(_)

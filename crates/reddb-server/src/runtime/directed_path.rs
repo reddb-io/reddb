@@ -111,7 +111,7 @@ impl RedDBRuntime {
                 .map(String::from)
                 .to_vec(),
         );
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(graph) else {
             return Ok(result);
         };
@@ -121,6 +121,7 @@ impl RedDBRuntime {
         let mut ids = HashMap::new();
         let mut node_rls = HashMap::new();
         visit_graph_materialization_entities(
+            &store,
             &manager,
             snapshot.as_ref(),
             GraphEntityKind::Node,
@@ -140,6 +141,7 @@ impl RedDBRuntime {
         let mut adjacency = vec![Vec::new(); names.len()];
         let mut edge_rls = HashMap::new();
         visit_graph_materialization_entities(
+            &store,
             &manager,
             snapshot.as_ref(),
             GraphEntityKind::Edge,

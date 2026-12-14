@@ -94,8 +94,8 @@ function providerImports(memory, enabled) {
   }
 }
 
-// One instance per worker. Only the private preopened directory is visible to Rust.
-export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false, journal) {
+// Only the private preopened directory of each instance is visible to Rust.
+export async function openEmbeddedRuntime(source, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false, journal) {
   const root = preopen(access, created, journal)
   const env = ['TMPDIR=/tmp']
   if (allowProviderRequests === true) env.push('REDDB_BROWSER_PROVIDER_REQUESTS=1')
@@ -123,10 +123,13 @@ export async function openEmbeddedRuntime(binaryUrl, access, created = false, te
       },
     },
   }
-  const binary = await fetch(binaryUrl)
-  if (!binary.ok) throw new Error('Unable to load the embedded RedDB WebAssembly module')
-  const compiled = await WebAssembly.instantiateStreaming(binary, imports)
-  instance = compiled.instance
+  if (source instanceof WebAssembly.Module) {
+    instance = await WebAssembly.instantiate(source, imports)
+  } else {
+    const binary = await fetch(source)
+    if (!binary.ok) throw new Error('Unable to load the embedded RedDB WebAssembly module')
+    instance = (await WebAssembly.instantiateStreaming(binary, imports)).instance
+  }
   host.initialize(instance)
   const api = instance.exports
   if (api.reddb_abi_version() !== 1) throw new Error('Unsupported RedDB embedded ABI')

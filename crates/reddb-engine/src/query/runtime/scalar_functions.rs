@@ -196,10 +196,49 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
             }
             Some(Value::Null)
         }
+        "NULLIF" | "GREATEST" | "LEAST" => {
+            let function = reddb_types::conditional::ConditionalFunction::from_name(func_name)?;
+            let arguments = args
+                .iter()
+                .map(|arg| {
+                    host.resolve_argument(arg, source).or_else(|| match arg {
+                        // An outer join can leave a column absent from the runtime row.
+                        Projection::Field(_, _) => Some(Value::Null),
+                        Projection::Column(column) | Projection::Alias(column, _)
+                            if !column.starts_with("LIT:") =>
+                        {
+                            Some(Value::Null)
+                        }
+                        _ => None,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            function.evaluate(&arguments)
+        }
+        func_name if reddb_types::sql_array::is_array_function(func_name) => {
+            let values = args
+                .iter()
+                .map(|argument| host.resolve_argument(argument, source))
+                .collect::<Option<Vec<_>>>()?;
+            reddb_types::sql_array::evaluate_array_function(func_name, &values).ok()
+        }
+        name if reddb_rql::sql_lowering::is_sql_json_function(name) => {
+            let values = (0..args.len())
+                .map(|index| resolve_scalar_arg(args, index, source))
+                .collect::<Option<Vec<_>>>()?;
+            super::sql_json::evaluate(name, &values)
+        }
+        name if reddb_rql::sql_lowering::is_sql_temporal_function(name) => {
+            let values = (0..args.len())
+                .map(|index| resolve_scalar_arg(args, index, source))
+                .collect::<Option<Vec<_>>>()?;
+            super::temporal::sql_temporal_function(name, &values)
+        }
         "CRON" | "CRON_NEXT" | "CRON_OVERLAPS" | "TEMPERATURE" | "TEMPERATURE_UNIT"
         | "TEMPERATURE_VALUE" | "JSON_PARSE" | "JSON_EXTRACT" | "JSON_EXTRACT_TEXT"
         | "CONTAINS" | "JSON_SET" | "JSON_ARRAY_LENGTH" | "JSON_TYPEOF" | "JSON_VALID"
-        | "JSON_ARRAY" | "JSON_OBJECT" => {
+        | "JSON_ARRAY" | "JSON_OBJECT" | "STARTS_WITH" | "STRPOS" | "ASCII" | "CHR"
+        | "TRANSLATE" | "SPLIT_PART" | "__COLLATE_C" | "ILIKE" => {
             let values = (0..args.len())
                 .map(|index| resolve_scalar_arg(args, index, source))
                 .collect::<Option<Vec<_>>>()?;
@@ -211,15 +250,15 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
         }
         "MONEY" => money_from_scalar_args(host, args, source),
         "MONEY_ASSET" => match resolve_scalar_arg(args, 0, source)? {
-            Value::Money { asset_code, .. } => Some(Value::AssetCode(asset_code)),
+            Value::Money(money) => Some(Value::AssetCode(money.asset_code)),
             _ => Some(Value::Null),
         },
         "MONEY_MINOR" => match resolve_scalar_arg(args, 0, source)? {
-            Value::Money { minor_units, .. } => Some(Value::BigInt(minor_units)),
+            Value::Money(money) => Some(Value::BigInt(money.minor_units)),
             _ => Some(Value::Null),
         },
         "MONEY_SCALE" => match resolve_scalar_arg(args, 0, source)? {
-            Value::Money { scale, .. } => Some(Value::Integer(i64::from(scale))),
+            Value::Money(money) => Some(Value::Integer(i64::from(money.scale))),
             _ => Some(Value::Null),
         },
         "SUBSTRING" | "SUBSTR" => {

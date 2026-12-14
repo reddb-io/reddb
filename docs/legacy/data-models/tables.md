@@ -189,6 +189,23 @@ CREATE TABLE sessions (
 ) WITH TTL 60m
 ```
 
+### Retention by a Table Column
+
+Choose a declared temporal `NOT NULL` column to expire rows based on their
+data. For example, if `events.occurred_at` is a timestamp:
+
+```sql
+ALTER TABLE events SET RETENTION 30 DAYS ON occurred_at;
+```
+
+At the deadline, rows stop appearing in queries even when the projection
+omits the retention column. The background sweeper reclaims them in batches.
+Older rows that predate the addition of the column stay visible until the
+column has a value. A later `SET RETENTION` without `ON` updates the duration while keeping the
+selected column. Tables with existing inferred policies keep their original
+column resolution. Use `WITH TTL` for expiration based on the time the row was
+inserted.
+
 ### Append-Only Tables
 
 When the table must reject `UPDATE` / `DELETE` at parse time (audit

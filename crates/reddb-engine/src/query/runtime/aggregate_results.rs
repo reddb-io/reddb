@@ -8,7 +8,7 @@ use crate::query::runtime::projection::{
     expression_uses_secret, projection_name, projection_uses_secret,
 };
 use crate::query::unified::{UnifiedRecord, UnifiedResult};
-use reddb_rql::ast::{Filter, OrderByClause, Projection, TableQuery};
+use reddb_rql::ast::{Expr, Filter, OrderByClause, Projection, TableQuery};
 use reddb_types::Value;
 
 pub trait AggregateResultHost: AggregateHost {
@@ -31,6 +31,11 @@ pub trait AggregateResultHost: AggregateHost {
         self.sort_records(records, clauses);
         Ok(())
     }
+    fn evaluate_result_expression(
+        &self,
+        expr: &Expr,
+        record: &UnifiedRecord,
+    ) -> Result<Value, Self::Error>;
     fn secret_query_output(&self, value: Value) -> Result<Value, Self::Error>;
 }
 
@@ -168,6 +173,13 @@ fn append_group_records<'a, H: AggregateResultHost>(
             .transpose()?
             .unwrap_or(true)
         {
+            for (label, expression) in &runtime_plan.computed_outputs {
+                let value = host.evaluate_result_expression(expression, &record)?;
+                if !columns.contains(label) {
+                    columns.push(label.clone());
+                }
+                record.set(label, value);
+            }
             records.push(record);
         }
     }
@@ -219,6 +231,13 @@ fn finish_group_records<H: AggregateResultHost>(
             .transpose()?
             .unwrap_or(true)
         {
+            for (label, expression) in &runtime_plan.computed_outputs {
+                let value = host.evaluate_result_expression(expression, &record)?;
+                if !columns.contains(label) {
+                    columns.push(label.clone());
+                }
+                record.set(label, value);
+            }
             records.push(record);
         }
     }

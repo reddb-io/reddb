@@ -156,6 +156,7 @@ impl TransportHistogram {
 #[derive(Debug)]
 struct Inner {
     rejected: [[AtomicU64; REJECT_REASONS]; 2],
+    responses: [[AtomicU64; 6]; 2],
     duration: [TransportHistogram; 2],
     queue_wait: [TransportHistogram; 2],
 }
@@ -175,6 +176,7 @@ impl HttpHandlerMetrics {
         Self {
             inner: Arc::new(Inner {
                 rejected: [zeroed_reject_row(), zeroed_reject_row()],
+                responses: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
                 duration: [TransportHistogram::new(), TransportHistogram::new()],
                 queue_wait: [TransportHistogram::new(), TransportHistogram::new()],
             }),
@@ -183,6 +185,14 @@ impl HttpHandlerMetrics {
 
     pub fn record_reject(&self, transport: HttpTransport, reason: HttpRejectReason) {
         self.inner.rejected[transport.index()][reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_edge_response(&self, transport: HttpTransport, status: u16) {
+        let index = match status / 100 {
+            class @ 1..=5 => usize::from(class),
+            _ => 0,
+        };
+        self.inner.responses[transport.index()][index].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_duration(&self, transport: HttpTransport, seconds: f64) {
@@ -240,6 +250,23 @@ impl HttpHandlerMetrics {
     ) {
         let cap = limiter.cap();
         let current = limiter.current();
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_http_edge_responses_total HTTP edge responses ready to send, by transport and status class."
+        );
+        let _ = writeln!(body, "# TYPE reddb_http_edge_responses_total counter");
+        for transport in [HttpTransport::Http, HttpTransport::Https] {
+            for (class, count) in (0_u16..).zip(&self.inner.responses[transport.index()]) {
+                let _ = writeln!(
+                    body,
+                    "reddb_http_edge_responses_total{{transport=\"{}\",status=\"{}\"}} {}",
+                    transport.label(),
+                    super::http_request_metrics::status_class(class * 100),
+                    count.load(Ordering::Relaxed)
+                );
+            }
+        }
 
         // `http_active_handler_threads{transport}` — legacy-named gauge.
         // The clear-text and TLS accept loops share a single limiter

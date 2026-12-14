@@ -46,6 +46,12 @@ export interface RuntimeBridge {
 
 /** No OPFS or Web Locks required; scalar execution only. */
 export function createRuntime(options?: { worker?: Worker }): Promise<Runtime>
+/** Opens an ephemeral in-memory engine and probes a disposable OPFS file. Consumes the supplied Worker. */
+export function probeBrowser(options?: { worker?: Worker }): Promise<{
+  memory: boolean
+  persistent: boolean
+  reason: 'RUNTIME_UNSUPPORTED' | 'STORAGE_UNSUPPORTED' | 'STORAGE_DENIED' | 'STORAGE_QUOTA' | 'STORAGE_IO' | null
+}>
 /** JSON-safe adapter boundary; does not expose artifact mutation or stored-data queries. */
 export function createInteropRuntime(options?: { worker?: Worker }): RuntimeBridge
 

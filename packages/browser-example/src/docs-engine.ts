@@ -224,6 +224,14 @@ export async function files(): Promise<string[]> {
   return names.sort()
 }
 
+export async function databaseStats(name: string) {
+  const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('reddb-browser')
+  const file = await (await directory.getFileHandle(name + '.rdb')).getFile()
+  const db = selected === name ? database : undefined
+  const catalog = db && await db.query('SELECT name FROM red.collections WHERE internal=false')
+  return { bytes: file.size, collections: catalog?.rows.length }
+}
+
 async function useFile(db: Database, name: string) {
   try { await prepareFile(db, name); await pendingFare; await database?.close() }
   catch (error) { await db.close(); throw error }

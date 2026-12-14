@@ -127,6 +127,7 @@ impl<'a> KvWatchStream<'a> {
             let Some(kv) = event.kv else {
                 continue;
             };
+            let kv = *kv;
             if !self.matches(&kv) {
                 continue;
             }

@@ -18,6 +18,7 @@ pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
     pub(super) changes: Vec<(EntityId, u64)>,
     pub(super) pre_images: HashMap<u64, crate::json::Value>,
+    pub(super) returned: Vec<UnifiedRecord>,
     // Event snapshots and rollback images share admission until both owners end.
     _reservations: Vec<std::rc::Rc<super::memory_admission::OwnedMemoryReservation>>,
 }
@@ -32,6 +33,7 @@ impl RedDBRuntime {
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
+        capture_returning: bool,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
@@ -44,21 +46,39 @@ impl RedDBRuntime {
             return Ok(DeleteBatchResult::default());
         };
 
-        let mut logical_ids = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(entity) = store.try_get(collection, *id, usize::MAX)? {
-                logical_ids.push(entity.logical_id());
+        let bulk_table_lock = ids.len() > 256
+            && self.current_xid().is_none()
+            && !super::delete_publication::is_captured();
+        let (row_locks, _row_reservations) = if bulk_table_lock {
+            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
+            let reservations = self.reserve_table_bulk_write(collection)?;
+            (
+                super::delete_publication::DeleteLocks::TableExclusive(table_guard),
+                reservations,
+            )
+        } else {
+            let mut logical_ids = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if let Some(logical_id) = manager.get_with(id, |entity| entity.logical_id()) {
+                    logical_ids.push(logical_id);
+                } else if let Some(entity) = store.try_get(collection, id, usize::MAX)? {
+                    logical_ids.push(entity.logical_id());
+                }
             }
-        }
-        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
-        let row_locks =
-            super::delete_publication::lock_delete_rows(self, collection, &manager, ids)?;
+            let locks =
+                super::delete_publication::lock_delete_rows(self, collection, &logical_ids)?;
+            let reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
+            (
+                super::delete_publication::DeleteLocks::PerRow(locks),
+                reservations,
+            )
+        };
         // Lock order remains topology, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
         let active_xid = self.current_xid();
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
-        let published = self.db().replication.is_some()
+        let published = self.primary_replication().is_some()
             && self
                 .db()
                 .collection_contract_arc(collection)
@@ -68,6 +88,8 @@ impl RedDBRuntime {
         let mut physical_delete_ids = Vec::new();
         let mut index_delete_fields = Vec::new();
         let mut pre_images = HashMap::new();
+        let mut returned = Vec::new();
+        let mut physical_returning = HashMap::new();
         let snapshot = super::impl_core::capture_current_snapshot().map(|mut context| {
             // A waited autocommit writer must recheck what its predecessor
             // committed, rather than overwriting an older snapshot's xmax.
@@ -83,6 +105,149 @@ impl RedDBRuntime {
         });
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
+
+        // Compile the DELETE WHERE filter once against the collection schema so
+        // bulk deletes don't re-interpret the AST 20,000 times after locking.
+        let compiled_delete_filter = filter.and_then(|pred| {
+            if pred.exists.is_some() {
+                return None;
+            }
+            let compiled = match manager.column_schema() {
+                Some(schema) => super::query_exec::CompiledEntityFilter::compile_with_schema(
+                    pred.filter,
+                    collection,
+                    collection,
+                    &schema,
+                ),
+                None => super::query_exec::CompiledEntityFilter::compile(
+                    pred.filter,
+                    collection,
+                    collection,
+                ),
+            };
+            (!compiled.has_fallback()).then_some(compiled)
+        });
+
+        // Zero-clone bulk autocommit DELETE fast path:
+        // When we already hold `TableExclusive` + `reserve_table_bulk_write` +
+        // `vault_publication_lock`, and no pre-images, RETURNING, logical PG
+        // publications, VCS branches, TTL/retention sweeps, or small paged
+        // `WalRowReference` proofs are required, scan candidates by reference
+        // under a single growing read lock, stamp `xmax` in place without
+        // cloning `UnifiedEntity`s, log one compact `BulkStampXmax` WAL frame,
+        // and remove secondary-index entries directly from `manager`.
+        let can_zero_clone_bulk = bulk_table_lock
+            && !capture_pre_images
+            && !capture_returning
+            && !published
+            && active_xid.is_none()
+            && !versioned_collection
+            && !self.has_graph_contract(collection)
+            && (store.config().embedded_wal_path.is_some()
+                || ids.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
+                || store.pager().is_none())
+            && super::retention_sweeper::ttl_expiry_now_ms().is_none()
+            && super::retention_sweeper::explicit_retention_now_ms(collection).is_none()
+            && (filter.is_none() || compiled_delete_filter.is_some());
+        #[cfg(test)]
+        let can_zero_clone_bulk =
+            can_zero_clone_bulk && self.index_store_ref().mutation_hook.lock().is_none();
+        if can_zero_clone_bulk {
+            let mut matched_ids: Vec<EntityId> = Vec::new();
+            let mut can_use_fast = false;
+            let mut eval_error: Option<RedDBError> = None;
+            if let Some(ok) = manager.with_growing_read(|growing| {
+                matched_ids.reserve(ids.len());
+                for &id in ids {
+                    let Some(entity) = growing.get_ref(id) else {
+                        return false;
+                    };
+                    if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
+                        || !matches!(entity.data, EntityData::Row(_))
+                        || entity.xmax != 0
+                        || entity.branch_version().is_some()
+                    {
+                        return false;
+                    }
+                    if resolver.resolve_candidate(entity).is_none() {
+                        return false;
+                    }
+                    if let Some(compiled) = compiled_delete_filter.as_ref() {
+                        match compiled.try_evaluate(entity) {
+                            Ok(super::query_exec::CompiledEntityFilterDecision::Match) => {
+                                matched_ids.push(entity.id);
+                            }
+                            Ok(super::query_exec::CompiledEntityFilterDecision::Reject) => {}
+                            Ok(super::query_exec::CompiledEntityFilterDecision::NeedsFallback) => {
+                                return false;
+                            }
+                            Err(err) => {
+                                eval_error = Some(err);
+                                return false;
+                            }
+                        }
+                    } else {
+                        matched_ids.push(entity.id);
+                    }
+                }
+                true
+            }) {
+                can_use_fast = ok;
+            }
+            if let Some(err) = eval_error {
+                return Err(err);
+            }
+            if can_use_fast {
+                if matched_ids.is_empty() {
+                    return Ok(DeleteBatchResult::default());
+                }
+                let scratch_bytes = (matched_ids.len() * std::mem::size_of::<EntityId>()) as u64;
+                reservations.admit_growth(scratch_bytes, "delete")?;
+                let _admission = self.index_store_ref().admit_mutation();
+                let stamp = self.snapshot_manager().begin_in(collection);
+                let missed = manager.set_xmax_batch_growing_in_place(&matched_ids, stamp, None);
+                debug_assert!(
+                    missed.is_empty(),
+                    "zero-clone bulk delete missed growing rows under publication fence"
+                );
+                if let Err(error) =
+                    store.persist_bulk_stamp_xmax(collection, stamp, None, &matched_ids)
+                {
+                    let _ = manager.set_xmax_batch_growing_in_place(&matched_ids, 0, None);
+                    self.snapshot_manager().rollback(stamp);
+                    return Err(RedDBError::Internal(error.to_string()));
+                }
+                self.snapshot_manager().commit(stamp);
+                manager.remove_metadata_expiry_batch(&matched_ids);
+                let index_result = self
+                    .index_store_ref()
+                    .index_entity_delete_from_manager(collection, &manager, &matched_ids)
+                    .map_err(RedDBError::Internal);
+                if store.context_index().is_collection_enabled(collection) {
+                    for &id in &matched_ids {
+                        store.context_index().remove_entity(id);
+                    }
+                }
+                index_result?;
+                self.invalidate_result_cache_for_table(collection);
+                let lsns = self.cdc_emit_batch_no_cache_invalidate(
+                    crate::replication::cdc::ChangeOperation::Delete,
+                    collection,
+                    &matched_ids,
+                    "entity",
+                )?;
+                let affected = matched_ids.len() as u64;
+                let changes: Vec<(EntityId, u64)> = matched_ids.into_iter().zip(lsns).collect();
+                drop(row_locks);
+                return Ok(DeleteBatchResult {
+                    affected,
+                    changes,
+                    pre_images,
+                    returned,
+                    _reservations: reservations.into_owned(),
+                });
+            }
+        }
 
         // Finish every fallible source read before allocating a writer or
         // publishing a tombstone. A later read cannot turn into a partial delete.
@@ -114,7 +279,16 @@ impl RedDBRuntime {
                 } else {
                     entity.xmax == 0
                 };
-                if !visible || !self.delete_candidate_matches_filter(collection, &entity, filter)? {
+                let filter_matched = if let Some(ref compiled) = compiled_delete_filter {
+                    compiled
+                        .try_evaluate(&entity)?
+                        .try_resolve_with_fallback(|| {
+                            self.delete_candidate_matches_filter(collection, &entity, filter)
+                        })?
+                } else {
+                    self.delete_candidate_matches_filter(collection, &entity, filter)?
+                };
+                if !visible || !filter_matched {
                     continue;
                 }
                 // Retained preimages, postimages and the resident replacement
@@ -124,8 +298,9 @@ impl RedDBRuntime {
                     .saturating_add(
                         crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity),
                     )
-                    .saturating_mul(if capture_pre_images { 4 } else { 3 })
-                    as u64;
+                    .saturating_mul(
+                        3 + usize::from(capture_pre_images) + usize::from(capture_returning),
+                    ) as u64;
                 reservations.admit_growth(bytes, "delete")?;
                 if capture_pre_images {
                     pre_images.insert(entity.id.raw(), super::mutation::entity_row_json(&entity));
@@ -156,6 +331,16 @@ impl RedDBRuntime {
                 }
                 if !fields.is_empty() {
                     index_delete_fields.push((id, fields));
+                }
+                if capture_returning {
+                    reservations.admit_growth(
+                        crate::storage::unified::memory_size::entity_bytes(&entity) as u64,
+                        "delete returning",
+                    )?;
+                    physical_returning.insert(
+                        id,
+                        super::record_search::runtime_any_record_from_entity_ref(&entity),
+                    );
                 }
                 physical_delete_ids.push(id);
             }
@@ -188,6 +373,13 @@ impl RedDBRuntime {
                     return Err(error);
                 }
             };
+            if capture_returning {
+                returned.extend(
+                    entities
+                        .iter()
+                        .filter_map(super::record_search::runtime_any_record_from_entity_ref),
+                );
+            }
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
@@ -200,18 +392,31 @@ impl RedDBRuntime {
                 // With event capture, visibility and index removal wait for
                 // the outer WAL append. Failure there restores the preimages.
                 publication.finish_autocommit()?;
-                for id in tombstoned_ids {
-                    changes.push((
-                        id,
-                        self.cdc_emit_with_identity(
-                            crate::replication::cdc::ChangeOperation::Delete,
-                            collection,
-                            id.raw(),
-                            "entity",
-                            None,
-                            old_keys.remove(&id),
-                        )?,
-                    ));
+                if old_keys.is_empty() && !tombstoned_ids.is_empty() {
+                    self.invalidate_result_cache_for_table(collection);
+                    let lsns = self.cdc_emit_batch_no_cache_invalidate(
+                        crate::replication::cdc::ChangeOperation::Delete,
+                        collection,
+                        &tombstoned_ids,
+                        "entity",
+                    )?;
+                    for (id, lsn) in tombstoned_ids.into_iter().zip(lsns) {
+                        changes.push((id, lsn));
+                    }
+                } else {
+                    for id in tombstoned_ids {
+                        changes.push((
+                            id,
+                            self.cdc_emit_with_identity(
+                                crate::replication::cdc::ChangeOperation::Delete,
+                                collection,
+                                id.raw(),
+                                "entity",
+                                None,
+                                old_keys.remove(&id),
+                            )?,
+                        ));
+                    }
                 }
             }
         }
@@ -228,6 +433,9 @@ impl RedDBRuntime {
         }
         affected += deleted_ids.len() as u64;
         for id in &deleted_ids {
+            if let Some(Some(row)) = physical_returning.remove(id) {
+                returned.push(row);
+            }
             if let Some((_, fields)) = index_delete_fields
                 .iter()
                 .find(|(indexed_id, _)| indexed_id == id)
@@ -254,6 +462,7 @@ impl RedDBRuntime {
             affected,
             changes,
             pre_images,
+            returned,
             _reservations: owned_reservations,
         })
     }
@@ -270,6 +479,17 @@ impl RedDBRuntime {
                 .try_entity_expired_at(collection, entity, now_ms)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?
             {
+                return Ok(false);
+            }
+        }
+        if let Some(now_ms) = super::retention_sweeper::explicit_retention_now_ms(collection) {
+            let expired = self
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    super::retention_filter::explicit_policy_expired(&contract, entity, now_ms)
+                });
+            if !expired {
                 return Ok(false);
             }
         }
@@ -291,7 +511,11 @@ impl RedDBRuntime {
         }
 
         let store = self.db().store();
-        if applied.iter().any(|item| item.context_index_dirty) {
+        if store
+            .context_index()
+            .is_collection_enabled(&applied[0].collection)
+            && applied.iter().any(|item| item.context_index_dirty)
+        {
             store.context_index().index_entities(
                 &applied[0].collection,
                 applied

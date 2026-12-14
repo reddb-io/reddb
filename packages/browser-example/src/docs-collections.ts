@@ -1,11 +1,7 @@
 import { fareHistorySql } from './fare-series'
 
-export const collectionViews = {
-  table: 'Table', graph: 'Graph', documents: 'Documents', kv: 'Key–value',
-  fareHistory: 'Time series', coordinates: 'Map',
-} as const
-export type CollectionView = keyof typeof collectionViews
-export type ExplorerCollection = { name: string; view: CollectionView; sql: string }
+type CollectionView = 'table' | 'graph' | 'documents' | 'kv' | 'fareHistory' | 'coordinates'
+export type ExplorerCollection = { name: string; model: string; view: CollectionView; sql: string }
 
 const identifier = (name: string) => '"' + name.replaceAll('"', '""') + '"'
 
@@ -40,7 +36,7 @@ export async function explorerCollections(
         sql = 'SELECT code, position' + from + ' ORDER BY code LIMIT 100'
       }
     }
-    collections.push({ name, view, sql })
+    collections.push({ name, model, view, sql })
   }
   return collections
 }

@@ -524,15 +524,24 @@ fn scan_wal_with_file(
     open: &EmbeddedRdbOpen,
     wal_start: u64,
 ) -> RdbFileResult<WalScan> {
+    scan_wal_with_file_mode(file, open, wal_start, true)
+}
+
+fn scan_wal_with_file_mode(
+    file: &mut impl VfsFile,
+    open: &EmbeddedRdbOpen,
+    wal_start: u64,
+    collect_payloads: bool,
+) -> RdbFileResult<WalScan> {
     let file_len = file.file_len()?;
-    if file_len <= wal_start {
+    if file_len <= wal_start || open.manifest.wal_live_bytes == 0 {
         return Ok(WalScan {
             next_sequence: 1,
             ..WalScan::default()
         });
     }
     let bytes = read_circular_wal_bytes(file, open, file_len)?;
-    Ok(scan_wal_bytes(&bytes))
+    Ok(scan_wal_bytes_mode(&bytes, collect_payloads))
 }
 
 fn read_circular_wal_bytes(
@@ -550,9 +559,9 @@ fn read_circular_wal_bytes(
         let contiguous = (region_bytes - relative).min(remaining);
         let offset = open.manifest.wal_region_offset + relative;
         file.seek(SeekFrom::Start(offset))?;
-        let mut chunk = vec![0u8; contiguous as usize];
-        file.read_exact(&mut chunk)?;
-        bytes.extend_from_slice(&chunk);
+        let start = bytes.len();
+        bytes.resize(start + contiguous as usize, 0);
+        file.read_exact(&mut bytes[start..])?;
         remaining -= contiguous;
         relative = 0;
     }
@@ -620,7 +629,7 @@ fn wal_boundary_after_live_bytes(open: &EmbeddedRdbOpen, live_bytes: u64) -> Rdb
         .ok_or_else(|| RdbFileError::InvalidOperation("embedded wal boundary overflow".into()))
 }
 
-fn scan_wal_bytes(bytes: &[u8]) -> WalScan {
+fn scan_wal_bytes_mode(bytes: &[u8], collect_payloads: bool) -> WalScan {
     let mut scan = WalScan {
         next_sequence: 1,
         ..WalScan::default()
@@ -630,7 +639,10 @@ fn scan_wal_bytes(bytes: &[u8]) -> WalScan {
         let Some(frame) = decode_next_wal_frame(bytes, cursor, &scan) else {
             break;
         };
-        scan.payloads.push(frame.payload);
+        if collect_payloads {
+            scan.payloads
+                .push(bytes[frame.payload_start..frame.end].to_vec());
+        }
         scan.next_sequence = scan.next_sequence.saturating_add(1);
         scan.previous_frame_crc = frame.frame_crc;
         cursor = frame.end;
@@ -640,7 +652,7 @@ fn scan_wal_bytes(bytes: &[u8]) -> WalScan {
 }
 
 struct DecodedWalFrame {
-    payload: Vec<u8>,
+    payload_start: usize,
     frame_crc: u32,
     end: usize,
 }
@@ -722,12 +734,11 @@ fn decode_v2_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<Dec
     if end > bytes.len() {
         return None;
     }
-    let payload = bytes[payload_start..end].to_vec();
-    if crc32(&payload) != payload_crc {
+    if crc32(&bytes[payload_start..end]) != payload_crc {
         return None;
     }
     Some(DecodedWalFrame {
-        payload,
+        payload_start,
         frame_crc: crc32(&bytes[start..end]),
         end,
     })
@@ -754,12 +765,11 @@ fn decode_legacy_wal_frame(bytes: &[u8], start: usize) -> Option<DecodedWalFrame
     if end > bytes.len() {
         return None;
     }
-    let payload = bytes[payload_start..end].to_vec();
-    if crc32(&payload) != payload_crc {
+    if crc32(&bytes[payload_start..end]) != payload_crc {
         return None;
     }
     Some(DecodedWalFrame {
-        payload,
+        payload_start,
         frame_crc: crc32(&bytes[start..end]),
         end,
     })
@@ -971,7 +981,18 @@ fn crash_inject(point: &str) {
     let _ = point;
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-        if std::env::var(CRASH_INJECT_ENV).ok().as_deref() == Some(point) {
+        #[cfg(test)]
+        let configured = std::env::var(CRASH_INJECT_ENV).ok();
+        #[cfg(not(test))]
+        let configured = {
+            static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            CONFIGURED
+                .get_or_init(|| std::env::var(CRASH_INJECT_ENV).ok())
+                .as_deref()
+        };
+        #[cfg(test)]
+        let configured = configured.as_deref();
+        if configured == Some(point) {
             std::process::exit(173);
         }
         if crate::buggify!(CRASH_INJECT_ENV, point) {
@@ -1103,31 +1124,209 @@ fn checkpoint_file(
     snapshot: &[u8],
     min_wal_bytes: u64,
 ) -> RdbFileResult<EmbeddedRdbOpen> {
-    let (open, published) = EmbeddedRdbArtifact::open_inner_selected(file, path, true)?;
+    checkpoint_file_with_options(file, path, snapshot, min_wal_bytes, false, None)
+}
+
+/// Crash-safe physical compaction for an embedded single-file `.rdb` (`VACUUM FULL`).
+///
+/// Rewrites both superblock copies with the compact snapshot, shrinks any
+/// temporarily expanded WAL region back to `WAL_REGION_BYTES` once neither
+/// superblock references live WAL bytes, slides both copies to the front of
+/// the file without ever overwriting a referenced superblock/snapshot, and
+/// truncates the trailing dead bytes via `set_len`.
+/// Publish the inactive manifest & superblock copy pointing at the already-durable
+/// snapshot referenced by `open` (`wal_live_bytes = 0`), then truncate any unreachable
+/// tail bytes past both copies. Avoids rewriting snapshot bytes on mirror passes.
+fn mirror_superblock_to_existing_snapshot(
+    file: &mut impl VfsFile,
+    path: &Path,
+    open: &EmbeddedRdbOpen,
+    target_wal_region_bytes: Option<u64>,
+) -> RdbFileResult<EmbeddedRdbOpen> {
+    let wal_region_bytes = match target_wal_region_bytes {
+        Some(target) => target.max(WAL_REGION_BYTES),
+        None => open.manifest.wal_region_bytes,
+    };
+    let checkpoint_boundary = if wal_region_bytes < open.manifest.wal_region_bytes {
+        open.manifest.wal_region_offset
+    } else {
+        open.manifest.wal_recovery_boundary
+    };
+    let mut manifest = EmbeddedRdbManifest {
+        wal_region_bytes,
+        wal_recovery_boundary: checkpoint_boundary,
+        wal_live_bytes: 0,
+        checksum: 0,
+        ..open.manifest
+    };
+    let manifest_bytes = encode_manifest(manifest);
+    let manifest_checksum = trailer_checksum(&manifest_bytes);
+    manifest.checksum = manifest_checksum;
+
+    let next_manifest_offset = inactive_manifest_offset(open.selected_superblock)?;
+    write_at(file, next_manifest_offset, &manifest_bytes)?;
+    crash_inject("snapshot_after_manifest_write");
+    file.sync_data()?;
+    crash_inject("snapshot_after_manifest_sync");
+
+    let next_copy_index = if open.selected_superblock.copy_index == 0 {
+        1
+    } else {
+        0
+    };
+    let mut next_superblock = EmbeddedRdbSuperblock {
+        copy_index: next_copy_index,
+        generation: open.selected_superblock.generation.saturating_add(1),
+        manifest_offset: next_manifest_offset,
+        manifest_len: manifest_bytes.len() as u64,
+        manifest_checksum,
+        wal_region_bytes,
+        wal_recovery_boundary: checkpoint_boundary,
+        wal_live_bytes: 0,
+        snapshot_offset: open.manifest.snapshot_offset,
+        snapshot_bytes: open.manifest.snapshot_bytes,
+        snapshot_checksum: open.manifest.snapshot_checksum,
+        checksum: 0,
+        ..open.selected_superblock
+    };
+    let superblock_bytes = encode_superblock(next_superblock)?;
+    next_superblock.checksum = trailer_checksum(&superblock_bytes);
+    write_at(file, superblock_offset(next_copy_index)?, &superblock_bytes)?;
+    crash_inject("snapshot_after_superblock_write");
+    file.sync_all()?;
+
+    let snapshot_end = open.manifest.snapshot_offset + open.manifest.snapshot_bytes;
+    let retained_end = snapshot_end.max(open.manifest.wal_region_offset + wal_region_bytes);
+    if file.file_len()? > retained_end {
+        file.set_len(retained_end)?;
+        file.sync_all()?;
+    }
+    Ok(EmbeddedRdbOpen {
+        path: path.to_path_buf(),
+        selected_superblock: next_superblock,
+        manifest,
+    })
+}
+
+fn compact_snapshot_file(
+    file: &mut impl VfsFile,
+    path: &Path,
+    snapshot: &[u8],
+) -> RdbFileResult<EmbeddedRdbOpen> {
+    // Pass 1: publish the compact snapshot keeping the current WAL region so
+    // any in-flight recovery against the previous superblock stays intact.
+    let mut open = checkpoint_file_with_options(file, path, snapshot, 0, true, None)?;
+    // If the fallback superblock copy still points to live WAL bytes or an
+    // older snapshot behind us, mirror copy B to the already-durable snapshot
+    // (0 snapshot bytes rewritten) so neither copy references stale WAL bytes.
+    let other_copy = if open.selected_superblock.copy_index == 0 {
+        1
+    } else {
+        0
+    };
+    if read_superblock_copy(file, other_copy)?.is_some_and(|sb| {
+        sb.wal_live_bytes > 0 || sb.snapshot_offset != open.manifest.snapshot_offset
+    }) {
+        open = mirror_superblock_to_existing_snapshot(file, path, &open, None)?;
+    }
+
+    // Slide the snapshot to the lowest aligned offset past `WAL_REGION_BYTES`
+    // and mirror copy B once so trailing dead bytes truncate immediately.
+    let aligned_snap = align_up(snapshot.len() as u64, SNAPSHOT_ALIGNMENT)?;
+    let target_end = align_up(
+        open.manifest
+            .wal_region_offset
+            .saturating_add(WAL_REGION_BYTES),
+        SNAPSHOT_ALIGNMENT,
+    )?
+    .saturating_add(aligned_snap.saturating_mul(2))
+    .saturating_add(SNAPSHOT_ALIGNMENT);
+
+    for _ in 0..2 {
+        let already_compact =
+            open.manifest.wal_region_bytes <= WAL_REGION_BYTES && file.file_len()? <= target_end;
+        if already_compact {
+            break;
+        }
+        let front_start = align_up(
+            open.manifest
+                .wal_region_offset
+                .saturating_add(WAL_REGION_BYTES),
+            SNAPSHOT_ALIGNMENT,
+        )?;
+        if open.manifest.snapshot_offset == front_start
+            && open.manifest.wal_region_bytes > WAL_REGION_BYTES
+        {
+            // Snapshot is already at the front; shrink WAL region via metadata mirror.
+            open =
+                mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
+            continue;
+        }
+        open = checkpoint_file_with_options(file, path, snapshot, 0, true, Some(WAL_REGION_BYTES))?;
+        if file.file_len()? > target_end {
+            open =
+                mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
+        }
+    }
+    Ok(open)
+}
+
+fn checkpoint_file_with_options(
+    file: &mut impl VfsFile,
+    path: &Path,
+    snapshot: &[u8],
+    min_wal_bytes: u64,
+    force_publish: bool,
+    target_wal_region_bytes: Option<u64>,
+) -> RdbFileResult<EmbeddedRdbOpen> {
+    // When `force_publish` is true (e.g. VACUUM FULL compaction passes), we
+    // always publish the new snapshot without comparing byte-for-byte against
+    // the previous snapshot — avoid reading & CRC-verifying the old snapshot.
+    let (open, published) = EmbeddedRdbArtifact::open_inner_selected(file, path, !force_publish)?;
     let snapshot_checksum = crc32(snapshot);
-    let unchanged = open.manifest.wal_live_bytes == 0
+    let unchanged = !force_publish
+        && open.manifest.wal_live_bytes == 0
         && open.manifest.snapshot_checksum == snapshot_checksum
         && published.as_deref().unwrap_or_default() == snapshot;
     drop(published);
-    let wal_scan = match wal_region_start_checked(&open)? {
-        Some(wal_start) => scan_wal_with_file(file, &open, wal_start)?,
-        None => WalScan {
+    let wal_region_bytes = match target_wal_region_bytes {
+        Some(target) => target.max(WAL_REGION_BYTES),
+        None => grow_wal_region_bytes(open.manifest.wal_region_bytes, min_wal_bytes)?,
+    };
+    let shrinking_wal = wal_region_bytes < open.manifest.wal_region_bytes;
+    let wal_scan = if force_publish && shrinking_wal {
+        WalScan {
             next_sequence: 1,
             ..WalScan::default()
-        },
+        }
+    } else {
+        match wal_region_start_checked(&open)? {
+            Some(wal_start) => scan_wal_with_file_mode(file, &open, wal_start, false)?,
+            None => WalScan {
+                next_sequence: 1,
+                ..WalScan::default()
+            },
+        }
     };
-    let checkpoint_boundary = wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes)?;
-    let wal_region_bytes = grow_wal_region_bytes(open.manifest.wal_region_bytes, min_wal_bytes)?;
+    let checkpoint_boundary = if shrinking_wal {
+        // Shrinking an empty WAL region resets the ring cursor to the start of the region.
+        open.manifest.wal_region_offset
+    } else {
+        wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes)?
+    };
     // Nothing to publish when the WAL is empty, its region need not grow,
     // and the durable image already holds exactly these bytes. A close
     // used to checkpoint the same image two or three times, each a full
     // write plus fsyncs.
-    if unchanged && wal_scan.valid_bytes == 0 && wal_region_bytes == open.manifest.wal_region_bytes
+    if !force_publish
+        && unchanged
+        && wal_scan.valid_bytes == 0
+        && wal_region_bytes == open.manifest.wal_region_bytes
     {
         return Ok(open);
     }
     let snapshot_offset = next_snapshot_offset(file, &open, wal_region_bytes, snapshot)?;
-    let manifest = EmbeddedRdbManifest {
+    let mut manifest = EmbeddedRdbManifest {
         wal_region_bytes,
         wal_recovery_boundary: checkpoint_boundary,
         wal_live_bytes: 0,
@@ -1139,6 +1338,7 @@ fn checkpoint_file(
     };
     let manifest_bytes = encode_manifest(manifest);
     let manifest_checksum = trailer_checksum(&manifest_bytes);
+    manifest.checksum = manifest_checksum;
 
     // The image may land in a hole below a live snapshot, so only ever
     // extend here: shrinking before publish would cut a live image.
@@ -1168,7 +1368,7 @@ fn checkpoint_file(
     } else {
         0
     };
-    let next_superblock = EmbeddedRdbSuperblock {
+    let mut next_superblock = EmbeddedRdbSuperblock {
         copy_index: next_copy_index,
         generation: open.selected_superblock.generation.saturating_add(1),
         manifest_offset: next_manifest_offset,
@@ -1183,7 +1383,9 @@ fn checkpoint_file(
         checksum: 0,
         ..open.selected_superblock
     };
-    write_superblock_copy(file, &next_superblock)?;
+    let superblock_bytes = encode_superblock(next_superblock)?;
+    next_superblock.checksum = trailer_checksum(&superblock_bytes);
+    write_at(file, superblock_offset(next_copy_index)?, &superblock_bytes)?;
     crash_inject("snapshot_after_superblock_write");
     file.sync_all()?;
 
@@ -1197,7 +1399,11 @@ fn checkpoint_file(
         file.set_len(retained_end)?;
         file.sync_all()?;
     }
-    EmbeddedRdbArtifact::open_inner_with_file(file, path, true)
+    Ok(EmbeddedRdbOpen {
+        path: path.to_path_buf(),
+        selected_superblock: next_superblock,
+        manifest,
+    })
 }
 
 struct PublishedAppend {
@@ -1219,6 +1425,7 @@ fn append_file(
     open: EmbeddedRdbOpen,
     wal_scan: WalScan,
     snapshot_validated: bool,
+    skip_readback: bool,
 ) -> RdbFileResult<PublishedAppend> {
     // Recovery may salvage a valid prefix, but appending after a corrupt
     // published frame would acknowledge an unreachable new commit.
@@ -1228,17 +1435,7 @@ fn append_file(
             path: path.to_path_buf(),
         });
     }
-    let mut sequence = wal_scan.next_sequence;
-    let mut previous_frame_crc = wal_scan.previous_frame_crc;
-    let mut encoded = Vec::new();
-    for payload in payloads {
-        let (frame, frame_crc) = encode_wal_frame(sequence, previous_frame_crc, payload)?;
-        encoded.extend_from_slice(&frame);
-        previous_frame_crc = frame_crc;
-        sequence = sequence.saturating_add(1);
-    }
-
-    let encoded_len = encoded.len() as u64;
+    let encoded_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)?;
     let free_bytes = open
         .manifest
         .wal_region_bytes
@@ -1248,6 +1445,15 @@ fn append_file(
         return Err(RdbFileError::InvalidOperation(
             "embedded wal region full".into(),
         ));
+    }
+    let mut sequence = wal_scan.next_sequence;
+    let mut previous_frame_crc = wal_scan.previous_frame_crc;
+    let mut encoded = Vec::with_capacity(encoded_len as usize);
+    for payload in payloads {
+        let (frame, frame_crc) = encode_wal_frame(sequence, previous_frame_crc, payload)?;
+        encoded.extend_from_slice(&frame);
+        previous_frame_crc = frame_crc;
+        sequence = sequence.saturating_add(1);
     }
     let next_boundary = wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes + encoded_len)?;
 
@@ -1261,7 +1467,7 @@ fn append_file(
     } else {
         0
     };
-    let next_superblock = EmbeddedRdbSuperblock {
+    let mut next_superblock = EmbeddedRdbSuperblock {
         copy_index: next_copy_index,
         generation: open.selected_superblock.generation.saturating_add(1),
         wal_recovery_boundary: next_boundary,
@@ -1269,28 +1475,45 @@ fn append_file(
         checksum: 0,
         ..open.selected_superblock
     };
-    write_superblock_copy(file, &next_superblock)?;
+    let sb_checksum = write_superblock_copy_checked(file, &next_superblock)?;
     crash_inject("wal_after_superblock_write");
     file.sync_all()?;
     crash_inject("wal_after_superblock_sync");
-    // A warm append writes only WAL bytes and the alternate superblock:
-    // it does not change the snapshot. The caller either verified the bytes
-    // under the publication lock or carries a valid proof for this file.
-    // Cache misses (including unsupported platforms) retain the full
-    // checksum pass. Normal open/read/scrub always verify snapshot bytes;
-    // this reuse is not a substitute for detecting bit rot on read.
-    let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
-    // Recovery may select an older readable root. Do not acknowledge it as
-    // this append or bind an existing snapshot proof to that other root.
-    let selected = EmbeddedRdbSuperblock {
-        checksum: 0,
-        ..next_open.selected_superblock
+    let next_open = if skip_readback && snapshot_validated {
+        next_superblock.checksum = sb_checksum;
+        let mut manifest = open.manifest;
+        manifest.wal_recovery_boundary = next_superblock.wal_recovery_boundary;
+        manifest.wal_live_bytes = next_superblock.wal_live_bytes;
+        EmbeddedRdbOpen {
+            path: open.path,
+            selected_superblock: next_superblock,
+            manifest,
+        }
+    } else {
+        // A warm append writes only WAL bytes and the alternate superblock:
+        // it does not change the snapshot. The caller either verified the bytes
+        // under the publication lock or carries a valid proof for this file.
+        // Cache misses (including unsupported platforms) retain the full
+        // checksum pass. Normal open/read/scrub always verify snapshot bytes;
+        // this reuse is not a substitute for detecting bit rot on read.
+        let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
+        // Recovery may select an older readable root. Do not acknowledge it as
+        // this append or bind an existing snapshot proof to that other root.
+        let selected = EmbeddedRdbSuperblock {
+            checksum: 0,
+            ..next_open.selected_superblock
+        };
+        let expected = EmbeddedRdbSuperblock {
+            checksum: 0,
+            ..next_superblock
+        };
+        if snapshot_validated && selected != expected {
+            return Err(RdbFileError::InvalidOperation(
+                "published embedded WAL root did not survive read-back".into(),
+            ));
+        }
+        next_open
     };
-    if snapshot_validated && selected != next_superblock {
-        return Err(RdbFileError::InvalidOperation(
-            "published embedded WAL root did not survive read-back".into(),
-        ));
-    }
     Ok(PublishedAppend {
         open: next_open,
         #[cfg(feature = "full")]
@@ -1333,9 +1556,24 @@ fn write_superblock_copy(
     file: &mut impl VfsFile,
     superblock: &EmbeddedRdbSuperblock,
 ) -> RdbFileResult<()> {
-    let offset = superblock_offset(superblock.copy_index)?;
-    write_at(file, offset, &encode_superblock(*superblock)?)?;
+    let _ = write_superblock_copy_checked(file, superblock)?;
     Ok(())
+}
+
+fn write_superblock_copy_checked(
+    file: &mut impl VfsFile,
+    superblock: &EmbeddedRdbSuperblock,
+) -> RdbFileResult<u32> {
+    let offset = superblock_offset(superblock.copy_index)?;
+    let encoded = encode_superblock(*superblock)?;
+    let checksum_offset = encoded.len() - CHECKSUM_LEN;
+    let checksum = u32::from_le_bytes(
+        encoded[checksum_offset..]
+            .try_into()
+            .expect("superblock checksum is 4 bytes"),
+    );
+    write_at(file, offset, &encoded)?;
+    Ok(checksum)
 }
 
 #[cfg(test)]

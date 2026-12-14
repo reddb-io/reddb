@@ -20,6 +20,7 @@ console.log(`Design System ${receipt.version}: ${Object.keys(receipt.files).leng
 const components = resolve(repository, 'packages/browser-example/vendor/docs-ds')
 const native = JSON.parse(await readFile(resolve(components, 'receipt.json'), 'utf8'))
 const site = JSON.parse(await readFile(resolve(repository, 'docs/site/vendor/design-system/receipt.json'), 'utf8'))
+assert.equal(native.release, manifest.version)
 assert.equal(native.bundleSha256, site.sha256)
 assert.ok(site.release.endsWith('/' + native.release))
 for (const [file, expected] of Object.entries(native.files)) {

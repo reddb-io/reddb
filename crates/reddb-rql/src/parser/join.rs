@@ -3,8 +3,8 @@
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
-    Expr, FieldRef, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection, QueryExpr,
-    SelectItem, TableQuery,
+    CompareOp, Expr, FieldRef, Filter, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection,
+    QueryExpr, SelectItem, TableQuery,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, projection_to_select_item};
@@ -22,9 +22,15 @@ impl<'a> Parser<'a> {
         // `__subq_<alias>` so code that still reads `table.as_str()`
         // errors loudly instead of silently mis-resolving.
         let mut table_query = if self.check(&Token::LParen) {
-            self.advance()?; // consume `(`
-                             // Only SELECT is allowed in a FROM subquery — reject
-                             // `FROM (MATCH … RETURN)` and other non-SELECT shapes.
+            self.advance()?;
+            if self.check(&Token::Vector) {
+                let QueryExpr::Vector(mut vector) = self.parse_vector_query()? else {
+                    unreachable!("VECTOR SEARCH parser returns a vector query");
+                };
+                self.expect(Token::RParen)?;
+                vector.alias = self.parse_join_rhs_alias()?;
+                return self.parse_join_query(QueryExpr::Vector(vector));
+            }
             if !self.check(&Token::Select) {
                 return Err(ParseError::new(
                     "subquery in FROM must start with SELECT".to_string(),
@@ -72,6 +78,8 @@ impl<'a> Parser<'a> {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             }
         };
 
@@ -103,7 +111,7 @@ impl<'a> Parser<'a> {
 
         // Check for RETURN (shorthand for column selection)
         if self.consume(&Token::Return)? {
-            let (select_items, columns) = self.parse_select_items_and_projections()?;
+            let (select_items, columns) = self.parse_select_items_and_projections(false)?;
             table_query.select_items = select_items;
             table_query.columns = columns;
         }
@@ -181,9 +189,29 @@ impl<'a> Parser<'a> {
             order_by,
             (limit, limit_param),
             (offset, offset_param),
-            return_items,
-            return_,
+            mut return_items,
+            mut return_,
         ) = self.parse_join_post_clauses()?;
+        if let QueryExpr::Vector(vector) = &left {
+            let source_alias = vector.alias.as_deref().unwrap_or("vector");
+            for projection in &mut return_ {
+                let Projection::Field(field, _) = projection else {
+                    continue;
+                };
+                if let FieldRef::NodeProperty { alias, property } = field {
+                    if alias == source_alias {
+                        *field = FieldRef::TableColumn {
+                            table: std::mem::take(alias),
+                            column: std::mem::take(property),
+                        };
+                    }
+                }
+            }
+            return_items = return_
+                .iter()
+                .filter_map(projection_to_select_item)
+                .collect();
+        }
         let graph_query = GraphQuery {
             alias,
             pattern,
@@ -196,6 +224,8 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Graph(graph_query)),
             join_type,
+            lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -215,9 +245,27 @@ impl<'a> Parser<'a> {
         left: QueryExpr,
         join_type: JoinType,
     ) -> Result<QueryExpr, ParseError> {
-        let table = self.parse_table_source()?;
+        let lateral =
+            matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
+        let (source, table) = if lateral {
+            if !matches!(join_type, JoinType::Cross | JoinType::LeftOuter) {
+                return Err(ParseError::new(
+                    "LATERAL requires CROSS JOIN or LEFT JOIN",
+                    self.position(),
+                ));
+            }
+            self.advance()?;
+            self.expect(Token::LParen)?;
+            let inner = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            (Some(inner), String::new())
+        } else {
+            (None, self.parse_table_source()?)
+        };
         let alias = if self.consume(&Token::As)?
-            || (self.check(&Token::Ident("".into())) && !self.is_clause_keyword())
+            || (self.check(&Token::Ident("".into()))
+                && !self.is_clause_keyword()
+                && !self.is_fetch_clause()?)
         {
             Some(self.expect_ident()?)
         } else {
@@ -226,41 +274,98 @@ impl<'a> Parser<'a> {
 
         // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
         // that the runtime join loops treat as "always matches".
+        let mut using_columns = Vec::new();
+        let mut on_filter = None;
         let on = if matches!(join_type, JoinType::Cross) {
             cross_join_sentinel()
+        } else if lateral {
+            self.expect(Token::On)?;
+            self.expect(Token::True)?;
+            cross_join_sentinel()
+        } else if self.consume(&Token::Using)? {
+            let QueryExpr::Table(left) = &left else {
+                return Err(ParseError::new(
+                    "JOIN USING requires two relations",
+                    self.position(),
+                ));
+            };
+            if !matches!(join_type, JoinType::Inner) {
+                return Err(ParseError::new(
+                    "USING currently requires INNER JOIN",
+                    self.position(),
+                ));
+            }
+            self.expect(Token::LParen)?;
+            using_columns = self.parse_ident_list()?;
+            self.expect(Token::RParen)?;
+            let left_name = left.alias.as_deref().unwrap_or(&left.table);
+            let right_name = alias.as_deref().unwrap_or(&table);
+            let Some(first) = using_columns.first() else {
+                return Err(ParseError::new(
+                    "USING requires at least one column",
+                    self.position(),
+                ));
+            };
+            let mut seen = std::collections::HashSet::new();
+            for (index, column) in using_columns.iter().enumerate() {
+                if !seen.insert(column) {
+                    return Err(ParseError::new(
+                        "duplicate column in USING",
+                        self.position(),
+                    ));
+                }
+                let left_field = FieldRef::column(left_name, column);
+                let right_field = FieldRef::column(right_name, column);
+                extend_join_filter(&mut on_filter, Filter::IsNotNull(left_field.clone()));
+                extend_join_filter(&mut on_filter, Filter::IsNotNull(right_field.clone()));
+                if index > 0 {
+                    extend_join_filter(
+                        &mut on_filter,
+                        Filter::CompareFields {
+                            left: left_field,
+                            op: CompareOp::Eq,
+                            right: right_field,
+                        },
+                    );
+                }
+            }
+            JoinCondition {
+                left_field: FieldRef::column(left_name, first),
+                right_field: FieldRef::column(right_name, first),
+            }
         } else {
             self.expect(Token::On)?;
             self.parse_table_join_condition()?
         };
-        let table_query = TableQuery {
-            table,
-            source: None,
-            alias,
-            select_items: Vec::new(),
-            columns: Vec::new(),
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
+        // Keep the first equality as the join key. The remaining
+        // conjuncts are equivalent to a post-filter for inner joins.
+        if matches!(join_type, JoinType::Inner) && using_columns.is_empty() {
+            while self.consume(&Token::And)? {
+                let condition = self.parse_table_join_condition()?;
+                let conjunct = Filter::CompareFields {
+                    left: condition.left_field,
+                    op: CompareOp::Eq,
+                    right: condition.right_field,
+                };
+                extend_join_filter(&mut on_filter, conjunct);
+            }
+        }
+        let table_query = if let Some(inner) = source {
+            TableQuery::from_subquery(inner, alias)
+        } else {
+            let mut query = TableQuery::new(&table);
+            query.alias = alias;
+            query
         };
 
         let mut expr = QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Table(table_query)),
             join_type,
+            lateral,
+            using_columns,
             on,
-            filter: None,
+            filter: on_filter,
             group_by: Vec::new(),
             having: None,
             order_by: Vec::new(),
@@ -292,7 +397,10 @@ impl<'a> Parser<'a> {
             .filter_map(projection_to_select_item)
             .collect();
         if let QueryExpr::Join(join) = &mut expr {
-            join.filter = filter;
+            join.filter = match (join.filter.take(), filter) {
+                (Some(on), Some(predicate)) => Some(Filter::And(Box::new(on), Box::new(predicate))),
+                (on, predicate) => on.or(predicate),
+            };
             join.group_by = group_by;
             join.having = having;
             join.order_by = order_by;
@@ -333,6 +441,8 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Vector(right)),
             join_type,
+            lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -374,6 +484,8 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Path(right)),
             join_type,
+            lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -415,6 +527,8 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Hybrid(right)),
             join_type,
+            lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -448,8 +562,8 @@ impl<'a> Parser<'a> {
         let mut group_by = Vec::new();
         let mut having = None;
         let mut order_by = Vec::new();
-        let mut limit = (None, None);
-        let mut offset = (None, None);
+        let mut limit = None;
+        let mut offset = None;
         let mut return_items = Vec::new();
         let mut return_ = Vec::new();
 
@@ -482,10 +596,19 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Order)? {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
-            } else if self.consume(&Token::Limit)? {
-                limit = self.parse_pagination("LIMIT")?;
+            } else if let Some(parsed_limit) = self.parse_limit_clause()? {
+                if limit.is_some() {
+                    return Err(ParseError::new(
+                        "multiple LIMIT or FETCH clauses",
+                        self.position(),
+                    ));
+                }
+                limit = Some(parsed_limit);
             } else if self.consume(&Token::Offset)? {
-                offset = self.parse_pagination("OFFSET")?;
+                if offset.is_some() {
+                    return Err(ParseError::new("multiple OFFSET clauses", self.position()));
+                }
+                offset = Some(self.parse_offset_rows()?);
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;
                 return_items = return_
@@ -502,8 +625,8 @@ impl<'a> Parser<'a> {
             group_by,
             having,
             order_by,
-            limit,
-            offset,
+            limit.unwrap_or_default(),
+            offset.unwrap_or_default(),
             return_items,
             return_,
         ))
@@ -598,6 +721,13 @@ fn normalize_table_join_return_projections(projections: Vec<Projection>) -> Vec<
             other => other,
         })
         .collect()
+}
+
+fn extend_join_filter(filter: &mut Option<Filter>, conjunct: Filter) {
+    *filter = Some(match filter.take() {
+        Some(previous) => Filter::And(Box::new(previous), Box::new(conjunct)),
+        None => conjunct,
+    });
 }
 
 /// Sentinel JoinCondition used for CROSS JOIN — neither field references

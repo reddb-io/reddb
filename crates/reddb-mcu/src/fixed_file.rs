@@ -192,7 +192,7 @@ fn canonical_logical_len(file: &mut File, capacity: u64) -> io::Result<u64> {
     })?;
     let start = selection.copy_index * crate::file::PAGED_SUPERBLOCK_SLOT_SIZE;
     let end = start + crate::file::PAGED_SUPERBLOCK_SLOT_SIZE;
-    let header = crate::file::decode_database_header(&zone[start..end])
+    let header = crate::file::decode_published_database_header(&zone[start..end])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let logical_len = u64::from(header.page_count)
         .checked_mul(crate::engine::storage::page::PAGE_SIZE as u64)

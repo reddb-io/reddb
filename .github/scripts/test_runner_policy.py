@@ -1,13 +1,20 @@
 """Exercise the workflow cost boundary and the real release plan/conditions."""
+from contextlib import chdir
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
+import stage_nano
+from stage_nano import stage
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
@@ -88,7 +95,7 @@ class RunnerPolicy(unittest.TestCase):
 const fs = require('node:fs');
 const vm = require('node:vm');
 const jobs = JSON.parse(fs.readFileSync(0, 'utf8'));
-const outputs = {should_skip:'false', release_channel:'stable', enabled_build:'true', publish_cargo:'true', linux_x64:'true', docker_platforms:'linux/amd64,linux/arm64'};
+const outputs = {artifact:'123', should_skip:'false', release_channel:'stable', enabled_build:'true', publish_cargo:'true', linux_x64:'true', docker_platforms:'linux/amd64,linux/arm64'};
 const needs = Object.fromEntries(Object.keys(jobs).map(name => [name, {result:'success', outputs}]));
 const results = {};
 for (const build_only of [false, true]) {
@@ -99,6 +106,20 @@ for (const build_only of [false, true]) {
     results[build_only][name] = vm.runInNewContext(condition, {inputs:{build_only, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
   }
 }
+needs.documentation.result = 'failure';
+results.failedDocs = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
+  {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
+needs.documentation.result = 'success';
+needs.nano.result = 'failure';
+needs.nano.outputs.artifact = '';
+results.missingFirmware = vm.runInNewContext(jobs['publish-nano'].if.slice(3, -2),
+  {inputs:{build_only:false}, needs});
+results.failedNano = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
+  {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
+needs.nano.result = 'success';
+needs['wasm-cluster'].result = 'failure';
+results.failedCluster = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
+  {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
 process.stdout.write(JSON.stringify(results));
 """
         result = subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['jobs']),
@@ -107,19 +128,150 @@ process.stdout.write(JSON.stringify(results));
         self.assertGreater(len(modes['true']), 10)
         self.assertFalse(any(modes['true'].values()), modes['true'])
         self.assertTrue(modes['false']['publish-github'])
+        self.assertTrue(modes['false']['publish-browser'])
+        self.assertTrue(modes['false']['publish-docs'])
+        self.assertFalse(modes['failedDocs'])
+        self.assertTrue(modes['failedNano'])
+        self.assertFalse(modes['missingFirmware'])
+        self.assertTrue(modes['false']['publish-nano'])
+        self.assertFalse(modes['failedCluster'])
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
+
+    def test_sdk_retries_an_incomplete_optional_dependency_install(self):
+        step = RELEASE['jobs']['verify-published-sdk']['steps'][-1]['run']
+        install = step[step.index('for install_attempt'):step.index('cp scripts/test-published-sdk')]
+        fake_npm = r"""
+set -eu
+VERSION=1.2.3
+platform_package=@reddb-io/red-win32-x64
+sleep() { :; }
+npm() {
+  echo "$consumer" >> attempts
+  if [[ "$install_attempt" == 2 ]]; then
+    mkdir -p "$consumer/node_modules/$platform_package"
+    touch "$consumer/node_modules/$platform_package/reddb.node"
+  fi
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(['bash', '-c', fake_npm + install], cwd=directory,
+                                    env={**os.environ, 'TMPDIR': '.'}, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first, second = (Path(directory) / 'attempts').read_text().splitlines()
+            self.assertNotEqual(first, second)
+
+    def test_pages_accepts_only_the_verified_latest_site(self):
+        docs = yaml.safe_load((ROOT / '.github/workflows/docs.yml').read_text())
+        self.assertEqual(docs['jobs']['deploy']['if'], "github.ref == 'refs/heads/main'")
+        step = next(s for s in docs['jobs']['build']['steps'] if 'SHA256SUMS' in s.get('run', ''))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'index.html').write_text('release site')
+            archive = 'reddb-docs-1.2.3.tar.gz'
+            subprocess.run(['tar', '-czf', archive, 'index.html'], cwd=root, check=True)
+            digest = hashlib.sha256((root / archive).read_bytes()).hexdigest()
+            (root / 'SHA256SUMS').write_bytes(f'{digest}  {archive}\n'.encode())
+
+            def prepare(tag):
+                return subprocess.run(['bash', '-ec', 'gh() { echo v1.2.3; }\n' + step['run']],
+                                      cwd=root, text=True, capture_output=True,
+                                      env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag})
+
+            result = prepare('v1.2.3')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = root / 'dist/docs/index.html'
+            self.assertEqual(page.read_text(), 'release site')
+            page.unlink()
+            self.assertNotEqual(prepare('v1.2.2').returncode, 0)
+            (root / 'SHA256SUMS').write_text('0' * 64 + '  ' + archive + '\n')
+            self.assertNotEqual(prepare('v1.2.3').returncode, 0)
+            self.assertFalse(page.exists())
+
+    def test_nano_pages_only_stages_a_matching_verified_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'reddb-nano-esp32-1.2.3.tar.gz'
+            checksum = root / (archive.name + '.sha256')
+            image = bytearray(16 * 1024 * 1024)
+            for offset in (0, 0x10000):
+                image[offset] = 0xe9
+                image[offset + 12] = 9
+            stamp = b'REDB_MCU_VERSION 1.2.3\n'
+            image[0x10100:0x10100 + len(stamp)] = stamp
+            with tarfile.open(archive, 'w:gz') as package:
+                entry = tarfile.TarInfo('build/reddb-mcu-nano-esp32.bin')
+                entry.size = len(image)
+                package.addfile(entry, io.BytesIO(image))
+            checksum.write_text('bad digest')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                stage(archive, '1.2.3', root)
+            checksum.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+            with self.assertRaisesRegex(ValueError, 'version'):
+                stage(archive, '1.2.30', root)
+            self.assertFalse(list(root.glob('*.bin')))
+            self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
+            self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
+
+            # The first published firmware (1.57.1) used the shared SHA256SUMS.
+            dest = root / 'dist/docs/guide/nano-esp32'
+            dest.mkdir(parents=True)
+            (dest / 'index.html').touch()
+            release = {'tag_name': 'v1.2.3', 'draft': False, 'prerelease': False,
+                       'assets': [{'name': archive.name}, {'name': 'SHA256SUMS'}]}
+
+            def download(command, **kwargs):
+                self.assertEqual(command[-4:], ['-p', archive.name, '-p', 'SHA256SUMS'])
+                tmp = Path(command[command.index('-D') + 1])
+                (tmp / archive.name).write_bytes(archive.read_bytes())
+                (tmp / 'SHA256SUMS').write_text('0' * 64 + '  other.tar.gz\n' + checksum.read_text())
+
+            with chdir(root), patch.dict(os.environ, GITHUB_REPOSITORY='test/repo'), \
+                    patch('subprocess.check_output', return_value=json.dumps([release])), \
+                    patch('subprocess.run', side_effect=download):
+                stage_nano.main()
+                self.assertEqual(json.loads((dest / 'firmware.json').read_text())[0]['version'], '1.2.3')
+                checksum.write_text(f'{hashlib.sha256(image).hexdigest()}  {archive.name}\n')
+                stage_nano.main()
+                self.assertEqual(json.loads((dest / 'firmware.json').read_text()), [])
+
+    def test_nano_checks_are_advisory_only_for_release_builds(self):
+        firmware = yaml.safe_load((ROOT / '.github/workflows/nano-release.yml').read_text())
+        docs = yaml.safe_load((ROOT / '.github/actions/build-docs/action.yml').read_text())
+        release = "${{ inputs.version != '' }}"
+        self.assertEqual(firmware['jobs']['firmware']['continue-on-error'], release)
+        checks = docs['runs']['steps']
+        self.assertTrue(any("--test-skip-pattern='^Nano installer'" in step.get('run', '') for step in checks))
+        installer = next(s for s in checks if "--test-name-pattern='^Nano installer'" in s.get('run', ''))
+        self.assertEqual(installer['continue-on-error'], release)
 
     def test_driver_and_addon_builds_gate_every_registry(self):
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
         self.assertEqual(jobs['driver-tests']['uses'], './.github/workflows/driver-release-tests.yml')
+        self.assertEqual(jobs['browser']['uses'], './.github/workflows/browser-release.yml')
+        self.assertIn('browser', github['needs'])
+        self.assertIn("needs.browser.result == 'success'", github['if'])
+        self.assertEqual(jobs['nano']['uses'], './.github/workflows/nano-release.yml')
+        self.assertNotIn('nano', github['needs'])
+        self.assertNotIn('needs.nano', github['if'])
+        self.assertIn('!nano-esp32-firmware', [s.get('with', {}).get('pattern') for s in github['steps']])
+        self.assertEqual(jobs['publish-nano']['needs'], ['plan', 'publish-github', 'nano'])
+        self.assertTrue(jobs['publish-nano']['continue-on-error'])
+        for job, policy in jobs.items():
+            self.assertNotIn('publish-nano', policy.get('needs', []), job)
+        self.assertIn('documentation', github['needs'])
+        self.assertEqual(jobs['documentation']['needs'], ['plan', 'browser'])
+        self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client',
+                         'verify-published-sdk'} <= set(jobs['publish-docs']['needs']))
+        for workflow in ('driver-tests', 'browser', 'nano'):
+            self.assertEqual(jobs[workflow]['with']['version'], '${{ needs.plan.outputs.package_version }}')
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
         self.assertIn("needs.build.result == 'success'", github['if'])
         for publisher in ('publish-cargo', 'publish-docker', 'publish-client-image',
-                          'publish-npm-platforms', 'publish-python-wheels'):
+                          'publish-npm-platforms', 'publish-browser', 'publish-python-wheels'):
             with self.subTest(publisher=publisher):
                 self.assertIn('publish-github', jobs[publisher]['needs'])
         self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])

@@ -402,6 +402,8 @@ impl JoinQueryBuilder {
             left: Box::new(self.left),
             right: Box::new(self.right),
             join_type: self.join_type,
+            lateral: false,
+            using_columns: Vec::new(),
             on: self.on,
             filter: self.filter,
             group_by: Vec::new(),
@@ -502,6 +504,8 @@ pub struct CteDefinition {
     pub query: Box<QueryExpr>,
     /// Whether this is a recursive CTE
     pub recursive: bool,
+    /// Right side of UNION ALL in a recursive SQL CTE.
+    pub recursive_term: Option<Box<QueryExpr>>,
 }
 
 impl CteDefinition {
@@ -512,6 +516,7 @@ impl CteDefinition {
             columns: Vec::new(),
             query: Box::new(query),
             recursive: false,
+            recursive_term: None,
         }
     }
 
@@ -522,6 +527,7 @@ impl CteDefinition {
             columns: Vec::new(),
             query: Box::new(query),
             recursive: true,
+            recursive_term: None,
         }
     }
 

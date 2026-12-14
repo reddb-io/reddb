@@ -33,6 +33,32 @@ pub fn compare_runtime_values(
     }
 }
 
+/// Evaluate SQL equality against a one-dimensional array, including NULL elements.
+pub(crate) fn equal_any<E>(
+    left: &Value,
+    array: &Value,
+    mut equal: impl FnMut(&Value, &Value) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let Value::Array(elements) = array else {
+        return Ok(None);
+    };
+    if elements.is_empty() {
+        return Ok(Some(false));
+    }
+    if left.is_null() {
+        return Ok(None);
+    }
+    let mut has_null = false;
+    for element in elements {
+        if element.is_null() {
+            has_null = true;
+        } else if equal(left, element)? {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!has_null).then_some(false))
+}
+
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let (Value::Uuid(left), Value::Uuid(right)) = (left, right) {
         return left == right;
@@ -316,10 +342,10 @@ pub fn runtime_value_text(value: &Value) -> Option<String> {
         Value::Lang5(c) => Some(String::from_utf8_lossy(c).to_string()),
         Value::Currency(c) => Some(String::from_utf8_lossy(c).to_string()),
         Value::AssetCode(code) => Some(code.clone()),
-        Value::Money { .. } => Some(value.display_string()),
+        Value::Money(_) => Some(value.display_string()),
         Value::ColorAlpha([r, g, b, a]) => Some(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a)),
         Value::BigInt(v) => Some(v.to_string()),
-        Value::KeyRef(col, key) => Some(format!("{}:{}", col, key)),
+        Value::KeyRef(pair) => Some(format!("{}:{}", pair.0, pair.1)),
         Value::DocRef(col, id) => Some(format!("{}#{}", col, id)),
         Value::TableRef(name) => Some(name.clone()),
         Value::PageRef(page_id) => Some(format!("page:{}", page_id)),

@@ -83,37 +83,38 @@ recovery, replay on an isolated copy and verify the result with:
 red recover-paged-wal --source /preserved/data.rdb --destination-dir /new/recovered --json
 ```
 
-For a store with divergent, populated `red_config` and `red.config` identities,
-an operator who has chosen the latter may explicitly add
-`--retain-canonical-system-config`. This retires the old identity only on the
-recovery copy. The operation refuses WAL actions addressed to `red_config`,
-except for committed upserts and deletes proved to affect only the process
-information recreated at boot (`system.pid`, CPU/memory observations,
-OS, architecture, hostname and start time). Delete identities must resolve
-in the old checkpoint or an earlier committed upsert. User-defined keys,
-unknown identities, references and unsupported action kinds are rejected.
+A store whose catalog contains both a legacy and a canonical runtime catalog
+(for example `red_queue_meta` and `red.queue.meta`) with rows in both is
+ambiguous; boot and plain recovery refuse it. An operator may reconcile the
+planner-statistics, index-descriptor, queue-group and materialized-view
+definition pairs on the isolated copy:
 
-This exception requires a stable checkpoint image. Pending double-write pages
-are recovered on the isolated copy before inspecting configuration identities;
-engine WAL, interrupted checkpoints and full-page undo images are refused for
-this exception.
-The original WAL is copied unchanged; replay retires only the proved actions
-at their original positions. Other actions in the same transaction and page
-ownership records retain their order and behavior. Consumed identity counters
-are preserved. The JSON report exposes `retired_boot_system_wal_actions`;
-canonical process values remain unchanged until runtime boot reseeds them.
-Explicit canonical-config recovery also reconciles duplicate runtime catalogs
-for planner statistics, index descriptors, queue groups and materialized-view
-definitions on the isolated copy. It retains canonical planner observations,
-requires equal definitions for existing index/view keys, and imports definitions
-missing from the canonical catalog. Queue groups match by queue and group; their
-creation observations may differ. Legacy pending deliveries, acknowledgments,
-queue configurations, conflicting definitions, unknown row shapes, references,
-nontrivial MVCC/typed metadata and WAL targeting either side of these catalog
-pairs are refused. Consumed identities are retained. These checks cover the
-whole supported catalog before opening its recovered writer.
+```sh
+red recover-paged-wal --source /preserved/data.rdb --destination-dir /new/recovered \
+  --reconcile-legacy-runtime-catalogs --json
+```
 
-The normal recovery command continues to reject the ambiguous catalog.
+This also runs on a checkpointed store with no pending WAL. It retains
+canonical planner observations, requires equal definitions for index/view keys
+present on both sides, and imports definitions missing from the canonical
+catalog. Queue groups match by queue and group; their creation observations may
+differ. Legacy pending deliveries, acknowledgments, queue configurations,
+conflicting definitions, unknown row shapes, references, nontrivial MVCC/typed
+metadata and WAL targeting either side of these pairs are refused. Consumed
+identities are retained, and the JSON report exposes
+`reconciled_system_collections` and `imported_system_records`.
+
+The retired `red_config` spelling of `red.config` is no longer migrated by
+boot, WAL replay or these commands, and the former
+`--retain-canonical-system-config` option was removed. A store last opened by
+RedDB 1.48.5 or later already uses `red.config`. A store never opened by a
+migrating release, a store where both spellings hold rows, and a restore of an
+older backup, snapshot or WAL archive must first be opened and checkpointed by
+RedDB 1.51.5, the last release that migrates it (using that release's
+`--retain-canonical-system-config` recovery when both spellings hold rows).
+A newer engine that still finds a physical `red_config` collection boots, leaves
+it untouched, logs an error naming it and reports
+`reddb_storage_retired_collection_present{collection="red_config"} 1`.
 
 The source read lock excludes normal writers; the original file and sidecars
 remain unchanged. The operation strictly reads the WAL and validates any
@@ -159,26 +160,6 @@ historical physical allocation:
 ```sh
 red compact --source /preserved/data.rdb --destination-dir /new/compacted --json
 ```
-
-If a historical store contains its populated system config under the obsolete
-physical `red_config` identity plus an empty `red.config` bootstrap identity, an
-operator may explicitly migrate the populated tree while performing the rewrite:
-
-```sh
-red compact --source /preserved/data.rdb --destination-dir /new/compacted \
-  --retain-canonical-system-config --json
-```
-
-This repair requires complete resume state when both identities exist. If only the
-legacy tree is populated, it promotes that complete tree — data, history, key index
-and secondary indexes — to `red.config`. If both trees are populated, the explicit
-operator policy is deterministic: retain `red.config` in full and retire
-`red_config`. A subsequent RedDB boot normalizes legacy `red.*` content keys before
-config consumers run. References to `red_config`, missing identities and other
-catalog shapes are refused. An unreadable canonical tree fails validation; the
-legacy tree is never used as a silent fallback. The original store remains
-unchanged, and ordinary compaction never enables this behavior implicitly. Scrub
-and validate the new store before any serving cutover.
 
 The source must be closed and fully checkpointed. The command takes a shared
 read lock that excludes the writer's exclusive lock, opens the source without

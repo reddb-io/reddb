@@ -1,6 +1,6 @@
-import { openEmbedded } from '@reddb-io/browser'
-import RedDBWorker from '@reddb-io/browser/worker?worker'
+import { openPrivateLab } from './private-lab'
 import { flightQuery } from './docs-flights'
+import { highlightSql } from './sql-grammar'
 
 // A new worker and an unnamed database keep each run independent of OPFS and previous runs.
 export async function openRouteLab(direct: number) {
@@ -11,12 +11,12 @@ export async function openRouteLab(direct: number) {
     "INSERT INTO flight_network EDGE (label,from,to,weight) VALUES " +
       "('flight','LIS','FCO'," + direct + "),('flight','LIS','MAD',4000),('flight','MAD','CIA',5500)",
   ]
-  const worker = new RedDBWorker()
-  try { return await openEmbedded({ worker, initialSql }) }
-  catch (error) { worker.terminate(); throw error }
+  return openPrivateLab(initialSql)
 }
 
-export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: number) => void) {
+type LabSubmit = SubmitEvent & { agentInvoked?: boolean; respondWith: (result: Promise<unknown>) => void }
+
+export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: number) => Promise<unknown>) {
   const params = new URLSearchParams(location.search)
   const selects = [...form.querySelectorAll('select')]
   for (const select of selects) {
@@ -30,7 +30,7 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   function preview() {
     const data = new FormData(form)
     const mode = data.get('algorithm') === 'dijkstra' ? 'flight-fare' : 'flight-stops'
-    code.textContent = flightQuery(mode, [String(data.get('source'))], String(data.get('targets')).split(','))
+    code.innerHTML = highlightSql(flightQuery(mode, [String(data.get('source'))], String(data.get('targets')).split(',')))
   }
   function remember() {
     preview()
@@ -42,11 +42,19 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   function submit(event: SubmitEvent) {
     event.preventDefault()
     remember()
-    if (form.reportValidity()) run(code.textContent!, fare.valueAsNumber)
+    const result = form.reportValidity() ? run(code.textContent!, fare.valueAsNumber)
+      : Promise.resolve({ error: 'Choose valid airports, algorithm and direct fare.' })
+    const invocation = event as LabSubmit
+    if (invocation.agentInvoked) invocation.respondWith(result)
   }
   form.querySelector('fieldset')!.disabled = false
   preview()
   form.addEventListener('input', remember)
   form.addEventListener('submit', submit)
-  return () => { form.removeEventListener('input', remember); form.removeEventListener('submit', submit) }
+  form.setAttribute('toolname', 'run_reddb_route_lab')
+  return () => {
+    form.removeAttribute('toolname')
+    form.removeEventListener('input', remember)
+    form.removeEventListener('submit', submit)
+  }
 }

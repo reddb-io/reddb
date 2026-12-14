@@ -1,5 +1,7 @@
 import { mount, type ComponentProps } from 'svelte'
-import { BookOpen, Database, FlaskConical, Home, Library, Network } from '@lucide/svelte'
+import { BookOpen, FlaskConical, Cpu, Layers, Plug, Server, Terminal, Type } from '@lucide/svelte'
+import ConsentBanner from '../vendor/docs-ds/rio-consent/ConsentBanner.svelte'
+import { startDocsMeasurement } from './docs-measurement'
 import DocsTools from './DocsTools.svelte'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
@@ -18,7 +20,7 @@ function surface(host: HTMLElement, density: 'tiny' | 'comfortable') {
   shadow.append(target)
   return target
 }
-const icons: Record<string, typeof Home> = { Overview: Home, Guide: BookOpen, Types: Database, Algorithms: Network, Reference: Library, Lab: FlaskConical }
+const icons: Record<string, typeof BookOpen> = { Introduction: BookOpen, Collections: Layers, Types: Type, Queries: Terminal, Engine: Cpu, Drivers: Plug, Deployment: Server, Lab: FlaskConical }
 let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.
@@ -40,6 +42,20 @@ for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-g
   mount(DocsNavigation, { target: surface(host, 'comfortable'), props })
   nav.replaceWith(host)
 }
+// Size the drawer to the visible example track, including the outer page gutter.
+const track = document.querySelector<HTMLElement>('.reader-examples')
+const reader = document.querySelector<HTMLElement>('.reader main')
+if (reader && track) {
+  const toolsHost = document.querySelector<HTMLElement>('#docs-tools')!
+  new ResizeObserver(() => {
+    if (getComputedStyle(track.parentElement!).display === 'grid') {
+      const width = document.documentElement.clientWidth - track.getBoundingClientRect().left
+      toolsHost.style.setProperty('--docs-explorer-width', width + 'px')
+    } else {
+      toolsHost.style.removeProperty('--docs-explorer-width')
+    }
+  }).observe(reader)
+}
 const inline = new Map<string, (value?: Result) => void>()
 const tools = mount(DocsTools, { target: surface(document.querySelector('#docs-tools')!, 'tiny'), props: {
   navigation, showInline(example, value) {
@@ -50,4 +66,19 @@ const tools = mount(DocsTools, { target: surface(document.querySelector('#docs-t
 for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
   const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
   inline.set(host.dataset.nativeValues!, lab.show)
+}
+
+if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
+  const essentialOnly = Boolean((navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl)
+  startDocsMeasurement(essentialOnly)
+  const host = document.createElement('div')
+  document.body.append(host)
+  mount(ConsentBanner, { target: surface(host, 'comfortable'), props: {
+    advertising: false, essentialOnly,
+    description: essentialOnly ? 'Your browser has requested essential cookies only.'
+      : 'Allow Google Analytics to measure documentation visits and clicks on sign-up links? You can change your choice in Cookie settings.',
+  } })
+  const settings = document.querySelector<HTMLButtonElement>('[data-cookie-settings]')!
+  settings.hidden = false
+  settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
 }

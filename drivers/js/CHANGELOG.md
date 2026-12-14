@@ -1,5 +1,53 @@
 # @reddb-io/sdk
 
+## 1.59.1
+
+## 1.59.0
+
+### Patch Changes
+
+- [#3368](https://github.com/reddb-io/reddb/pull/3368) [`ac5d38d`](https://github.com/reddb-io/reddb/commit/ac5d38dc2aab05d1ef0ed54eadd0dcf497b8f093) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Assemble fragmented RedWire responses directly into the client's owned payload.
+  The legacy SDK reader also avoids repeatedly joining incomplete frames and
+  rejects truncated reads when the connection closes. Wire bytes are unchanged.
+
+## 1.58.0
+
+## 1.57.1
+
+## 1.57.0
+
+## 1.56.1
+
+## 1.56.0
+
+## 1.55.0
+
+## 1.54.0
+
+## 1.53.1
+
+## 1.53.0
+
+## 1.52.0
+
+## 1.51.5
+
+## 1.51.4
+
+## 1.51.3
+
+## 1.51.2
+
+## 1.51.1
+
+## 1.51.0
+
+## 1.50.2
+
+## 1.50.1
+
+## 1.50.0
+
 ## 1.49.4
 
 ## 1.49.3

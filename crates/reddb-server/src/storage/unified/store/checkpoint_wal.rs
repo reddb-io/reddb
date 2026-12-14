@@ -4,6 +4,19 @@ use super::*;
 pub(super) const ROW_REFERENCES_MAX: usize = 8192;
 const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
+/// Both inline (0) and vocabulary-backed (6) table names encode a table row.
+/// Only the ID and kind are needed here. Publication compares the full image.
+pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
+    let mut position = 0;
+    let id = read_varu64(entity, &mut position).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid checkpoint WAL entity ID",
+        )
+    })?;
+    Ok(matches!(entity.get(position), Some(0 | 6)).then(|| EntityId::new(id)))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WalRowReference {
     pub(super) generation: u64,
@@ -32,6 +45,9 @@ impl CheckpointWalBatch {
         generation: u64,
     ) -> std::io::Result<(Vec<u8>, Self)> {
         let mut batch = Self::default();
+        if actions.len() > ROW_REFERENCES_MAX {
+            batch.incomplete = true;
+        }
         let bytes = reddb_file::encode_main_wal_commit_batch_with_visitor(
             tx_id,
             actions,
@@ -80,6 +96,19 @@ impl CheckpointWalBatch {
         action: &[u8],
         generation: u64,
     ) -> std::io::Result<()> {
+        if self.incomplete {
+            return Ok(());
+        }
+        if let Some(record_count) = reddb_file::store_wal_entity_record_count(action) {
+            if record_count == 0 {
+                return Ok(());
+            }
+            if self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX {
+                self.rows.clear();
+                self.incomplete = true;
+                return Ok(());
+            }
+        }
         let batch = self;
         reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
             if batch.incomplete {
@@ -89,16 +118,9 @@ impl CheckpointWalBatch {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
             })?;
             let entity = frame.map_or(record, |frame| frame.entity);
-            let mut position = 0;
-            let id = read_varu64(entity, &mut position).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid checkpoint WAL entity ID",
-                )
-            })?;
-            if entity.get(position) != Some(&0) {
+            let Some(id) = table_row_id(entity)? else {
                 return Ok(());
-            }
+            };
             let bytes = collection.len().saturating_add(192);
             if batch.rows.len() == ROW_REFERENCES_MAX
                 || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
@@ -109,7 +131,7 @@ impl CheckpointWalBatch {
             }
             batch.rows.push(CheckpointWalRow {
                 collection: collection.to_owned(),
-                id: EntityId::new(id),
+                id,
                 reference: WalRowReference {
                     generation,
                     offset: action_offset + offset as u64,
@@ -145,6 +167,10 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }

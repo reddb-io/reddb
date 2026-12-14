@@ -22,6 +22,13 @@ cur.execute(
     prepare=True,
 )
 assert cur.fetchone() == ("alice",)
+for values, expected in [(["missing", "alice", None], [("alice",)]), ([], []), (None, [])]:
+    cur.execute(
+        "SELECT name FROM psy_items WHERE name = ANY(%s::text[])",
+        (values,),
+        prepare=True,
+    )
+    assert cur.fetchall() == expected
 cur.execute("INSERT INTO psy_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway')")
 cur.execute("INSERT INTO psy_vec VECTOR (dense, content) VALUES ([0.0, 1.0], 'database')")
 cur.execute(

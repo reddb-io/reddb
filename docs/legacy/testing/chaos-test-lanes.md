@@ -3,6 +3,18 @@
 RedDB's local chaos coverage is split by fault layer so failures stay easy to
 reproduce.
 
+## Regression tests and exploratory runs
+
+Keep regression tests deterministic. Use fixed inputs and seeds, control the
+clock that the code reads, and wait for observable state changes. For example,
+check a 30-second cache entry at 29,999 ms and 30,000 ms on the database
+worker's clock. Use timeouts to catch hangs. A failure on the first run counts
+even if a rerun passes.
+
+Keep randomized fault schedules in explicitly selected chaos runs. Record the
+seed and fault sequence, then turn each discovered bug into a reproducible
+regression test.
+
 ## Fast Local Matrix
 
 Run the normal local chaos bundle:

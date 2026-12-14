@@ -69,6 +69,14 @@ Emitted only when at least one caller has been throttled (`RED_MAX_QPS_PER_CALLE
 |--------|------|--------|-------------|
 | `reddb_quota_rejected_total` | counter | `principal` | Requests denied by the per-caller token bucket. `principal` is `bearer:<sha256-prefix>`, `replica:<id>`, or `anon`. |
 
+## Login rate limiting
+
+Emitted whenever auth is configured.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `reddb_auth_login_rate_limited_total` | counter | `scope` | Password logins refused by the login token buckets before any Argon2 verification. `scope` is `principal` or `source`. See [tokens](../security/tokens.md#login-rate-limiting). |
+
 ## Suggested alert thresholds
 
 Tune to your SLA; these are starting points used by `red doctor` defaults:

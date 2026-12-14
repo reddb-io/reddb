@@ -56,6 +56,15 @@ impl TransactionState {
     }
 
     pub fn begin(&self, connection_id: u64, isolation: IsolationLevel) -> Xid {
+        self.begin_with_access_mode(connection_id, isolation, false)
+    }
+
+    pub fn begin_with_access_mode(
+        &self,
+        connection_id: u64,
+        isolation: IsolationLevel,
+        read_only: bool,
+    ) -> Xid {
         let xid = self.snapshot_manager.begin();
         if isolation == IsolationLevel::Serializable {
             self.snapshot_manager.begin_serializable(xid);
@@ -64,12 +73,20 @@ impl TransactionState {
             xid,
             started_unix_ms: crate::clock::current_unix_ms(),
             isolation,
+            read_only,
             snapshot: self.snapshot_manager.snapshot(xid),
             savepoints: Vec::new(),
             released_sub_xids: Vec::new(),
         };
         self.contexts.write().insert(connection_id, context);
         xid
+    }
+
+    pub fn characteristics(&self, connection_id: u64) -> Option<(IsolationLevel, bool)> {
+        self.contexts
+            .read()
+            .get(&connection_id)
+            .map(|context| (context.isolation, context.read_only))
     }
 
     pub fn commit<E, Publication>(
@@ -151,7 +168,7 @@ impl TransactionState {
         let position = context
             .savepoints
             .iter()
-            .position(|(savepoint_name, _)| savepoint_name == name)
+            .rposition(|(savepoint_name, _)| savepoint_name == name)
             .ok_or_else(|| SavepointError {
                 name: name.to_string(),
             })?;
@@ -175,6 +192,21 @@ impl TransactionState {
             .map(|rollback| rollback.map(|(rollback, ())| rollback))
     }
 
+    /// SQL rollback keeps the target available for another rollback or release.
+    /// Restart it only after undo has finished and the old XIDs are aborted.
+    pub fn restart_savepoint_with<T, E: From<SavepointError>>(
+        &self,
+        connection_id: u64,
+        name: &str,
+        prepare: impl FnOnce(&RollbackToSavepoint) -> Result<T, E>,
+    ) -> Result<Option<(RollbackToSavepoint, T)>, E> {
+        let undone = self.rollback_to_savepoint_with(connection_id, name, prepare)?;
+        if undone.is_some() {
+            self.savepoint(connection_id, name);
+        }
+        Ok(undone)
+    }
+
     /// Keep subtransactions active while the host restores rows and indexes.
     /// Failed undo still aborts their visibility before returning the error.
     pub fn rollback_to_savepoint_with<T, E: From<SavepointError>>(
@@ -190,7 +222,7 @@ impl TransactionState {
         let position = context
             .savepoints
             .iter()
-            .position(|(savepoint_name, _)| savepoint_name == name)
+            .rposition(|(savepoint_name, _)| savepoint_name == name)
             .ok_or_else(|| SavepointError {
                 name: name.to_string(),
             })?;

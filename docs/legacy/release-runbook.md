@@ -41,10 +41,17 @@ and write a one-line summary. Commit the generated
      which creates and pushes `v<version>`, then dispatches the publisher
      on that immutable tag. The synchronized manifests and changelog were
      already generated in the release PR by `pnpm release:version`.
-5. The explicit dispatch starts `.github/workflows/release.yml`, which
-   builds every platform binary, creates the GitHub Release with the
-   assets attached, and only **after** that publishes to npm /
-   crates.io / PyPI / GHCR.
+5. `.github/workflows/release.yml` builds the selected binaries, runs the
+   driver tests (including a Python wheel), tests the Browser npm tarball and
+   builds the Nano ESP32 firmware in parallel from the same release version.
+   Only the firmware upload depends on its MCU tests and ESP32-S3 cross-build.
+   The documentation and playground must pass with the Browser tarball before
+   the GitHub Release is created. The release then publishes to npm, crates.io
+   and GHCR. PyPI upload remains disabled.
+6. After the npm packages and container images publish, the release dispatches
+   `docs.yml` on `main` and waits for Pages. To retry just this step, run
+   `gh workflow run docs.yml --ref main -f release_tag=vX.Y.Z` for the latest
+   stable release.
 
 Checkout uses the workflow token, whose tag pushes do not start other workflows.
 The publisher therefore uses `workflow_dispatch` with Actions write permission.
@@ -361,8 +368,26 @@ before uploading it. The npm packager verifies its SHA-256 checksum and copies
 it into the matching `@reddb-io/red-*` package as `reddb.node`. The cross-compiled
 `-static` musl packages use the `red` subprocess.
 
-Every stable release also publishes two aggregate SHA-256 manifests for the
-downloadable binaries and SBOMs:
+Each stable release includes `reddb-io-browser-X.Y.Z.tgz` and the tested
+`reddb-docs-X.Y.Z.tar.gz` site archive.
+Pages verifies the site archive against `SHA256SUMS` before extracting it.
+Both aggregate SHA-256 manifests cover these two archives, binaries and SBOMs.
+
+The optional `publish-nano` job attests and attaches `reddb-nano-esp32-X.Y.Z.tar.gz`
+and its own `.sha256` file to the same GitHub release. Publishing RedDB can
+finish before the firmware build. During deployment, Pages checks the archive
+digest (using the dedicated checksum when present or the exact archive entry
+in `SHA256SUMS` for older releases), target, image size and version before serving up to three stable builds
+on the [Nano installer](https://docs.reddb.io/guide/nano-esp32/). If firmware
+arrives after deployment, rerun `docs.yml` on main with `release_tag` set to
+the latest stable tag to refresh the catalog. Missing firmware leaves other
+downloads and package registries available.
+
+To rehearse the Nano build without publishing, run
+`gh workflow run ci.yml --ref <branch> -f nano_only=true`. The
+`nano-esp32-firmware` artifact contains a tarball with the merged image, ELF,
+partition table and recovery test instructions. Use a dedicated test board.
+The image can replace existing flash data and deliberately triggers a reset.
 
 - `checksums.txt` is the installer-facing contract. Automatic installers should
   fetch this manifest and verify the selected binary before execution.
@@ -418,6 +443,7 @@ The release workflow enforces the contract automatically:
   blocks every Node-side publish at the gate.
 - `scripts/verify-release-assets.sh` queries `gh release view --json
   assets`, asserts that each required binary, native addon, shared ABI archive,
+  Browser package, documentation archive,
   `checksums.txt`, `SHA256SUMS`, `red-vX.Y.Z.spdx.json`, and
   `red-vX.Y.Z.cyclonedx.json` are present, and exits 1 with the explicit
   missing list on failure. Run it locally against any past tag to audit:

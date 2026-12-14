@@ -4,15 +4,13 @@
   import type { Snippet } from "svelte";
   import { Collapsible as Bits } from "bits-ui";
   import Button from "./Button.svelte";
-  import { warnDeprecated } from "./deprecation";
+  import Icon from "./Icon.svelte";
   import { sanitizeCollapsibleStyle } from "./collapsible.style";
   import { disclosure } from "./disclosure.variants";
 
   interface Props extends DisclosureContract {
     /** Called with the next open state (ADR 0026's open dialect). */
     onopenchange?: (open: boolean) => void;
-    /** @deprecated Renamed `onopenchange` (ADR 0026); removed next release. */
-    onchange?: (open: boolean) => void;
     /** Content of the expandable region, rendered only while it is open. */
     children?: Snippet;
     /** Extra classes merged onto the disclosure root. */
@@ -24,7 +22,6 @@
     open = $bindable(false),
     disabled = false,
     onopenchange,
-    onchange,
     children,
     class: className,
     triggerClass,
@@ -38,12 +35,7 @@
   function update(next: boolean): void {
     open = next;
     onopenchange?.(next);
-    onchange?.(next);
   }
-
-  $effect(() => {
-    if (onchange) warnDeprecated("Disclosure", "onchange", "onopenchange");
-  });
 </script>
 
 <Bits.Root
@@ -63,7 +55,7 @@
         class={styles.trigger({ class: triggerClass })}
       >
         {label}
-        <span aria-hidden="true" class={styles.indicator()}>⌄</span>
+        <span aria-hidden="true" class={styles.indicator()}><Icon icon="chevron-down" size="text" aria-hidden="true" /></span>
       </Button>
     {/snippet}
   </Bits.Trigger>

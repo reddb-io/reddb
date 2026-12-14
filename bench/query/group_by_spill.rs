@@ -1,5 +1,7 @@
 //! Standalone benchmark of the GROUP BY spill operator.
-//! Run with `rustc --edition 2021 -O bench/query/group_by_spill.rs -o group_by_spill`.
+//! Build reddb-io-server first. Use the dependency directory of that build:
+//! rustc --edition 2021 -O -L dependency=<deps> --extern reddb_file=<reddb_file.rlib>
+//!   --extern tempfile=<tempfile.rlib> bench/query/group_by_spill.rs -o group_by_spill
 //! To measure the baseline, point the module path at the baseline agg_spill.rs
 //! and compile with `--cfg legacy_spill`.
 

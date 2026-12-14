@@ -29,6 +29,7 @@ pub enum ParamValue {
     Text(String),
     Bytes(Vec<u8>),
     Vector(Vec<f32>),
+    Array(Vec<Value>),
     Json(Vec<u8>),
     Timestamp(i64),
     TimestampMs(i64),
@@ -47,6 +48,7 @@ impl From<ParamValue> for Value {
             ParamValue::Text(value) => Self::text(value),
             ParamValue::Bytes(value) => Self::Blob(value),
             ParamValue::Vector(value) => Self::Vector(value),
+            ParamValue::Array(value) => Self::Array(value),
             ParamValue::Json(value) => Self::Json(value),
             ParamValue::Timestamp(value) => Self::Timestamp(value),
             ParamValue::TimestampMs(value) => Self::TimestampMs(value),
@@ -353,7 +355,7 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
-        let shape = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        let shape = super::impl_core::parse_for_binding(sql)?;
         let indices = user_params::collect_indices(&shape);
         self.prepare_placeholders(runtime, sql, shape, &indices)
     }
@@ -390,7 +392,7 @@ impl PreparedRegistry {
         sql: &str,
     ) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
-        let parsed = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        let parsed = super::impl_core::parse_for_binding(sql)?;
         let indices = user_params::collect_indices(&parsed);
         if !indices.is_empty() {
             return self.prepare_placeholders(runtime, sql, parsed, &indices);
@@ -546,7 +548,11 @@ impl Default for PreparedRegistry {
 enum BoundStatement {
     Sql { sql: String, params: Vec<Value> },
     // Boxed: a bound `QueryExpr` dwarfs the text variant.
-    Prepared { sql: String, expr: Box<QueryExpr> },
+    Prepared {
+        sql: String,
+        expr: Box<QueryExpr>,
+        params: Vec<Value>,
+    },
 }
 
 /// A request resolved to the statement that will run, before it runs.
@@ -558,6 +564,7 @@ enum BoundStatement {
 pub struct BoundRequest {
     statement: BoundStatement,
     commit_policy: Option<crate::replication::CommitPolicy>,
+    statement_kind: (bool, bool),
 }
 
 impl BoundRequest {
@@ -589,17 +596,19 @@ impl<'a> QueryRequestExecutor<'a> {
             .into_iter()
             .map(Value::from)
             .collect::<Vec<_>>();
-        let statement = match request.source {
+        let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
-                self.reject_weaker_commit_policy(&sql, commit_policy)?;
-                BoundStatement::Sql { sql, params }
+                let kind = commit_statement_kind(&sql, None)?;
+                if kind.0 {
+                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                }
+                (BoundStatement::Sql { sql, params }, kind)
             }
             QuerySource::Prepared(id) => {
                 let prepared = self.prepared.get(id)?;
                 if prepared.ddl_epoch != self.runtime.ddl_epoch() {
                     return Err(RedDBError::Query("prepared_needs_replan".to_string()));
                 }
-                self.reject_weaker_commit_policy(&prepared.sql, commit_policy)?;
                 let expr = match prepared.binding {
                     ParamBinding::UserPlaceholders => {
                         user_params::bind(&prepared.shape, &params)
@@ -617,15 +626,24 @@ impl<'a> QueryRequestExecutor<'a> {
                             .ok_or_else(|| RedDBError::Query("prepared bind failed".to_string()))?
                     }
                 };
-                BoundStatement::Prepared {
-                    sql: prepared.sql,
-                    expr: Box::new(expr),
+                let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
+                if kind.0 {
+                    self.runtime.validated_request_commit_policy(commit_policy)?;
                 }
+                (
+                    BoundStatement::Prepared {
+                        sql: prepared.sql,
+                        expr: Box::new(expr),
+                        params,
+                    },
+                    kind,
+                )
             }
         };
         Ok(BoundRequest {
             statement,
             commit_policy,
+            statement_kind,
         })
     }
 
@@ -635,10 +653,7 @@ impl<'a> QueryRequestExecutor<'a> {
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
         let connection = super::execution_context::current_connection_id();
         let in_transaction = self.runtime.current_xid().is_some();
-        let sql = match &bound.statement {
-            BoundStatement::Sql { sql, .. } | BoundStatement::Prepared { sql, .. } => sql,
-        };
-        let (is_write, is_commit) = commit_statement_kind(sql, bound.prepared_expr())?;
+        let (is_write, is_commit) = bound.statement_kind;
         let is_commit = in_transaction && is_commit;
         let mut effective = None;
         if is_write || is_commit {
@@ -680,11 +695,31 @@ impl<'a> QueryRequestExecutor<'a> {
             }
             effective = Some(policy);
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.runtime.cluster_coordinator() {
+            let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
+                match &bound.statement {
+                    BoundStatement::Sql { sql, params } => (sql.as_str(), params.as_slice(), None),
+                    BoundStatement::Prepared { sql, expr, params } => {
+                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                    }
+                };
+            if let Some(cluster_result) = cluster.intercept_query_with_expr(
+                sql_ref,
+                params_slice,
+                preparsed,
+                bound.commit_policy,
+                0,
+                false,
+            )? {
+                return self.runtime.own_query_result(cluster_result);
+            }
+        }
         let result = match bound.statement {
             BoundStatement::Sql { sql, params } => {
                 self.runtime.execute_query_with_params(&sql, &params)
             }
-            BoundStatement::Prepared { sql, expr } => {
+            BoundStatement::Prepared { sql, expr, .. } => {
                 self.runtime.execute_prepared_query(&sql, *expr)
             }
         };

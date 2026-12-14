@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { chromium, firefox } from 'playwright'
+import { controlWorkerClock } from '../../browser/test/worker-clock.mjs'
 
 export async function verifyOfflineFares(root, disconnect) {
   const browser = process.env.REDDB_DOCS_TEST_BROWSER === 'firefox' ? firefox : chromium
@@ -50,12 +50,14 @@ export async function verifyOfflineFares(root, disconnect) {
         await drawer.getByText('200 · Cache ' + expected, { exact: false }).first().waitFor()
         await drawer.getByRole('button', { name: 'Close explorer' }).click()
       }
+      const advance = await controlWorkerClock(page, 'fare-db-worker.js')
       await state('MISS')
+      await advance(29_999)
       await state('HIT')
       const devtools = browser === chromium ? await context.newCDPSession(page) : undefined
       await devtools?.send('Page.setWebLifecycleState', { state: 'frozen' })
-      await delay(31000)
       await devtools?.send('Page.setWebLifecycleState', { state: 'active' })
+      await advance(1)
       await state('MISS')
       await state('HIT')
       await state('MISS', 'Refresh from RedDB')

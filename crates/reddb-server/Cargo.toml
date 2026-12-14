@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-server"
-version = "1.49.4"
+version = "1.59.1"
 edition.workspace = true
 authors.workspace = true
 description = "RedDB server-side engine: storage, runtime, replication, MCP, AI, and the gRPC/HTTP/RedWire/PG-wire dispatchers. Re-exported by the umbrella `reddb` crate."
@@ -213,7 +213,15 @@ name = "group_count_sql"
 harness = false
 
 [[bench]]
+name = "hypertable_count_sql"
+harness = false
+
+[[bench]]
 name = "timeseries_ingest_bench"
+harness = false
+
+[[bench]]
+name = "audit_hotpaths_bench"
 harness = false
 
 [dev-dependencies]

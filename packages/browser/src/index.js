@@ -141,6 +141,26 @@ function requireStorage() {
   }
 }
 
+/** Check the actual engine and worker storage without opening an application database. */
+export async function probeBrowser({ worker } = {}) {
+  if (!globalThis.Worker || !globalThis.WebAssembly?.instantiateStreaming) {
+    worker?.terminate()
+    return { memory: false, persistent: false, reason: 'RUNTIME_UNSUPPORTED' }
+  }
+  const client = createClient(worker, {})
+  await client.ready
+  try {
+    requireStorage()
+    const reason = await client.call('probeStorage')
+    return { memory: true, persistent: reason === null, reason }
+  } catch (error) {
+    if (error.code !== 'STORAGE_UNSUPPORTED') throw error
+    return { memory: true, persistent: false, reason: error.code }
+  } finally {
+    await client.closeFile()
+  }
+}
+
 function validateFileOptions(name, create) {
   if (typeof create !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Expected a boolean create option')
   if (typeof name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,79}$/.test(name)) {

@@ -123,6 +123,15 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
         }
         Expr::BinaryOp { op, lhs, rhs, .. } => {
             let left = resolved!(evaluate(lhs)?);
+            if *op == BinOp::Eq {
+                if let Some(array) = rhs.any_array_operand() {
+                    let array = resolved!(evaluate(array)?);
+                    let result = super::values::equal_any(&left, &array, |left, right| {
+                        compare_values(host, left, right, CompareOp::Eq)
+                    })?;
+                    return Ok(Some(result.map_or(Value::Null, Value::Boolean)));
+                }
+            }
             if matches!((op, &left), (BinOp::And, Value::Boolean(false))) {
                 return Ok(Some(Value::Boolean(false)));
             }
@@ -193,16 +202,24 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             ..
         } => {
             let target = resolved!(evaluate(target)?);
-            let mut hit = false;
+            if target.is_null() && !values.is_empty() {
+                return Ok(Some(Value::Null));
+            }
+            let mut saw_null = false;
             for value in values {
                 if let Some(candidate) = evaluate(value)? {
-                    if compare_values(host, &target, &candidate, CompareOp::Eq)? {
-                        hit = true;
-                        break;
+                    if candidate.is_null() {
+                        saw_null = true;
+                    } else if compare_values(host, &target, &candidate, CompareOp::Eq)? {
+                        return Ok(Some(Value::Boolean(!negated)));
                     }
                 }
             }
-            Ok(Some(Value::Boolean(if *negated { !hit } else { hit })))
+            Ok(Some(if saw_null {
+                Value::Null
+            } else {
+                Value::Boolean(*negated)
+            }))
         }
         Expr::Between {
             target,
@@ -374,6 +391,10 @@ fn value_as_number(v: &Value) -> Option<(f64, bool)> {
 fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
     use reddb_types::types::DataType as DT;
     match (src, target) {
+        (Value::Json(_), DT::Json) => src.clone(),
+        (Value::Text(text), DT::Json) => {
+            reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
+        }
         (v, DT::Text) => Value::text(
             reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),
         ),

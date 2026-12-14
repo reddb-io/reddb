@@ -756,6 +756,10 @@ impl RedDBServer {
         &self.options
     }
 
+    pub(crate) fn auth_store(&self) -> Option<&Arc<AuthStore>> {
+        self.auth_store.as_ref()
+    }
+
     fn admin_use_cases(&self) -> AdminUseCases<'_, RedDBRuntime> {
         AdminUseCases::new(&self.runtime)
     }

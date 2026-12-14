@@ -13,6 +13,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::auth::store::AuthStore;
+use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::runtime::RedDBRuntime;
 
 use super::session::handle_session;
@@ -93,12 +94,18 @@ async fn serve_redwire_tcp(
     oauth: Option<Arc<crate::auth::oauth::OAuthValidator>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let admission = crate::wire::admission::ConnectionAdmission::new("redwire");
+    let telemetry = runtime.node_load_telemetry();
+    let transport = ConnectionTransport::RedWire;
+    telemetry.listen_with_rejections(transport);
     loop {
         let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let connection = telemetry.accept(transport);
         // Bound concurrent sessions: the accept loop used to spawn a task per
         // connection with no ceiling, so an unauthenticated peer could open
         // sockets until the process ran out of descriptors.
         let Some(_permit) = admission.try_admit() else {
+            telemetry.reject(transport);
             continue;
         };
         let rt = runtime.clone();
@@ -106,8 +113,11 @@ async fn serve_redwire_tcp(
         let oauth = oauth.clone();
         let peer_str = peer.to_string();
         tokio::spawn(async move {
+            let _connection = connection;
             let _permit = _permit;
-            if let Err(err) = handle_standalone(stream, rt, auth, oauth).await {
+            let session = handle_standalone(stream, rt, auth, oauth);
+            let peer_ip = Some(peer.ip());
+            if let Err(err) = crate::wire::admission::with_connection_peer(peer_ip, session).await {
                 tracing::warn!(
                     transport = "redwire",
                     peer = %peer_str,
@@ -135,13 +145,19 @@ pub async fn start_redwire_unix_listener(
     let listener = UnixListener::bind(path)?;
     tracing::info!(transport = "redwire-unix", bind = %path, "listener online");
     let admission = crate::wire::admission::ConnectionAdmission::new("redwire-unix");
+    let telemetry = runtime.node_load_telemetry();
+    let transport = ConnectionTransport::RedWireUnix;
+    telemetry.listen_with_rejections(transport);
     loop {
         let (stream, _addr) = listener.accept().await?;
+        let connection = telemetry.accept(transport);
         let Some(_permit) = admission.try_admit() else {
+            telemetry.reject(transport);
             continue;
         };
         let rt = runtime.clone();
         tokio::spawn(async move {
+            let _connection = connection;
             let _permit = _permit;
             if let Err(err) = handle_standalone_unix(stream, rt).await {
                 tracing::warn!(transport = "redwire-unix", err = %err, "connection failed");
@@ -180,15 +196,22 @@ async fn serve_redwire_tls(
     runtime: Arc<RedDBRuntime>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let admission = crate::wire::admission::ConnectionAdmission::new("redwire+tls");
+    let telemetry = runtime.node_load_telemetry();
+    let transport = ConnectionTransport::RedWireTls;
+    telemetry.listen_with_rejections(transport);
     loop {
         let (tcp_stream, peer) = listener.accept().await?;
+        let connection = telemetry.accept(transport);
         let Some(_permit) = admission.try_admit() else {
+            telemetry.reject(transport);
             continue;
         };
         let acceptor = acceptor.clone();
+        let telemetry = Arc::clone(telemetry);
         let rt = runtime.clone();
         let peer_str = peer.to_string();
         tokio::spawn(async move {
+            let _connection = connection;
             let _permit = _permit;
             // The TLS handshake runs before any session exists, so nothing
             // downstream would have timed out a peer that stalls here.
@@ -197,6 +220,7 @@ async fn serve_redwire_tls(
             let accepted = match accepted {
                 Ok(result) => result,
                 Err(err) => {
+                    telemetry.reject(transport);
                     tracing::warn!(
                         transport = "redwire+tls",
                         peer = %peer_str,
@@ -208,7 +232,11 @@ async fn serve_redwire_tls(
             };
             match accepted {
                 Ok(tls_stream) => {
-                    if let Err(err) = handle_standalone_tls(tls_stream, rt).await {
+                    let session = handle_standalone_tls(tls_stream, rt);
+                    let peer_ip = Some(peer.ip());
+                    if let Err(err) =
+                        crate::wire::admission::with_connection_peer(peer_ip, session).await
+                    {
                         tracing::warn!(
                             transport = "redwire+tls",
                             peer = %peer_str,
@@ -217,12 +245,15 @@ async fn serve_redwire_tls(
                         );
                     }
                 }
-                Err(err) => tracing::warn!(
-                    transport = "redwire+tls",
-                    peer = %peer_str,
-                    err = %err,
-                    "TLS handshake failed"
-                ),
+                Err(err) => {
+                    telemetry.reject(transport);
+                    tracing::warn!(
+                        transport = "redwire+tls",
+                        peer = %peer_str,
+                        err = %err,
+                        "TLS handshake failed"
+                    );
+                }
             }
         });
     }
@@ -237,8 +268,13 @@ pub async fn handle_router_connection(
     stream: TcpStream,
     runtime: Arc<RedDBRuntime>,
 ) -> io::Result<()> {
+    let _connection = runtime
+        .node_load_telemetry()
+        .accept(ConnectionTransport::RedWire);
     let auth_store = runtime.auth_store();
-    handle_standalone(stream, runtime, auth_store, None).await
+    let peer = stream.peer_addr().ok().map(|addr| addr.ip());
+    let session = handle_standalone(stream, runtime, auth_store, None);
+    crate::wire::admission::with_connection_peer(peer, session).await
 }
 
 /// Consume the RedWire magic byte off an arbitrary async byte stream,

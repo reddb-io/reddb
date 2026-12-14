@@ -165,6 +165,41 @@ Specify `--path` to persist data to disk with WAL-based durability:
 red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0.0.1:5000
 ```
 
+#### Scratch directory and audit log
+
+A writable server keeps its working files on the data volume, in the
+support directory next to the data file (`<data>.red/`):
+
+| Path | Contents |
+|---|---|
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
+
+Both directories are created with mode `0700`. At startup the server locks the
+scratch directory and removes the `reddb-*` files a crashed process left
+behind. It refuses to start on a scratch directory that is a symlink, that
+contains the database, that is owned by another user, or that is not empty
+and was not created by RedDB.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `REDDB_TEMP_DIR` | unset | Put scratch on another filesystem. The server uses its own `reddb-<hash of the data path>` subdirectory, never the directory itself, so several servers can share one root. |
+| `REDDB_TEMP_MAX_BYTES` | ¼ of the free space at startup | Cap on aggregation spill. Past it the query fails instead of filling the volume the database writes to. `0` disables the cap. Backup, lease and credential staging are small transfers and are not counted. |
+| `RED_AUDIT_MAX_BYTES` | `67108864` (64 MiB) | Size at which the active audit log rotates. |
+| `RED_AUDIT_MAX_ARCHIVES` | `16` | Rotated archives kept. Each pruning writes an `audit.archive_pruned` event with the hash of the last removed event, so the remaining chain stays verifiable. `0` keeps every archive; when every event must be retained, also stream them with `RED_AUDIT_STREAM_URL`. |
+
+The slow-query log goes to stderr unless a layout tier routes it to
+`<data>.red/logs/`.
+
+On NFS, `flock` is local to each node (NFSv3 mounted with `nolock`), so two
+nodes cannot exclude each other from a shared scratch directory, and spill
+there pays network latency. Point `REDDB_TEMP_DIR` at a node-local directory,
+for example a Kubernetes `emptyDir`, and set `REDDB_TEMP_MAX_BYTES` below that
+volume's size limit.
+
+`red compact` and `red recover-paged-wal` skip `tmp/` and verify the
+`logs/` audit chain before copying it.
+
 ### Read-Only
 
 Open an existing database without writes:
@@ -280,9 +315,49 @@ curl -X PUT http://127.0.0.1:5000/config/ai.inference.provider \
   -H 'content-type: application/json' \
   -d '{"value": "groq"}'
 
-# Delete a key
-curl -X DELETE http://127.0.0.1:5000/config/ai.ask.model
 ```
+
+`red.config` keeps a versioned history per key and has no delete: to change
+a setting, set it to the value you want. `DELETE /config/{key}` checks the
+same permissions and then answers `400`.
+
+Every config write path (`SET CONFIG`, `PUT CONFIG red.config …`, these HTTP
+routes, `POST /config`, `/v1/config/red.config/…`, the MCP config tools,
+`POST /ai/credentials` and the local AI model registry) applies the same
+permissions, key by key: under IAM the `config:write` capability, otherwise
+a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
+`secret`, `iam`, `acl` and `replication` namespaces (the namespace key and
+everything under it, in any case). Keys must be dot-separated segments
+without spaces or `/`. HTTP writes are recorded in the control-event ledger
+with the actor, one `config.write` event per key.
+
+Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
+CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
+place of the values in those sensitive namespaces to anyone but an admin.
+The inline SQL resolvers (`CONFIG('key')`, `$config.key`,
+`KV('red.config', 'key')`) follow the same rule: for a non-admin a key in a
+sensitive namespace resolves to `NULL`.
+
+`red.config` is a system collection, not a KV or row collection. The generic
+collection surfaces (`/collections/red.config/…` rows, entities, scan, kvs,
+bulk and watch, `/v1/kv/red.config/…`, `KV PUT/GET/LIST/DELETE`) and SQL
+(`SELECT … FROM red.config`, joins and subqueries included) never write it,
+and serve it only to an admin. Search (`/search`, `/text/search`,
+`/multimodal/search`, `/hybrid/search`, `/context`, similarity and IVF
+search, `SEARCH` commands, ASK retrieval and `SELECT … FROM any`) never reads
+or scores `red.config` or any other system collection (`red`, `red.*`) for a
+non-admin.
+
+On a server with auth enabled but login not required (`--auth` without
+`--require-auth`), a request without credentials gets no more than an
+authenticated non-admin: sensitive values resolve to `NULL` or show
+`<redacted>`, system collections are not readable or searchable, and it writes
+no config at all. Only embedded/library use and a server with auth entirely
+off skip these checks; such a server has no access protection at all.
+
+The retired `red_config` name is reserved: every API refuses it
+and no collection can be created with it (in any case). Stores still holding
+it are covered in the offline compaction guide.
 
 ### Resolution Order
 
@@ -384,8 +459,50 @@ For a container environment override, set
 | Key | Default | Description |
 |:----|:--------|:------------|
 | `auth.enabled` | `false` | Enable authentication |
-| `auth.session_ttl_secs` | `3600` | Session TTL (1 hour) |
+| `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
 | `auth.require_auth` | `false` | Require auth for all operations |
+| `auth.login.*` | see below | Login rate limit, source bans and account delay |
+
+Every `auth.*` key is admin-only. The login-protection keys and
+`auth.session_ttl_secs` take effect immediately, without a restart, and an
+out-of-range value is refused when it is written (`SET CONFIG` or the HTTP
+config API). Each has an environment variable that **locks** the key: the
+environment value wins over `red.config` (even when `red.config` is
+stricter), so a platform operator can pin a setting that a database admin
+cannot change. An invalid environment value keeps the key locked at its
+default and is reported as `env-invalid`. `SHOW CONFIG auth.login` lists every
+login-protection setting with its effective value and its source (`env`,
+`env-invalid`, `config` or `default`). Lowering `auth.session_ttl_secs` only
+affects sessions issued afterwards; see
+[Auth Methods, Tokens & Keys](../security/tokens.md#login-rate-limiting).
+
+| Key | Env | Default |
+|:----|:----|:--------|
+| `auth.login.principal.burst` / `.refill_per_sec` | `REDDB_AUTH_LOGIN_PRINCIPAL_BURST` / `_REFILL_PER_SEC` | `10` / `1` |
+| `auth.login.source.burst` / `.refill_per_sec` | `REDDB_AUTH_LOGIN_SOURCE_BURST` / `_REFILL_PER_SEC` | `0` / `2` |
+| `auth.login.scram.burst` / `.refill_per_sec` | `REDDB_AUTH_LOGIN_SCRAM_BURST` / `_REFILL_PER_SEC` | `100` / `1` |
+| `auth.login.max_keys` | `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` |
+| `auth.login.ban.source` | `REDDB_AUTH_BAN_SOURCE` | `off` |
+| `auth.login.ban.max_retry` | `REDDB_AUTH_BAN_MAXRETRY` | `5` |
+| `auth.login.ban.find_time_secs` | `REDDB_AUTH_BAN_FINDTIME_SECS` | `600` |
+| `auth.login.ban.ban_time_secs` | `REDDB_AUTH_BAN_BANTIME_SECS` | `600` |
+| `auth.login.ban.factor` | `REDDB_AUTH_BAN_FACTOR` | `1` |
+| `auth.login.ban.max_time_secs` | `REDDB_AUTH_BAN_MAXTIME_SECS` | `86400` |
+| `auth.login.ban.recidive.max_bans` | `REDDB_AUTH_BAN_RECIDIVE_MAXBANS` | `5` |
+| `auth.login.ban.recidive.find_time_secs` | `REDDB_AUTH_BAN_RECIDIVE_FINDTIME_SECS` | `86400` |
+| `auth.login.ban.recidive.ban_time_secs` | `REDDB_AUTH_BAN_RECIDIVE_BANTIME_SECS` | unset (max time) |
+| `auth.login.ban.ignore_cidrs` | `REDDB_AUTH_BAN_IGNORE_CIDRS` | `127.0.0.0/8,::1/128` |
+| `auth.login.account_delay.mode` | `REDDB_AUTH_ACCOUNT_DELAY` | `auto` |
+| `auth.login.account_delay.threshold` | `REDDB_AUTH_ACCOUNT_DELAY_THRESHOLD` | `5` |
+| `auth.login.account_delay.min_ms` / `.max_ms` | `REDDB_AUTH_ACCOUNT_DELAY_MIN_MS` / `_MAX_MS` | `1000` / `30000` |
+| `auth.login.account_delay.failure_reset_secs` | `REDDB_AUTH_ACCOUNT_FAILURE_RESET_SECS` | `900` |
+| `auth.login.account_delay.all_sources_threshold` | `REDDB_AUTH_ACCOUNT_DELAY_ALL_SOURCES_THRESHOLD` | `50` |
+| `auth.login.known_source_ttl_secs` | `REDDB_AUTH_KNOWN_SOURCE_TTL_SECS` | `2592000` |
+| `auth.login.account_lock.failures` / `.secs` | `REDDB_AUTH_ACCOUNT_LOCK_FAILURES` / `_SECS` | `0` / `900` |
+| `auth.login.guard.max_keys` | `REDDB_AUTH_LOGIN_GUARD_MAX_KEYS` | `10000` |
+
+Durations are capped at a year. What each setting does is described in
+[Auth Methods, Tokens & Keys](../security/tokens.md#login-rate-limiting).
 
 ### Control events (`control_events.*`)
 

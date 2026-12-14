@@ -88,6 +88,12 @@ pub enum FrontendMessage {
     Describe(DescribeMessage),
     /// `E` — Execute a bound portal.
     Execute(ExecuteMessage),
+    /// `d` — CopyData chunk during `COPY ... FROM STDIN` or streaming replication.
+    CopyData(Vec<u8>),
+    /// `c` — CopyDone terminating a `COPY` stream.
+    CopyDone,
+    /// `f` — CopyFail aborting `COPY ... FROM STDIN` with a client reason.
+    CopyFail(String),
     /// `C` — Close a prepared statement or portal.
     Close(CloseMessage),
     /// `p` — password / SASL response. Payload is the cleartext password
@@ -354,35 +360,144 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
-    if !(4..=1_048_576).contains(&len) {
+    let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
+    if !(4..=max_frame_len).contains(&len) {
         return Err(PgWireError::Protocol(format!(
             "frame length {len} out of bounds"
         )));
     }
     let payload_len = (len as usize) - 4;
-    let mut payload = vec![0u8; payload_len];
-    stream.read_exact(&mut payload).await?;
+    if tag == b'd' {
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        return Ok(FrontendMessage::CopyData(payload));
+    }
+    if tag == b'p' {
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        return Ok(FrontendMessage::PasswordMessage(payload));
+    }
+    let mut stack_buf = [0u8; 512];
+    let mut heap_buf = Vec::new();
+    let payload: &[u8] = if payload_len <= stack_buf.len() {
+        let slice = &mut stack_buf[..payload_len];
+        stream.read_exact(slice).await?;
+        slice
+    } else {
+        heap_buf.resize(payload_len, 0);
+        stream.read_exact(&mut heap_buf).await?;
+        &heap_buf
+    };
 
     Ok(match tag {
         b'Q' => {
             // Null-terminated SQL string.
             let mut pos = 0;
-            let query = read_cstring(&payload, &mut pos)?;
+            let query = read_cstring(payload, &mut pos)?;
             FrontendMessage::Query(query)
         }
-        b'P' => FrontendMessage::Parse(parse_parse_message(&payload)?),
-        b'B' => FrontendMessage::Bind(parse_bind_message(&payload)?),
-        b'D' => FrontendMessage::Describe(parse_describe_message(&payload)?),
-        b'E' => FrontendMessage::Execute(parse_execute_message(&payload)?),
-        b'C' => FrontendMessage::Close(parse_close_message(&payload)?),
-        b'p' => FrontendMessage::PasswordMessage(payload),
+        b'P' => FrontendMessage::Parse(parse_parse_message(payload)?),
+        b'B' => FrontendMessage::Bind(parse_bind_message(payload)?),
+        b'D' => FrontendMessage::Describe(parse_describe_message(payload)?),
+        b'E' => FrontendMessage::Execute(parse_execute_message(payload)?),
+        b'C' => FrontendMessage::Close(parse_close_message(payload)?),
+        b'c' => {
+            if !payload.is_empty() {
+                return Err(PgWireError::Protocol(
+                    "CopyDone message must have an empty payload".into(),
+                ));
+            }
+            FrontendMessage::CopyDone
+        }
+        b'f' => {
+            let mut pos = 0;
+            let reason = if payload.is_empty() {
+                String::new()
+            } else {
+                read_cstring(payload, &mut pos)?
+            };
+            FrontendMessage::CopyFail(reason)
+        }
         b'X' => FrontendMessage::Terminate,
         b'H' => FrontendMessage::Flush,
         b'S' => FrontendMessage::Sync,
         other => FrontendMessage::Unknown {
             tag: other,
-            payload,
+            payload: payload.to_vec(),
         },
+    })
+}
+
+/// Classification of the next PGWire frontend frame read directly into a
+/// caller-owned buffer during `COPY ... FROM STDIN`.
+pub(super) enum CopyFrameKind {
+    CopyData,
+    CopyDone,
+    CopyFail(String),
+    Flush,
+    Sync,
+    Other(u8),
+}
+
+/// Read the next `COPY` frontend frame directly into `dst`, avoiding a fresh
+/// `64 KiB` heap allocation and extra `memcpy` on every `CopyData` message.
+pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    dst: &mut Vec<u8>,
+) -> Result<CopyFrameKind, PgWireError> {
+    let mut hdr = [0u8; 5];
+    match stream.read_exact(&mut hdr).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(PgWireError::Eof),
+        Err(e) => return Err(PgWireError::Io(e)),
+    }
+    let tag = hdr[0];
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
+    if !(4..=max_frame_len).contains(&len) {
+        return Err(PgWireError::Protocol(format!(
+            "frame length {len} out of bounds"
+        )));
+    }
+    let payload_len = (len as usize) - 4;
+    if tag == b'd' {
+        let start = dst.len();
+        dst.resize(start + payload_len, 0);
+        stream.read_exact(&mut dst[start..]).await?;
+        return Ok(CopyFrameKind::CopyData);
+    }
+    let mut stack_buf = [0u8; 512];
+    let mut heap_buf = Vec::new();
+    let payload: &[u8] = if payload_len <= stack_buf.len() {
+        let slice = &mut stack_buf[..payload_len];
+        stream.read_exact(slice).await?;
+        slice
+    } else {
+        heap_buf.resize(payload_len, 0);
+        stream.read_exact(&mut heap_buf).await?;
+        &heap_buf
+    };
+    Ok(match tag {
+        b'c' => {
+            if !payload.is_empty() {
+                return Err(PgWireError::Protocol(
+                    "CopyDone message must have an empty payload".into(),
+                ));
+            }
+            CopyFrameKind::CopyDone
+        }
+        b'f' => {
+            let mut pos = 0;
+            let reason = if payload.is_empty() {
+                String::new()
+            } else {
+                read_cstring(payload, &mut pos)?
+            };
+            CopyFrameKind::CopyFail(reason)
+        }
+        b'H' => CopyFrameKind::Flush,
+        b'S' => CopyFrameKind::Sync,
+        other => CopyFrameKind::Other(other),
     })
 }
 
@@ -405,12 +520,62 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     msg: &BackendMessage,
 ) -> Result<(), PgWireError> {
+    // Zero-allocation single-write fast path for fixed/small control frames
+    // on the hot OLTP loop (ReadyForQuery, ParseComplete, BindComplete,
+    // CommandComplete, NoData, etc.).
+    match msg {
+        BackendMessage::ReadyForQuery(status) => {
+            let frame = [b'Z', 0, 0, 0, 5, status.as_byte()];
+            stream.write_all(&frame).await?;
+            return Ok(());
+        }
+        BackendMessage::ParseComplete => {
+            stream.write_all(&[b'1', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::BindComplete => {
+            stream.write_all(&[b'2', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::CloseComplete => {
+            stream.write_all(&[b'3', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::NoData => {
+            stream.write_all(&[b'n', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::EmptyQueryResponse => {
+            stream.write_all(&[b'I', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::CopyDone => {
+            stream.write_all(&[b'c', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::CommandComplete(tag)
+            if tag.len() <= 240 && !tag.as_bytes().contains(&0) =>
+        {
+            let payload_len = tag.len() + 1;
+            let len_bytes = ((payload_len + 4) as u32).to_be_bytes();
+            let mut stack = [0u8; 256];
+            stack[0] = b'C';
+            stack[1..5].copy_from_slice(&len_bytes);
+            stack[5..5 + tag.len()].copy_from_slice(tag.as_bytes());
+            stack[5 + tag.len()] = 0;
+            stream.write_all(&stack[..6 + tag.len()]).await?;
+            return Ok(());
+        }
+        _ => {}
+    }
     let (tag, payload) = encode_backend(msg);
     // Length includes the length field itself (4 bytes) + payload.
-    let length = (payload.len() + 4) as u32;
-    stream.write_all(&[tag]).await?;
-    stream.write_all(&length.to_be_bytes()).await?;
-    stream.write_all(&payload).await?;
+    let len_bytes = ((payload.len() + 4) as u32).to_be_bytes();
+    let header = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
+    stream.write_all(&header).await?;
+    if !payload.is_empty() {
+        stream.write_all(&payload).await?;
+    }
     Ok(())
 }
 
@@ -429,9 +594,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// path to inject a synthetic protocol field. Emitting `U+FFFD` is
 /// safe for the PG client side: every PG client we know of reports
 /// errors as opaque strings rather than parsing them.
-fn sanitize_cstring_bytes(input: &[u8]) -> Vec<u8> {
+fn sanitize_cstring_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !input.contains(&0) {
-        return input.to_vec();
+        return std::borrow::Cow::Borrowed(input);
     }
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
@@ -442,7 +607,7 @@ fn sanitize_cstring_bytes(input: &[u8]) -> Vec<u8> {
             out.push(b);
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 #[inline]
@@ -504,7 +669,9 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
         }
         BackendMessage::ReadyForQuery(status) => (b'Z', vec![status.as_byte()]),
         BackendMessage::RowDescription(cols) => {
-            let mut buf = Vec::new();
+            // Each column has a terminated label and 18 bytes of metadata.
+            let capacity = 2 + cols.iter().map(|col| col.name.len() + 19).sum::<usize>();
+            let mut buf = Vec::with_capacity(capacity);
             buf.extend_from_slice(&(cols.len() as i16).to_be_bytes());
             for col in cols {
                 // F-02: column name is user-derived (SELECT ... AS "x\0y").
@@ -519,7 +686,11 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             (b'T', buf)
         }
         BackendMessage::DataRow(fields) => {
-            let mut buf = Vec::new();
+            let cap = 2 + fields
+                .iter()
+                .map(|f| 4 + f.as_ref().map_or(0, Vec::len))
+                .sum::<usize>();
+            let mut buf = Vec::with_capacity(cap);
             buf.extend_from_slice(&(fields.len() as i16).to_be_bytes());
             for field in fields {
                 match field {
@@ -1086,6 +1257,7 @@ mod tests {
     fn sanitize_cstring_fastpath_no_nul() {
         let s = "no nuls here";
         let out = sanitize_cstring_bytes(s.as_bytes());
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(out, s.as_bytes());
     }
 

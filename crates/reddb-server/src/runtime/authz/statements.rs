@@ -1013,7 +1013,7 @@ impl RedDBRuntime {
         // covered by the policy evaluator because evaluate() resolves
         // resource patterns relative to the concrete resources we
         // probe here.
-        let snapshot = self.inner.db.catalog_model_snapshot();
+        let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
         let resources: Vec<ResourceRef> = snapshot
             .collections
             .iter()

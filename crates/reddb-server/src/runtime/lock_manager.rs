@@ -4,11 +4,49 @@
 //! collection and DDL locking. It is deliberately separate from the
 //! retired transaction coordinator modules described by ADR 0065.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult,
+    Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult,
 };
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Tracks nested fast-intent guard depth on the current thread so a nested
+    /// statement acquiring a non-intent lock never self-deadlocks on `ddl_fence`.
+    static FAST_INTENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn is_intent_only_mode(mode: LockMode) -> bool {
+    matches!(mode, LockMode::IntentShared | LockMode::IntentExclusive)
+}
+
+/// Zero-allocation RAII guard for mutually-compatible intent locks (`IS`/`IX`)
+/// acquired while no DDL/Exclusive/Shared lock is active or waiting.
+pub struct FastIntentGuard {
+    manager: Arc<LockManager>,
+    count: u64,
+    _fence: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+}
+
+impl Drop for FastIntentGuard {
+    fn drop(&mut self) {
+        self.manager
+            .fast_intent_active
+            .fetch_sub(self.count, Ordering::Relaxed);
+        FAST_INTENT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+struct PendingNonIntent<'a>(&'a AtomicUsize);
+
+impl Drop for PendingNonIntent<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Transaction ID type
 pub type TxnId = u64;
@@ -281,6 +319,18 @@ pub struct LockManager {
     waiter_mutex: Mutex<()>,
     /// Statistics
     stats: RwLock<LockStats>,
+    /// Shared/exclusive fence between zero-alloc intent-only DML statements
+    /// (`IS`/`IX`, mutually compatible) and DDL / `Shared` / `Exclusive` / `SIX`
+    /// acquisitions.
+    ddl_fence: Arc<parking_lot::RwLock<()>>,
+    /// In-flight non-intent acquisitions waiting to take or drain `ddl_fence`.
+    non_intent_pending: AtomicUsize,
+    /// Currently granted non-intent `(txn_id, resource)` lock holds.
+    non_intent_held: AtomicUsize,
+    /// Fast-intent request/grant counter merged into `stats()`.
+    fast_intent_requests: AtomicU64,
+    /// Currently active fast-intent locks merged into `stats()`.
+    fast_intent_active: AtomicU64,
 }
 
 impl LockManager {
@@ -294,7 +344,40 @@ impl LockManager {
             waiter_cv: Condvar::new(),
             waiter_mutex: Mutex::new(()),
             stats: RwLock::new(LockStats::default()),
+            ddl_fence: Arc::new(parking_lot::RwLock::new(())),
+            non_intent_pending: AtomicUsize::new(0),
+            non_intent_held: AtomicUsize::new(0),
+            fast_intent_requests: AtomicU64::new(0),
+            fast_intent_active: AtomicU64::new(0),
         }
+    }
+
+    /// Acquire `count` mutually-compatible intent locks (`IS`/`IX`) with zero
+    /// heap allocations and zero global write locks whenever no non-intent
+    /// (`Shared`/`Exclusive`/`SIX`) lock is held or pending. Returns `None`
+    /// when a DDL/non-intent lock is active so the caller falls back to the
+    /// full lock table with deadlock detection and wait-queue fairness.
+    pub fn try_acquire_fast_intent(self: &Arc<Self>, count: u64) -> Option<FastIntentGuard> {
+        if self.non_intent_pending.load(Ordering::Acquire) != 0
+            || self.non_intent_held.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        let fence = self.ddl_fence.try_read_arc()?;
+        if self.non_intent_pending.load(Ordering::Acquire) != 0
+            || self.non_intent_held.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        self.fast_intent_requests
+            .fetch_add(count, Ordering::Relaxed);
+        self.fast_intent_active.fetch_add(count, Ordering::Relaxed);
+        FAST_INTENT_DEPTH.with(|d| d.set(d.get() + 1));
+        Some(FastIntentGuard {
+            manager: Arc::clone(self),
+            count,
+            _fence: fence,
+        })
     }
 
     /// Create with default config
@@ -315,6 +398,26 @@ impl LockManager {
         mode: LockMode,
         timeout: Duration,
     ) -> LockResult {
+        // When acquiring any non-intent mode (`Shared`, `Exclusive`, `SIX`),
+        // fence out new fast-intent readers and wait for in-flight fast-intent
+        // DML statements to drop their shared fence guard before entering the
+        // lock table.
+        let is_non_intent = !is_intent_only_mode(mode);
+        let _pending_non_intent = if is_non_intent {
+            self.non_intent_pending.fetch_add(1, Ordering::AcqRel);
+            let pending = PendingNonIntent(&self.non_intent_pending);
+            let nested = FAST_INTENT_DEPTH.with(|d| d.get() > 0);
+            if !nested && self.ddl_fence.try_write_for(timeout).is_none() {
+                let mut stats = write_unpoisoned(&self.stats);
+                stats.requests += 1;
+                stats.timeouts += 1;
+                return LockResult::Timeout;
+            }
+            Some(pending)
+        } else {
+            None
+        };
+
         // Update stats
         {
             let mut stats = write_unpoisoned(&self.stats);
@@ -341,8 +444,12 @@ impl LockManager {
                 .or_insert_with(|| Lock::new(resource_key.clone()));
 
             if lock.can_grant(txn_id, mode) {
-                let already_held = lock.holders.contains_key(&txn_id);
+                let previous_mode = lock.holders.get(&txn_id).copied();
+                let already_held = previous_mode.is_some();
                 lock.grant(txn_id, mode);
+                if is_non_intent && !previous_mode.is_some_and(|m| !is_intent_only_mode(m)) {
+                    self.non_intent_held.fetch_add(1, Ordering::AcqRel);
+                }
 
                 // Track in txn_locks
                 let mut txn_locks = write_unpoisoned(&self.txn_locks);
@@ -468,15 +575,33 @@ impl LockManager {
             let mut locks = write_unpoisoned(&self.locks);
 
             if let Some(lock) = locks.get_mut(&resource_key) {
-                if lock.release(txn_id).is_some() {
+                if let Some(released_mode) = lock.release(txn_id) {
+                    if !is_intent_only_mode(released_mode) {
+                        self.non_intent_held.fetch_sub(1, Ordering::AcqRel);
+                    }
                     // Remove from txn_locks
                     let mut txn_locks = write_unpoisoned(&self.txn_locks);
                     if let Some(resources) = txn_locks.get_mut(&txn_id) {
                         resources.remove(&resource_key);
                     }
 
-                    // Process waiters
+                    // Process waiters and update exact non-intent hold delta
+                    // (handles fresh grants AND Shared -> Exclusive upgrades).
+                    let before_non_intent = lock
+                        .holders
+                        .values()
+                        .filter(|m| !is_intent_only_mode(**m))
+                        .count();
                     let granted = lock.process_waiters();
+                    let after_non_intent = lock
+                        .holders
+                        .values()
+                        .filter(|m| !is_intent_only_mode(**m))
+                        .count();
+                    if after_non_intent > before_non_intent {
+                        self.non_intent_held
+                            .fetch_add(after_non_intent - before_non_intent, Ordering::AcqRel);
+                    }
 
                     // Update wait graph for granted transactions
                     if self.config.deadlock_detection && !granted.is_empty() {
@@ -626,7 +751,13 @@ impl LockManager {
 
     /// Get statistics
     pub fn stats(&self) -> LockStats {
-        read_unpoisoned(&self.stats).clone()
+        let mut stats = read_unpoisoned(&self.stats).clone();
+        let fast_req = self.fast_intent_requests.load(Ordering::Relaxed);
+        let fast_act = self.fast_intent_active.load(Ordering::Relaxed);
+        stats.requests = stats.requests.saturating_add(fast_req);
+        stats.granted = stats.granted.saturating_add(fast_req);
+        stats.active_locks = stats.active_locks.saturating_add(fast_act);
+        stats
     }
 
     /// Get configuration

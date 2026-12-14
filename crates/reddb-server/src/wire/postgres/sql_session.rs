@@ -8,6 +8,7 @@ use tokio::io::AsyncWrite;
 
 pub(super) async fn settings<S: AsyncWrite + Unpin>(
     stream: &mut S,
+    runtime: &crate::runtime::RedDBRuntime,
     sql: &str,
 ) -> Result<bool, PgWireError> {
     let first = sql.split_ascii_whitespace().next().unwrap_or("");
@@ -39,19 +40,38 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
     } else {
         (&name.token, args, false)
     };
+    if first.eq_ignore_ascii_case("SHOW") && args.is_empty() {
+        use crate::storage::transaction::IsolationLevel;
+        let (isolation, read_only) = runtime
+            .transaction_characteristics()
+            .unwrap_or((IsolationLevel::SnapshotIsolation, false));
+        let setting = if word(name, "transaction_read_only") {
+            Some((
+                "transaction_read_only",
+                if read_only { "on" } else { "off" },
+            ))
+        } else if word(name, "transaction_isolation") {
+            let value = match isolation {
+                IsolationLevel::ReadUncommitted => "read uncommitted",
+                IsolationLevel::ReadCommitted => "read committed",
+                IsolationLevel::SnapshotIsolation => "repeatable read",
+                IsolationLevel::Serializable => "serializable",
+            };
+            Some(("transaction_isolation", value))
+        } else {
+            None
+        };
+        if let Some((column, value)) = setting {
+            show_text_setting(stream, column, value).await?;
+            return Ok(true);
+        }
+    }
     if !word(name, "application_name") {
         return Ok(false);
     }
     if first.eq_ignore_ascii_case("SHOW") && args.is_empty() {
         let value = SESSION.with(|session| session.application_name(None));
-        let columns = vec![column_descriptor("application_name", PgOid::Text.as_u32())];
-        write_frame(stream, &BackendMessage::RowDescription(columns)).await?;
-        write_frame(
-            stream,
-            &BackendMessage::DataRow(vec![Some(value.into_bytes())]),
-        )
-        .await?;
-        write_frame(stream, &BackendMessage::CommandComplete("SHOW".into())).await?;
+        show_text_setting(stream, "application_name", &value).await?;
         return Ok(true);
     }
     let reset = first.eq_ignore_ascii_case("RESET");
@@ -99,6 +119,21 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
     )
     .await?;
     Ok(true)
+}
+
+async fn show_text_setting<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    name: &str,
+    value: &str,
+) -> Result<(), PgWireError> {
+    let columns = vec![column_descriptor(name, PgOid::Text.as_u32())];
+    write_frame(stream, &BackendMessage::RowDescription(columns)).await?;
+    write_frame(
+        stream,
+        &BackendMessage::DataRow(vec![Some(value.as_bytes().to_vec())]),
+    )
+    .await?;
+    write_frame(stream, &BackendMessage::CommandComplete("SHOW".into())).await
 }
 
 const MAX_SQL_CURSORS: usize = 128;

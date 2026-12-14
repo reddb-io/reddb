@@ -178,23 +178,41 @@ slowest replica's durable restart LSN. **Coordinated cluster-wide backup is
 explicitly out of scope** for this first contract and needs a separate distributed
 protocol.
 
-## Cluster: range file layout
+## Cluster: range-oriented operations, cold erasure shards & physical range backup
 
-[ADR 0045](../../../.red/adr/0045-cluster-range-file-layout.md) organizes cluster
-local storage by shard/range so ownership, repair, movement, and recovery share
-one operational unit:
+[ADR 0045](../../../.red/adr/0045-cluster-range-file-layout.md) sets the
+range-oriented storage model for multi-writer clusters so ownership, repair,
+movement, archival, and recovery share one operational unit.
 
-- **Each range is a directory** containing separate data, index, and append-only
-  segment files as needed.
-- The node still keeps **one physical WAL per store**; WAL records carry range,
-  collection, index, transaction, term/epoch, and LSN identity rather than being
-  split per range.
-- **Move-range copies a physical snapshot first, then catches up** through the
-  logical range-indexed stream; only after catch-up does the ownership catalog
-  advance the epoch and move write authority.
-- **Initial range repair uses full rebootstrap** — a corrupt or too-stale range
-  replica is quarantined locally and rebootstrapped from a healthy owner. Finer
-  block/segment-level repair by checksum is deferred.
+**What ships in the live cluster runtime today:**
+
+- **Hot-tier storage per data node:** each cluster data member stores its owned
+  and hot-mirror ranges in its local `.rdb` store with one shared physical WAL
+  per node, while tagging logical replication records with `RangeAuthority`
+  `(range_id, term, ownership_epoch)` and automatically evicting local rows when
+  the node leaves a range's replica set (`evict_range_if_unowned`).
+- **Range-directory cold-tier Reed-Solomon (`k+m`) archive shards:** immutable
+  cold range snapshots can be sealed into `GF(2^8)` systematic Cauchy
+  Reed-Solomon shards (`2+1`, `4+2`, etc.) distributed across `k + m` distinct
+  data nodes under
+  `<node_data_dir>/archive_shards/<collection>/range_<range_id>/<archive_id>/shard_<idx>.rds`
+  (`RDES` v1 binary envelope with per-shard and payload CRC32). This cuts cold
+  storage overhead from `3.0x` (RF=3) to `1.5x` while surviving up to `m`
+  simultaneous node losses or silent on-disk shard bit-rot.
+- **Physical single-range backup & isolated corrupt-range repair:**
+  `POST /cluster/range/backup` and `POST /cluster/range/restore` export and
+  restore self-contained checksummed `RDAR` v1 single-range snapshots (zstd +
+  CRC32 + `CommitWatermark` + DDL) or reconstruct ranges from distributed
+  Reed-Solomon archives via `ArchivedRangeReplica::restore()` and
+  `recover_archive_replica()`, repairing a single damaged range in isolation
+  without touching any other range or collection.
+- **Online range movement & self-healing:** `BackfillRange` streams a fenced
+  binary+zstd (`RDCB`) snapshot of one range before transitioning ownership or
+  catching up a lagging/restarted hot mirror.
+
+**Planned follow-on under ADR 0045:** splitting the hot-tier mutable `.rdb`
+store itself into separate per-range data/index files on disk (today hot-tier
+rows share one node `.rdb` with range-scoped eviction, backup, and repair).
 
 The cluster routing, ownership-catalog, and cross-range model that sits above this
 layout is documented in [Cluster Sharding](../architecture/cluster-sharding.md).

@@ -22,6 +22,7 @@ fn to_create_column_def(
         not_null: column.not_null,
         default: column.default,
         default_current_timestamp: false,
+        identity: None,
         generated: None,
         check: None,
         compress: column.compress,

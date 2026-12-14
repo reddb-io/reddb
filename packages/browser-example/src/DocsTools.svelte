@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, type ComponentProps } from 'svelte'
-  import { Terminal } from '@lucide/svelte'
+  import { List, Terminal } from '@lucide/svelte'
   import BottomNavigation from '../vendor/docs-ds/kits/app/dist/src/composites/BottomNavigation.svelte'
   import DeveloperPanel from '../vendor/docs-ds/kits/data/dist/src/DeveloperPanel.svelte'
   import DeveloperRequestInspector from '../vendor/docs-ds/kits/data/dist/src/DeveloperRequestInspector.svelte'
@@ -13,13 +13,24 @@
   import * as engine from './docs-engine'
   import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
+  import { bindFareTransaction, formatFare } from './fare-transaction'
   import { bindRouteLab, openRouteLab } from './route-lab'
 
-  import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
+  import CodeField from '@reddb-io/design-system/data/CodeField'
+  import { colorQueries } from './docs-query-colors'
+  import { sqlGrammar } from './sql-grammar'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
 
   let { navigation, showInline }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'>
     showInline: (example?: string, value?: Result) => void } = $props()
+  const dockLinks = $derived.by(() => {
+    const items = navigation?.items ?? []
+    const shortcuts = items.filter(item => item.label === 'Queries' || item.label === 'Lab')
+    const current = items.find(item => item.id === navigation?.currentId)
+    const first = current && !shortcuts.includes(current) ? current : items.find(item => item.label === 'Collections')
+    return first ? [first, ...shortcuts] : shortcuts
+  })
+  let contentsOpen = $state(false)
   let toolsEdge: HTMLDivElement
   async function toggleConsole() {
     consoleOpen = !consoleOpen
@@ -45,32 +56,23 @@
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let preset = $state(false)
   let directCents = $state(16000)
-  let title = $state('Query result'), error = $state(''), status = $state('')
+  let title = $state('Query result'), error = $state('')
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
   let progress = $state<{ label: string; fraction?: number }>()
   const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
   let airports = $state.raw(new Map<string, string>())
-  let editor = $state<HTMLTextAreaElement>()
+  let editor = $state<HTMLFormElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
   const shown = $derived(history.filter(entry => outcome === 'all' || entry.status === outcome))
-  const intervals = $derived.by((): TimeInterval[] => {
-    const measured = shown.filter(entry => entry.startedAt !== undefined && entry.durationMs !== undefined).slice(-40)
-    return measured.map(entry => {
-      const start = entry.startedAt! - measured[0].startedAt!
-      return { id: entry.id, label: entry.sql, start, end: start + entry.durationMs!,
-        tone: entry.error ? 'danger' : 'success', attributes: { Status: entry.status, Result: entry.error || entry.responseBody || '' } }
-    })
-  })
-  const ms = (value: number) => value < 1000 ? value.toFixed(1) + ' ms' : (value / 1000).toFixed(2) + ' s'
   function save(entries: Entry[]) {
     history = entries
     try { sessionStorage.setItem(historyKey, JSON.stringify(entries)); storageNote = '' }
     catch { storageNote = 'Session storage is unavailable or full. New queries are kept on this page.' }
   }
   function resetResult(deleted?: string, lastFile = false) {
-    result = undefined; edges = undefined; collections = undefined; error = ''; status = ''
+    result = undefined; edges = undefined; collections = undefined; error = ''
     setup = undefined; progress = undefined
     if (deleted) save(lastFile ? [] : history.filter(entry => entry.source !== deleted))
     if (isFlightMode(mode)) { mode = ''; airports = new Map(); cityCountries = new Map() }
@@ -186,7 +188,6 @@
       finishPhase()
       error = e instanceof Error ? e.message : String(e)
     } finally { busy = false; progress = undefined }
-    status = error ? 'Failed' : summary
     save([...history, {
       id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, preset: flight && preset, method: statement.trim().split(/\s+/)[0].toUpperCase(),
       target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
@@ -212,7 +213,7 @@
       const response = await fetchFare(refresh)
       responseHeaders = [...response.headers]
       const body = await response.json()
-      status = String(response.status)
+      const status = String(response.status)
       title = 'GET latest fare · ' + status + ' · Cache ' + response.headers.get('X-Fare-Cache')
       responseBody = JSON.stringify(body)
       if (!response.ok) throw new Error(body.error || status)
@@ -268,7 +269,7 @@
     if (!editor?.isConnected) panelVersion++
     composing = true; drawerOpen = false; consoleOpen = true
     await tick()
-    editor?.focus()
+    editor?.querySelector('textarea')?.focus()
   }
   async function viewQuery() {
     panelVersion++
@@ -289,10 +290,39 @@
   }
   onMount(() => {
     const lab = document.querySelector<HTMLFormElement>('[data-route-lab]')
-    const unbindLab = lab && bindRouteLab(lab, (statement, direct) => {
-      if (busy) return
+    const unbindLab = lab && bindRouteLab(lab, async (statement, direct) => {
+      if (busy) return { error: 'Another query is running.' }
       setup = undefined; mode = 'route-lab'; directCents = direct; sql = statement; title = 'Directed path edges'
-      void execute()
+      await execute()
+      if (error || !result) return { error: error || 'No query result.' }
+      return { sql: statement, columns: result.columns, rows: result.rows, phases: history.at(-1)?.phases }
+    })
+    const transactionForm = document.querySelector<HTMLFormElement>('[data-fare-transaction]')
+    const unbindTransaction = transactionForm && bindFareTransaction(transactionForm, {
+      acquire() {
+        if (busy) return false
+        busy = true
+        return true
+      },
+      release() { busy = false },
+      record({ sql, began, durationMs, responseBody, error }) {
+        const startedAt = performance.timeOrigin + began
+        const method = sql.split(' ')[0]
+        save([...history, {
+          id: crypto.randomUUID(), sql, mode: 'fare-transaction', start: '', end: '', method,
+          target: sql.slice(method.length).trim() || 'GIG–LHR', source: 'Fare lab (memory)',
+          timeLabel: new Date(startedAt).toLocaleTimeString(), startedAt, durationMs,
+          phases: [{ label: 'Wasm query', startMs: 0, durationMs }], status: error ? 'Error' : 'OK',
+          requestBody: sql, responseBody, error,
+        }])
+      },
+      show(decision, rows) {
+        resetResult()
+        mode = ''
+        title = 'GIG–LHR fare · ' + decision
+        result = { transaction: decision, columns: ['Read', 'Fare (EUR)'], rows: rows.map(([label, cents]) => [label, formatFare(cents)]) }
+        drawerOpen = true
+      },
     })
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
@@ -310,13 +340,22 @@
     }
     trigger.addEventListener('click', open)
     trigger.disabled = false
+    const syncContents = () => { contentsOpen = document.querySelector('[data-menu][aria-expanded]')?.getAttribute('aria-expanded') === 'true' }
+    syncContents()
+    document.addEventListener('reddb:contents-state', syncContents)
+    const closeConsole = () => { consoleOpen = false }
+    document.addEventListener('reddb:open-contents', closeConsole)
     document.addEventListener('click', examples)
     return () => {
+      document.removeEventListener('reddb:contents-state', syncContents)
       unbindLab?.()
+      unbindTransaction?.()
+      document.removeEventListener('reddb:open-contents', closeConsole)
       trigger.removeEventListener('click', open); document.removeEventListener('click', examples)
       if (fareLab) navigator.serviceWorker?.removeEventListener('message', serveFareRequests)
     }
   })
+  $effect(() => { if (consoleOpen) document.dispatchEvent(new Event('reddb:open-console')) })
   $effect(() => { document.querySelector('[data-explore]')?.setAttribute('aria-expanded', String(drawerOpen)) })
   $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request], [data-native-load], [data-route-lab] button')) button.disabled = busy })
 </script>
@@ -329,8 +368,8 @@
 <div class="tools-edge" class:has-dock={navigation} bind:this={toolsEdge}>
 <div class="panel-space" data-color-scheme="dark" class:collapsed={!consoleOpen} id="docs-console-space">
 {#key panelVersion}
-<DeveloperPanel contained label={'Developer console' + (status ? ' · ' + status : '')} bind:open={consoleOpen} onopenchange={restoreDockFocus}
-  contexts={[{ value: 'requests', label: 'Queries' }, { value: 'timings', label: 'Waterfall' }, { value: 'database', label: 'Local database' }]}>
+<DeveloperPanel contained label="Developer Console" bind:open={consoleOpen} onopenchange={restoreDockFocus}
+  contexts={[{ value: 'requests', label: 'Queries' }, { value: 'database', label: 'Local database' }]}>
   {#snippet contextContent({ value })}
     {#if value === 'requests'}
       <div class="query-console">
@@ -340,30 +379,27 @@
           <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => composing = !composing}>SQL editor</Button>
         </div>
         {#if composing}
-          <div class="tools-form">
-            <textarea aria-label="SQL editor" bind:this={editor} bind:value={sql} spellcheck="false"
-              oninput={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }} onkeydown={e => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); title = 'Query result'; void execute() }
-            }}></textarea>
-            <div class="tools-row"><Button size="sm" disabled={busy || !sql.trim()} onclick={() => { title = 'Query result'; void execute() }}>Run query</Button>
-              {#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
-              {:else if mode}<span>{mode}</span><Button size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}</div>
-          </div>
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
+          <form class="tools-form" bind:this={editor} onsubmit={e => {
+            e.preventDefault()
+            if (!busy && sql.trim()) { title = 'Query result'; void execute() }
+          }} onkeydown={e => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.currentTarget.requestSubmit() }
+          }}>
+            <CodeField label="SQL editor" bind:value={sql} grammar={sqlGrammar} gutter rows={2}
+              onvaluechange={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }}/>
+            <div class="tools-row">{#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
+              {:else if mode}<span>{mode}</span><Button type="button" size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}
+              <Button type="submit" size="sm" disabled={busy || !sql.trim()}>Run query</Button></div>
+          </form>
         {/if}
         {#if storageNote}<p role="status">{storageNote}</p>{/if}
-        <div class="query-history">
+        <div class="query-history" use:colorQueries>
           <DeveloperRequestInspector requests={shown} onrequestschange={() => save([])}>
-            {#snippet requestActions(request)}<Button size="sm" variant="secondary" onclick={() => editEntry(request)}>Edit query</Button>{/snippet}
+            {#snippet requestActions(request)}{#if (request as Entry).mode !== 'fare-transaction'}<Button size="sm" variant="secondary" onclick={() => editEntry(request)}>Edit query</Button>{/if}{/snippet}
           </DeveloperRequestInspector>
         </div>
       </div>
-    {:else if value === 'timings'}
-      <div class="tools-row console-controls">{@render outcomeFilter()}<span>Last {intervals.length} measured queries</span></div>
-      {#if intervals.length}
-        {#await import('../vendor/docs-ds/kits/data/dist/src/TraceWaterfall.svelte') then chart}
-          <chart.default label="Query waterfall" data={intervals} formatTime={ms} formatDuration={ms} height={Math.max(90, intervals.length * 19 + 48)}/>
-        {/await}
-      {:else}<p class="tool-message">Run a matching query to see its timing.</p>{/if}
     {:else}<DocsDatabase bind:busy changed={(deleted, last) => { resetResult(deleted, last); showInline() }} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
   {/snippet}
 </DeveloperPanel>
@@ -372,7 +408,8 @@
 {#if navigation}
   <div class="docs-dock" data-density="comfortable">
     <BottomNavigation label={navigation.label} currentId={navigation.currentId} items={[
-      ...navigation.items,
+      { id: 'contents', label: 'Contents', icon: List, expanded: contentsOpen, onselect: () => document.dispatchEvent(new Event('reddb:toggle-contents')) },
+      ...dockLinks,
       { id: 'console', label: 'Console', icon: Terminal, expanded: consoleOpen, controls: 'docs-console-space', onselect: toggleConsole },
     ]}/>
   </div>

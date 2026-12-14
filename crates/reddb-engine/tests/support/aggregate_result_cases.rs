@@ -59,6 +59,9 @@ impl AggregateResultHost for ResultHost {
         self.events.borrow_mut().push("sort");
         sort_records_by_order_by_with_host(&Host, records, clauses, None, None)
     }
+    fn evaluate_result_expression(&self, _: &Expr, _: &UnifiedRecord) -> Result<Value, String> {
+        Err("unexpected computed aggregate expression in fixture".into())
+    }
     fn secret_query_output(&self, _: Value) -> Result<Value, String> {
         self.events.borrow_mut().push("secret");
         if self.deny_output {

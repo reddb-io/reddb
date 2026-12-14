@@ -197,6 +197,9 @@ pub(super) fn execute_direct_scan(
 
     let db = runtime.db();
     let store = db.store();
+    if db.collection_has_timed_visibility(&tq.table) {
+        return None;
+    }
     let manager = store.get_collection(&tq.table)?;
     let limit = tq.limit.map(|l| l as usize);
     let hard_limit = limit.unwrap_or(usize::MAX);
@@ -831,6 +834,9 @@ fn execute_simple_ordered_complex_select(
 
     let db = runtime.db();
     let store = db.store();
+    if db.collection_has_timed_visibility(&parsed.table) {
+        return None;
+    }
     let manager = store.get_collection(&parsed.table)?;
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());
@@ -988,6 +994,9 @@ where
 {
     let db = runtime.db();
     let store = db.store();
+    if db.collection_has_timed_visibility(table) {
+        return None;
+    }
     let manager = store.get_collection(table)?;
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());

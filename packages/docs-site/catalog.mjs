@@ -2,14 +2,15 @@ import { fareHistorySql } from '../browser-example/src/fare-series.ts'
 import { flightQuery } from '../browser-example/src/docs-flights.ts'
 
 export const sections = [
-  { path: '', label: 'Overview', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
-  { path: 'getting-started', label: 'Guide', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
-  { path: 'types', label: 'Types', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
-  { path: 'algorithms', label: 'Algorithms', icon: 'M6 6l5 10m2 0 5-10M8 5h8 M7 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M21 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M14 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0' },
-  { path: 'reference', label: 'Reference', icon: 'M3 4h7l2 2 2-2h7v15h-7l-2 2-2-2H3z M12 6v14' },
-  { path: 'lab', label: 'Lab', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
+  { id: 'introduction', label: 'Introduction', entry: 'getting-started', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
+  { id: 'collections', label: 'Collections', entry: 'collection-models', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
+  { id: 'types', label: 'Types', entry: 'types', icon: 'M3 5h12 M9 5v14 M14 10h8 M18 10v9' },
+  { id: 'queries', label: 'Queries', entry: 'reference', icon: 'M3 4h18v16H3z M6 9l3 3-3 3 M12 15h5' },
+  { id: 'engine', label: 'Engine', entry: 'engine', icon: 'M6 6h12v12H6z M9 9h6v6H9z M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4' },
+  { id: 'drivers', label: 'Drivers', entry: 'drivers', icon: 'M8 2v5m8-5v5 M6 7h12v4a6 6 0 0 1-12 0z M12 17v5' },
+  { id: 'deployment', label: 'Deployment', entry: 'deployment', icon: 'M3 3h18v7H3z M3 14h18v7H3z M6 6h2m-2 11h2' },
+  { id: 'lab', label: 'Lab', entry: 'lab', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
-
 // Only the reader-facing reference families below are published from the archive.
 export const families = {
   types: ['overview', 'primitives', 'temporal', 'temperature', 'network', 'geo', 'locale', 'references', 'secrets', 'validation'],
@@ -34,6 +35,11 @@ export const examples = {
   tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
   tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
   rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM airport_guides\nWHERE airport_code = 'GIG'"],
+  distance: ['Lisbon → Rome · great-circle distance', `SELECT 6371 * ACOS(
+  SIN(RADIANS(38.77)) * SIN(RADIANS(41.80)) +
+  COS(RADIANS(38.77)) * COS(RADIANS(41.80)) *
+  COS(RADIANS(12.25 + 9.13))
+) AS distance_km`],
   first: ['First query', "SELECT 'LIS' AS airport_code"],
   airport: ['Look up Lisbon airport', "SELECT code, city, name FROM flight_airports\nWHERE code = 'LIS'"],
   guide: ['Open the Lisbon arrival guide', "SELECT guide FROM airport_guides\nWHERE airport_code = 'LIS'"],
@@ -45,7 +51,7 @@ export const examples = {
   coordinates: ['Map the example airports', "SELECT code, position FROM flight_airport_points\nWHERE code IN ('MCO', 'GRU', 'GIG', 'LHR', 'LIS', 'MAD', 'FCO', 'JFK')\nORDER BY code"],
   primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_network WHERE route_id = 2"],
   temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
-  temperature: ['Convert Celsius to Fahrenheit', 'SELECT 20 * 9.0 / 5.0 + 32 AS fahrenheit'],
+  temperature: ['Convert Celsius to Fahrenheit', "SELECT TEMPERATURE_VALUE(CAST('20 C' AS TEMPERATURE), 'F') AS fahrenheit"],
   network: ['Declare an IPv4 column', 'CREATE TABLE IF NOT EXISTS demo_peers (peer IPV4 NOT NULL)'],
   locale: ['Compare airport country codes and currencies', 'SELECT airport_code, alpha2, alpha3, local_currency\nFROM flight_airport_locales ORDER BY airport_code'],
   validation: ['Convert an integer to a float', 'SELECT CAST(42 AS FLOAT) AS number'],

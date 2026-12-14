@@ -2,6 +2,10 @@ name: Driver release tests
 
 on:
   workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -35,6 +39,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
+      - name: Match the release plan before building drivers
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node -e "const fs=require('node:fs');const p=require('./package.json');p.version=process.env.VERSION;fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
+          node scripts/sync-version.js
+          bash scripts/check-versions.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
@@ -48,6 +60,10 @@ jobs:
       - uses: ./.github/actions/test-native-drivers
         with:
           ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
+      - name: Verify PGWire and RedWire parameter and session parity
+        run: |
+          node --test tests/pgwire_clients/params.test.mjs
+          cargo test --locked -p reddb-io-server --lib -- pgwire_parity redwire_parity
       - name: Rust and JavaScript remote driver tests
         run: |
           cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
@@ -59,6 +75,7 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/client-bun...
+          test drivers/bun/node_modules/@reddb-io/client -ef drivers/js-client
       - name: Bun driver tests
         working-directory: drivers/bun
         run: bun run test

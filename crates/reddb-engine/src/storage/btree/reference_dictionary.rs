@@ -155,6 +155,17 @@ pub(super) fn pack<'a>(
     Ok(Cell::Reference(at, body))
 }
 
+pub(super) fn packed_insert_bytes(page: &Page, value: &[u8]) -> BTreeResult<usize> {
+    let Some((names, body)) = btree_reference_parts(value) else {
+        return Ok(value.len());
+    };
+    if lookup(page, names)?.is_some() {
+        Ok(3 + body.len())
+    } else {
+        Ok(names.len() + 2 + 3 + body.len())
+    }
+}
+
 pub(super) fn pack_existing<'a>(page: &Page, value: &'a [u8]) -> BTreeResult<Cow<'a, [u8]>> {
     if let Some((names, body)) = btree_reference_parts(value) {
         if let Some(at) = lookup(page, names)? {

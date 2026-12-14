@@ -69,6 +69,7 @@ pub fn collection_contract_to_persisted(
         session_key: contract.session_key.clone(),
         session_gap_ms: contract.session_gap_ms,
         retention_duration_ms: contract.retention_duration_ms,
+        retention_column: contract.retention_column.clone(),
         analytical_storage: contract
             .analytical_storage
             .as_ref()
@@ -143,6 +144,7 @@ pub fn collection_contract_from_persisted(
         session_key: contract.session_key,
         session_gap_ms: contract.session_gap_ms,
         retention_duration_ms: contract.retention_duration_ms,
+        retention_column: contract.retention_column.clone(),
         analytical_storage: contract
             .analytical_storage
             .map(analytical_storage_from_persisted),

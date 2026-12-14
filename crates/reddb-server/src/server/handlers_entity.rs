@@ -687,6 +687,9 @@ impl RedDBServer {
         key: &str,
         query: &BTreeMap<String, String>,
     ) -> HttpResponse {
+        if let Err(err) = crate::runtime::impl_kv::reject_red_config_kv(collection) {
+            return json_error(403, err.to_string());
+        }
         let since_lsn = query
             .get("since_lsn")
             .and_then(|value| value.parse::<u64>().ok())

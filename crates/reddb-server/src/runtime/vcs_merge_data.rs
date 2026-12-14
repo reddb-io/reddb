@@ -209,7 +209,13 @@ fn merge_image(
                     .map(|(name, value)| (name.to_string(), value.clone()))
                     .collect()
             };
-            value.named = Some(merge_values(&fields(b), &fields(o), &fields(t), "/row", 0)?);
+            value.named = Some(Box::new(merge_values(
+                &fields(b),
+                &fields(o),
+                &fields(t),
+                "/row",
+                0,
+            )?));
             EntityData::Row(value)
         }
         (EntityData::Vector(b), EntityData::Vector(o), EntityData::Vector(t)) => {
@@ -359,11 +365,11 @@ fn plan_contexts(
             // comparison, retaining the original native Value variants.
             if let EntityData::Row(row) = &mut entity.data {
                 if row.named.is_some() || row.schema.is_some() {
-                    row.named = Some(
+                    row.named = Some(Box::new(
                         row.iter_fields()
                             .map(|(name, value)| (name.into(), value.clone()))
                             .collect(),
-                    );
+                    ));
                     row.columns.clear();
                     row.schema = None;
                 }
@@ -617,12 +623,12 @@ fn validate_collection_result(
                 .normalize_update_at(fields, 0)?
                 .into_iter()
                 .collect();
-            if moving_head && row.named.as_ref() != Some(&normalized) {
+            if moving_head && row.named.as_deref() != Some(&normalized) {
                 return Err(RedDBError::InvalidOperation(format!(
                     "historical rows in '{collection}' require migration under the current contract; use a data merge"
                 )));
             }
-            row.named = Some(normalized);
+            row.named = Some(Box::new(normalized));
             row.schema = None;
             row.columns.clear();
         }

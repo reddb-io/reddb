@@ -1683,3 +1683,90 @@ fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
     verify(&reopened);
     clear_current_connection_id();
 }
+
+#[test]
+fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("grouped_pk.rdb");
+    let options = crate::RedDBOptions::persistent(&db_path)
+        .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+        .expect("cluster preset")
+        .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+    let runtime = Arc::new(RedDBRuntime::with_options(options.clone()).expect("open runtime"));
+    runtime
+        .execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, val TEXT)")
+        .expect("create pk table");
+
+    let before_fsyncs = runtime.db().store().wal_fsync_count();
+    let workers = 8usize;
+    let per_worker = 16usize;
+    let total_rows = workers * per_worker;
+    let start = Arc::new(Barrier::new(workers));
+
+    std::thread::scope(|scope| {
+        for w in 0..workers {
+            let rt = Arc::clone(&runtime);
+            let barrier = Arc::clone(&start);
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..per_worker {
+                    let id = (w * 1000 + i + 1) as i64;
+                    rt.execute_query(&format!(
+                        "INSERT INTO items (id, val) VALUES ({id}, 'v-{id}')"
+                    ))
+                    .expect("concurrent pk insert");
+                }
+            });
+        }
+    });
+
+    let after_fsyncs = runtime.db().store().wal_fsync_count();
+    let issued_fsyncs = after_fsyncs.saturating_sub(before_fsyncs);
+    assert!(
+        issued_fsyncs > 0 && issued_fsyncs < total_rows as u64,
+        "expected paged WAL group commit to coalesce fsyncs under 8 concurrent PK writers (issued {issued_fsyncs} fsyncs for {total_rows} commits)"
+    );
+
+    // Uniqueness must remain strictly enforced under concurrent duplicate PKs.
+    let dup_barrier = Arc::new(Barrier::new(4));
+    let mut dup_ok = 0usize;
+    let mut dup_err = 0usize;
+    let dup_results: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let rt = Arc::clone(&runtime);
+                let b = Arc::clone(&dup_barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    rt.execute_query("INSERT INTO items (id, val) VALUES (999999, 'race')")
+                        .is_ok()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for ok in dup_results {
+        if ok {
+            dup_ok += 1;
+        } else {
+            dup_err += 1;
+        }
+    }
+    assert_eq!(dup_ok, 1, "exactly one duplicate PK insert may succeed");
+    assert_eq!(dup_err, 3, "all competing duplicate PK inserts must fail");
+
+    // Drop without checkpointing and reopen from WAL to prove 100% durability.
+    drop(runtime);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen from WAL");
+    let count = reopened
+        .execute_query("SELECT COUNT(*) FROM items")
+        .expect("count after reopen");
+    let total = match count.result.records[0].iter_fields().next().map(|(_, v)| v) {
+        Some(reddb_types::Value::Integer(n) | reddb_types::Value::BigInt(n)) => *n as usize,
+        Some(reddb_types::Value::UnsignedInteger(n)) => *n as usize,
+        other => panic!("unexpected count value: {other:?}"),
+    };
+    assert_eq!(total, total_rows + 1, "every grouped commit must survive reopen");
+}

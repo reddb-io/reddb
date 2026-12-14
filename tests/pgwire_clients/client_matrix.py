@@ -79,7 +79,14 @@ def sql_observation(container, sql):
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "output": ""}
     state = SQLSTATE.search(reply.stderr)
-    status = "ok" if reply.returncode == 0 else state[1] if state else "client_error"
+    if reply.returncode == 0:
+        status = "ok"
+    elif state:
+        status = state[1]
+    elif 'unexpected field count in "D" message' in reply.stderr.splitlines():
+        status = "protocol_error"
+    else:
+        status = "client_error"
     output = re.sub(r"(?m)(received from server process with PID )\d+\.$", r"\1<PID>.", reply.stdout)
     observation = {"status": status, "output": output.rstrip("\r\n")}
     if reply.returncode:

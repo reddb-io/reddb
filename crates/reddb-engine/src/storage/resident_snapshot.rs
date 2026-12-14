@@ -206,11 +206,27 @@ impl ResidentStore {
     /// publication fence and supplies pending/aborted xid exclusions. The
     /// format-publication hook retains the native position before the footer,
     /// while collection/reference read guards still protect the captured image.
-    #[allow(clippy::cast_possible_truncation)] // Preserve native count encoding.
     pub fn snapshot_bytes(
         &self,
         pending_versions: &HashSet<EntityId>,
         excluded_xids: &HashSet<u64>,
+        before_footer: impl FnOnce(),
+    ) -> Vec<u8> {
+        self.snapshot_bytes_with_compression(
+            pending_versions,
+            excluded_xids,
+            |_| None,
+            before_footer,
+        )
+    }
+
+    /// Resolve optional compression once per collection, before scanning rows.
+    #[allow(clippy::cast_possible_truncation)] // Preserve native count encoding.
+    pub fn snapshot_bytes_with_compression(
+        &self,
+        pending_versions: &HashSet<EntityId>,
+        excluded_xids: &HashSet<u64>,
+        select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
         before_footer: impl FnOnce(),
     ) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -232,6 +248,7 @@ impl ResidentStore {
         ordered.sort_unstable_by_key(|(name, _)| *name);
         for (name, manager) in ordered {
             let name = super::system_collection_names::canonical_or_self(name);
+            let dense_rows = select(name);
             // Keep the first-use dictionary and record order stable across reconstruction.
             let mut names = reddb_file::native_store::SnapshotNamesWriter::default();
             let schema = manager.column_schema();
@@ -269,15 +286,17 @@ impl ResidentStore {
                             && !hidden_graph_ids.contains(&r.target)
                     });
                 }
-                compact = compact
-                    || super::entity_codec::required_file_capabilities(&entity)
-                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
-                        != 0;
-                let record = super::metadata_codec::serialize_paged_entity_record(
+                let record = super::metadata_codec::serialize_paged_entity_record_with_compression(
                     &entity,
                     metadata.as_ref(),
                     fv,
+                    dense_rows.as_ref().and_then(|select| select(&entity)),
                 );
+                compact = compact
+                    || record.starts_with(b"RER2")
+                    || super::entity_codec::required_file_capabilities(&entity)
+                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
+                        != 0;
                 names.write_record(&mut records, &record);
                 count += 1;
                 true
@@ -343,6 +362,7 @@ impl ResidentStore {
             fv
         };
         buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(envelope));
+        let mut buf = reddb_file::compress_native_store_snapshot_if_smaller(buf, envelope);
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
     }

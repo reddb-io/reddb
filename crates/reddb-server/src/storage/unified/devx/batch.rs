@@ -84,7 +84,7 @@ impl BatchBuilder {
         let entity = UnifiedEntity::new(
             id,
             kind,
-            EntityData::Node(NodeData::with_properties(properties)),
+            EntityData::Node(Box::new(NodeData::with_properties(properties))),
         );
         self.nodes.push((collection, entity, metadata));
         self
@@ -111,7 +111,7 @@ impl BatchBuilder {
         }));
         let mut edge_data = super::super::EdgeData::new(weight);
         edge_data.properties = properties;
-        let mut entity = UnifiedEntity::new(id, kind, EntityData::Edge(edge_data));
+        let mut entity = UnifiedEntity::new(id, kind, EntityData::Edge(Box::new(edge_data)));
         entity.add_cross_ref(CrossRef::new(
             id,
             from,
@@ -147,7 +147,7 @@ impl BatchBuilder {
         let mut vec_data = VectorData::new(dense);
         vec_data.content = content;
 
-        let entity = UnifiedEntity::new(id, kind, EntityData::Vector(vec_data));
+        let entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
         self.vectors.push((collection, entity, metadata));
         self
     }
@@ -169,7 +169,7 @@ impl BatchBuilder {
         };
 
         let mut row = RowData::new(fields.iter().map(|(_, value)| value.clone()).collect());
-        row.named = Some(fields.into_iter().collect());
+        row.named = Some(Box::new(fields.into_iter().collect()));
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
         for node_ref in node_links {
             entity.add_cross_ref(CrossRef::new(

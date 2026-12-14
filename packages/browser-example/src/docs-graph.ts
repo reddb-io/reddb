@@ -1,6 +1,6 @@
 export type Rows = { columns: string[]; rows: unknown[][] }
 export type NativeType = 'TIMESERIES' | 'GEOPOINT'
-export type Result = Rows & { path?: string[]; summary?: string; pathEdges?: number[]; series?: { id: string; label: string; data: { x: number; y: number; timestamp?: string }[] }[]
+export type Result = Rows & { transaction?: 'COMMIT' | 'ROLLBACK'; path?: string[]; summary?: string; pathEdges?: number[]; series?: { id: string; label: string; data: { x: number; y: number; timestamp?: string }[] }[]
   points?: { id: string; label: string; latitude: number; longitude: number }[]; nativeType?: NativeType
   collectionView?: 'graph' | 'documents' | 'kv' }
 export function analyzeGraph(mode: string, { columns, rows }: Rows, start: string, end: string): Result {

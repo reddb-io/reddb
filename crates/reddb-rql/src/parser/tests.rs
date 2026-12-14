@@ -207,7 +207,10 @@ fn test_parse_alter_collection_set_unset_retention() {
     assert_eq!(alter.name, "events");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
-        crate::ast::AlterOperation::SetRetention { duration_ms } => {
+        crate::ast::AlterOperation::SetRetention {
+            duration_ms,
+            column: None,
+        } => {
             assert_eq!(*duration_ms, 7 * 86_400_000);
         }
         other => panic!("expected SetRetention, got {other:?}"),
@@ -218,7 +221,10 @@ fn test_parse_alter_collection_set_unset_retention() {
         panic!("Expected AlterTable for SET RETENTION minutes");
     };
     match &alter.operations[0] {
-        crate::ast::AlterOperation::SetRetention { duration_ms } => {
+        crate::ast::AlterOperation::SetRetention {
+            duration_ms,
+            column: None,
+        } => {
             assert_eq!(*duration_ms, 30 * 60_000);
         }
         other => panic!("expected SetRetention, got {other:?}"),
@@ -240,8 +246,21 @@ fn test_parse_alter_collection_set_unset_retention() {
     };
     assert!(matches!(
         alter.operations[0],
-        crate::ast::AlterOperation::SetRetention { duration_ms } if duration_ms == 3_600_000
+        crate::ast::AlterOperation::SetRetention { duration_ms, column: None } if duration_ms == 3_600_000
     ));
+
+    let QueryExpr::AlterTable(alter) =
+        parse(r#"ALTER TABLE events SET RETENTION 7 DAYS ON "Event Time""#).unwrap()
+    else {
+        panic!("expected ALTER TABLE with explicit retention");
+    };
+    assert!(matches!(
+        &alter.operations[0],
+        crate::ast::AlterOperation::SetRetention {
+            duration_ms: 604_800_000, column: Some(column)
+        } if column == "Event Time"
+    ));
+    assert!(parse("ALTER TABLE events SET RETENTION 7 DAYS ON").is_err());
 
     // SET RETENTION without a duration is a parse error.
     assert!(parse("ALTER COLLECTION events SET RETENTION").is_err());
@@ -435,7 +454,7 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
     };
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
-        action: crate::ast::OnConflictAction::DoUpdate { assignments },
+        action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
         panic!("expected DO UPDATE conflict clause");
@@ -467,7 +486,7 @@ fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
     };
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
-        action: crate::ast::OnConflictAction::DoUpdate { assignments },
+        action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
         panic!("expected DO UPDATE conflict clause");
@@ -1486,6 +1505,35 @@ fn test_parse_join_vector_query() {
     } else {
         panic!("Expected JoinQuery");
     }
+}
+
+#[test]
+fn test_parse_vector_search_join_graph() {
+    let query = parse(
+        "FROM (VECTOR SEARCH embeddings SIMILAR TO [1, 0] LIMIT 5) AS sim \
+         JOIN GRAPH (n:Person) ON sim.content = n.id RETURN sim.score, n.name",
+    )
+    .expect("vector-to-graph join");
+    let QueryExpr::Join(join) = query else {
+        panic!("expected join");
+    };
+    let QueryExpr::Vector(vector) = join.left.as_ref() else {
+        panic!("expected vector source");
+    };
+    assert_eq!(vector.alias.as_deref(), Some("sim"));
+    assert_eq!(vector.k, 5);
+    assert!(matches!(join.right.as_ref(), QueryExpr::Graph(_)));
+    assert_eq!(join.return_items.len(), 2);
+    assert!(matches!(
+        &join.return_[0],
+        Projection::Field(FieldRef::TableColumn { table, column }, _)
+            if table == "sim" && column == "score"
+    ));
+    assert!(matches!(
+        &join.return_[1],
+        Projection::Field(FieldRef::NodeProperty { alias, property }, _)
+            if alias == "n" && property == "name"
+    ));
 }
 
 #[test]

@@ -41,6 +41,25 @@ pub(crate) struct MutationResult {
     pub ids: Vec<EntityId>,
 }
 
+/// Deferred single-row WAL durability handle returned by
+/// [`MutationEngine::apply_with_deferred_wal`].
+///
+/// The entity and its secondary-index entries are already installed under
+/// `row_constraint_lock`, `topology_lock`, and `vault_publication_lock`, and
+/// the WAL batch is enqueued in the group-commit queue. Completing this handle
+/// *after* dropping collection-wide locks lets concurrent single-row writers
+/// (even on `PRIMARY KEY` / `UNIQUE` tables) coalesce into a single durable
+/// `fsync` while preserving strict uniqueness and crash recovery.
+pub(crate) struct PendingSingleRowCommit {
+    pub(crate) collection: String,
+    pub(crate) id: EntityId,
+    pub(crate) fields: Vec<(String, Value)>,
+    pub(crate) cdc_item_kind: &'static str,
+    pub(crate) suppress_events: bool,
+    pub(crate) wal_pending: crate::storage::unified::store::PendingResultCacheAppend,
+    pub(crate) wal_actions: Vec<crate::storage::unified::store::StoreWalAction>,
+}
+
 impl MutationResult {
     fn empty() -> Self {
         Self { ids: Vec::new() }
@@ -102,11 +121,34 @@ impl<'rt> MutationEngine<'rt> {
     pub(crate) fn apply(
         &self,
         collection: String,
-        mut rows: Vec<MutationRow>,
+        rows: Vec<MutationRow>,
     ) -> RedDBResult<MutationResult> {
-        let _branch_publication = (self.runtime.vcs_is_versioned(&collection)?
-            || self.runtime.participates_in_foreign_key(&collection))
-        .then(|| self.store.vault_publication_lock.lock());
+        let (result, pending) = self.apply_inner(collection, rows, false)?;
+        debug_assert!(pending.is_none());
+        Ok(result)
+    }
+
+    /// Variant of [`Self::apply`] that returns a [`PendingSingleRowCommit`]
+    /// when a single-row insert is eligible to release outer
+    /// `row_constraint_lock` before awaiting the coalesced `WalDurableGrouped`
+    /// `fsync`. Callers MUST drop their outer `row_constraint_lock` and then
+    /// invoke [`crate::RedDBRuntime::complete_pending_single_row_commit`].
+    pub(crate) fn apply_with_deferred_wal(
+        &self,
+        collection: String,
+        rows: Vec<MutationRow>,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+        self.apply_inner(collection, rows, true)
+    }
+
+    fn apply_inner(
+        &self,
+        collection: String,
+        mut rows: Vec<MutationRow>,
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+        let needs_publication_fence = self.runtime.vcs_is_versioned(&collection)?
+            || self.runtime.participates_in_foreign_key(&collection);
         // Public-mutation gate (PLAN.md W1). Every public path that
         // creates rows funnels through `apply`, so a single check here
         // covers SQL `INSERT`, gRPC `Insert`/`BulkInsert`, HTTP
@@ -167,11 +209,323 @@ impl<'rt> MutationEngine<'rt> {
                 drop(topology_guard);
                 continue;
             }
-            return self.apply_with_topology(collection, rows, topology_guard);
+            return self.apply_with_topology(
+                collection,
+                rows,
+                needs_publication_fence,
+                topology_guard,
+                defer_wal_wait && !needs_publication_fence,
+            );
         }
     }
 
+    /// Direct columnar batch insert kernel for uniform pre-normalized table
+    /// batches (PGWire `COPY ... FROM STDIN`). Avoids `Vec<(String, Value)>`
+    /// materialization, full-row `field_snapshots` cloning, and per-row
+    /// `EntityId` atomic increments while upholding all write-gate, privilege,
+    /// lock-order, unique-index, memory-admission, FK, index, and CDC invariants.
+    pub(crate) fn apply_columnar(
+        &self,
+        collection: String,
+        schema: Arc<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+    ) -> RedDBResult<MutationResult> {
+        let n = rows.len();
+        if n == 0 {
+            return Ok(MutationResult { ids: Vec::new() });
+        }
+        let has_fk = self.runtime.participates_in_foreign_key(&collection);
+        self.runtime
+            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.runtime
+            .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
+
+        let topology_lock = self
+            .runtime
+            .index_store_ref()
+            .collection_topology_lock(&collection);
+        loop {
+            let constraint_lock =
+                crate::application::collection_contract_enforcer::row_constraint_lock(
+                    self.runtime,
+                    &collection,
+                );
+            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+            let read_guard = topology_lock.read();
+            let topology_guard = if self
+                .runtime
+                .index_store_ref()
+                .needs_auto_id_index_for_schema(
+                    &collection,
+                    &schema,
+                    self.store.config().auto_index_id,
+                ) {
+                drop(read_guard);
+                RowIndexTopologyGuard::Write(topology_lock.write())
+            } else {
+                RowIndexTopologyGuard::Read(read_guard)
+            };
+            if constraint_lock.is_none()
+                && self.runtime.index_store_ref().has_unique_index(&collection)
+            {
+                drop(topology_guard);
+                continue;
+            }
+            return self.apply_columnar_with_topology(
+                collection,
+                schema,
+                rows,
+                has_fk,
+                topology_guard,
+            );
+        }
+    }
+
+    fn apply_columnar_with_topology(
+        &self,
+        collection: String,
+        schema: Arc<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+        has_fk: bool,
+        topology_guard: RowIndexTopologyGuard<'_>,
+    ) -> RedDBResult<MutationResult> {
+        let n = rows.len();
+        // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
+        let _branch_publication = has_fk.then(|| self.store.vault_publication_lock.lock());
+
+        self.runtime
+            .enforce_unique_columnar_rows(&collection, &schema, &rows)?;
+
+        let growth_bytes =
+            crate::runtime::memory_admission::estimate_columnar_rows_growth(&schema, &rows);
+        let index_growth_bytes = self
+            .runtime
+            .index_store_ref()
+            .estimate_columnar_insert_growth(
+                &collection,
+                &schema,
+                &rows,
+                self.store.config().auto_index_id,
+            );
+        let _reservation = self.runtime.admit_non_evictable_growth(
+            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            &format!("insert into {collection}"),
+            growth_bytes.saturating_add(index_growth_bytes),
+        )?;
+
+        self.maybe_auto_index_id_for_schema(&collection, &schema);
+        let topology_guard = topology_guard.into_read();
+
+        let indexed_cols = self
+            .runtime
+            .index_store_ref()
+            .indexed_columns_set(&collection);
+        let has_secondary_indexes = !indexed_cols.is_empty();
+        // Extract ONLY indexed column slots so wide TEXT/JSON payload columns
+        // are never cloned for index insertion.
+        let (indexed_schema, indexed_slots): (Vec<String>, Vec<usize>) = if has_secondary_indexes {
+            let mut s = Vec::with_capacity(indexed_cols.len());
+            let mut slots = Vec::with_capacity(indexed_cols.len());
+            for (idx, name) in schema.iter().enumerate() {
+                if indexed_cols.contains(name) {
+                    s.push(name.clone());
+                    slots.push(idx);
+                }
+            }
+            // If an index references a dotted body path or missing column, fall
+            // back to preserving all columns for the index batch.
+            if s.len() < indexed_cols.len() {
+                (schema.as_ref().clone(), (0..schema.len()).collect())
+            } else {
+                (s, slots)
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Align with SegmentManager::column_schema() so every row shares ONE Arc.
+        let (target_schema, perm): (Arc<Vec<String>>, Option<Vec<usize>>) = {
+            let manager_schema = self.store.get_collection(&collection).and_then(|mgr| {
+                if mgr.column_schema().is_none() {
+                    mgr.set_column_schema_if_empty(schema.as_ref().clone());
+                }
+                mgr.column_schema()
+            });
+            if let Some(existing) = manager_schema {
+                if existing.as_slice() == schema.as_slice() {
+                    (existing, None)
+                } else if existing.len() == schema.len() {
+                    let p: Option<Vec<usize>> = existing
+                        .iter()
+                        .map(|col| schema.iter().position(|n| n == col))
+                        .collect();
+                    if let Some(p) = p {
+                        (existing, Some(p))
+                    } else {
+                        (Arc::clone(&schema), None)
+                    }
+                } else {
+                    (Arc::clone(&schema), None)
+                }
+            } else {
+                (Arc::clone(&schema), None)
+            }
+        };
+
+        let current_xid = self
+            .runtime
+            .current_xid()
+            .unwrap_or_else(|| self.runtime.snapshot_manager().allocate_committed_xid());
+        let ci_enabled = self
+            .store
+            .context_index()
+            .is_collection_enabled(&collection);
+        let cdc_item_kind = self.collection_cdc_item_kind_for_fields(&collection, None);
+        let table_arc: Arc<str> = Arc::from(collection.as_str());
+
+        let mut indexed_rows: Vec<Vec<Value>> = if has_secondary_indexes {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        let hypertable_ts_col_idx: Option<usize> = self
+            .runtime
+            .db()
+            .hypertables()
+            .get(&collection)
+            .and_then(|spec| {
+                schema
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&spec.time_column))
+            });
+        let mut hypertable_timestamps: Vec<u64> = if hypertable_ts_col_idx.is_some() {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        let mut entities: Vec<UnifiedEntity> = Vec::with_capacity(n);
+        let batch_now = UnifiedEntity::now_unix_secs();
+        let batch_bloom = UnifiedEntity::schema_field_bloom(&target_schema);
+        for values in rows {
+            if let Some(ts_idx) = hypertable_ts_col_idx {
+                match values.get(ts_idx) {
+                    Some(Value::Integer(v) | Value::BigInt(v) | Value::Timestamp(v))
+                        if *v >= 0 =>
+                    {
+                        hypertable_timestamps.push(*v as u64);
+                    }
+                    Some(Value::UnsignedInteger(v)) => {
+                        hypertable_timestamps.push(*v);
+                    }
+                    _ => {}
+                }
+            }
+            if has_secondary_indexes {
+                let mut snap = Vec::with_capacity(indexed_slots.len());
+                for &slot in &indexed_slots {
+                    snap.push(values[slot].clone());
+                }
+                indexed_rows.push(snap);
+            }
+            let columns = if let Some(ref p) = perm {
+                let mut opts: Vec<Option<Value>> = values.into_iter().map(Some).collect();
+                p.iter()
+                    .map(|&idx| opts[idx].take().unwrap_or(Value::Null))
+                    .collect()
+            } else {
+                values
+            };
+            let mut row = RowData::new(columns);
+            row.schema = Some(Arc::clone(&target_schema));
+            let mut entity = UnifiedEntity::new_at_with_bloom(
+                EntityId::new(0),
+                EntityKind::TableRow {
+                    table: Arc::clone(&table_arc),
+                    row_id: 0,
+                },
+                EntityData::Row(row),
+                batch_now,
+                batch_bloom,
+            );
+            entity.set_xmin(current_xid);
+            entities.push(entity);
+        }
+
+        if has_fk {
+            self.runtime.validate_foreign_key_changes(
+                Some(&collection),
+                &entities.iter().collect::<Vec<_>>(),
+                &[],
+            )?;
+        }
+
+        let publication = self
+            .runtime
+            .index_store_ref()
+            .begin_insert_publication(&collection, current_xid);
+        let ids = self
+            .store
+            .bulk_insert(&collection, entities)
+            .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+        if ids.len() != n {
+            return Err(RedDBError::Internal(format!(
+                "bulk_insert returned {} ids for {} rows",
+                ids.len(),
+                n
+            )));
+        }
+
+        if !hypertable_timestamps.is_empty() {
+            let db_snap = self.runtime.db();
+            let registry = db_snap.hypertables();
+            for ts_ns in hypertable_timestamps {
+                let _ = registry.route(&collection, ts_ns);
+            }
+        }
+
+        if ci_enabled {
+            for &id in &ids {
+                if let Some(entity) = self.store.get(&collection, id) {
+                    self.store
+                        .context_index()
+                        .index_entity(&collection, &entity);
+                }
+            }
+        }
+        drop(_branch_publication);
+
+        if has_secondary_indexes {
+            self.runtime
+                .index_store_ref()
+                .index_entity_insert_columnar_batch(
+                    &collection,
+                    &ids,
+                    &indexed_schema,
+                    &indexed_rows,
+                )
+                .map_err(RedDBError::Internal)?;
+        }
+        drop(publication);
+        drop(topology_guard);
+
+        self.runtime.invalidate_result_cache();
+        let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
+            &collection,
+            &ids,
+            cdc_item_kind,
+        )?;
+        if !self.suppress_events {
+            self.runtime
+                .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
+        }
+
+        Ok(MutationResult { ids })
+    }
+
     fn enforce_tenant_scope(&self, collection: &str, rows: &mut [MutationRow]) -> RedDBResult<()> {
+        if self.runtime.tenant_column(collection).is_none() {
+            return Ok(());
+        }
         for row in rows {
             enforce_tenant_fields(self.runtime, collection, &mut row.fields)?;
         }
@@ -214,7 +568,7 @@ impl<'rt> MutationEngine<'rt> {
         action: reddb_rql::ast::PolicyAction,
     ) -> bool {
         let mut data = RowData::new(Vec::new());
-        data.named = Some(fields.iter().cloned().collect());
+        data.named = Some(Box::new(fields.iter().cloned().collect()));
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -235,8 +589,13 @@ impl<'rt> MutationEngine<'rt> {
         &self,
         collection: String,
         mut rows: Vec<MutationRow>,
+        needs_publication_fence: bool,
         topology_guard: RowIndexTopologyGuard<'_>,
-    ) -> RedDBResult<MutationResult> {
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+        // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
+        let _branch_publication =
+            needs_publication_fence.then(|| self.store.vault_publication_lock.lock());
         if let Some(previous) = self.keyed_previous {
             assert_eq!(rows.len(), 1, "a keyed write replaces one row");
             if let Some(previous) = previous {
@@ -278,9 +637,11 @@ impl<'rt> MutationEngine<'rt> {
         }
         let topology_guard = topology_guard.into_read();
         match rows.len() {
-            0 => Ok(MutationResult::empty()),
-            1 => self.append_one(collection, rows.remove(0), topology_guard),
-            _ => self.append_batch(collection, rows, topology_guard),
+            0 => Ok((MutationResult::empty(), None)),
+            1 => self.append_one(collection, rows.remove(0), topology_guard, defer_wal_wait),
+            _ => self
+                .append_batch(collection, rows, topology_guard)
+                .map(|res| (res, None)),
         }
     }
 
@@ -291,12 +652,17 @@ impl<'rt> MutationEngine<'rt> {
         collection: String,
         row: MutationRow,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
-    ) -> RedDBResult<MutationResult> {
-        // Build entity — same logic as BatchBuilder::add_row
-        let mut entity = build_table_entity(
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+        // Build entity directly in columnar layout when field names are unique
+        // (always true for normalized SQL table rows), avoiding a per-row
+        // HashMap allocation and preserving columnar storage for subsequent
+        // point lookups and UPDATEs.
+        let mut entity = build_table_entity_from_ref(
             self.store.as_ref(),
             &collection,
-            row.fields.clone(),
+            Arc::from(collection.as_str()),
+            &row.fields,
             &row.node_links,
             &row.vector_links,
         );
@@ -327,7 +693,9 @@ impl<'rt> MutationEngine<'rt> {
             None => self.runtime.snapshot_manager().allocate_committed_xid(),
         };
         entity.set_xmin(writer_xid);
-        self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
+        if versioned {
+            self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
+        }
 
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
@@ -365,15 +733,31 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             index_store.begin_insert_publication(&collection, writer_xid)
         };
-        let id = if let Some(previous) = self.keyed_previous {
+        let can_defer_wal = defer_wal_wait
+            && self.keyed_previous.is_none()
+            && row.metadata.is_empty()
+            && !versioned;
+        let (id, deferred_wal) = if can_defer_wal {
+            let (id, pending) = self
+                .store
+                .insert_auto_enqueued(&collection, entity)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            (id, pending)
+        } else if let Some(previous) = self.keyed_previous {
             let metadata = (!row.metadata.is_empty())
                 .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
-            self.store
+            let id = self
+                .store
                 .write_keyed_row(&collection, entity, metadata, previous)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            (id, None)
         } else {
-            self.store.insert_auto(&collection, entity)
-        }
-        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            let id = self
+                .store
+                .insert_auto(&collection, entity)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            (id, None)
+        };
 
         #[cfg(test)]
         self.runtime.index_store_ref().mutation_test_hook(
@@ -407,9 +791,24 @@ impl<'rt> MutationEngine<'rt> {
         // Callbacks may write again, including to this collection.
         drop(topology_guard);
 
-        // CDC + cache invalidation (once)
         let cdc_item_kind =
             self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
+        if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
+            return Ok((
+                MutationResult { ids: vec![id] },
+                Some(PendingSingleRowCommit {
+                    collection,
+                    id,
+                    fields: row.fields,
+                    cdc_item_kind,
+                    suppress_events: self.suppress_events,
+                    wal_pending,
+                    wal_actions,
+                }),
+            ));
+        }
+
+        // CDC + cache invalidation (once)
         let lsn = self.runtime.cdc_emit_with_replaced_id(
             crate::replication::cdc::ChangeOperation::Insert,
             &collection,
@@ -422,7 +821,7 @@ impl<'rt> MutationEngine<'rt> {
                 .emit_insert_events_for_collection(&collection, &[id], &[lsn])?;
         }
 
-        Ok(MutationResult { ids: vec![id] })
+        Ok((MutationResult { ids: vec![id] }, None))
     }
 
     // ── Kernel: batch (micro and bulk share the same code path) ──────────
@@ -435,17 +834,15 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
 
-        // If the collection has no registered secondary indexes the whole
-        // `field_snapshots.push(row.fields.clone())` work is pure waste:
-        // `index_entity_insert_batch` walks the registry and would find
-        // nothing to index. For a 15-column typed_insert that's 375K
-        // String clones per batch → a dominant CPU line. Skip entirely
-        // when we know the downstream indexer has nothing to do.
-        let has_secondary_indexes = !self
+        let indexed_cols = self
             .runtime
             .index_store_ref()
-            .list_indices(&collection)
-            .is_empty();
+            .indexed_columns_set(&collection);
+        let has_secondary_indexes = !indexed_cols.is_empty();
+        // Only copy the indexed columns per row (e.g. `id`/`org_id`) rather
+        // than cloning wide unindexed payload strings for all N rows.
+        let filter_indexed_fields =
+            has_secondary_indexes && !indexed_cols.iter().any(|col| col.contains('.'));
 
         let mut field_snapshots: Vec<Vec<(String, Value)>> = if has_secondary_indexes {
             Vec::with_capacity(n)
@@ -509,22 +906,103 @@ impl<'rt> MutationEngine<'rt> {
         // 25 000 heap allocations on a bench bulk.
         let table_arc: Arc<str> = Arc::from(collection.as_str());
 
+        // When every row in the batch carries the same unique column order
+        // (standard for multi-row INSERT and PGWire COPY FROM STDIN), align
+        // with the collection's authoritative `SegmentManager::column_schema()`
+        // (initializing it if empty) so every row shares ONE `Arc<Vec<String>>`
+        // without allocating per-row HashMaps.
+        let shared_schema: Option<(Arc<Vec<String>>, Option<Vec<usize>>)> =
+            rows.first().and_then(|first| {
+                let mut names = Vec::with_capacity(first.fields.len());
+                for (name, _) in &first.fields {
+                    if names.iter().any(|existing: &String| existing == name) {
+                        return None;
+                    }
+                    names.push(name.clone());
+                }
+                let uniform = rows.iter().skip(1).all(|row| {
+                    row.fields.len() == names.len()
+                        && row
+                            .fields
+                            .iter()
+                            .zip(names.iter())
+                            .all(|((k, _), expected)| k == expected)
+                });
+                if !uniform {
+                    return None;
+                }
+                let manager_schema = self.store.get_collection(&collection).and_then(|mgr| {
+                    if mgr.column_schema().is_none() {
+                        mgr.set_column_schema_if_empty(names.clone());
+                    }
+                    mgr.column_schema()
+                });
+                if let Some(existing) = manager_schema {
+                    if existing.as_slice() == names.as_slice() {
+                        return Some((existing, None));
+                    }
+                    if existing.len() == names.len() {
+                        let perm: Option<Vec<usize>> = existing
+                            .iter()
+                            .map(|col| names.iter().position(|n| n == col))
+                            .collect();
+                        if let Some(perm) = perm {
+                            return Some((existing, Some(perm)));
+                        }
+                    }
+                    return None;
+                }
+                Some((Arc::new(names), None))
+            });
+
         for row in rows {
             if has_secondary_indexes {
-                field_snapshots.push(row.fields.clone());
+                if filter_indexed_fields {
+                    let mut snap = Vec::with_capacity(indexed_cols.len());
+                    for (k, v) in &row.fields {
+                        if indexed_cols.contains(k) {
+                            snap.push((k.clone(), v.clone()));
+                        }
+                    }
+                    field_snapshots.push(snap);
+                } else {
+                    field_snapshots.push(row.fields.clone());
+                }
             }
             if any_metadata {
                 metadata_batch.push(row.metadata);
             }
-            let mut entity = build_table_entity_shared(
-                self.store.as_ref(),
-                Arc::clone(&table_arc),
-                row.fields,
-                &row.node_links,
-                &row.vector_links,
-            );
+            let mut entity = if let Some((ref schema, ref perm)) = shared_schema {
+                let columns = if let Some(perm) = perm {
+                    let mut vals: Vec<Option<Value>> =
+                        row.fields.into_iter().map(|(_, v)| Some(v)).collect();
+                    perm.iter()
+                        .map(|&idx| vals[idx].take().unwrap_or(Value::Null))
+                        .collect()
+                } else {
+                    row.fields.into_iter().map(|(_, v)| v).collect()
+                };
+                build_table_entity_columnar(
+                    self.store.as_ref(),
+                    Arc::clone(&table_arc),
+                    Arc::clone(schema),
+                    columns,
+                    &row.node_links,
+                    &row.vector_links,
+                )
+            } else {
+                build_table_entity_shared(
+                    self.store.as_ref(),
+                    Arc::clone(&table_arc),
+                    row.fields,
+                    &row.node_links,
+                    &row.vector_links,
+                )
+            };
             entity.set_xmin(current_xid);
-            self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
+            if versioned {
+                self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
+            }
             entities.push(entity);
         }
 
@@ -627,7 +1105,7 @@ impl<'rt> MutationEngine<'rt> {
         match self
             .runtime
             .db()
-            .collection_contract(collection)
+            .collection_contract_arc(collection)
             .map(|contract| contract.declared_model)
         {
             Some(crate::catalog::CollectionModel::Kv)
@@ -674,7 +1152,23 @@ impl<'rt> MutationEngine<'rt> {
         if !index_store.needs_auto_id_index(collection, fields, self.store.config().auto_index_id) {
             return;
         }
+        self.create_auto_id_index(collection);
+    }
 
+    fn maybe_auto_index_id_for_schema(&self, collection: &str, schema: &[String]) {
+        let index_store = self.runtime.index_store_ref();
+        if !index_store.needs_auto_id_index_for_schema(
+            collection,
+            schema,
+            self.store.config().auto_index_id,
+        ) {
+            return;
+        }
+        self.create_auto_id_index(collection);
+    }
+
+    fn create_auto_id_index(&self, collection: &str) {
+        let index_store = self.runtime.index_store_ref();
         let columns = vec!["id".to_string()];
         // Build with no entities — the caller's per-row index pass
         // (`index_entity_insert` for single, `index_entity_insert_batch`
@@ -1191,7 +1685,7 @@ fn table_row_after_json(entity: &UnifiedEntity) -> JsonValue {
     let mut object = JsonMap::new();
     if let EntityData::Row(row) = &entity.data {
         if let Some(named) = &row.named {
-            for (key, value) in named {
+            for (key, value) in named.iter() {
                 object.insert(key.to_string(), value.to_json());
             }
         } else if let Some(schema) = &row.schema {
@@ -1264,6 +1758,118 @@ pub(super) fn build_table_entity(
     )
 }
 
+/// Build a columnar `UnifiedEntity` sharing an already-built `Arc<Vec<String>>`
+/// schema without allocating a per-row `HashMap`.
+fn build_table_entity_columnar(
+    store: &UnifiedStore,
+    table: Arc<str>,
+    schema: Arc<Vec<String>>,
+    columns: Vec<Value>,
+    node_links: &[NodeRef],
+    vector_links: &[VectorRef],
+) -> UnifiedEntity {
+    let id = store.next_entity_id();
+    let kind = EntityKind::TableRow { table, row_id: 0 };
+    let mut row = RowData::new(columns);
+    row.schema = Some(schema);
+    let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
+    for node_ref in node_links {
+        entity.add_cross_ref(CrossRef::new(
+            id,
+            node_ref.node_id,
+            node_ref.collection.clone(),
+            RefType::RowToNode,
+        ));
+    }
+    for vector_ref in vector_links {
+        entity.add_cross_ref(CrossRef::new(
+            id,
+            vector_ref.vector_id,
+            vector_ref.collection.clone(),
+            RefType::RowToVector,
+        ));
+    }
+    entity
+}
+
+/// Build a single-row `UnifiedEntity` from borrowed `(name, value)` pairs.
+/// Reuses the collection's authoritative `SegmentManager::column_schema()`
+/// (initializing it if empty) so single-row INSERTs avoid allocating a per-row
+/// `HashMap` or duplicate `Arc<Vec<String>>` while keeping `Arc::ptr_eq`
+/// invariant across INSERT and UPDATE.
+fn build_table_entity_from_ref(
+    store: &UnifiedStore,
+    collection: &str,
+    table: Arc<str>,
+    fields: &[(String, Value)],
+    node_links: &[NodeRef],
+    vector_links: &[VectorRef],
+) -> UnifiedEntity {
+    let unique_names = fields
+        .iter()
+        .enumerate()
+        .all(|(idx, (name, _))| !fields[..idx].iter().any(|(prev, _)| prev == name));
+    if unique_names {
+        let manager_schema = store.get_collection(collection).and_then(|mgr| {
+            if mgr.column_schema().is_none() && !fields.is_empty() {
+                mgr.set_column_schema_if_empty(fields.iter().map(|(k, _)| k.clone()).collect());
+            }
+            mgr.column_schema()
+        });
+        if let Some(existing) = manager_schema {
+            if existing.len() == fields.len() {
+                if existing
+                    .iter()
+                    .zip(fields.iter())
+                    .all(|(col, (name, _))| col == name)
+                {
+                    let columns = fields.iter().map(|(_, v)| v.clone()).collect();
+                    return build_table_entity_columnar(
+                        store,
+                        table,
+                        existing,
+                        columns,
+                        node_links,
+                        vector_links,
+                    );
+                }
+                let mut reordered = Vec::with_capacity(existing.len());
+                let mut all_present = true;
+                for col in existing.iter() {
+                    if let Some((_, val)) = fields.iter().find(|(name, _)| name == col) {
+                        reordered.push(val.clone());
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if all_present {
+                    return build_table_entity_columnar(
+                        store,
+                        table,
+                        existing,
+                        reordered,
+                        node_links,
+                        vector_links,
+                    );
+                }
+            }
+        } else if !fields.is_empty() {
+            let names: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+            let columns: Vec<Value> = fields.iter().map(|(_, v)| v.clone()).collect();
+            return build_table_entity_columnar(
+                store,
+                table,
+                Arc::new(names),
+                columns,
+                node_links,
+                vector_links,
+            );
+        }
+    }
+    build_table_entity_shared(store, table, fields.to_vec(), node_links, vector_links)
+}
+
 /// Variant that takes an already-built `Arc<str>` for the collection
 /// name. Callers that batch-insert share ONE Arc across every row in
 /// the batch rather than paying 25k `Arc::from(&str)` allocations.
@@ -1289,7 +1895,7 @@ fn build_table_entity_shared(
     // read scenario — the fake "9k select_point" was a stale-binary
     // illusion, not a real regression caused by this change.
     let mut row = RowData::new(Vec::new());
-    row.named = Some(fields.into_iter().collect());
+    row.named = Some(Box::new(fields.into_iter().collect()));
 
     let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
 
@@ -1359,7 +1965,7 @@ fn build_update_after_json(
     let mut object = JsonMap::new();
     if let EntityData::Row(row) = &mutation.entity.data {
         if let Some(named) = &row.named {
-            for (key, value) in named {
+            for (key, value) in named.iter() {
                 if changed.contains(key.as_str()) {
                     object.insert(key.clone(), value.to_json());
                 }

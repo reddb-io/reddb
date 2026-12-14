@@ -405,6 +405,16 @@ pub fn bind(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamEr
     bind_validated_parameters(expr, params, !indices.is_empty())
 }
 
+/// The local executor owns the parsed AST. Validate even with no supplied
+/// parameters, then keep its rows instead of cloning the entire statement.
+pub(super) fn bind_owned(expr: QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamError> {
+    if !params.is_empty() {
+        return bind(&expr, params);
+    }
+    validate(&collect_indices(&expr), 0)?;
+    Ok(expr)
+}
+
 /// A stored-function statement may use only a subset of its function's arguments.
 /// The function signature owns arity; individual references still need bounds checks.
 #[doc(hidden)]
@@ -953,6 +963,9 @@ fn bind_validated_parameters(
 
     if let QueryExpr::Insert(insert) = expr {
         let mut bound = insert.clone();
+        if let Some(source) = &mut bound.source {
+            **source = bind_available_parameters(source, params)?;
+        }
         let mut new_values: Vec<Vec<Value>> = Vec::with_capacity(bound.value_exprs.len());
         let new_exprs = bound
             .value_exprs
@@ -973,12 +986,19 @@ fn bind_validated_parameters(
             new_values.push(folded);
         }
         if let Some(reddb_rql::ast::OnConflictClause {
-            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments },
+            action:
+                reddb_rql::ast::OnConflictAction::DoUpdate {
+                    assignments,
+                    predicate,
+                },
             ..
         }) = &mut bound.on_conflict
         {
             for (_, assignment) in assignments {
                 *assignment = substitute_params_in_expr(assignment.clone(), params)?;
+            }
+            if let Some(predicate) = predicate {
+                *predicate = substitute_params_in_expr(predicate.clone(), params)?;
             }
         }
         bound.value_exprs = new_exprs;
@@ -1019,6 +1039,15 @@ fn bind_validated_parameters(
         }
         bound.assignment_exprs = assignment_exprs;
         bound.assignments = assignments;
+        if let Some(insert) = bound
+            .source
+            .as_mut()
+            .and_then(|source| source.merge_insert.as_mut())
+        {
+            for value in &mut insert.values {
+                *value = substitute_params_in_expr(value.clone(), params)?;
+            }
+        }
         bound.where_expr = where_expr;
         bound.filter = filter;
         return Ok(QueryExpr::Update(bound));
@@ -1075,16 +1104,17 @@ fn bind_validated_parameters(
                         expected: index + 1,
                         got: params.len(),
                     })?;
-                    *slot = Some(match value {
-                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => *n as u64,
-                        Value::UnsignedInteger(n) => *n,
+                    *slot = match value {
+                        Value::Null => None,
+                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                        Value::UnsignedInteger(n) => Some(*n),
                         _ => {
                             return Err(UserParamError::TypeMismatch {
                                 slot: name,
                                 got: value_variant_name(value),
                             })
                         }
-                    });
+                    };
                 }
             }
             return Ok(QueryExpr::Join(bound));
@@ -1106,12 +1136,12 @@ fn bind_validated_parameters(
                     got: params.len(),
                 })?;
                 let n = match value {
-                    Value::Integer(n) if *n > 0 => *n as u64,
-                    Value::UnsignedInteger(n) if *n > 0 => *n,
-                    Value::BigInt(n) if *n > 0 => *n as u64,
-                    Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
+                    Value::Null => None,
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    Value::UnsignedInteger(n) => Some(*n),
+                    Value::Integer(_) | Value::BigInt(_) => {
                         return Err(UserParamError::TypeMismatch {
-                            slot: "SELECT LIMIT parameter (must be > 0)",
+                            slot: "SELECT LIMIT parameter (must be >= 0)",
                             got: value_variant_name(value),
                         });
                     }
@@ -1122,7 +1152,7 @@ fn bind_validated_parameters(
                         });
                     }
                 };
-                bound_table.limit = Some(n);
+                bound_table.limit = n;
                 bound_table.limit_param = None;
             }
             if let Some(idx) = table.offset_param {
@@ -1131,9 +1161,9 @@ fn bind_validated_parameters(
                     got: params.len(),
                 })?;
                 let n = match value {
-                    Value::Integer(n) if *n >= 0 => *n as u64,
-                    Value::UnsignedInteger(n) => *n,
-                    Value::BigInt(n) if *n >= 0 => *n as u64,
+                    Value::Null => None,
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    Value::UnsignedInteger(n) => Some(*n),
                     Value::Integer(_) | Value::BigInt(_) => {
                         return Err(UserParamError::TypeMismatch {
                             slot: "SELECT OFFSET parameter (must be >= 0)",
@@ -1147,7 +1177,7 @@ fn bind_validated_parameters(
                         });
                     }
                 };
-                bound_table.offset = Some(n);
+                bound_table.offset = n;
                 bound_table.offset_param = None;
             }
             return Ok(QueryExpr::Table(bound_table));
@@ -1234,6 +1264,9 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             for e in &q.group_by_exprs {
                 visit_expr(e, visit);
             }
+            for e in q.distinct_on.iter().chain(q.grouping_sets.iter().flatten()) {
+                visit_expr(e, visit);
+            }
             if let Some(e) = &q.having_expr {
                 visit_expr(e, visit);
             }
@@ -1242,8 +1275,25 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                     visit_expr(e, visit);
                 }
             }
-            if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &q.source {
-                visit_query_expr(inner, visit);
+            match &q.source {
+                Some(reddb_rql::ast::TableSource::Subquery(inner)) => {
+                    visit_query_expr(inner, visit)
+                }
+                Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+                    visit_query_expr(left, visit);
+                    visit_query_expr(right, visit);
+                }
+                Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
+                    visit_query_expr(anchor, visit);
+                    visit_query_expr(term, visit);
+                }
+                Some(reddb_rql::ast::TableSource::Values { rows, .. }) => {
+                    for expr in rows.iter().flatten() {
+                        visit_expr(expr, visit);
+                    }
+                }
+                Some(reddb_rql::ast::TableSource::Unnest { array, .. }) => visit_expr(array, visit),
+                _ => {}
             }
         }
         QueryExpr::Graph(q) => {
@@ -1281,18 +1331,28 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             visit_query_expr(&q.structured, visit);
         }
         QueryExpr::Insert(q) => {
+            if let Some(source) = &q.source {
+                visit_query_expr(source, visit);
+            }
             for row in &q.value_exprs {
                 for e in row {
                     visit_expr(e, visit);
                 }
             }
             if let Some(reddb_rql::ast::OnConflictClause {
-                action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments },
+                action:
+                    reddb_rql::ast::OnConflictAction::DoUpdate {
+                        assignments,
+                        predicate,
+                    },
                 ..
             }) = &q.on_conflict
             {
                 for (_, expression) in assignments {
                     visit_expr(expression, visit);
+                }
+                if let Some(predicate) = predicate {
+                    visit_expr(predicate, visit);
                 }
             }
         }
@@ -1304,6 +1364,15 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             }
             for (_, e) in &q.assignment_exprs {
                 visit_expr(e, visit);
+            }
+            if let Some(insert) = q
+                .source
+                .as_ref()
+                .and_then(|source| source.merge_insert.as_ref())
+            {
+                for value in &insert.values {
+                    visit_expr(value, visit);
+                }
             }
             if let Some(e) = &q.where_expr {
                 visit_expr(e, visit);
@@ -1320,7 +1389,7 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
 }
 
 /// Visit an expression and its children in the current query scope.
-pub fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
+pub fn visit_expr<'a, F: FnMut(&'a Expr)>(expr: &'a Expr, visit: &mut F) {
     visit(expr);
     match expr {
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}
@@ -1466,6 +1535,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bound_in_subquery_retains_outer_parameter_numbering() {
+        let query = parse(
+            "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies WHERE account_id = $2) AND id = $1",
+        );
+        let values = [Value::text("rule"), Value::text("account")];
+        let bound = bind(&query, &values).expect("bind outer and inner parameters");
+        assert!(collect_indices(&bound).is_empty());
+        let mut inspected_subquery = false;
+        visit_query_expr(&bound, &mut |expr| {
+            if let Expr::Subquery { query, .. } = expr {
+                inspected_subquery = true;
+                let QueryExpr::Table(table) = query.query.as_ref() else {
+                    panic!("expected a table subquery");
+                };
+                let Some(Expr::BinaryOp { rhs, .. }) = &table.where_expr else {
+                    panic!("expected an account predicate");
+                };
+                assert!(matches!(
+                    rhs.as_ref(),
+                    Expr::Literal { value, .. } if value == &values[1]
+                ));
+            }
+        });
+        assert!(inspected_subquery);
+    }
+
+    #[test]
+    fn failed_in_subquery_bind_rejects_the_query() {
+        let query = parse(
+            "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies LIMIT $1)",
+        );
+        assert!(bind(&query, &[Value::Boolean(true)]).is_err());
     }
 
     #[test]
@@ -2209,7 +2313,7 @@ mod tests {
             panic!("expected insert");
         };
         let Some(reddb_rql::ast::OnConflictClause {
-            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments },
+            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments, .. },
             ..
         }) = insert.on_conflict
         else {
@@ -2324,14 +2428,18 @@ mod tests {
     }
 
     #[test]
-    fn bind_select_limit_rejects_zero() {
+    fn bind_select_limit_accepts_zero_and_rejects_negative() {
         let q = parse("SELECT * FROM users LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
+        let QueryExpr::Table(bound) = bind(&q, &[Value::Integer(0)]).unwrap() else {
+            panic!("expected a table query");
+        };
+        assert_eq!(bound.limit, Some(0));
+        let err = bind(&q, &[Value::Integer(-1)]).unwrap_err();
         assert!(
             matches!(
                 err,
                 UserParamError::TypeMismatch {
-                    slot: "SELECT LIMIT parameter (must be > 0)",
+                    slot: "SELECT LIMIT parameter (must be >= 0)",
                     ..
                 }
             ),
