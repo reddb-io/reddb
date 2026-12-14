@@ -25,7 +25,7 @@
 //!   ownership_epoch)` inside `LogicalChangeApplier::apply_fenced`.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -814,19 +814,64 @@ struct RangeMirrorState {
     /// Reorder buffer for pipelined concurrent range writes so out-of-order
     /// HTTP/2 arrival drains sequentially into `LogicalChangeApplier::apply_fenced`.
     pending: BTreeMap<u64, ChangeRecord>,
+    /// Small, already applied suffix available if this mirror becomes owner.
+    applied_tail: VecDeque<ChangeRecord>,
     last_epoch: u64,
     last_term: u64,
 }
 
 impl RangeMirrorState {
+    fn remember_applied(&mut self, records: Vec<ChangeRecord>, req: &ClusterRangeBatchRequest) {
+        // Move the decoded rows, never retain pending writes or an unbounded payload.
+        // Larger gaps and complex payloads still use the existing snapshot repair.
+        const KEEP: usize = 16;
+        let skip = records.len().saturating_sub(KEEP);
+        for rec in records.into_iter().skip(skip) {
+            if rec.collection != req.collection
+                || rec.range_id != Some(req.range_id)
+                || rec.ownership_epoch != Some(req.ownership_epoch)
+                || rec.entity_bytes.as_ref().map_or(0, Vec::capacity)
+                    + rec.collection.capacity()
+                    + rec.entity_kind.capacity()
+                    > 4096
+                || rec
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| !m.as_object().is_some_and(|o| o.is_empty()))
+                || rec.old_key.is_some()
+                || rec.publication.is_some()
+                || rec.refresh_records.is_some()
+            {
+                self.applied_tail.clear();
+                continue;
+            }
+            if self.applied_tail.len() == KEEP {
+                self.applied_tail.pop_front();
+            }
+            self.applied_tail.push_back(rec);
+        }
+    }
+
     // While we own the range, our own durable writes do not pass through
     // apply_fenced_batch. Keep its cursor contiguous across the next demotion.
-    fn record_owner_batch(&mut self, term: u64, epoch: u64, last_lsn: u64, count: usize) {
+    fn record_owner_batch(
+        &mut self,
+        term: u64,
+        epoch: u64,
+        last_lsn: u64,
+        count: usize,
+    ) -> VecDeque<ChangeRecord> {
         if term < self.last_term
             || epoch < self.last_epoch
             || self.applier.last_applied_lsn().checked_add(count as u64) != Some(last_lsn)
         {
-            return;
+            return VecDeque::new();
+        }
+        let mut tail = std::mem::take(&mut self.applied_tail);
+        if self.last_epoch.checked_add(1) != Some(epoch)
+            || tail.back().map(|r| r.lsn) != Some(self.applier.last_applied_lsn())
+        {
+            tail.clear();
         }
         if epoch > self.last_epoch {
             self.pending.clear();
@@ -834,12 +879,14 @@ impl RangeMirrorState {
         self.applier.set_snapshot_watermark(term, last_lsn);
         self.last_epoch = epoch;
         self.last_term = term;
+        tail
     }
 
     fn new() -> Self {
         Self {
             applier: LogicalChangeApplier::new(0),
             pending: BTreeMap::new(),
+            applied_tail: VecDeque::new(),
             last_epoch: 0,
             last_term: 0,
         }
@@ -5643,7 +5690,7 @@ impl LiveClusterCoordinator {
                     term,
                     highest_lsn,
                     epoch.value(),
-                    records.len(),
+                    &mut records,
                 );
             }
             let mut waiters = Vec::new();
@@ -7325,7 +7372,7 @@ impl LiveClusterCoordinator {
                         term,
                         highest_lsn,
                         rinfo.epoch.value(),
-                        per_range_records[idx].len(),
+                        &mut per_range_records[idx],
                     );
                 }
                 let records = &per_range_records[idx];
@@ -7774,6 +7821,7 @@ impl LiveClusterCoordinator {
                 };
             }
             if req.reset_range_before_apply {
+                state.applied_tail.clear();
                 if let Some((slot_start, slot_end)) = range_slots {
                     let _ = self.evict_range_slot_rows(&req.collection, slot_start, slot_end);
                 }
@@ -7814,7 +7862,7 @@ impl LiveClusterCoordinator {
                 let mut ready_batch = Vec::new();
                 let mut cursor_lsn = state.applier.last_applied_lsn();
                 while let Some((&next_lsn, _)) = state.pending.iter().next() {
-                    if cursor_lsn > 0 && next_lsn > cursor_lsn + 1 {
+                    if next_lsn > cursor_lsn + 1 {
                         break;
                     }
                     let rec = state.pending.remove(&next_lsn).expect("checked");
@@ -7908,6 +7956,10 @@ impl LiveClusterCoordinator {
                     Some(&authority),
                 ) {
                     Ok(_) => {
+                        if req.ownership_epoch > state.last_epoch {
+                            state.applied_tail.clear();
+                        }
+                        state.remember_applied(ready_batch, &req);
                         state.last_epoch = state.last_epoch.max(req.ownership_epoch);
                         state.last_term = state.last_term.max(max_rec_term);
                         true
@@ -8287,14 +8339,26 @@ impl LiveClusterCoordinator {
         term: u64,
         lsn: u64,
         epoch: u64,
-        count: usize,
+        records: &mut Vec<ChangeRecord>,
     ) {
         // Both owner paths hold the range write lock through LSN assignment.
         let mirror = self.range_mirror_state(collection, range_id);
-        mirror
+        let tail = mirror
             .state
             .lock()
-            .record_owner_batch(term, epoch, lsn, count);
+            .record_owner_batch(term, epoch, lsn, records.len());
+        // The promoted owner vouches for its applied prefix under the new
+        // authority. Peers skip LSNs they have and still require a contiguous WAL.
+        if !tail.is_empty() {
+            records.splice(
+                0..0,
+                tail.into_iter().map(|mut r| {
+                    r.term = term;
+                    r.ownership_epoch = Some(epoch);
+                    r
+                }),
+            );
+        }
         self.record_local_range_watermark(collection, range_id, term, lsn, epoch);
     }
 
@@ -10994,6 +11058,111 @@ mod tests {
         });
 
         (coord, r0, r1)
+    }
+
+    #[test]
+    fn promoted_mirror_repairs_missing_predecessor_before_acknowledging_new_write() {
+        use crate::replication::cdc::change_record_from_entity;
+        use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
+
+        let replica = || {
+            let rt = RedDBRuntime::in_memory().unwrap();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            let (coord, _, _) = two_mirrored_ranges(rt.clone());
+            assert!(coord.runtime.set(rt).is_ok());
+            coord
+        };
+        let owner = replica();
+        let peer = replica();
+        let row = |lsn: u64, epoch: u64| {
+            let entity = UnifiedEntity::new(
+                EntityId::new(lsn),
+                EntityKind::TableRow {
+                    table: Arc::from("kv"),
+                    row_id: lsn,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![Value::Integer(lsn as i64)],
+                    vec!["id".into()],
+                )),
+            );
+            change_record_from_entity(
+                lsn,
+                lsn,
+                ChangeOperation::Insert,
+                "kv",
+                "row",
+                &entity,
+                crate::api::REDDB_FORMAT_VERSION,
+                None,
+            )
+            .with_term(epoch)
+            .with_range_authority(0, epoch)
+        };
+        let batch = |records: &[ChangeRecord], epoch: u64| ClusterRangeBatchRequest {
+            collection: "kv".into(),
+            range_id: 0,
+            term: epoch,
+            ownership_epoch: epoch,
+            owner_id: if epoch == 1 { "node-2" } else { "node-1" }.into(),
+            change_records_binary: encode_change_batch_binary(records),
+            ..Default::default()
+        };
+
+        let first: Vec<_> = (1..=33).map(|lsn| row(lsn, 1)).collect();
+        assert!(
+            owner
+                .handle_replicate_range_batch(batch(&first, 1))
+                .accepted
+        );
+        assert!(
+            peer.handle_replicate_range_batch(batch(&first[..32], 1))
+                .accepted
+        );
+        let mut next = vec![row(34, 2)];
+        // The same batch without the applied suffix reproduces the original gap.
+        let stalled = peer.handle_replicate_range_batch(batch(&next, 2));
+        assert!(!stalled.accepted && !stalled.fenced);
+        assert_eq!(stalled.range_applied_lsn, 32);
+        assert!(stalled.error.contains("preceding range LSN before 34"));
+        owner.record_owner_commit("kv", 0, 2, 34, 2, &mut next);
+        assert_eq!(next.len(), 17);
+        let reply = peer.handle_replicate_range_batch(batch(&next, 2));
+        assert!(reply.accepted, "{}", reply.error);
+        assert_eq!(reply.range_applied_lsn, 34);
+        assert!(peer.handle_replicate_range_batch(batch(&next, 2)).accepted);
+        assert!(peer.handle_replicate_range_batch(batch(&first, 1)).fenced);
+        let rt = peer.runtime_ref().unwrap();
+        assert_eq!(
+            rt.execute_query(r#"SELECT id FROM "kv""#)
+                .unwrap()
+                .result
+                .records
+                .len(),
+            34
+        );
+        for id in 1..=34 {
+            assert!(rt.db().store().get("kv", EntityId::new(id)).is_some());
+        }
+
+        // A fresh peer still needs a snapshot. A zero watermark cannot
+        // authorize jumping to the start of the retained suffix.
+        let fresh = replica();
+        let gap = fresh.handle_replicate_range_batch(batch(&next, 2));
+        assert!(!gap.accepted && !gap.fenced);
+        assert_eq!(gap.range_applied_lsn, 0);
+        let empty = fresh.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            ..batch(&[], 2)
+        });
+        assert!(empty.accepted);
+        assert_eq!(empty.range_applied_lsn, 0);
+        let mut following = vec![row(35, 2)];
+        owner.record_owner_commit("kv", 0, 2, 35, 2, &mut following);
+        assert_eq!(following.len(), 1);
     }
 
     #[test]
