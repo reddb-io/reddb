@@ -1011,8 +1011,14 @@ fn prepare_statement(
         .or_else(|| pg_declared_table_star(runtime, query))
         .or_else(|| pg_qualified_wildcards(runtime, query));
     let query = expanded.as_deref().unwrap_or(query);
-    let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
-    let sql = rewrite_pg_parameter_casts(query);
+    let (inferred_param_type_oids, sql) = if query.contains("::") {
+        (
+            infer_pg_cast_param_type_oids(query),
+            rewrite_pg_parameter_casts(query),
+        )
+    } else {
+        (Vec::new(), query.to_owned())
+    };
     let metadata = MetadataQuery::parse(query);
     let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
         prepared_registry.prepare(
@@ -1138,7 +1144,8 @@ where
         .await?;
         return Ok(false);
     }
-    if msg.result_format_codes.iter().any(|code| *code != 0)
+    let has_binary_format = msg.result_format_codes.iter().any(|code| *code != 0);
+    if has_binary_format
         && stmt
             .prepared_id
             .and_then(|id| prepared_registry.insert_on_conflict_do_select(id))
@@ -1156,7 +1163,7 @@ where
     let mut result_columns = stmt.result_columns.clone();
     // Ordinary SELECTs normally discover their columns from the first result.
     // Binary formats need the declared OIDs before Describe, even for no rows.
-    if result_columns.is_none() && msg.result_format_codes.iter().any(|code| *code != 0) {
+    if result_columns.is_none() && has_binary_format {
         if let Some(id) = stmt.prepared_id {
             execute_with_pg_auth_context(auth_context, || {
                 prepared_registry.with_shape(id, |shape| {
@@ -1758,10 +1765,20 @@ fn try_execute_pg_scalar_select(
 
 fn pg_scalar_select_param_index(sql: &str) -> Option<usize> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let body = lower.strip_prefix("select ")?;
-    let param = if let Some(inner) = body.strip_prefix("cast(") {
-        inner.strip_suffix(')')?.split_once(" as ")?.0
+    if !trimmed.get(..7)?.eq_ignore_ascii_case("select ") {
+        return None;
+    }
+    let body = &trimmed[7..];
+    let param = if body
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("cast("))
+    {
+        let inner = body[5..].strip_suffix(')')?;
+        let end = inner
+            .as_bytes()
+            .windows(4)
+            .position(|s| s.eq_ignore_ascii_case(b" as "))?;
+        &inner[..end]
     } else {
         body.trim()
     };
@@ -3254,40 +3271,52 @@ where
     // RowDescription: derived from the first record's column ordering.
     // When `result.columns` is non-empty we honour that order; otherwise
     // we synthesise one from the record's field order.
-    let columns: Vec<String> = if !result.columns.is_empty() {
-        result.columns.clone()
-    } else if let Some(first) = result.records.first() {
-        record_field_names(first)
+    let inferred;
+    let columns = if result.columns.is_empty() {
+        inferred = result
+            .records
+            .first()
+            .map(record_field_names)
+            .unwrap_or_default();
+        &inferred
     } else {
-        Vec::new()
+        &result.columns
     };
 
     // A NULL cell carries no type. Use the first typed cell in each column so
     // reordering a nullable result cannot turn a timestamp into text.
-    let type_oids: Vec<PgOid> = columns
+    let mut descriptors: Vec<ColumnDescriptor> = columns
         .iter()
         .enumerate()
         .map(|(index, col)| {
-            result
+            let oid = result
                 .records
                 .iter()
                 .filter_map(|row| result_column_value(row, index, col))
                 .find(|value| !matches!(value, Value::Null))
                 .map(PgOid::from_value)
-                .unwrap_or(PgOid::Text)
+                .unwrap_or(PgOid::Text);
+            ColumnDescriptor {
+                name: col.clone(),
+                table_oid: 0,
+                column_attr: 0,
+                type_oid: oid.as_u32(),
+                type_size: -1,
+                type_mod: -1,
+                format: 0,
+            }
         })
         .collect();
 
     // Native joined records keep qualified keys to distinguish equal names.
     // PG clients address the two result columns by position and receive the
     // unqualified SQL label for each unaliased column reference.
-    let mut labels = columns;
-    if response.statement == "join" && labels.iter().any(|name| name.contains('.')) {
+    if response.statement == "join" && columns.iter().any(|name| name.contains('.')) {
         if let Ok(reddb_rql::ast::QueryExpr::Join(join)) =
             reddb_rql::modes::parse_multi(&response.query)
         {
-            if join.return_items.len() == labels.len() {
-                for (label, item) in labels.iter_mut().zip(&join.return_items) {
+            if join.return_items.len() == descriptors.len() {
+                for (descriptor, item) in descriptors.iter_mut().zip(&join.return_items) {
                     if let reddb_rql::ast::SelectItem::Expr {
                         expr:
                             reddb_rql::ast::Expr::Column {
@@ -3297,26 +3326,12 @@ where
                         alias: None,
                     } = item
                     {
-                        label.clone_from(column);
+                        descriptor.name.clone_from(column);
                     }
                 }
             }
         }
     }
-    let descriptors: Vec<ColumnDescriptor> = labels
-        .iter()
-        .zip(type_oids.iter())
-        .map(|(name, oid)| ColumnDescriptor {
-            name: name.clone(),
-            table_oid: 0,
-            column_attr: 0,
-            type_oid: oid.as_u32(),
-            type_size: -1,
-            type_mod: -1,
-            format: 0,
-        })
-        .collect();
-
     write_frame(stream, &BackendMessage::RowDescription(descriptors)).await
 }
 
@@ -4779,6 +4794,22 @@ mod tests {
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn scalar_parameter_detection_preserves_case_whitespace_and_utf8() {
+        for (sql, index) in [
+            ("sElEcT $1", Some(0)),
+            (" SELECT   $2 ; ", Some(1)),
+            ("SeLeCt CaSt($3 As bigint)", Some(2)),
+            ("SELECT $0", None),
+            ("SELECT 価格 FROM t WHERE id = $1", None),
+            ("SELECT $1 FROM t", None),
+            ("SELECT '$1'", None),
+            ("SELECT $1 + $2", None),
+        ] {
+            assert_eq!(pg_scalar_select_param_index(sql), index, "{sql}");
+        }
     }
 
     #[test]

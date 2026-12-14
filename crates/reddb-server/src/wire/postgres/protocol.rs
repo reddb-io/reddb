@@ -594,9 +594,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// path to inject a synthetic protocol field. Emitting `U+FFFD` is
 /// safe for the PG client side: every PG client we know of reports
 /// errors as opaque strings rather than parsing them.
-fn sanitize_cstring_bytes(input: &[u8]) -> Vec<u8> {
+fn sanitize_cstring_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !input.contains(&0) {
-        return input.to_vec();
+        return std::borrow::Cow::Borrowed(input);
     }
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
@@ -607,7 +607,7 @@ fn sanitize_cstring_bytes(input: &[u8]) -> Vec<u8> {
             out.push(b);
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 #[inline]
@@ -669,7 +669,9 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
         }
         BackendMessage::ReadyForQuery(status) => (b'Z', vec![status.as_byte()]),
         BackendMessage::RowDescription(cols) => {
-            let mut buf = Vec::new();
+            // Each column has a terminated label and 18 bytes of metadata.
+            let capacity = 2 + cols.iter().map(|col| col.name.len() + 19).sum::<usize>();
+            let mut buf = Vec::with_capacity(capacity);
             buf.extend_from_slice(&(cols.len() as i16).to_be_bytes());
             for col in cols {
                 // F-02: column name is user-derived (SELECT ... AS "x\0y").
@@ -1255,6 +1257,7 @@ mod tests {
     fn sanitize_cstring_fastpath_no_nul() {
         let s = "no nuls here";
         let out = sanitize_cstring_bytes(s.as_bytes());
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(out, s.as_bytes());
     }
 

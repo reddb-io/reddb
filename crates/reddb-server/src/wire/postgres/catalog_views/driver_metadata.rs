@@ -32,6 +32,11 @@ pub(in crate::wire::postgres) enum MetadataQuery {
 
 impl MetadataQuery {
     pub(in crate::wire::postgres) fn parse(sql: &str) -> Option<Self> {
+        // Every driver probe below calls a function (count, current_schema,
+        // to_regclass, etc.). Ordinary point lookups need no normalization.
+        if !sql.contains('(') {
+            return None;
+        }
         if !sql
             .trim_start()
             .get(..6)
