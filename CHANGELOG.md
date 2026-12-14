@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.60.1
+
+### Patch Changes
+
+- [#3388](https://github.com/reddb-io/reddb/pull/3388) [`f5cbbd7`](https://github.com/reddb-io/reddb/commit/f5cbbd76caafb6747b1f0a4f384d6b004a6e6d6b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL growth on the published file after checkpoint rotation and protect recovery against interrupted resets. Bound cluster snapshot requests by size, reject incomplete transfers and enforce the requested write quorum when mirrors are missing. Keep time-series fields intact when bootstrapping replicas of a new paged primary. Preserve replica errors and acknowledge only records that were applied. Retry distributed reads on conflicting range ownership and return a temporary error if the nodes cannot agree. Keep cluster heartbeats responsive during data publication.
+
+## 1.60.0
+
+### Minor Changes
+
+- [#3386](https://github.com/reddb-io/reddb/pull/3386) [`3390419`](https://github.com/reddb-io/reddb/commit/33904197b74769546f3c298f3ad709372b8dd635) Thanks [@filipeforattini](https://github.com/filipeforattini)! - PostgreSQL connections can create private temporary tables with declared columns or populate them from a scalar or single-table SELECT. Temporary tables are scoped to one connection. Explicit transactions and queries mixing temporary and persistent tables remain unsupported.
+
+  RQL can join vector search results to graph matches. Paged graph reads now see checkpointed nodes. Signed integer assignments and casts accept surrounding whitespace, and a failed PostgreSQL Bind clears the previous unnamed portal.
+
+  Short primary-key UPDATE ranges can use paged hash postings. RedDB also compresses eligible small vector rows, reports checkpoint phase timings, and persists singleton replica relay data with the replay cursor. Standalone databases check legacy UUID uniqueness on open and protect tables with conflicting keys from writes.
+
 ## 1.59.1
 
 ### Patch Changes

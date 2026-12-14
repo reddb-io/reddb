@@ -213,12 +213,12 @@ impl L2BlobCompressor {
         bytes: &[u8],
         original_len: u32,
     ) -> Result<Vec<u8>, CompressError> {
-        let mut out = Vec::with_capacity(original_len as usize);
-        let mut decoder = zstd::stream::Decoder::new(bytes)
+        // The complete frame is already in memory. Decode into a bounded
+        // destination instead of allocating streaming buffers for each GET.
+        let out = zstd::bulk::decompress(bytes, original_len as usize)
             .map_err(|e| CompressError::ZstdDecode(e.to_string()))?;
-        let written = std::io::copy(&mut decoder, &mut out)
-            .map_err(|e| CompressError::ZstdDecode(e.to_string()))?;
-        if written != u64::from(original_len) {
+        let written = out.len();
+        if written != original_len as usize {
             return Err(CompressError::ZstdDecode(format!(
                 "decoded {written} bytes, expected {original_len}"
             )));
@@ -421,6 +421,20 @@ mod tests {
         };
         let err = L2BlobCompressor::decompress(&lying).expect_err("must fail length check");
         assert!(matches!(err, CompressError::ZstdDecode(_)));
+    }
+
+    #[test]
+    fn zstd_output_cannot_exceed_the_declared_length() {
+        let input = vec![7; 64 * 1024];
+        let frame = zstd::stream::encode_all(&input[..], 1).unwrap();
+        assert!(matches!(
+            L2BlobCompressor::decompress_zstd(&frame, 1),
+            Err(CompressError::ZstdDecode(_))
+        ));
+        assert_eq!(
+            L2BlobCompressor::decompress_zstd(&frame, input.len() as u32).unwrap(),
+            input
+        );
     }
 
     /// Synthetic oversize check — we cannot allocate 4 GiB in a unit test, so

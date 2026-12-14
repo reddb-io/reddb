@@ -63,6 +63,23 @@ struct PagerWriteFault {
 }
 
 #[cfg(test)]
+fn take_pager_write_prefix(
+    fault: &mut Option<PagerWriteFault>,
+    offset: u64,
+    len: usize,
+) -> Option<usize> {
+    // Contiguous home pages can share one write. The prefix is relative
+    // to the targeted page, even when the write starts several pages earlier.
+    let target = fault.as_ref()?.offset.unwrap_or(offset);
+    let before = usize::try_from(target.checked_sub(offset)?).ok()?;
+    if before >= len {
+        return None;
+    }
+    let prefix = fault.take()?.prefix_bytes;
+    Some(before.saturating_add(prefix).min(len - 1))
+}
+
+#[cfg(test)]
 fn pager_write_fault() -> &'static Mutex<Option<PagerWriteFault>> {
     static FAULT: std::sync::OnceLock<Mutex<Option<PagerWriteFault>>> = std::sync::OnceLock::new();
     FAULT.get_or_init(|| Mutex::new(None))
@@ -193,18 +210,13 @@ impl reddb_file::VfsFile for NativePagerFile {
         #[cfg(test)]
         {
             let offset = std::io::Seek::stream_position(&mut self.0)?;
-            let fault = {
+            let prefix = {
                 let mut fault = pager_write_fault()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if fault.is_some_and(|fault| fault.offset.is_none_or(|target| target == offset)) {
-                    fault.take()
-                } else {
-                    None
-                }
+                take_pager_write_prefix(&mut fault, offset, bytes.len())
             };
-            if let Some(fault) = fault {
-                let prefix_bytes = fault.prefix_bytes.min(bytes.len().saturating_sub(1));
+            if let Some(prefix_bytes) = prefix {
                 std::io::Write::write_all(&mut self.0, &bytes[..prefix_bytes])?;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::StorageFull,
@@ -476,6 +488,34 @@ mod tests {
     };
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn pager_write_fault_preserves_pages_before_a_torn_page_in_a_batch() {
+        let start = 10 * PAGE_SIZE as u64;
+        let target = start + PAGE_SIZE as u64;
+        for prefix_bytes in [0, 17] {
+            let mut fault = Some(PagerWriteFault {
+                offset: Some(target),
+                prefix_bytes,
+            });
+            // Writes ending at the target or starting after it must leave it armed.
+            assert_eq!(take_pager_write_prefix(&mut fault, start, PAGE_SIZE), None);
+            assert_eq!(
+                take_pager_write_prefix(&mut fault, target + 1, PAGE_SIZE),
+                None
+            );
+            assert_eq!(
+                take_pager_write_prefix(&mut fault, start, 3 * PAGE_SIZE),
+                Some(PAGE_SIZE + prefix_bytes)
+            );
+            assert!(fault.is_none());
+        }
+        let mut next = Some(PagerWriteFault {
+            offset: None,
+            prefix_bytes: 17,
+        });
+        assert_eq!(take_pager_write_prefix(&mut next, start, 8), Some(7));
+    }
 
     #[cfg(unix)]
     #[test]

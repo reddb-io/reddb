@@ -387,6 +387,7 @@ fn switch_paged_catalog(
     mut retired: Vec<u32>,
     released_deferred: &[u32],
 ) -> Result<Vec<u32>, PagerError> {
+    let preparing = std::time::Instant::now();
     retired.extend(existing_overflow_chain(pager)?);
     let previous_root = pager.manifest_page_id()?;
     if previous_root >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE {
@@ -414,6 +415,7 @@ fn switch_paged_catalog(
     }
     // Publish only after all children, data pages and proof paths are durable.
     let started = std::time::Instant::now();
+    let prepare_ms = started.duration_since(preparing).as_millis() as u64;
     pager.sync()?;
     let sync_ms = started.elapsed().as_millis() as u64;
     #[cfg(test)]
@@ -427,8 +429,8 @@ fn switch_paged_catalog(
         digest,
     })?;
     let publish_ms = (started.elapsed().as_millis() as u64).saturating_sub(sync_ms);
-    if sync_ms + publish_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
-        tracing::info!(sync_ms, publish_ms, "checkpoint catalog barriers");
+    if prepare_ms + sync_ms + publish_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
+        tracing::info!(prepare_ms, sync_ms, publish_ms, "checkpoint catalog barriers");
     }
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION").is_some() {
@@ -1096,6 +1098,10 @@ impl UnifiedStore {
                 );
             }
             let resume = CatalogResume {
+                verified_uuid_tables: collections
+                    .iter()
+                    .filter_map(|(name, manager)| Some((name.clone(), manager.verified_uuid()?)))
+                    .collect(),
                 entity_id_next,
                 xid_high_water_mark,
                 metadata_expiry_prepared,
@@ -2764,6 +2770,14 @@ impl UnifiedStore {
                                 usize::try_from(limit).unwrap_or(usize::MAX),
                                 persisted_entities,
                             );
+                        }
+                        if let (Some(manager), Some(signature)) = (
+                            &manager,
+                            resume
+                                .as_ref()
+                                .and_then(|r| r.verified_uuid_tables.get(&name)),
+                        ) {
+                            manager.remember_verified_uuid(*signature);
                         }
                         self.btree_indices.write().insert(name.clone(), btree);
                         if format_version == STORE_VERSION_V11 {

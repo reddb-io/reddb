@@ -453,10 +453,11 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             let stale_id = stored.id;
             let _publication = self.store.vault_publication_lock.lock();
             let _operation = self.operation.write();
-            if self
-                .find_record(key)
-                .is_some_and(|current| current.id == stale_id)
-            {
+            if self.find_record(key).is_some_and(|current| {
+                current.id == stale_id
+                    && (current.record.namespace_generation < generation
+                        || current.record.is_expired_at(now_ms))
+            }) {
                 let _ = self.delete_key_locked(key);
             }
             return None;
@@ -959,6 +960,21 @@ mod tests {
             reopened.get("tenant", "key").unwrap().bytes().as_ref(),
             b"durable"
         );
+    }
+
+    #[test]
+    fn late_reader_cannot_evict_a_newer_namespace_generation() {
+        let store = Arc::new(UnifiedStore::new());
+        let cache = internal_cache(Arc::clone(&store), 4096);
+        cache.put("tenant", "key", l2_only(b"old")).unwrap();
+        assert!(cache.try_invalidate_namespace("tenant").unwrap());
+        cache.put("tenant", "key", l2_only(b"new")).unwrap();
+        let l2 = StoreBlobCacheL2::open(store, 4096).unwrap();
+        let key = BlobCacheKey::new("tenant", "key");
+        let generation = l2.namespace_generation("tenant").unwrap();
+        assert!(generation > 0);
+        assert!(l2.get(&key, 0, generation - 1).is_none());
+        assert_eq!(l2.get(&key, 0, generation).unwrap().bytes.as_ref(), b"new");
     }
 
     #[test]

@@ -1007,9 +1007,13 @@ fn prepare_statement(
             "cannot insert multiple commands into a prepared statement".into(),
         ));
     }
-    let expanded = pg_insert_columns(runtime, query)
+    let expanded = if references_temporary_table(query) {
+        None
+    } else {
+        pg_insert_columns(runtime, query)
         .or_else(|| pg_declared_table_star(runtime, query))
-        .or_else(|| pg_qualified_wildcards(runtime, query));
+        .or_else(|| pg_qualified_wildcards(runtime, query))
+    };
     let query = expanded.as_deref().unwrap_or(query);
     let (inferred_param_type_oids, sql) = if query.contains("::") {
         (
@@ -1604,6 +1608,49 @@ fn locking_select(sql: &str) -> Option<PgLockingSelect<'_>> {
     })
 }
 
+fn references_temporary_table(sql: &str) -> bool {
+    SESSION
+        .try_with(|session| {
+            session.temporary.get().is_some_and(|tables| {
+                tables
+                    .lock()
+                    .expect("session temporary tables")
+                    .mentions(sql)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn execute_temporary(
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    sql: &str,
+    params: &[ParamValue],
+) -> Option<crate::RedDBResult<crate::runtime::OwnedQueryResult>> {
+    use crate::runtime::temporary_tables::TemporaryTables;
+    if !TemporaryTables::may_create(sql) && !references_temporary_table(sql) {
+        return None;
+    }
+    SESSION
+        .try_with(|session| {
+            let tables = session.temporary.get_or_init(Mutex::default);
+            run_runtime_blocking(|| {
+                execute_with_pg_auth_context(auth_context, || {
+                    let values = params.iter().cloned().map(Value::from).collect::<Vec<_>>();
+                    tables
+                        .lock()
+                        .expect("session temporary tables")
+                        .try_execute(runtime, sql, &values)?
+                        .map(|result| runtime.own_query_result(result))
+                        .transpose()
+                })
+            })
+            .transpose()
+        })
+        .ok()
+        .flatten()
+}
+
 fn execute_pg_query_result(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
@@ -1613,6 +1660,9 @@ fn execute_pg_query_result(
     params: &[ParamValue],
 ) -> Result<crate::runtime::OwnedQueryResult, String> {
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+        return result.map_err(|error| error.to_string());
+    }
+    if let Some(result) = execute_temporary(runtime, auth_context, sql, params) {
         return result.map_err(|error| error.to_string());
     }
     // Fast path for Extended Query (`Parse`/`Bind`/`Execute`) single-parameter
@@ -2574,19 +2624,9 @@ where
         || first_word.eq_ignore_ascii_case("UPDATE")
         || first_word.eq_ignore_ascii_case("DELETE");
 
-    let expanded = if is_plain_dml {
-        if first_word.eq_ignore_ascii_case("INSERT") {
-            pg_insert_columns(runtime, sql)
-        } else {
-            None
-        }
-    } else {
-        pg_insert_columns(runtime, sql)
-            .or_else(|| pg_declared_table_star(runtime, sql))
-            .or_else(|| pg_qualified_wildcards(runtime, sql))
-    };
-    let sql = expanded.as_deref().unwrap_or(sql);
-    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql)
+        .or_else(|| execute_temporary(runtime, auth_context, sql, &[]))
+    {
         match result {
             Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
             Err(error) => {
@@ -2600,6 +2640,18 @@ where
         }
         return Ok(());
     }
+    let expanded = if is_plain_dml {
+        if first_word.eq_ignore_ascii_case("INSERT") {
+            pg_insert_columns(runtime, sql)
+        } else {
+            None
+        }
+    } else {
+        pg_insert_columns(runtime, sql)
+            .or_else(|| pg_declared_table_star(runtime, sql))
+            .or_else(|| pg_qualified_wildcards(runtime, sql))
+    };
+    let sql = expanded.as_deref().unwrap_or(sql);
     if is_plain_dml {
         let query_result = run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
@@ -3239,6 +3291,7 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "update" => format!("UPDATE {}", result.affected_rows),
         "delete" => format!("DELETE {}", result.affected_rows),
         "merge" => format!("MERGE {}", result.affected_rows),
+        "create table as populated" => format!("SELECT {}", result.affected_rows),
         "rollback_to_savepoint" => "ROLLBACK".into(),
         "release_savepoint" => "RELEASE".into(),
         other => other.to_uppercase(),
@@ -3571,7 +3624,9 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         return "57014";
     }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if detail.starts_with("foreign key violation:") {
+    if detail.starts_with("temporary tables do not support ") {
+        "0A000"
+    } else if detail.starts_with("foreign key violation:") {
         "23503"
     } else if detail.starts_with("cannot insert a non-default value into identity column '")
         || detail.starts_with("cannot update identity column '")
@@ -3638,6 +3693,8 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         || lower.contains("filter requires a boolean expression")
     {
         "42804" // datatype_mismatch
+    } else if detail == "duplicate column in create table as" {
+        "42701" // duplicate_column
     } else if lower.contains("aggregate functions are not allowed in filter")
         || detail == "aggregate functions are not allowed in where"
         || detail.starts_with("subquery uses ungrouped column ")
@@ -3676,6 +3733,146 @@ mod tests {
     use crate::storage::query::unified::UnifiedResult;
     use reddb_rql::modes::QueryMode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn pg_temporary_tables_shadow_and_disappear_with_the_connection() {
+        async fn connect(
+            runtime: &Arc<RedDBRuntime>,
+        ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+            let (server, mut client) = tokio::io::duplex(64 * 1024);
+            let runtime = Arc::clone(runtime);
+            let handle = tokio::spawn(async move {
+                handle_connection(
+                    server,
+                    runtime,
+                    Arc::new(PgWireConfig::default()),
+                    None,
+                    Arc::new(Mutex::new(Sessions::default())),
+                )
+                .await
+                .unwrap();
+            });
+            write_startup_params(&mut client, &[("user", "reddb")]).await;
+            while read_backend_frame(&mut client).await.0 != b'Z' {}
+            (client, handle)
+        }
+
+        async fn query(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(client, b'Q', cstring_body(sql)).await;
+            let mut frames = Vec::new();
+            loop {
+                let frame = read_backend_frame(client).await;
+                if frame.0 == b'Z' {
+                    return frames;
+                }
+                assert_ne!(frame.0, b'E', "{sql}: {:?}", frame.1);
+                frames.push(frame);
+            }
+        }
+
+        fn assert_row(frames: &[(u8, Vec<u8>)], expected: u8) {
+            let rows: Vec<_> = frames.iter().filter(|(tag, _)| *tag == b'D').collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, [0, 1, 0, 0, 0, 1, expected]);
+        }
+
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        runtime
+            .execute_query("CREATE TABLE shared_name (n INT)")
+            .unwrap();
+        runtime
+            .execute_query("CREATE TABLE persistent_only (n INT)")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO shared_name (n) VALUES (7)")
+            .unwrap();
+        let (mut first, first_handle) = connect(&runtime).await;
+        let (mut second, second_handle) = connect(&runtime).await;
+
+        let frames = query(&mut first, "CREATE TEMP TABLE shared_name (n INT)").await;
+        assert!(frames
+            .iter()
+            .any(|(tag, body)| *tag == b'C' && body == b"CREATE TABLE\0"));
+        query(&mut first, "INSERT INTO SHARED_NAME VALUES (1)").await;
+        assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'7');
+        query(
+            &mut second,
+            "CREATE TEMPORARY TABLE IF NOT EXISTS shared_name (n INT)",
+        )
+        .await;
+        query(&mut second, "INSERT INTO shared_name VALUES (2)").await;
+        assert_row(&query(&mut first, "SELECT * FROM SHARED_NAME").await, b'1');
+        assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'2');
+
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE copied AS SELECT * FROM shared_name",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
+        assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE empty_copy AS SELECT n + 1 AS next_n FROM persistent_only",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 0\0".to_vec())]);
+        query(&mut first, "INSERT INTO empty_copy VALUES (4)").await;
+        assert_row(
+            &query(&mut first, "SELECT next_n + 1 FROM empty_copy").await,
+            b'5',
+        );
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE IF NOT EXISTS copied AS SELECT 1 / 0 AS n",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"CREATE TABLE AS\0".to_vec())]);
+        assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE typed_null AS SELECT NULL::INT AS n;",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
+        for sql in [
+            "COPY shared_name FROM STDIN WITH (FORMAT csv)",
+            "SELECT a.n FROM shared_name a JOIN persistent_only b ON a.n=b.n",
+            "SELECT n FROM persistent_only ORDER BY (SELECT n FROM shared_name)",
+        ] {
+            write_frontend_frame(&mut first, b'Q', cstring_body(sql)).await;
+            let (tag, body) = read_backend_frame(&mut first).await;
+            assert_eq!(tag, b'E', "{sql}");
+            assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
+            assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
+        }
+
+        query(&mut first, "BEGIN").await;
+        write_frontend_frame(
+            &mut first,
+            b'Q',
+            cstring_body("INSERT INTO shared_name VALUES (9)"),
+        )
+        .await;
+        let (tag, body) = read_backend_frame(&mut first).await;
+        assert_eq!(tag, b'E');
+        assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
+        assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
+        query(&mut first, "ROLLBACK").await;
+        assert_row(&query(&mut first, "SELECT n FROM shared_name").await, b'1');
+
+        query(&mut first, "DROP TABLE shared_name").await;
+        assert_row(&query(&mut first, "SELECT n FROM shared_name").await, b'7');
+
+        drop(second);
+        second_handle.await.unwrap();
+        let (mut third, third_handle) = connect(&runtime).await;
+        assert_row(&query(&mut third, "SELECT n FROM shared_name").await, b'7');
+        drop(first);
+        drop(third);
+        first_handle.await.unwrap();
+        third_handle.await.unwrap();
+    }
 
     #[tokio::test]
     async fn pg_transactions_are_session_scoped_and_report_failed_state() {

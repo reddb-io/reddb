@@ -253,6 +253,14 @@ fn operational_store_from_embedded_artifact(
     let staging = tempfile::tempdir_in(parent)?;
     let image = staging.path().join("converted.rdb");
     let store = UnifiedStore::open_with_config(&image, config.clone())?;
+    use crate::replication::metadata::{read, SOURCE_CODEC};
+    if let Some(bytes) = read(&source, SOURCE_CODEC)? {
+        let codec = u32::from_le_bytes(bytes.try_into().map_err(|_| "invalid basebackup codec")?);
+        if !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_CURRENT).contains(&codec) {
+            return Err("unsupported basebackup codec".into());
+        }
+        store.set_format_version(codec);
+    }
     for collection in source.list_collections() {
         store.create_collection(collection.clone())?;
         let Some(manager) = source.get_collection(&collection) else {
@@ -885,11 +893,18 @@ impl RedDB {
                 )
                 .into());
             }
-            (
-                UnifiedStore::open_with_config(&path_buf, store_config)?,
-                Some(path_buf),
-                true,
-            )
+            let store = UnifiedStore::open_with_config(&path_buf, store_config)?;
+            // Only a new, empty primary can select its codec here. Persist it
+            // before issuing any CDC record or handing out a bootstrap image.
+            if options.storage_profile.deploy_profile
+                == crate::storage::DeployProfile::PrimaryReplica
+                && matches!(options.replication.role, ReplicationRole::Primary)
+                && store.list_collections().is_empty()
+            {
+                store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
+                store.flush_paged_registry()?;
+            }
+            (store, Some(path_buf), true)
         };
 
         Self::finish_open(

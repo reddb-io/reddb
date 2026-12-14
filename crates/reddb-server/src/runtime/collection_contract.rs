@@ -69,6 +69,7 @@ impl CollectionContractGate {
         table: &str,
         kind: MutationKind,
     ) -> RedDBResult<()> {
+        runtime.check_legacy_uuid_writable(table)?;
         let Some(contract) = runtime.db().collection_contract_arc(table) else {
             return Ok(());
         };
