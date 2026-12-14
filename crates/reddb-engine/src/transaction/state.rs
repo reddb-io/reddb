@@ -56,19 +56,37 @@ impl TransactionState {
     }
 
     pub fn begin(&self, connection_id: u64, isolation: IsolationLevel) -> Xid {
+        self.begin_with_access_mode(connection_id, isolation, false)
+    }
+
+    pub fn begin_with_access_mode(
+        &self,
+        connection_id: u64,
+        isolation: IsolationLevel,
+        read_only: bool,
+    ) -> Xid {
         let xid = self.snapshot_manager.begin();
         if isolation == IsolationLevel::Serializable {
             self.snapshot_manager.begin_serializable(xid);
         }
         let context = TxnContext {
             xid,
+            started_unix_ms: crate::clock::current_unix_ms(),
             isolation,
+            read_only,
             snapshot: self.snapshot_manager.snapshot(xid),
             savepoints: Vec::new(),
             released_sub_xids: Vec::new(),
         };
         self.contexts.write().insert(connection_id, context);
         xid
+    }
+
+    pub fn characteristics(&self, connection_id: u64) -> Option<(IsolationLevel, bool)> {
+        self.contexts
+            .read()
+            .get(&connection_id)
+            .map(|context| (context.isolation, context.read_only))
     }
 
     pub fn commit<E, Publication>(
@@ -150,7 +168,7 @@ impl TransactionState {
         let position = context
             .savepoints
             .iter()
-            .position(|(savepoint_name, _)| savepoint_name == name)
+            .rposition(|(savepoint_name, _)| savepoint_name == name)
             .ok_or_else(|| SavepointError {
                 name: name.to_string(),
             })?;
@@ -174,6 +192,21 @@ impl TransactionState {
             .map(|rollback| rollback.map(|(rollback, ())| rollback))
     }
 
+    /// SQL rollback keeps the target available for another rollback or release.
+    /// Restart it only after undo has finished and the old XIDs are aborted.
+    pub fn restart_savepoint_with<T, E: From<SavepointError>>(
+        &self,
+        connection_id: u64,
+        name: &str,
+        prepare: impl FnOnce(&RollbackToSavepoint) -> Result<T, E>,
+    ) -> Result<Option<(RollbackToSavepoint, T)>, E> {
+        let undone = self.rollback_to_savepoint_with(connection_id, name, prepare)?;
+        if undone.is_some() {
+            self.savepoint(connection_id, name);
+        }
+        Ok(undone)
+    }
+
     /// Keep subtransactions active while the host restores rows and indexes.
     /// Failed undo still aborts their visibility before returning the error.
     pub fn rollback_to_savepoint_with<T, E: From<SavepointError>>(
@@ -189,17 +222,26 @@ impl TransactionState {
         let position = context
             .savepoints
             .iter()
-            .position(|(savepoint_name, _)| savepoint_name == name)
+            .rposition(|(savepoint_name, _)| savepoint_name == name)
             .ok_or_else(|| SavepointError {
                 name: name.to_string(),
             })?;
         let savepoint_xid = context.savepoints[position].1;
-        let aborted_xids = context
+        let mut aborted_xids = context
             .savepoints
             .split_off(position)
             .into_iter()
             .map(|(_, xid)| xid)
             .collect::<Vec<_>>();
+        // RELEASE removes the name, but the enclosing savepoint still owns
+        // the child's changes, including its deferred physical and logical WAL.
+        context.released_sub_xids.retain(|&xid| {
+            if xid < savepoint_xid {
+                return true;
+            }
+            aborted_xids.push(xid);
+            false
+        });
         drop(contexts);
 
         let rollback = RollbackToSavepoint {
@@ -334,6 +376,8 @@ mod tests {
     fn savepoint_release_and_rollback_follow_nested_sequence() {
         let state = TransactionState::new();
         let parent_xid = state.begin(21, IsolationLevel::SnapshotIsolation);
+        let prior = state.savepoint(21, "prior").unwrap();
+        state.release_savepoint(21, "prior").unwrap();
         let outer_xid = state
             .savepoint(21, "outer")
             .expect("transaction should accept a savepoint");
@@ -357,7 +401,10 @@ mod tests {
             .expect("savepoint should exist")
             .expect("connection should have an active transaction");
         assert_eq!(rolled_back.savepoint_xid, outer_xid);
-        assert_eq!(rolled_back.aborted_xids, vec![outer_xid, nested_xid]);
+        assert_eq!(
+            rolled_back.aborted_xids,
+            vec![outer_xid, nested_xid, released_xid]
+        );
         assert_eq!(state.writer_xid(21), Some(parent_xid));
         assert!(state.snapshot_manager().is_aborted(outer_xid));
         assert!(state.snapshot_manager().is_aborted(nested_xid));
@@ -368,7 +415,9 @@ mod tests {
             .expect("connection should have an active transaction");
         assert!(!state.snapshot_manager().is_active(parent_xid));
         assert!(!state.snapshot_manager().is_active(released_xid));
-        assert!(!state.snapshot_manager().is_aborted(released_xid));
+        assert!(state.snapshot_manager().is_aborted(released_xid));
+        assert!(!state.snapshot_manager().is_aborted(prior));
+        assert!(!state.snapshot_manager().is_active(prior));
     }
 
     #[test]

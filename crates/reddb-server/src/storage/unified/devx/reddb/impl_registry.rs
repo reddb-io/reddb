@@ -185,16 +185,24 @@ impl RedDB {
     /// Reparses PhysicalMetadataFile JSON only once per invalidation.
     /// Called 3× per insert (ensure_model, enforce_uniqueness, normalize_fields)
     /// so the cache is load-bearing for insert throughput.
-    fn contract_cache_map(
+    pub(crate) fn contract_cache_map(
         &self,
     ) -> std::sync::Arc<
         std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
     > {
-        self.collection_contract_cache.get_or_load(|| {
-            self.physical_metadata()
-                .map(|metadata| metadata.collection_contracts)
-                .unwrap_or_default()
-        })
+        self.collection_contract_cache
+            .get_or_load(|| self.load_collection_contracts())
+    }
+
+    fn load_collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+        self.physical_metadata()
+            .map(|metadata| metadata.collection_contracts)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_foreign_keys(&self, table: Option<&str>) -> bool {
+        self.collection_contract_cache
+            .has_foreign_keys(table, || self.load_collection_contracts())
     }
 
     pub(crate) fn invalidate_collection_contract_cache(&self) {
@@ -290,16 +298,244 @@ impl RedDB {
         self.collection_contract_cache.insert(contract);
     }
 
+    /// Replace the publication and all of its table memberships in one catalog write.
+    pub(crate) fn change_pg_publication(
+        &self,
+        name: &str,
+        tables: Option<&[String]>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let _publication = self.store.vault_publication_lock.lock();
+        let metadata = self.load_or_bootstrap_physical_metadata(false)?;
+        let exists = metadata
+            .pg_publication_names
+            .iter()
+            .any(|entry| entry == name);
+        if exists == tables.is_some() {
+            return Err(if exists {
+                "publication already exists"
+            } else {
+                "publication does not exist"
+            }
+            .into());
+        }
+        if let Some(tables) = tables {
+            for table in tables {
+                if !metadata.collection_contracts.iter().any(|contract| {
+                    contract.name == *table
+                        && contract
+                            .table_def
+                            .as_ref()
+                            .is_some_and(|def| !def.primary_key.is_empty())
+                }) {
+                    return Err(format!(
+                        "publication requires an existing table with a primary key: {table}"
+                    )
+                    .into());
+                }
+            }
+        }
+        self.update_collection_contract_metadata(|metadata| {
+            if let Some(tables) = tables {
+                metadata.pg_publication_names.push(name.to_owned());
+                for contract in &mut metadata.collection_contracts {
+                    if tables.contains(&contract.name) {
+                        contract.pg_publications.push(name.to_owned());
+                    }
+                }
+            } else {
+                metadata.pg_publication_names.retain(|entry| entry != name);
+                for contract in &mut metadata.collection_contracts {
+                    contract.pg_publications.retain(|entry| entry != name);
+                }
+            }
+        })?;
+        self.invalidate_collection_contract_cache();
+        Ok(())
+    }
+
+    /// Fence the actual embedded container before a WAL batch can refer to the new schema.
+    pub(crate) fn fence_contract_capabilities(
+        &self,
+        required: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.paged_mode || required & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS == 0
+        {
+            self.store.fence_required_capabilities(required)?;
+            return Ok(());
+        }
+        let _publication = self.store.vault_publication_lock.lock();
+        if !self.store.set_foreign_key_snapshot_floor(true) {
+            if let Some(path) = &self.path {
+                let result = if self.options.storage_profile.deploy_profile
+                    == crate::storage::DeployProfile::Embedded
+                    && self.options.storage_profile.packaging
+                        == crate::storage::StoragePackaging::SingleFile
+                {
+                    self.write_embedded_snapshot(path, "foreign_key_reader_floor")
+                        .map_err(Box::<dyn std::error::Error>::from)
+                } else {
+                    self.store.save_to_file(path)
+                };
+                if let Err(error) = result {
+                    self.store.set_foreign_key_snapshot_floor(false);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// True when `save_collection_contract` / `save_collection_contracts_batch`
+    /// already publishes full physical metadata + paged registry immediately,
+    /// so an immediate follow-up `persist_metadata()` would be a duplicate flush.
+    pub(crate) fn contract_save_publishes_immediately(&self) -> bool {
+        self.paged_mode
+            && (self.options.storage_profile.deploy_profile
+                != crate::storage::DeployProfile::Embedded
+                || self.options.storage_profile.packaging
+                    != crate::storage::StoragePackaging::SingleFile)
+    }
+
+    /// Save multiple collection contracts in a single metadata publication
+    /// (used at boot to avoid N redundant metadata/registry fsync storms).
+    pub(crate) fn save_collection_contracts_batch(
+        &self,
+        contracts: Vec<crate::physical::CollectionContract>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if contracts.is_empty() {
+            return Ok(());
+        }
+        let mut required_capabilities = 0u64;
+        for contract in &contracts {
+            required_capabilities |=
+                reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(
+                    contract,
+                );
+        }
+        self.fence_contract_capabilities(required_capabilities)?;
+        let _publication = self.store.vault_publication_lock.lock();
+
+        if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
+            for contract in &contracts {
+                if let Some(ttl_ms) = contract.default_ttl_ms {
+                    defaults.insert(contract.name.clone(), ttl_ms);
+                } else {
+                    defaults.remove(&contract.name);
+                }
+            }
+        }
+        for contract in &contracts {
+            self.store()
+                .context_index()
+                .set_collection_enabled(&contract.name, contract.context_index_enabled);
+            if let Some(manager) = self.store().get_collection(&contract.name) {
+                let columns = contract
+                    .declared_columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
+                manager.set_column_schema_if_empty(columns);
+            }
+        }
+
+        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
+            && self.options.storage_profile.packaging
+                == crate::storage::StoragePackaging::SingleFile
+            && !self.paged_mode
+        {
+            let mut all = self.collection_contracts();
+            for contract in &contracts {
+                all.retain(|existing| existing.name != contract.name);
+                all.push(contract.clone());
+            }
+            let bytes = crate::physical::serialize_collection_contracts(&all);
+            self.store.persist_aux_metadata(bytes)?;
+            for contract in contracts {
+                self.collection_contract_cache.insert(contract);
+            }
+            return Ok(());
+        }
+
+        self.invalidate_collection_contract_cache();
+        self.update_collection_contract_metadata(|metadata| {
+            for contract in &contracts {
+                if let Some(existing) = metadata
+                    .collection_contracts
+                    .iter_mut()
+                    .find(|existing| existing.name == contract.name)
+                {
+                    *existing = contract.clone();
+                } else {
+                    metadata.collection_contracts.push(contract.clone());
+                }
+                if let Some(ttl_ms) = contract.default_ttl_ms {
+                    metadata
+                        .collection_ttl_defaults_ms
+                        .insert(contract.name.clone(), ttl_ms);
+                } else {
+                    metadata.collection_ttl_defaults_ms.remove(&contract.name);
+                }
+            }
+            metadata
+                .collection_contracts
+                .sort_by(|left, right| left.name.cmp(&right.name));
+        })?;
+        self.invalidate_collection_contract_cache();
+        Ok(())
+    }
+
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
     ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
         let required_capabilities =
             reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
-        self.store()
-            .fence_required_capabilities(required_capabilities)?;
+        self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
         self.save_collection_contract_locked(contract)
+    }
+
+    pub(crate) fn save_sql_alter_with_row_backfill(
+        &self,
+        contract: crate::physical::CollectionContract,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let required_capabilities =
+            reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
+        self.fence_contract_capabilities(required_capabilities)?;
+        let _publication = self.store.vault_publication_lock.lock();
+        if !self.paged_mode
+            && self.options.storage_profile.deploy_profile
+                == crate::storage::DeployProfile::Embedded
+            && self.options.storage_profile.packaging
+                == crate::storage::StoragePackaging::SingleFile
+        {
+            let mut contracts = self.collection_contracts();
+            contracts.retain(|existing| existing.name != contract.name);
+            contracts.push(contract.clone());
+            let bytes = crate::physical::serialize_collection_contracts(&contracts);
+            self.store.publish_aux_metadata_and_rows(bytes, rows)?;
+            self.collection_contract_cache.insert(contract);
+            return Ok(());
+        }
+        if self.options.mode == StorageMode::InMemory {
+            self.store.publish_rows(rows)?;
+            self.save_collection_contract_locked(contract)?;
+            return Ok(());
+        }
+        if !self.paged_mode {
+            return Err("adding a default to existing rows requires paged storage".into());
+        }
+        let mut metadata = self.load_or_bootstrap_physical_metadata(false)?;
+        let existing = metadata
+            .collection_contracts
+            .iter_mut()
+            .find(|existing| existing.name == contract.name)
+            .ok_or("missing collection contract for ALTER TABLE backfill")?;
+        *existing = contract;
+        self.persist_sql_alter_with_rows(&metadata, rows)?;
+        self.invalidate_collection_contract_cache();
+        Ok(())
     }
 
     pub fn save_generated_descriptions_if_version(

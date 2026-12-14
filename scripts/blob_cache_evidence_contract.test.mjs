@@ -66,8 +66,8 @@ test("Blob Cache result-cache adapter covers warm restart without a second imple
 
 test("Blob Cache benchmark and API review status is repeatable or explicitly split", () => {
   const bench = read("crates/reddb-server/benches/blob_cache_bench.rs");
-  const benchDoc = read("docs/perf/blob-cache-bench-2026-05-06.md");
-  const apiReview = read("docs/blob-cache-api-review-2026-05-06.md");
+  const benchDoc = read("docs/legacy/perf/blob-cache-bench-2026-05-06.md");
+  const apiReview = read("docs/legacy/blob-cache-api-review-2026-05-06.md");
   const rollup = read("bench/blob-cache/results/sess-2026-05-11-redis-baseline.md");
 
   for (const workload of [

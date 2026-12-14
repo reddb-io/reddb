@@ -115,7 +115,7 @@
     {collisionPadding}
     {trigger}
     triggerClass={styles.trigger({ class: triggerClass })}
-    class={contentClass}
+    class={styles.content({ class: contentClass })}
     onopenchange={onopenchange}
   >
     <RangeCalendar

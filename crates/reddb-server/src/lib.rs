@@ -21,6 +21,7 @@
     clippy::cast_possible_truncation
 )]
 
+#[cfg(not(target_family = "wasm"))]
 pub mod acp;
 pub mod ai;
 pub mod api;
@@ -28,6 +29,7 @@ pub mod application;
 pub mod auth;
 pub mod backup_bootstrap;
 pub mod catalog;
+#[cfg(not(target_family = "wasm"))]
 pub mod cli;
 pub mod cluster;
 pub mod crypto;
@@ -37,11 +39,13 @@ pub mod ec;
 pub mod engine;
 pub(crate) mod entity_render;
 pub mod geo;
+#[cfg(not(target_family = "wasm"))]
 pub mod grpc;
 pub mod health;
 pub mod index;
 pub mod json_field;
 pub mod log;
+#[cfg(not(target_family = "wasm"))]
 pub mod mcp;
 pub mod modules;
 pub mod notifications;
@@ -50,14 +54,18 @@ pub mod pager_zone_migration;
 pub mod physical;
 pub(crate) mod presentation;
 pub(crate) mod query_payload_render;
+#[cfg(not(target_family = "wasm"))]
 pub mod regress;
 pub mod replication;
 pub(crate) mod reserved_fields;
 pub mod rpc_stdio;
 pub mod runtime;
 pub mod serde_json;
+#[cfg(not(target_family = "wasm"))]
 pub mod server;
+#[cfg(not(target_family = "wasm"))]
 pub mod service_cli;
+#[cfg(not(target_family = "wasm"))]
 mod service_router;
 pub mod sqlstate;
 pub mod storage;
@@ -65,6 +73,7 @@ pub mod streams;
 pub mod telemetry;
 pub mod transport;
 pub mod utils;
+#[cfg(not(target_family = "wasm"))]
 pub mod wire;
 
 /// Re-export of the shared `reddb-wire` crate.
@@ -103,6 +112,7 @@ pub mod prelude {
     };
     #[allow(deprecated)]
     pub use crate::engine::{EngineInfo, EngineStats, RedDBEngine};
+    #[cfg(not(target_family = "wasm"))]
     pub use crate::grpc::{GrpcServerOptions, GrpcTlsOptions, RedDBGrpcServer};
     pub use crate::health::{HealthIssue, HealthProvider, HealthReport, HealthState};
     pub use crate::index::{
@@ -129,6 +139,7 @@ pub mod prelude {
         RuntimeGraphTraversalStrategy, RuntimeGraphVisit, RuntimeIvfMatch, RuntimeIvfSearchResult,
         RuntimeQueryResult, RuntimeQueryWeights, RuntimeStats, ScanCursor, ScanPage,
     };
+    #[cfg(not(target_family = "wasm"))]
     pub use crate::server::{RedDBServer, ServerOptions, ServerReplicationState};
     pub use crate::storage::{
         DeployProfile, StorageDeployPreset, StoragePackaging, StorageProfileSelection,
@@ -150,6 +161,7 @@ pub use crate::catalog::{
 };
 #[allow(deprecated)]
 pub use crate::engine::{EngineInfo, EngineStats, RedDBEngine};
+#[cfg(not(target_family = "wasm"))]
 pub use crate::grpc::{GrpcServerOptions, GrpcTlsOptions, RedDBGrpcServer};
 pub use crate::health::{HealthIssue, HealthProvider, HealthReport, HealthState};
 pub use crate::index::{
@@ -184,6 +196,7 @@ pub use crate::runtime::{
     RuntimeGraphVisit, RuntimeIvfMatch, RuntimeIvfSearchResult, RuntimeQueryResult,
     RuntimeQueryWeights, RuntimeStats, ScanCursor, ScanPage,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use crate::server::{RedDBServer, ServerOptions, ServerReplicationState};
 pub use reddb_file::{TimelineHistory, TimelineId};
 

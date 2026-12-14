@@ -12,6 +12,28 @@
 use super::impl_config_secret::seed_storage_deploy_config;
 use super::*;
 
+/// Cap on bytes held in the scratch directory: `REDDB_TEMP_MAX_BYTES`
+/// (`0` = no cap), else a quarter of the free space on its volume at open, so
+/// a runaway spill fails its query before the database's own writes do.
+fn scratch_limit_bytes(dir: &std::path::Path) -> Option<u64> {
+    if let Some(bytes) = std::env::var("REDDB_TEMP_MAX_BYTES")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    {
+        return (bytes > 0).then_some(bytes);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let probe = dir.ancestors().find(|path| path.exists())?;
+        fs2::available_space(probe).ok().map(|free| free / 4)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 fn boot_cache_u64(
     store: &crate::storage::UnifiedStore,
     env: &HashMap<String, String>,
@@ -57,7 +79,7 @@ pub(crate) fn view_records_to_entities(
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );
@@ -91,6 +113,7 @@ pub(super) fn system_keyed_collection_contract(
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -100,6 +123,7 @@ pub(super) fn system_keyed_collection_contract(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -140,11 +164,14 @@ impl RedDBRuntime {
     }
 
     pub fn flush(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        if let Some(repl) = self.primary_replication() {
+            repl.flush_dirty_slots();
+        }
+        let store = self.inner.db.snapshot().store();
         let publication = store.vault_publication_lock.lock();
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         self.inner
-            .db
+            .db.snapshot()
             .flush_local_only()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let deferred = store.checkpoint_deferred_rows();
@@ -271,12 +298,36 @@ impl RedDBRuntime {
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
-        let db = Arc::new(RedDB::open_with_options(&options).map_err(|err| {
+        // Claim before opening so boot-time staging (restore, lease hydration)
+        // already lands there. The claim's own lock keeps a second process
+        // from emptying a directory that is still in use.
+        let scratch_dir = match (&options.scratch_dir, &options.data_path) {
+            (Some(dir), Some(data_path)) => Some(
+                reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
+                    .map_err(|err| {
+                        RedDBError::InvalidConfig(format!(
+                            "scratch directory {}: {err}",
+                            dir.display()
+                        ))
+                    })?,
+            ),
+            (Some(dir), None) => {
+                return Err(RedDBError::InvalidConfig(format!(
+                    "scratch directory {} needs a data path",
+                    dir.display()
+                )))
+            }
+            (None, _) => None,
+        };
+        let mut raw_db = RedDB::open_with_options(&options).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
                 Ok(store_err) => RedDBError::from(*store_err),
                 Err(err) => RedDBError::Internal(err.to_string()),
             }
-        })?);
+        })?;
+        let initial_primary = raw_db.replication.take();
+        let initial_quorum = raw_db.quorum.take();
+        let db = Arc::new(raw_db);
         let env_config_overrides = crate::runtime::config_overlay::collect_env_overrides();
         // Query results are disposable. Do not create a second persistent
         // database outside the .rdb and its WAL for the cache.
@@ -348,14 +399,29 @@ impl RedDBRuntime {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let no_auth_boot = crate::service_cli::no_auth_active(&options);
+        let no_auth_boot = options.no_auth_active();
+        let replication_state = super::impl_failover::RuntimeReplicationState::new(
+            &options,
+            initial_primary,
+            initial_quorum,
+        )?;
+        let write_gate = Arc::new(crate::runtime::write_gate::WriteGate::from_options(
+            &options,
+        ));
+        write_gate.sync_primary_replica_term(replication_state.term_store.cached_term());
+        let runtime_ledger = Arc::new(crate::runtime::control_events::RuntimeLedger::new(
+            db.store(),
+        ));
+        let control_event_ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger> =
+            Arc::clone(&runtime_ledger)
+                as Arc<dyn crate::runtime::control_events::ControlEventLedger>;
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
                 functions: parking_lot::RwLock::new(
                     super::function_catalog::FunctionCatalog::load(&db)?,
                 ),
-                db: db.clone(),
+                db: crate::replication::swap_db::SwapDb::from_arc(Arc::clone(&db)),
                 layout: PhysicalLayout::from_options(&options),
                 embedded_single_file,
                 memory_budget,
@@ -368,6 +434,8 @@ impl RedDBRuntime {
                 memory_reservations: parking_lot::Mutex::new(
                     super::memory_admission::MemoryReservations::default(),
                 ),
+                last_accounting_fingerprint: AtomicU64::new(0),
+                accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
                 indices: IndexCatalog::register_default_vector_graph(
                     options.has_capability(crate::api::Capability::Table),
@@ -386,16 +454,33 @@ impl RedDBRuntime {
                     .as_millis(),
                 probabilistic: super::probabilistic_store::ProbabilisticStore::new(),
                 index_store: super::index_store::IndexStore::new(),
-                cdc: crate::replication::cdc::CdcBuffer::new(100_000),
+                cdc: crate::replication::cdc::CdcBuffer::new(
+                    options
+                        .cdc_buffer_capacity
+                        .or_else(|| {
+                            std::env::var("REDDB_CDC_BUFFER_CAPACITY")
+                                .ok()
+                                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(match options.storage_profile.deploy_profile {
+                            crate::storage::DeployProfile::Embedded
+                            | crate::storage::DeployProfile::Serverless => 16_384,
+                            crate::storage::DeployProfile::PrimaryReplica
+                            | crate::storage::DeployProfile::Cluster => 100_000,
+                        }),
+                ),
                 checkpoint_projection_stats: super::CheckpointProjectionStats::default(),
                 scrub_state: parking_lot::Mutex::new(super::ScrubRuntimeState::default()),
                 checkpoint_columnar_emission_budget_chunks: options
                     .checkpoint_columnar_emission_budget_chunks,
                 columnar_projection_size_floor_rows: options.columnar_projection_size_floor_rows,
+                sealed_series: Default::default(),
                 backup_scheduler: crate::replication::scheduler::BackupScheduler::new(3600),
                 query_cache: parking_lot::RwLock::new(
                     crate::storage::query::planner::cache::PlanCache::new(1000),
                 ),
+                fast_point_lookup_cache: parking_lot::RwLock::new(HashMap::new()),
+                fast_range_limit_cache: parking_lot::RwLock::new(HashMap::new()),
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),
@@ -419,12 +504,14 @@ impl RedDBRuntime {
                 ask_daily_spend: parking_lot::RwLock::new(HashMap::new()),
                 queue_message_locks: parking_lot::RwLock::new(HashMap::new()),
                 rmw_locks: RmwLockTable::new(),
+                row_reservations: Default::default(),
                 planner_dirty_tables: parking_lot::RwLock::new(HashSet::new()),
                 ec_registry: Arc::new(crate::ec::config::EcRegistry::new()),
                 config_registry: Arc::new(crate::auth::registry::ConfigRegistry::new()),
                 ec_worker: crate::ec::worker::EcWorker::new(),
                 auth_store: parking_lot::RwLock::new(None),
                 oauth_validator: parking_lot::RwLock::new(None),
+                #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
                 views: parking_lot::RwLock::new(HashMap::new()),
                 materialized_views: parking_lot::RwLock::new(
@@ -460,6 +547,7 @@ impl RedDBRuntime {
                 }),
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
+                rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
                 foreign_tables: Arc::new(crate::storage::fdw::ForeignTableRegistry::with_builtins()),
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
@@ -478,9 +566,7 @@ impl RedDBRuntime {
                 pending_queue_wakes: parking_lot::RwLock::new(HashMap::new()),
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
-                write_gate: Arc::new(crate::runtime::write_gate::WriteGate::from_options(
-                    &options,
-                )),
+                write_gate,
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
@@ -503,14 +589,14 @@ impl RedDBRuntime {
                     // process-unique temp location even when a data path is
                     // set; only the non-embedded case uses the data dir.
                     let data_path = if embedded_single_file || options.read_only {
-                        std::env::temp_dir()
+                        reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("audit-{}", std::process::id()))
+                            .join(format!("audit-{}", reddb_file::host::instance_id()))
                     } else {
                         options
                             .data_path
                             .clone()
-                            .unwrap_or_else(|| std::env::temp_dir().join("reddb"))
+                            .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
                     let (audit_dest, _) = crate::api::tier_wiring::current_log_destinations();
                     let audit_dest = if options.read_only {
@@ -548,9 +634,8 @@ impl RedDBRuntime {
                         ))
                     }
                 },
-                control_event_ledger: parking_lot::RwLock::new(Arc::new(
-                    crate::runtime::control_events::RuntimeLedger::new(db.store()),
-                )),
+                control_event_ledger: parking_lot::RwLock::new(control_event_ledger),
+                runtime_ledger,
                 control_event_config: options.control_events,
                 query_audit: Arc::new(crate::runtime::query_audit::QueryAuditStream::new(
                     db.store(),
@@ -559,12 +644,19 @@ impl RedDBRuntime {
                 lease_lifecycle: std::sync::OnceLock::new(),
                 serverless_wal_archive: std::sync::OnceLock::new(),
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
+                #[cfg(not(target_family = "wasm"))]
+                volume_observations: Default::default(),
                 replica_apply_metrics: std::sync::Arc::new(
                     crate::replication::logical::ReplicaApplyMetrics::default(),
                 ),
                 replica_link_metrics: std::sync::Arc::new(
                     crate::replication::reconnect::ReplicaLinkMetrics::default(),
                 ),
+                replica_watermark_signal: std::sync::Arc::new((
+                    parking_lot::Mutex::new(None),
+                    parking_lot::Condvar::new(),
+                )),
+                replication_state,
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
                 schema_vocabulary: parking_lot::RwLock::new(
                     crate::runtime::schema_vocabulary::SchemaVocabulary::new(),
@@ -587,16 +679,31 @@ impl RedDBRuntime {
                     // never writes the slow-query log as a sibling of the
                     // `.rdb`. Route to a process-unique temp dir when embedded,
                     // regardless of the data path.
-                    let fallback_dir = if embedded_single_file || options.read_only {
-                        std::env::temp_dir()
+                    // A server (one that owns a scratch directory) keeps even
+                    // this fallback on its data volume, beside the audit log.
+                    let server_logs = options
+                        .scratch_dir
+                        .as_ref()
+                        .and(options.data_path.as_deref())
+                        .and_then(|data_path| {
+                            reddb_file::layout::audit_log_path_in(
+                                &reddb_file::layout::support_dir_for(data_path),
+                            )
+                            .parent()
+                            .map(std::path::Path::to_path_buf)
+                        });
+                    let fallback_dir = if let Some(server_logs) = server_logs {
+                        server_logs
+                    } else if embedded_single_file || options.read_only {
+                        reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("slow-{}", std::process::id()))
+                            .join(format!("slow-{}", reddb_file::host::instance_id()))
                     } else {
                         options
                             .data_path
                             .as_ref()
                             .and_then(|p| p.parent().map(std::path::PathBuf::from))
-                            .unwrap_or_else(|| std::env::temp_dir().join("reddb"))
+                            .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
                     let threshold_ms = std::env::var("RED_SLOW_QUERY_THRESHOLD_MS")
                         .ok()
@@ -652,6 +759,11 @@ impl RedDBRuntime {
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
                 integrity_tombstones: parking_lot::Mutex::new(Vec::new()),
                 integrity_tombstones_state: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(not(target_family = "wasm"))]
+                has_cluster_coordinator: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(not(target_family = "wasm"))]
+                cluster_coordinator: parking_lot::RwLock::new(None),
+                _scratch_dir: scratch_dir,
             }),
         };
 
@@ -697,7 +809,28 @@ impl RedDBRuntime {
             .lifecycle
             .set_wal_replay_ready_at_ms(storage_ready_ms);
 
-        let inherited_replication_lsn = if runtime.inner.db.replication.is_some() {
+        if options.mode.is_persistent() {
+            if let Some(data_path) = options.data_path.as_deref() {
+                let fs_profile = reddb_file::FsProfile::probe_path(data_path);
+                tracing::info!(
+                    target: "reddb::storage::fs",
+                    path = %data_path.display(),
+                    fs = %fs_profile.summary(),
+                    "probed backing filesystem"
+                );
+                for warning in fs_profile.diagnostic_warnings() {
+                    tracing::warn!(
+                        target: "reddb::storage::fs",
+                        path = %data_path.display(),
+                        fs = %fs_profile.kind,
+                        "{warning}"
+                    );
+                }
+            }
+        }
+
+        let primary_repl = runtime.primary_replication();
+        let inherited_replication_lsn = if primary_repl.is_some() {
             let promotion_lsn = runtime
                 .primary_replica_timeline_history()?
                 .and_then(|history| history.entries.last().map(|entry| entry.fork_lsn))
@@ -708,10 +841,7 @@ impl RedDBRuntime {
         } else {
             0
         };
-        let restored_cdc_lsn = runtime
-            .inner
-            .db
-            .replication
+        let restored_cdc_lsn = primary_repl
             .as_ref()
             .map(|repl| {
                 repl.logical_wal_spool
@@ -731,14 +861,14 @@ impl RedDBRuntime {
         runtime.rehydrate_vcs_snapshot_pins()?;
         assert!(runtime
             .inner
-            .db
+            .db.snapshot()
             .runtime
             .set(super::WeakRuntime(Arc::downgrade(&runtime.inner)))
             .is_ok());
         assert!(
             runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .snapshot_manager
                 .set(runtime.snapshot_manager())
@@ -774,14 +904,17 @@ impl RedDBRuntime {
         // Phase 2.5.4: replay `tenant_tables.{table}.column` markers so
         // tables declared via `TENANT BY (col)` survive restart. Each
         // entry re-registers the auto-policy and flips RLS on again.
-        runtime.rehydrate_tenant_tables();
+        runtime.rehydrate_tenant_tables()?;
+        // Auto-index declared table PRIMARY KEY columns so O(1) point
+        // lookups, unique admission, and ON CONFLICT work out of the box.
+        runtime.rehydrate_primary_key_indexes();
         // Issue #593 slice 9a — replay persisted materialized-view
         // descriptors so `CREATE MATERIALIZED VIEW v AS …` survives a
         // restart. Runs after the system-keyed collections bootstrap
         // and before the API opens.
         runtime.rehydrate_materialized_view_descriptors()?;
         runtime.recover_store_forks()?;
-        if let Some(repl) = &runtime.inner.db.replication {
+        if let Some(repl) = runtime.primary_replication() {
             repl.wal_buffer.set_current_lsn(restored_cdc_lsn);
             if let Some(spool) = &repl.logical_wal_spool {
                 spool.restore_lsn_floor(restored_cdc_lsn);
@@ -799,193 +932,202 @@ impl RedDBRuntime {
             }
         }
 
-        // Save system info to red.config on boot
+        // Save system info and seed default config to red.config in ONE atomic
+        // WAL batch instead of ~105 separate synchronous WAL fsyncs on boot.
         {
             let sys = SystemInfo::collect();
-            let store = runtime.inner.db.store();
-            store.with_boot_system_info_update(|| {
-                store.set_config_tree(
-                    "system",
-                    &crate::serde_json::json!({
-                        "pid": sys.pid,
-                        "cpu_cores": sys.cpu_cores,
-                        "total_memory_bytes": sys.total_memory_bytes,
-                        "available_memory_bytes": sys.available_memory_bytes,
-                        "os": sys.os,
-                        "arch": sys.arch,
-                        "hostname": sys.hostname,
-                        "started_at": SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64
-                    }),
-                )
-            });
+            let store = runtime.inner.db.snapshot().store();
+            let _ = store.with_boot_system_info_update(|| {
+                store.with_batched_config_seed(|| {
+                    store.set_config_tree(
+                        "system",
+                        &crate::serde_json::json!({
+                            "pid": sys.pid,
+                            "cpu_cores": sys.cpu_cores,
+                            "total_memory_bytes": sys.total_memory_bytes,
+                            "available_memory_bytes": sys.available_memory_bytes,
+                            "os": sys.os,
+                            "arch": sys.arch,
+                            "hostname": sys.hostname,
+                            "started_at": SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64
+                        }),
+                    );
 
-            // Seed defaults on first boot (only if red.config is empty or missing defaults)
-            let store = runtime.inner.db.store();
-            if store
-                .get_collection("red.config")
-                .map(|m| m.query_all(|_| true).len())
-                .unwrap_or(0)
-                <= 10
-            {
-                store.set_config_tree("ai", &crate::json!({
-                    "default": crate::json!({
-                        "provider": "openai",
-                        "model": crate::ai::DEFAULT_OPENAI_PROMPT_MODEL
-                    }),
-                    "max_embedding_inputs": 256,
-                    "max_prompt_batch": 256,
-                    "timeout": crate::json!({ "connect_secs": 10, "read_secs": 90, "write_secs": 30 })
-                }));
-                store.set_config_tree(
-                    "server",
-                    &crate::json!({
-                        "max_scan_limit": 1000,
-                        "max_body_size": 1048576,
-                        "read_timeout_ms": 5000,
-                        "write_timeout_ms": 5000
-                    }),
-                );
-                store.set_config_tree(
-                    "storage",
-                    &crate::json!({
-                        "page_size": 4096,
-                        "page_cache_capacity": 100000,
-                        "auto_checkpoint_pages": 1000,
-                        "snapshot_retention": 16,
-                        "verify_checksums": true,
-                        "segment": crate::json!({
-                            "max_entities": 100000,
-                            "max_bytes": 268435456_u64,
-                            "compression_level": 6
+                // Seed defaults on first boot (only if red.config is empty or missing defaults)
+                if store
+                    .get_collection("red.config")
+                    .map(|m| m.query_all(|_| true).len())
+                    .unwrap_or(0)
+                    <= 10
+                {
+                    store.set_config_tree("ai", &crate::json!({
+                        "default": crate::json!({
+                            "provider": "openai",
+                            "model": crate::ai::DEFAULT_OPENAI_PROMPT_MODEL
                         }),
-                        "hnsw": crate::json!({ "m": 16, "ef_construction": 100, "ef_search": 50 }),
-                        "ivf": crate::json!({ "n_lists": 100, "n_probes": 10 }),
-                        "bm25": crate::json!({ "k1": 1.2, "b": 0.75 })
-                    }),
-                );
-                store.set_config_tree(
-                    "search",
-                    &crate::json!({
-                        "rag": crate::json!({
-                            "max_chunks_per_source": 10,
-                            "max_total_chunks": 25,
-                            "similarity_threshold": 0.8,
-                            "graph_depth": 2,
-                            "min_relevance": 0.3
+                        "max_embedding_inputs": 256,
+                        "max_prompt_batch": 256,
+                        "timeout": crate::json!({ "connect_secs": 10, "read_secs": 90, "write_secs": 30 })
+                    }));
+                    store.set_config_tree(
+                        "server",
+                        &crate::json!({
+                            "max_scan_limit": 1000,
+                            "max_body_size": 1048576,
+                            "read_timeout_ms": 5000,
+                            "write_timeout_ms": 5000
                         }),
-                        "fusion": crate::json!({
-                            "vector_weight": 0.5,
-                            "graph_weight": 0.3,
-                            "table_weight": 0.2,
-                            "dedup_threshold": 0.85
-                        })
-                    }),
-                );
-                store.set_config_tree(
-                    "auth",
-                    &crate::json!({
-                        "enabled": false,
-                        "session_ttl_secs": 3600,
-                        "require_auth": false
-                    }),
-                );
-                store.set_config_tree(
-                    "query",
-                    &crate::json!({
-                        "connection_pool": crate::json!({ "max_connections": 64, "max_idle": 16 }),
-                        "max_recursion_depth": 1000
-                    }),
-                );
-                store.set_config_tree(
-                    "indexes",
-                    &crate::json!({
-                        "auto_select": true,
-                        "bloom_filter": crate::json!({
-                            "enabled": true,
-                            "false_positive_rate": 0.01,
-                            "prune_on_scan": true
+                    );
+                    store.set_config_tree(
+                        "storage",
+                        &crate::json!({
+                            "page_size": 4096,
+                            "page_cache_capacity": 100000,
+                            "auto_checkpoint_pages": 1000,
+                            "snapshot_retention": 16,
+                            "verify_checksums": true,
+                            "segment": crate::json!({
+                                "max_entities": 100000,
+                                "max_bytes": 268435456_u64,
+                                "compression_level": 6
+                            }),
+                            "hnsw": crate::json!({ "m": 16, "ef_construction": 100, "ef_search": 50 }),
+                            "ivf": crate::json!({ "n_lists": 100, "n_probes": 10 }),
+                            "bm25": crate::json!({ "k1": 1.2, "b": 0.75 })
                         }),
-                        "hash": crate::json!({ "enabled": true }),
-                        "bitmap": crate::json!({ "enabled": true, "max_cardinality": 1000 }),
-                        "spatial": crate::json!({ "enabled": true })
-                    }),
-                );
-                store.set_config_tree(
-                    "probabilistic",
-                    &crate::json!({
-                        "hll_registers": 16384,
-                        "sketch_default_width": 1000,
-                        "sketch_default_depth": 5,
-                        "filter_default_capacity": 100000
-                    }),
-                );
-                store.set_config_tree(
-                    "timeseries",
-                    &crate::json!({
-                        "default_chunk_size": 1024,
-                        "compression": crate::json!({
-                            "timestamps": "delta_of_delta",
-                            "values": "gorilla_xor"
+                    );
+                    store.set_config_tree(
+                        "search",
+                        &crate::json!({
+                            "rag": crate::json!({
+                                "max_chunks_per_source": 10,
+                                "max_total_chunks": 25,
+                                "similarity_threshold": 0.8,
+                                "graph_depth": 2,
+                                "min_relevance": 0.3
+                            }),
+                            "fusion": crate::json!({
+                                "vector_weight": 0.5,
+                                "graph_weight": 0.3,
+                                "table_weight": 0.2,
+                                "dedup_threshold": 0.85
+                            })
                         }),
-                        "default_retention_days": 0
-                    }),
-                );
-                store.set_config_tree(
-                    "queue",
-                    &crate::json!({
-                        "default_max_size": 0,
-                        "default_max_attempts": 3,
-                        "visibility_timeout_ms": 30000,
-                        "consumer_idle_timeout_ms": 60000
-                    }),
-                );
-                store.set_config_tree(
-                    "backup",
-                    &crate::json!({
-                        "enabled": false,
-                        "interval_secs": 3600,
-                        "retention_count": 24,
-                        "upload": false,
-                        "backend": "local"
-                    }),
-                );
-                store.set_config_tree(
-                    "wal",
-                    &crate::json!({
-                        "archive": crate::json!({
+                    );
+                    store.set_config_tree(
+                        "auth",
+                        &crate::json!({
                             "enabled": false,
-                            "retention_hours": 168,
-                            "prefix": reddb_file::backup_wal_prefix("")
-                        })
-                    }),
-                );
-                store.set_config_tree(
-                    "cdc",
-                    &crate::json!({
-                        "enabled": true,
-                        "buffer_size": 100000
-                    }),
-                );
-                store.set_config_tree(
-                    "secret",
-                    &crate::json!({
-                        "auto_encrypt": true,
-                        "auto_decrypt": true
-                    }),
-                );
-            }
+                            "session_ttl_secs": 3600,
+                            "require_auth": false
+                        }),
+                    );
+                    store.set_config_tree(
+                        "query",
+                        &crate::json!({
+                            "connection_pool": crate::json!({ "max_connections": 64, "max_idle": 16 }),
+                            "max_recursion_depth": 1000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "indexes",
+                        &crate::json!({
+                            "auto_select": true,
+                            "bloom_filter": crate::json!({
+                                "enabled": true,
+                                "false_positive_rate": 0.01,
+                                "prune_on_scan": true
+                            }),
+                            "hash": crate::json!({ "enabled": true }),
+                            "bitmap": crate::json!({ "enabled": true, "max_cardinality": 1000 }),
+                            "spatial": crate::json!({ "enabled": true })
+                        }),
+                    );
+                    store.set_config_tree(
+                        "probabilistic",
+                        &crate::json!({
+                            "hll_registers": 16384,
+                            "sketch_default_width": 1000,
+                            "sketch_default_depth": 5,
+                            "filter_default_capacity": 100000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "timeseries",
+                        &crate::json!({
+                            "default_chunk_size": 1024,
+                            "compression": crate::json!({
+                                "timestamps": "delta_of_delta",
+                                "values": "gorilla_xor"
+                            }),
+                            "default_retention_days": 0
+                        }),
+                    );
+                    store.set_config_tree(
+                        "queue",
+                        &crate::json!({
+                            "default_max_size": 0,
+                            "default_max_attempts": 3,
+                            "visibility_timeout_ms": 30000,
+                            "consumer_idle_timeout_ms": 60000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "backup",
+                        &crate::json!({
+                            "enabled": false,
+                            "interval_secs": 3600,
+                            "retention_count": 24,
+                            "upload": false,
+                            "backend": "local"
+                        }),
+                    );
+                    store.set_config_tree(
+                        "wal",
+                        &crate::json!({
+                            "archive": crate::json!({
+                                "enabled": false,
+                                "retention_hours": 168,
+                                "prefix": reddb_file::backup_wal_prefix("")
+                            })
+                        }),
+                    );
+                    store.set_config_tree(
+                        "cdc",
+                        &crate::json!({
+                            "enabled": true,
+                            "buffer_size": 100000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "secret",
+                        &crate::json!({
+                            "auto_encrypt": true,
+                            "auto_decrypt": true
+                        }),
+                    );
+                }
 
-            // Perf-parity config matrix: heal the Tier A (critical)
-            // keys unconditionally on every boot. Idempotent — only
-            // writes the default when the key is missing. Keeps
-            // `SHOW CONFIG` showing every guarantee the operator has
-            // (durability.mode, concurrency.locking.enabled, …) even
-            // on long-running datadirs that predate the matrix.
-            crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
-            seed_storage_deploy_config(store.as_ref(), options.storage_profile);
+                // Seed the active storage profile BEFORE `heal_critical_keys`
+                // so serverless boots never write embedded defaults only to
+                // delete & rewrite 5 keys on the very next line.
+                seed_storage_deploy_config(store.as_ref(), options.storage_profile);
+                crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
+
+                // Config file overlay — mounted `/etc/reddb/config.json`
+                // (override path via REDDB_CONFIG_FILE). Writes keys with
+                // write-if-absent semantics so a later user `SET CONFIG`
+                // always wins. Missing file = silent no-op.
+                let overlay_path = crate::runtime::config_overlay::config_file_path();
+                let _ = crate::runtime::config_overlay::apply_config_file(
+                    store.as_ref(),
+                    &overlay_path,
+                );
+                })
+            });
 
             // Phase 5 — Lehman-Yao runtime flag. Read the Tier A
             // `storage.btree.lehman_yao` value from the matrix (env
@@ -1000,14 +1142,6 @@ impl RedDBRuntime {
                     "storage.btree.lehman_yao=true — lock-free concurrent descent enabled"
                 );
             }
-
-            // Config file overlay — mounted `/etc/reddb/config.json`
-            // (override path via REDDB_CONFIG_FILE). Writes keys with
-            // write-if-absent semantics so a later user `SET CONFIG`
-            // always wins. Missing file = silent no-op.
-            let overlay_path = crate::runtime::config_overlay::config_file_path();
-            let _ =
-                crate::runtime::config_overlay::apply_config_file(store.as_ref(), &overlay_path);
         }
 
         // Issue #2900 — bound `red.control_events` with the declarative
@@ -1023,37 +1157,39 @@ impl RedDBRuntime {
         // collections on first boot. Idempotent: `get_or_create_collection`
         // is a no-op if the collection already exists.
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             for name in crate::application::vcs_collections::ALL {
                 let _ = store.get_or_create_collection(*name);
             }
             // Seed VCS config namespace with sensible defaults on first
             // boot, matching the pattern used by ai / storage.
-            store.set_config_tree(
-                crate::application::vcs_collections::CONFIG_NAMESPACE,
-                &crate::json!({
-                    "default_branch": "main",
-                    "author": crate::json!({
-                        "name": "reddb",
-                        "email": "reddb@localhost"
+            let _ = store.with_batched_config_seed(|| {
+                store.set_config_tree(
+                    crate::application::vcs_collections::CONFIG_NAMESPACE,
+                    &crate::json!({
+                        "default_branch": "main",
+                        "author": crate::json!({
+                            "name": "reddb",
+                            "email": "reddb@localhost"
+                        }),
+                        "protected_branches": crate::json!(["main"]),
+                        "closure": crate::json!({
+                            "enabled": true,
+                            "lazy": true
+                        }),
+                        "merge": crate::json!({
+                            "default_strategy": "auto",
+                            "fast_forward": true
+                        })
                     }),
-                    "protected_branches": crate::json!(["main"]),
-                    "closure": crate::json!({
-                        "enabled": true,
-                        "lazy": true
-                    }),
-                    "merge": crate::json!({
-                        "default_strategy": "auto",
-                        "fast_forward": true
-                    })
-                }),
-            );
+                )
+            });
         }
 
         // Migrations — create the `red.migration.definitions` / `red.migration.dependencies`
         // system collections on first boot. Idempotent.
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             for name in crate::application::migration_collections::ALL {
                 let _ = store.get_or_create_collection(*name);
             }
@@ -1122,11 +1258,16 @@ impl RedDBRuntime {
                 .as_ref()
                 .expect("foreground runtime")
                 .spawn(
-                    std::thread::Builder::new().name("reddb-maintenance".into()),
+                    std::thread::Builder::new()
+                        .name("reddb-maintenance".into())
+                        // A checkpoint can descend through the paged tree and its proofs.
+                        .stack_size(8 * 1024 * 1024),
                     move |stopped| {
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
+                        #[cfg(not(target_family = "wasm"))]
+                        let (mut retry_checkpoint, mut next_delta) = (std::time::Instant::now(), None);
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
                         loop {
@@ -1140,7 +1281,7 @@ impl RedDBRuntime {
                                 break;
                             };
                             if last_work.elapsed() >= work_interval {
-                                let _stats = inner.db.store().context_index().stats();
+                                let _stats = inner.db.snapshot().store().context_index().stats();
                                 last_work = std::time::Instant::now();
                             }
                             let rt = RedDBRuntime {
@@ -1148,6 +1289,32 @@ impl RedDBRuntime {
                                 inner,
                             };
                             rt.try_reclaim_history_tick();
+                            #[cfg(not(target_family = "wasm"))]
+                            if let Some(coord) = rt.cluster_coordinator() {
+                                use super::memory_admission::CLUSTER_DELTA_ROWS;
+                                // Stagger the first cut. Fully replicated ranges otherwise
+                                // cross the same threshold on all peers at the same time.
+                                let threshold = next_delta.get_or_insert_with(|| {
+                                    let peers = coord.config().data_peers_sorted();
+                                    let rank = peers
+                                        .iter()
+                                        .position(|p| p.node_id == coord.node_id())
+                                        .unwrap_or(0);
+                                    CLUSTER_DELTA_ROWS / 2
+                                        + CLUSTER_DELTA_ROWS * rank / peers.len().max(1)
+                                });
+                                if std::time::Instant::now() >= retry_checkpoint {
+                                    match rt.checkpoint_cluster_delta(*threshold) {
+                                        Ok(true) => *threshold = CLUSTER_DELTA_ROWS,
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            tracing::warn!(%error, "cluster background checkpoint failed");
+                                            retry_checkpoint = std::time::Instant::now()
+                                                + std::time::Duration::from_secs(30);
+                                        }
+                                    }
+                                }
+                            }
                             allocator_pressure.tick();
                         }
                     },
@@ -1193,7 +1360,7 @@ impl RedDBRuntime {
 
         // Start backup scheduler if enabled via red.config
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             let mut backup_enabled = false;
             let mut backup_interval = 3600u64;
 
@@ -1236,27 +1403,39 @@ impl RedDBRuntime {
             runtime
                 .inner
                 .ec_registry
-                .load_from_config_store(runtime.inner.db.store().as_ref());
-            if !runtime.inner.db.options().read_only
+                .load_from_config_store(runtime.inner.db.snapshot().store().as_ref());
+            if !runtime.inner.db.snapshot().options().read_only
                 && !runtime.inner.ec_registry.async_configs().is_empty()
             {
                 runtime.inner.ec_worker.start(
                     Arc::clone(&runtime.inner.ec_registry),
-                    Arc::clone(&runtime.inner.db.store()),
+                    Arc::clone(&runtime.inner.db.snapshot().store()),
                 );
             }
         }
 
-        if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
-            runtime.inner.db.options().replica_loop_enabled
-                && !runtime.inner.db.options().read_only,
-            runtime.inner.db.options().replication.role.clone(),
-        ) {
-            let rt = runtime.clone();
-            std::thread::Builder::new()
-                .name("reddb-replica".into())
-                .spawn(move || rt.run_replica_loop(primary_addr))
-                .ok();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let weak_for_shutdown = Arc::downgrade(&runtime.inner);
+            runtime
+                .background_tasks
+                .as_ref()
+                .expect("foreground runtime")
+                .register_shutdown_hook(move || {
+                    if let Some(inner) = weak_for_shutdown.upgrade() {
+                        let rt = RedDBRuntime {
+                            background_tasks: None,
+                            inner,
+                        };
+                        rt.stop_replica_loop();
+                    }
+                });
+            if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
+                runtime.db().options().replica_loop_enabled && !runtime.db().options().read_only,
+                runtime.replication_role(),
+            ) {
+                runtime.start_replica_loop(primary_addr);
+            }
         }
 
         // PLAN.md Phase 1 — Lifecycle Contract. Mark Ready once every
@@ -1325,7 +1504,10 @@ impl RedDBRuntime {
         // there is no half-finished mutation state to clean up). The
         // tick interval is intentionally longer than the MV scheduler
         // (500ms) because retention is order-of-seconds at minimum.
-        if !runtime.write_gate().is_read_only() {
+        // Always spawn the retention sweeper (skips ticks while read-only) so
+        // a node booted as Replica and later hot-promoted to Primary runs
+        // retention sweeps without requiring a process restart.
+        {
             let weak_inner = Arc::downgrade(&runtime.inner);
             runtime
                 .background_tasks
@@ -1345,6 +1527,9 @@ impl RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
+                        if rt.write_gate().is_read_only() {
+                            continue;
+                        }
                         rt.sweep_retention_tick(
                             crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH,
                         );
@@ -1362,7 +1547,7 @@ impl RedDBRuntime {
         // the allocator, leaving databases already past the floor untouched.
         runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .register_entity_id(crate::storage::EntityId::new(
                 crate::storage::FIRST_USER_ENTITY_ID - 1,
@@ -1371,8 +1556,8 @@ impl RedDBRuntime {
         Ok(runtime)
     }
 
-    fn rehydrate_snapshot_xid_floor(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+    pub(super) fn rehydrate_snapshot_xid_floor(&self) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let base_high_water_mark = store.startup_xid_high_water_mark();
         let mut high_water_mark = base_high_water_mark.unwrap_or(0);
@@ -1417,15 +1602,15 @@ impl RedDBRuntime {
     /// cheap — the body change does not invalidate already-buffered
     /// rows. Until 9c lands the backing is always empty anyway.
     pub(crate) fn ensure_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut changed = false;
         if store.get_collection(name).is_none() {
             store.get_or_create_collection(name);
             changed = true;
         }
-        if self.inner.db.collection_contract(name).is_none() {
+        if self.inner.db.snapshot().collection_contract(name).is_none() {
             self.inner
-                .db
+                .db.snapshot()
                 .save_collection_contract(system_keyed_collection_contract(
                     name,
                     crate::catalog::CollectionModel::Table,
@@ -1435,7 +1620,7 @@ impl RedDBRuntime {
         }
         if changed {
             self.inner
-                .db
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1447,7 +1632,7 @@ impl RedDBRuntime {
     /// the collection was never created (e.g. a `DROP MATERIALIZED
     /// VIEW IF EXISTS v` against an unknown name).
     pub(crate) fn drop_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_none() {
             return Ok(());
         }
@@ -1456,22 +1641,23 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // The contract may have been dropped already (DROP TABLE path)
         // — ignore "not found" errors by checking presence first.
-        if self.inner.db.collection_contract(name).is_some() {
+        if self.inner.db.snapshot().collection_contract(name).is_some() {
             self.inner
-                .db
+                .db.snapshot()
                 .remove_collection_contract(name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
     }
 
-    fn bootstrap_system_keyed_collections(&self) -> RedDBResult<()> {
-        let mut changed = false;
+    pub(super) fn bootstrap_system_keyed_collections(&self) -> RedDBResult<()> {
+        let mut collections_created = false;
+        let mut missing_contracts = Vec::new();
         for (name, model) in [
             ("red.config", crate::catalog::CollectionModel::Config),
             ("red.vault", crate::catalog::CollectionModel::Vault),
@@ -1483,26 +1669,31 @@ impl RedDBRuntime {
                 crate::catalog::CollectionModel::Config,
             ),
         ] {
-            if self.inner.db.store().get_collection(name).is_none() {
-                self.inner.db.store().get_or_create_collection(name);
-                changed = true;
+            if self.inner.db.snapshot().store().get_collection(name).is_none() {
+                self.inner.db.snapshot().store().get_or_create_collection(name);
+                collections_created = true;
             }
-            if self.inner.db.collection_contract(name).is_none() {
+            if self.inner.db.snapshot().collection_contract(name).is_none() {
                 let contract = system_keyed_collection_contract(name, model);
-                if self.inner.db.options().read_only {
-                    self.inner.db.cache_read_only_bootstrap_contract(contract);
+                if self.inner.db.snapshot().options().read_only {
+                    self.inner.db.snapshot().cache_read_only_bootstrap_contract(contract);
                 } else {
-                    self.inner
-                        .db
-                        .save_collection_contract(contract)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    missing_contracts.push(contract);
                 }
-                changed = true;
             }
         }
-        if changed {
+        let saved_contracts = !missing_contracts.is_empty();
+        if saved_contracts {
             self.inner
-                .db
+                .db.snapshot()
+                .save_collection_contracts_batch(missing_contracts)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        if (collections_created || saved_contracts)
+            && !(saved_contracts && self.inner.db.snapshot().contract_save_publishes_immediately())
+        {
+            self.inner
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1510,7 +1701,7 @@ impl RedDBRuntime {
     }
 
     pub fn db(&self) -> Arc<RedDB> {
-        Arc::clone(&self.inner.db)
+        self.inner.db.read_noncausal()
     }
 
     /// Direct access to the runtime's secondary-index store.
@@ -1534,7 +1725,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn schema_vocabulary_sync_descriptions(&self, collection: &str) {
-        let Some(contract) = self.inner.db.collection_contract(collection) else {
+        let Some(contract) = self.inner.db.snapshot().collection_contract(collection) else {
             return;
         };
         let columns = contract
@@ -1569,7 +1760,21 @@ impl RedDBRuntime {
     /// after the vault has been bootstrapped, so that `Value::Secret`
     /// auto-encrypt/decrypt can reach the vault AES key.
     pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
+        *store.credential_registry.write() = self.persistent_credential_registry();
         *self.inner.auth_store.write() = Some(store);
+        // Layer `red.config` over the environment-only settings the store
+        // was built with.
+        self.reload_login_settings();
+    }
+
+    fn persistent_credential_registry(
+        &self,
+    ) -> Option<Arc<crate::auth::credential_registry::CredentialRegistry>> {
+        crate::auth::credential_registry::CredentialRegistry::persistent(
+            self.inner.db.snapshot().options(),
+            self.inner.db.snapshot().path(),
+        )
+        .map(Arc::new)
     }
 
     /// Snapshot the current AuthStore (if any). Used by the wire listener
@@ -1597,16 +1802,23 @@ impl RedDBRuntime {
     /// (alongside, and tried before, the federated OAuth validator), and
     /// the `/auth/browser/*` HTTP endpoints can issue/rotate the pair.
     /// `None` leaves the browser credential flow inert.
+    #[cfg(not(target_family = "wasm"))]
     pub fn set_browser_token_authority(
         &self,
         authority: Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>,
     ) {
+        if let (Some(authority), Some(registry)) =
+            (&authority, self.persistent_credential_registry())
+        {
+            authority.set_registry(registry);
+        }
         *self.inner.browser_token_authority.write() = authority;
     }
 
     /// Snapshot the browser-token authority, if wired. Read on the WS
     /// handshake path and by the `/auth/browser/*` handlers; a cheap Arc
     /// clone keeps the lock hold short.
+    #[cfg(not(target_family = "wasm"))]
     pub fn browser_token_authority(
         &self,
     ) -> Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>> {

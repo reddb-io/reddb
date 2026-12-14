@@ -1,7 +1,7 @@
 """
 SDK Helper Spec conformance harness (Python driver port).
 
-One test per case ID in §12 of ``docs/spec/sdk-helpers.md``. Case IDs are
+One test per case ID in §12 of ``docs/legacy/spec/sdk-helpers.md``. Case IDs are
 ported verbatim (dots → underscores in the test function name) so cross-driver
 CI dashboards line up with the reference Rust harness at
 ``crates/reddb-client/tests/conformance.rs``.

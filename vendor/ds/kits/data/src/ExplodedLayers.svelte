@@ -33,7 +33,7 @@
       {/if}
       <!-- Paint from the bottom up so each upper plate occludes the one beneath it. -->
       {#each [...scene].reverse() as layer (layer.id)}
-        {@const color = seriesColor(layer.series)}
+        {@const color = seriesColor(layer.series, layer.color)}
         {@const active = selected === layer.id}
         {@const titleLines = layerLines(layer.label, Math.max(8, Math.floor((layer.labelWidth - 28) / 7.5)))}
         {@const descriptionLines = layerLines(layer.description ?? "", Math.max(10, Math.floor((layer.labelWidth - 28) / 6.5)))}
@@ -45,12 +45,12 @@
           <g data-layer-callout>
             <line x1={layer.right + 8} x2={layer.labelX - 16} y1={layer.cy + layer.thickness / 2} y2={layer.cy + layer.thickness / 2} stroke={tint(ink, 24)}/>
             <circle cx={layer.right} cy={layer.cy + layer.thickness / 2} r={2.5} fill={mutedInk}/>
-            <text aria-hidden="true" x={layer.labelX} y={layer.cy - 2} fill={mutedInk} class="font-mono text-xs">{String(layer.index + 1).padStart(2, "0")}</text>
-            <text x={layer.labelX + 28} y={layer.cy - 2} fill={ink} class="text-sm font-medium">
+            <text aria-hidden="true" x={layer.labelX} y={layer.cy - 2} fill={mutedInk} class="font-mono text-caption">{String(layer.index + 1).padStart(2, "0")}</text>
+            <text x={layer.labelX + 28} y={layer.cy - 2} fill={ink} class="text-label">
               {#each titleLines as line, index}<tspan x={layer.labelX + 28} dy={index ? 18 : 0}>{line}</tspan>{/each}
             </text>
             {#if descriptionLines.length}
-              <text x={layer.labelX + 28} y={layer.cy + 20 + (titleLines.length - 1) * 18} fill={mutedInk} class="text-xs">
+              <text x={layer.labelX + 28} y={layer.cy + 20 + (titleLines.length - 1) * 18} fill={mutedInk} class="text-caption">
                 {#each descriptionLines as line, index}<tspan x={layer.labelX + 28} dy={index ? 17 : 0}>{line}</tspan>{/each}
               </text>
             {/if}

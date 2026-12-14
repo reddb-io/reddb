@@ -23,7 +23,7 @@ Both rows live in the report.
 The image digest should be captured in the session-id rollup
 (`docker image inspect redis:7.4 --format '{{ .Id }}'`) so the
 `Cited session` line in
-[`docs/perf/blob-cache-bench-2026-05-06.md`](../../docs/perf/blob-cache-bench-2026-05-06.md)
+[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](../../docs/legacy/perf/blob-cache-bench-2026-05-06.md)
 can be replayed against the exact image bytes the bench saw.
 
 ## Variant 1 — `redis-no-persist`

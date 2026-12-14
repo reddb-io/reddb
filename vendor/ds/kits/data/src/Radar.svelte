@@ -30,14 +30,14 @@
       {#each axes as axis,i}
         {@const p=radarPoint(i,axes.length,1,cx,cy,radius)} {@const l=radarPoint(i,axes.length,1.15,cx,cy,radius)}
         <line x1={cx} y1={cy} x2={p.x} y2={p.y} stroke={edge}/>
-        <text x={l.x} y={l.y} text-anchor={Math.abs(l.x-cx)<1?"middle":l.x>cx?"start":"end"} dominant-baseline="middle" fill={mutedInk} class="text-xs">{short(axis.label,22)}</text>
+        <text x={l.x} y={l.y} text-anchor={Math.abs(l.x-cx)<1?"middle":l.x>cx?"start":"end"} dominant-baseline="middle" fill={mutedInk} class="text-caption">{short(axis.label,22)}</text>
       {/each}
       {#each series as s (s.id)}
         {@const complete=axes.every(a=>s.values[a.id]!=null)}
         {@const path=axes.map((a,i)=>{const v=s.values[a.id];if(v==null)return "";const p=radarPoint(i,axes.length,radarFraction(v,a),cx,cy,radius);return `${i===0||s.values[axes[i-1]!.id]==null?"M":"L"}${p.x},${p.y}`;}).join(" ")+(complete?" Z":"")}
         <Mark id={s.id} label={rows.find(r=>r.id===s.id)!.value} {selected} onselect={interactive?select:undefined}>
-          <path d={path} fill={complete?tint(seriesColor(s.series),12):"none"} fill-opacity={complete?0.5:0} stroke={seriesColor(s.series)} stroke-width={selected===s.id?3:1.5}/>
-          {#each axes as a,i}{#if s.values[a.id]!=null}{@const p=radarPoint(i,axes.length,radarFraction(s.values[a.id]!,a),cx,cy,radius)}<circle cx={p.x} cy={p.y} r={3} fill={seriesColor(s.series)}/>{/if}{/each}
+          <path d={path} fill={complete?tint(seriesColor(s.series, s.color),12):"none"} fill-opacity={complete?0.5:0} stroke={seriesColor(s.series, s.color)} stroke-width={selected===s.id?3:1.5}/>
+          {#each axes as a,i}{#if s.values[a.id]!=null}{@const p=radarPoint(i,axes.length,radarFraction(s.values[a.id]!,a),cx,cy,radius)}<circle cx={p.x} cy={p.y} r={3} fill={seriesColor(s.series, s.color)}/>{/if}{/each}
         </Mark>
       {/each}
     </Canvas>

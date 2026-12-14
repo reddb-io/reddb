@@ -34,13 +34,12 @@ impl RedDBServer {
     /// defaults to `RED_LEASE_HOLDER_ID` env / `<hostname>-<pid>`.
     /// `ttl_ms` defaults to 60_000.
     ///
-    /// On success the response includes the new lease's generation
-    /// and acquired_at. **Promotion does NOT flip the running role
-    /// to primary** — the operator's runbook is to restart the
-    /// process with `REDDB_NODE_ROLE=primary` and the returned
-    /// `RED_REPLICATION_TERM` after a successful promotion. Auto-
-    /// role-flip is a Phase 11.6 follow-up that requires draining
-    /// live read traffic safely.
+    /// On success the response includes the new lease's generation,
+    /// `acquired_at`, promoted `term`, and forked `timeline`, and the running
+    /// process immediately transitions in-process from `Replica` to `Primary`
+    /// (stopping its pull loop, adopting the new term in `FileTermStore`,
+    /// initializing `PrimaryReplication`, and opening `WriteGate`) without a
+    /// restart.
     pub(crate) fn handle_admin_failover_promote(&self, body: Vec<u8>) -> HttpResponse {
         // Role guard.
         if !matches!(
@@ -199,15 +198,16 @@ impl RedDBServer {
             promotion_term,
         ) {
             Ok(lease) => {
-                let timeline = match self
-                    .runtime
-                    .record_verified_failover_timeline_promotion(&replica_id, applied_lsn)
-                {
-                    Ok(timeline) => timeline,
+                let outcome = match self.runtime.promote_to_primary_in_process(
+                    &replica_id,
+                    promotion_term,
+                    applied_lsn,
+                ) {
+                    Ok(outcome) => outcome,
                     Err(err) => {
                         let _ = store.release(&lease);
                         let reason = format!(
-                            "promotion acquired lease but failed to record timeline history: {err}"
+                            "promotion acquired lease but failed to promote in-process: {err}"
                         );
                         if let Err(emit_err) = self.runtime.emit_control_event(
                             crate::runtime::control_events::EventKind::FailoverPromotion,
@@ -235,9 +235,7 @@ impl RedDBServer {
                         return json_error(500, reason);
                     }
                 };
-                let timeline_id = timeline
-                    .current()
-                    .unwrap_or_else(reddb_file::TimelineId::initial);
+                let timeline_id = outcome.timeline;
                 if let Err(err) = self.runtime.emit_control_event(
                     crate::runtime::control_events::EventKind::FailoverPromotion,
                     crate::runtime::control_events::Outcome::Allowed,
@@ -357,7 +355,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("reddb_failover_{name}_{suffix}.rdb"))
+        let dir = std::env::temp_dir().join(format!(
+            "reddb_failover_{name}_{}_{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("main.rdb")
     }
 
     fn cleanup(data_path: &Path, database_key: &str) {
@@ -365,6 +368,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(
             crate::replication::primary::PrimaryReplication::primary_replica_root_for(data_path),
         );
+        if let Some(parent) = data_path.parent() {
+            if parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("reddb_failover_"))
+            {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
         let lease_key = reddb_file::serverless_writer_lease_key("leases/", database_key);
         let _ = std::fs::remove_file(&lease_key);
         let _ = std::fs::remove_file(crate::storage::backend::local::local_cas_lock_path_for(
@@ -421,6 +433,12 @@ mod tests {
         assert_eq!(timeline.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(timeline.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         assert_eq!(timeline.entries[1].reason, "promote replica-a");
+        assert!(!runtime.is_replica());
+        assert_eq!(runtime.current_replication_term(), 2);
+        assert!(runtime.primary_replication().is_some());
+        runtime
+            .execute_query("CREATE TABLE post_promote_live (id INT)")
+            .expect("promoted runtime accepts writes immediately without restart");
 
         cleanup(&data_path, &database_key);
     }

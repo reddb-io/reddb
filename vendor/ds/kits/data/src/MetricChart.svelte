@@ -2,7 +2,7 @@
  import type {MetricChartContract} from "./core/contracts/metricchart";
   import { Button, Dialog, Icon, quietControl, type IconGlyph } from "@reddb-io/design-system/base";
   import TimeSeries, { type TimeSeriesDataset, type TimeSeriesVariant } from "./TimeSeries.svelte";
-  import Table, { type TableCellContext } from "./Table.svelte";
+  import DataTable, { type TableCellContext } from "./DataTable.svelte";
   import { formatChartNumber, type ChartCurve, type ChartNumberFormat, type ChartSize } from "./chart";
   import { timeSeriesDatasets } from "./time-series";
   import { metricStatistics } from "./metric";
@@ -12,16 +12,18 @@
     onexpandedchange?: (open: boolean) => void;
     /** Reports legend changes from either view. */
     onhiddenserieschange?: (ids: readonly string[]) => void;
+    /** Reports linked inspection as an epoch timestamp, or null to clear it. */
+    onactivexchange?: (value: number | null) => void;
     /** Extra classes merged on the metric surface. */
     class?: string;
   }
 
-  let { label, data, description, aggregate = "total", format = formatChartNumber, formatX,
+  let { palette, label, data, timeRange, activeX = $bindable(null), onactivexchange, layout = "roomy", readout = "auto", description, aggregate = "total", format = formatChartNumber, formatX,
     variant = "bar", curve = "smooth", presentation = "summary", size, height, detailHref, detailLabel = "Explore",
     expandable = true, expandIcon, expanded = $bindable(false), onexpandedchange,
     hiddenSeries = $bindable([]), onhiddenserieschange, class: className = "" }: Props = $props();
 
-  const resolved = $derived(timeSeriesDatasets(data, label, 1));
+  const resolved = $derived(timeSeriesDatasets(data, label, 1, palette));
   const statistics = $derived(metricStatistics(resolved));
   const observed = $derived(statistics.filter(row => row.count > 0));
   const headline = $derived(observed.length ? aggregate === "average"
@@ -63,7 +65,7 @@
       {#if expandable}<Button variant="ghost" size="sm" aria-label={`Expand ${label}`} title={`Expand ${label}`} onclick={openDetails}>{#if expandIcon}<Icon icon={expandIcon} size="sm" />{:else}Expand{/if}</Button>{/if}
     </div>
   </div>
-  <TimeSeries {data} {label} {variant} {curve} {format} {formatX} {height} size={size ?? (presentation === "summary" ? "sm" : "md")}
+  <TimeSeries {palette} {data} {timeRange} bind:activeX {onactivexchange} {label} {layout} {readout} {variant} {curve} {format} {formatX} {height} size={size ?? (presentation === "summary" ? "sm" : "md")}
     presentation={presentation === "summary" ? "minimal" : "full"} interactive={presentation === "full"}
     bind:hiddenSeries {onhiddenserieschange} class="p-0" />
   {#if presentation === "summary"}
@@ -86,8 +88,8 @@
 <Dialog title={label} description={description} size="xl" bind:open={expanded} onopenchange={onexpandedchange}>
   {#if expanded}
     <div data-metric-detail class="grid min-w-0 gap-[var(--reddb-spatial-layout-gap-md)]">
-      <TimeSeries {data} {label} {variant} {curve} {format} {formatX} size="lg" bind:hiddenSeries {onhiddenserieschange} />
-      <Table caption={`${label}: observed sample statistics`} {columns} rows={statistics} rowKey="id" cell={seriesCell} />
+      <TimeSeries {palette} {data} {timeRange} bind:activeX {onactivexchange} {label} {layout} {readout} {variant} {curve} {format} {formatX} size="lg" bind:hiddenSeries {onhiddenserieschange} />
+      <DataTable caption={`${label}: observed sample statistics`} {columns} rows={statistics} rowKey="id" cell={seriesCell} />
     </div>
   {/if}
 </Dialog>

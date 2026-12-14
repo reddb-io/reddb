@@ -256,7 +256,7 @@ pub(crate) fn push_returning_policy_column(columns: &mut Vec<String>, column: &s
 pub(crate) fn returning_public_envelope_column(column: &str) -> bool {
     matches!(
         column.to_ascii_lowercase().as_str(),
-        "rid" | "collection" | "kind" | "tenant" | "created_at" | "updated_at"
+        "rid" | "rcollection" | "rkind" | "rtenant" | "rcreated_at" | "rupdated_at"
     )
 }
 
@@ -340,6 +340,13 @@ pub(crate) fn requested_table_columns_for_policy(
     }
     for expr in effective_table_group_by_exprs(table) {
         collect_expr_columns(&expr, table_name, table_alias, &mut columns);
+    }
+    for expr in table
+        .distinct_on
+        .iter()
+        .chain(table.grouping_sets.iter().flatten())
+    {
+        collect_expr_columns(expr, table_name, table_alias, &mut columns);
     }
     if let Some(filter) = effective_table_having_filter(table) {
         collect_filter_columns(&filter, table_name, table_alias, &mut columns);
@@ -567,10 +574,21 @@ pub(crate) struct JoinTableSide {
 
 pub(crate) fn table_side_context(expr: &QueryExpr) -> Option<JoinTableSide> {
     match expr {
-        QueryExpr::Table(table) => Some(JoinTableSide {
-            table: table.table.clone(),
-            alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
-        }),
+        QueryExpr::Table(table)
+            if !matches!(
+                table.source,
+                Some(
+                    reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Unnest { .. }
+                        | reddb_rql::ast::TableSource::Recursive { .. }
+                )
+            ) =>
+        {
+            Some(JoinTableSide {
+                table: table.table.clone(),
+                alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
+            })
+        }
         _ => None,
     }
 }

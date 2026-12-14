@@ -1,13 +1,14 @@
 // Avatar's token-only appearance seam; image loading and fallback semantics
 // remain in the component.
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 const SIZE = {
   sm: {
     root: "size-[var(--reddb-spatial-control-height-sm)] text-xs",
   },
   md: {
-    root: "size-[var(--reddb-spatial-control-height-md)] text-sm",
+    root: "size-[var(--reddb-spatial-control-height-md)] text-label",
   },
   lg: {
     root: "size-[var(--reddb-spatial-control-height-lg)] text-base",
@@ -22,7 +23,7 @@ export const avatar = tv({
   },
   variants: { size: SIZE },
   defaultVariants: { size: "md" },
-});
+}, typeRoleMerge);
 
 export type AvatarVariants = VariantProps<typeof avatar>;
 export type AvatarSize = NonNullable<AvatarVariants["size"]>;

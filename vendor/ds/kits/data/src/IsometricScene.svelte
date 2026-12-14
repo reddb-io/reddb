@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { Button } from "@reddb-io/design-system/base";
   import { operationalView } from "./operational.variants";
 
   import SceneViewport from "./SceneViewport.svelte";
@@ -68,9 +69,22 @@
         >{/each}</svg
     ></SceneViewport
   >
-  <ul class={visual.entityList()} aria-label={`${label} entities`}>
+  <!-- Interactive, each entity is also a floor-sized button: the equivalent of
+       a box drawn under the touch floor (WCAG 2.5.8, ADR 0022). -->
+  <ul
+    class={visual.entityList()}
+    aria-label={`${label} entities`}
+    data-mark-equivalent={interactive ? "each" : undefined}
+  >
     {#each scene.boxes as box (box.id)}<li>
-        {box.label}{box.layer ? `: ${box.layer}` : ""}
+        {#if interactive}<Button
+            variant="ghost"
+            size="sm"
+            data-equivalent-for={box.id}
+            aria-pressed={selected === box.id}
+            onclick={() => onselectedchange?.(box.id)}
+            >{box.label}{box.layer ? `: ${box.layer}` : ""}</Button
+          >{:else}{box.label}{box.layer ? `: ${box.layer}` : ""}{/if}
       </li>{/each}
   </ul>
 </figure>

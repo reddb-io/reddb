@@ -1,8 +1,9 @@
 //! Canonical native slot-indexed aggregate kernels over admitted values.
 //! Hosts retain scan/visibility, secret input/output policy, memory admission and spill I/O.
 use crate::query::runtime::projection::field_ref_name;
-use reddb_rql::ast::Projection;
+use reddb_rql::ast::{Expr, Projection};
 use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label, sum_distinct_input};
+use reddb_rql::sql_lowering::{array_agg_order, projection_to_expr, ARRAY_AGG_DISTINCT};
 use reddb_types::types::DECIMAL_SCALE;
 use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
 use std::collections::BTreeSet;
@@ -18,7 +19,22 @@ pub fn has_aggregate_projections(projections: &[Projection]) -> bool {
             p,
             Projection::Function(name, _)
                 if is_aggregate_function(base_function_name(name))
-        )
+        ) || computed_aggregate_projection(p).is_some()
+    })
+}
+
+pub fn computed_aggregate_projection(projection: &Projection) -> Option<(Expr, String)> {
+    if !matches!(
+        projection,
+        Projection::Function(..) | Projection::Expression(..)
+    ) {
+        return None;
+    }
+    let (expression, alias) = projection_to_expr(projection)?;
+    reddb_rql::parser::is_computed_array_aggregate(&expression).then(|| {
+        let label =
+            alias.unwrap_or_else(|| crate::query::runtime::projection::projection_name(projection));
+        (expression, label)
     })
 }
 
@@ -182,7 +198,25 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
         }
         "ARRAY_AGG" => {
             let idx = plan.slot_for(AggStorageGroup::Array, &slot_key)?;
-            let values = state.array_values[idx].clone();
+            let mut values = state.array_values[idx].clone();
+            let order = array_agg_order_keys(func_name, inputs).collect::<Vec<_>>();
+            if !order.is_empty() {
+                values.sort_by(|left, right| compare_array_agg_rows(host, &order, left, right));
+                values = values
+                    .into_iter()
+                    .filter_map(|value| match value {
+                        Value::Array(row) => row.into_iter().next(),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            if matches!(inputs.get(1), Some(Projection::Function(name, _)) if name == ARRAY_AGG_DISTINCT)
+            {
+                let mut seen = std::collections::HashSet::new();
+                values.retain(|value| {
+                    seen.insert(build_aggregate_group_key(std::slice::from_ref(value)))
+                });
+            }
             if values.is_empty() {
                 Value::Null
             } else {
@@ -220,6 +254,16 @@ pub fn aggregate_output_name(
         if let Some((_, alias)) = name.split_once(':') {
             return alias.to_string();
         }
+        let inputs =
+            aggregate_filter_projection(args).map_or(args.as_slice(), |(inputs, _)| inputs);
+        if func_name == "ARRAY_AGG" && inputs.len() > 1 {
+            if let Some((mut expression, _)) = projection_to_expr(projection) {
+                if let Expr::FunctionCall { name, .. } = &mut expression {
+                    name.make_ascii_lowercase();
+                }
+                return render_expr_label(&expression);
+            }
+        }
         let invocation = if func_name == "SUM_DISTINCT" {
             let input = args
                 .first()
@@ -249,10 +293,21 @@ pub fn aggregate_output_name(
 // instead of its display label. Derived Debug distinguishes literals/fields and
 // remains reflexive for NaN; it is never persisted or exposed as an output name.
 fn aggregate_storage_key(arguments: &[Projection]) -> String {
-    if let Some((inputs, predicate)) = aggregate_filter_projection(arguments) {
+    let (inputs, filter) = aggregate_filter_projection(arguments)
+        .map_or((arguments, None), |(inputs, predicate)| {
+            (inputs, Some(predicate))
+        });
+    let array_modifier = inputs.iter().skip(1).any(|arg| {
+        matches!(arg, Projection::Function(name, _)
+            if name == ARRAY_AGG_DISTINCT || array_agg_order(name).is_some())
+    });
+    if array_modifier {
+        return format!("{inputs:?} FILTER {filter:?}");
+    }
+    if let Some(predicate) = filter {
         return format!("{:?} FILTER {predicate:?}", inputs.first());
     }
-    format!("{:?}", arguments.first())
+    format!("{:?}", inputs.first())
 }
 
 fn render_aggregate_argument_key(arg: &Projection) -> String {
@@ -295,6 +350,59 @@ fn resolve_static_projection_text<H: AggregateHost>(
         Value::Text(text) => text.to_string(),
         other => other.display_string(),
     })
+}
+
+pub fn array_agg_order_keys<'a>(
+    name: &str,
+    arguments: &'a [Projection],
+) -> impl Iterator<Item = (bool, bool, &'a Projection)> + 'a {
+    let ordered = name == "ARRAY_AGG";
+    arguments
+        .iter()
+        .skip(1)
+        .filter_map(move |argument| match argument {
+            Projection::Function(name, keys) if ordered => {
+                let (ascending, nulls_first) = array_agg_order(name)?;
+                Some((ascending, nulls_first, keys.first()?))
+            }
+            _ => None,
+        })
+}
+
+fn compare_array_agg_rows<H: AggregateHost>(
+    host: &H,
+    order: &[(bool, bool, &Projection)],
+    left: &Value,
+    right: &Value,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (Value::Array(left), Value::Array(right)) = (left, right) else {
+        return Equal;
+    };
+    for ((ascending, nulls_first, _), (left, right)) in order
+        .iter()
+        .zip(left.iter().skip(1).zip(right.iter().skip(1)))
+    {
+        let comparison = match (left.is_null(), right.is_null()) {
+            (true, true) => Equal,
+            (true, false) if *nulls_first => Less,
+            (false, true) if *nulls_first => Greater,
+            (true, false) => Greater,
+            (false, true) => Less,
+            (false, false) => {
+                let comparison = host.compare_values(left, right).unwrap_or(Equal);
+                if *ascending {
+                    comparison
+                } else {
+                    comparison.reverse()
+                }
+            }
+        };
+        if comparison != Equal {
+            return comparison;
+        }
+    }
+    Equal
 }
 
 pub fn build_aggregate_group_key(values: &[Value]) -> AggregateGroupKey {

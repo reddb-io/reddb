@@ -1,12 +1,17 @@
 // Combobox's caller-owned options and token-only appearance seam.
 
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 export interface ComboboxOption {
   /** Submitted value for the option. */
   value: string;
   /** Visible text and the text matched by typeahead filtering. */
   label: string;
+  /** Supporting text included in local search. */
+  description?: string;
+  /** Search aliases, including abbreviations and internal codes. */
+  keywords?: readonly string[];
   /** Removes only this option from interaction and selection. */
   disabled?: boolean;
 }
@@ -28,14 +33,14 @@ export const combobox = tv({
     item: [
       "flex cursor-default items-center justify-between rounded-md",
       "min-h-[var(--reddb-spatial-control-height-md)] gap-[var(--reddb-spatial-gap-sm)]",
-      "px-[var(--reddb-spatial-inset-md)] text-sm",
+      "px-[var(--reddb-spatial-inset-md)] text-label font-regular",
       // Highlight and selection are neutral: the Brand red marks the primary
       // action, never the option under the cursor (DESIGN.md, "Interactive states").
-      "text-foreground data-[highlighted]:bg-foreground/10 data-[selected]:font-medium",
+      "text-foreground data-[highlighted]:bg-state-selected data-[selected]:font-medium",
       "data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50",
     ].join(" "),
     indicator: "font-medium",
-    empty: "block px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-sm text-ink-muted",
+    empty: "block px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-ink-muted",
   },
   variants: {
     // The input's clearance and the trigger's square are one control height,
@@ -56,7 +61,7 @@ export const combobox = tv({
     },
   },
   defaultVariants: { size: "md" },
-});
+}, typeRoleMerge);
 
 export type ComboboxVariants = VariantProps<typeof combobox>;
 export type ComboboxSize = NonNullable<ComboboxVariants["size"]>;

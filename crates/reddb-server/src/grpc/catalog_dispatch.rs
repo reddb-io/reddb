@@ -333,6 +333,7 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
     binding!("Scan", "collections.scan", GrpcAuthClass::Read),
     binding!("ExplainQuery", "query.explain", GrpcAuthClass::Read),
     binding!("Query", "query.execute", GrpcAuthClass::Read),
+    binding!("QueryCausal", "query.execute", GrpcAuthClass::Read),
     binding!("BatchQuery", "query.execute", GrpcAuthClass::Read),
     binding!("PrepareQuery", "query.execute", GrpcAuthClass::Read),
     binding!("ExecutePrepared", "query.execute", GrpcAuthClass::Read),
@@ -486,6 +487,11 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
     binding!("Checkpoint", "physical.checkpoint", GrpcAuthClass::Write),
     binding!("Topology", "client.topology", GrpcAuthClass::Open),
     binding!(
+        "ExchangeReplicaVolumes",
+        "ops.replication.snapshot",
+        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+    ),
+    binding!(
         "ReplicationStatus",
         "ops.replication.status",
         GrpcAuthClass::Read
@@ -600,7 +606,9 @@ where
         });
         match authorization {
             Ok(context) => {
+                let anonymous = context.identity.is_none() && self.runtime.auth_store.is_enabled();
                 let bundle = crate::runtime::execution_context::SnapshotBundle {
+                    anonymous,
                     snapshot: None,
                     auth: context
                         .identity
@@ -975,6 +983,7 @@ mod tests {
         guard!("Scan", Read),
         guard!("ExplainQuery", Read),
         guard!("Query", Read),
+        guard!("QueryCausal", Read),
         guard!("BatchQuery", Read),
         guard!("PrepareQuery", Read),
         guard!("ExecutePrepared", Read),
@@ -1023,6 +1032,7 @@ mod tests {
         guard!("DeleteEntity", Write),
         guard!("Checkpoint", Write),
         guard!("Topology", NoGuard),
+        guard!("ExchangeReplicaVolumes", ReplicationStream),
         guard!("ReplicationStatus", Read),
         guard!("StreamWalRecords", ReplicationStream),
         guard!("PullWalRecords", ReplicationStream),
@@ -1341,7 +1351,12 @@ mod tests {
             REPLICATION_ACK_ACTION,
         );
 
-        for rpc in ["StreamWalRecords", "PullWalRecords", "ReplicationSnapshot"] {
+        for rpc in [
+            "ExchangeReplicaVolumes",
+            "StreamWalRecords",
+            "PullWalRecords",
+            "ReplicationSnapshot",
+        ] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Read),
                 Outcome::Allow,
@@ -1379,6 +1394,7 @@ mod tests {
         };
 
         for rpc in [
+            "ExchangeReplicaVolumes",
             "StreamWalRecords",
             "PullWalRecords",
             "ReplicationSnapshot",
@@ -1392,7 +1408,7 @@ mod tests {
 
     /// Only the replication bindings accept an mTLS peer certificate as the
     /// principal, so a cert-bearing client without an API key gains nothing
-    /// on the other 133 RPCs.
+    /// on the other RPCs.
     #[test]
     fn mtls_peer_identity_is_scoped_to_replication_bindings() {
         let peer_bound: Vec<&str> = GRPC_COMMAND_BINDINGS
@@ -1403,6 +1419,7 @@ mod tests {
         assert_eq!(
             peer_bound,
             vec![
+                "ExchangeReplicaVolumes",
                 "StreamWalRecords",
                 "PullWalRecords",
                 "ReplicationSnapshot",

@@ -86,6 +86,63 @@ impl RedDBRuntime {
         cmd: &reddb_rql::ast::ConfigCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::ConfigCommand;
+        // `red.config` written through the keyed CONFIG surface (`PUT
+        // CONFIG red.config …`, `/v1/config/red.config/…`, the MCP config
+        // tools) takes the same gate as `SET CONFIG`: admin-only
+        // namespaces, login-protection bounds, and a reload afterwards.
+        let red_config_key = match cmd {
+            ConfigCommand::Put {
+                collection,
+                key,
+                value,
+                ..
+            }
+            | ConfigCommand::Rotate {
+                collection,
+                key,
+                value,
+                ..
+            } if is_red_config_collection(collection) => {
+                self.authorize_keyed_red_config_write(key)?;
+                crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
+                Some(key.as_str())
+            }
+            ConfigCommand::Delete { collection, key } if is_red_config_collection(collection) => {
+                self.authorize_keyed_red_config_write(key)?;
+                Some(key.as_str())
+            }
+            _ => None,
+        };
+        let mut result = self.execute_config_command_versioned(raw_query, cmd);
+        if result.is_ok()
+            && red_config_key.is_some_and(|key| crate::auth::login_config::setting(key).is_some())
+        {
+            self.reload_login_settings();
+        }
+        // Reads of red.config redact sensitive values for non-admins, like
+        // SHOW CONFIG.
+        let red_config_read = match cmd {
+            ConfigCommand::Get { collection, .. }
+            | ConfigCommand::Resolve { collection, .. }
+            | ConfigCommand::History { collection, .. }
+            | ConfigCommand::List { collection, .. }
+            | ConfigCommand::Watch { collection, .. } => is_red_config_collection(collection),
+            _ => false,
+        };
+        if red_config_read {
+            if let Ok(output) = result.as_mut() {
+                self.redact_sensitive_config_records(&mut output.result);
+            }
+        }
+        result
+    }
+
+    fn execute_config_command_versioned(
+        &self,
+        raw_query: &str,
+        cmd: &reddb_rql::ast::ConfigCommand,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        use reddb_rql::ast::ConfigCommand;
         if let ConfigCommand::Put { collection, .. }
         | ConfigCommand::Rotate { collection, .. }
         | ConfigCommand::Delete { collection, .. } = cmd
@@ -210,7 +267,7 @@ impl RedDBRuntime {
             | ConfigCommand::History { collection, .. }
             | ConfigCommand::List { collection, .. }
             | ConfigCommand::Watch { collection, .. } => {
-                let snapshot = self.inner.db.catalog_model_snapshot();
+                let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
                 let Some(actual_model) = snapshot
                     .collections
                     .iter()
@@ -527,7 +584,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.store().delete(collection, id);
+            let _ = self.inner.db.snapshot().store().delete(collection, id);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -691,7 +748,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.store().delete(collection, id);
+            let _ = self.inner.db.snapshot().store().delete(collection, id);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -937,13 +994,13 @@ impl RedDBRuntime {
     }
 
     fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
             store
                 .create_collection(collection)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        if let Some(contract) = self.inner.db.collection_contract(collection) {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
                 CollectionModel::Config,
                 contract.declared_model,
@@ -952,7 +1009,7 @@ impl RedDBRuntime {
         }
         let now = current_unix_ms();
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(CollectionContract {
                 graph_contract: None,
                 name: collection.to_string(),
@@ -973,6 +1030,7 @@ impl RedDBRuntime {
                 timestamps_enabled: false,
                 context_index_enabled: false,
                 metrics_raw_retention_ms: None,
+                pg_publications: Vec::new(),
                 metrics_rollup_policies: Vec::new(),
                 metrics_tenant_identity: None,
                 metrics_namespace: None,
@@ -982,6 +1040,7 @@ impl RedDBRuntime {
                 session_key: None,
                 session_gap_ms: None,
                 retention_duration_ms: None,
+                retention_column: None,
                 analytical_storage: None,
 
                 ai_policy: None,
@@ -1021,7 +1080,7 @@ impl RedDBRuntime {
             ("tags".to_string(), config_tags_value(tags)),
         ];
         let mut row = RowData::new(Vec::new());
-        row.named = Some(fields.into_iter().collect());
+        row.named = Some(Box::new(fields.into_iter().collect()));
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -1037,7 +1096,7 @@ impl RedDBRuntime {
             return self.insert_vcs_state_version(collection, entity, previous);
         }
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .insert(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))
@@ -1084,7 +1143,7 @@ impl RedDBRuntime {
         include_superseded: bool,
         mut consume: impl FnMut(ConfigVersion),
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(());
         };
@@ -1149,7 +1208,7 @@ impl RedDBRuntime {
         }
         versions.sort_by_key(|(version, _)| *version);
         let drop_count = versions.len() - CONFIG_HISTORY_LIMIT;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for (_, id) in versions.into_iter().take(drop_count) {
             store
                 .delete(collection, id)
@@ -1601,6 +1660,13 @@ impl RedDBRuntime {
         }
         self.audit_log().record_event(builder.build());
     }
+}
+
+/// Whether `collection` names `red.config` (any spelling of it).
+fn is_red_config_collection(collection: &str) -> bool {
+    reddb_engine::storage::system_collection_names::canonical_or_self(
+        &collection.to_ascii_lowercase(),
+    ) == "red.config"
 }
 
 pub(super) fn validate_red_config_content_key(collection: &str, key: &str) -> RedDBResult<()> {

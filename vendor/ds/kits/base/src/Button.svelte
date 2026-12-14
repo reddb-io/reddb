@@ -20,15 +20,12 @@
     type ButtonVariant,
   } from "./button.variants";
   import { checkButtonName } from "./a11y";
-  import { warnDeprecated } from "./deprecation";
 
   interface Common {
     /** Emphasis. Defaults to `secondary`; choose `primary` for the leading action. */
     variant?: ButtonVariant;
     /** What the action means: the shared tone vocabulary (ADR 0026). Defaults to `neutral`. */
     tone?: ButtonTone;
-    /** @deprecated Renamed `tone` (ADR 0026); removed next release. */
-    intent?: ButtonTone;
     /** Control height and padding. Defaults to `md`. */
     size?: ButtonSize;
     /** Waiting state: keep the label, show a spinner, and become inert. */
@@ -57,7 +54,6 @@
   const {
     variant = "secondary",
     tone,
-    intent,
     size = "md",
     loading = false,
     block = false,
@@ -71,12 +67,6 @@
     children,
     ...rest
   }: Props = $props();
-
-  // `tone` wins; the deprecated `intent` is honoured for one release.
-  const resolvedTone = $derived<ButtonTone>(tone ?? intent ?? "neutral");
-  $effect(() => {
-    if (intent !== undefined) warnDeprecated("Button", `intent="${intent}"`, `tone="${intent}"`);
-  });
 
   // Wave 5A: an icon-only Button (no text) needs `aria-label` to be announced
   // as anything but "button". Checked once after mount, in development only.
@@ -108,7 +98,7 @@
   bind:this={element}
   {...(rest as Record<string, unknown>)}
   {...native}
-  class={button({ variant, tone: resolvedTone, size, block, class: className })}
+  class={button({ variant, tone: tone ?? "neutral", size, block, class: className })}
   aria-busy={loading ? "true" : undefined}
   aria-disabled={tag === "a" && inert ? "true" : undefined}
 >

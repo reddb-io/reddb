@@ -86,6 +86,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 || has_aggregate_projections(&effective_projections);
             let effective_filter = effective_join_filter(query);
             let join_strategy = join_strategy_hint(query);
+            let (left_field, right_field) = canonical_join_fields(query);
             details.insert(
                 "join_type".to_string(),
                 match query.join_type {
@@ -99,11 +100,11 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             );
             details.insert(
                 "left_field".to_string(),
-                field_ref_canonical_string(&query.on.left_field),
+                field_ref_canonical_string(left_field),
             );
             details.insert(
                 "right_field".to_string(),
-                field_ref_canonical_string(&query.on.right_field),
+                field_ref_canonical_string(right_field),
             );
             details.insert(
                 "left_expr_kind".to_string(),

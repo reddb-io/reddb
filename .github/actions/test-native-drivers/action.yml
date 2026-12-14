@@ -1,0 +1,110 @@
+name: Test C ABI drivers
+description: Run embedded driver smoke tests against the built Linux C ABI library.
+inputs:
+  ffi-library:
+    description: Absolute path to the built libreddb_ffi.so.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Require the built shared library
+      env:
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: test -f "$REDDB_FFI_LIBRARY"
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      with:
+        version: '0.14.1'
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      with:
+        go-version: '1.25'
+        cache-dependency-path: drivers/go/go.sum
+    - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+      with:
+        distribution: temurin
+        java-version: '17'
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+      with:
+        dotnet-version: '8.0.x'
+    - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+      with:
+        sdk: stable
+        problem-matcher: false
+    - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+      with:
+        php-version: '8.3'
+        extensions: curl, ffi, hash, json, openssl
+    - name: Go embedded single-file journey
+      working-directory: drivers/go
+      env:
+        REDDB_EMBEDDED_SMOKE: '1'
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: go test -run TestEmbeddedNativeABI -v .
+    - name: .NET embedded single-file journey
+      env:
+        REDDB_EMBEDDED_SMOKE: '1'
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: dotnet test drivers/dotnet/tests/Reddb.Tests/Reddb.Tests.csproj --filter FullyQualifiedName~EmbeddedTests
+    - name: Java embedded single-file journey
+      working-directory: drivers/java
+      env:
+        REDDB_EMBEDDED_SMOKE: '1'
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: ./gradlew test --tests dev.reddb.EmbeddedTest
+    - name: Kotlin embedded single-file journey
+      working-directory: drivers/kotlin
+      env:
+        REDDB_EMBEDDED_SMOKE: '1'
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: ./gradlew test --tests dev.reddb.EmbeddedTest
+    - name: Dart embedded single-file journey
+      working-directory: drivers/dart
+      env:
+        REDDB_EMBEDDED_SMOKE: '1'
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: |
+        dart pub get
+        dart test test/embedded_test.dart
+    - name: PHP embedded single-file journey
+      working-directory: drivers/php
+      env:
+        REDDB_EMBEDDED_SMOKE: '1'
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: |
+        composer install --no-interaction --no-progress
+        php -d ffi.enable=true vendor/bin/phpunit --filter EmbeddedTest
+    - name: C++ embedded single-file journey
+      env:
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: |
+        cmake -S drivers/cpp -B /tmp/reddb-cpp-embedded \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DREDDB_FFI_LIBRARY="$REDDB_FFI_LIBRARY"
+        cmake --build /tmp/reddb-cpp-embedded --target embedded_test -j2
+        LD_LIBRARY_PATH="$(dirname "$REDDB_FFI_LIBRARY")" \
+          ctest --test-dir /tmp/reddb-cpp-embedded -R '^embedded_test$' --no-tests=error --output-on-failure
+    - name: Zig connection routing contract
+      working-directory: drivers/zig
+      shell: bash
+      run: |
+        zig build test --summary all
+        zig build connect-contract --summary all
+    - name: Zig embedded single-file journey
+      working-directory: drivers/zig
+      env:
+        REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
+      shell: bash
+      run: |
+        ffi_root=/tmp/reddb-zig-ffi
+        mkdir -p "$ffi_root/include" "$ffi_root/lib"
+        cp "$GITHUB_WORKSPACE/crates/reddb-ffi/include/reddb.h" "$ffi_root/include/reddb.h"
+        cp "$REDDB_FFI_LIBRARY" "$ffi_root/lib/libreddb_ffi.so"
+        LD_LIBRARY_PATH="$ffi_root/lib" \
+          zig build embedded-test -Dreddb-ffi-dir="$ffi_root" --summary all

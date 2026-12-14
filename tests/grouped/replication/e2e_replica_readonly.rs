@@ -211,7 +211,7 @@ fn replica_internal_apply_path_remains_privileged() {
     let store = rt.db().store();
     let table_arc: Arc<str> = Arc::from("shipped");
     let mut row = RowData::new(Vec::new());
-    row.named = Some(
+    row.named = Some(Box::new(
         vec![
             ("id".to_string(), reddb_types::Value::Integer(7)),
             (
@@ -221,7 +221,7 @@ fn replica_internal_apply_path_remains_privileged() {
         ]
         .into_iter()
         .collect(),
-    );
+    ));
     let entity = UnifiedEntity::new(
         store.next_entity_id(),
         EntityKind::TableRow {

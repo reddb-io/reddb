@@ -487,31 +487,31 @@ function decodeFrame(buf) {
  * cross or share `data` events. Maintains a rolling accumulator
  * and yields one frame per `next()` call.
  */
-class FrameReader {
+export class FrameReader {
   constructor(socket) {
     this.chunks = []
     this.totalLen = 0
+    this.required = FRAME_HEADER_SIZE
     this.waiters = []
     this.error = null
     this.eof = false
     socket.on('data', (chunk) => {
+      if (this.error || this.eof) return
       // chunk is Buffer (Node) or Uint8Array (Bun/Deno)
       const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)
+      if (!u8.length) return
       this.chunks.push(u8)
       this.totalLen += u8.length
       this.#tryDeliver()
     })
-    socket.on('error', (err) => {
-      this.error = err
-      this.#flushWaiters()
-    })
+    socket.on('error', (err) => this.#fail(err))
     socket.on('end', () => {
       this.eof = true
-      this.#flushWaiters()
+      this.#tryDeliver()
     })
     socket.on('close', () => {
       this.eof = true
-      this.#flushWaiters()
+      this.#tryDeliver()
     })
   }
 
@@ -524,44 +524,38 @@ class FrameReader {
   }
 
   #tryDeliver() {
-    while (this.waiters.length > 0 && this.totalLen > 0) {
+    while (this.waiters.length > 0 && this.totalLen >= this.required) {
       const flat = this.#flatten()
       let frame
       try {
         frame = decodeFrame(flat)
       } catch (err) {
-        const w = this.waiters.shift()
-        w.reject(err)
+        this.#fail(err)
         return
       }
       if (frame == null) {
-        // Need more bytes — put the flattened buffer back as a
-        // single chunk so we don't keep flattening repeatedly.
-        this.chunks = [flat]
-        return
+        // decodeFrame validated the length. Leave the fragments queued
+        // until the entire body arrives instead of rejoining each prefix.
+        this.required = new DataView(flat.buffer, flat.byteOffset, 4).getUint32(0, true)
+        break
       }
-      this.chunks = [flat.subarray(frame.consumed)]
-      this.totalLen = this.chunks[0].length
+      this.required = FRAME_HEADER_SIZE
+      this.totalLen -= frame.consumed
+      this.chunks = this.totalLen ? [flat.subarray(frame.consumed)] : []
       const w = this.waiters.shift()
       w.resolve(frame)
     }
-    if (this.eof && this.waiters.length > 0 && this.totalLen === 0) {
-      const err = this.error ?? new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed')
-      while (this.waiters.length > 0) {
-        this.waiters.shift().reject(err)
-      }
+    if (this.eof && this.waiters.length > 0) {
+      this.#fail(new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed'))
     }
   }
 
-  #flushWaiters() {
-    if (this.waiters.length === 0) return
-    if (this.totalLen > 0) {
-      this.#tryDeliver()
-      return
-    }
-    const err = this.error ?? new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed')
+  #fail(err) {
+    this.error ??= err
+    this.chunks = []
+    this.totalLen = 0
     while (this.waiters.length > 0) {
-      this.waiters.shift().reject(err)
+      this.waiters.shift().reject(this.error)
     }
   }
 

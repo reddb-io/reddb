@@ -34,6 +34,9 @@ use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
+#[path = "ask_effective_permissions.rs"]
+mod effective_permissions;
+
 fn open_rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-planner-core")
 }
@@ -361,6 +364,7 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
         format!(r#"{{"intent":"factual","query":"{ranking}"}}"#),
         "Caixas [^1]".into(),
         r#"{"intent":"factual","tool":{"name":"reddb_catalog","arguments":{}}}"#.into(),
+        format!(r#"{{"intent":"factual","query":"{ranking}; {ranking};"}}"#),
         format!(r#"{{"intent":"factual","query":"{ranking} OFFSET 1;"}}"#),
         "Lotes [^1]".into(),
     ]);
@@ -392,6 +396,7 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
     );
     let trace = json(row, "reasoning");
     let steps = trace["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
     assert_eq!(steps[0]["tool"].as_str(), Some("reddb_catalog"));
     assert_eq!(steps[1]["tool"].as_str(), Some("reddb_final_query"));
     let sources = json(row, "sources_flat");
@@ -400,6 +405,8 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
         Some("lotes")
     );
     let calls = stub.chat_bodies();
+    assert_eq!(calls.len(), 6);
+    assert!(calls[4].contains("failed validation and was not executed"));
     assert!(calls[2].contains("Qual collection tem mais linhas?"));
     assert!(calls[2].contains("E a segunda maior?"));
     assert!(!calls[2].contains("Caixas [^1]"));

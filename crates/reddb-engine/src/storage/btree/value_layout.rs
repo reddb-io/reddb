@@ -16,7 +16,7 @@
 //!
 //! 1. `value.len() > MAX_VALUE_SIZE` → [`ValueLayoutError::ValueTooLarge`]
 //!    (no allocation, no LZ4 work).
-//! 2. `value.len() <= COMPRESSION_THRESHOLD` → inline raw.
+//! 2. Small values stay inline raw, except single-vector rows below the threshold.
 //! 3. Else try LZ4. If the selected raw/compressed bytes fit the native
 //!    leaf's `OVERFLOW_THRESHOLD` → inline with the matching flag.
 //! 4. Else spill via [`OverflowChain`], storing only the pointer in the
@@ -126,7 +126,7 @@ fn try_compression(value: &[u8]) -> bool {
             && single_vector_row(value) == Some(true))
 }
 
-// Experiment on single-column SQL rows. Only the encoding decision changes;
+// Only the encoding decision changes for single-column SQL rows;
 // the cell uses the existing compressed flag and ordinary read path.
 fn single_vector_row(value: &[u8]) -> Option<bool> {
     let frame = reddb_file::decode_native_entity_record_frame(value).ok()??;
@@ -184,7 +184,7 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
         return Ok(reddb_file::encode_btree_inline_raw(value));
     }
 
-    // Step 2: above the threshold, try LZ4. The codec returns Raw when
+    // Step 2: try LZ4. The codec returns Raw when
     // compression would not shrink the input.
     let (codec_flag, codec_bytes) = value_codec::encode(value);
 
@@ -310,6 +310,17 @@ mod small_vector_tests {
     use crate::storage::entity::{EntityId, UnifiedEntity};
     use crate::storage::metadata_codec::serialize_paged_entity_record;
     use reddb_types::Value;
+
+    #[test]
+    fn partial_entity_headers_and_non_rows_stay_raw() {
+        let magic = reddb_file::native_store::ENTITY_RECORD_MAGIC;
+        for raw in [&[][..], magic, b"short key", &[0; COMPRESSION_THRESHOLD]] {
+            assert!(!try_compression(raw));
+            let cell = encode_inline_without_pages(raw).unwrap().unwrap();
+            assert_eq!(cell, reddb_file::encode_btree_inline_raw(raw));
+            assert_eq!(cell.len(), projected_cell_len(raw));
+        }
+    }
 
     #[test]
     fn only_single_vector_rows_get_the_small_cell_trial() {

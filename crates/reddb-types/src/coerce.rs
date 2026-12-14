@@ -116,10 +116,10 @@ pub fn coerce(
         DataType::NodeRef => Ok(Value::NodeRef(input.to_owned())),
         DataType::EdgeRef => Ok(Value::EdgeRef(input.to_owned())),
         DataType::VectorRef => {
-            parse_scoped_ref(input, "vector:").map(|(name, id)| Value::VectorRef(name, id))
+            parse_scoped_ref(input, "vector:").map(|(name, id)| Value::VectorRef(name.into(), id))
         }
         DataType::RowRef => {
-            parse_scoped_ref(input, "row:").map(|(name, id)| Value::RowRef(name, id))
+            parse_scoped_ref(input, "row:").map(|(name, id)| Value::RowRef(name.into(), id))
         }
         DataType::DecimalText => {
             use crate::utils::json::{parse_json, JsonValue};
@@ -451,6 +451,111 @@ fn parse_boolean(input: &str) -> Result<Value, String> {
     }
 }
 
+/// PostgreSQL-style text for the SQL timestamp types. Native Display keeps
+/// its ISO representation for other transports and stored values.
+pub fn sql_timestamp_text(value: &Value) -> Option<String> {
+    sql_timestamp_text_with_offset(value, true)
+}
+
+pub fn sql_local_timestamp_text(value: &Value) -> Option<String> {
+    sql_timestamp_text_with_offset(value, false)
+}
+
+fn sql_timestamp_text_with_offset(value: &Value, with_offset: bool) -> Option<String> {
+    let (seconds, millis) = match value {
+        Value::Timestamp(seconds) => (*seconds, 0),
+        Value::TimestampMs(ms) => (ms.div_euclid(1000), ms.rem_euclid(1000)),
+        _ => return None,
+    };
+    let (year, month, day) = crate::types::unix_seconds_to_civil_date(seconds);
+    let (year, era) = if year <= 0 {
+        (1 - year, " BC")
+    } else {
+        (year, "")
+    };
+    let daytime = seconds.rem_euclid(86_400);
+    let (h, m, s) = (daytime / 3600, daytime / 60 % 60, daytime % 60);
+    let mut text = format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}");
+    if millis != 0 {
+        let fractional = format!(".{millis:03}");
+        text.push_str(fractional.trim_end_matches('0'));
+    }
+    if with_offset {
+        text.push_str("+00");
+    }
+    text.push_str(era);
+    Some(text)
+}
+
+pub fn cast_text_to_sql_json(input: &str) -> Result<Value, String> {
+    let json = crate::json::from_str::<crate::json::Value>(input)?;
+    Ok(Value::Json(json.to_string_compact().into_bytes()))
+}
+
+pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
+    let pieces = jiff::fmt::temporal::Pieces::parse(input.trim()).ok()?;
+    let datetime = pieces
+        .date()
+        .to_datetime(pieces.time().unwrap_or(jiff::civil::Time::MIN));
+    // SQL TIMESTAMP WITHOUT TIME ZONE deliberately discards an offset.
+    jiff::tz::Offset::UTC
+        .to_timestamp(datetime)
+        .ok()
+        .map(|timestamp| timestamp.as_millisecond())
+}
+
+pub fn sql_timestamp_at_time_zone(millis: i64, name: &str, local_input: bool) -> Option<i64> {
+    let zone = jiff::tz::TimeZone::get(name).ok()?;
+    let timestamp = jiff::Timestamp::from_millisecond(millis).ok()?;
+    let utc = jiff::tz::Offset::UTC;
+    let converted = if local_input {
+        // PostgreSQL shifts a time in a gap forward and chooses the
+        // later instant when there are two candidates during a fold.
+        zone.to_ambiguous_timestamp(utc.to_datetime(timestamp))
+            .later()
+            .ok()?
+    } else {
+        utc.to_timestamp(zone.to_datetime(timestamp)).ok()?
+    };
+    Some(converted.as_millisecond())
+}
+
+pub fn truncate_sql_timestamp(field: &str, millis: i64) -> Option<i64> {
+    let interval = match field.to_ascii_lowercase().as_str() {
+        "microseconds" | "milliseconds" => return Some(millis),
+        "second" => 1_000,
+        "minute" => 60_000,
+        "hour" => 3_600_000,
+        "day" => 86_400_000,
+        // ISO weeks start on Monday. The Unix epoch was a Thursday.
+        "week" => {
+            let days = millis.div_euclid(86_400_000);
+            return (days - (days + 3).rem_euclid(7)).checked_mul(86_400_000);
+        }
+        field => {
+            let (year, month, _) =
+                crate::types::unix_seconds_to_civil_date(millis.div_euclid(1000));
+            let (year, month) = match field {
+                "month" => (year, month),
+                "quarter" => (year, (month - 1) / 3 * 3 + 1),
+                "year" => (year, 1),
+                "decade" => (year.div_euclid(10) * 10, 1),
+                "century" => ((year - 1).div_euclid(100) * 100 + 1, 1),
+                "millennium" => ((year - 1).div_euclid(1000) * 1000 + 1, 1),
+                _ => return None,
+            };
+            let day =
+                jiff::civil::Date::new(i16::try_from(year).ok()?, i8::try_from(month).ok()?, 1)
+                    .ok()?;
+            return jiff::tz::Offset::UTC
+                .to_timestamp(day.to_datetime(jiff::civil::Time::MIN))
+                .ok()
+                .map(|timestamp| timestamp.as_millisecond());
+        }
+    };
+    millis.div_euclid(interval).checked_mul(interval)
+}
+
 fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
     // Try epoch ms first, then ISO datetime
     if let Ok(ms) = input.parse::<i64>() {
@@ -460,55 +565,19 @@ fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
 }
 
 fn parse_iso_datetime_ms(input: &str) -> Result<i64, String> {
-    // Parse "2024-03-15T14:30:00.123Z" or "2024-03-15T14:30:00Z"
-    let trimmed = input.trim().trim_end_matches('Z');
-    let (date_part, time_part) = trimmed
-        .split_once('T')
-        .ok_or("ISO datetime must contain 'T' separator")?;
-
-    let date_parts: Vec<&str> = date_part.split('-').collect();
-    if date_parts.len() != 3 {
-        return Err("date part must be YYYY-MM-DD".into());
+    let parts = jiff::fmt::temporal::Pieces::parse(input.trim()).map_err(|e| e.to_string())?;
+    if parts.time_zone_annotation().is_some() {
+        return Err("timestamp requires a numeric offset or UTC".into());
     }
-    let year: i32 = date_parts[0].parse().map_err(|_| "invalid year")?;
-    let month: u32 = date_parts[1].parse().map_err(|_| "invalid month")?;
-    let day: u32 = date_parts[2].parse().map_err(|_| "invalid day")?;
-    if !(1..=12).contains(&month) {
-        return Err("month must be 1-12".into());
-    }
-    if !(1..=31).contains(&day) {
-        return Err("day must be 1-31".into());
-    }
-
-    let (time_hms, millis) = if let Some((hms, ms_str)) = time_part.split_once('.') {
-        let ms: u32 = ms_str.parse().map_err(|_| "invalid milliseconds")?;
-        (hms, ms)
-    } else {
-        (time_part, 0)
-    };
-
-    let time_parts: Vec<&str> = time_hms.split(':').collect();
-    if time_parts.len() < 2 || time_parts.len() > 3 {
-        return Err("time must be HH:MM or HH:MM:SS".into());
-    }
-    let h: u32 = time_parts[0].parse().map_err(|_| "invalid hour")?;
-    let m: u32 = time_parts[1].parse().map_err(|_| "invalid minute")?;
-    let s: u32 = if time_parts.len() == 3 {
-        time_parts[2].parse().map_err(|_| "invalid second")?
-    } else {
-        0
-    };
-    if h > 23 || m > 59 || s > 59 {
-        return Err("invalid time".into());
-    }
-
-    let days = civil_days(year, month, day) as i64;
-    let total_ms = days * 86_400_000
-        + (h as i64) * 3_600_000
-        + (m as i64) * 60_000
-        + (s as i64) * 1000
-        + millis as i64;
-    Ok(total_ms)
+    let datetime = parts
+        .date()
+        .to_datetime(parts.time().ok_or("timestamp has no time")?);
+    parts
+        .to_numeric_offset()
+        .unwrap_or(jiff::tz::Offset::UTC)
+        .to_timestamp(datetime)
+        .map(|timestamp| timestamp.as_millisecond())
+        .map_err(|e| e.to_string())
 }
 
 fn parse_ipv4(input: &str) -> Result<Value, String> {
@@ -680,21 +749,13 @@ fn parse_money(input: &str) -> Result<Value, String> {
     if let (Ok(asset_code), Ok((minor_units, scale))) =
         (normalize_asset_code(left), parse_normalized_decimal(right))
     {
-        return Ok(Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        });
+        return Ok(Value::money(asset_code, minor_units, scale));
     }
 
     if let (Ok((minor_units, scale)), Ok(asset_code)) =
         (parse_normalized_decimal(left), normalize_asset_code(right))
     {
-        return Ok(Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        });
+        return Ok(Value::money(asset_code, minor_units, scale));
     }
 
     Err("money must combine a valid asset code and decimal amount".into())
@@ -729,7 +790,7 @@ fn parse_key_ref(input: &str) -> Result<Value, String> {
     if parts.len() != 2 {
         return Err("key ref must be 'collection:key'".into());
     }
-    Ok(Value::KeyRef(parts[0].to_string(), parts[1].to_string()))
+    Ok(Value::key_ref(parts[0], parts[1]))
 }
 
 fn parse_doc_ref(input: &str) -> Result<Value, String> {
@@ -738,7 +799,7 @@ fn parse_doc_ref(input: &str) -> Result<Value, String> {
         return Err("doc ref must be 'collection#id'".into());
     }
     let id: u64 = parts[1].parse().map_err(|_| "invalid doc id")?;
-    Ok(Value::DocRef(parts[0].to_string(), id))
+    Ok(Value::DocRef(parts[0].into(), id))
 }
 
 fn parse_ipv4_to_u32(input: &str) -> Result<u32, String> {
@@ -1590,40 +1651,19 @@ mod tests {
     #[test]
     fn test_coerce_money_asset_amount() {
         let val = coerce("BRL 10.99", DataType::Money, None).unwrap();
-        assert_eq!(
-            val,
-            Value::Money {
-                asset_code: "BRL".to_string(),
-                minor_units: 1099,
-                scale: 2,
-            }
-        );
+        assert_eq!(val, Value::money("BRL", 1099, 2));
     }
 
     #[test]
     fn test_coerce_money_amount_asset() {
         let val = coerce("0.00012345 BTC", DataType::Money, None).unwrap();
-        assert_eq!(
-            val,
-            Value::Money {
-                asset_code: "BTC".to_string(),
-                minor_units: 12345,
-                scale: 8,
-            }
-        );
+        assert_eq!(val, Value::money("BTC", 12345, 8));
     }
 
     #[test]
     fn test_coerce_money_normalizes_trailing_zeroes() {
         let val = coerce("USD:1.2300", DataType::Money, None).unwrap();
-        assert_eq!(
-            val,
-            Value::Money {
-                asset_code: "USD".to_string(),
-                minor_units: 123,
-                scale: 2,
-            }
-        );
+        assert_eq!(val, Value::money("USD", 123, 2));
     }
 
     #[test]
@@ -1631,14 +1671,7 @@ mod tests {
         let val = coerce("ETH 1.500", DataType::Money, None).unwrap();
         let bytes = val.to_bytes();
         let (recovered, _) = Value::from_bytes(&bytes).unwrap();
-        assert_eq!(
-            recovered,
-            Value::Money {
-                asset_code: "ETH".to_string(),
-                minor_units: 15,
-                scale: 1,
-            }
-        );
+        assert_eq!(recovered, Value::money("ETH", 15, 1));
         assert_eq!(recovered.display_string(), "ETH 1.5");
     }
 
@@ -1776,16 +1809,13 @@ mod tests {
     #[test]
     fn test_coerce_key_ref_valid() {
         let val = coerce("users:alice", DataType::KeyRef, None).unwrap();
-        assert_eq!(val, Value::KeyRef("users".to_string(), "alice".to_string()));
+        assert_eq!(val, Value::key_ref("users", "alice"));
     }
 
     #[test]
     fn test_coerce_key_ref_with_colon_in_key() {
         let val = coerce("cache:prefix:item", DataType::KeyRef, None).unwrap();
-        assert_eq!(
-            val,
-            Value::KeyRef("cache".to_string(), "prefix:item".to_string())
-        );
+        assert_eq!(val, Value::key_ref("cache", "prefix:item"));
     }
 
     #[test]
@@ -1798,7 +1828,7 @@ mod tests {
     #[test]
     fn test_coerce_doc_ref_valid() {
         let val = coerce("orders#42", DataType::DocRef, None).unwrap();
-        assert_eq!(val, Value::DocRef("orders".to_string(), 42));
+        assert_eq!(val, Value::DocRef("orders".into(), 42));
     }
 
     #[test]

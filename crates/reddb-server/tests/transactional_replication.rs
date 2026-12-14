@@ -386,3 +386,64 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
         .is_empty());
     assert!(logical_records(&reopened).is_empty());
 }
+
+#[test]
+fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_frontier() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let options = RedDBOptions::persistent(directory.path().join("primary_batch.rdb"))
+        .with_replication(ReplicationConfig::primary());
+    let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
+    primary
+        .execute_query("CREATE TABLE bulk_items (id INT, note TEXT)")
+        .expect("table should be created");
+
+    let values = (1..=50)
+        .map(|i| format!("({i}, 'row-{i}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    primary
+        .execute_query(&format!(
+            "INSERT INTO bulk_items (id, note) VALUES {values}"
+        ))
+        .expect("50-row autocommit insert should succeed");
+
+    // Follow with a single-row autocommit insert and verify outbox stays at 1 retained frontier row.
+    primary
+        .execute_query("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')")
+        .expect("single-row follow-up insert should succeed");
+
+    let mut outbox_rows = 0usize;
+    if let Some(manager) = primary.db().store().get_collection("red.storage.metadata") {
+        let _ = manager.try_for_each_entity(
+            usize::MAX,
+            &mut |entity: &reddb_server::storage::UnifiedEntity| {
+                if let reddb_server::storage::EntityData::Row(row) = &entity.data {
+                    if row.get_field("key").and_then(|v| v.as_text())
+                        == Some("replication.transaction_outbox")
+                    {
+                        outbox_rows += 1;
+                    }
+                }
+                true
+            },
+        );
+    }
+    assert_eq!(
+        outbox_rows, 1,
+        "already-published outbox rows must be retired atomically in the replacement WAL batch"
+    );
+
+    let records = logical_records(&primary);
+    let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
+    assert_eq!(lsns, (1..=51u64).collect::<Vec<_>>());
+
+    // Reopen must preserve all 51 logical records and continue allocating cleanly at LSN 52.
+    drop(primary);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
+    reopened
+        .execute_query("INSERT INTO bulk_items (id, note) VALUES (52, 'row-52')")
+        .expect("post-reopen insert should succeed");
+    let after_reopen = logical_records(&reopened);
+    assert_eq!(after_reopen.len(), 52);
+    assert_eq!(after_reopen.last().map(|r| r.lsn), Some(52));
+}

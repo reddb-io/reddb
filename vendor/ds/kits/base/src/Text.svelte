@@ -2,7 +2,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { warnDeprecated } from "./deprecation";
   import {
     defaultTextInk,
     text,
@@ -16,8 +15,6 @@
     role?: TextRole;
     /** Ink or secondary ink; a caption defaults to muted. */
     ink?: TextInk;
-    /** @deprecated Renamed `ink` (ADR 0026: `tone` is the semantic vocabulary); removed next release. */
-    tone?: TextInk;
     /** The element rendered: `p` (default), `span`, `div` or `small`. */
     as?: TextElement;
     /** Extra classes merged onto the rendered element, over its role styles. */
@@ -26,14 +23,10 @@
     children: Snippet;
   }
 
-  const { role = "body", ink, tone, as = "p", class: className, children, ...rest }: Props = $props();
+  const { role = "body", ink, as = "p", class: className, children, ...rest }: Props = $props();
 
-  // `ink` wins; the deprecated `tone` is honoured for one release.
-  const resolvedInk = $derived(ink ?? tone ?? defaultTextInk(role));
+  const resolvedInk = $derived(ink ?? defaultTextInk(role));
   const classes = $derived(text({ role, ink: resolvedInk, class: className }));
-  $effect(() => {
-    if (tone !== undefined) warnDeprecated("Text", `tone="${tone}"`, `ink="${tone}"`);
-  });
 </script>
 
 <!-- Static elements, never `<svelte:element>`: see Heading — a dynamic element

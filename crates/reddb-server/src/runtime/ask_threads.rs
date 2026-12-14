@@ -104,3 +104,76 @@ impl History {
         .to_string_compact()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::transaction::snapshot::Snapshot;
+
+    fn alice() -> EffectiveScope {
+        EffectiveScope {
+            tenant: Some("acme".into()),
+            auth_principal: Some(UserId::scoped("acme", "alice")),
+            identity: Some(("alice".into(), Role::Read)),
+            captured_snapshot: None,
+            snapshot: Snapshot {
+                xid: 1,
+                in_progress: Default::default(),
+            },
+            visible_collections: None,
+        }
+    }
+
+    #[test]
+    fn continuation_requires_the_credential_principal_effective_tenant_and_sql_identity() {
+        let threads = AskThreads::default();
+        let owner = alice();
+        let question = "Which collection is largest?";
+        let token = threads.finish(threads.open("new", &owner, question).unwrap(), question);
+        let follow_up = "And second?";
+        let unknown = Uuid::new_v4().to_string();
+        let denial = threads
+            .open(&unknown, &owner, follow_up)
+            .err()
+            .unwrap()
+            .to_string();
+        for foreign in [
+            EffectiveScope {
+                tenant: Some("other".into()),
+                ..alice()
+            },
+            EffectiveScope {
+                tenant: None,
+                ..alice()
+            },
+            EffectiveScope {
+                auth_principal: Some(UserId::scoped("other", "alice")),
+                ..alice()
+            },
+            EffectiveScope {
+                auth_principal: None,
+                ..alice()
+            },
+            EffectiveScope {
+                identity: Some(("bob".into(), Role::Read)),
+                ..alice()
+            },
+            EffectiveScope {
+                identity: Some(("alice".into(), Role::Write)),
+                ..alice()
+            },
+            EffectiveScope {
+                identity: None,
+                ..alice()
+            },
+        ] {
+            let err = threads
+                .open(&token, &foreign, follow_up)
+                .err()
+                .expect("foreign scope");
+            assert_eq!(err.to_string(), denial);
+        }
+        let history = threads.open(&token, &owner, follow_up).unwrap();
+        assert_eq!(history.questions, [question]);
+    }
+}

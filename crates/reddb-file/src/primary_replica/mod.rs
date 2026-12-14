@@ -7,6 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::embedded::{RdbFileError, RdbFileResult};
@@ -32,36 +33,67 @@ const RELAY_LOG_MANIFEST_MAGIC: &[u8; 8] = b"RDRELAY1";
 const RELAY_LOG_SEGMENT_MAGIC: &[u8; 8] = b"RDRSEG01";
 const TIMELINE_HISTORY_MAGIC: &[u8; 8] = b"RDTLINE1";
 const PRIMARY_REPLICA_ARTIFACT_VERSION: u16 = 1;
+const PRIMARY_WAL_SEGMENT_APPEND_VERSION: u16 = 2;
+const PRIMARY_WAL_V2_HEADER_BYTES: usize = 8 + 2 + 8 + 8 + 8 + 4;
 const WAL_RECORD_MAGIC: &[u8; 8] = b"RDWREC01";
 const WAL_RECORD_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 8 + 4 + 4 + 4 + 4;
 const CHECKSUM_LEN: usize = 4;
 const PRIMARY_REPLICA_CRASH_INJECT_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PrimaryReplicaFilePlan {
     pub root: PathBuf,
     pub timeline: TimelineId,
     pub segment_bytes: u64,
     pub retention: WalRetentionPolicy,
+    pub(crate) append_cache: Option<Arc<Mutex<PrimaryWalAppendCache>>>,
 }
+
+impl std::fmt::Debug for PrimaryReplicaFilePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrimaryReplicaFilePlan")
+            .field("root", &self.root)
+            .field("timeline", &self.timeline)
+            .field("segment_bytes", &self.segment_bytes)
+            .field("retention", &self.retention)
+            .finish()
+    }
+}
+
+impl PartialEq for PrimaryReplicaFilePlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.timeline == other.timeline
+            && self.segment_bytes == other.segment_bytes
+            && self.retention == other.retention
+    }
+}
+
+impl Eq for PrimaryReplicaFilePlan {}
 
 impl PrimaryReplicaFilePlan {
     pub fn new(root: impl Into<PathBuf>, timeline: TimelineId) -> Self {
         Self {
             root: root.into(),
             timeline,
-            segment_bytes: 64 * 1024 * 1024,
+            segment_bytes: 16_384,
             retention: WalRetentionPolicy::default(),
+            append_cache: None,
         }
     }
 
     pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
-        self.segment_bytes = bytes.max(1024 * 1024);
+        self.segment_bytes = bytes.max(1024);
         self
     }
 
     pub fn with_retention(mut self, retention: WalRetentionPolicy) -> Self {
         self.retention = retention;
+        self
+    }
+
+    pub fn with_append_cache(mut self, cache: Arc<Mutex<PrimaryWalAppendCache>>) -> Self {
+        self.append_cache = Some(cache);
         self
     }
 
@@ -723,6 +755,40 @@ mod tests {
 
         assert_eq!(segment.end_lsn, 3);
         assert_eq!(segment.records.len(), 2);
+    }
+
+    #[test]
+    fn wal_batch_preserves_bytes_across_segments_and_retries() {
+        let root = tempfile::tempdir().expect("fixture");
+        let batch = PrimaryReplicaFilePlan::new(root.path().join("batch"), TimelineId(1));
+        let single = PrimaryReplicaFilePlan::new(root.path().join("single"), TimelineId(1));
+        let boundary = batch.wal_segment_end_lsn(0);
+        let rows: Vec<_> = (boundary - 3..boundary + 9)
+            .map(|lsn| (lsn, b"value".as_slice()))
+            .collect();
+        for &(lsn, payload) in &rows {
+            single
+                .append_wal_record(lsn, payload)
+                .expect("single append");
+        }
+        batch
+            .append_wal_records(&rows[..2])
+            .expect("durable prefix");
+        batch
+            .append_wal_records(&rows)
+            .expect("retry and cross boundary");
+        batch.append_wal_records(&rows).expect("idempotent repeat");
+        let conflicting = [
+            (boundary + 9, b"new".as_slice()),
+            (boundary, b"conflict".as_slice()),
+        ];
+        assert!(batch.append_wal_records(&conflicting).is_err());
+        for lsn in [boundary - 1, boundary] {
+            assert_eq!(
+                fs::read(batch.wal_segment_path(lsn)).expect("batched bytes"),
+                fs::read(single.wal_segment_path(lsn)).expect("reference bytes")
+            );
+        }
     }
 
     #[test]
