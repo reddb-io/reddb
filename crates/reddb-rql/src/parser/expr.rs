@@ -238,13 +238,7 @@ impl<'a> Parser<'a> {
 
     /// Continue parsing an expression after the caller has already
     /// materialized the left-hand side atom.
-    #[inline]
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
-        // VALUES and argument lists usually end the expression at the
-        // first atom. Neither delimiter can start an expression suffix.
-        if matches!(self.peek(), Token::Comma | Token::RParen) {
-            return Ok(left);
-        }
         self.parse_expr_suffix(left, min_prec)
     }
 
@@ -258,7 +252,7 @@ impl<'a> Parser<'a> {
         self.enter_depth()?;
         let result = (|| {
             let left = self.parse_expr_unary()?;
-            self.continue_expr(left, min_prec)
+            self.parse_expr_suffix(left, min_prec)
         })();
         self.exit_depth();
         result
@@ -268,6 +262,14 @@ impl<'a> Parser<'a> {
         let max_infix_chain = self.depth.max_depth.saturating_mul(8).max(1);
         let mut infix_chain = 0usize;
         loop {
+            // List, projection and statement boundaries cannot start a
+            // suffix. Avoid moving the expression through the postfix parser.
+            if matches!(
+                self.peek(),
+                Token::Comma | Token::RParen | Token::From | Token::Semi | Token::Eof
+            ) {
+                break;
+            }
             // PostgreSQL casts bind tighter than unary operators. Regex uses
             // the same generic operator precedence as concatenation.
             let regex_precedence = BinOp::Concat.precedence();
