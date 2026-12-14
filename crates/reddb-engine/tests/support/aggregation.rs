@@ -41,6 +41,10 @@ pub const CASES: &[(&str, fn())] = &[
         aggregate_result_cases::grouped_columns_and_hidden_values,
     ),
     (
+        "aggregate_results_partitioned_order_and_pagination",
+        aggregate_result_cases::partitioned_groups_use_global_order_and_pagination,
+    ),
+    (
         "aggregate_results_empty_input_semantics",
         aggregate_result_cases::empty_input_semantics,
     ),
