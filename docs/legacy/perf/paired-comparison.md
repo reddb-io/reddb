@@ -38,6 +38,8 @@ gh workflow run perf-gate.yml --ref "$(git branch --show-current)" \
 
 The paired run builds the same hot-path benchmark source against each tree on one Ubuntu runner. The temporary base checkout receives only the benchmark file from the candidate. Review that file when it changes. The script discards one warm-up per binary, then alternates order for six pairs. Each run starts a new process. The `paired-hotpaths` artifact stores pairs in base, candidate order. Save it with the job summary, which identifies the revisions.
 
+The same artifact includes `writes.json` for the isolated ON CONFLICT and graph insert probes. Each has 24 same-binary pairs (AA) interleaved with 24 base/candidate pairs (AB). Compare the median of within-pair percentage changes and the number of slower samples. These diagnostics help interpret variance. They do not override the full-suite checks.
+
 * Compare structural limits on every pair. Inspect all timing warnings even when the workflow succeeds. `strict_timing=true` fails on any adverse paired median and keeps the historical gate's existing threshold for its separate baseline.
 * CPU seconds sum user and kernel time for the whole benchmark. Peak RSS is measured per process. Indexed HTTP SELECT P95 and P99 use the same 400 requests as P50. Review per-workload throughput and latency independently.
 * Repeat noisy runs on a quiet machine before attributing changes. Compare like workloads and retain both results. Passing the relative comparison still requires checking the existing truth suite and release tests.
@@ -45,7 +47,7 @@ The paired run builds the same hot-path benchmark source against each tree on on
 To rerun two already built benchmarks locally on Linux with GNU time, use the same benchmark source on both sides.
 
 ```sh
-python3 scripts/compare_hotpaths.py /path/to/base /path/to/candidate --output target/pairs.json
+python3 scripts/compare_hotpaths.py /path/to/base /path/to/candidate --output target/pairs.json --write-controls target/writes.json
 ```
 
 Before release, run the deployment, recovery and data integrity scenarios appropriate to the affected paths. The paired microbenchmarks do not exercise replica promotion, partitions or failover.

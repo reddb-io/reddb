@@ -13,12 +13,12 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import compare_hotpaths  # noqa: E402
 import perf_gate  # noqa: E402
-from unittest.mock import patch  # noqa: E402
 
 
 class PerfGateContractTests(unittest.TestCase):
@@ -32,6 +32,19 @@ class PerfGateContractTests(unittest.TestCase):
         with patch.object(compare_hotpaths, "run", side_effect=range(6)) as run:
             self.assertEqual(list(compare_hotpaths.collect("A", "B", 2)), [(2, 3), (5, 4)])
             self.assertEqual([c.args[0] for c in run.call_args_list], list("ABABBA"))
+
+    def test_write_controls_keep_the_same_binary_control_separate(self):
+        def sample(binary, probe):
+            key = {"05": "insert_on_conflict_100_ops_ms", "06": "graph_edge_insert_1k_ms"}[probe]
+            return {"latency": {key: {"A": 10, "B": 12}[binary]}}
+
+        with patch.object(compare_hotpaths, "run", side_effect=sample) as run:
+            results = compare_hotpaths.write_controls("A", "B", rounds=4)
+        self.assertEqual(len(results), 2)
+        for groups in results.values():
+            self.assertEqual(groups, {"AA": [(10, 10)] * 4, "AB": [(10, 12)] * 4})
+        self.assertEqual("".join(c.args[0] for c in run.call_args_list),
+                         ("AB" + "AAAB" + "AABA" + "ABAA" + "BAAA") * 2)
 
     def paired_inputs(self):
         sample = copy.deepcopy(self.baseline)

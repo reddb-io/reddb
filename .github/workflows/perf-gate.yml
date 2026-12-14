@@ -68,13 +68,16 @@ jobs:
           after=$(build)
           args=()
           if [[ "$STRICT" == true ]]; then args+=(--strict-timing); fi
-          python3 scripts/compare_hotpaths.py "$before" "$after" --output target/pairs.json "${args[@]}"
+          python3 scripts/compare_hotpaths.py "$before" "$after" --output target/pairs.json \
+            --write-controls target/writes.json "${args[@]}"
       - name: Save paired samples
         if: always() && inputs.compare_base != '' && hashFiles('target/pairs.json') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: paired-hotpaths
-          path: target/pairs.json
+          path: |
+            target/pairs.json
+            target/writes.json
       - name: Run Performance & Space Truth Gate
         if: success() || (failure() && inputs.compare_base != '' && hashFiles('target/pairs.json') != '')
         run: |

@@ -21,12 +21,15 @@ EXTRA = {
 }
 
 
-def run(binary):
+def run(binary, probe=None):
     # GNU time measures this child alone, including its threads. Never time Cargo.
     with tempfile.TemporaryDirectory() as tmp:
         result, usage = Path(tmp) / "metrics.json", Path(tmp) / "usage"
         env = dict(os.environ, LC_ALL="C", REDDB_BENCH_JSON=str(result))
-        env.pop("REDDB_BENCH_FILTER", None)
+        if probe is None:
+            env.pop("REDDB_BENCH_FILTER", None)
+        else:
+            env["REDDB_BENCH_FILTER"] = probe
         subprocess.run(["/usr/bin/time", "-f", "%U %S %M", "-o", usage, binary],
                        check=True, cwd=tmp, env=env, timeout=300)
         user, system, rss = map(float, usage.read_text().split())
@@ -88,11 +91,38 @@ def collect(base, candidate, count):
         yield a, b
 
 
+def write_controls(base, candidate, rounds=24):
+    """Interleave same-binary controls and candidate pairs for the two write probes."""
+    results = {}
+    for probe, key in (("05", "insert_on_conflict_100_ops_ms"), ("06", "graph_edge_insert_1k_ms")):
+        def measure(binary):
+            value = run(binary, probe)["latency"][key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"invalid {key}: {value}")
+            return value
+
+        measure(base)
+        measure(candidate)
+        groups = results[key] = {"AA": [], "AB": []}
+        # Balance both the order of groups and the order of binaries within each group.
+        for i in range(rounds):
+            order = ("AA", "AB") if i % 4 < 2 else ("AB", "AA")
+            for group in order:
+                other = base if group == "AA" else candidate
+                if i % 2:
+                    b, a = measure(other), measure(base)
+                else:
+                    a, b = measure(base), measure(other)
+                groups[group].append((a, b))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--write-controls", type=Path, help="save isolated A/A and A/B write samples")
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--tolerance-pct", type=float, default=0.0)
     parser.add_argument("--strict-timing", action="store_true")
@@ -101,9 +131,12 @@ def main():
         parser.error("use a positive even pair count for balanced ordering")
     if not math.isfinite(args.tolerance_pct) or args.tolerance_pct < 0:
         parser.error("invalid tolerance")
+    if args.write_controls and args.write_controls.resolve() == args.output.resolve():
+        parser.error("use separate files for full and isolated measurements")
     if args.base.samefile(args.candidate):
         parser.error("expected two distinct builds")
-    pairs = list(collect(args.base.resolve(), args.candidate.resolve(), args.pairs))
+    base, candidate = args.base.resolve(), args.candidate.resolve()
+    pairs = list(collect(base, candidate, args.pairs))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(pairs, indent=2), encoding="utf-8")
     rows, failures, warnings = compare(pairs, args.tolerance_pct)
@@ -114,6 +147,17 @@ def main():
         "", "| Metric | Base | Candidate | Delta | Status |", "|---|---:|---:|---:|---|",
         *rows, "", *[f"- {msg}" for msg in failures + warnings],
     ])
+    if args.write_controls:
+        args.write_controls.parent.mkdir(parents=True, exist_ok=True)
+        controls = write_controls(base, candidate)
+        args.write_controls.write_text(json.dumps(controls, indent=2), encoding="utf8")
+        report += "\n\n## Isolated writes (diagnostic)\n"
+        for key, groups in controls.items():
+            for group, samples in groups.items():
+                changes = [100 * (b / a - 1) for a, b in samples]
+                slower = sum(d > 0 for d in changes)
+                report += (f"\n- {key} {group} median paired delta {median(changes):+.2f}%"
+                           f" (slower in {slower}/{len(changes)})")
     print(report)
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf8") as out:
