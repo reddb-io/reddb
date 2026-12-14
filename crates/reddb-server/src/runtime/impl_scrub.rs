@@ -26,7 +26,8 @@ impl RedDBRuntime {
         background: bool,
         budget: Option<u64>,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let Some(path) = self.inner.db.path() else {
+        let db = self.db();
+        let Some(path) = db.path() else {
             return Err(RedDBError::InvalidOperation(
                 "SCRUB requires a persistent store".to_string(),
             ));

@@ -8,8 +8,7 @@ import os
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("content-length", "0"))
-        if length:
-            self.rfile.read(length)
+        request = json.loads(self.rfile.read(length)) if length else {}
         if self.path.endswith("/embeddings"):
             body = {
                 "model": "mock-embedding",
@@ -19,6 +18,25 @@ class Handler(BaseHTTPRequestHandler):
         else:
             prompt_tokens = int(os.environ.get("MOCK_AI_PROMPT_TOKENS", "1"))
             completion_tokens = int(os.environ.get("MOCK_AI_COMPLETION_TOKENS", "1"))
+            message = {"role": "assistant", "content": "mock response"}
+            finish_reason = "stop"
+            if any(tool["function"]["name"] == "reddb_final_query" for tool in request.get("tools", [])):
+                message = {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "fixture-query",
+                        "type": "function",
+                        "function": {
+                            "name": "reddb_final_query",
+                            "arguments": json.dumps({
+                                "sql": "SELECT name FROM red.collections LIMIT 1",
+                                "params": [],
+                                "purpose": "Read a visible collection",
+                            }),
+                        },
+                    }],
+                }
+                finish_reason = "tool_calls"
             body = {
                 "id": "chatcmpl-mock",
                 "object": "chat.completion",
@@ -26,8 +44,8 @@ class Handler(BaseHTTPRequestHandler):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": "mock response"},
-                        "finish_reason": "stop",
+                        "message": message,
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": {

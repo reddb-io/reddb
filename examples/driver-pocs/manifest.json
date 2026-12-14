@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "matrix": "docs/conformance/deployment-mode-matrix.json",
+  "matrix": "docs/legacy/conformance/deployment-mode-matrix.json",
   "journey": [
     "connect through the public facade",
     "create a table",

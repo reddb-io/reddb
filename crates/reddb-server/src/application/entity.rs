@@ -348,7 +348,12 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         self.runtime.create_timeseries_point(input)
     }
 
+    /// KV read for the user-facing surfaces (REST `kvs`, MCP). `red.config`
+    /// is refused here: it is read through the config API, which redacts
+    /// sensitive values for non-admins. Engine internals that resolve
+    /// config read it through the runtime port directly.
     pub fn get_kv(&self, collection: &str, key: &str) -> RedDBResult<Option<(Value, EntityId)>> {
+        crate::runtime::impl_kv::reject_red_config_kv(collection)?;
         self.runtime.get_kv(collection, key)
     }
 

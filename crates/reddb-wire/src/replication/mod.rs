@@ -23,9 +23,11 @@ pub use basebackup::{
 pub use bookmark::{BookmarkDecodeError, CausalBookmark};
 pub use catchup::{CatchupMode, CatchupModeReply};
 pub use change_record::{
-    change_record_json_value_to_string, parse_change_record_json_value, public_item_kind,
-    ChangeOperation, ChangeRecord, ChangeRecordJsonValue, RangeAdmitError, RangeAuthority,
-    DEFAULT_REPLICATION_TERM,
+    change_record_json_value_to_string, decode_change_batch_binary, encode_change_batch_binary,
+    encode_change_record_fragments, frame_change_record_fragments, parse_change_record_json_value,
+    public_item_kind, ChangeOperation, ChangeRecord, ChangeRecordJsonValue, RangeAdmitError,
+    RangeAuthority, CHANGE_BATCH_CODEC_RAW, CHANGE_BATCH_CODEC_ZSTD, CHANGE_BATCH_MAGIC,
+    CHANGE_BATCH_VERSION, DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD, DEFAULT_REPLICATION_TERM,
 };
 pub use range_stream::{
     classify_range_record, plan_range_catchup, RangeCatchupPlan, RangeProgressTracker,

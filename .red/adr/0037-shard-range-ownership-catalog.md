@@ -1,6 +1,6 @@
 # Shard/range Ownership Catalog
 
-Status: proposed
+Status: accepted / implemented
 
 RedDB multi-writer clustering uses explicit, versioned shard/range ownership
 catalog state as the source of truth for routing and failover. Each owned range
@@ -56,3 +56,20 @@ reject divergent history.
 - ADR 0032's WAL term framing must be extended or paired with range ownership
   epochs so stale owners cannot produce acceptable writes for a range they no
   longer own.
+
+## Implementation Status
+
+Implemented in `crates/reddb-server/src/cluster/ownership.rs`,
+`crates/reddb-server/src/cluster/live_coordinator.rs`,
+`crates/reddb-server/src/cluster/hot_mirror_failover.rs`, and
+`crates/reddb-server/src/cluster/archive_recovery.rs`:
+
+- Versioned `ShardOwnershipCatalog` transitions (`EstablishCollection`,
+  `UpdateRange`, `SplitRange`, `JoinMember`, `RegisterArchive`) are persisted in
+  `FileControlPlaneLog` (`DurableControlPlaneKind::OwnershipTransition`) and
+  replicated across voting quorum by `SupervisorNode`.
+- Public writes are fenced locally by `RangeAuthority` `(range_id, term,
+  ownership_epoch)` inside `LogicalChangeApplier::apply_fenced`.
+- Forced disaster recovery runs through `recover_archive_replica` with
+  `ForceTransitionCapability`, `OperatorReason`, RPO watermark evidence, and an
+  ownership-epoch bump.

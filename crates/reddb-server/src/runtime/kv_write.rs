@@ -22,6 +22,20 @@ pub(crate) fn create(
     input: CreateKvInput,
     previous: Option<EntityId>,
 ) -> RedDBResult<CreateEntityOutput> {
+    let collection = input.collection.clone();
+    let id = create_returning_id(runtime, input, previous)?;
+    Ok(CreateEntityOutput {
+        id,
+        entity: runtime.db().store().get(&collection, id),
+    })
+}
+
+pub(super) fn create_returning_id(
+    runtime: &RedDBRuntime,
+    input: CreateKvInput,
+    previous: Option<EntityId>,
+) -> RedDBResult<EntityId> {
+    super::impl_kv::reject_red_config_kv(&input.collection)?;
     let db = runtime.db();
     let contract = CollectionContractWriteEnforcer::new(runtime, &db, &input.collection);
     let vault = db
@@ -48,7 +62,7 @@ pub(crate) fn create(
         ));
     }
     let result = engine.apply(
-        collection.clone(),
+        collection,
         vec![super::mutation::MutationRow {
             fields,
             metadata: input.metadata,
@@ -56,11 +70,7 @@ pub(crate) fn create(
             vector_links: Vec::new(),
         }],
     )?;
-    let id = result.ids[0];
-    Ok(CreateEntityOutput {
-        id,
-        entity: db.store().get(&collection, id),
-    })
+    Ok(result.ids[0])
 }
 
 #[cfg(test)]

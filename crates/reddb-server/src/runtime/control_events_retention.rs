@@ -85,7 +85,7 @@ impl RedDBRuntime {
     /// contract and receive its sweeper deletes through the WAL.
     pub(crate) fn apply_control_events_retention(&self) -> RedDBResult<Option<u64>> {
         let window = self.control_events_retention_ms();
-        let db = &self.inner.db;
+        let db = self.inner.db.snapshot();
         if db.is_replica_role()
             || db
                 .store()
@@ -115,7 +115,13 @@ impl RedDBRuntime {
             return Ok(window);
         }
         db.save_collection_contract(contract)
-            .and_then(|_| db.persist_metadata())
+            .and_then(|_| {
+                if db.contract_save_publishes_immediately() {
+                    Ok(())
+                } else {
+                    db.persist_metadata()
+                }
+            })
             .map_err(|err| RedDBError::Internal(format!("{CONFIG_KEY}: {err}")))?;
         self.invalidate_result_cache();
         Ok(window)
@@ -166,7 +172,7 @@ mod tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use reddb::application::{CreateKvInput, EntityUseCases, ExecuteQueryInput};
+use reddb::application::ExecuteQueryInput;
 use reddb::runtime::ai::local_embedding::{
     clear_local_embedding_backend_for_tests, install_local_embedding_backend,
     LocalEmbeddingBackend, LocalEmbeddingRequest,
@@ -91,13 +91,11 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     let payload = format!(
         r#"{{"name":"{name}","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":{dimensions},"status":"installed","pull_policy":"if_missing"}}"#
     );
-    EntityUseCases::new(rt)
-        .create_kv(CreateKvInput {
-            collection: "red.config".to_string(),
-            key,
-            value: Value::text(payload),
-            metadata: Vec::new(),
-        })
+    // Model registry entries live in the config store, as production
+    // writes them; red.config is not a KV collection.
+    rt.db()
+        .store()
+        .try_set_config_tree(&key, &reddb::json::Value::String(payload))
         .expect("register model entry");
 }
 
@@ -253,13 +251,14 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
     // never silently fall back to a remote provider when the local
     // artifacts are missing.
     let payload = r#"{"name":"pending","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":2,"status":"registered","pull_policy":"never"}"#;
-    EntityUseCases::new(&rt)
-        .create_kv(CreateKvInput {
-            collection: "red.config".to_string(),
-            key: "ai.models.pending".to_string(),
-            value: Value::text(payload.to_string()),
-            metadata: Vec::new(),
-        })
+    // Model registry entries live in the config store, as production
+    // writes them; red.config is not a KV collection.
+    rt.db()
+        .store()
+        .try_set_config_tree(
+            &"ai.models.pending".to_string(),
+            &reddb::json::Value::String(payload.to_string()),
+        )
         .expect("register pending model");
 
     exec(

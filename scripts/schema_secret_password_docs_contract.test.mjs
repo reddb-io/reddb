@@ -10,8 +10,8 @@ function read(relativePath) {
 }
 
 test("schema reference documents SECRET and PASSWORD column types", () => {
-  const schema = read("docs/reference/schema.md");
-  const createTable = read("docs/query/create-table.md");
+  const schema = read("docs/legacy/reference/schema.md");
+  const createTable = read("docs/legacy/query/create-table.md");
   const runtimeTests = read("tests/grouped/multimodel_query/integration_entity_query.rs");
 
   assert.match(schema, /## Sensitive Column Types/);

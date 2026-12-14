@@ -1,0 +1,11537 @@
+//! Live multi-writer sharded cluster coordinator (Phase C — ADR 0037 / PRD #987).
+//!
+//! Wires the pure-domain cluster state machines (`ShardOwnershipCatalog`,
+//! 16,384 `blake3` hash slots, `plan_route`, `ForwardCoordinator`, `MovedRedirect`,
+//! `ReadFanout`, `WriteTransactionPlan`, `hot_mirror_failover`, and
+//! `LogicalChangeApplier::apply_fenced` range authority fencing) onto the live
+//! [`SupervisorNode`] gRPC mesh and [`RedDBRuntime`].
+//!
+//! Design invariants:
+//! - Every data node is simultaneously a **writer** for the hash-slot ranges it
+//!   owns and a **hot-mirror replica** for ranges owned by peer nodes.
+//! - Each node gets a unique non-zero 16-bit `EntityId` prefix (`1..=65535`) so
+//!   concurrent multi-writer inserts across nodes never collide in local stores.
+//! - Every ownership catalog mutation is serialized into
+//!   `DurableControlPlaneKind::OwnershipTransition` in `FileControlPlaneLog` and
+//!   replicated across quorum via `RedDbSupervisor::Heartbeat` (never user data,
+//!   ADR 0052).
+//! - Any-node routing (`plan_route`) forwards safe single-key point operations
+//!   over pooled HTTP/2 channels (`ForwardCoordinator`, max 1 hop) or returns a
+//!   typed `MOVED` redirect (`RedDBError::MovedRedirect`) when forwarding is
+//!   disabled, payload exceeds budget, or the operation is a transaction/stream.
+//! - Fencing always lives below routing: every local write verifies
+//!   `ShardOwnershipCatalog::admit_public_write` + live cluster lease, and every
+//!   replicated hot-mirror batch is fenced by `RangeAuthority` `(range_id, term,
+//!   ownership_epoch)` inside `LogicalChangeApplier::apply_fenced`.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::{Condvar, Mutex, RwLock};
+use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
+use reddb_grpc_proto::supervisor::{
+    ClusterArchiveShardDeleteReply, ClusterArchiveShardDeleteRequest,
+    ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
+    ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
+    ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
+    ClusterForwardRequest, ClusterMetricsWrite, ClusterPeerEndpoint, ClusterRangeBatchReply,
+    ClusterRangeBatchRequest, ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest,
+    RangeWatermark,
+};
+use reddb_rql::ast::{
+    BinOp, CompareOp, Expr, Filter, InsertQuery, KvCommand, Projection, QueryExpr, SelectItem,
+    TableQuery,
+};
+use reddb_rql::modes::{parse_multi, QueryMode};
+use reddb_types::Value;
+use reddb_wire::legacy::WireValue;
+use reddb_wire::redwire::{
+    decode_bulk_binary_payload, encode_bulk_binary_payload, BulkBinaryFlavor,
+};
+use reddb_wire::replication::{
+    decode_change_batch_binary, encode_change_batch_binary, encode_change_record_fragments,
+    frame_change_record_fragments, ChangeOperation, ChangeRecord, RangeAuthority,
+    DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+};
+use reddb_wire::MovedRedirect;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+use crate::api::{RedDBError, RedDBResult};
+use crate::application::ports::RuntimeEntityPort;
+use crate::cluster::archive_recovery::{
+    recover_archive_replica, ArchiveRecoveryMode, ArchiveRecoveryRequest, ArchivedRangeReplica,
+    RestoredArchiveReplica,
+};
+use crate::cluster::cross_range::{
+    KeyTarget, ReadFanoutBudget, ReadFanoutPolicy, WriteTransactionReject,
+};
+use crate::cluster::erasure::{decode_erasure_shards, encode_erasure_shards, ErasureShard};
+use crate::cluster::hot_mirror_failover::{
+    execute_hot_mirror_failover, plan_hot_mirror_failover, HotMirrorInputs,
+};
+use crate::cluster::identity::NodeIdentity;
+use crate::cluster::membership::ClusterId;
+use crate::cluster::move_range::{split_range, SplitSide};
+use crate::cluster::ownership::{
+    CollectionId, OwnershipEpoch, PlacementMetadata, RangeBound, RangeBounds, RangeId,
+    RangeOwnership, RangeRole, ShardKeyMode, ShardOwnershipCatalog,
+};
+use crate::cluster::ownership_force::{ForceTransitionCapability, OperatorReason};
+use crate::cluster::ownership_transition::{CatchUpEvidence, CommitWatermark};
+use crate::cluster::routing::{
+    ForwardCoordinator, RedirectReason, RequestOperation, RouteDecision, RoutedRequest,
+    RoutingPolicy,
+};
+use crate::cluster::slot::{hash_shard_key_to_slot, HashSlot, PRODUCTION_HASH_SLOT_COUNT};
+use crate::replication::logical::{
+    ApplyMode, LogicalApplyError, LogicalChangeApplier, RANGE_METRICS_FORMAT, RANGE_METRICS_KIND,
+};
+use crate::replication::supervisor::{ForwardQueryError, SupervisorNode, SupervisorPeer};
+use crate::replication::CommitPolicy;
+use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
+use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
+use crate::storage::{EntityId, UnifiedStore};
+
+mod failure_domains;
+mod managed;
+mod mirror_rebalance;
+use failure_domains::FailureDomains;
+use mirror_rebalance::RangeWriteState;
+
+const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
+pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
+pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
+const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
+
+thread_local! {
+    /// Re-entrancy guard preventing cluster interception when executing an
+    /// already-admitted local range write, local scatter leg, or DDL sync.
+    static IN_CLUSTER_LOCAL_EXEC: Cell<bool> = const { Cell::new(false) };
+}
+
+/// An advisory count, never a publication or durability fence. Register
+/// before waiting for storage so a checkpoint can see a blocked writer.
+struct ClusterWrite<'a>(&'a AtomicU64);
+
+impl Drop for ClusterWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct LocalExecGuard {
+    prev: bool,
+}
+
+impl LocalExecGuard {
+    fn enter() -> Self {
+        let prev = IN_CLUSTER_LOCAL_EXEC.with(|flag| {
+            let p = flag.get();
+            flag.set(true);
+            p
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for LocalExecGuard {
+    fn drop(&mut self) {
+        IN_CLUSTER_LOCAL_EXEC.with(|flag| flag.set(self.prev));
+    }
+}
+
+/// Returns `true` when the current thread is already inside a cluster-admitted
+/// local storage execution.
+pub(crate) fn in_cluster_local_exec() -> bool {
+    IN_CLUSTER_LOCAL_EXEC.with(Cell::get)
+}
+
+/// Network endpoints advertised by one cluster member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPeerInfo {
+    pub node_id: String,
+    pub grpc_addr: String,
+    pub http_addr: String,
+    pub redwire_addr: String,
+    pub is_witness: bool,
+}
+
+impl ClusterPeerInfo {
+    pub fn data(
+        node_id: impl Into<String>,
+        grpc_addr: impl Into<String>,
+        http_addr: impl Into<String>,
+        redwire_addr: impl Into<String>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            grpc_addr: normalize_http_url(&grpc_addr.into()),
+            http_addr: normalize_http_url(&http_addr.into()),
+            redwire_addr: redwire_addr.into(),
+            is_witness: false,
+        }
+    }
+
+    pub fn witness(node_id: impl Into<String>, grpc_addr: impl Into<String>) -> Self {
+        Self {
+            node_id: node_id.into(),
+            grpc_addr: normalize_http_url(&grpc_addr.into()),
+            http_addr: String::new(),
+            redwire_addr: String::new(),
+            is_witness: true,
+        }
+    }
+
+    pub fn identity(&self) -> NodeIdentity {
+        node_identity_for_id(&self.node_id)
+    }
+
+    pub fn to_supervisor_peer(&self) -> SupervisorPeer {
+        if self.is_witness {
+            SupervisorPeer::witness(&self.node_id, &self.grpc_addr)
+        } else {
+            SupervisorPeer::data(&self.node_id, &self.grpc_addr)
+        }
+    }
+
+    pub fn preferred_client_addr(&self) -> String {
+        if !self.http_addr.is_empty() {
+            self.http_addr.clone()
+        } else if !self.redwire_addr.is_empty() {
+            self.redwire_addr.clone()
+        } else {
+            self.grpc_addr.clone()
+        }
+    }
+}
+
+/// Configuration for booting a live multi-writer sharded cluster member.
+#[derive(Debug, Clone)]
+pub struct ClusterConfig {
+    pub cluster_id: String,
+    pub node_id: String,
+    pub grpc_advertise_addr: String,
+    pub http_advertise_addr: String,
+    pub redwire_advertise_addr: String,
+    pub peers: Vec<ClusterPeerInfo>,
+    pub replication_factor: usize,
+    /// Number of hash-slot ranges allocated per collection (`0` = auto `data_nodes * 2`).
+    pub ranges_per_collection: usize,
+    pub routing_policy: RoutingPolicy,
+    pub default_commit_policy: CommitPolicy,
+    /// How long a data peer must stay unreachable from the Supervisor leader
+    /// before automatic per-range hot-mirror failover promotes its ranges.
+    pub failover_unreachable_ms: u64,
+}
+
+impl ClusterConfig {
+    pub fn new(
+        cluster_id: impl Into<String>,
+        node_id: impl Into<String>,
+        grpc_advertise_addr: impl Into<String>,
+        http_advertise_addr: impl Into<String>,
+        redwire_advertise_addr: impl Into<String>,
+        peers: Vec<ClusterPeerInfo>,
+    ) -> Self {
+        Self {
+            cluster_id: cluster_id.into(),
+            node_id: node_id.into(),
+            grpc_advertise_addr: normalize_http_url(&grpc_advertise_addr.into()),
+            http_advertise_addr: normalize_http_url(&http_advertise_addr.into()),
+            redwire_advertise_addr: redwire_advertise_addr.into(),
+            peers,
+            replication_factor: 3,
+            ranges_per_collection: 0,
+            routing_policy: RoutingPolicy::forwarding(),
+            default_commit_policy: CommitPolicy::Quorum,
+            failover_unreachable_ms: 600,
+        }
+    }
+
+    pub fn with_replication_factor(mut self, rf: usize) -> Self {
+        self.replication_factor = rf.max(1);
+        self
+    }
+
+    pub fn with_ranges_per_collection(mut self, count: usize) -> Self {
+        self.ranges_per_collection = count;
+        self
+    }
+
+    pub fn with_routing_policy(mut self, policy: RoutingPolicy) -> Self {
+        self.routing_policy = policy;
+        self
+    }
+
+    pub fn with_default_commit_policy(mut self, policy: CommitPolicy) -> Self {
+        self.default_commit_policy = policy;
+        self
+    }
+
+    pub fn with_failover_unreachable_ms(mut self, ms: u64) -> Self {
+        self.failover_unreachable_ms = ms.max(120);
+        self
+    }
+
+    /// Resolve a live [`ClusterConfig`] from environment variables when
+    /// `REDDB_TOPOLOGY=cluster` or `REDDB_CLUSTER_PEERS` is set.
+    pub fn from_env(
+        default_node_id: &str,
+        default_grpc_addr: &str,
+        default_http_addr: &str,
+        default_redwire_addr: &str,
+    ) -> Result<Option<Self>, String> {
+        let topology_cluster = std::env::var("REDDB_TOPOLOGY")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cluster"));
+        let peers_raw = std::env::var("REDDB_CLUSTER_PEERS")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let sup_peers_raw = std::env::var("REDDB_SUPERVISOR_PEERS")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
+        if !topology_cluster && peers_raw.is_none() {
+            return Ok(None);
+        }
+
+        let node_id = std::env::var("REDDB_NODE_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_node_id.to_string());
+        let cluster_id = std::env::var("REDDB_CLUSTER_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "reddb-cluster".to_string());
+        let grpc_addr = std::env::var("REDDB_GRPC_ADVERTISE_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_grpc_addr.to_string());
+        let http_addr = std::env::var("REDDB_HTTP_ADVERTISE_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_http_addr.to_string());
+        let redwire_addr = std::env::var("REDDB_REDWIRE_ADVERTISE_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_redwire_addr.to_string());
+
+        let mut peers = if let Some(raw) = peers_raw {
+            parse_cluster_peers(&raw)?
+        } else if let Some(raw) = sup_peers_raw {
+            crate::replication::supervisor::parse_supervisor_peers(&raw)?
+                .into_iter()
+                .map(|p| {
+                    if matches!(p.kind, crate::replication::election::MemberKind::Witness) {
+                        ClusterPeerInfo::witness(p.id, p.addr)
+                    } else {
+                        ClusterPeerInfo::data(p.id, p.addr, "", "")
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Ensure self is represented with all advertised addresses.
+        let self_info = ClusterPeerInfo::data(
+            node_id.clone(),
+            grpc_addr.clone(),
+            http_addr.clone(),
+            redwire_addr.clone(),
+        );
+        if let Some(existing) = peers.iter_mut().find(|p| p.node_id == node_id) {
+            if existing.grpc_addr.is_empty() {
+                existing.grpc_addr = self_info.grpc_addr.clone();
+            }
+            if existing.http_addr.is_empty() {
+                existing.http_addr = self_info.http_addr.clone();
+            }
+            if existing.redwire_addr.is_empty() {
+                existing.redwire_addr = self_info.redwire_addr.clone();
+            }
+        } else {
+            peers.push(self_info);
+        }
+
+        let mut cfg = Self::new(
+            cluster_id,
+            node_id,
+            grpc_addr,
+            http_addr,
+            redwire_addr,
+            peers,
+        );
+
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_REPLICATION_FACTOR") {
+            if let Ok(rf) = raw.trim().parse::<usize>() {
+                cfg.replication_factor = rf.max(1);
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_RANGES_PER_COLLECTION") {
+            if let Ok(cnt) = raw.trim().parse::<usize>() {
+                cfg.ranges_per_collection = cnt;
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_ROUTING_POLICY") {
+            if raw.trim().eq_ignore_ascii_case("redirect_only")
+                || raw.trim().eq_ignore_ascii_case("redirect")
+            {
+                cfg.routing_policy = RoutingPolicy::redirect_only();
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_COMMIT_POLICY") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.default_commit_policy = CommitPolicy::parse_strict(trimmed)
+                    .ok_or_else(|| format!("REDDB_CLUSTER_COMMIT_POLICY: invalid policy `{trimmed}`"))?;
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_FAILOVER_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                cfg.failover_unreachable_ms = ms.max(120);
+            }
+        }
+        Ok(Some(cfg))
+    }
+
+    pub fn data_peers_sorted(&self) -> Vec<ClusterPeerInfo> {
+        let mut out: Vec<_> = self.peers.iter().filter(|p| !p.is_witness).cloned().collect();
+        out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        out.dedup_by(|a, b| a.node_id == b.node_id);
+        out
+    }
+
+    /// Deterministic 16-bit non-zero node tag (`1..=65535`) used as the upper
+    /// 16 bits of `EntityId` so concurrent writers never collide.
+    pub fn entity_id_node_tag(&self) -> u16 {
+        let sorted = self.data_peers_sorted();
+        if let Some(pos) = sorted.iter().position(|p| p.node_id == self.node_id) {
+            return ((pos as u16) + 1).max(1);
+        }
+        let digest = blake3::hash(self.node_id.as_bytes());
+        let raw = u16::from_be_bytes([digest.as_bytes()[0], digest.as_bytes()[1]]);
+        if raw == 0 {
+            1
+        } else {
+            raw
+        }
+    }
+}
+
+/// Parse `REDDB_CLUSTER_PEERS`:
+/// - Rich form: `node-1=grpc=http://127.0.0.1:5001;http=http://127.0.0.1:8001;wire=127.0.0.1:7001,node-2=...`
+/// - Simple form: `node-1=http://127.0.0.1:5001,node-2=http://127.0.0.1:5002,witness-1=http://127.0.0.1:5003|witness`
+pub fn parse_cluster_peers(raw: &str) -> Result<Vec<ClusterPeerInfo>, String> {
+    let mut peers = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (node_id_raw, spec) = entry.split_once('=').ok_or_else(|| {
+            format!("invalid cluster peer `{entry}` (expected `node_id=<addr-or-kv-spec>`)")
+        })?;
+        let node_id = node_id_raw.trim();
+        if node_id.is_empty() {
+            return Err(format!("cluster peer `{entry}` has an empty node_id"));
+        }
+        if spec.contains(';') || spec.starts_with("grpc=") || spec.starts_with("http=") {
+            let mut grpc_addr = String::new();
+            let mut http_addr = String::new();
+            let mut redwire_addr = String::new();
+            let mut is_witness = false;
+            for part in spec.split(';') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                if part.eq_ignore_ascii_case("witness") {
+                    is_witness = true;
+                    continue;
+                }
+                if let Some((k, v)) = part.split_once('=') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "grpc" => grpc_addr = normalize_http_url(v.trim()),
+                        "http" => http_addr = normalize_http_url(v.trim()),
+                        "wire" | "redwire" => redwire_addr = v.trim().to_string(),
+                        "role" | "kind" => is_witness = v.trim().eq_ignore_ascii_case("witness"),
+                        other => {
+                            return Err(format!(
+                                "unknown cluster peer attribute `{other}` in `{entry}`"
+                            ));
+                        }
+                    }
+                }
+            }
+            if grpc_addr.is_empty() {
+                return Err(format!("cluster peer `{entry}` is missing `grpc=<addr>`"));
+            }
+            peers.push(ClusterPeerInfo {
+                node_id: node_id.to_string(),
+                grpc_addr,
+                http_addr,
+                redwire_addr,
+                is_witness,
+            });
+        } else {
+            let (addr_part, is_witness) = match spec.rsplit_once('|') {
+                Some((addr, kind)) => (addr.trim(), kind.trim().eq_ignore_ascii_case("witness")),
+                None => (spec.trim(), false),
+            };
+            if is_witness {
+                peers.push(ClusterPeerInfo::witness(node_id, addr_part));
+            } else {
+                peers.push(ClusterPeerInfo::data(node_id, addr_part, "", ""));
+            }
+        }
+    }
+    Ok(peers)
+}
+
+/// Canonical `NodeIdentity` derived from a cluster `node_id`.
+pub fn node_identity_for_id(node_id: &str) -> NodeIdentity {
+    let subject = if node_id.contains('=') {
+        node_id.to_string()
+    } else {
+        format!("CN={node_id}")
+    };
+    NodeIdentity::from_certificate_subject(&subject)
+        .unwrap_or_else(|_| NodeIdentity::from_certificate_subject("CN=unknown").expect("valid"))
+}
+
+/// Extract the plain `node_id` from a `NodeIdentity` (`CN=node-1` -> `node-1`).
+pub fn node_id_from_identity(identity: &NodeIdentity) -> String {
+    let raw = identity.as_str();
+    raw.strip_prefix("CN=").unwrap_or(raw).to_string()
+}
+
+fn normalize_http_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Wire representation of one [`RangeOwnership`] persisted in `FileControlPlaneLog`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireRangeOwnership {
+    pub collection: String,
+    pub range_id: u64,
+    pub shard_key_mode: String,
+    pub slot_start: u16,
+    /// Exclusive upper slot (`PRODUCTION_HASH_SLOT_COUNT` = unbounded `RangeBound::Max`).
+    pub slot_end: u16,
+    pub owner_id: String,
+    pub hot_mirror_replicas: Vec<String>,
+    pub replication_factor: u16,
+    pub ownership_epoch: u64,
+    pub catalog_version: u64,
+}
+
+impl WireRangeOwnership {
+    pub fn from_range(range: &RangeOwnership) -> Self {
+        let slot_start = match range.bounds().lower() {
+            RangeBound::Min => 0,
+            RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
+            _ => 0,
+        };
+        let slot_end = match range.bounds().upper() {
+            RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+            RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
+            _ => PRODUCTION_HASH_SLOT_COUNT,
+        };
+        Self {
+            collection: range.collection().as_str().to_string(),
+            range_id: range.range_id().value(),
+            shard_key_mode: match range.shard_key_mode() {
+                ShardKeyMode::Hash => "hash".to_string(),
+                ShardKeyMode::Ordered => "ordered".to_string(),
+            },
+            slot_start,
+            slot_end,
+            owner_id: node_id_from_identity(range.owner()),
+            hot_mirror_replicas: range
+                .hot_mirror_replicas()
+                .iter()
+                .map(node_id_from_identity)
+                .collect(),
+            replication_factor: range.placement().replication_factor() as u16,
+            ownership_epoch: range.epoch().value(),
+            catalog_version: range.version().value(),
+        }
+    }
+
+    pub fn to_range_ownership(&self) -> Result<RangeOwnership, String> {
+        let collection = CollectionId::new(&self.collection).map_err(|e| e.to_string())?;
+        let mode = if self.shard_key_mode.eq_ignore_ascii_case("ordered") {
+            ShardKeyMode::Ordered
+        } else {
+            ShardKeyMode::Hash
+        };
+        let lower = if self.slot_start == 0 {
+            RangeBound::Min
+        } else {
+            RangeBound::key(self.slot_start.to_be_bytes())
+        };
+        let upper = if self.slot_end >= PRODUCTION_HASH_SLOT_COUNT {
+            RangeBound::Max
+        } else {
+            RangeBound::key(self.slot_end.to_be_bytes())
+        };
+        let bounds = RangeBounds::new(lower, upper).map_err(|e| e.to_string())?;
+        let owner = node_identity_for_id(&self.owner_id);
+        let replicas: Vec<NodeIdentity> = self
+            .hot_mirror_replicas
+            .iter()
+            .filter(|id| id.as_str() != self.owner_id.as_str())
+            .map(|id| node_identity_for_id(id))
+            .collect();
+        let placement =
+            PlacementMetadata::with_replication_factor(usize::from(self.replication_factor.max(1)));
+        let mut entry = RangeOwnership::establish(
+            collection,
+            RangeId::new(self.range_id),
+            mode,
+            bounds,
+            owner.clone(),
+            replicas.clone(),
+            placement,
+        );
+        // Advance epoch and version deterministically to match the replicated log record.
+        while entry.epoch().value() < self.ownership_epoch {
+            entry = entry.transfer_to(owner.clone(), replicas.clone());
+        }
+        while entry.version().value() < self.catalog_version {
+            entry = entry.update_replicas(replicas.clone());
+        }
+        Ok(entry)
+    }
+}
+
+/// Durable control-plane manifest describing a Reed-Solomon erasure-coded
+/// cold-tier archive replica of one cluster range (ADR 0045 / ADR 0086).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRangeArchiveManifest {
+    pub archive_id: String,
+    pub collection: String,
+    pub range_id: u64,
+    pub shard_column: String,
+    #[serde(default)]
+    pub ddl_sql: String,
+    pub records_count: u64,
+    pub watermark_term: u64,
+    pub watermark_lsn: u64,
+    pub ownership_epoch: u64,
+    pub raw_bytes_len: u64,
+    pub raw_crc32: u32,
+    pub compressed_bytes_len: u64,
+    pub compressed_crc32: u32,
+    pub data_shards: u8,
+    pub parity_shards: u8,
+    /// Ordered shard placement: index `i` is the `node_id` storing `shard_index = i`.
+    pub shard_nodes: Vec<String>,
+    pub total_erasure_bytes: u64,
+    pub created_at_ms: u64,
+}
+
+/// Outcome returned by [`LiveClusterCoordinator::backup_range_to_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeFileBackupOutcome {
+    pub archive_id: String,
+    pub collection: String,
+    pub range_id: u64,
+    pub path: String,
+    pub records_count: u64,
+    pub watermark_term: u64,
+    pub watermark_lsn: u64,
+    pub ownership_epoch: u64,
+    pub raw_bytes_len: u64,
+    pub compressed_bytes_len: u64,
+    pub raw_crc32: u32,
+    pub compressed_crc32: u32,
+}
+
+/// Outcome returned by [`LiveClusterCoordinator::restore_range_from_erasure_archive`]
+/// and [`LiveClusterCoordinator::restore_range_from_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeRestoreOutcome {
+    pub archive_id: String,
+    pub collection: String,
+    pub range_id: u64,
+    pub records_restored: u64,
+    pub restored_watermark_term: u64,
+    pub restored_watermark_lsn: u64,
+    pub latest_watermark_term: u64,
+    pub latest_watermark_lsn: u64,
+    pub is_zero_rpo: bool,
+    pub rpo_lsn: u64,
+    pub repaired_nodes: Vec<String>,
+    pub ownership_promoted_to: Option<String>,
+    pub new_ownership_epoch: u64,
+    pub data_shards_used: usize,
+    pub parity_shards_used: usize,
+    pub corrupt_shards_rejected: usize,
+}
+
+/// Binary file header for self-contained physical single-range backups (`RDAR` v1).
+const RANGE_BACKUP_MAGIC: [u8; 4] = *b"RDAR";
+const RANGE_BACKUP_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PhysicalRangeBackupHeader {
+    archive_id: String,
+    collection: String,
+    range_id: u64,
+    shard_column: String,
+    ddl_sql: String,
+    records_count: u64,
+    watermark_term: u64,
+    watermark_lsn: u64,
+    ownership_epoch: u64,
+    raw_bytes_len: u64,
+    raw_crc32: u32,
+    compressed_crc32: u32,
+    created_at_ms: u64,
+}
+
+fn default_tiering_enabled() -> bool {
+    true
+}
+
+fn default_tiering_min_rows() -> u64 {
+    1
+}
+
+/// Replicated per-collection automation policy governing cold-tier Reed-Solomon
+/// archival, archive retention rotation, and hot-range online auto-splitting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireTieringPolicy {
+    pub collection: String,
+    /// Initial full copies including the owner. Independent of background automation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_factor: Option<u16>,
+    /// At RF=3 the second hot mirror may spend more CPU compressing its pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compress_third_replica: bool,
+    #[serde(default = "default_tiering_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub data_shards: u8,
+    #[serde(default)]
+    pub parity_shards: u8,
+    #[serde(default)]
+    pub seal_interval_ms: u64,
+    #[serde(default = "default_tiering_min_rows")]
+    pub min_rows: u64,
+    #[serde(default)]
+    pub retain_archives_max: u32,
+    #[serde(default)]
+    pub auto_split_rows: u64,
+}
+
+impl WireTieringPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.collection.trim().is_empty() {
+            return Err("tiering policy requires a non-empty `collection`".to_string());
+        }
+        if self.replication_factor == Some(0) {
+            return Err("replication_factor must include at least the owner".to_string());
+        }
+        if self.compress_third_replica && self.replication_factor != Some(3) {
+            return Err("compress_third_replica requires replication_factor 3".to_string());
+        }
+        if self.seal_interval_ms > 0 || self.data_shards > 0 || self.parity_shards > 0 {
+            let total = usize::from(self.data_shards) + usize::from(self.parity_shards);
+            if self.data_shards == 0 || self.parity_shards == 0 || total > 255 {
+                return Err(format!(
+                    "invalid Reed-Solomon scheme {}+{} in tiering policy (require k >= 1, m >= 1, k+m <= 255)",
+                    self.data_shards, self.parity_shards
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Versioned control-plane payload persisted inside
+/// `DurableControlPlaneKind::OwnershipTransition`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClusterCatalogEvent {
+    EstablishCollection {
+        collection: String,
+        shard_column: String,
+        shard_key_mode: String,
+        ranges: Vec<WireRangeOwnership>,
+        #[serde(default)]
+        time_bucket_ns: Option<u64>,
+    },
+    UpdateRange {
+        range: WireRangeOwnership,
+    },
+    /// Atomic multi-range failover promotion emitted when an unreachable owner
+    /// loses all its ranges in a single control-plane proposal + `fsync`.
+    FailoverRanges {
+        ranges: Vec<WireRangeOwnership>,
+    },
+    RegisterPeers {
+        peers: Vec<ClusterPeerInfo>,
+    },
+    JoinMember {
+        peer: ClusterPeerInfo,
+    },
+    SplitRange {
+        retained: WireRangeOwnership,
+        moved: WireRangeOwnership,
+    },
+    RegisterArchive {
+        manifest: WireRangeArchiveManifest,
+    },
+    RemoveArchive {
+        archive_id: String,
+    },
+    SetTieringPolicy {
+        policy: WireTieringPolicy,
+    },
+}
+
+struct RangeMirrorState {
+    applier: LogicalChangeApplier,
+    /// Reorder buffer for pipelined concurrent range writes so out-of-order
+    /// HTTP/2 arrival drains sequentially into `LogicalChangeApplier::apply_fenced`.
+    pending: BTreeMap<u64, ChangeRecord>,
+    /// Small, already applied suffix available if this mirror becomes owner.
+    applied_tail: VecDeque<ChangeRecord>,
+    last_epoch: u64,
+    last_term: u64,
+}
+
+impl RangeMirrorState {
+    fn remember_applied(&mut self, records: Vec<ChangeRecord>, req: &ClusterRangeBatchRequest) {
+        // Move the decoded rows, never retain pending writes or an unbounded payload.
+        // Larger gaps and complex payloads still use the existing snapshot repair.
+        const KEEP: usize = 16;
+        let skip = records.len().saturating_sub(KEEP);
+        for rec in records.into_iter().skip(skip) {
+            if rec.collection != req.collection
+                || rec.range_id != Some(req.range_id)
+                || rec.ownership_epoch != Some(req.ownership_epoch)
+                || rec.entity_bytes.as_ref().map_or(0, Vec::capacity)
+                    + rec.collection.capacity()
+                    + rec.entity_kind.capacity()
+                    > 4096
+                || rec
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| !m.as_object().is_some_and(|o| o.is_empty()))
+                || rec.old_key.is_some()
+                || rec.publication.is_some()
+                || rec.refresh_records.is_some()
+            {
+                self.applied_tail.clear();
+                continue;
+            }
+            if self.applied_tail.len() == KEEP {
+                self.applied_tail.pop_front();
+            }
+            self.applied_tail.push_back(rec);
+        }
+    }
+
+    // While we own the range, our own durable writes do not pass through
+    // apply_fenced_batch. Keep its cursor contiguous across the next demotion.
+    fn record_owner_batch(
+        &mut self,
+        term: u64,
+        epoch: u64,
+        last_lsn: u64,
+        count: usize,
+    ) -> VecDeque<ChangeRecord> {
+        if term < self.last_term
+            || epoch < self.last_epoch
+            || self.applier.last_applied_lsn().checked_add(count as u64) != Some(last_lsn)
+        {
+            return VecDeque::new();
+        }
+        let mut tail = std::mem::take(&mut self.applied_tail);
+        if self.last_epoch.checked_add(1) != Some(epoch)
+            || tail.back().map(|r| r.lsn) != Some(self.applier.last_applied_lsn())
+        {
+            tail.clear();
+        }
+        if epoch > self.last_epoch {
+            self.pending.clear();
+        }
+        self.applier.set_snapshot_watermark(term, last_lsn);
+        self.last_epoch = epoch;
+        self.last_term = term;
+        tail
+    }
+
+    fn new() -> Self {
+        Self {
+            applier: LogicalChangeApplier::new(0),
+            pending: BTreeMap::new(),
+            applied_tail: VecDeque::new(),
+            last_epoch: 0,
+            last_term: 0,
+        }
+    }
+}
+
+struct RangeMirror {
+    state: Mutex<RangeMirrorState>,
+    applied_cv: Condvar,
+}
+
+impl RangeMirror {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RangeMirrorState::new()),
+            applied_cv: Condvar::new(),
+        }
+    }
+}
+
+/// Completion verdict returned from a per-`(collection, range_id, peer_addr)`
+/// ordered coalescing mirror shipper to synchronous (`QUORUM`/`AckN`/`RemoteWal`)
+/// writers waiting on their batch.
+#[derive(Debug, Clone)]
+enum MirrorShipOutcome {
+    Accepted,
+    Fenced(String),
+    Failed(String),
+}
+
+/// Poll the small set of replica replies in the writer's task. The ordered
+/// shippers own the RPCs, so reaching quorum never cancels replication.
+async fn wait_for_mirror_acks(
+    mut waiters: Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
+    needed: usize,
+    mut on_failure: impl FnMut(String),
+) -> (usize, Option<String>) {
+    use std::task::Poll;
+
+    let mut acks = 0;
+    let mut fence = None;
+    let replies = std::future::poll_fn(|cx| {
+        waiters.retain_mut(|rx| {
+            if acks >= needed {
+                return false;
+            }
+            match std::pin::Pin::new(rx).poll(cx) {
+                Poll::Pending => return true,
+                Poll::Ready(Err(_)) => {}
+                Poll::Ready(Ok(MirrorShipOutcome::Accepted)) => acks += 1,
+                Poll::Ready(Ok(MirrorShipOutcome::Fenced(msg))) => fence = Some(msg),
+                Poll::Ready(Ok(MirrorShipOutcome::Failed(err))) => on_failure(err),
+            }
+            false
+        });
+        if acks >= needed || waiters.is_empty() {
+            Poll::Ready((acks, fence.take()))
+        } else {
+            Poll::Pending
+        }
+    });
+    // A slow mirror can still apply this LSN after the writer stops waiting.
+    // An outstanding reply makes the result uncertain, even if another
+    // mirror fenced. Never roll back a possibly replicated insert here.
+    match tokio::time::timeout(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), replies).await {
+        Ok(result) => result,
+        Err(_) => {
+            on_failure("mirror acknowledgement timeout".into());
+            (acks, None)
+        }
+    }
+}
+
+/// One ordered batch queued for hot-mirror shipping (used by BOTH synchronous
+/// `QUORUM`/`AckN`/`RemoteWal` via `ack_tx = Some(..)` and asynchronous
+/// `CommitPolicy::Local` via `ack_tx = None`).
+struct MirrorShipItem {
+    term: u64,
+    ownership_epoch: u64,
+    record_count: u32,
+    /// Pre-encoded binary `ChangeRecord` fragments shared across all `RF - 1`
+    /// hot-mirror replicas via `Arc` (zero per-replica cloning, zero JSON/hex).
+    encoded_fragments: Arc<Vec<u8>>,
+    ack_tx: Option<tokio::sync::oneshot::Sender<MirrorShipOutcome>>,
+}
+
+/// Live multi-writer sharded cluster coordinator mounted on [`RedDBRuntime`] and
+/// [`SupervisorNode`].
+pub struct LiveClusterCoordinator {
+    config: ClusterConfig,
+    cluster_id: ClusterId,
+    local_identity: NodeIdentity,
+    supervisor: Arc<SupervisorNode>,
+    runtime: OnceLock<RedDBRuntime>,
+    tokio_handle: OnceLock<tokio::runtime::Handle>,
+    catalog: Arc<RwLock<ShardOwnershipCatalog>>,
+    shard_columns: RwLock<BTreeMap<String, String>>,
+    /// For time-bucketed hypertables (no `space_column`), stores `chunk_interval_ns`
+    /// so shard keys align to chunk boundaries `(ts_ns / interval) * interval`.
+    hypertable_time_buckets: RwLock<BTreeMap<String, u64>>,
+    /// Original DDL statements `(sql, shard_column)` for every cluster-created
+    /// collection/hypertable/timeseries so online `join_member` nodes automatically
+    /// receive schema definitions before backfill.
+    known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
+    peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
+    failure_domains: FailureDomains,
+    managed: managed::Reconciliation,
+    routing_policy: RwLock<RoutingPolicy>,
+    forward_coordinator: ForwardCoordinator,
+    /// Last committed `FileControlPlaneLog` entry index materialized locally.
+    applied_cp_index: AtomicU64,
+    active_writes: Arc<AtomicU64>,
+    /// Per-range local write serialization lock (`(collection, range_id)`) so
+    /// CDC delta capture and monotonic per-range LSN assignment never race on
+    /// the same range while different ranges run 100% concurrently.
+    range_write_locks: Mutex<HashMap<(String, u64), Arc<Mutex<RangeWriteState>>>>,
+    /// Serialize replacement snapshots on an owner without blocking writers.
+    mirror_rebalance: tokio::sync::Mutex<()>,
+    /// Monotonic per-range LSN generator for ranges owned by this node.
+    range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
+    /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
+    range_mirrors: Mutex<HashMap<(String, u64), Arc<RangeMirror>>>,
+    /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
+    /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
+    mirror_shippers:
+        Mutex<HashMap<(String, u64, String), tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
+    /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
+    /// (both as owner and as hot-mirror replica) — reported in heartbeats for
+    /// zero-RPO `plan_hot_mirror_failover`.
+    range_watermarks: RwLock<HashMap<(String, u64), (u64, u64, u64)>>,
+    /// Per-connection explicit transaction targets for cross-range write validation.
+    txn_targets: Mutex<HashMap<u64, Vec<KeyTarget>>>,
+    /// Guard preventing concurrent failover storms on the same dead peer.
+    failover_in_progress: Mutex<BTreeSet<String>>,
+    /// Guard preventing overlapping background self-healing reconciliation passes.
+    reconcile_in_progress: AtomicBool,
+    /// Timestamp (ms since `booted_at`) of the last reconciliation pass.
+    last_reconcile_ms: AtomicU64,
+    /// Tracks when a live hot-mirror first fell behind its owner so transient
+    /// in-flight writes never trigger unnecessary snapshot backfills while
+    /// stalled/rejoined replicas are healed promptly.
+    lag_first_seen: Mutex<HashMap<(String, String, u64), (Instant, u64)>>,
+    /// Total rows evicted locally after this node left a range's replica set.
+    evicted_range_rows_total: Arc<AtomicU64>,
+    /// Total range repairs/catch-ups completed by automatic self-healing.
+    healed_ranges_total: AtomicU64,
+    /// Replicated catalog of sealed cold-tier erasure-coded range archives keyed
+    /// by `archive_id`.
+    range_archives: RwLock<BTreeMap<String, WireRangeArchiveManifest>>,
+    /// Replicated per-collection cold-tier archival & hot-range auto-split
+    /// policies keyed by collection name.
+    tiering_policies: RwLock<BTreeMap<String, WireTieringPolicy>>,
+    /// Serialize policy changes with first placement on the control leader.
+    placement_proposal: tokio::sync::Mutex<()>,
+    /// Monotonic sequence suffix for auto-sealed archive IDs.
+    auto_seal_seq: AtomicU64,
+    /// Total cold-tier erasure archives sealed automatically by policy.
+    auto_sealed_archives_total: AtomicU64,
+    /// Total hot ranges automatically split by policy.
+    auto_splits_total: AtomicU64,
+    booted_at: Instant,
+}
+
+impl LiveClusterCoordinator {
+    pub fn new(config: ClusterConfig, supervisor: Arc<SupervisorNode>) -> Arc<Self> {
+        let cluster_id = ClusterId::new(&config.cluster_id)
+            .unwrap_or_else(|_| ClusterId::new("reddb-cluster").expect("valid default cluster id"));
+        let local_identity = node_identity_for_id(&config.node_id);
+        let mut peer_map: BTreeMap<_, _> = config.peers.iter()
+            .filter(|p| supervisor.is_voter(&p.node_id))
+            .map(|p| (p.node_id.clone(), p.clone()))
+            .collect();
+        if supervisor.is_voter(&config.node_id) {
+            peer_map.entry(config.node_id.clone()).or_insert_with(|| ClusterPeerInfo::data(
+                config.node_id.clone(),
+                config.grpc_advertise_addr.clone(),
+                config.http_advertise_addr.clone(),
+                config.redwire_advertise_addr.clone(),
+            ));
+        }
+        let forward_coordinator = ForwardCoordinator::new(config.routing_policy);
+        let routing_policy = RwLock::new(config.routing_policy);
+
+        let coord = Arc::new(Self {
+            config,
+            cluster_id,
+            local_identity,
+            supervisor: Arc::clone(&supervisor),
+            runtime: OnceLock::new(),
+            tokio_handle: OnceLock::new(),
+            catalog: Arc::new(RwLock::new(ShardOwnershipCatalog::new())),
+            shard_columns: RwLock::new(BTreeMap::new()),
+            hypertable_time_buckets: RwLock::new(BTreeMap::new()),
+            known_ddl_sqls: RwLock::new(BTreeMap::new()),
+            peers: RwLock::new(peer_map),
+            failure_domains: FailureDomains::from_env(),
+            managed: managed::Reconciliation::default(),
+            routing_policy,
+            forward_coordinator,
+            applied_cp_index: AtomicU64::new(0),
+            active_writes: Arc::new(AtomicU64::new(0)),
+            range_write_locks: Mutex::new(HashMap::new()),
+            mirror_rebalance: tokio::sync::Mutex::new(()),
+            range_lsn_counters: Mutex::new(HashMap::new()),
+            range_mirrors: Mutex::new(HashMap::new()),
+            mirror_shippers: Mutex::new(HashMap::new()),
+            range_watermarks: RwLock::new(HashMap::new()),
+            txn_targets: Mutex::new(HashMap::new()),
+            failover_in_progress: Mutex::new(BTreeSet::new()),
+            reconcile_in_progress: AtomicBool::new(false),
+            last_reconcile_ms: AtomicU64::new(0),
+            lag_first_seen: Mutex::new(HashMap::new()),
+            evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
+            healed_ranges_total: AtomicU64::new(0),
+            range_archives: RwLock::new(BTreeMap::new()),
+            tiering_policies: RwLock::new(BTreeMap::new()),
+            placement_proposal: tokio::sync::Mutex::new(()),
+            auto_seal_seq: AtomicU64::new(0),
+            auto_sealed_archives_total: AtomicU64::new(0),
+            auto_splits_total: AtomicU64::new(0),
+            booted_at: Instant::now(),
+        });
+        supervisor.attach_cluster_coordinator(&coord);
+        coord
+    }
+
+    /// Attach the local [`RedDBRuntime`] and Tokio handle, install this node's
+    /// collision-free 16-bit `EntityId` namespace prefix, and replay any
+    /// already-committed control-plane catalog entries from disk.
+    pub fn attach_runtime(
+        self: &Arc<Self>,
+        runtime: RedDBRuntime,
+        handle: tokio::runtime::Handle,
+    ) {
+        let tag = self.config.entity_id_node_tag();
+        runtime.db().store().set_cluster_entity_id_prefix(tag);
+        let _ = self.runtime.set(runtime.clone());
+        let _ = self.tokio_handle.set(handle);
+        runtime.attach_cluster_coordinator(Arc::clone(self));
+        self.sync_from_supervisor_log();
+    }
+
+    pub fn config(&self) -> &ClusterConfig {
+        &self.config
+    }
+
+    pub fn cluster_id(&self) -> &ClusterId {
+        &self.cluster_id
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.config.node_id
+    }
+
+    pub fn local_identity(&self) -> &NodeIdentity {
+        &self.local_identity
+    }
+
+    pub fn supervisor(&self) -> &Arc<SupervisorNode> {
+        &self.supervisor
+    }
+
+    pub fn set_routing_policy(&self, policy: RoutingPolicy) {
+        *self.routing_policy.write() = policy;
+    }
+
+    pub fn routing_policy(&self) -> RoutingPolicy {
+        *self.routing_policy.read()
+    }
+
+    pub fn catalog_snapshot(&self) -> ShardOwnershipCatalog {
+        self.catalog.read().clone()
+    }
+
+    fn track_write(&self) -> ClusterWrite<'_> {
+        self.active_writes.fetch_add(1, Ordering::Relaxed);
+        ClusterWrite(&self.active_writes)
+    }
+
+    /// Snapshot placement once per collection. Never hold catalog locks while
+    /// scanning rows or compressing values.
+    pub(crate) fn third_replica_rows(
+        &self,
+        collection: &str,
+    ) -> Option<crate::storage::unified::store::DenseCheckpointRows> {
+        if !self
+            .tiering_policies
+            .read()
+            .get(collection)?
+            .compress_third_replica
+        {
+            return None;
+        }
+        let id = CollectionId::new(collection).ok()?;
+        let mut slots = None;
+        for range in self.catalog.read().ranges_for(&id) {
+            if range.shard_key_mode() != ShardKeyMode::Hash
+                || range.placement().replication_factor() != 3
+                || range.hot_mirror_replicas().len() != 2
+                || range.hot_mirror_replicas()[1] != self.local_identity
+            {
+                continue;
+            }
+            let wire = WireRangeOwnership::from_range(range);
+            let mask =
+                slots.get_or_insert_with(|| vec![false; usize::from(PRODUCTION_HASH_SLOT_COUNT)]);
+            mask.get_mut(usize::from(wire.slot_start)..usize::from(wire.slot_end))?
+                .fill(true);
+        }
+        let slots = slots?;
+        let column = self.shard_column_for(collection);
+        let bucket = self.time_bucket_ns_for(collection);
+        let active_writes = Arc::clone(&self.active_writes);
+        Some(Box::new(move |entity| {
+            use reddb_file::native_value::ReplicaCompression;
+            let key = extract_entity_shard_key_for_collection(entity, &column, bucket)?;
+            if !slots[usize::from(hash_shard_key_to_slot(&key).value())] {
+                return None;
+            }
+            // Never sleep under the publication lock. Reduce work at the next
+            // row boundary, even when the write targets another collection.
+            Some(if active_writes.load(Ordering::Relaxed) == 0 {
+                ReplicaCompression::Dense
+            } else {
+                ReplicaCompression::Fast
+            })
+        }))
+    }
+
+    pub fn shard_column_for(&self, collection: &str) -> String {
+        self.shard_columns
+            .read()
+            .get(collection)
+            .cloned()
+            .unwrap_or_else(|| "id".to_string())
+    }
+
+    pub fn time_bucket_ns_for(&self, collection: &str) -> Option<u64> {
+        self.hypertable_time_buckets.read().get(collection).copied()
+    }
+
+    pub fn peer_info(&self, node_id: &str) -> Option<ClusterPeerInfo> {
+        self.peers.read().get(node_id).cloned()
+    }
+
+    pub fn forward_metrics(&self) -> crate::cluster::routing::ForwardMetricsSnapshot {
+        self.forward_coordinator.metrics()
+    }
+
+    pub fn evicted_range_rows_total(&self) -> u64 {
+        self.evicted_range_rows_total.load(Ordering::Relaxed)
+    }
+
+    pub fn healed_ranges_total(&self) -> u64 {
+        self.healed_ranges_total.load(Ordering::Relaxed)
+    }
+
+    /// Close all background mirror shipper channels on shutdown so spawned
+    /// shipper tasks exit promptly and release their `Arc<SupervisorNode>`.
+    pub(crate) fn clear_mirror_shippers(&self) {
+        self.mirror_shippers.lock().clear();
+    }
+
+    fn runtime_ref(&self) -> RedDBResult<&RedDBRuntime> {
+        self.runtime
+            .get()
+            .ok_or_else(|| RedDBError::Internal("cluster coordinator runtime not attached".into()))
+    }
+
+    fn block_on_cluster<F: Future>(&self, fut: F) -> RedDBResult<F::Output> {
+        if let Ok(current) = tokio::runtime::Handle::try_current() {
+            if matches!(
+                current.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ) {
+                // Cached peer channels must outlive a short-lived HTTP runtime.
+                let handle = self.tokio_handle.get().unwrap_or(&current);
+                return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+            }
+        }
+        let handle = self.tokio_handle.get().ok_or_else(|| {
+            RedDBError::Internal("cluster coordinator tokio handle not attached".into())
+        })?;
+        Ok(handle.block_on(fut))
+    }
+
+    /// Synchronize the local `ShardOwnershipCatalog` from committed
+    /// `FileControlPlaneLog` entries on the attached [`SupervisorNode`].
+    ///
+    /// Uses a lock-free atomic commit-index check on the hot path so queries
+    /// perform zero disk I/O whenever no new control-plane entry has committed.
+    pub fn sync_from_supervisor_log(&self) {
+        let latest_committed = self.supervisor.cached_control_plane_commit_index();
+        let already = self.applied_cp_index.load(Ordering::Acquire);
+        if latest_committed <= already {
+            return;
+        }
+        if let Ok((commit_index, entries)) = self.supervisor.control_log_entries() {
+            self.apply_committed_entries(commit_index, &entries);
+        }
+    }
+
+    /// Synchronize directly from a [`FileControlPlaneLog`] reference (called by
+    /// `SupervisorNode` on heartbeat replication and proposal commit).
+    pub fn sync_from_control_log(&self, log: &FileControlPlaneLog) {
+        if let Ok(state) = log.load_state() {
+            self.apply_committed_entries(state.commit_index, &state.entries);
+        }
+    }
+
+    fn apply_committed_entries(
+        &self,
+        commit_index: u64,
+        entries: &[reddb_file::DurableControlPlaneEntry],
+    ) {
+        let already = self.applied_cp_index.load(Ordering::Acquire);
+        if commit_index <= already {
+            return;
+        }
+        let mut max_applied = already;
+        for entry in entries {
+            if entry.index <= already || entry.index > commit_index {
+                continue;
+            }
+            if entry.kind == DurableControlPlaneKind::OwnershipTransition {
+                if let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload) {
+                    self.apply_catalog_event(event);
+                }
+            }
+            max_applied = max_applied.max(entry.index);
+        }
+        self.applied_cp_index.store(max_applied, Ordering::Release);
+    }
+
+    fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
+        match event {
+            ClusterCatalogEvent::EstablishCollection {
+                collection,
+                shard_column,
+                shard_key_mode,
+                ranges,
+                time_bucket_ns,
+            } => {
+                self.shard_columns
+                    .write()
+                    .insert(collection.clone(), shard_column);
+                if let Some(interval) = time_bucket_ns.filter(|&v| v > 0) {
+                    self.hypertable_time_buckets
+                        .write()
+                        .insert(collection.clone(), interval);
+                } else {
+                    self.hypertable_time_buckets.write().remove(&collection);
+                }
+                let mut catalog = self.catalog.write();
+                if let Ok(coll_id) = CollectionId::new(&collection) {
+                    let mode = if shard_key_mode.eq_ignore_ascii_case("ordered") {
+                        ShardKeyMode::Ordered
+                    } else {
+                        ShardKeyMode::Hash
+                    };
+                    let _ = catalog.declare_collection(coll_id, mode);
+                }
+                for wire_range in ranges {
+                    if let Ok(range) = wire_range.to_range_ownership() {
+                        let _ = catalog.apply_update(range);
+                    }
+                }
+            }
+            ClusterCatalogEvent::UpdateRange { range } => {
+                self.apply_range_updates_batch(vec![range]);
+            }
+            ClusterCatalogEvent::FailoverRanges { ranges } => {
+                self.apply_range_updates_batch(ranges);
+            }
+            ClusterCatalogEvent::RegisterPeers { peers } => {
+                if self.supervisor.inventory_id().is_some() {
+                    return;
+                }
+                let mut map = self.peers.write();
+                for peer in peers {
+                    self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
+                    map.insert(peer.node_id.clone(), peer);
+                }
+            }
+            ClusterCatalogEvent::JoinMember { peer } => {
+                if self.supervisor.inventory_id().is_some() && !self.config.peers.contains(&peer) {
+                    tracing::error!(node = %peer.node_id, "ignoring unconfigured cluster peer");
+                    return;
+                }
+                self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
+                self.peers.write().insert(peer.node_id.clone(), peer);
+            }
+            ClusterCatalogEvent::SplitRange { retained, moved } => {
+                let mut catalog = self.catalog.write();
+                // Narrow the retained child FIRST so the new moved child never
+                // overlaps the un-narrowed parent bounds (`RangeSplit` invariant).
+                if let Ok(ret_entry) = retained.to_range_ownership() {
+                    let _ = catalog.apply_update(ret_entry);
+                }
+                if let Ok(moved_entry) = moved.to_range_ownership() {
+                    let _ = catalog.apply_update(moved_entry);
+                }
+            }
+            ClusterCatalogEvent::RegisterArchive { manifest } => {
+                self.range_archives
+                    .write()
+                    .insert(manifest.archive_id.clone(), manifest);
+            }
+            ClusterCatalogEvent::RemoveArchive { archive_id } => {
+                self.range_archives.write().remove(&archive_id);
+            }
+            ClusterCatalogEvent::SetTieringPolicy { policy } => {
+                self.tiering_policies
+                    .write()
+                    .insert(policy.collection.clone(), policy);
+            }
+        }
+    }
+
+    fn apply_range_updates_batch(&self, ranges: Vec<WireRangeOwnership>) {
+        let mut left_ranges: Vec<(String, u64, u16, u16)> = Vec::new();
+        {
+            let mut catalog = self.catalog.write();
+            for range in ranges {
+                if let Ok(entry) = range.to_range_ownership() {
+                    let was_holder = catalog
+                        .range(entry.collection(), entry.range_id())
+                        .is_some_and(|prev| prev.role_of(&self.local_identity) != RangeRole::NoCopy);
+                    let now_holder = entry.role_of(&self.local_identity) != RangeRole::NoCopy;
+                    let coll_name = entry.collection().as_str().to_string();
+                    let rid = entry.range_id().value();
+                    if catalog.apply_update(entry).is_ok() && was_holder && !now_holder {
+                        left_ranges.push((coll_name, rid, range.slot_start, range.slot_end));
+                    }
+                }
+            }
+        }
+        for (coll_name, rid, slot_start, slot_end) in left_ranges {
+            self.range_watermarks
+                .write()
+                .remove(&(coll_name.clone(), rid));
+            self.range_mirrors.lock().remove(&(coll_name.clone(), rid));
+            // Offload disk-backed eviction off the heartbeat path so
+            // `handle_heartbeat` always responds in < 2ms even on large ranges.
+            if let (Some(handle), Ok(runtime)) = (self.tokio_handle.get(), self.runtime_ref()) {
+                let runtime = runtime.clone();
+                let catalog = Arc::clone(&self.catalog);
+                let local_id = self.local_identity.clone();
+                let shard_col = self.shard_column_for(&coll_name);
+                let time_bucket = self.time_bucket_ns_for(&coll_name);
+                let counter = Arc::clone(&self.evicted_range_rows_total);
+                handle.spawn_blocking(move || {
+                    evict_range_if_unowned_impl(
+                        &runtime,
+                        &catalog,
+                        &local_id,
+                        &coll_name,
+                        &shard_col,
+                        time_bucket,
+                        slot_start,
+                        slot_end,
+                        &counter,
+                    );
+                });
+            } else {
+                self.evict_range_if_unowned(&coll_name, slot_start, slot_end);
+            }
+        }
+    }
+
+    /// Snapshot of all local range watermarks to advertise on heartbeats.
+    pub fn local_range_watermarks_proto(&self) -> Vec<RangeWatermark> {
+        self.range_watermarks
+            .read()
+            .iter()
+            .map(|((collection, range_id), &(term, lsn, epoch))| RangeWatermark {
+                collection: collection.clone(),
+                range_id: *range_id,
+                applied_term: term,
+                applied_lsn: lsn,
+                applied_epoch: epoch,
+            })
+            .collect()
+    }
+
+    /// Build the `ClusterTopologyReply` protobuf payload (also used for HTTP
+    /// `GET /cluster/topology`).
+    pub fn build_topology_reply(&self, filter_collection: &str) -> ClusterTopologyReply {
+        self.sync_from_supervisor_log();
+        let catalog = self.catalog.read();
+        let peers_map = self.peers.read();
+        let shard_cols = self.shard_columns.read();
+        let snapshot = catalog.topology_snapshot();
+
+        let peers: Vec<ClusterPeerEndpoint> = peers_map
+            .values()
+            .map(|p| ClusterPeerEndpoint {
+                node_id: p.node_id.clone(),
+                grpc_addr: p.grpc_addr.clone(),
+                http_addr: p.http_addr.clone(),
+                redwire_addr: p.redwire_addr.clone(),
+                is_witness: p.is_witness,
+            })
+            .collect();
+
+        let mut ranges = Vec::new();
+        for range in snapshot.ranges() {
+            let coll_name = range.collection().as_str();
+            if !filter_collection.is_empty() && coll_name != filter_collection {
+                continue;
+            }
+            let owner_id = node_id_from_identity(range.owner());
+            let owner_peer = peers_map.get(&owner_id);
+            let slot_start = match range.bounds().lower() {
+                RangeBound::Min => 0u32,
+                RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                    u32::from(u16::from_be_bytes([bytes[0], bytes[1]]))
+                }
+                _ => 0,
+            };
+            let slot_end = match range.bounds().upper() {
+                RangeBound::Max => u32::from(PRODUCTION_HASH_SLOT_COUNT),
+                RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                    u32::from(u16::from_be_bytes([bytes[0], bytes[1]]))
+                }
+                _ => u32::from(PRODUCTION_HASH_SLOT_COUNT),
+            };
+            ranges.push(ClusterTopologyRange {
+                collection: coll_name.to_string(),
+                range_id: range.range_id().value(),
+                shard_key_mode: match range.shard_key_mode() {
+                    ShardKeyMode::Hash => "hash".to_string(),
+                    ShardKeyMode::Ordered => "ordered".to_string(),
+                },
+                slot_start,
+                slot_end,
+                owner_id: owner_id.clone(),
+                owner_grpc_addr: owner_peer.map(|p| p.grpc_addr.clone()).unwrap_or_default(),
+                owner_http_addr: owner_peer.map(|p| p.http_addr.clone()).unwrap_or_default(),
+                owner_redwire_addr: owner_peer
+                    .map(|p| p.redwire_addr.clone())
+                    .unwrap_or_default(),
+                hot_mirror_replicas: range
+                    .hot_mirror_replicas()
+                    .iter()
+                    .map(node_id_from_identity)
+                    .collect(),
+                ownership_epoch: range.epoch().value(),
+                catalog_version: range.version().value(),
+                shard_column: shard_cols
+                    .get(coll_name)
+                    .cloned()
+                    .unwrap_or_else(|| "id".to_string()),
+            });
+        }
+
+        ClusterTopologyReply {
+            cluster_id: self.cluster_id.as_str().to_string(),
+            supervisor_term: self.supervisor.current_term(),
+            catalog_version: snapshot.version().value(),
+            supervisor_leader_id: self.supervisor.leader_id().unwrap_or_default(),
+            supervisor_leader_addr: self.supervisor.leader_addr().unwrap_or_default(),
+            peers,
+            ranges,
+        }
+    }
+
+    /// JSON projection of the live sharded cluster topology for HTTP
+    /// `GET /cluster/topology` and smart clients.
+    pub fn topology_json(&self, filter_collection: &str) -> crate::json::Value {
+        let reply = self.build_topology_reply(filter_collection);
+        let peers_json: Vec<crate::json::Value> = reply
+            .peers
+            .iter()
+            .map(|p| {
+                let mut m = crate::json::Map::new();
+                m.insert("node_id".into(), crate::json::Value::String(p.node_id.clone()));
+                m.insert(
+                    "grpc_addr".into(),
+                    crate::json::Value::String(p.grpc_addr.clone()),
+                );
+                m.insert(
+                    "http_addr".into(),
+                    crate::json::Value::String(p.http_addr.clone()),
+                );
+                m.insert(
+                    "redwire_addr".into(),
+                    crate::json::Value::String(p.redwire_addr.clone()),
+                );
+                m.insert("is_witness".into(), crate::json::Value::Bool(p.is_witness));
+                if self.supervisor.inventory_id().is_some() {
+                    self.describe_placement(&p.node_id, &mut m);
+                }
+                crate::json::Value::Object(m)
+            })
+            .collect();
+
+        let ranges_json: Vec<crate::json::Value> = reply
+            .ranges
+            .iter()
+            .map(|r| {
+                let mut m = crate::json::Map::new();
+                m.insert(
+                    "collection".into(),
+                    crate::json::Value::String(r.collection.clone()),
+                );
+                m.insert("range_id".into(), crate::json::Value::Integer(r.range_id as i64));
+                m.insert(
+                    "shard_key_mode".into(),
+                    crate::json::Value::String(r.shard_key_mode.clone()),
+                );
+                m.insert(
+                    "shard_column".into(),
+                    crate::json::Value::String(r.shard_column.clone()),
+                );
+                m.insert(
+                    "slot_start".into(),
+                    crate::json::Value::Integer(r.slot_start as i64),
+                );
+                m.insert(
+                    "slot_end".into(),
+                    crate::json::Value::Integer(r.slot_end as i64),
+                );
+                m.insert(
+                    "owner_id".into(),
+                    crate::json::Value::String(r.owner_id.clone()),
+                );
+                m.insert(
+                    "owner_grpc_addr".into(),
+                    crate::json::Value::String(r.owner_grpc_addr.clone()),
+                );
+                m.insert(
+                    "owner_http_addr".into(),
+                    crate::json::Value::String(r.owner_http_addr.clone()),
+                );
+                m.insert(
+                    "owner_redwire_addr".into(),
+                    crate::json::Value::String(r.owner_redwire_addr.clone()),
+                );
+                m.insert(
+                    "hot_mirror_replicas".into(),
+                    crate::json::Value::Array(
+                        r.hot_mirror_replicas
+                            .iter()
+                            .cloned()
+                            .map(crate::json::Value::String)
+                            .collect(),
+                    ),
+                );
+                m.insert(
+                    "ownership_epoch".into(),
+                    crate::json::Value::Integer(r.ownership_epoch as i64),
+                );
+                m.insert(
+                    "catalog_version".into(),
+                    crate::json::Value::Integer(r.catalog_version as i64),
+                );
+                crate::json::Value::Object(m)
+            })
+            .collect();
+
+        let mut root = crate::json::Map::new();
+        root.insert(
+            "cluster_id".into(),
+            crate::json::Value::String(reply.cluster_id),
+        );
+        root.insert(
+            "node_id".into(),
+            crate::json::Value::String(self.config.node_id.clone()),
+        );
+        if self.supervisor.inventory_id().is_some() {
+            self.describe_membership(&mut root);
+        }
+        root.insert(
+            "slot_count".into(),
+            crate::json::Value::Integer(i64::from(PRODUCTION_HASH_SLOT_COUNT)),
+        );
+        root.insert(
+            "supervisor_term".into(),
+            crate::json::Value::Integer(reply.supervisor_term as i64),
+        );
+        root.insert(
+            "catalog_version".into(),
+            crate::json::Value::Integer(reply.catalog_version as i64),
+        );
+        root.insert(
+            "supervisor_leader_id".into(),
+            crate::json::Value::String(reply.supervisor_leader_id),
+        );
+        root.insert(
+            "supervisor_leader_addr".into(),
+            crate::json::Value::String(reply.supervisor_leader_addr),
+        );
+        root.insert(
+            "evicted_range_rows_total".into(),
+            crate::json::Value::Integer(self.evicted_range_rows_total() as i64),
+        );
+        root.insert(
+            "healed_ranges_total".into(),
+            crate::json::Value::Integer(self.healed_ranges_total() as i64),
+        );
+        root.insert(
+            "auto_sealed_archives_total".into(),
+            crate::json::Value::Integer(self.auto_sealed_archives_total() as i64),
+        );
+        root.insert(
+            "auto_splits_total".into(),
+            crate::json::Value::Integer(self.auto_splits_total() as i64),
+        );
+        let archives_json: Vec<crate::json::Value> = self
+            .range_archives
+            .read()
+            .values()
+            .filter(|a| filter_collection.is_empty() || a.collection == filter_collection)
+            .filter_map(|a| {
+                serde_json::to_string(a)
+                    .ok()
+                    .and_then(|s| crate::json::from_str(&s).ok())
+            })
+            .collect();
+        let tiering_policies_json: Vec<crate::json::Value> = self
+            .tiering_policies
+            .read()
+            .values()
+            .filter(|p| filter_collection.is_empty() || p.collection == filter_collection)
+            .filter_map(|p| {
+                serde_json::to_string(p)
+                    .ok()
+                    .and_then(|s| crate::json::from_str(&s).ok())
+            })
+            .collect();
+        root.insert("peers".into(), crate::json::Value::Array(peers_json));
+        root.insert("ranges".into(), crate::json::Value::Array(ranges_json));
+        root.insert("archives".into(), crate::json::Value::Array(archives_json));
+        root.insert(
+            "tiering_policies".into(),
+            crate::json::Value::Array(tiering_policies_json),
+        );
+        crate::json::Value::Object(root)
+    }
+
+    pub fn tiering_policies(&self) -> Vec<WireTieringPolicy> {
+        self.sync_from_supervisor_log();
+        self.tiering_policies.read().values().cloned().collect()
+    }
+
+    pub fn auto_sealed_archives_total(&self) -> u64 {
+        self.auto_sealed_archives_total.load(Ordering::Relaxed)
+    }
+
+    pub fn auto_splits_total(&self) -> u64 {
+        self.auto_splits_total.load(Ordering::Relaxed)
+    }
+
+    fn initial_replication_factor(&self, collection: &str, members: usize) -> usize {
+        self.tiering_policies
+            .read()
+            .get(collection)
+            .and_then(|p| p.replication_factor)
+            .map(usize::from)
+            .unwrap_or_else(|| self.config.replication_factor.clamp(1, members))
+    }
+
+    /// A follower may have built its placement before seeing a committed policy.
+    /// Check at the leader and retain the guard through the commit decision.
+    pub(crate) async fn guard_placement_proposal(
+        &self,
+        payload: &[u8],
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
+        use ClusterCatalogEvent::{EstablishCollection, SetTieringPolicy};
+        let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
+            Ok(ClusterCatalogEvent::RegisterPeers { .. }) if self.supervisor.inventory_id().is_some() => {
+                return Err("managed clusters require individual admission".into());
+            }
+            Ok(ClusterCatalogEvent::JoinMember { peer }) if self.supervisor.inventory_id().is_some() => {
+                self.check_inventory_peer(&peer)?;
+                return Ok(None);
+            }
+            Ok(event @ (SetTieringPolicy { .. } | EstablishCollection { .. })) => event,
+            _ => return Ok(None),
+        };
+        let guard = self.placement_proposal.lock().await;
+        self.sync_from_supervisor_log();
+        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
+        match proposal {
+            SetTieringPolicy { policy } => {
+                policy.validate()?;
+                if let Some(rf) = policy.replication_factor.map(usize::from) {
+                    if rf > members {
+                        return Err(format!(
+                            "replication_factor {rf} requires {rf} data members, only {members} configured"
+                        ));
+                    }
+                    let id = CollectionId::new(&policy.collection).map_err(|e| e.to_string())?;
+                    if self
+                        .catalog
+                        .read()
+                        .ranges_for(&id)
+                        .any(|range| range.placement().replication_factor() != rf)
+                    {
+                        return Err(format!(
+                            "cannot change replication_factor for already placed collection `{id}`"
+                        ));
+                    }
+                }
+            }
+            EstablishCollection {
+                collection, ranges, ..
+            } => {
+                let rf = self.initial_replication_factor(&collection, members);
+                if rf > members
+                    || ranges.iter().any(|r| {
+                        usize::from(r.replication_factor) != rf
+                            || r.hot_mirror_replicas.len() + 1 != rf
+                    })
+                {
+                    return Err(format!(
+                        "placement for `{collection}` must match replication_factor {rf} on the leader"
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(Some(guard))
+    }
+
+    /// Persist a collection-level cold-tier archival & hot-range auto-split
+    /// policy through the Supervisor control-plane log so every node (including
+    /// future leaders after failover) enforces it identically.
+    pub async fn set_tiering_policy(
+        self: &Arc<Self>,
+        mut policy: WireTieringPolicy,
+    ) -> RedDBResult<WireTieringPolicy> {
+        policy.collection = policy.collection.trim().to_string();
+        policy.validate().map_err(RedDBError::InvalidOperation)?;
+        let event = ClusterCatalogEvent::SetTieringPolicy {
+            policy: policy.clone(),
+        };
+        let payload =
+            serde_json::to_vec(&event).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(RedDBError::Internal)?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "cluster failed to commit SetTieringPolicy: {}",
+                reply.error
+            )));
+        }
+        // Apply in log order. A newer policy may already have committed.
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        loop {
+            self.sync_from_supervisor_log();
+            if self.applied_cp_index.load(Ordering::Acquire) >= reply.index {
+                return Ok(policy);
+            }
+            if Instant::now() >= deadline {
+                return Err(RedDBError::Internal(
+                    "tiering policy committed but local catalog has not caught up".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    pub fn set_tiering_policy_blocking(
+        self: &Arc<Self>,
+        policy: WireTieringPolicy,
+    ) -> RedDBResult<WireTieringPolicy> {
+        self.block_on_cluster(self.set_tiering_policy(policy))?
+    }
+
+    /// Partition a collection evenly across all active data members spanning
+    /// `0..16_384` hash slots. Explicit collection RF must fit the data
+    /// members. Only the inherited cluster default may be capped.
+    pub async fn ensure_collection_placed(
+        self: &Arc<Self>,
+        collection: &str,
+        shard_column: &str,
+    ) -> RedDBResult<()> {
+        self.ensure_collection_placed_with_options(collection, shard_column, None)
+            .await
+    }
+
+    pub async fn ensure_collection_placed_with_options(
+        self: &Arc<Self>,
+        collection: &str,
+        shard_column: &str,
+        time_bucket_ns: Option<u64>,
+    ) -> RedDBResult<()> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        if self.catalog.read().ranges_for(&coll_id).next().is_some() {
+            self.shard_columns
+                .write()
+                .entry(collection.to_string())
+                .or_insert_with(|| shard_column.to_string());
+            if let Some(interval) = time_bucket_ns.filter(|&v| v > 0) {
+                self.hypertable_time_buckets
+                    .write()
+                    .entry(collection.to_string())
+                    .or_insert(interval);
+            }
+            return Ok(());
+        }
+
+        let data_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness)
+            .cloned()
+            .collect();
+        if data_peers.is_empty() {
+            return Err(RedDBError::InvalidConfig(
+                "cluster has no data members configured".into(),
+            ));
+        }
+
+        let member_count = data_peers.len();
+        let num_ranges = if self.config.ranges_per_collection > 0 {
+            self.config.ranges_per_collection
+        } else {
+            member_count.max(1)
+        }
+        .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
+        let rf = self.initial_replication_factor(collection, member_count);
+        if rf > member_count {
+            return Err(RedDBError::InvalidConfig(format!(
+                "replication_factor {rf} for `{collection}` exceeds {member_count} data members"
+            )));
+        }
+
+        // Continue the round robin across collections so the remainder of
+        // every uneven split does not always land on the same data members.
+        let first_owner = self.catalog.read().range_count() % member_count;
+        let mut wire_ranges = Vec::with_capacity(num_ranges);
+        for idx in 0..num_ranges {
+            let slot_start = ((idx as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT))
+                / num_ranges as u32) as u16;
+            let slot_end = if idx + 1 == num_ranges {
+                PRODUCTION_HASH_SLOT_COUNT
+            } else {
+                (((idx + 1) as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT)) / num_ranges as u32)
+                    as u16
+            };
+            let owner_idx = (first_owner + idx) % member_count;
+            let owner_id = data_peers[owner_idx].node_id.clone();
+            let candidates = (1..member_count)
+                .map(|offset| data_peers[(owner_idx + offset) % member_count].node_id.as_str());
+            let replicas = self.failure_domains.mirrors(&owner_id, candidates, rf - 1);
+            if idx == 0
+                && replicas.iter().enumerate().any(|(i, id)| {
+                    let prior = std::iter::once(owner_id.as_str())
+                        .chain(replicas[..i].iter().map(String::as_str));
+                    self.failure_domains.occupied(id, prior)
+                })
+            {
+                tracing::warn!(
+                    collection,
+                    rf,
+                    "not enough distinct failure domains for all copies"
+                );
+            }
+            wire_ranges.push(WireRangeOwnership {
+                collection: collection.to_string(),
+                range_id: (idx + 1) as u64,
+                shard_key_mode: "hash".to_string(),
+                slot_start,
+                slot_end,
+                owner_id,
+                hot_mirror_replicas: replicas,
+                replication_factor: rf as u16,
+                ownership_epoch: 1,
+                catalog_version: 1,
+            });
+        }
+
+        let event = ClusterCatalogEvent::EstablishCollection {
+            collection: collection.to_string(),
+            shard_column: shard_column.to_string(),
+            shard_key_mode: "hash".to_string(),
+            ranges: wire_ranges,
+            time_bucket_ns,
+        };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
+
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose collection placement: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "collection placement not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+
+        // Wait briefly for the leader's heartbeat to replicate the committed
+        // entry to this follower if this node was not the leader.
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.catalog.read().ranges_for(&coll_id).next().is_some() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Fallback: apply directly if we received committed ack from leader.
+        self.apply_catalog_event(event);
+        Ok(())
+    }
+
+    /// Automatic per-range hot-mirror failover invoked by the Supervisor leader
+    /// when a data peer has been unreachable past `failover_unreachable_ms`.
+    pub async fn failover_unreachable_member(self: &Arc<Self>, dead_node_id: &str) -> usize {
+        if !self.supervisor.is_control_leader() {
+            return 0;
+        }
+        {
+            let mut active = self.failover_in_progress.lock();
+            if !active.insert(dead_node_id.to_string()) {
+                return 0;
+            }
+        }
+        struct ClearGuard<'a> {
+            set: &'a Mutex<BTreeSet<String>>,
+            id: String,
+        }
+        impl Drop for ClearGuard<'_> {
+            fn drop(&mut self) {
+                self.set.lock().remove(&self.id);
+            }
+        }
+        let _guard = ClearGuard {
+            set: &self.failover_in_progress,
+            id: dead_node_id.to_string(),
+        };
+
+        self.sync_from_supervisor_log();
+        let dead_identity = node_identity_for_id(dead_node_id);
+        // Once the batch has committed, later heartbeats for the same
+        // missing peer need no copies of the catalog or range watermarks.
+        let mut scratch = {
+            let catalog = self.catalog.read();
+            if !catalog.entries().any(|r| r.owner() == &dead_identity) {
+                return 0;
+            }
+            catalog.clone()
+        };
+        let live_peers = self
+            .supervisor
+            .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+        if live_peers.contains(dead_node_id) {
+            return 0;
+        }
+        let peer_wms = self.supervisor.peer_range_watermarks();
+        let local_wms = self.range_watermarks.read().clone();
+        let mut owner_load = BTreeMap::<NodeIdentity, usize>::new();
+        let mut owned_ranges = Vec::new();
+        for range in scratch.entries() {
+            if range.owner() == &dead_identity {
+                owned_ranges.push(range.clone());
+            } else {
+                *owner_load.entry(range.owner().clone()).or_default() += 1;
+            }
+        }
+
+        // Plan and apply ALL promotions for `dead_node_id` into one scratch
+        // catalog, then commit them in ONE atomic `FailoverRanges` quorum
+        // proposal + 1 `fsync` + 1 immediate heartbeat push (instead of N
+        // sequential proposals and waiting for the next heartbeat tick).
+        let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
+        let mut promoted_logs: Vec<(String, u64, String, String, u64, u64)> =
+            Vec::with_capacity(owned_ranges.len());
+
+        for range in owned_ranges {
+            let coll_name = range.collection().as_str().to_string();
+            let rid = range.range_id().value();
+
+            // Gather catch-up evidence from surviving hot-mirror replicas.
+            let mut candidates: Vec<(NodeIdentity, u64, u64)> = Vec::new();
+            let mut max_term = 1u64;
+            let mut max_lsn = 0u64;
+
+            for replica_id in range.hot_mirror_replicas() {
+                let rep_name = node_id_from_identity(replica_id);
+                if rep_name == dead_node_id {
+                    continue;
+                }
+                let is_alive = rep_name == self.config.node_id || live_peers.contains(&rep_name);
+                if !is_alive {
+                    continue;
+                }
+                let (term, lsn) = if rep_name == self.config.node_id {
+                    local_wms
+                        .get(&(coll_name.clone(), rid))
+                        .map(|&(t, l, _)| (t.max(1), l))
+                        .unwrap_or((1, 0))
+                } else {
+                    peer_wms
+                        .get(&(rep_name.clone(), coll_name.clone(), rid))
+                        .map(|&(t, l)| (t.max(1), l))
+                        .unwrap_or((1, 0))
+                };
+                if (term, lsn) > (max_term, max_lsn) {
+                    max_term = term;
+                    max_lsn = lsn;
+                }
+                candidates.push((replica_id.clone(), term, lsn));
+            }
+
+            if candidates.is_empty() {
+                continue;
+            }
+            let watermark = CommitWatermark {
+                term: max_term,
+                lsn: max_lsn,
+            };
+            let mut inputs = HotMirrorInputs::new(
+                &scratch,
+                range.collection().clone(),
+                range.range_id(),
+                watermark,
+            );
+            for (cand, term, lsn) in &candidates {
+                inputs = inputs.with_catch_up(CatchUpEvidence {
+                    candidate: cand.clone(),
+                    applied_term: *term,
+                    applied_lsn: *lsn,
+                });
+            }
+
+            let plan = match plan_hot_mirror_failover(&inputs) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection = %coll_name,
+                        range_id = rid,
+                        dead_node = %dead_node_id,
+                        error = %err,
+                        "hot-mirror failover planning skipped range"
+                    );
+                    continue;
+                }
+            };
+            // Only equally caught-up mirrors may compete on load. Include
+            // promotions already planned for other collections in this batch.
+            let Some(chosen) = plan
+                .eligible_candidates()
+                .iter()
+                .min_by_key(|id| (owner_load.get(*id).copied().unwrap_or(0), *id))
+            else {
+                continue;
+            };
+            match execute_hot_mirror_failover(&mut scratch, &plan, chosen) {
+                Ok(evidence) => {
+                    let Some(updated) =
+                        scratch.range(range.collection(), range.range_id()).cloned()
+                    else {
+                        continue;
+                    };
+                    promoted_wire.push(WireRangeOwnership::from_range(&updated));
+                    *owner_load.entry(chosen.clone()).or_default() += 1;
+                    promoted_logs.push((
+                        coll_name,
+                        rid,
+                        evidence.previous_owner.to_string(),
+                        evidence.promoted_owner.to_string(),
+                        evidence.epoch.previous.value(),
+                        evidence.epoch.new.value(),
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection = %coll_name,
+                        range_id = rid,
+                        error = %err,
+                        "hot-mirror failover transition failed"
+                    );
+                }
+            }
+        }
+
+        if promoted_wire.is_empty() {
+            return 0;
+        }
+        let promoted_count = promoted_wire.len();
+        let event = ClusterCatalogEvent::FailoverRanges {
+            ranges: promoted_wire,
+        };
+        let Ok(payload) = serde_json::to_vec(&event) else {
+            return 0;
+        };
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await;
+        if matches!(reply, Ok(ref r) if r.committed) {
+            // The supervisor already broadcasts the committed index before
+            // replying. A third round would wait on the same unavailable peer.
+            self.sync_from_supervisor_log();
+            for (coll_name, rid, prev, next, old_ep, new_ep) in promoted_logs {
+                tracing::info!(
+                    target: "reddb::cluster",
+                    collection = %coll_name,
+                    range_id = rid,
+                    previous_owner = %prev,
+                    promoted_owner = %next,
+                    old_epoch = old_ep,
+                    new_epoch = new_ep,
+                    batched_ranges = promoted_count,
+                    "automatic hot-mirror range failover committed"
+                );
+            }
+            promoted_count
+        } else {
+            0
+        }
+    }
+
+    /// Online cluster scale-out: register a newly booted node into the live
+    /// Supervisor quorum and cluster catalog without restarting existing nodes,
+    /// and replay all known collection/hypertable DDLs onto the new member.
+    pub async fn join_member(
+        self: &Arc<Self>,
+        peer: ClusterPeerInfo,
+    ) -> RedDBResult<ClusterTopologyReply> {
+        self.join_member_with_options(peer, false).await
+    }
+
+    /// Online cluster scale-out with optional automatic range splitting and
+    /// rebalancing (`auto_rebalance = true` immediately reorganizes ranges
+    /// across all live data nodes so the joining node starts serving traffic).
+    pub async fn join_member_with_options(
+        self: &Arc<Self>,
+        peer: ClusterPeerInfo,
+        auto_rebalance: bool,
+    ) -> RedDBResult<ClusterTopologyReply> {
+        if peer.node_id.trim().is_empty() || peer.grpc_addr.trim().is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "join_member requires non-empty `node_id` and `grpc_addr`".into(),
+            ));
+        }
+        let normalized = ClusterPeerInfo {
+            node_id: peer.node_id.trim().to_string(),
+            grpc_addr: normalize_http_url(&peer.grpc_addr),
+            http_addr: normalize_http_url(&peer.http_addr),
+            redwire_addr: peer.redwire_addr.trim().to_string(),
+            is_witness: peer.is_witness,
+        };
+        if self.supervisor.inventory_id().is_some() {
+            self.check_inventory_peer(&normalized).map_err(RedDBError::InvalidOperation)?;
+            if self.peer_info(&normalized.node_id).is_some() {
+                return Ok(self.build_topology_reply(""));
+            }
+            if !self.supervisor.matches_inventory(&normalized.to_supervisor_peer()).await {
+                return Err(RedDBError::InvalidOperation("candidate is unavailable or has a different inventory".into()));
+            }
+            if !self.supervisor.is_control_leader() || !self.supervisor.has_valid_cluster_lease() {
+                return Err(RedDBError::ReadOnly("managed admission requires a leased leader".into()));
+            }
+        }
+        let event = ClusterCatalogEvent::JoinMember {
+            peer: normalized.clone(),
+        };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize JoinMember: {err}")))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose JoinMember: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "JoinMember not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.peers.read().contains_key(&normalized.node_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        self.apply_catalog_event(event);
+
+        // Push every known collection / hypertable / timeseries DDL to the
+        // joining data node so schemas & HypertableRegistry specs are ready
+        // before any range backfill arrives.
+        if !normalized.is_witness {
+            let ddls: Vec<(String, String, String)> = self
+                .known_ddl_sqls
+                .read()
+                .iter()
+                .map(|(coll, (sql, shard_col))| (coll.clone(), sql.clone(), shard_col.clone()))
+                .collect();
+            let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+            for (coll, sql, shard_col) in ddls {
+                let req = ClusterDdlSyncRequest {
+                    collection: coll,
+                    sql,
+                    shard_column: shard_col,
+                    origin_node_id: self.config.node_id.clone(),
+                };
+                let _ = self
+                    .supervisor
+                    .send_replicate_range_ddl_rpc(&normalized.grpc_addr, req, timeout)
+                    .await;
+            }
+            if auto_rebalance {
+                let _ = self.rebalance_cluster_online(None).await?;
+            }
+        }
+
+        Ok(self.build_topology_reply(""))
+    }
+
+    /// Evict local entities in `(collection, slot_start..slot_end)` only if
+    /// their current catalog route on this node is `RangeRole::NoCopy`.
+    fn evict_range_if_unowned(&self, collection: &str, slot_start: u16, slot_end: u16) -> usize {
+        let Ok(runtime) = self.runtime_ref() else {
+            return 0;
+        };
+        let shard_col = self.shard_column_for(collection);
+        let time_bucket = self.time_bucket_ns_for(collection);
+        evict_range_if_unowned_impl(
+            runtime,
+            &self.catalog,
+            &self.local_identity,
+            collection,
+            &shard_col,
+            time_bucket,
+            slot_start,
+            slot_end,
+            &self.evicted_range_rows_total,
+        )
+    }
+
+    /// Evict all local entities in `[slot_start, slot_end)` of `collection`
+    /// prior to installing a fenced full-range snapshot so keys deleted while
+    /// this replica was offline never resurrect.
+    fn evict_range_slot_rows(&self, collection: &str, slot_start: u16, slot_end: u16) -> usize {
+        let Ok(runtime) = self.runtime_ref() else {
+            return 0;
+        };
+        let shard_col = self.shard_column_for(collection);
+        let time_bucket = self.time_bucket_ns_for(collection);
+        let db = runtime.db();
+        let store = db.store();
+        let Some(coll) = store.get_collection(collection) else {
+            return 0;
+        };
+        let mut to_delete = Vec::new();
+        coll.scan_for_each(None, |entity| {
+            if let Some(ent_key) =
+                extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
+            {
+                let slot = hash_shard_key_to_slot(&ent_key).value();
+                if slot >= slot_start && slot < slot_end {
+                    to_delete.push(entity.id);
+                }
+            }
+            true
+        });
+        if to_delete.is_empty() {
+            return 0;
+        }
+        let _guard = LocalExecGuard::enter();
+        match store.delete_batch(collection, &to_delete) {
+            Ok(deleted) => deleted.len(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Scan all placed collections and evict any local rows belonging to ranges
+    /// where this node's role is `RangeRole::NoCopy`.
+    pub fn evict_unowned_ranges(&self) -> usize {
+        self.sync_from_supervisor_log();
+        let targets: Vec<(String, u16, u16)> = {
+            let catalog = self.catalog.read();
+            catalog
+                .entries()
+                .filter(|r| r.role_of(&self.local_identity) == RangeRole::NoCopy)
+                .map(|r| {
+                    let wire = WireRangeOwnership::from_range(r);
+                    (wire.collection, wire.slot_start, wire.slot_end)
+                })
+                .collect()
+        };
+        let mut total = 0usize;
+        for (coll, s, e) in targets {
+            total += self.evict_range_if_unowned(&coll, s, e);
+        }
+        total
+    }
+
+    /// Quarantine (wipe) only the local rows belonging to `(collection, range_id)`
+    /// without modifying any other range or collection on this node (ADR 0045
+    /// isolated corrupt-range repair primitive).
+    pub fn quarantine_local_range_rows(&self, collection: &str, range_id: u64) -> usize {
+        self.sync_from_supervisor_log();
+        let Ok(coll_id) = CollectionId::new(collection) else {
+            return 0;
+        };
+        let bounds = {
+            let catalog = self.catalog.read();
+            catalog
+                .range(&coll_id, RangeId::new(range_id))
+                .map(|r| {
+                    let wire = WireRangeOwnership::from_range(r);
+                    (wire.slot_start, wire.slot_end)
+                })
+        };
+        match bounds {
+            Some((slot_start, slot_end)) => {
+                self.evict_range_slot_rows(collection, slot_start, slot_end)
+            }
+            None => 0,
+        }
+    }
+
+    /// Stream a fenced binary full-range snapshot of `(collection, range_id)`
+    /// from THIS node (must be owner or hot-mirror) to `target_grpc_addr`.
+    /// Returns `(records_sent, snapshot_lsn)`.
+    pub async fn stream_range_snapshot_to_peer(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        target_node_id: &str,
+        target_grpc_addr: &str,
+    ) -> RedDBResult<(u64, u64)> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let range = {
+            let catalog = self.catalog.read();
+            catalog
+                .range(&coll_id, RangeId::new(range_id))
+                .cloned()
+                .ok_or_else(|| {
+                    RedDBError::InvalidOperation(format!(
+                        "range {collection}/{range_id} not found for backfill"
+                    ))
+                })?
+        };
+        if range.role_of(&self.local_identity) == RangeRole::NoCopy {
+            return Err(RedDBError::InvalidOperation(format!(
+                "node `{}` holds no copy of {collection}/{range_id} for backfill",
+                self.config.node_id
+            )));
+        }
+        self.stream_snapshot(&range, target_node_id, target_grpc_addr)
+            .await
+    }
+
+    async fn stream_snapshot(
+        &self,
+        range: &RangeOwnership,
+        target_node_id: &str,
+        target_grpc_addr: &str,
+    ) -> RedDBResult<(u64, u64)> {
+        let collection = range.collection().as_str();
+        let range_id = range.range_id().value();
+        // Ensure collection/hypertable DDL is installed on target first.
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let ddl_opt = self.known_ddl_sqls.read().get(collection).cloned();
+        if let Some((sql, shard_col)) = ddl_opt {
+            let req = ClusterDdlSyncRequest {
+                collection: collection.to_string(),
+                sql,
+                shard_column: shard_col,
+                origin_node_id: self.config.node_id.clone(),
+            };
+            let _ = self
+                .supervisor
+                .send_replicate_range_ddl_rpc(target_grpc_addr, req, timeout)
+                .await;
+        }
+
+        let wire_cur = WireRangeOwnership::from_range(range);
+        let owner_id = wire_cur.owner_id.clone();
+        let shard_col = self.shard_column_for(collection);
+        let time_bucket = self.time_bucket_ns_for(collection);
+        let runtime = self.runtime_ref()?;
+        let term = self.supervisor.current_term().max(1);
+        let cur_epoch = range.epoch().value();
+
+        // Briefly hold the per-range write lock ONLY to capture an atomic
+        // `(snapshot_lsn, entities)` view so subsequent live writes strictly
+        // follow `snapshot_lsn + 1` with zero gaps and zero stalls on peers!
+        let range_lock = self.range_write_lock(collection, range_id);
+        let (snapshot_lsn, snapshot_records): (u64, Vec<ChangeRecord>) = {
+            let _lock = range_lock.lock();
+            if self
+                .catalog
+                .read()
+                .range(range.collection(), range.range_id())
+                != Some(range)
+            {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "placement changed before backfill of {collection}/{range_id}"
+                )));
+            }
+            let snap_lsn = self.local_range_applied_lsn(collection, range_id);
+            let db = runtime.db();
+            let store = db.store();
+            let format_version = store.format_version();
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let mut records = Vec::new();
+            let mut seq = 0u64;
+            if let Some(coll) = store.get_collection(collection) {
+                coll.scan_for_each(None, |entity| {
+                    if let Some(ent_key) =
+                        extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
+                    {
+                        let slot = hash_shard_key_to_slot(&ent_key).value();
+                        if slot >= wire_cur.slot_start && slot < wire_cur.slot_end {
+                            let (entity_kind, entity_bytes) =
+                                snapshot_entity(entity, format_version);
+                            let metadata = store.get_metadata(collection, entity.id).map(|m| {
+                                crate::replication::cdc::server_json_to_wire_json(
+                                    crate::application::entity::metadata_to_json(&m),
+                                )
+                            });
+                            seq += 1;
+                            records.push(ChangeRecord {
+                                term,
+                                lsn: seq,
+                                timestamp,
+                                operation: ChangeOperation::Insert,
+                                collection: collection.to_string(),
+                                entity_id: entity.id.raw(),
+                                entity_kind,
+                                entity_bytes: Some(entity_bytes),
+                                metadata,
+                                publication: None,
+                                old_key: None,
+                                refresh_records: None,
+                                range_id: Some(range_id),
+                                ownership_epoch: Some(cur_epoch),
+                            });
+                        }
+                    }
+                    true
+                });
+            }
+            (snap_lsn, records)
+        };
+
+        let total_sent = snapshot_records.len() as u64;
+        if snapshot_records.is_empty() {
+            let req = ClusterRangeBatchRequest {
+                collection: collection.to_string(),
+                range_id,
+                term,
+                ownership_epoch: cur_epoch,
+                owner_id,
+                change_records_json: Vec::new(),
+                change_records_binary: Vec::new(),
+                is_range_snapshot: true,
+                reset_range_before_apply: true,
+                snapshot_final: true,
+                snapshot_watermark_lsn: snapshot_lsn,
+            };
+            let reply = self
+                .supervisor
+                .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
+                .await
+                .map_err(|err| {
+                    RedDBError::Internal(format!(
+                        "backfill empty snapshot {collection}/{range_id} to {target_node_id}: {err}"
+                    ))
+                })?;
+            if !reply.accepted || reply.range_applied_lsn < snapshot_lsn {
+                return Err(RedDBError::Internal(format!(
+                    "empty backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
+                    reply.range_applied_lsn, reply.error
+                )));
+            }
+            return Ok((0, snapshot_lsn));
+        }
+
+        let chunks: Vec<&[ChangeRecord]> = snapshot_records.chunks(512).collect();
+        let total_chunks = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let binary = encode_change_batch_binary(chunk);
+            let req = ClusterRangeBatchRequest {
+                collection: collection.to_string(),
+                range_id,
+                term,
+                ownership_epoch: cur_epoch,
+                owner_id: owner_id.clone(),
+                change_records_json: Vec::new(),
+                change_records_binary: binary,
+                is_range_snapshot: true,
+                reset_range_before_apply: idx == 0,
+                snapshot_final: idx + 1 == total_chunks,
+                snapshot_watermark_lsn: snapshot_lsn,
+            };
+            let reply = self
+                .supervisor
+                .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
+                .await
+                .map_err(|err| {
+                    RedDBError::Internal(format!(
+                        "backfill {collection}/{range_id} chunk {idx} to {target_node_id}: {err}"
+                    ))
+                })?;
+            if !reply.accepted
+                || (idx + 1 == total_chunks && reply.range_applied_lsn < snapshot_lsn)
+            {
+                return Err(RedDBError::Internal(format!(
+                    "backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
+                    reply.range_applied_lsn, reply.error
+                )));
+            }
+        }
+        Ok((total_sent, snapshot_lsn))
+    }
+
+    /// Handle inbound `RedDbSupervisor::BackfillRange` RPC by streaming a
+    /// fenced binary snapshot of `(collection, range_id)` to `target_grpc_addr`.
+    pub async fn handle_backfill_range(
+        self: &Arc<Self>,
+        req: ClusterBackfillRangeRequest,
+    ) -> ClusterBackfillRangeReply {
+        let replace = !req.replace_mirror_id.is_empty();
+        let result = if replace {
+            self.replace_hot_mirror(&req).await
+        } else {
+            self.stream_range_snapshot_to_peer(
+                &req.collection,
+                req.range_id,
+                &req.target_node_id,
+                &req.target_grpc_addr,
+            )
+            .await
+        };
+        match result {
+            Ok((records_sent, snapshot_lsn)) => ClusterBackfillRangeReply {
+                ok: true,
+                records_sent,
+                snapshot_lsn,
+                error: String::new(),
+                mirror_replaced: replace,
+            },
+            Err(err) => ClusterBackfillRangeReply {
+                error: err.to_string(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Ask `source_node_id` (either local or via `BackfillRange` RPC) to stream
+    /// a full fenced range snapshot of `(collection, range_id)` to `target_node_id`.
+    async fn backfill_range_from_source(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        source_node_id: &str,
+        target_node_id: &str,
+    ) -> RedDBResult<(u64, u64)> {
+        let target_peer = self.peer_info(target_node_id).ok_or_else(|| {
+            RedDBError::InvalidOperation(format!("unknown backfill target `{target_node_id}`"))
+        })?;
+        if source_node_id == self.config.node_id {
+            return self
+                .stream_range_snapshot_to_peer(
+                    collection,
+                    range_id,
+                    target_node_id,
+                    &target_peer.grpc_addr,
+                )
+                .await;
+        }
+        let source_peer = self.peer_info(source_node_id).ok_or_else(|| {
+            RedDBError::InvalidOperation(format!("unknown backfill source `{source_node_id}`"))
+        })?;
+        let reply = self
+            .supervisor
+            .send_backfill_range_rpc(
+                &source_peer.grpc_addr,
+                ClusterBackfillRangeRequest {
+                    collection: collection.to_string(),
+                    range_id,
+                    target_node_id: target_node_id.to_string(),
+                    target_grpc_addr: target_peer.grpc_addr,
+                    ..Default::default()
+                },
+                Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
+            )
+            .await
+            .map_err(|err| {
+                RedDBError::Internal(format!(
+                    "remote BackfillRange {collection}/{range_id} from {source_node_id} -> {target_node_id}: {err}"
+                ))
+            })?;
+        if !reply.ok {
+            return Err(RedDBError::Internal(format!(
+                "remote BackfillRange {collection}/{range_id} failed: {}",
+                reply.error
+            )));
+        }
+        Ok((reply.records_sent, reply.snapshot_lsn))
+    }
+
+    /// Automatic cluster self-healing & rejoin catch-up run periodically by the
+    /// Supervisor leader without blocking heartbeats:
+    /// 1. **Under-replicated range repair:** if a range has fewer live hot-mirrors
+    ///    than `min(RF - 1, live_data_nodes - 1)` (e.g., after a node kill in a
+    ///    4+ node cluster, OR after a killed node restarts in a 3-node cluster),
+    ///    backfill a healthy candidate node via `BackfillRange` and commit
+    ///    `UpdateRange` restoring full `RF`.
+    /// 2. **Post-crash / lagging hot-mirror catch-up:** if a live hot-mirror's
+    ///    advertised watermark lags behind its range owner (e.g., restarted node
+    ///    missed writes while down), stream a fenced binary snapshot from the
+    ///    owner to bring it to 100% exact row parity.
+    pub async fn reconcile_cluster_health(self: &Arc<Self>) {
+        if !self.supervisor.is_control_leader() || self.supervisor.is_stopped() {
+            return;
+        }
+        // Avoid premature churn during initial cluster bootstrap.
+        let min_boot_ms = self.config.failover_unreachable_ms.max(250);
+        let elapsed_ms = self.booted_at.elapsed().as_millis() as u64;
+        if elapsed_ms < min_boot_ms {
+            return;
+        }
+        let last_ms = self.last_reconcile_ms.load(Ordering::Relaxed);
+        if elapsed_ms.saturating_sub(last_ms) < 250 {
+            return;
+        }
+        if self
+            .reconcile_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetFlag(&self.reconcile_in_progress);
+        self.last_reconcile_ms.store(elapsed_ms, Ordering::Relaxed);
+
+        self.sync_from_supervisor_log();
+        let live_remote = self.supervisor.recently_seen_peers(Duration::from_millis(
+            self.config.failover_unreachable_ms,
+        ));
+        let all_data_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness)
+            .cloned()
+            .collect();
+        let live_data_ids: Vec<String> = all_data_peers
+            .iter()
+            .filter(|p| p.node_id == self.config.node_id || live_remote.contains(&p.node_id))
+            .map(|p| p.node_id.clone())
+            .collect();
+        if live_data_ids.len() < 2 {
+            return;
+        }
+        let live_set: BTreeSet<String> = live_data_ids.iter().cloned().collect();
+        let peer_wms = self.supervisor.peer_range_watermarks();
+        let local_wms = self.range_watermarks.read().clone();
+
+        let ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
+        if ranges.is_empty() {
+            if self.supervisor.inventory_id().is_some() {
+                self.reconcile_membership(&live_set).await;
+            }
+            return;
+        }
+
+        // Count current mirror load per node so under-replicated repairs spread
+        // evenly across healthy data members.
+        let mut replica_load: BTreeMap<String, usize> = BTreeMap::new();
+        for id in &live_data_ids {
+            replica_load.insert(id.clone(), 0);
+        }
+        for r in &ranges {
+            let owner_id = node_id_from_identity(r.owner());
+            if let Some(c) = replica_load.get_mut(&owner_id) {
+                *c += 1;
+            }
+            for rep in r.hot_mirror_replicas() {
+                let rep_id = node_id_from_identity(rep);
+                if let Some(c) = replica_load.get_mut(&rep_id) {
+                    *c += 1;
+                }
+            }
+        }
+
+        let mut repairs_this_pass = 0usize;
+        const MAX_REPAIRS_PER_PASS: usize = 8;
+
+        for range in ranges {
+            if repairs_this_pass >= MAX_REPAIRS_PER_PASS || !self.supervisor.is_control_leader() {
+                break;
+            }
+            let coll_name = range.collection().as_str().to_string();
+            let rid = range.range_id().value();
+            let owner_id = node_id_from_identity(range.owner());
+            if !live_set.contains(&owner_id) {
+                continue;
+            }
+
+            let owner_lsn = if owner_id == self.config.node_id {
+                local_wms
+                    .get(&(coll_name.clone(), rid))
+                    .map(|&(_, lsn, _)| lsn)
+                    .unwrap_or(0)
+            } else {
+                peer_wms
+                    .get(&(owner_id.clone(), coll_name.clone(), rid))
+                    .map(|&(_, lsn)| lsn)
+                    .unwrap_or(0)
+            };
+
+            let target_rf = range
+                .placement()
+                .replication_factor()
+                .max(1)
+                .min(live_data_ids.len());
+            let desired_mirrors = target_rf.saturating_sub(1);
+            let live_mirrors: Vec<NodeIdentity> = range
+                .hot_mirror_replicas()
+                .iter()
+                .filter(|rep| live_set.contains(&node_id_from_identity(rep)))
+                .cloned()
+                .collect();
+
+            // 1. Under-replicated repair (node death in 4+ node cluster OR
+            //    restarted node returning to a 3-node cluster after failover).
+            if live_mirrors.len() < desired_mirrors {
+                let mut current_holders: BTreeSet<String> = BTreeSet::new();
+                current_holders.insert(owner_id.clone());
+                for rep in &live_mirrors {
+                    current_holders.insert(node_id_from_identity(rep));
+                }
+                let candidate = live_data_ids
+                    .iter()
+                    .filter(|id| !current_holders.contains(*id))
+                    .min_by_key(|id| {
+                        (
+                            self.failure_domains
+                                .occupied(id, current_holders.iter().map(String::as_str)),
+                            replica_load.get(*id).copied().unwrap_or(0),
+                            id.as_str(),
+                        )
+                    })
+                    .cloned();
+                if let Some(cand_id) = candidate {
+                    match self
+                        .backfill_range_from_source(&coll_name, rid, &owner_id, &cand_id)
+                        .await
+                    {
+                        Ok(_) => {
+                            let mut new_replicas = live_mirrors.clone();
+                            new_replicas.push(node_identity_for_id(&cand_id));
+                            let updated = range.update_replicas(new_replicas);
+                            let event = ClusterCatalogEvent::UpdateRange {
+                                range: WireRangeOwnership::from_range(&updated),
+                            };
+                            if let Ok(payload) = serde_json::to_vec(&event) {
+                                let reply = self
+                                    .supervisor
+                                    .propose_to_leader(
+                                        DurableControlPlaneKind::OwnershipTransition,
+                                        payload,
+                                    )
+                                    .await;
+                                if matches!(reply, Ok(ref r) if r.committed) {
+                                    self.apply_catalog_event(event);
+                                    self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+                                    *replica_load.entry(cand_id.clone()).or_insert(0) += 1;
+                                    repairs_this_pass += 1;
+                                    tracing::info!(
+                                        target: "reddb::cluster",
+                                        collection = %coll_name,
+                                        range_id = rid,
+                                        owner = %owner_id,
+                                        added_replica = %cand_id,
+                                        "self-healing restored hot-mirror replica"
+                                    );
+                                    continue;
+                                } else {
+                                    tracing::warn!(
+                                        target: "reddb::cluster",
+                                        collection = %coll_name,
+                                        range_id = rid,
+                                        added_replica = %cand_id,
+                                        reply = ?reply,
+                                        "self-healing UpdateRange proposal failed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "reddb::cluster",
+                                collection = %coll_name,
+                                range_id = rid,
+                                owner = %owner_id,
+                                candidate = %cand_id,
+                                error = %err,
+                                "self-healing backfill_range_from_source failed"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Lagging / freshly-restarted hot-mirror catch-up.
+            if owner_lsn == 0 {
+                continue;
+            }
+            let now = Instant::now();
+            let mut active_lag_heals_this_pass = 0usize;
+            for rep in &live_mirrors {
+                if repairs_this_pass >= MAX_REPAIRS_PER_PASS {
+                    break;
+                }
+                let rep_id = node_id_from_identity(rep);
+                let rep_lsn = if rep_id == self.config.node_id {
+                    local_wms
+                        .get(&(coll_name.clone(), rid))
+                        .map(|&(_, lsn, _)| lsn)
+                        .unwrap_or(0)
+                } else {
+                    peer_wms
+                        .get(&(rep_id.clone(), coll_name.clone(), rid))
+                        .map(|&(_, lsn)| lsn)
+                        .unwrap_or(0)
+                };
+                if rep_lsn > 0 && active_lag_heals_this_pass >= 1 {
+                    continue;
+                }
+                let lag_key = (rep_id.clone(), coll_name.clone(), rid);
+                if rep_lsn >= owner_lsn {
+                    self.lag_first_seen.lock().remove(&lag_key);
+                    continue;
+                }
+                let grace =
+                    active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms);
+                let should_heal = {
+                    let mut lag_map = self.lag_first_seen.lock();
+                    match lag_map.get_mut(&lag_key) {
+                        Some((first_seen, last_seen_lsn)) => {
+                            if rep_lsn > *last_seen_lsn {
+                                // Replica is actively making forward progress via
+                                // live shipping; reset its stall timer.
+                                *first_seen = now;
+                                *last_seen_lsn = rep_lsn;
+                                false
+                            } else {
+                                now.saturating_duration_since(*first_seen) >= grace
+                            }
+                        }
+                        None => {
+                            lag_map.insert(lag_key.clone(), (now, rep_lsn));
+                            false
+                        }
+                    }
+                };
+                if should_heal {
+                    if self
+                        .backfill_range_from_source(&coll_name, rid, &owner_id, &rep_id)
+                        .await
+                        .is_ok()
+                    {
+                        self.lag_first_seen.lock().remove(&lag_key);
+                        self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+                        repairs_this_pass += 1;
+                        if rep_lsn > 0 {
+                            active_lag_heals_this_pass += 1;
+                        }
+                        tracing::info!(
+                            target: "reddb::cluster",
+                            collection = %coll_name,
+                            range_id = rid,
+                            owner = %owner_id,
+                            replica = %rep_id,
+                            owner_lsn,
+                            replica_lsn = rep_lsn,
+                            "self-healing caught up lagging hot-mirror replica"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
+        //    and hot-range online auto-split (bounded so background policy work
+        //    never competes with crash recovery or hot-path writes).
+        if repairs_this_pass == 0 && self.supervisor.is_control_leader() {
+            if self.supervisor.inventory_id().is_some() {
+                self.reconcile_membership(&live_set).await;
+            }
+            self.reconcile_tiering_and_auto_split(&live_set, &local_wms, &peer_wms)
+                .await;
+        }
+    }
+
+    fn local_range_live_row_count(
+        &self,
+        collection: &str,
+        slot_start: u16,
+        slot_end: u16,
+    ) -> Option<u64> {
+        let rt = self.runtime_ref().ok()?;
+        let db = rt.db();
+        let store = db.store();
+        let coll = store.get_collection(collection)?;
+        let shard_col = self.shard_column_for(collection);
+        let time_bucket = self.time_bucket_ns_for(collection);
+        let mut count = 0u64;
+        coll.scan_for_each(None, |entity| {
+            if entity.xmax == 0 {
+                if let Some(ent_key) =
+                    extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
+                {
+                    let slot = hash_shard_key_to_slot(&ent_key).value();
+                    if slot >= slot_start && slot < slot_end {
+                        count += 1;
+                    }
+                }
+            }
+            true
+        });
+        Some(count)
+    }
+
+    async fn reconcile_tiering_and_auto_split(
+        self: &Arc<Self>,
+        live_set: &BTreeSet<String>,
+        local_wms: &HashMap<(String, u64), (u64, u64, u64)>,
+        peer_wms: &HashMap<(String, String, u64), (u64, u64)>,
+    ) {
+        let policies: Vec<WireTieringPolicy> = self
+            .tiering_policies
+            .read()
+            .values()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect();
+        if policies.is_empty() {
+            return;
+        }
+
+        // Pass A: Hot-range automatic online split (max 1 per pass).
+        'split_policies: for policy in &policies {
+            if policy.auto_split_rows == 0 {
+                continue;
+            }
+            let Ok(coll_id) = CollectionId::new(&policy.collection) else {
+                continue;
+            };
+            let mut candidates: Vec<RangeOwnership> = self
+                .catalog
+                .read()
+                .ranges_for(&coll_id)
+                .cloned()
+                .collect();
+            candidates.sort_by_key(|r| r.range_id().value());
+
+            for range in candidates {
+                if !self.supervisor.is_control_leader() {
+                    break 'split_policies;
+                }
+                let owner_id = node_id_from_identity(range.owner());
+                if !live_set.contains(&owner_id) {
+                    continue;
+                }
+                let wire = WireRangeOwnership::from_range(&range);
+                if wire.slot_end.saturating_sub(wire.slot_start) < 2 {
+                    continue;
+                }
+                let rid = wire.range_id;
+                let owner_lsn = if owner_id == self.config.node_id {
+                    local_wms
+                        .get(&(policy.collection.clone(), rid))
+                        .map(|&(_, lsn, _)| lsn)
+                        .unwrap_or(0)
+                } else {
+                    peer_wms
+                        .get(&(owner_id.clone(), policy.collection.clone(), rid))
+                        .map(|&(_, lsn)| lsn)
+                        .unwrap_or(0)
+                };
+                let row_count = if range.role_of(&self.local_identity) != RangeRole::NoCopy {
+                    self.local_range_live_row_count(
+                        &policy.collection,
+                        wire.slot_start,
+                        wire.slot_end,
+                    )
+                    .unwrap_or(0)
+                } else if owner_lsn >= policy.auto_split_rows {
+                    self.fetch_authoritative_range_archive(&policy.collection, rid)
+                        .await
+                        .map(|e| e.records_count)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if row_count < policy.auto_split_rows {
+                    continue;
+                }
+
+                // A fresh child has inherited rows but starts at LSN zero.
+                // Resetting a live mirror for immediate handoff can race the
+                // first writes. Leave owner changes to the rebalance pass.
+                match self.split_range_online(&policy.collection, rid, None).await {
+                    Ok((_retained, moved)) => {
+                        self.auto_splits_total.fetch_add(1, Ordering::Relaxed);
+                        tracing::info!(
+                            target: "reddb::cluster",
+                            collection = %policy.collection,
+                            parent_range_id = rid,
+                            new_range_id = moved.range_id,
+                            row_count,
+                            threshold = policy.auto_split_rows,
+                            owner = %owner_id,
+                            "tiering policy auto-split hot range"
+                        );
+                        break 'split_policies;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "reddb::cluster",
+                            collection = %policy.collection,
+                            range_id = rid,
+                            error = %err,
+                            "tiering policy auto-split failed"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pass B: Automated cold-tier Reed-Solomon archival & retention GC (max 1 per pass).
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        'seal_policies: for policy in &policies {
+            if policy.seal_interval_ms == 0 {
+                continue;
+            }
+            let needed_nodes =
+                usize::from(policy.data_shards) + usize::from(policy.parity_shards);
+            if needed_nodes == 0 || live_set.len() < needed_nodes {
+                continue;
+            }
+            let Ok(coll_id) = CollectionId::new(&policy.collection) else {
+                continue;
+            };
+            let existing_archives: Vec<WireRangeArchiveManifest> = self
+                .range_archives
+                .read()
+                .values()
+                .filter(|a| a.collection == policy.collection)
+                .cloned()
+                .collect();
+            let mut latest_by_range: HashMap<u64, WireRangeArchiveManifest> = HashMap::new();
+            for arch in existing_archives {
+                latest_by_range
+                    .entry(arch.range_id)
+                    .and_modify(|cur| {
+                        if (arch.created_at_ms, arch.watermark_lsn)
+                            > (cur.created_at_ms, cur.watermark_lsn)
+                        {
+                            *cur = arch.clone();
+                        }
+                    })
+                    .or_insert(arch);
+            }
+
+            let mut ranges: Vec<RangeOwnership> = self
+                .catalog
+                .read()
+                .ranges_for(&coll_id)
+                .cloned()
+                .collect();
+            // Seal unarchived ranges first, then oldest-sealed ranges in round-robin order.
+            ranges.sort_by_key(|r| {
+                let rid = r.range_id().value();
+                (
+                    latest_by_range.get(&rid).map(|a| a.created_at_ms).unwrap_or(0),
+                    rid,
+                )
+            });
+
+            for range in ranges {
+                if !self.supervisor.is_control_leader() {
+                    break 'seal_policies;
+                }
+                let owner_id = node_id_from_identity(range.owner());
+                if !live_set.contains(&owner_id) {
+                    continue;
+                }
+                let wire = WireRangeOwnership::from_range(&range);
+                let rid = wire.range_id;
+                let owner_lsn = if owner_id == self.config.node_id {
+                    local_wms
+                        .get(&(policy.collection.clone(), rid))
+                        .map(|&(_, lsn, _)| lsn)
+                        .unwrap_or(0)
+                } else {
+                    peer_wms
+                        .get(&(owner_id.clone(), policy.collection.clone(), rid))
+                        .map(|&(_, lsn)| lsn)
+                        .unwrap_or(0)
+                };
+                let local_rows = if range.role_of(&self.local_identity) != RangeRole::NoCopy {
+                    self.local_range_live_row_count(
+                        &policy.collection,
+                        wire.slot_start,
+                        wire.slot_end,
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(latest) = latest_by_range.get(&rid) {
+                    if now_ms.saturating_sub(latest.created_at_ms) < policy.seal_interval_ms {
+                        continue;
+                    }
+                    let changed = owner_lsn > latest.watermark_lsn
+                        || local_rows.is_some_and(|cnt| cnt != latest.records_count)
+                        || (range.epoch().value() > latest.ownership_epoch && owner_lsn > 0);
+                    if !changed {
+                        continue;
+                    }
+                }
+
+                let estimated_rows = local_rows.unwrap_or(owner_lsn);
+                if estimated_rows < policy.min_rows {
+                    continue;
+                }
+
+                let seq = self.auto_seal_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let safe_coll: String = policy
+                    .collection
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let archive_id = format!("auto-{safe_coll}-r{rid}-{now_ms}-{seq}");
+                match self
+                    .seal_range_to_erasure_archive(
+                        &policy.collection,
+                        rid,
+                        policy.data_shards,
+                        policy.parity_shards,
+                        Some(archive_id),
+                    )
+                    .await
+                {
+                    Ok(manifest) => {
+                        self.auto_sealed_archives_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if policy.retain_archives_max > 0 {
+                            let mut same_range: Vec<WireRangeArchiveManifest> = self
+                                .range_archives
+                                .read()
+                                .values()
+                                .filter(|a| {
+                                    a.collection == policy.collection && a.range_id == rid
+                                })
+                                .cloned()
+                                .collect();
+                            same_range.sort_by(|a, b| {
+                                (a.created_at_ms, a.watermark_lsn, a.archive_id.as_str()).cmp(&(
+                                    b.created_at_ms,
+                                    b.watermark_lsn,
+                                    b.archive_id.as_str(),
+                                ))
+                            });
+                            let excess = same_range
+                                .len()
+                                .saturating_sub(policy.retain_archives_max as usize);
+                            for old in same_range.into_iter().take(excess) {
+                                let _ = self.delete_erasure_archive(&old.archive_id).await;
+                            }
+                        }
+                        tracing::info!(
+                            target: "reddb::cluster",
+                            collection = %policy.collection,
+                            range_id = rid,
+                            archive_id = %manifest.archive_id,
+                            records = manifest.records_count,
+                            erasure_bytes = manifest.total_erasure_bytes,
+                            "tiering policy auto-sealed cold-tier erasure archive"
+                        );
+                        break 'seal_policies;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "reddb::cluster",
+                            collection = %policy.collection,
+                            range_id = rid,
+                            error = %err,
+                            "tiering policy auto-seal failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Cold-tier Reed-Solomon Erasure Coding, Live ArchiveReplica, and
+    // Physical Single-Range Backup / Isolated Corrupt-Range Repair (Phase G)
+    // -------------------------------------------------------------------------
+
+    /// Root directory where this data node persists local Reed-Solomon
+    /// cold-tier archive shards (`<node_data_dir>/archive_shards`).
+    pub fn archive_shards_root(&self) -> PathBuf {
+        if let Ok(rt) = self.runtime_ref() {
+            if let Some(data_path) = rt.db().options().data_path.as_ref() {
+                if let Some(parent) = data_path.parent() {
+                    return parent.join("archive_shards");
+                }
+            }
+        }
+        reddb_file::host::temp_dir().join(format!(
+            "reddb-archive-shards-{}-{}",
+            std::process::id(),
+            sanitize_archive_segment(&self.config.node_id, "node_id")
+                .unwrap_or_else(|_| "node".to_string())
+        ))
+    }
+
+    /// Canonical on-disk path for one erasure shard stored on this node:
+    /// `<archive_shards_root>/<collection>/range_<range_id>/<archive_id>/shard_<idx>.rds`.
+    pub fn archive_shard_file_path(
+        &self,
+        collection: &str,
+        range_id: u64,
+        archive_id: &str,
+        shard_index: u32,
+    ) -> Result<PathBuf, String> {
+        let coll = sanitize_archive_segment(collection, "collection")?;
+        let aid = sanitize_archive_segment(archive_id, "archive_id")?;
+        Ok(self
+            .archive_shards_root()
+            .join(coll)
+            .join(format!("range_{range_id}"))
+            .join(aid)
+            .join(format!("shard_{shard_index}.rds")))
+    }
+
+    /// List all replicated cold-tier range archive manifests known to this node.
+    pub fn list_range_archives(
+        &self,
+        filter_collection: Option<&str>,
+    ) -> Vec<WireRangeArchiveManifest> {
+        self.sync_from_supervisor_log();
+        self.range_archives
+            .read()
+            .values()
+            .filter(|m| filter_collection.is_none_or(|c| c.is_empty() || m.collection == c))
+            .cloned()
+            .collect()
+    }
+
+    /// Handle inbound `RedDbSupervisor::StoreArchiveShard` RPC.
+    pub fn handle_store_archive_shard(
+        &self,
+        req: ClusterArchiveShardStoreRequest,
+    ) -> ClusterArchiveShardStoreReply {
+        let decoded = match ErasureShard::decode_file(&req.shard_file_bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                return ClusterArchiveShardStoreReply {
+                    ok: false,
+                    bytes_written: 0,
+                    local_path: String::new(),
+                    error: format!("invalid erasure shard payload: {err}"),
+                };
+            }
+        };
+        if !decoded.verify_shard_crc() {
+            return ClusterArchiveShardStoreReply {
+                ok: false,
+                bytes_written: 0,
+                local_path: String::new(),
+                error: "erasure shard failed CRC32 verification on write".to_string(),
+            };
+        }
+        let path = match self.archive_shard_file_path(
+            &req.collection,
+            req.range_id,
+            &req.archive_id,
+            req.shard_index,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return ClusterArchiveShardStoreReply {
+                    ok: false,
+                    bytes_written: 0,
+                    local_path: String::new(),
+                    error: err,
+                };
+            }
+        };
+        match write_file_atomic(&path, &req.shard_file_bytes) {
+            Ok(written) => ClusterArchiveShardStoreReply {
+                ok: true,
+                bytes_written: written,
+                local_path: path.to_string_lossy().into_owned(),
+                error: String::new(),
+            },
+            Err(err) => ClusterArchiveShardStoreReply {
+                ok: false,
+                bytes_written: 0,
+                local_path: String::new(),
+                error: err,
+            },
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::FetchArchiveShard` RPC.
+    ///
+    /// Returns raw on-disk shard bytes without swallowing bit-rot here so the
+    /// caller's Reed-Solomon decoder detects corrupted shards via per-shard
+    /// CRC32 and heals them automatically from surviving parity shards.
+    pub fn handle_fetch_archive_shard(
+        &self,
+        req: ClusterArchiveShardFetchRequest,
+    ) -> ClusterArchiveShardFetchReply {
+        let path = match self.archive_shard_file_path(
+            &req.collection,
+            req.range_id,
+            &req.archive_id,
+            req.shard_index,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return ClusterArchiveShardFetchReply {
+                    ok: false,
+                    found: false,
+                    shard_file_bytes: Vec::new(),
+                    error: err,
+                };
+            }
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => ClusterArchiveShardFetchReply {
+                ok: true,
+                found: true,
+                shard_file_bytes: bytes,
+                error: String::new(),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ClusterArchiveShardFetchReply {
+                    ok: true,
+                    found: false,
+                    shard_file_bytes: Vec::new(),
+                    error: String::new(),
+                }
+            }
+            Err(err) => ClusterArchiveShardFetchReply {
+                ok: false,
+                found: false,
+                shard_file_bytes: Vec::new(),
+                error: format!("read archive shard {}: {err}", path.display()),
+            },
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::DeleteArchiveShard` RPC.
+    pub fn handle_delete_archive_shard(
+        &self,
+        req: ClusterArchiveShardDeleteRequest,
+    ) -> ClusterArchiveShardDeleteReply {
+        let path = match self.archive_shard_file_path(
+            &req.collection,
+            req.range_id,
+            &req.archive_id,
+            req.shard_index,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return ClusterArchiveShardDeleteReply {
+                    ok: false,
+                    deleted: false,
+                    error: err,
+                };
+            }
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => ClusterArchiveShardDeleteReply {
+                ok: true,
+                deleted: true,
+                error: String::new(),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ClusterArchiveShardDeleteReply {
+                    ok: true,
+                    deleted: false,
+                    error: String::new(),
+                }
+            }
+            Err(err) => ClusterArchiveShardDeleteReply {
+                ok: false,
+                deleted: false,
+                error: format!("delete archive shard {}: {err}", path.display()),
+            },
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::ExportRangeArchive` RPC by capturing a
+    /// consistent fenced binary `RDCB` snapshot of `(collection, range_id)`,
+    /// computing `raw_crc32`, and zstd-compressing it for physical backup or
+    /// Reed-Solomon cold-tier archival.
+    pub fn handle_export_range_archive(
+        &self,
+        req: ClusterExportRangeArchiveRequest,
+    ) -> ClusterExportRangeArchiveReply {
+        self.sync_from_supervisor_log();
+        let coll_id = match CollectionId::new(&req.collection) {
+            Ok(id) => id,
+            Err(err) => {
+                return ClusterExportRangeArchiveReply {
+                    ok: false,
+                    error: err.to_string(),
+                    ..Default::default()
+                };
+            }
+        };
+        let range = match self
+            .catalog
+            .read()
+            .range(&coll_id, RangeId::new(req.range_id))
+            .cloned()
+        {
+            Some(r) => r,
+            None => {
+                return ClusterExportRangeArchiveReply {
+                    ok: false,
+                    error: format!("range {}/{} not found in catalog", req.collection, req.range_id),
+                    ..Default::default()
+                };
+            }
+        };
+        if range.role_of(&self.local_identity) == RangeRole::NoCopy {
+            return ClusterExportRangeArchiveReply {
+                ok: false,
+                error: format!(
+                    "node `{}` holds no copy of {}/{}",
+                    self.config.node_id, req.collection, req.range_id
+                ),
+                ..Default::default()
+            };
+        }
+        let runtime = match self.runtime_ref() {
+            Ok(rt) => rt,
+            Err(err) => {
+                return ClusterExportRangeArchiveReply {
+                    ok: false,
+                    error: err.to_string(),
+                    ..Default::default()
+                };
+            }
+        };
+
+        let wire_cur = WireRangeOwnership::from_range(&range);
+        let shard_col = self.shard_column_for(&req.collection);
+        let time_bucket = self.time_bucket_ns_for(&req.collection);
+        let ddl_sql = self
+            .known_ddl_sqls
+            .read()
+            .get(&req.collection)
+            .map(|(sql, _)| sql.clone())
+            .unwrap_or_default();
+        let cur_epoch = range.epoch().value();
+
+        let range_lock = self.range_write_lock(&req.collection, req.range_id);
+        let (wm_term, wm_lsn, records) = {
+            let _lock = range_lock.lock();
+            let (local_term, local_lsn) = self
+                .range_watermarks
+                .read()
+                .get(&(req.collection.clone(), req.range_id))
+                .map(|&(t, l, _)| (t, l))
+                .unwrap_or((self.supervisor.current_term().max(1), 0));
+            let term = local_term.max(self.supervisor.current_term()).max(1);
+            let db = runtime.db();
+            let store = db.store();
+            let format_version = store.format_version();
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let mut records = Vec::new();
+            let mut seq = 0u64;
+            if let Some(coll) = store.get_collection(&req.collection) {
+                coll.scan_for_each(None, |entity| {
+                    if let Some(ent_key) =
+                        extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
+                    {
+                        let slot = hash_shard_key_to_slot(&ent_key).value();
+                        if slot >= wire_cur.slot_start && slot < wire_cur.slot_end {
+                            let (entity_kind, entity_bytes) =
+                                snapshot_entity(entity, format_version);
+                            let metadata =
+                                store.get_metadata(&req.collection, entity.id).map(|m| {
+                                    crate::replication::cdc::server_json_to_wire_json(
+                                        crate::application::entity::metadata_to_json(&m),
+                                    )
+                                });
+                            seq += 1;
+                            records.push(ChangeRecord {
+                                term,
+                                lsn: seq,
+                                timestamp,
+                                operation: ChangeOperation::Insert,
+                                collection: req.collection.clone(),
+                                entity_id: entity.id.raw(),
+                                entity_kind,
+                                entity_bytes: Some(entity_bytes),
+                                metadata,
+                                publication: None,
+                                old_key: None,
+                                refresh_records: None,
+                                range_id: Some(req.range_id),
+                                ownership_epoch: Some(cur_epoch),
+                            });
+                        }
+                    }
+                    true
+                });
+            }
+            (term, local_lsn, records)
+        };
+
+        let records_count = records.len() as u64;
+        // Encode raw uncompressed `RDCB` payload so outer `zstd` in
+        // `ArchivedRangeReplica` achieves single-pass maximum compression.
+        let fragments = encode_change_record_fragments(&records);
+        let raw_bytes =
+            frame_change_record_fragments(records.len() as u32, &[fragments.as_slice()], usize::MAX);
+        let raw_crc32 = crc32fast::hash(&raw_bytes);
+        let compressed_payload = match zstd::stream::encode_all(raw_bytes.as_slice(), 3) {
+            Ok(c) => c,
+            Err(err) => {
+                return ClusterExportRangeArchiveReply {
+                    ok: false,
+                    error: format!("zstd compress range archive failed: {err}"),
+                    ..Default::default()
+                };
+            }
+        };
+
+        ClusterExportRangeArchiveReply {
+            ok: true,
+            records_count,
+            watermark_term: wm_term,
+            watermark_lsn: wm_lsn,
+            ownership_epoch: cur_epoch,
+            raw_crc32,
+            raw_bytes_len: raw_bytes.len() as u64,
+            compressed_payload,
+            shard_column: shard_col,
+            ddl_sql,
+            error: String::new(),
+        }
+    }
+
+    async fn fetch_authoritative_range_archive(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+    ) -> RedDBResult<ClusterExportRangeArchiveReply> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let range = self
+            .catalog
+            .read()
+            .range(&coll_id, RangeId::new(range_id))
+            .cloned()
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(format!(
+                    "range {collection}/{range_id} not found in cluster catalog"
+                ))
+            })?;
+
+        let owner_id = node_id_from_identity(range.owner());
+        let mut sources = vec![owner_id];
+        for rep in range.hot_mirror_replicas() {
+            let rid = node_id_from_identity(rep);
+            if !sources.contains(&rid) {
+                sources.push(rid);
+            }
+        }
+
+        let mut last_err = String::new();
+        for src_id in sources {
+            let req = ClusterExportRangeArchiveRequest {
+                collection: collection.to_string(),
+                range_id,
+            };
+            if src_id == self.config.node_id {
+                let reply = self.handle_export_range_archive(req);
+                if reply.ok {
+                    return Ok(reply);
+                }
+                last_err = reply.error;
+                continue;
+            }
+            if let Some(peer) = self.peer_info(&src_id) {
+                match self
+                    .supervisor
+                    .send_export_range_archive_rpc(
+                        &peer.grpc_addr,
+                        req,
+                        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
+                    )
+                    .await
+                {
+                    Ok(reply) if reply.ok => return Ok(reply),
+                    Ok(reply) => last_err = reply.error,
+                    Err(err) => last_err = err,
+                }
+            }
+        }
+        Err(RedDBError::Internal(format!(
+            "failed to export range archive {collection}/{range_id}: {last_err}"
+        )))
+    }
+
+    /// Seal `(collection, range_id)` into a cold-tier Reed-Solomon `k + m`
+    /// erasure-coded archive distributed across `k + m` distinct cluster data
+    /// nodes and durably registered in the Supervisor control-plane log.
+    ///
+    /// Reduces cold storage amplification from `3.0x` (RF=3) to `(k + m) / k`
+    /// (e.g., `1.5x` for `2+1` or `4+2`) while surviving up to `m` simultaneous
+    /// node losses or on-disk shard corruptions with CRC32 verification.
+    pub async fn seal_range_to_erasure_archive(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        data_shards: u8,
+        parity_shards: u8,
+        archive_id: Option<String>,
+    ) -> RedDBResult<WireRangeArchiveManifest> {
+        let total_shards = usize::from(data_shards) + usize::from(parity_shards);
+        if data_shards == 0 || parity_shards == 0 || total_shards > 255 {
+            return Err(RedDBError::InvalidOperation(format!(
+                "invalid Reed-Solomon scheme {data_shards}+{parity_shards}"
+            )));
+        }
+
+        let exported = self
+            .fetch_authoritative_range_archive(collection, range_id)
+            .await?;
+
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let archive_id = archive_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ec-{collection}-r{range_id}-{created_at_ms}"));
+        sanitize_archive_segment(&archive_id, "archive_id")
+            .map_err(RedDBError::InvalidOperation)?;
+
+        // Pick `k + m` distinct healthy data nodes (excluding witness nodes).
+        let live_remote = self.supervisor.recently_seen_peers(Duration::from_millis(
+            self.config.failover_unreachable_ms.max(1_500),
+        ));
+        let mut data_nodes: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness)
+            .cloned()
+            .collect();
+        data_nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        let mut healthy: Vec<ClusterPeerInfo> = data_nodes
+            .iter()
+            .filter(|p| p.node_id == self.config.node_id || live_remote.contains(&p.node_id))
+            .cloned()
+            .collect();
+        if healthy.len() < total_shards {
+            // Fall back to all registered data peers if heartbeats are still warming.
+            healthy = data_nodes;
+        }
+        if healthy.len() < total_shards {
+            return Err(RedDBError::InvalidOperation(format!(
+                "erasure coding {data_shards}+{parity_shards} requires {total_shards} distinct data nodes, only {} available",
+                healthy.len()
+            )));
+        }
+        let target_peers: Vec<ClusterPeerInfo> = healthy.into_iter().take(total_shards).collect();
+
+        let compressed_len = exported.compressed_payload.len() as u64;
+        let compressed_crc32 = crc32fast::hash(&exported.compressed_payload);
+        let shards = encode_erasure_shards(
+            &archive_id,
+            &exported.compressed_payload,
+            data_shards,
+            parity_shards,
+        )
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
+        let total_erasure_bytes: u64 = shards.iter().map(|s| s.bytes.len() as u64).sum();
+        let shard_nodes: Vec<String> = target_peers.iter().map(|p| p.node_id.clone()).collect();
+
+        // Distribute all `k + m` shards in parallel to distinct data nodes.
+        let mut set = JoinSet::new();
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
+        for (shard, peer) in shards.into_iter().zip(target_peers.into_iter()) {
+            let coord = Arc::clone(self);
+            let coll = collection.to_string();
+            let aid = archive_id.clone();
+            let shard_idx = u32::from(shard.shard_index);
+            let file_bytes = shard
+                .encode_file()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            set.spawn(async move {
+                let req = ClusterArchiveShardStoreRequest {
+                    collection: coll,
+                    range_id,
+                    archive_id: aid,
+                    shard_index: shard_idx,
+                    shard_file_bytes: file_bytes,
+                };
+                if peer.node_id == coord.config.node_id {
+                    let reply = coord.handle_store_archive_shard(req);
+                    if reply.ok {
+                        Ok::<(), String>(())
+                    } else {
+                        Err(format!("local store shard {shard_idx}: {}", reply.error))
+                    }
+                } else {
+                    let reply = coord
+                        .supervisor
+                        .send_store_archive_shard_rpc(&peer.grpc_addr, req, timeout)
+                        .await
+                        .map_err(|e| format!("rpc store shard {shard_idx} on {}: {e}", peer.node_id))?;
+                    if reply.ok {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "peer {} rejected shard {shard_idx}: {}",
+                            peer.node_id, reply.error
+                        ))
+                    }
+                }
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            joined
+                .map_err(|e| RedDBError::Internal(e.to_string()))?
+                .map_err(RedDBError::Internal)?;
+        }
+
+        let manifest = WireRangeArchiveManifest {
+            archive_id,
+            collection: collection.to_string(),
+            range_id,
+            shard_column: exported.shard_column,
+            ddl_sql: exported.ddl_sql,
+            records_count: exported.records_count,
+            watermark_term: exported.watermark_term,
+            watermark_lsn: exported.watermark_lsn,
+            ownership_epoch: exported.ownership_epoch,
+            raw_bytes_len: exported.raw_bytes_len,
+            raw_crc32: exported.raw_crc32,
+            compressed_bytes_len: compressed_len,
+            compressed_crc32,
+            data_shards,
+            parity_shards,
+            shard_nodes,
+            total_erasure_bytes,
+            created_at_ms,
+        };
+
+        let event = ClusterCatalogEvent::RegisterArchive {
+            manifest: manifest.clone(),
+        };
+        let payload =
+            serde_json::to_vec(&event).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(RedDBError::Internal)?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "cluster failed to commit RegisterArchive manifest: {}",
+                reply.error
+            )));
+        }
+        self.apply_catalog_event(event);
+        Ok(manifest)
+    }
+
+    pub fn seal_range_to_erasure_archive_blocking(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        data_shards: u8,
+        parity_shards: u8,
+        archive_id: Option<String>,
+    ) -> RedDBResult<WireRangeArchiveManifest> {
+        self.block_on_cluster(self.seal_range_to_erasure_archive(
+            collection,
+            range_id,
+            data_shards,
+            parity_shards,
+            archive_id,
+        ))?
+    }
+
+    /// Export one physical self-contained checksummed range backup file (`RDAR`
+    /// v1 + zstd-compressed `RDCB` snapshot + watermark + DDL) without affecting
+    /// any other range in the cluster.
+    pub async fn backup_range_to_file(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        backup_path: &Path,
+        archive_id: Option<String>,
+    ) -> RedDBResult<RangeFileBackupOutcome> {
+        if backup_path.as_os_str().is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "backup path must not be empty".to_string(),
+            ));
+        }
+        let exported = self
+            .fetch_authoritative_range_archive(collection, range_id)
+            .await?;
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let archive_id = archive_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("file-{collection}-r{range_id}-{created_at_ms}"));
+        let compressed_crc32 = crc32fast::hash(&exported.compressed_payload);
+        let compressed_bytes_len = exported.compressed_payload.len() as u64;
+
+        let header = PhysicalRangeBackupHeader {
+            archive_id: archive_id.clone(),
+            collection: collection.to_string(),
+            range_id,
+            shard_column: exported.shard_column,
+            ddl_sql: exported.ddl_sql,
+            records_count: exported.records_count,
+            watermark_term: exported.watermark_term,
+            watermark_lsn: exported.watermark_lsn,
+            ownership_epoch: exported.ownership_epoch,
+            raw_bytes_len: exported.raw_bytes_len,
+            raw_crc32: exported.raw_crc32,
+            compressed_crc32,
+            created_at_ms,
+        };
+        let header_json =
+            serde_json::to_vec(&header).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let mut envelope = Vec::with_capacity(
+            RANGE_BACKUP_MAGIC.len() + 1 + 4 + header_json.len() + 8 + exported.compressed_payload.len(),
+        );
+        envelope.extend_from_slice(&RANGE_BACKUP_MAGIC);
+        envelope.push(RANGE_BACKUP_VERSION);
+        envelope.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+        envelope.extend_from_slice(&header_json);
+        envelope.extend_from_slice(&compressed_bytes_len.to_le_bytes());
+        envelope.extend_from_slice(&exported.compressed_payload);
+
+        write_file_atomic(backup_path, &envelope).map_err(RedDBError::Internal)?;
+
+        Ok(RangeFileBackupOutcome {
+            archive_id,
+            collection: collection.to_string(),
+            range_id,
+            path: backup_path.to_string_lossy().into_owned(),
+            records_count: exported.records_count,
+            watermark_term: exported.watermark_term,
+            watermark_lsn: exported.watermark_lsn,
+            ownership_epoch: exported.ownership_epoch,
+            raw_bytes_len: exported.raw_bytes_len,
+            compressed_bytes_len,
+            raw_crc32: exported.raw_crc32,
+            compressed_crc32,
+        })
+    }
+
+    pub fn backup_range_to_file_blocking(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        backup_path: &Path,
+        archive_id: Option<String>,
+    ) -> RedDBResult<RangeFileBackupOutcome> {
+        self.block_on_cluster(self.backup_range_to_file(
+            collection,
+            range_id,
+            backup_path,
+            archive_id,
+        ))?
+    }
+
+    /// Reconstruct a range from a distributed Reed-Solomon `k + m` cold archive
+    /// (surviving up to `m` dead nodes or bit-rotted shard files via parity +
+    /// per-shard CRC32), validate it through [`ArchivedRangeReplica::restore`],
+    /// and restore/repair the range in isolation.
+    pub async fn restore_range_from_erasure_archive(
+        self: &Arc<Self>,
+        archive_id: &str,
+        target_node_id: Option<&str>,
+        repair_all_replicas: bool,
+        promote_target_as_owner: bool,
+        force_with_rpo_evidence: bool,
+        operator_reason: Option<&str>,
+    ) -> RedDBResult<RangeRestoreOutcome> {
+        self.sync_from_supervisor_log();
+        let manifest = self
+            .range_archives
+            .read()
+            .get(archive_id)
+            .cloned()
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(format!(
+                    "erasure archive `{archive_id}` not found in cluster catalog"
+                ))
+            })?;
+
+        // Fetch all `k + m` shards in parallel; unavailable or dead nodes simply
+        // omit their shard so Reed-Solomon reconstructs from surviving nodes.
+        let mut set = JoinSet::new();
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        for (idx, node_id) in manifest.shard_nodes.iter().enumerate() {
+            let coord = Arc::clone(self);
+            let node_id = node_id.clone();
+            let coll = manifest.collection.clone();
+            let rid = manifest.range_id;
+            let aid = manifest.archive_id.clone();
+            let shard_idx = idx as u32;
+            set.spawn(async move {
+                let req = ClusterArchiveShardFetchRequest {
+                    collection: coll,
+                    range_id: rid,
+                    archive_id: aid,
+                    shard_index: shard_idx,
+                };
+                if node_id == coord.config.node_id {
+                    let reply = coord.handle_fetch_archive_shard(req);
+                    if reply.ok && reply.found {
+                        ErasureShard::decode_file(&reply.shard_file_bytes).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    let peer = coord.peer_info(&node_id)?;
+                    let reply = coord
+                        .supervisor
+                        .send_fetch_archive_shard_rpc(&peer.grpc_addr, req, timeout)
+                        .await
+                        .ok()?;
+                    if reply.ok && reply.found {
+                        ErasureShard::decode_file(&reply.shard_file_bytes).ok()
+                    } else {
+                        None
+                    }
+                }
+            });
+        }
+
+        let mut fetched_shards = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(shard)) = joined {
+                fetched_shards.push(shard);
+            }
+        }
+
+        let decoded = decode_erasure_shards(
+            &fetched_shards,
+            manifest.data_shards,
+            manifest.parity_shards,
+            manifest.compressed_bytes_len,
+            manifest.compressed_crc32,
+        )
+        .map_err(|err| RedDBError::Internal(format!("Reed-Solomon decode failed: {err}")))?;
+
+        let coll_id = CollectionId::new(&manifest.collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let archived = ArchivedRangeReplica::new(
+            coll_id,
+            RangeId::new(manifest.range_id),
+            manifest.archive_id.clone(),
+            decoded.payload,
+            manifest.raw_crc32,
+            CommitWatermark::new(manifest.watermark_term, manifest.watermark_lsn),
+        );
+        let restored = archived
+            .restore()
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
+        let ddl_opt = if manifest.ddl_sql.is_empty() {
+            None
+        } else {
+            Some((manifest.ddl_sql.clone(), manifest.shard_column.clone()))
+        };
+        let mut outcome = self
+            .apply_restored_archive_seed(
+                &manifest.collection,
+                manifest.range_id,
+                restored,
+                ddl_opt,
+                target_node_id,
+                repair_all_replicas,
+                promote_target_as_owner,
+                force_with_rpo_evidence,
+                operator_reason,
+            )
+            .await?;
+        outcome.data_shards_used = decoded.data_shards_used;
+        outcome.parity_shards_used = decoded.parity_shards_used;
+        outcome.corrupt_shards_rejected = decoded.corrupt_shards_rejected;
+        Ok(outcome)
+    }
+
+    pub fn restore_range_from_erasure_archive_blocking(
+        self: &Arc<Self>,
+        archive_id: &str,
+        target_node_id: Option<&str>,
+        repair_all_replicas: bool,
+        promote_target_as_owner: bool,
+        force_with_rpo_evidence: bool,
+        operator_reason: Option<&str>,
+    ) -> RedDBResult<RangeRestoreOutcome> {
+        self.block_on_cluster(self.restore_range_from_erasure_archive(
+            archive_id,
+            target_node_id,
+            repair_all_replicas,
+            promote_target_as_owner,
+            force_with_rpo_evidence,
+            operator_reason,
+        ))?
+    }
+
+    /// Restore or repair a single range in isolation from a physical `RDAR` v1
+    /// range backup file via [`ArchivedRangeReplica::restore`].
+    pub async fn restore_range_from_file(
+        self: &Arc<Self>,
+        backup_path: &Path,
+        target_node_id: Option<&str>,
+        repair_all_replicas: bool,
+        promote_target_as_owner: bool,
+        force_with_rpo_evidence: bool,
+        operator_reason: Option<&str>,
+    ) -> RedDBResult<RangeRestoreOutcome> {
+        let raw_file = std::fs::read(backup_path).map_err(|err| {
+            RedDBError::InvalidOperation(format!(
+                "read range backup {}: {err}",
+                backup_path.display()
+            ))
+        })?;
+        if raw_file.len() < 17 || raw_file[0..4] != RANGE_BACKUP_MAGIC {
+            return Err(RedDBError::InvalidOperation(
+                "invalid range backup file magic (expected RDAR)".to_string(),
+            ));
+        }
+        if raw_file[4] != RANGE_BACKUP_VERSION {
+            return Err(RedDBError::InvalidOperation(format!(
+                "unsupported range backup version {}",
+                raw_file[4]
+            )));
+        }
+        let header_len = u32::from_le_bytes(raw_file[5..9].try_into().unwrap()) as usize;
+        let header_end = 9 + header_len;
+        if raw_file.len() < header_end + 8 {
+            return Err(RedDBError::InvalidOperation(
+                "range backup file truncated before payload".to_string(),
+            ));
+        }
+        let header: PhysicalRangeBackupHeader = serde_json::from_slice(&raw_file[9..header_end])
+            .map_err(|err| RedDBError::InvalidOperation(format!("invalid backup header: {err}")))?;
+        let payload_len =
+            u64::from_le_bytes(raw_file[header_end..header_end + 8].try_into().unwrap()) as usize;
+        let payload_start = header_end + 8;
+        if raw_file.len() != payload_start + payload_len {
+            return Err(RedDBError::InvalidOperation(
+                "range backup payload length mismatch".to_string(),
+            ));
+        }
+        let compressed_payload = raw_file[payload_start..].to_vec();
+        let computed_comp_crc = crc32fast::hash(&compressed_payload);
+        if computed_comp_crc != header.compressed_crc32 {
+            return Err(RedDBError::InvalidOperation(format!(
+                "range backup compressed CRC32 mismatch: expected {:#010x}, computed {:#010x}",
+                header.compressed_crc32, computed_comp_crc
+            )));
+        }
+
+        let coll_id = CollectionId::new(&header.collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let archived = ArchivedRangeReplica::new(
+            coll_id,
+            RangeId::new(header.range_id),
+            header.archive_id,
+            compressed_payload,
+            header.raw_crc32,
+            CommitWatermark::new(header.watermark_term, header.watermark_lsn),
+        );
+        let restored = archived
+            .restore()
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
+        let ddl_opt = if header.ddl_sql.is_empty() {
+            None
+        } else {
+            Some((header.ddl_sql, header.shard_column))
+        };
+        self.apply_restored_archive_seed(
+            &header.collection,
+            header.range_id,
+            restored,
+            ddl_opt,
+            target_node_id,
+            repair_all_replicas,
+            promote_target_as_owner,
+            force_with_rpo_evidence,
+            operator_reason,
+        )
+        .await
+    }
+
+    pub fn restore_range_from_file_blocking(
+        self: &Arc<Self>,
+        backup_path: &Path,
+        target_node_id: Option<&str>,
+        repair_all_replicas: bool,
+        promote_target_as_owner: bool,
+        force_with_rpo_evidence: bool,
+        operator_reason: Option<&str>,
+    ) -> RedDBResult<RangeRestoreOutcome> {
+        self.block_on_cluster(self.restore_range_from_file(
+            backup_path,
+            target_node_id,
+            repair_all_replicas,
+            promote_target_as_owner,
+            force_with_rpo_evidence,
+            operator_reason,
+        ))?
+    }
+
+    /// Delete every distributed shard belonging to `archive_id` across all
+    /// nodes in its manifest (cold archive retention/GC).
+    pub async fn delete_erasure_archive(self: &Arc<Self>, archive_id: &str) -> RedDBResult<usize> {
+        self.sync_from_supervisor_log();
+        let manifest = self
+            .range_archives
+            .read()
+            .get(archive_id)
+            .cloned()
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(format!(
+                    "erasure archive `{archive_id}` not found in cluster catalog"
+                ))
+            })?;
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let mut deleted_count = 0usize;
+        for (idx, node_id) in manifest.shard_nodes.iter().enumerate() {
+            let req = ClusterArchiveShardDeleteRequest {
+                collection: manifest.collection.clone(),
+                range_id: manifest.range_id,
+                archive_id: manifest.archive_id.clone(),
+                shard_index: idx as u32,
+            };
+            if node_id == &self.config.node_id {
+                let reply = self.handle_delete_archive_shard(req);
+                if reply.ok && reply.deleted {
+                    deleted_count += 1;
+                }
+            } else if let Some(peer) = self.peer_info(node_id) {
+                if let Ok(reply) = self
+                    .supervisor
+                    .send_delete_archive_shard_rpc(&peer.grpc_addr, req, timeout)
+                    .await
+                {
+                    if reply.ok && reply.deleted {
+                        deleted_count += 1;
+                    }
+                }
+            }
+        }
+        let event = ClusterCatalogEvent::RemoveArchive {
+            archive_id: archive_id.to_string(),
+        };
+        if let Ok(payload) = serde_json::to_vec(&event) {
+            if let Ok(reply) = self
+                .supervisor
+                .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+                .await
+            {
+                if reply.committed {
+                    self.apply_catalog_event(event);
+                }
+            }
+        }
+        Ok(deleted_count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_restored_archive_seed(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        restored: RestoredArchiveReplica,
+        ddl_opt: Option<(String, String)>,
+        target_node_id: Option<&str>,
+        repair_all_replicas: bool,
+        promote_target_as_owner: bool,
+        force_with_rpo_evidence: bool,
+        operator_reason: Option<&str>,
+    ) -> RedDBResult<RangeRestoreOutcome> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let range = self
+            .catalog
+            .read()
+            .range(&coll_id, RangeId::new(range_id))
+            .cloned()
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(format!(
+                    "range {collection}/{range_id} not found in cluster catalog"
+                ))
+            })?;
+
+        let cur_owner_id = node_id_from_identity(range.owner());
+        let primary_target_id = target_node_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cur_owner_id)
+            .to_string();
+
+        // Compute the highest committed range watermark across local + peer watermarks.
+        let mut latest_wm = CommitWatermark::new(0, 0);
+        if let Some(&(t, l, _)) = self
+            .range_watermarks
+            .read()
+            .get(&(collection.to_string(), range_id))
+        {
+            latest_wm = CommitWatermark::new(t, l);
+        }
+        for ((_, c, rid), (t, l)) in self.supervisor.peer_range_watermarks() {
+            if c == collection
+                && rid == range_id
+                && (t > latest_wm.term || (t == latest_wm.term && l > latest_wm.lsn))
+            {
+                latest_wm = CommitWatermark::new(t, l);
+            }
+        }
+        let restored_wm = restored.covered_watermark();
+        let mode = if force_with_rpo_evidence {
+            ArchiveRecoveryMode::ForceWithEvidence
+        } else {
+            ArchiveRecoveryMode::RequireFullWatermark
+        };
+
+        let archive_id = restored.archive_id().to_string();
+        let mut decoded_records = decode_change_batch_binary(restored.seed_bytes())
+            .map_err(|err| RedDBError::Internal(format!("decode restored RDCB seed: {err}")))?;
+        let records_restored = decoded_records.len() as u64;
+
+        let mut new_ownership_epoch = range.epoch().value();
+        let mut ownership_promoted_to = None;
+        let is_zero_rpo;
+        let rpo_lsn;
+
+        if promote_target_as_owner {
+            let mut catalog_copy = self.catalog.read().clone();
+            let new_replicas: Vec<NodeIdentity> = range
+                .hot_mirror_replicas()
+                .iter()
+                .filter(|r| node_id_from_identity(r) != primary_target_id)
+                .cloned()
+                .collect();
+            let reason = OperatorReason::new(
+                operator_reason.unwrap_or("disaster recovery restore from validated archive replica"),
+            )
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+            let recovery_req = ArchiveRecoveryRequest::new(
+                coll_id.clone(),
+                RangeId::new(range_id),
+                node_identity_for_id(&primary_target_id),
+                latest_wm,
+                mode,
+                ForceTransitionCapability::granted_to(self.local_identity.clone()),
+                reason,
+            )
+            .with_replicas(new_replicas)
+            .with_restored_archive(restored);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let recovery_outcome = recover_archive_replica(&mut catalog_copy, &recovery_req, now_ms)
+                .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+            is_zero_rpo = recovery_outcome.is_zero_rpo();
+            rpo_lsn = recovery_outcome.rpo_lsn();
+
+            let updated_range = catalog_copy
+                .range(&coll_id, RangeId::new(range_id))
+                .cloned()
+                .ok_or_else(|| {
+                    RedDBError::Internal("recovered range missing from catalog".to_string())
+                })?;
+            new_ownership_epoch = updated_range.epoch().value();
+            ownership_promoted_to = Some(primary_target_id.clone());
+
+            let event = ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&updated_range),
+            };
+            let payload =
+                serde_json::to_vec(&event).map_err(|e| RedDBError::Internal(e.to_string()))?;
+            let reply = self
+                .supervisor
+                .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+                .await
+                .map_err(RedDBError::Internal)?;
+            if !reply.committed {
+                return Err(RedDBError::Internal(format!(
+                    "failed to commit archive recovery ownership transition: {}",
+                    reply.error
+                )));
+            }
+            self.apply_catalog_event(event);
+        } else {
+            let covers = restored_wm.term > latest_wm.term
+                || (restored_wm.term == latest_wm.term && restored_wm.lsn >= latest_wm.lsn);
+            if covers {
+                is_zero_rpo = true;
+                rpo_lsn = 0;
+            } else {
+                let gap = if restored_wm.term == latest_wm.term {
+                    latest_wm.lsn.saturating_sub(restored_wm.lsn)
+                } else {
+                    latest_wm.lsn
+                };
+                if mode == ArchiveRecoveryMode::RequireFullWatermark {
+                    return Err(RedDBError::InvalidOperation(format!(
+                        "archive `{archive_id}` watermark (term={}, lsn={}) is behind latest committed watermark (term={}, lsn={}); pass force_with_rpo_evidence=true to restore with RPO gap of {gap} LSNs",
+                        restored_wm.term, restored_wm.lsn, latest_wm.term, latest_wm.lsn
+                    )));
+                }
+                is_zero_rpo = false;
+                rpo_lsn = gap;
+            }
+        }
+
+        // Choose which node(s) receive the isolated range snapshot repair.
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(explicit) = target_node_id.filter(|s| !s.trim().is_empty()) {
+            targets.push(explicit.to_string());
+        } else {
+            targets.push(primary_target_id.clone());
+        }
+        if repair_all_replicas && target_node_id.is_none() {
+            if let Some(cur) = self.catalog.read().range(&coll_id, RangeId::new(range_id)) {
+                let live_remote = self.supervisor.recently_seen_peers(Duration::from_millis(
+                    self.config.failover_unreachable_ms.max(1_500),
+                ));
+                let owner_id = node_id_from_identity(cur.owner());
+                if !targets.contains(&owner_id)
+                    && (owner_id == self.config.node_id || live_remote.contains(&owner_id))
+                {
+                    targets.push(owner_id);
+                }
+                for rep in cur.hot_mirror_replicas() {
+                    let rid = node_id_from_identity(rep);
+                    if !targets.contains(&rid)
+                        && (rid == self.config.node_id || live_remote.contains(&rid))
+                    {
+                        targets.push(rid);
+                    }
+                }
+            }
+        }
+
+        // Stamp restored records under the live term & ownership epoch so
+        // RangeAuthority fencing admits this operator-authorized restore while
+        // preserving strict LSN continuity for subsequent live writes.
+        let apply_term = self
+            .supervisor
+            .current_term()
+            .max(latest_wm.term)
+            .max(restored_wm.term)
+            .max(1);
+        let effective_watermark_lsn = restored_wm.lsn.max(latest_wm.lsn);
+        for (i, rec) in decoded_records.iter_mut().enumerate() {
+            rec.term = apply_term;
+            rec.lsn = (i as u64) + 1;
+            rec.range_id = Some(range_id);
+            rec.ownership_epoch = Some(new_ownership_epoch);
+        }
+
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
+        let mut repaired_nodes = Vec::new();
+        for node_id in targets {
+            // Ensure DDL schema exists on the target node before applying rows.
+            if let Some((ref sql, ref shard_col)) = ddl_opt {
+                let ddl_req = ClusterDdlSyncRequest {
+                    collection: collection.to_string(),
+                    sql: sql.clone(),
+                    shard_column: shard_col.clone(),
+                    origin_node_id: self.config.node_id.clone(),
+                };
+                if node_id == self.config.node_id {
+                    let _ = self.handle_replicate_range_ddl(ddl_req);
+                } else if let Some(peer) = self.peer_info(&node_id) {
+                    let _ = self
+                        .supervisor
+                        .send_replicate_range_ddl_rpc(&peer.grpc_addr, ddl_req, timeout)
+                        .await;
+                }
+            }
+
+            let batches: Vec<ClusterRangeBatchRequest> = if decoded_records.is_empty() {
+                vec![ClusterRangeBatchRequest {
+                    collection: collection.to_string(),
+                    range_id,
+                    term: apply_term,
+                    ownership_epoch: new_ownership_epoch,
+                    owner_id: primary_target_id.clone(),
+                    change_records_json: Vec::new(),
+                    change_records_binary: Vec::new(),
+                    is_range_snapshot: true,
+                    reset_range_before_apply: true,
+                    snapshot_final: true,
+                    snapshot_watermark_lsn: effective_watermark_lsn,
+                }]
+            } else {
+                let chunks: Vec<&[ChangeRecord]> = decoded_records.chunks(512).collect();
+                let total_chunks = chunks.len();
+                chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, chunk)| ClusterRangeBatchRequest {
+                        collection: collection.to_string(),
+                        range_id,
+                        term: apply_term,
+                        ownership_epoch: new_ownership_epoch,
+                        owner_id: primary_target_id.clone(),
+                        change_records_json: Vec::new(),
+                        change_records_binary: encode_change_batch_binary(chunk),
+                        is_range_snapshot: true,
+                        reset_range_before_apply: idx == 0,
+                        snapshot_final: idx + 1 == total_chunks,
+                        snapshot_watermark_lsn: effective_watermark_lsn,
+                    })
+                    .collect()
+            };
+
+            for batch_req in batches {
+                let reply = if node_id == self.config.node_id {
+                    self.handle_replicate_range_batch(batch_req)
+                } else {
+                    let peer = self.peer_info(&node_id).ok_or_else(|| {
+                        RedDBError::InvalidOperation(format!("unknown restore target `{node_id}`"))
+                    })?;
+                    self.supervisor
+                        .send_replicate_range_batch_rpc(&peer.grpc_addr, batch_req, timeout)
+                        .await
+                        .map_err(|err| {
+                            RedDBError::Internal(format!(
+                                "restore snapshot RPC to {node_id} failed: {err}"
+                            ))
+                        })?
+                };
+                if !reply.accepted {
+                    return Err(RedDBError::Internal(format!(
+                        "target `{node_id}` rejected range restore for {collection}/{range_id}: {}",
+                        reply.error
+                    )));
+                }
+            }
+            repaired_nodes.push(node_id);
+        }
+
+        self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+        Ok(RangeRestoreOutcome {
+            archive_id,
+            collection: collection.to_string(),
+            range_id,
+            records_restored,
+            restored_watermark_term: restored_wm.term,
+            restored_watermark_lsn: restored_wm.lsn,
+            latest_watermark_term: latest_wm.term,
+            latest_watermark_lsn: latest_wm.lsn,
+            is_zero_rpo,
+            rpo_lsn,
+            repaired_nodes,
+            ownership_promoted_to,
+            new_ownership_epoch,
+            data_shards_used: 0,
+            parity_shards_used: 0,
+            corrupt_shards_rejected: 0,
+        })
+    }
+
+    /// Online range split: divides `(collection, range_id)` at its slot midpoint
+    /// using [`split_range`] (narrowing the retained parent first, then creating
+    /// the upper child) and commits both atomically via the Supervisor quorum.
+    pub async fn split_range_online(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        target_replica_id: Option<&str>,
+    ) -> RedDBResult<(WireRangeOwnership, WireRangeOwnership)> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+
+        let (range, max_range_id) = {
+            let catalog = self.catalog.read();
+            let Some(range) = catalog.range(&coll_id, RangeId::new(range_id)).cloned() else {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "range {collection}/{range_id} not found in cluster catalog"
+                )));
+            };
+            let max_id = catalog
+                .ranges_for(&coll_id)
+                .map(|r| r.range_id().value())
+                .max()
+                .unwrap_or(range_id);
+            (range, max_id)
+        };
+
+        let wire_orig = WireRangeOwnership::from_range(&range);
+        if wire_orig.slot_end.saturating_sub(wire_orig.slot_start) < 2 {
+            return Err(RedDBError::InvalidOperation(format!(
+                "range {collection}/{range_id} covers fewer than 2 slots ([{}, {})) and cannot be split",
+                wire_orig.slot_start, wire_orig.slot_end
+            )));
+        }
+        let mid_slot = wire_orig.slot_start + (wire_orig.slot_end - wire_orig.slot_start) / 2;
+        let new_range_id = RangeId::new(max_range_id.saturating_add(1));
+
+        // An untargeted split inherits exactly the parent's copies. A later
+        // owner transfer backfills its own target before changing placement.
+        let target_identity = target_replica_id
+            .filter(|s| !s.is_empty())
+            .map(node_identity_for_id)
+            .unwrap_or_else(|| range.owner().clone());
+
+        let split = split_range(
+            &range,
+            &mid_slot.to_be_bytes(),
+            SplitSide::Upper,
+            new_range_id,
+            target_identity,
+        )
+        .map_err(|err| RedDBError::InvalidOperation(format!("split_range failed: {err}")))?;
+
+        let retained_wire = WireRangeOwnership::from_range(split.retained());
+        let moved_wire = WireRangeOwnership::from_range(split.moved());
+        let event = ClusterCatalogEvent::SplitRange {
+            retained: retained_wire.clone(),
+            moved: moved_wire.clone(),
+        };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize SplitRange: {err}")))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose SplitRange: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "SplitRange not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.catalog.read().range(&coll_id, new_range_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        self.apply_catalog_event(event);
+        if self.supervisor.is_control_leader() {
+            let _ = self.supervisor.broadcast_heartbeat_once().await;
+        }
+        Ok((retained_wire, moved_wire))
+    }
+
+    /// Online zero-downtime range transfer: backfills all existing rows of
+    /// `(collection, range_id)` to `new_owner_id` (skipped if `new_owner_id` is
+    /// already an up-to-date hot-mirror replica), then atomically commits
+    /// ownership at `epoch + 1` via the Supervisor quorum.
+    pub async fn rebalance_range_online(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        new_owner_id: &str,
+    ) -> RedDBResult<WireRangeOwnership> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let target_peer = self.peer_info(new_owner_id).ok_or_else(|| {
+            RedDBError::InvalidOperation(format!("unknown target node `{new_owner_id}`"))
+        })?;
+        if target_peer.is_witness {
+            return Err(RedDBError::InvalidOperation(format!(
+                "cannot transfer data range to witness node `{new_owner_id}`"
+            )));
+        }
+
+        let range = {
+            let catalog = self.catalog.read();
+            catalog
+                .range(&coll_id, RangeId::new(range_id))
+                .cloned()
+                .ok_or_else(|| {
+                    RedDBError::InvalidOperation(format!(
+                        "range {collection}/{range_id} not found"
+                    ))
+                })?
+        };
+        let old_owner_id = node_id_from_identity(range.owner());
+        if old_owner_id == new_owner_id {
+            return Ok(WireRangeOwnership::from_range(&range));
+        }
+
+        let new_owner_identity = node_identity_for_id(new_owner_id);
+        let already_replica = range
+            .hot_mirror_replicas()
+            .iter()
+            .any(|id| id == &new_owner_identity);
+
+        // Ensure schema / HypertableRegistry DDL exists on `new_owner_id`.
+        let known_ddl = self.known_ddl_sqls.read().get(collection).cloned();
+        if let Some((sql, shard_col)) = known_ddl {
+            let req = ClusterDdlSyncRequest {
+                collection: collection.to_string(),
+                sql,
+                shard_column: shard_col,
+                origin_node_id: self.config.node_id.clone(),
+            };
+            let _ = self
+                .supervisor
+                .send_replicate_range_ddl_rpc(
+                    &target_peer.grpc_addr,
+                    req,
+                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                )
+                .await;
+        }
+
+        // Verify whether `new_owner_id` is proven caught up to `old_owner_id`'s
+        // authoritative commit watermark on `(collection, range_id)`. Under
+        // `CommitPolicy::Quorum` (RF=3), a hot-mirror replica may lag behind the
+        // owner by in-flight async batches, and a freshly split child range
+        // starts at `owner_lsn == 0` while inheriting rows from its parent.
+        // Backfill directly from `old_owner_id` (never a potentially lagging
+        // mirror) whenever catch-up is not proven so zero committed rows can
+        // ever be lost across an online ownership transfer.
+        let (owner_lsn, target_lsn) = {
+            let local_wms = self.range_watermarks.read();
+            let peer_wms = self.supervisor.peer_range_watermarks();
+            let o_lsn = if old_owner_id == self.config.node_id {
+                local_wms
+                    .get(&(collection.to_string(), range_id))
+                    .map(|&(_, lsn, _)| lsn)
+                    .unwrap_or(0)
+            } else {
+                peer_wms
+                    .get(&(old_owner_id.clone(), collection.to_string(), range_id))
+                    .map(|&(_, lsn)| lsn)
+                    .unwrap_or(0)
+            };
+            let t_lsn = if new_owner_id == self.config.node_id {
+                local_wms
+                    .get(&(collection.to_string(), range_id))
+                    .map(|&(_, lsn, _)| lsn)
+                    .unwrap_or(0)
+            } else {
+                peer_wms
+                    .get(&(new_owner_id.to_string(), collection.to_string(), range_id))
+                    .map(|&(_, lsn)| lsn)
+                    .unwrap_or(0)
+            };
+            (o_lsn, t_lsn)
+        };
+        if !rebalance_target_proven_caught_up(already_replica, owner_lsn, target_lsn) {
+            let _ = self
+                .backfill_range_from_source(collection, range_id, &old_owner_id, new_owner_id)
+                .await?;
+        }
+
+        // Build updated replica set of size `min(rf - 1, live_data_peers - 1)`,
+        // keeping `old_owner_id` as the first hot-mirror replica so RF=3 never drops.
+        let rf = range.placement().replication_factor().max(1);
+        let target_replica_count = rf.saturating_sub(1);
+        let mut new_replicas: Vec<NodeIdentity> = Vec::with_capacity(target_replica_count);
+        if target_replica_count > 0 {
+            new_replicas.push(range.owner().clone());
+        }
+        for rep in range.hot_mirror_replicas() {
+            if new_replicas.len() >= target_replica_count {
+                break;
+            }
+            if rep != &new_owner_identity && !new_replicas.contains(rep) {
+                new_replicas.push(rep.clone());
+            }
+        }
+        if new_replicas.len() < target_replica_count {
+            let data_peers: Vec<NodeIdentity> = self
+                .peers
+                .read()
+                .values()
+                .filter(|p| !p.is_witness && p.node_id != new_owner_id)
+                .map(ClusterPeerInfo::identity)
+                .collect();
+            for cand in data_peers {
+                if new_replicas.len() >= target_replica_count {
+                    break;
+                }
+                if !new_replicas.contains(&cand) {
+                    new_replicas.push(cand);
+                }
+            }
+        }
+
+        let updated = range.transfer_to(new_owner_identity, new_replicas);
+        let target_epoch = updated.epoch().value();
+        let updated_wire = WireRangeOwnership::from_range(&updated);
+        let event = ClusterCatalogEvent::UpdateRange {
+            range: updated_wire.clone(),
+        };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose rebalance UpdateRange: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "rebalance UpdateRange not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self
+                .catalog
+                .read()
+                .range(&coll_id, RangeId::new(range_id))
+                .is_some_and(|r| r.epoch().value() >= target_epoch)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        self.apply_catalog_event(event);
+        if self.supervisor.is_control_leader() {
+            let _ = self.supervisor.broadcast_heartbeat_once().await;
+        }
+        Ok(updated_wire)
+    }
+
+    /// Rebalance all placed collections (or one specific `filter_collection`)
+    /// across all active data members. If a collection currently has fewer
+    /// ranges than live data nodes (e.g., scaling a 3-range collection from 3
+    /// to 4 nodes), automatically splits the widest range first so every node
+    /// owns live hash-slot ranges!
+    pub async fn rebalance_cluster_online(
+        self: &Arc<Self>,
+        filter_collection: Option<&str>,
+    ) -> RedDBResult<Vec<WireRangeOwnership>> {
+        self.sync_from_supervisor_log();
+        let data_peers: Vec<String> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness)
+            .map(|p| p.node_id.clone())
+            .collect();
+        if data_peers.len() < 2 {
+            return Ok(Vec::new());
+        }
+
+        let collections: Vec<String> = {
+            let catalog = self.catalog.read();
+            let mut set = BTreeSet::new();
+            for r in catalog.entries() {
+                let name = r.collection().as_str();
+                if filter_collection.is_none_or(|f| f.is_empty() || f == name) {
+                    set.insert(name.to_string());
+                }
+            }
+            set.into_iter().collect()
+        };
+
+        let mut moved_ranges = Vec::new();
+        for coll_name in collections {
+            let Ok(coll_id) = CollectionId::new(&coll_name) else {
+                continue;
+            };
+            // Ensure at least `data_peers.len()` ranges exist by splitting the
+            // widest range if needed (e.g. 3 -> 4 nodes on a 3-range table).
+            loop {
+                let current_ranges: Vec<WireRangeOwnership> = self
+                    .catalog
+                    .read()
+                    .ranges_for(&coll_id)
+                    .map(WireRangeOwnership::from_range)
+                    .collect();
+                if current_ranges.len() >= data_peers.len() {
+                    break;
+                }
+                let Some(widest) = current_ranges
+                    .iter()
+                    .filter(|r| r.slot_end.saturating_sub(r.slot_start) >= 2)
+                    .max_by_key(|r| r.slot_end.saturating_sub(r.slot_start))
+                else {
+                    break;
+                };
+                let _ = self
+                    .split_range_online(&coll_name, widest.range_id, None)
+                    .await?;
+            }
+
+            for _step in 0..64 {
+                self.sync_from_supervisor_log();
+                let Some((range_id, target_owner)) =
+                    next_rebalance_move(&self.catalog.read(), &coll_id, &data_peers)
+                else {
+                    break;
+                };
+                let moved = self
+                    .rebalance_range_online(&coll_name, range_id, &target_owner)
+                    .await?;
+                moved_ranges.push(moved);
+            }
+        }
+
+        self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges)
+            .await;
+        Ok(moved_ranges)
+    }
+
+    pub fn join_member_blocking(
+        self: &Arc<Self>,
+        peer: ClusterPeerInfo,
+    ) -> RedDBResult<ClusterTopologyReply> {
+        self.block_on_cluster(self.join_member(peer))?
+    }
+
+    pub fn join_member_with_options_blocking(
+        self: &Arc<Self>,
+        peer: ClusterPeerInfo,
+        auto_rebalance: bool,
+    ) -> RedDBResult<ClusterTopologyReply> {
+        self.block_on_cluster(self.join_member_with_options(peer, auto_rebalance))?
+    }
+
+    pub fn split_range_online_blocking(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        target_replica_id: Option<&str>,
+    ) -> RedDBResult<(WireRangeOwnership, WireRangeOwnership)> {
+        self.block_on_cluster(self.split_range_online(collection, range_id, target_replica_id))?
+    }
+
+    pub fn rebalance_range_online_blocking(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        new_owner_id: &str,
+    ) -> RedDBResult<WireRangeOwnership> {
+        self.block_on_cluster(self.rebalance_range_online(collection, range_id, new_owner_id))?
+    }
+
+    pub fn rebalance_cluster_online_blocking(
+        self: &Arc<Self>,
+        filter_collection: Option<&str>,
+    ) -> RedDBResult<Vec<WireRangeOwnership>> {
+        self.block_on_cluster(self.rebalance_cluster_online(filter_collection))?
+    }
+
+    /// Main query entrypoint intercepted by `QueryRequestExecutor` whenever
+    /// this runtime is part of a sharded cluster.
+    ///
+    /// Returns `Ok(Some(result))` when the coordinator handled the query
+    /// (locally with range fencing + hot-mirror replication, forwarded to the
+    /// owner, or scatter-gathered across owners) or `Ok(None)` to let the local
+    /// runtime execute non-sharded/system/session statements directly.
+    pub fn intercept_query(
+        self: &Arc<Self>,
+        sql: &str,
+        params: &[Value],
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        local_only: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        self.intercept_query_with_expr(sql, params, None, requested_commit_policy, incoming_hops, local_only)
+    }
+
+    /// Cluster query entrypoint accepting an optional already-parsed and
+    /// parameter-bound [`QueryExpr`] (used by prepared statements and to avoid
+    /// re-parsing SQL twice on the local owner hot path).
+    pub fn intercept_query_with_expr(
+        self: &Arc<Self>,
+        sql: &str,
+        params: &[Value],
+        preparsed_expr: Option<&QueryExpr>,
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        local_only: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        if in_cluster_local_exec() {
+            return Ok(None);
+        }
+        self.sync_from_supervisor_log();
+        let runtime = self.runtime_ref()?;
+        let connection_id = crate::runtime::execution_context::current_connection_id();
+        let in_transaction = runtime.current_xid().is_some();
+
+        let (classified, parsed_expr) = classify_cluster_query_with_expr(
+            sql,
+            params,
+            preparsed_expr,
+            |coll| self.shard_column_for(coll),
+            |coll| self.time_bucket_ns_for(coll),
+        );
+
+        // Only a top-level point operation can wait for a new owner. Keep
+        // forwarded calls, transactions and administrative paths fail-fast.
+        let deadline = (!local_only
+            && incoming_hops == 0
+            && !in_transaction
+            && self.supervisor.inventory_id().is_some()
+            && matches!(classified, ClusterStatement::SingleKeyOp { .. }))
+        .then(|| Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS));
+        if !local_only {
+            self.wait_for_admission(deadline)?;
+        }
+
+        match classified {
+            ClusterStatement::LocalOnly => Ok(None),
+            ClusterStatement::TxnEnd => {
+                self.txn_targets.lock().remove(&connection_id);
+                Ok(None)
+            }
+            ClusterStatement::ClusterBroadcastSelect => {
+                let res = {
+                    let _guard = LocalExecGuard::enter();
+                    runtime.execute_query_with_params(sql, params)?
+                };
+                if !local_only {
+                    self.block_on_cluster(self.broadcast_local_select_to_peers(sql, params))??;
+                }
+                Ok(Some(res))
+            }
+            ClusterStatement::Ddl {
+                collection,
+                shard_column,
+                time_bucket_ns,
+                is_create,
+            } => {
+                let res = {
+                    let _guard = LocalExecGuard::enter();
+                    runtime.execute_query_with_params(sql, params)?
+                };
+                if !local_only {
+                    if is_create {
+                        self.block_on_cluster(self.broadcast_ddl_and_place(
+                            &collection,
+                            sql,
+                            &shard_column,
+                            time_bucket_ns,
+                        ))??;
+                    } else {
+                        self.block_on_cluster(self.broadcast_ddl_only(&collection, sql))??;
+                    }
+                }
+                Ok(Some(res))
+            }
+            ClusterStatement::SingleKeyOp {
+                collection,
+                shard_key,
+                is_write,
+            } => {
+                let coll_id = CollectionId::new(&collection)
+                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                // Auto-place collection on first access if created out-of-band.
+                if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    if runtime.db().store().get_collection(&collection).is_some() && !local_only {
+                        let col = self.shard_column_for(&collection);
+                        self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
+                    } else {
+                        return Ok(None);
+                    }
+                }
+
+                // Explicit multi-statement transaction guard (PRD #987 / issue #1002):
+                // never silently forward transactions, and reject cross-writer txns.
+                if in_transaction && is_write {
+                    let catalog = self.catalog.read();
+                    let mut targets = self.txn_targets.lock();
+                    let entry = targets.entry(connection_id).or_default();
+                    entry.push(KeyTarget::new(coll_id.clone(), shard_key.clone()));
+                    match catalog.plan_write_transaction(entry) {
+                        Ok(plan) => {
+                            if plan.writer() != &self.local_identity {
+                                // Transaction targets a remote owner: MUST redirect, never forward!
+                                let routed = RoutedRequest::new(
+                                    coll_id.clone(),
+                                    shard_key.clone(),
+                                    RequestOperation::Transaction,
+                                )
+                                .with_payload_len(sql.len());
+                                let decision = catalog.plan_route(
+                                    &self.local_identity,
+                                    &routed,
+                                    &self.routing_policy(),
+                                );
+                                if let RouteDecision::Redirect { hint, reason } = decision {
+                                    return Err(RedDBError::MovedRedirect(
+                                        self.build_moved_redirect(&hint, &shard_key, reason),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(WriteTransactionReject::CrossRange { writers }) => {
+                            entry.pop();
+                            return Err(RedDBError::InvalidOperation(
+                                WriteTransactionReject::CrossRange { writers }.to_string(),
+                            ));
+                        }
+                        Err(other) => {
+                            entry.pop();
+                            return Err(RedDBError::InvalidOperation(other.to_string()));
+                        }
+                    }
+                }
+
+                let operation = if in_transaction {
+                    RequestOperation::Transaction
+                } else {
+                    RequestOperation::SafePointOp
+                };
+                let routed =
+                    RoutedRequest::new(coll_id.clone(), shard_key.clone(), operation)
+                        .with_payload_len(sql.len());
+                let policy = if local_only {
+                    RoutingPolicy::redirect_only()
+                } else {
+                    self.routing_policy()
+                };
+                let can_retry_transition = !in_transaction
+                    && !local_only
+                    && incoming_hops == 0
+                    && policy.forwarding_enabled();
+                let mut attempt = 0;
+                loop {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        self.sync_from_supervisor_log();
+                        self.wait_for_admission(deadline)?;
+                    }
+                    attempt += 1;
+                    let decision = {
+                        let catalog = self.catalog.read();
+                        catalog.plan_route(&self.local_identity, &routed, &policy)
+                    };
+
+                    let step = match decision {
+                        RouteDecision::Local { range_id, epoch } => self
+                            .execute_local_single_key(
+                                &coll_id,
+                                &shard_key,
+                                range_id,
+                                epoch,
+                                sql,
+                                params,
+                                parsed_expr.clone(),
+                                is_write,
+                                requested_commit_policy,
+                            )
+                            .map(Some),
+                        RouteDecision::Forward { ref hint } => match self
+                            .forward_single_key_to_owner(
+                                &decision,
+                                &routed,
+                                hint,
+                                &shard_key,
+                                sql,
+                                params,
+                                requested_commit_policy,
+                                incoming_hops,
+                            ) {
+                            // No RPC was dispatched. Re-plan against the new catalog,
+                            // including a possible promotion to local owner.
+                            Ok(None)
+                                if can_retry_transition
+                                    && deadline.is_some_and(|t| Instant::now() < t) =>
+                            {
+                                continue
+                            }
+                            Ok(None) => return Err(RedDBError::Query(OWNER_UNAVAILABLE.into())),
+                            result => result,
+                        },
+                        RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
+                            self.build_moved_redirect(&hint, &shard_key, reason),
+                        )),
+                        RouteDecision::Unroutable { .. } if attempt > 1 => {
+                            Err(RedDBError::Query(OWNER_UNAVAILABLE.into()))
+                        }
+                        RouteDecision::Unroutable { .. } => Ok(None),
+                    };
+
+                    match step {
+                        Ok(res) => return Ok(res),
+                        Err(err)
+                            if can_retry_transition
+                                && attempt < 8
+                                && is_transient_epoch_transition_error(&err) =>
+                        {
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            ClusterStatement::MultiRowInsert {
+                collection,
+                rows,
+                columns,
+                shard_keys,
+            } => {
+                let coll_id = CollectionId::new(&collection)
+                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    if runtime.db().store().get_collection(&collection).is_some() && !local_only {
+                        let col = self.shard_column_for(&collection);
+                        self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
+                    } else {
+                        return Ok(None);
+                    }
+                }
+
+                let targets: Vec<KeyTarget> = shard_keys
+                    .iter()
+                    .map(|k| KeyTarget::new(coll_id.clone(), k.clone()))
+                    .collect();
+
+                if in_transaction {
+                    let catalog = self.catalog.read();
+                    let mut txn_map = self.txn_targets.lock();
+                    let entry = txn_map.entry(connection_id).or_default();
+                    let prev_len = entry.len();
+                    entry.extend(targets.iter().cloned());
+                    if let Err(err) = catalog.plan_write_transaction(entry) {
+                        entry.truncate(prev_len);
+                        return Err(RedDBError::InvalidOperation(err.to_string()));
+                    }
+                }
+
+                // Group rows by owning `(owner_identity, range_id, epoch)`.
+                let mut grouped: BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>> =
+                    BTreeMap::new();
+                {
+                    let catalog = self.catalog.read();
+                    for (idx, key) in shard_keys.iter().enumerate() {
+                        let Some(range) = catalog.route_shard_key(&coll_id, key) else {
+                            return Err(RedDBError::InvalidOperation(format!(
+                                "no range covers shard key for collection {collection}"
+                            )));
+                        };
+                        grouped
+                            .entry((range.owner().clone(), range.range_id(), range.epoch()))
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+
+                // Single-owner batch fast path: keep original SQL/AST untouched!
+                if grouped.len() == 1 {
+                    let ((owner, range_id, epoch), _) = grouped.into_iter().next().unwrap();
+                    if owner == self.local_identity {
+                        let res = self.execute_local_single_key(
+                            &coll_id,
+                            &shard_keys[0],
+                            range_id,
+                            epoch,
+                            sql,
+                            params,
+                            parsed_expr,
+                            true,
+                            requested_commit_policy,
+                        )?;
+                        return Ok(Some(res));
+                    }
+                    let routed = RoutedRequest::new(
+                        coll_id.clone(),
+                        shard_keys[0].clone(),
+                        if in_transaction {
+                            RequestOperation::Transaction
+                        } else {
+                            RequestOperation::SafePointOp
+                        },
+                    )
+                    .with_payload_len(sql.len());
+                    let decision = self.catalog.read().plan_route(
+                        &self.local_identity,
+                        &routed,
+                        &self.routing_policy(),
+                    );
+                    return match decision {
+                        RouteDecision::Forward { ref hint } => Ok(Some(
+                            self.forward_single_key_to_owner(
+                                &decision,
+                                &routed,
+                                hint,
+                                &shard_keys[0],
+                                sql,
+                                params,
+                                requested_commit_policy,
+                                incoming_hops,
+                            )?
+                            .ok_or_else(|| RedDBError::Query(OWNER_UNAVAILABLE.into()))?,
+                        )),
+                        RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
+                            self.build_moved_redirect(&hint, &shard_keys[0], reason),
+                        )),
+                        _ => Ok(None),
+                    };
+                }
+
+                // Multi-owner autocommit batch: reject if explicit transaction
+                // or redirect-only policy; otherwise split & fan out per owner!
+                if in_transaction {
+                    let catalog = self.catalog.read();
+                    let err = catalog
+                        .plan_write_transaction(&targets)
+                        .expect_err("multi-owner batch must be rejected in transaction");
+                    return Err(RedDBError::InvalidOperation(err.to_string()));
+                }
+
+                // Fan out ALL local-owned range sub-batches AND ALL remote-owned
+                // range forwards concurrently in parallel!
+                let mut local_batches: Vec<(Vec<u8>, RangeId, OwnershipEpoch, String)> = Vec::new();
+                let mut remote_batches: Vec<(String, RangeId, OwnershipEpoch, String)> = Vec::new();
+                for ((owner, range_id, epoch), row_indices) in grouped {
+                    let sub_sql = build_sub_insert_sql(&collection, &columns, &rows, &row_indices);
+                    if owner == self.local_identity {
+                        let key = shard_keys[row_indices[0]].clone();
+                        local_batches.push((key, range_id, epoch, sub_sql));
+                    } else {
+                        let owner_id = node_id_from_identity(&owner);
+                        remote_batches.push((owner_id, range_id, epoch, sub_sql));
+                    }
+                }
+
+                let commit_policy_str = requested_commit_policy
+                    .map(CommitPolicy::detail_label)
+                    .unwrap_or_default();
+                let total_affected = self.block_on_cluster(async {
+                    let mut set = JoinSet::new();
+                    for (key, range_id, epoch, sub_sql) in local_batches {
+                        let coord = Arc::clone(self);
+                        let cid = coll_id.clone();
+                        set.spawn_blocking(move || {
+                            let res = coord.execute_local_single_key(
+                                &cid,
+                                &key,
+                                range_id,
+                                epoch,
+                                &sub_sql,
+                                &[],
+                                None,
+                                true,
+                                requested_commit_policy,
+                            )?;
+                            Ok::<u64, RedDBError>(res.affected_rows)
+                        });
+                    }
+                    for (owner_id, range_id, epoch, sub_sql) in remote_batches {
+                        let coord = Arc::clone(self);
+                        let coll = collection.clone();
+                        let cp = commit_policy_str.clone();
+                        set.spawn(async move {
+                            let peer = coord.peer_info(&owner_id).ok_or_else(|| {
+                                RedDBError::Internal(format!(
+                                    "unknown cluster peer `{owner_id}`"
+                                ))
+                            })?;
+                            let reply = coord
+                                .supervisor
+                                .send_forward_query_rpc(
+                                    &peer.grpc_addr,
+                                    ClusterForwardRequest {
+                                        sql: sub_sql,
+                                        params_json: Vec::new(),
+                                        commit_policy: cp,
+                                        hop: u32::from(incoming_hops.saturating_add(1)),
+                                        collection: coll,
+                                        expected_range_id: range_id.value(),
+                                        expected_epoch: epoch.value(),
+                                        local_only: false,
+                                        principal: String::new(),
+                                        tenant: String::new(),
+                                    },
+                                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                                )
+                                .await
+                                .map_err(RedDBError::Internal)?;
+                            if !reply.ok {
+                                return Err(RedDBError::Query(reply.error));
+                            }
+                            Ok::<u64, RedDBError>(reply.affected)
+                        });
+                    }
+                    let mut sum = 0u64;
+                    while let Some(joined) = set.join_next().await {
+                        let n = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                        sum = sum.saturating_add(n);
+                    }
+                    Ok::<u64, RedDBError>(sum)
+                })??;
+
+                Ok(Some(RuntimeQueryResult::dml_result(
+                    sql.to_string(),
+                    total_affected,
+                    "insert",
+                    "cluster",
+                )))
+            }
+            ClusterStatement::ScatterRead {
+                collection,
+                is_count_star,
+                has_filter,
+                limit,
+            } => {
+                let coll_id = CollectionId::new(&collection)
+                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    return Ok(None);
+                }
+                let res = self.execute_scatter_read(
+                    &coll_id,
+                    sql,
+                    params,
+                    parsed_expr,
+                    is_count_star,
+                    has_filter,
+                    limit,
+                    local_only,
+                )?;
+                Ok(Some(res))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_local_single_key(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        shard_key: &[u8],
+        range_id: RangeId,
+        epoch: OwnershipEpoch,
+        sql: &str,
+        params: &[Value],
+        parsed_expr: Option<QueryExpr>,
+        is_write: bool,
+        requested_commit_policy: Option<CommitPolicy>,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let runtime = self.runtime_ref()?;
+        if !is_write {
+            let _guard = LocalExecGuard::enter();
+            return match parsed_expr {
+                Some(expr) => runtime.execute_prepared_query(sql, expr),
+                None => runtime.execute_query_with_params(sql, params),
+            };
+        }
+
+        self.execute_local_range_write(
+            coll_id,
+            shard_key,
+            range_id,
+            epoch,
+            requested_commit_policy,
+            || {
+                let before = runtime.cdc_current_lsn();
+                let result = match parsed_expr {
+                    Some(expr) => runtime.execute_prepared_query(sql, expr)?,
+                    None => runtime.execute_query_with_params(sql, params)?,
+                };
+                let changes = runtime
+                    .cdc_poll(before, 4096)
+                    .into_iter()
+                    .filter(|event| event.collection == coll_id.as_str())
+                    .map(|event| (event.operation, event.entity_id, event.entity_kind));
+                Ok((result, changes))
+            },
+        )
+    }
+
+    fn execute_local_range_write<R, I>(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        shard_key: &[u8],
+        range_id: RangeId,
+        epoch: OwnershipEpoch,
+        requested_commit_policy: Option<CommitPolicy>,
+        write: impl FnOnce() -> RedDBResult<(R, I)>,
+    ) -> RedDBResult<R>
+    where
+        I: Iterator<Item = (ChangeOperation, u64, String)>,
+    {
+        let runtime = self.runtime_ref()?;
+        // Select mirrors and enqueue under the same lock as a mirror cutover.
+        let _write = self.track_write();
+        let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
+        let mut write_state = range_lock.lock();
+        let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
+        // Fencing below routing (ADR 0037 / issue #990 / #997):
+        // 1. Verify catalog owner + epoch via `admit_public_write`.
+        let (replica_addrs, needed_remote_acks, range_slot_start, range_slot_end) = {
+            let catalog = self.catalog.read();
+            let range = catalog
+                .admit_public_write(&self.local_identity, coll_id, shard_key, epoch)
+                .map_err(|reject| match reject {
+                    crate::cluster::RangeWriteReject::NotOwner {
+                        collection,
+                        range_id,
+                        owner,
+                        ..
+                    } => {
+                        let slot = Some(u64::from(hash_shard_key_to_slot(shard_key).value()));
+                        let owner_id = node_id_from_identity(&owner);
+                        let owner_addr = self
+                            .peer_info(&owner_id)
+                            .map(|p| p.preferred_client_addr())
+                            .unwrap_or(owner_id);
+                        RedDBError::MovedRedirect(MovedRedirect {
+                            slot,
+                            collection: collection.as_str().to_string(),
+                            range_id: range_id.value(),
+                            owner_addr,
+                            ownership_epoch: epoch.value(),
+                            catalog_version: catalog.topology_snapshot().version().value(),
+                            reason: "not_owner".to_string(),
+                        })
+                    }
+                    other => RedDBError::ReadOnly(other.to_string()),
+                })?;
+            let slot_start = match range.bounds().lower() {
+                RangeBound::Min => 0,
+                RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                    u16::from_be_bytes([bytes[0], bytes[1]])
+                }
+                _ => 0,
+            };
+            let slot_end = match range.bounds().upper() {
+                RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+                RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                    u16::from_be_bytes([bytes[0], bytes[1]])
+                }
+                _ => PRODUCTION_HASH_SLOT_COUNT,
+            };
+            let (addrs, needed) = write_state.targets(self, range, effective_policy);
+            (addrs, needed, slot_start, slot_end)
+        };
+
+        // 2. Verify live cluster lease (owner self-fence when partitioned from quorum).
+        if !self.supervisor.has_valid_cluster_lease() {
+            return Err(RedDBError::ReadOnly(format!(
+                "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
+                coll_id, range_id
+            )));
+        }
+
+        let coll_name = coll_id.as_str().to_string();
+        let shard_col = self.shard_column_for(&coll_name);
+        let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
+
+        // Serialize per-(collection, range_id) during local write + CDC capture
+        // + monotonic range-LSN assignment + ordered coalescing shipper enqueue;
+        // different ranges run in full parallel, and ALL consistency levels
+        // (`QUORUM`, `AckN`, `RemoteWal`, `Local`) enter each peer's shipper in
+        // strict monotonic LSN order with zero out-of-order Condvar stalls!
+        let (result, ack_waiters, highest_range_lsn, inserted_entity_ids) = {
+            // Capture `term` INSIDE `range_write_lock` so concurrent writers
+            // during a supervisor election emit strictly monotonic `(term, lsn)`.
+            let term = self.supervisor.current_term().max(1);
+            let (result, changes) = {
+                let _guard = LocalExecGuard::enter();
+                write()?
+            };
+            let db_snap = runtime.db();
+            let store = db_snap.store();
+            let format_version = store.format_version();
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+
+            let mut records = Vec::new();
+            let mut inserted_ids = Vec::new();
+            let mut highest_lsn = 0u64;
+            for (operation, entity_id, entity_kind) in changes {
+                let entity_opt =
+                    mirror_change_entity(&store, &coll_name, operation, entity_id, &entity_kind)?;
+                let entity_id = entity_opt.as_ref().map_or(entity_id, |e| e.id.raw());
+                // Filter out concurrent writes to OTHER ranges of the same
+                // collection on this node so range streams never cross-contaminate.
+                if let Some(ref entity) = entity_opt {
+                    if let Some(ent_key) = extract_entity_shard_key_for_collection(
+                        entity,
+                        &shard_col,
+                        time_bucket_ns,
+                    ) {
+                        let slot = hash_shard_key_to_slot(&ent_key).value();
+                        if slot < range_slot_start || slot >= range_slot_end {
+                            continue;
+                        }
+                    }
+                }
+                if operation == ChangeOperation::Insert {
+                    inserted_ids.push(EntityId::new(entity_id));
+                }
+                let range_lsn = self.next_range_lsn(&coll_name, range_id.value());
+                highest_lsn = highest_lsn.max(range_lsn);
+                let version = if entity_kind == RANGE_METRICS_KIND {
+                    RANGE_METRICS_FORMAT
+                } else {
+                    format_version
+                };
+                let entity_bytes = entity_opt
+                    .as_ref()
+                    .map(|e| UnifiedStore::serialize_entity(e, version));
+                let metadata = store
+                    .get_metadata(&coll_name, EntityId::new(entity_id))
+                    .map(|m| {
+                        crate::replication::cdc::server_json_to_wire_json(
+                            crate::application::entity::metadata_to_json(&m),
+                        )
+                    });
+                let record = ChangeRecord {
+                    term,
+                    lsn: range_lsn,
+                    timestamp,
+                    operation,
+                    collection: coll_name.clone(),
+                    entity_id,
+                    entity_kind,
+                    entity_bytes,
+                    metadata,
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: Some(range_id.value()),
+                    ownership_epoch: Some(epoch.value()),
+                };
+                records.push(record);
+            }
+            if highest_lsn > 0 {
+                self.record_owner_commit(
+                    &coll_name,
+                    range_id.value(),
+                    term,
+                    highest_lsn,
+                    epoch.value(),
+                    &mut records,
+                );
+            }
+            let mut waiters = Vec::new();
+            if !records.is_empty() && !replica_addrs.is_empty() {
+                let record_count = records.len() as u32;
+                let encoded_fragments = Arc::new(encode_change_record_fragments(&records));
+                for addr in &replica_addrs {
+                    if let Some(rx) = self.enqueue_mirror_batch(
+                        &coll_name,
+                        range_id.value(),
+                        addr,
+                        term,
+                        epoch.value(),
+                        record_count,
+                        Arc::clone(&encoded_fragments),
+                        needed_remote_acks > 0,
+                    ) {
+                        waiters.push(rx);
+                    }
+                }
+            }
+            (result, waiters, highest_lsn, inserted_ids)
+        };
+        drop(write_state);
+
+        if needed_remote_acks > 0 && highest_range_lsn > 0 {
+            // Wait for `needed_remote_acks` ordered shippers to confirm durable
+            // mirror application. Dropping remaining `oneshot::Receiver`s does
+            // NOT cancel the remaining shipper tasks — every RF=3 mirror still
+            // completes its batch cleanly in strict LSN order!
+            let (acks, fenced_err) = self.block_on_cluster(wait_for_mirror_acks(
+                ack_waiters,
+                needed_remote_acks,
+                |error| {
+                    tracing::warn!(
+                        collection = %coll_name,
+                        range_id = range_id.value(),
+                        %error,
+                        "range write was not acknowledged by a mirror"
+                    );
+                },
+            ))?;
+
+            if let Some(msg) = fenced_err {
+                if acks == 0 {
+                    // Zero hot-mirror replicas accepted this aborted epoch write:
+                    // roll back uncommitted local inserts so a transparent retry
+                    // on the new epoch+1 owner never leaves ghost duplicate rows.
+                    if !inserted_entity_ids.is_empty() {
+                        let _guard = LocalExecGuard::enter();
+                        let _ = runtime
+                            .db()
+                            .store()
+                            .delete_batch(&coll_name, &inserted_entity_ids);
+                    }
+                    self.sync_from_supervisor_log();
+                    return Err(RedDBError::ReadOnly(format!(
+                        "range {coll_name}/{} fenced by hot-mirror replica: {msg}",
+                        range_id.value()
+                    )));
+                }
+                self.sync_from_supervisor_log();
+                return Err(RedDBError::CommitUncertain {
+                    lsn: highest_range_lsn,
+                    detail: format!(
+                        "range {coll_name}/{} partially acknowledged before epoch fence (acks={acks}): {msg}",
+                        range_id.value()
+                    ),
+                });
+            }
+            if acks < needed_remote_acks {
+                return Err(RedDBError::CommitUncertain {
+                    lsn: highest_range_lsn,
+                    detail: format!(
+                        "cluster hot-mirror quorum not met for {coll_name}/{} (acks={acks} needed={needed_remote_acks})",
+                        range_id.value()
+                    ),
+                });
+            }
+        }
+
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_single_key_to_owner(
+        self: &Arc<Self>,
+        decision: &RouteDecision,
+        routed: &RoutedRequest,
+        hint: &crate::cluster::routing::RoutingHint,
+        shard_key: &[u8],
+        sql: &str,
+        params: &[Value],
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        let params_json = encode_values_json(params);
+        let commit_policy_str = requested_commit_policy
+            .map(CommitPolicy::detail_label)
+            .unwrap_or_default();
+        let owner_id = node_id_from_identity(hint.owner());
+        let owner_peer = self.peer_info(&owner_id).ok_or_else(|| {
+            RedDBError::Internal(format!("unknown range owner peer `{owner_id}`"))
+        })?;
+        let forward_result = self.forward_coordinator.execute(
+            decision,
+            routed,
+            incoming_hops,
+            CLUSTER_RPC_TIMEOUT_MS,
+            |ctx| {
+                let req = ClusterForwardRequest {
+                    sql: sql.to_string(),
+                    params_json,
+                    commit_policy: commit_policy_str,
+                    hop: u32::from(ctx.hop()),
+                    collection: hint.collection().as_str().to_string(),
+                    expected_range_id: ctx.range_id().value(),
+                    expected_epoch: hint.epoch().value(),
+                    local_only: false,
+                    principal: String::new(),
+                    tenant: String::new(),
+                };
+                self.block_on_cluster(self.supervisor.forward_query_with_stage(
+                    &owner_peer.grpc_addr,
+                    req,
+                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                ))
+            },
+        );
+
+        let reply = match forward_result {
+            Ok(outcome) => match outcome.into_response()? {
+                Ok(reply) => reply,
+                Err(ForwardQueryError::Connect(_)) if self.supervisor.inventory_id().is_some() => {
+                    return Ok(None);
+                }
+                Err(ForwardQueryError::Dispatched(_))
+                    if self.supervisor.inventory_id().is_some() =>
+                {
+                    return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+                }
+                Err(ForwardQueryError::Connect(err) | ForwardQueryError::Dispatched(err)) => {
+                    return Err(RedDBError::Internal(format!(
+                        "forward RPC to {owner_id}: {err}"
+                    )));
+                }
+            },
+            Err(crate::cluster::routing::ForwardError::HopLimitExceeded { .. }) => {
+                return Err(RedDBError::MovedRedirect(self.build_moved_redirect(
+                    hint,
+                    shard_key,
+                    RedirectReason::ForwardingDisabled,
+                )));
+            }
+            Err(err) => return Err(RedDBError::Internal(err.to_string())),
+        };
+
+        if !reply.moved_json.is_empty() {
+            if let Ok(moved) = reddb_wire::decode_moved_redirect(&reply.moved_json) {
+                return Err(RedDBError::MovedRedirect(moved));
+            }
+        }
+        if !reply.ok {
+            return Err(RedDBError::Query(reply.error));
+        }
+
+        decode_forward_reply_to_runtime_result(sql, reply).map(Some)
+    }
+
+    /// Execute a bounded scatter-gather read (`ReadFanout`) across every distinct
+    /// range owner of `collection`, filtering each node's local leg strictly to
+    /// rows whose shard key hashes into a range owned by that node (preventing
+    /// double-counting of RF=3 hot-mirror copies!).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_scatter_read(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        sql: &str,
+        params: &[Value],
+        parsed_expr: Option<QueryExpr>,
+        is_count_star: bool,
+        has_filter: bool,
+        limit: Option<u64>,
+        local_only: bool,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let runtime = self.runtime_ref()?;
+        let coll_name = coll_id.as_str();
+        let shard_col = self.shard_column_for(coll_name);
+        let time_bucket_ns = self.time_bucket_ns_for(coll_name);
+        let parsed_tq = match &parsed_expr {
+            Some(QueryExpr::Table(tq)) => Some(tq.clone()),
+            _ => None,
+        };
+        let agg_spec = if !is_count_star {
+            parsed_tq.as_ref().and_then(extract_distributed_agg_spec)
+        } else {
+            None
+        };
+
+        let execute_local_leg = || -> RedDBResult<RuntimeQueryResult> {
+            let _guard = LocalExecGuard::enter();
+            if is_count_star {
+                let count = if has_filter {
+                    self.count_local_owned_filtered_rows(
+                        runtime,
+                        coll_id,
+                        &shard_col,
+                        time_bucket_ns,
+                        sql,
+                        parsed_expr.clone(),
+                    )?
+                } else {
+                    self.count_local_owned_rows(runtime, coll_id, &shard_col, time_bucket_ns)?
+                };
+                Ok(build_count_star_result(sql, count))
+            } else if let Some(ref spec) = agg_spec {
+                let tq = parsed_tq.as_ref().expect("agg_spec derived from parsed_tq");
+                let partials = self.compute_local_partial_agg(
+                    runtime,
+                    coll_id,
+                    &shard_col,
+                    time_bucket_ns,
+                    sql,
+                    tq,
+                    spec,
+                )?;
+                Ok(encode_partial_agg_result(sql, spec, &partials))
+            } else if let Some(mut tq) = parsed_tq.clone() {
+                if tq.limit.is_some() || tq.offset.is_some() {
+                    // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
+                    // rows so surviving owned rows are never prematurely truncated.
+                    tq.limit = None;
+                    tq.offset = None;
+                    let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?;
+                    Ok(self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns))
+                } else {
+                    let raw = runtime.execute_query_with_params(sql, params)?;
+                    Ok(self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns))
+                }
+            } else {
+                let raw = runtime.execute_query_with_params(sql, params)?;
+                Ok(self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns))
+            }
+        };
+
+        if local_only {
+            return execute_local_leg();
+        }
+
+        let params_json = encode_values_json(params);
+        let mut final_local_result: Option<RuntimeQueryResult> = None;
+        let mut final_remote_replies: Vec<ClusterForwardReply> = Vec::new();
+
+        for scatter_round in 0..8usize {
+            if scatter_round > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+                self.sync_from_supervisor_log();
+            }
+
+            // Snapshot exact collection range partition (`expected_all = local ⊔ remote`).
+            let (expected_all, local_expected, remote_owners): (
+                BTreeSet<u64>,
+                Vec<u64>,
+                Vec<(String, Vec<u64>)>,
+            ) = {
+                let catalog = self.catalog.read();
+                let mut all_ids = BTreeSet::new();
+                let mut local_ids = Vec::new();
+                let mut by_owner: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+                for range in catalog.ranges_for(coll_id) {
+                    let rid = range.range_id().value();
+                    all_ids.insert(rid);
+                    let owner_id = node_id_from_identity(range.owner());
+                    if owner_id == self.config.node_id {
+                        local_ids.push(rid);
+                    } else {
+                        by_owner.entry(owner_id).or_default().push(rid);
+                    }
+                }
+                local_ids.sort_unstable();
+                for ids in by_owner.values_mut() {
+                    ids.sort_unstable();
+                }
+                let _policy = ReadFanoutPolicy::explicit(ReadFanoutBudget::new(
+                    by_owner.len().saturating_add(1).max(1),
+                    all_ids.len().max(1),
+                    1_000_000,
+                ));
+                (all_ids, local_ids, by_owner.into_iter().collect())
+            };
+
+            if remote_owners.is_empty() {
+                let local_result = execute_local_leg()?;
+                let local_after: Vec<u64> = {
+                    let catalog = self.catalog.read();
+                    let mut ids: Vec<u64> = catalog
+                        .ranges_for(coll_id)
+                        .filter(|r| r.owner() == &self.local_identity)
+                        .map(|r| r.range_id().value())
+                        .collect();
+                    ids.sort_unstable();
+                    ids
+                };
+                if local_after != local_expected && scatter_round + 1 < 8 {
+                    continue;
+                }
+                if let Some(ref spec) = agg_spec {
+                    let merged = merge_partial_agg_results(sql, spec, vec![local_result]);
+                    return Ok(merged);
+                }
+                let mut single = local_result;
+                if let Some(ref tq) = parsed_tq {
+                    apply_scatter_order_offset_limit(
+                        &mut single.result.records,
+                        &tq.order_by,
+                        tq.offset,
+                        limit,
+                    );
+                } else if let Some(lim) = limit {
+                    single.result.records.truncate(lim as usize);
+                }
+                single.result.pre_serialized_json = None;
+                return Ok(single);
+            }
+
+            // Overlap remote peer gRPC scans with the local storage scan:
+            // spawn all remote legs onto the tokio runtime first so network
+            // packets leave immediately, then execute the local leg inline
+            // while peers scan in parallel, then await the remote replies.
+            let (local_result, remote_replies) = self.block_on_cluster(async {
+                let mut set = JoinSet::new();
+                let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+                for (owner_id, expected_ranges) in remote_owners {
+                    let coord = Arc::clone(self);
+                    let sql_owned = sql.to_string();
+                    let params_owned = params_json.clone();
+                    let coll = coll_name.to_string();
+                    set.spawn(async move {
+                        let peer = coord.peer_info(&owner_id).ok_or_else(|| {
+                            RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
+                        })?;
+                        let mut last_reply: Option<ClusterForwardReply> = None;
+                        for attempt in 0..4usize {
+                            let reply = coord
+                                .supervisor
+                                .send_forward_query_rpc(
+                                    &peer.grpc_addr,
+                                    ClusterForwardRequest {
+                                        sql: sql_owned.clone(),
+                                        params_json: params_owned.clone(),
+                                        commit_policy: String::new(),
+                                        hop: 1,
+                                        collection: coll.clone(),
+                                        expected_range_id: 0,
+                                        expected_epoch: 0,
+                                        local_only: true,
+                                        principal: String::new(),
+                                        tenant: String::new(),
+                                    },
+                                    timeout,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    RedDBError::Internal(format!(
+                                        "scatter read leg to {owner_id}: {err}"
+                                    ))
+                                })?;
+                            if !reply.ok {
+                                return Err(RedDBError::Query(reply.error));
+                            }
+                            let mut served_sorted = reply.served_ranges.clone();
+                            served_sorted.sort_unstable();
+                            if served_sorted == expected_ranges || attempt + 1 == 4 {
+                                last_reply = Some(reply);
+                                break;
+                            }
+                            // If the remote peer holds a strict superset or
+                            // unseen range ID, the coordinator's catalog is
+                            // stale — break immediately to refresh outer round.
+                            if served_sorted
+                                .iter()
+                                .any(|rid| !expected_ranges.contains(rid))
+                            {
+                                last_reply = Some(reply);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                        Ok::<ClusterForwardReply, RedDBError>(
+                            last_reply.expect("scatter loop executed at least once"),
+                        )
+                    });
+                }
+                let local_res = execute_local_leg()?;
+                let mut replies = Vec::new();
+                while let Some(joined) = set.join_next().await {
+                    let reply = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    replies.push(reply);
+                }
+                Ok::<(RuntimeQueryResult, Vec<ClusterForwardReply>), RedDBError>((
+                    local_res, replies,
+                ))
+            })??;
+
+            // Verify our local catalog did not shift mid-local-scan.
+            let local_after: Vec<u64> = {
+                let catalog = self.catalog.read();
+                let mut ids: Vec<u64> = catalog
+                    .ranges_for(coll_id)
+                    .filter(|r| r.owner() == &self.local_identity)
+                    .map(|r| r.range_id().value())
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            if local_after != local_expected && scatter_round + 1 < 8 {
+                continue;
+            }
+
+            // Enforce exact disjoint partition invariant across local + all remote
+            // legs (zero dropped ranges AND zero double-counted ranges during live
+            // online splits or rebalances!).
+            let remote_served_refs: Vec<&[u64]> = remote_replies
+                .iter()
+                .map(|r| r.served_ranges.as_slice())
+                .collect();
+            let exact = scatter_partition_is_exact(
+                &local_expected,
+                &remote_served_refs,
+                &expected_all,
+            );
+            if exact || scatter_round + 1 == 8 {
+                final_local_result = Some(local_result);
+                final_remote_replies = remote_replies;
+                break;
+            }
+        }
+        let local_result = final_local_result.expect("scatter round executed at least once");
+        let remote_replies = final_remote_replies;
+
+        if is_count_star {
+            let mut total = extract_count_star(&local_result).unwrap_or(0);
+            for reply in remote_replies {
+                let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
+                total = total.saturating_add(extract_count_star(&leg).unwrap_or(0));
+            }
+            return Ok(build_count_star_result(sql, total));
+        }
+
+        if let Some(ref spec) = agg_spec {
+            let mut legs = Vec::with_capacity(1 + remote_replies.len());
+            legs.push(local_result);
+            for reply in remote_replies {
+                legs.push(decode_forward_reply_to_runtime_result(sql, reply)?);
+            }
+            return Ok(merge_partial_agg_results(sql, spec, legs));
+        }
+
+        let mut merged = local_result;
+        for reply in remote_replies {
+            let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
+            if merged.result.columns.is_empty() && !leg.result.columns.is_empty() {
+                merged.result.columns = leg.result.columns;
+            }
+            merged.result.records.extend(leg.result.records);
+        }
+        if let Some(ref tq) = parsed_tq {
+            apply_scatter_order_offset_limit(
+                &mut merged.result.records,
+                &tq.order_by,
+                tq.offset,
+                limit,
+            );
+        } else if let Some(lim) = limit {
+            merged.result.records.truncate(lim as usize);
+        }
+        merged.result.pre_serialized_json = None;
+        Ok(merged)
+    }
+
+    /// Execute the local owned-ranges partial aggregation pass for a distributed
+    /// `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`GROUP BY` query.
+    ///
+    /// Fast path: when the query has simple conjunctive predicates (or none) on
+    /// a resident non-RLS/non-TTL/non-VCS hash-sharded table, scans
+    /// `SegmentManager::scan_for_each_zoned_with_stats` directly under an MVCC
+    /// snapshot with zero per-row `QueryRecord` heap allocations, segment
+    /// zone-map pruning, schema-pointer slot caching, filter-first rejection
+    /// before shard-key hashing, and low-cardinality text ownership memoization.
+    /// Falls back cleanly to `runtime.execute_prepared_query` for any complex
+    /// expression, ordered sharding, RLS, TTL, VCS, or cold-evicted store.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_local_partial_agg(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        sql: &str,
+        tq: &TableQuery,
+        spec: &DistributedAggSpec,
+    ) -> RedDBResult<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>> {
+        if let Some(direct) = self.try_compute_local_partial_agg_direct(
+            runtime,
+            coll_id,
+            shard_col,
+            time_bucket_ns,
+            tq,
+            spec,
+        )? {
+            return Ok(direct);
+        }
+        self.compute_local_partial_agg_sql_fallback(
+            runtime,
+            coll_id,
+            shard_col,
+            time_bucket_ns,
+            sql,
+            tq,
+            spec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_local_partial_agg_sql_fallback(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        sql: &str,
+        tq: &TableQuery,
+        spec: &DistributedAggSpec,
+    ) -> RedDBResult<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>> {
+        let mut needed_cols: Vec<String> = Vec::new();
+        let mut push_unique = |name: &str| {
+            if !needed_cols.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                needed_cols.push(name.to_string());
+            }
+        };
+        push_unique(shard_col);
+        for g in &spec.group_cols {
+            push_unique(g);
+        }
+        for item in &spec.items {
+            if let DistAggItem::Agg {
+                arg_col: Some(col), ..
+            } = item
+            {
+                push_unique(col);
+            }
+        }
+
+        let mut scan_tq = tq.clone();
+        scan_tq.columns = needed_cols
+            .iter()
+            .map(|c| Projection::Column(c.clone()))
+            .collect();
+        scan_tq.select_items = needed_cols
+            .iter()
+            .map(|c| SelectItem::Expr {
+                expr: Expr::Column {
+                    field: reddb_rql::ast::FieldRef::TableColumn {
+                        table: coll_id.as_str().to_string(),
+                        column: c.clone(),
+                    },
+                    span: reddb_rql::ast::Span::default(),
+                },
+                alias: None,
+            })
+            .collect();
+        scan_tq.group_by.clear();
+        scan_tq.group_by_exprs.clear();
+        scan_tq.order_by.clear();
+        scan_tq.limit = None;
+        scan_tq.offset = None;
+
+        let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(scan_tq))?;
+        let mut owned_filter = self.owned_hash_filter_for(coll_id, time_bucket_ns);
+        let catalog = self.catalog.read();
+        let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+
+        for rec in &raw.result.records {
+            let owned = match rec.get(shard_col) {
+                Some(val) => {
+                    if let Some(ref mut hf) = owned_filter {
+                        hf.is_value_owned(val)
+                    } else {
+                        let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
+                        catalog
+                            .route_shard_key(coll_id, &key_bytes)
+                            .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
+                    }
+                }
+                None => false,
+            };
+            if !owned {
+                continue;
+            }
+            let group_key: Vec<OrdGroupValue> = spec
+                .group_cols
+                .iter()
+                .map(|g| OrdGroupValue::from_value(rec.get(g).cloned().unwrap_or(Value::Null)))
+                .collect();
+            let states = groups
+                .entry(group_key)
+                .or_insert_with(|| spec.init_states());
+            for (item_idx, item) in spec.items.iter().enumerate() {
+                if let DistAggItem::Agg { kind, arg_col, .. } = item {
+                    let val = arg_col.as_deref().and_then(|c| rec.get(c));
+                    states[item_idx].accumulate(*kind, val);
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    fn owned_hash_filter_for(
+        &self,
+        coll_id: &CollectionId,
+        time_bucket_ns: Option<u64>,
+    ) -> Option<OwnedHashFilter> {
+        let catalog = self.catalog.read();
+        if catalog.shard_key_mode(coll_id) != Some(ShardKeyMode::Hash) {
+            return None;
+        }
+        let mut spans: Vec<(u16, u16)> = Vec::new();
+        for range in catalog.ranges_for(coll_id) {
+            if range.role_of(&self.local_identity) == RangeRole::Owner {
+                let wire = WireRangeOwnership::from_range(range);
+                spans.push((wire.slot_start, wire.slot_end));
+            }
+        }
+        spans.sort_unstable();
+        Some(OwnedHashFilter {
+            spans,
+            time_bucket_ns,
+            text_memo: HashMap::new(),
+        })
+    }
+
+    fn can_use_direct_storage_scan(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        tq: Option<&TableQuery>,
+    ) -> bool {
+        if runtime.current_xid().is_some() {
+            return false;
+        }
+        let coll = coll_id.as_str();
+        if crate::runtime::rls_injection::rls_is_enabled(runtime, coll)
+            || runtime.tenant_column(coll).is_some()
+            || runtime.vcs_is_versioned(coll).unwrap_or(true)
+        {
+            return false;
+        }
+        let db = runtime.db();
+        let store = db.store();
+        if store.config().resident_memory_bytes_max.is_some() {
+            return false;
+        }
+        if let Some(tq) = tq {
+            if tq.distinct
+                || !tq.distinct_on.is_empty()
+                || tq.as_of.is_some()
+                || tq.sessionize.is_some()
+                || tq.expand.is_some()
+                || tq.having.is_some()
+                || tq.having_expr.is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_compute_local_partial_agg_direct(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        tq: &TableQuery,
+        spec: &DistributedAggSpec,
+    ) -> RedDBResult<Option<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>>> {
+        if !self.can_use_direct_storage_scan(runtime, coll_id, Some(tq)) {
+            return Ok(None);
+        }
+        let Some(preds) = compile_direct_predicates(tq) else {
+            return Ok(None);
+        };
+        let Some(mut owned_filter) = self.owned_hash_filter_for(coll_id, time_bucket_ns) else {
+            return Ok(None);
+        };
+        if owned_filter.spans.is_empty() {
+            return Ok(Some(BTreeMap::new()));
+        }
+        let db = runtime.db();
+        let store = db.store();
+        let Some(coll) = store.get_collection(coll_id.as_str()) else {
+            return Ok(Some(BTreeMap::new()));
+        };
+        if coll.scheduled_metadata_expiry_count() > 0 {
+            return Ok(None);
+        }
+        let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
+        let zone_preds = build_zone_preds(&preds);
+
+        // Pre-collect aggregate column names for O(1) schema slot caching.
+        let agg_specs: Vec<(usize, DistAggKind, Option<&str>)> = spec
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| match item {
+                DistAggItem::Agg { kind, arg_col, .. } => Some((idx, *kind, arg_col.as_deref())),
+                DistAggItem::GroupKey { .. } => None,
+            })
+            .collect();
+
+        let no_groups = spec.group_cols.is_empty();
+        let single_group = spec.group_cols.len() == 1;
+        let mut single_states = if no_groups {
+            Some(spec.init_states())
+        } else {
+            None
+        };
+        let mut single_any_row = false;
+        let mut text_groups: HashMap<String, Vec<PartialAggState>> = HashMap::new();
+        let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+
+        // Schema-pointer slot cache (99.99% of rows share one Arc<Vec<String>>).
+        let mut cached_schema_ptr: usize = 0;
+        let mut shard_slot: Option<usize> = None;
+        let mut pred_slots: Vec<Option<usize>> = vec![None; preds.len()];
+        let mut group_slots: Vec<Option<usize>> = vec![None; spec.group_cols.len()];
+        let mut agg_slots: Vec<Option<usize>> = vec![None; agg_specs.len()];
+
+        coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
+            let crate::storage::EntityData::Row(row) = &entity.data else {
+                return true;
+            };
+            if row.named.is_none() {
+                if let Some(schema) = &row.schema {
+                    let ptr = Arc::as_ptr(schema) as usize;
+                    if ptr != cached_schema_ptr {
+                        cached_schema_ptr = ptr;
+                        shard_slot = schema.iter().position(|c| c.eq_ignore_ascii_case(shard_col));
+                        for (i, pred) in preds.iter().enumerate() {
+                            pred_slots[i] =
+                                schema.iter().position(|c| c.eq_ignore_ascii_case(&pred.col_name));
+                        }
+                        for (i, gcol) in spec.group_cols.iter().enumerate() {
+                            group_slots[i] =
+                                schema.iter().position(|c| c.eq_ignore_ascii_case(gcol));
+                        }
+                        for (i, &(_, _, col)) in agg_specs.iter().enumerate() {
+                            agg_slots[i] = col.and_then(|name| {
+                                schema.iter().position(|c| c.eq_ignore_ascii_case(name))
+                            });
+                        }
+                    }
+
+                    // 1. Evaluate WHERE predicates FIRST — rejects non-matching rows
+                    //    in ~2ns before ever hashing the shard key!
+                    for (i, pred) in preds.iter().enumerate() {
+                        let val = pred_slots[i].and_then(|idx| row.columns.get(idx));
+                        if !eval_direct_pred(val, pred) {
+                            return true;
+                        }
+                    }
+                    // 2. Check hash-slot ownership (with memoized Text hosts / stack ints).
+                    let shard_val = shard_slot
+                        .and_then(|idx| row.columns.get(idx))
+                        .or_else(|| row.columns.first());
+                    let Some(sv) = shard_val else {
+                        return true;
+                    };
+                    if !owned_filter.is_value_owned(sv) {
+                        return true;
+                    }
+                    // 3. Accumulate partial states directly (zero QueryRecord allocs!).
+                    if no_groups {
+                        single_any_row = true;
+                        let states = single_states.as_mut().expect("no_groups state");
+                        for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
+                            let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
+                            states[item_idx].accumulate(kind, val);
+                        }
+                    } else if single_group {
+                        let gval = group_slots[0].and_then(|idx| row.columns.get(idx));
+                        if let Some(Value::Text(s)) = gval {
+                            let states = if let Some(existing) = text_groups.get_mut(s.as_ref()) {
+                                existing
+                            } else {
+                                text_groups
+                                    .entry(s.to_string())
+                                    .or_insert_with(|| spec.init_states())
+                            };
+                            for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
+                                let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
+                                states[item_idx].accumulate(kind, val);
+                            }
+                        } else {
+                            let gk = vec![OrdGroupValue::from_value(
+                                gval.cloned().unwrap_or(Value::Null),
+                            )];
+                            let states = groups.entry(gk).or_insert_with(|| spec.init_states());
+                            for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
+                                let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
+                                states[item_idx].accumulate(kind, val);
+                            }
+                        }
+                    } else {
+                        let gk: Vec<OrdGroupValue> = group_slots
+                            .iter()
+                            .map(|slot| {
+                                OrdGroupValue::from_value(
+                                    slot.and_then(|idx| row.columns.get(idx))
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                )
+                            })
+                            .collect();
+                        let states = groups.entry(gk).or_insert_with(|| spec.init_states());
+                        for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
+                            let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
+                            states[item_idx].accumulate(kind, val);
+                        }
+                    }
+                    return true;
+                }
+            }
+
+            // Fallback branch for rows carrying a `named` field map.
+            for pred in &preds {
+                let val = row_field_ci(row, &pred.col_name);
+                if !eval_direct_pred(val, pred) {
+                    return true;
+                }
+            }
+            let shard_val = row_field_ci(row, shard_col).or_else(|| row.columns.first());
+            let Some(sv) = shard_val else {
+                return true;
+            };
+            if !owned_filter.is_value_owned(sv) {
+                return true;
+            }
+            if no_groups {
+                single_any_row = true;
+                let states = single_states.as_mut().expect("no_groups state");
+                for &(item_idx, kind, col) in &agg_specs {
+                    let val = col.and_then(|c| row_field_ci(row, c));
+                    states[item_idx].accumulate(kind, val);
+                }
+            } else {
+                let gk: Vec<OrdGroupValue> = spec
+                    .group_cols
+                    .iter()
+                    .map(|g| {
+                        OrdGroupValue::from_value(
+                            row_field_ci(row, g).cloned().unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect();
+                let states = groups.entry(gk).or_insert_with(|| spec.init_states());
+                for &(item_idx, kind, col) in &agg_specs {
+                    let val = col.and_then(|c| row_field_ci(row, c));
+                    states[item_idx].accumulate(kind, val);
+                }
+            }
+            true
+        });
+
+        if no_groups {
+            if single_any_row {
+                if let Some(states) = single_states {
+                    groups.insert(Vec::new(), states);
+                }
+            }
+        } else if !text_groups.is_empty() {
+            for (k, v) in text_groups {
+                groups.insert(vec![OrdGroupValue::Text(k)], v);
+            }
+        }
+        Ok(Some(groups))
+    }
+
+    fn count_local_owned_rows(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+    ) -> RedDBResult<u64> {
+        let db = runtime.db();
+        let store = db.store();
+        let Some(coll) = store.get_collection(coll_id.as_str()) else {
+            return Ok(0);
+        };
+        let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
+        if let Some(mut owned_filter) = self.owned_hash_filter_for(coll_id, time_bucket_ns) {
+            if owned_filter.spans.is_empty() {
+                return Ok(0);
+            }
+            if coll.scheduled_metadata_expiry_count() == 0
+                && self.can_use_direct_storage_scan(runtime, coll_id, None)
+            {
+                let mut count = 0u64;
+                let mut cached_schema_ptr: usize = 0;
+                let mut shard_slot: Option<usize> = None;
+                coll.scan_for_each(Some(&snapshot_ctx), |entity| {
+                    match &entity.data {
+                        crate::storage::EntityData::Row(row) if row.named.is_none() => {
+                            if let Some(schema) = &row.schema {
+                                let ptr = Arc::as_ptr(schema) as usize;
+                                if ptr != cached_schema_ptr {
+                                    cached_schema_ptr = ptr;
+                                    shard_slot = schema
+                                        .iter()
+                                        .position(|c| c.eq_ignore_ascii_case(shard_col));
+                                }
+                                let sv = shard_slot
+                                    .and_then(|idx| row.columns.get(idx))
+                                    .or_else(|| row.columns.first());
+                                if sv.is_some_and(|v| owned_filter.is_value_owned(v)) {
+                                    count += 1;
+                                }
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(key_bytes) =
+                        extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
+                    {
+                        let slot = hash_shard_key_to_slot(&key_bytes).value();
+                        if owned_filter.contains_slot(slot) {
+                            count += 1;
+                        }
+                    }
+                    true
+                });
+                return Ok(count);
+            }
+        }
+        let catalog = self.catalog.read();
+        let mut count = 0u64;
+        coll.scan_for_each(Some(&snapshot_ctx), |entity| {
+            if let Some(key_bytes) =
+                extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
+            {
+                if let Some(range) = catalog.route_shard_key(coll_id, &key_bytes) {
+                    if range.role_of(&self.local_identity) == RangeRole::Owner {
+                        count += 1;
+                    }
+                }
+            }
+            true
+        });
+        Ok(count)
+    }
+
+    /// Execute a filtered `SELECT COUNT(*) FROM <coll> WHERE <pred>` leg locally.
+    /// Uses the direct zero-alloc zone-mapped storage scan when eligible, falling
+    /// back seamlessly to `runtime.execute_prepared_query` for complex expressions.
+    fn count_local_owned_filtered_rows(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        sql: &str,
+        parsed_expr: Option<QueryExpr>,
+    ) -> RedDBResult<u64> {
+        let Some(QueryExpr::Table(mut tq)) = parsed_expr else {
+            return self.count_local_owned_rows(runtime, coll_id, shard_col, time_bucket_ns);
+        };
+        if let Some(direct_count) = self.try_count_local_owned_filtered_direct(
+            runtime,
+            coll_id,
+            shard_col,
+            time_bucket_ns,
+            &tq,
+        )? {
+            return Ok(direct_count);
+        }
+        tq.columns = vec![Projection::Column(shard_col.to_string())];
+        tq.select_items = vec![SelectItem::Expr {
+            expr: Expr::Column {
+                field: reddb_rql::ast::FieldRef::TableColumn {
+                    table: coll_id.as_str().to_string(),
+                    column: shard_col.to_string(),
+                },
+                span: reddb_rql::ast::Span::default(),
+            },
+            alias: None,
+        }];
+        tq.limit = None;
+        tq.offset = None;
+        let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?;
+        let mut owned_filter = self.owned_hash_filter_for(coll_id, time_bucket_ns);
+        let catalog = self.catalog.read();
+        let mut count = 0u64;
+        for rec in &raw.result.records {
+            let owned = match rec.get(shard_col) {
+                Some(val) => {
+                    if let Some(ref mut hf) = owned_filter {
+                        hf.is_value_owned(val)
+                    } else {
+                        let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
+                        catalog
+                            .route_shard_key(coll_id, &key_bytes)
+                            .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
+                    }
+                }
+                None => false,
+            };
+            if owned {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn try_count_local_owned_filtered_direct(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        tq: &TableQuery,
+    ) -> RedDBResult<Option<u64>> {
+        if !self.can_use_direct_storage_scan(runtime, coll_id, Some(tq)) {
+            return Ok(None);
+        }
+        let Some(preds) = compile_direct_predicates(tq) else {
+            return Ok(None);
+        };
+        let Some(mut owned_filter) = self.owned_hash_filter_for(coll_id, time_bucket_ns) else {
+            return Ok(None);
+        };
+        if owned_filter.spans.is_empty() {
+            return Ok(Some(0));
+        }
+        let db = runtime.db();
+        let store = db.store();
+        let Some(coll) = store.get_collection(coll_id.as_str()) else {
+            return Ok(Some(0));
+        };
+        if coll.scheduled_metadata_expiry_count() > 0 {
+            return Ok(None);
+        }
+        let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
+        let zone_preds = build_zone_preds(&preds);
+
+        let mut count = 0u64;
+        let mut cached_schema_ptr: usize = 0;
+        let mut shard_slot: Option<usize> = None;
+        let mut pred_slots: Vec<Option<usize>> = vec![None; preds.len()];
+
+        coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
+            let crate::storage::EntityData::Row(row) = &entity.data else {
+                return true;
+            };
+            if row.named.is_none() {
+                if let Some(schema) = &row.schema {
+                    let ptr = Arc::as_ptr(schema) as usize;
+                    if ptr != cached_schema_ptr {
+                        cached_schema_ptr = ptr;
+                        shard_slot = schema.iter().position(|c| c.eq_ignore_ascii_case(shard_col));
+                        for (i, pred) in preds.iter().enumerate() {
+                            pred_slots[i] =
+                                schema.iter().position(|c| c.eq_ignore_ascii_case(&pred.col_name));
+                        }
+                    }
+                    for (i, pred) in preds.iter().enumerate() {
+                        let val = pred_slots[i].and_then(|idx| row.columns.get(idx));
+                        if !eval_direct_pred(val, pred) {
+                            return true;
+                        }
+                    }
+                    let shard_val = shard_slot
+                        .and_then(|idx| row.columns.get(idx))
+                        .or_else(|| row.columns.first());
+                    if shard_val.is_some_and(|v| owned_filter.is_value_owned(v)) {
+                        count += 1;
+                    }
+                    return true;
+                }
+            }
+            for pred in &preds {
+                let val = row_field_ci(row, &pred.col_name);
+                if !eval_direct_pred(val, pred) {
+                    return true;
+                }
+            }
+            let shard_val = row_field_ci(row, shard_col).or_else(|| row.columns.first());
+            if shard_val.is_some_and(|v| owned_filter.is_value_owned(v)) {
+                count += 1;
+            }
+            true
+        });
+        Ok(Some(count))
+    }
+
+    fn filter_result_to_owned_ranges(
+        &self,
+        mut result: RuntimeQueryResult,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+    ) -> RuntimeQueryResult {
+        let catalog = self.catalog.read();
+        result.result.records.retain(|rec| {
+            let Some(val) = rec.get(shard_col) else {
+                return true;
+            };
+            let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
+            catalog
+                .route_shard_key(coll_id, &key_bytes)
+                .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
+        });
+        result.result.pre_serialized_json = None;
+        result
+    }
+
+    async fn broadcast_ddl_and_place(
+        self: &Arc<Self>,
+        collection: &str,
+        sql: &str,
+        shard_column: &str,
+        time_bucket_ns: Option<u64>,
+    ) -> RedDBResult<()> {
+        self.known_ddl_sqls.write().insert(
+            collection.to_string(),
+            (sql.to_string(), shard_column.to_string()),
+        );
+        // 1. Place collection ranges across the cluster in the control-plane log.
+        self.ensure_collection_placed_with_options(collection, shard_column, time_bucket_ns)
+            .await?;
+
+        // 2. Replicate DDL schema idempotently to all remote data peers.
+        let remote_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness && p.node_id != self.config.node_id)
+            .cloned()
+            .collect();
+        if remote_peers.is_empty() {
+            return Ok(());
+        }
+
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let mut set = JoinSet::new();
+        for peer in remote_peers {
+            let sup = Arc::clone(&self.supervisor);
+            let req = ClusterDdlSyncRequest {
+                collection: collection.to_string(),
+                sql: sql.to_string(),
+                shard_column: shard_column.to_string(),
+                origin_node_id: self.config.node_id.clone(),
+            };
+            set.spawn(async move {
+                let _ = sup
+                    .send_replicate_range_ddl_rpc(&peer.grpc_addr, req, timeout)
+                    .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    async fn broadcast_ddl_only(
+        self: &Arc<Self>,
+        collection: &str,
+        sql: &str,
+    ) -> RedDBResult<()> {
+        self.known_ddl_sqls.write().remove(collection);
+        let remote_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness && p.node_id != self.config.node_id)
+            .cloned()
+            .collect();
+        if remote_peers.is_empty() {
+            return Ok(());
+        }
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let mut set = JoinSet::new();
+        for peer in remote_peers {
+            let sup = Arc::clone(&self.supervisor);
+            let req = ClusterDdlSyncRequest {
+                collection: collection.to_string(),
+                sql: sql.to_string(),
+                shard_column: String::new(),
+                origin_node_id: self.config.node_id.clone(),
+            };
+            set.spawn(async move {
+                let _ = sup
+                    .send_replicate_range_ddl_rpc(&peer.grpc_addr, req, timeout)
+                    .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    async fn broadcast_local_select_to_peers(
+        self: &Arc<Self>,
+        sql: &str,
+        params: &[Value],
+    ) -> RedDBResult<()> {
+        let remote_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness && p.node_id != self.config.node_id)
+            .cloned()
+            .collect();
+        if remote_peers.is_empty() {
+            return Ok(());
+        }
+        let params_json = encode_values_json(params);
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let mut set = JoinSet::new();
+        for peer in remote_peers {
+            let sup = Arc::clone(&self.supervisor);
+            let req = ClusterForwardRequest {
+                sql: sql.to_string(),
+                params_json: params_json.clone(),
+                commit_policy: String::new(),
+                hop: 1,
+                collection: String::new(),
+                expected_range_id: 0,
+                expected_epoch: 0,
+                local_only: true,
+                principal: String::new(),
+                tenant: String::new(),
+            };
+            set.spawn(async move {
+                let _ = sup
+                    .send_forward_query_rpc(&peer.grpc_addr, req, timeout)
+                    .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    /// Cluster-aware zero-SQL-parse binary bulk insert entrypoint invoked by
+    /// RedWire `BulkInsertBinary` / `BulkInsertPrevalidated` and internal
+    /// `ForwardBulkInsert` RPCs.
+    ///
+    /// Partitions rows ONCE in memory into:
+    /// - locally owned `(range_id, epoch)` batches (written via columnar bulk +
+    ///   1 WAL flush per range + ordered coalescing hot-mirror shipping)
+    /// - per-remote-owner binary sub-batches (1 `ForwardBulkInsert` RPC per
+    ///   distinct remote owner node — max `N - 1` RPCs regardless of range count!)
+    ///
+    /// All local range batches AND all remote owner forwards execute concurrently
+    /// in parallel inside one `JoinSet`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cluster_bulk_insert(
+        self: &Arc<Self>,
+        collection: String,
+        columns: Vec<String>,
+        rows: Vec<Vec<WireValue>>,
+        prevalidated: bool,
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+    ) -> RedDBResult<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.sync_from_supervisor_log();
+        self.wait_for_admission(None)?;
+        let runtime = self.runtime_ref()?;
+        let coll_id = CollectionId::new(&collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+
+        if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+            if runtime.db().store().get_collection(&collection).is_some() {
+                let col = self.shard_column_for(&collection);
+                self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
+            } else {
+                // Non-placed / local-only collection fallback.
+                let schema = Arc::new(columns);
+                let mut val_rows = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut vals = Vec::with_capacity(row.len());
+                    for wv in row {
+                        vals.push(Value::try_from(wv).map_err(|e| {
+                            RedDBError::InvalidOperation(format!("binary bulk: {e}"))
+                        })?);
+                    }
+                    val_rows.push(vals);
+                }
+                let _guard = LocalExecGuard::enter();
+                let count = if prevalidated {
+                    runtime.create_rows_batch_prevalidated_columnar(collection, schema, val_rows)?
+                } else {
+                    runtime.create_rows_batch_columnar(collection, schema, val_rows)?
+                };
+                return Ok(count as u64);
+            }
+        }
+
+        let shard_col = self.shard_column_for(&collection);
+        let time_bucket_ns = self.time_bucket_ns_for(&collection);
+        let shard_col_idx = columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&shard_col))
+            .unwrap_or(0);
+
+        let mut local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)> =
+            BTreeMap::new();
+        let mut remote_groups: BTreeMap<String, Vec<Vec<WireValue>>> = BTreeMap::new();
+        let mut first_remote_redirect: Option<MovedRedirect> = None;
+
+        {
+            let catalog = self.catalog.read();
+            for row in rows {
+                let key_bytes = row
+                    .get(shard_col_idx)
+                    .map(|wv| wire_value_to_shard_key_bytes(wv, time_bucket_ns))
+                    .unwrap_or_default();
+                let Some(range) = catalog.route_shard_key(&coll_id, &key_bytes) else {
+                    return Err(RedDBError::InvalidOperation(format!(
+                        "no range covers shard key for collection {collection}"
+                    )));
+                };
+                if range.owner() == &self.local_identity {
+                    let mut vals = Vec::with_capacity(row.len());
+                    for wv in row {
+                        vals.push(Value::try_from(wv).map_err(|e| {
+                            RedDBError::InvalidOperation(format!("binary bulk: {e}"))
+                        })?);
+                    }
+                    let entry = local_groups
+                        .entry((range.range_id(), range.epoch()))
+                        .or_insert_with(|| (key_bytes, Vec::new()));
+                    entry.1.push(vals);
+                } else {
+                    let owner_id = node_id_from_identity(range.owner());
+                    if first_remote_redirect.is_none() {
+                        let owner_addr = self
+                            .peer_info(&owner_id)
+                            .map(|p| p.preferred_client_addr())
+                            .unwrap_or_else(|| owner_id.clone());
+                        first_remote_redirect = Some(MovedRedirect {
+                            slot: Some(u64::from(hash_shard_key_to_slot(&key_bytes).value())),
+                            collection: collection.clone(),
+                            range_id: range.range_id().value(),
+                            owner_addr,
+                            ownership_epoch: range.epoch().value(),
+                            catalog_version: catalog.topology_snapshot().version().value(),
+                            reason: "bulk_hop_limit".to_string(),
+                        });
+                    }
+                    remote_groups.entry(owner_id).or_default().push(row);
+                }
+            }
+        }
+
+        if !remote_groups.is_empty() && incoming_hops >= 2 {
+            if let Some(moved) = first_remote_redirect {
+                return Err(RedDBError::MovedRedirect(moved));
+            }
+        }
+
+        let schema_arc = Arc::new(columns.clone());
+
+        // Single-node fast path (all rows owned locally): execute ONE coalesced
+        // local WAL batch across all touched local ranges — ZERO JoinSet spawn!
+        if remote_groups.is_empty() {
+            return self.execute_local_bulk_insert_ranges(
+                &coll_id,
+                local_groups,
+                schema_arc,
+                prevalidated,
+                requested_commit_policy,
+            );
+        }
+
+        let commit_policy_str = requested_commit_policy
+            .map(CommitPolicy::detail_label)
+            .unwrap_or_default();
+        let col_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let mut encoded_remote_batches: Vec<(String, Vec<u8>)> =
+            Vec::with_capacity(remote_groups.len());
+        for (owner_id, owner_rows) in remote_groups {
+            let payload = encode_bulk_binary_payload(&collection, &col_refs, &owner_rows)
+                .map_err(|e| RedDBError::Internal(format!("encode remote bulk batch: {e}")))?;
+            encoded_remote_batches.push((owner_id, payload));
+        }
+
+        self.block_on_cluster(async {
+            let mut set = JoinSet::new();
+            if !local_groups.is_empty() {
+                let coord = Arc::clone(self);
+                let cid = coll_id.clone();
+                let schema = Arc::clone(&schema_arc);
+                set.spawn_blocking(move || {
+                    coord.execute_local_bulk_insert_ranges(
+                        &cid,
+                        local_groups,
+                        schema,
+                        prevalidated,
+                        requested_commit_policy,
+                    )
+                });
+            }
+            for (owner_id, payload) in encoded_remote_batches {
+                let coord = Arc::clone(self);
+                let cp = commit_policy_str.clone();
+                let coll = collection.clone();
+                set.spawn(async move {
+                    let peer = coord.peer_info(&owner_id).ok_or_else(|| {
+                        RedDBError::Internal(format!("unknown cluster peer `{owner_id}`"))
+                    })?;
+                    let reply = coord
+                        .supervisor
+                        .send_forward_bulk_insert_rpc(
+                            &peer.grpc_addr,
+                            ClusterBulkForwardRequest {
+                                collection: coll,
+                                bulk_binary_payload: payload,
+                                prevalidated,
+                                commit_policy: cp,
+                                hop: u32::from(incoming_hops.saturating_add(1)),
+                                metrics: None,
+                            },
+                            Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                        )
+                        .await
+                        .map_err(|err| {
+                            RedDBError::Internal(format!(
+                                "forward_bulk_insert RPC to {owner_id}: {err}"
+                            ))
+                        })?;
+                    if !reply.moved_json.is_empty() {
+                        if let Ok(moved) = reddb_wire::decode_moved_redirect(&reply.moved_json) {
+                            return Err(RedDBError::MovedRedirect(moved));
+                        }
+                    }
+                    if !reply.ok {
+                        return Err(RedDBError::Query(reply.error));
+                    }
+                    Ok::<u64, RedDBError>(reply.inserted)
+                });
+            }
+            let mut total = 0u64;
+            while let Some(joined) = set.join_next().await {
+                let n = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                total = total.saturating_add(n);
+            }
+            Ok::<u64, RedDBError>(total)
+        })?
+    }
+
+    /// Execute one or more locally-owned ranges of a bulk insert in a **SINGLE**
+    /// durable local WAL batch (`create_rows_batch_columnar`) while upholding
+    /// strict per-range `admit_public_write` fencing, deadlock-free sorted
+    /// `range_write_lock` ordering, monotonic per-range LSNs, and parallel
+    /// `QUORUM` hot-mirror ack waiting across all touched ranges.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_local_bulk_insert_ranges(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)>,
+        schema: Arc<Vec<String>>,
+        prevalidated: bool,
+        requested_commit_policy: Option<CommitPolicy>,
+    ) -> RedDBResult<u64> {
+        if local_groups.is_empty() {
+            return Ok(0);
+        }
+        let _write = self.track_write();
+        let runtime = self.runtime_ref()?;
+        let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
+        let coll_name = coll_id.as_str().to_string();
+        let shard_col = self.shard_column_for(&coll_name);
+        let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
+
+        struct AdmittedRange {
+            range_id: RangeId,
+            epoch: OwnershipEpoch,
+            slot_start: u16,
+            slot_end: u16,
+            replica_addrs: Vec<String>,
+            needed_remote_acks: usize,
+        }
+
+        // Lock in ascending range order before selecting any mirror destinations.
+        let lock_arcs: Vec<_> = local_groups
+            .keys()
+            .map(|(id, _)| self.range_write_lock(&coll_name, id.value()))
+            .collect();
+        let mut guards: Vec<_> = lock_arcs.iter().map(|m| m.lock()).collect();
+        // 1. Admit EVERY touched range under catalog fencing BEFORE mutating storage.
+        let mut admitted: Vec<AdmittedRange> = Vec::with_capacity(local_groups.len());
+        let mut combined_rows: Vec<Vec<Value>> =
+            Vec::with_capacity(local_groups.values().map(|(_, r)| r.len()).sum());
+        {
+            let catalog = self.catalog.read();
+            for (((range_id, epoch), (sample_key, batch_rows)), state) in
+                local_groups.into_iter().zip(&mut guards)
+            {
+                let range = catalog
+                    .admit_public_write(&self.local_identity, coll_id, &sample_key, epoch)
+                    .map_err(|reject| match reject {
+                        crate::cluster::RangeWriteReject::NotOwner {
+                            collection,
+                            range_id,
+                            owner,
+                            ..
+                        } => {
+                            let slot =
+                                Some(u64::from(hash_shard_key_to_slot(&sample_key).value()));
+                            let owner_id = node_id_from_identity(&owner);
+                            let owner_addr = self
+                                .peer_info(&owner_id)
+                                .map(|p| p.preferred_client_addr())
+                                .unwrap_or(owner_id);
+                            RedDBError::MovedRedirect(MovedRedirect {
+                                slot,
+                                collection: collection.as_str().to_string(),
+                                range_id: range_id.value(),
+                                owner_addr,
+                                ownership_epoch: epoch.value(),
+                                catalog_version: catalog.topology_snapshot().version().value(),
+                                reason: "not_owner".to_string(),
+                            })
+                        }
+                        other => RedDBError::ReadOnly(other.to_string()),
+                    })?;
+                let slot_start = match range.bounds().lower() {
+                    RangeBound::Min => 0,
+                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                        u16::from_be_bytes([bytes[0], bytes[1]])
+                    }
+                    _ => 0,
+                };
+                let slot_end = match range.bounds().upper() {
+                    RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                        u16::from_be_bytes([bytes[0], bytes[1]])
+                    }
+                    _ => PRODUCTION_HASH_SLOT_COUNT,
+                };
+                let (replica_addrs, needed_remote_acks) =
+                    state.targets(self, range, effective_policy);
+                admitted.push(AdmittedRange {
+                    range_id,
+                    epoch,
+                    slot_start,
+                    slot_end,
+                    replica_addrs,
+                    needed_remote_acks,
+                });
+                combined_rows.extend(batch_rows);
+            }
+        }
+
+        if !self.supervisor.has_valid_cluster_lease() {
+            return Err(RedDBError::ReadOnly(format!(
+                "cluster owner lease expired for {coll_name} — self-fenced until quorum is restored"
+            )));
+        }
+
+        // 2. One local WAL commit covers all touched ranges on this node.
+        let mut pending_quorum: Vec<(
+            RangeId,
+            usize,
+            u64,
+            Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
+        )> = Vec::new();
+        let inserted: u64 = {
+            let term = self.supervisor.current_term().max(1);
+            let before_cdc_lsn = runtime.cdc_current_lsn();
+            let inserted = {
+                let _guard = LocalExecGuard::enter();
+                if prevalidated {
+                    runtime.create_rows_batch_prevalidated_columnar(
+                        coll_name.clone(),
+                        schema,
+                        combined_rows,
+                    )?
+                } else {
+                    runtime.create_rows_batch_columnar(coll_name.clone(), schema, combined_rows)?
+                }
+            };
+            let events = runtime.cdc_poll(before_cdc_lsn, inserted.saturating_add(4096));
+            let db_snap = runtime.db();
+            let store = db_snap.store();
+            let format_version = store.format_version();
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+
+            let mut per_range_records: Vec<Vec<ChangeRecord>> =
+                (0..admitted.len()).map(|_| Vec::new()).collect();
+            let mut per_range_highest: Vec<u64> = vec![0u64; admitted.len()];
+
+            for event in events {
+                if event.collection != coll_name {
+                    continue;
+                }
+                let entity_opt = mirror_change_entity(
+                    &store,
+                    &coll_name,
+                    event.operation,
+                    event.entity_id,
+                    &event.entity_kind,
+                )?;
+                let entity_id = entity_opt.as_ref().map_or(event.entity_id, |e| e.id.raw());
+                let target_idx = if let Some(ref entity) = entity_opt {
+                    let Some(ent_key) = extract_entity_shard_key_for_collection(
+                        entity,
+                        &shard_col,
+                        time_bucket_ns,
+                    ) else {
+                        continue;
+                    };
+                    let slot = hash_shard_key_to_slot(&ent_key).value();
+                    match admitted
+                        .iter()
+                        .position(|r| slot >= r.slot_start && slot < r.slot_end)
+                    {
+                        Some(i) => i,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                };
+
+                let rinfo = &admitted[target_idx];
+                let range_lsn = self.next_range_lsn(&coll_name, rinfo.range_id.value());
+                per_range_highest[target_idx] = per_range_highest[target_idx].max(range_lsn);
+                let entity_bytes = entity_opt
+                    .as_ref()
+                    .map(|e| UnifiedStore::serialize_entity(e, format_version));
+                let metadata = store
+                    .get_metadata(&coll_name, EntityId::new(entity_id))
+                    .map(|m| {
+                        crate::replication::cdc::server_json_to_wire_json(
+                            crate::application::entity::metadata_to_json(&m),
+                        )
+                    });
+                per_range_records[target_idx].push(ChangeRecord {
+                    term,
+                    lsn: range_lsn,
+                    timestamp,
+                    operation: event.operation,
+                    collection: coll_name.clone(),
+                    entity_id,
+                    entity_kind: event.entity_kind,
+                    entity_bytes,
+                    metadata,
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: Some(rinfo.range_id.value()),
+                    ownership_epoch: Some(rinfo.epoch.value()),
+                });
+            }
+
+            for (idx, rinfo) in admitted.iter().enumerate() {
+                let highest_lsn = per_range_highest[idx];
+                if highest_lsn > 0 {
+                    self.record_owner_commit(
+                        &coll_name,
+                        rinfo.range_id.value(),
+                        term,
+                        highest_lsn,
+                        rinfo.epoch.value(),
+                        &mut per_range_records[idx],
+                    );
+                }
+                let records = &per_range_records[idx];
+                if records.is_empty() || rinfo.replica_addrs.is_empty() {
+                    continue;
+                }
+                let record_count = records.len() as u32;
+                let encoded_fragments = Arc::new(encode_change_record_fragments(records));
+                let mut waiters = Vec::with_capacity(rinfo.replica_addrs.len());
+                for addr in &rinfo.replica_addrs {
+                    if let Some(rx) = self.enqueue_mirror_batch(
+                        &coll_name,
+                        rinfo.range_id.value(),
+                        addr,
+                        term,
+                        rinfo.epoch.value(),
+                        record_count,
+                        Arc::clone(&encoded_fragments),
+                        rinfo.needed_remote_acks > 0,
+                    ) {
+                        waiters.push(rx);
+                    }
+                }
+                if rinfo.needed_remote_acks > 0 && !waiters.is_empty() {
+                    pending_quorum.push((
+                        rinfo.range_id,
+                        rinfo.needed_remote_acks,
+                        highest_lsn,
+                        waiters,
+                    ));
+                }
+            }
+            inserted as u64
+        };
+        drop(guards);
+
+        // 3. Await `QUORUM` acks across ALL touched ranges concurrently in parallel!
+        if !pending_quorum.is_empty() {
+            self.block_on_cluster(async {
+                let mut outer = JoinSet::new();
+                for (range_id, needed, highest_lsn, waiters) in pending_quorum {
+                    let coll = coll_name.clone();
+                    outer.spawn(async move {
+                        let (acks, fenced_msg) = wait_for_mirror_acks(waiters, needed, |_| {}).await;
+                        if let Some(msg) = fenced_msg {
+                            return Err(RedDBError::ReadOnly(format!(
+                                "range {coll}/{} fenced by hot-mirror replica: {msg}",
+                                range_id.value()
+                            )));
+                        }
+                        if acks < needed {
+                            return Err(RedDBError::CommitUncertain {
+                                lsn: highest_lsn,
+                                detail: format!(
+                                    "cluster hot-mirror quorum not met for {coll}/{} (acks={acks} needed={needed})",
+                                    range_id.value()
+                                ),
+                            });
+                        }
+                        Ok::<(), RedDBError>(())
+                    });
+                }
+                while let Some(joined) = outer.join_next().await {
+                    joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                }
+                Ok::<(), RedDBError>(())
+            })??;
+        }
+
+        Ok(inserted)
+    }
+
+    /// Only the authenticated ingress may forward. A stale recipient fails
+    /// instead of bouncing the write between two catalog versions.
+    pub(crate) fn execute_metrics_write(
+        self: &Arc<Self>,
+        collection: &str,
+        write: ClusterMetricsWrite,
+        forwarded: bool,
+    ) -> RedDBResult<u64> {
+        self.sync_from_supervisor_log();
+        let id = CollectionId::new(collection)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let key = metrics_shard_key(&write.tenant, &write.namespace);
+        let (owner, range_id, epoch) = {
+            let catalog = self.catalog.read();
+            let range = catalog.route_shard_key(&id, &key).ok_or_else(|| {
+                RedDBError::Internal(format!("missing metrics placement for {collection}"))
+            })?;
+            (range.owner().clone(), range.range_id(), range.epoch())
+        };
+        if owner != self.local_identity {
+            if forwarded {
+                return Err(RedDBError::Internal(
+                    "metrics owner changed during forward".into(),
+                ));
+            }
+            let peer = self
+                .peer_info(&node_id_from_identity(&owner))
+                .ok_or_else(|| RedDBError::Internal("metrics owner unavailable".into()))?;
+            let request = ClusterBulkForwardRequest {
+                collection: collection.to_string(),
+                metrics: Some(write),
+                hop: 1,
+                ..Default::default()
+            };
+            let reply = self
+                .block_on_cluster(self.supervisor.send_forward_bulk_insert_rpc(
+                    &peer.grpc_addr,
+                    request,
+                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                ))?
+                .map_err(RedDBError::Internal)?;
+            return match (reply.ok, reply.invalid_request) {
+                (true, _) => Ok(reply.inserted),
+                (false, true) => Err(RedDBError::Query(reply.error)),
+                (false, false) => Err(RedDBError::Internal(reply.error)),
+            };
+        }
+
+        let runtime = self.runtime_ref()?;
+        let policy =
+            runtime.validated_request_commit_policy(Some(self.config.default_commit_policy))?;
+        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), || {
+            // Use exactly the IDs returned by this WAL batch. A CDC poll can include
+            // concurrent writers or truncate a large Prometheus request.
+            let ids = runtime.insert_cluster_metrics(collection, write)?;
+            let count = ids.len() as u64;
+            let changes = ids.into_iter().map(|id| {
+                (
+                    ChangeOperation::Insert,
+                    id.raw(),
+                    RANGE_METRICS_KIND.to_string(),
+                )
+            });
+            Ok((count, changes))
+        })
+    }
+
+    /// Handle inbound `RedDbSupervisor::ForwardBulkInsert` RPC.
+    pub fn handle_forward_bulk_insert(
+        self: &Arc<Self>,
+        req: ClusterBulkForwardRequest,
+    ) -> ClusterBulkForwardReply {
+        if let Some(write) = req.metrics {
+            return Self::bulk_reply(self.execute_metrics_write(&req.collection, write, true));
+        }
+        let flavor = if req.prevalidated {
+            BulkBinaryFlavor::Prevalidated
+        } else {
+            BulkBinaryFlavor::Binary
+        };
+        let decoded = match decode_bulk_binary_payload(&req.bulk_binary_payload, flavor) {
+            Ok(d) => d,
+            Err(err) => {
+                return ClusterBulkForwardReply {
+                    error: err.to_string(),
+                    ..Default::default()
+                };
+            }
+        };
+        let commit_policy = if req.commit_policy.is_empty() {
+            None
+        } else {
+            CommitPolicy::parse_strict(&req.commit_policy)
+        };
+        Self::bulk_reply(self.execute_cluster_bulk_insert(
+            decoded.collection,
+            decoded.columns,
+            decoded.rows,
+            req.prevalidated,
+            commit_policy,
+            req.hop.min(u32::from(u8::MAX)) as u8,
+        ))
+    }
+
+    fn bulk_reply(result: RedDBResult<u64>) -> ClusterBulkForwardReply {
+        match result {
+            Ok(inserted) => ClusterBulkForwardReply {
+                ok: true,
+                inserted,
+                ..Default::default()
+            },
+            Err(RedDBError::MovedRedirect(moved)) => ClusterBulkForwardReply {
+                error: format!("MOVED {}", moved.owner_addr),
+                moved_json: reddb_wire::encode_moved_redirect(&moved),
+                ..Default::default()
+            },
+            Err(err) => ClusterBulkForwardReply {
+                error: err.to_string(),
+                invalid_request: matches!(err, RedDBError::Query(_)),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::ForwardQuery` RPC.
+    pub fn handle_forward_query(
+        self: &Arc<Self>,
+        req: ClusterForwardRequest,
+    ) -> ClusterForwardReply {
+        self.sync_from_supervisor_log();
+        let params = decode_values_json(&req.params_json);
+        let commit_policy = if req.commit_policy.is_empty() {
+            None
+        } else {
+            CommitPolicy::parse_strict(&req.commit_policy)
+        };
+
+        // Verify expected_epoch if provided (fencing stale forwarded writes).
+        if req.expected_epoch > 0 && req.expected_range_id > 0 && !req.collection.is_empty() {
+            if let Ok(coll_id) = CollectionId::new(&req.collection) {
+                let catalog = self.catalog.read();
+                if let Some(range) = catalog.range(&coll_id, RangeId::new(req.expected_range_id)) {
+                    if range.owner() != &self.local_identity
+                        || range.epoch().value() > req.expected_epoch
+                    {
+                        let owner_id = node_id_from_identity(range.owner());
+                        let owner_addr = self
+                            .peer_info(&owner_id)
+                            .map(|p| p.preferred_client_addr())
+                            .unwrap_or(owner_id);
+                        let moved = MovedRedirect {
+                            slot: None,
+                            collection: req.collection.clone(),
+                            range_id: range.range_id().value(),
+                            owner_addr,
+                            ownership_epoch: range.epoch().value(),
+                            catalog_version: range.version().value(),
+                            reason: "stale_forward_epoch".to_string(),
+                        };
+                        return ClusterForwardReply {
+                            ok: false,
+                            statement_type: String::new(),
+                            affected: 0,
+                            rows_json: Vec::new(),
+                            bookmark: String::new(),
+                            error: format!("MOVED {}", moved.owner_addr),
+                            moved_json: reddb_wire::encode_moved_redirect(&moved),
+                            served_ranges: Vec::new(),
+                        };
+                    }
+                }
+            }
+        }
+
+        let owned_ranges_now = |coll: &str| -> Vec<u64> {
+            if !req.local_only || coll.is_empty() {
+                return Vec::new();
+            }
+            if let Ok(coll_id) = CollectionId::new(coll) {
+                let mut ids: Vec<u64> = self
+                    .catalog
+                    .read()
+                    .ranges_for(&coll_id)
+                    .filter(|r| r.owner() == &self.local_identity)
+                    .map(|r| r.range_id().value())
+                    .collect();
+                ids.sort_unstable();
+                ids
+            } else {
+                Vec::new()
+            }
+        };
+
+        let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
+        let mut local_served_ranges = owned_ranges_now(&req.collection);
+        let mut exec = match self.intercept_query(
+            &req.sql,
+            &params,
+            commit_policy,
+            hop_u8,
+            req.local_only,
+        ) {
+            Ok(Some(res)) => Ok(res),
+            Ok(None) => match self.runtime_ref() {
+                Ok(rt) => {
+                    let _guard = LocalExecGuard::enter();
+                    rt.execute_query_with_params(&req.sql, &params)
+                }
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        if req.local_only && !req.collection.is_empty() {
+            let after_ranges = owned_ranges_now(&req.collection);
+            if after_ranges != local_served_ranges {
+                // Local ownership changed mid-scan; re-run once so
+                // `served_ranges` matches the scanned rows atomically.
+                local_served_ranges = after_ranges;
+                exec = match self.intercept_query(
+                    &req.sql,
+                    &params,
+                    commit_policy,
+                    hop_u8,
+                    req.local_only,
+                ) {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => match self.runtime_ref() {
+                        Ok(rt) => {
+                            let _guard = LocalExecGuard::enter();
+                            rt.execute_query_with_params(&req.sql, &params)
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                };
+            }
+        }
+
+        match exec {
+            Ok(res) => {
+                let mut reply = encode_runtime_result_to_forward_reply(res);
+                reply.served_ranges = local_served_ranges;
+                reply
+            }
+            Err(RedDBError::MovedRedirect(moved)) => ClusterForwardReply {
+                ok: false,
+                statement_type: String::new(),
+                affected: 0,
+                rows_json: Vec::new(),
+                bookmark: String::new(),
+                error: format!("MOVED {}", moved.owner_addr),
+                moved_json: reddb_wire::encode_moved_redirect(&moved),
+                served_ranges: Vec::new(),
+            },
+            Err(err) => ClusterForwardReply {
+                ok: false,
+                statement_type: String::new(),
+                affected: 0,
+                rows_json: Vec::new(),
+                bookmark: String::new(),
+                error: err.to_string(),
+                moved_json: Vec::new(),
+                served_ranges: Vec::new(),
+            },
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::ReplicateRangeBatch` RPC on a hot-mirror
+    /// replica. Enforces `RangeAuthority` `(range_id, min_term, min_ownership_epoch)`
+    /// fencing at the storage apply boundary (`LogicalChangeApplier::apply_fenced`).
+    pub fn handle_replicate_range_batch(
+        &self,
+        req: ClusterRangeBatchRequest,
+    ) -> ClusterRangeBatchReply {
+        let _write = self.track_write();
+        self.sync_from_supervisor_log();
+        let runtime = match self.runtime_ref() {
+            Ok(rt) => rt,
+            Err(err) => {
+                return ClusterRangeBatchReply {
+                    accepted: false,
+                    range_applied_lsn: 0,
+                    fenced: false,
+                    error: err.to_string(),
+                };
+            }
+        };
+
+        // Check catalog fencing before touching storage.
+        let (min_epoch, min_term, range_slots) = {
+            let catalog = self.catalog.read();
+            let current_term = self.supervisor.current_term();
+            if let Ok(coll_id) = CollectionId::new(&req.collection) {
+                if let Some(range) = catalog.range(&coll_id, RangeId::new(req.range_id)) {
+                    let catalog_epoch = range.epoch().value();
+                    if req.ownership_epoch < catalog_epoch {
+                        return ClusterRangeBatchReply {
+                            accepted: false,
+                            range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                            fenced: true,
+                            error: format!(
+                                "stale ownership epoch {} < catalog epoch {} for {}/{}",
+                                req.ownership_epoch, catalog_epoch, req.collection, req.range_id
+                            ),
+                        };
+                    }
+                    let wire = WireRangeOwnership::from_range(range);
+                    (
+                        catalog_epoch,
+                        current_term.min(req.term.max(1)),
+                        Some((wire.slot_start, wire.slot_end)),
+                    )
+                } else {
+                    (1, 1, None)
+                }
+            } else {
+                (1, 1, None)
+            }
+        };
+
+        let mut decoded = Vec::with_capacity(req.change_records_json.len());
+        if !req.change_records_binary.is_empty() {
+            match decode_change_batch_binary(&req.change_records_binary) {
+                Ok(recs) => decoded.extend(recs),
+                Err(err) => {
+                    return ClusterRangeBatchReply {
+                        accepted: false,
+                        range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                        fenced: false,
+                        error: format!("decode binary ChangeRecord batch: {err}"),
+                    };
+                }
+            }
+        }
+        for raw in &req.change_records_json {
+            match ChangeRecord::decode(raw) {
+                Ok(rec) => decoded.push(rec),
+                Err(err) => {
+                    return ClusterRangeBatchReply {
+                        accepted: false,
+                        range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                        fenced: false,
+                        error: format!("decode ChangeRecord: {err}"),
+                    };
+                }
+            }
+        }
+
+        let mirror = self.range_mirror_state(&req.collection, req.range_id);
+        let mut state = mirror.state.lock();
+        if req.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
+            // A higher-epoch owner took over (rebalance or failover): discard
+            // any stalled pending records from the superseded lower epoch.
+            state.pending.clear();
+        }
+        let effective_min_epoch = min_epoch.max(state.last_epoch);
+        let effective_min_term = min_term.max(state.last_term);
+        let authority = RangeAuthority {
+            range_id: req.range_id,
+            min_term: effective_min_term,
+            min_ownership_epoch: effective_min_epoch,
+        };
+
+        if req.is_range_snapshot {
+            if req.ownership_epoch < effective_min_epoch || req.term < effective_min_term {
+                return ClusterRangeBatchReply {
+                    accepted: false,
+                    range_applied_lsn: state.applier.last_applied_lsn(),
+                    fenced: true,
+                    error: format!(
+                        "stale range snapshot (term={}, epoch={}) fenced by ({}, {})",
+                        req.term, req.ownership_epoch, effective_min_term, effective_min_epoch
+                    ),
+                };
+            }
+            if req.reset_range_before_apply {
+                state.applied_tail.clear();
+                if let Some((slot_start, slot_end)) = range_slots {
+                    let _ = self.evict_range_slot_rows(&req.collection, slot_start, slot_end);
+                }
+                state
+                    .pending
+                    .retain(|&lsn, _| lsn > req.snapshot_watermark_lsn);
+            }
+            let db = runtime.db();
+            let _guard = LocalExecGuard::enter();
+            if !decoded.is_empty() {
+                let snap_applier = LogicalChangeApplier::new(0);
+                if let Err(err) = snap_applier.apply_fenced_batch(
+                    &db,
+                    &decoded,
+                    ApplyMode::Replica,
+                    Some(&authority),
+                ) {
+                    let fenced = matches!(
+                        err,
+                        LogicalApplyError::RangeFenced { .. }
+                            | LogicalApplyError::StaleTermFenced { .. }
+                    );
+                    return ClusterRangeBatchReply {
+                        accepted: false,
+                        range_applied_lsn: state.applier.last_applied_lsn(),
+                        fenced,
+                        error: format!("apply snapshot batch failed: {err}"),
+                    };
+                }
+            }
+            state.last_epoch = state.last_epoch.max(req.ownership_epoch);
+            state.last_term = state.last_term.max(req.term);
+            if req.snapshot_final {
+                state
+                    .applier
+                    .set_snapshot_watermark(state.last_term, req.snapshot_watermark_lsn);
+                // Drain any live writes that arrived concurrently with LSN > snapshot_watermark_lsn.
+                let mut ready_batch = Vec::new();
+                let mut cursor_lsn = state.applier.last_applied_lsn();
+                while let Some((&next_lsn, _)) = state.pending.iter().next() {
+                    if next_lsn > cursor_lsn + 1 {
+                        break;
+                    }
+                    let rec = state.pending.remove(&next_lsn).expect("checked");
+                    cursor_lsn = cursor_lsn.max(rec.lsn);
+                    ready_batch.push(rec);
+                }
+                if !ready_batch.is_empty() {
+                    let _ = state.applier.apply_fenced_batch(
+                        &db,
+                        &ready_batch,
+                        ApplyMode::Replica,
+                        Some(&authority),
+                    );
+                }
+                mirror.applied_cv.notify_all();
+                let applied = state.applier.last_applied_lsn();
+                let term_seen = state.last_term;
+                let epoch_seen = state.last_epoch;
+                drop(state);
+                self.record_local_range_watermark(
+                    &req.collection,
+                    req.range_id,
+                    term_seen,
+                    applied,
+                    epoch_seen,
+                );
+                {
+                    let mut counters = self.range_lsn_counters.lock();
+                    let entry = counters
+                        .entry((req.collection.clone(), req.range_id))
+                        .or_insert(0);
+                    *entry = (*entry).max(applied);
+                }
+                return ClusterRangeBatchReply {
+                    accepted: true,
+                    range_applied_lsn: applied,
+                    fenced: false,
+                    error: String::new(),
+                };
+            }
+            let applied = state.applier.last_applied_lsn();
+            return ClusterRangeBatchReply {
+                accepted: true,
+                range_applied_lsn: applied,
+                fenced: false,
+                error: String::new(),
+            };
+        }
+
+        let mut target_lsn = 0u64;
+        for rec in decoded {
+            if let Err(reason) = authority.admit(&rec) {
+                return ClusterRangeBatchReply {
+                    accepted: false,
+                    range_applied_lsn: state.applier.last_applied_lsn(),
+                    fenced: true,
+                    error: format!("range authority fence rejected record: {reason:?}"),
+                };
+            }
+            target_lsn = target_lsn.max(rec.lsn);
+            if rec.lsn > state.applier.last_applied_lsn() {
+                state.pending.insert(rec.lsn, rec);
+            }
+        }
+
+        let db = runtime.db();
+        let _guard = LocalExecGuard::enter();
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            // Drain ALL contiguous ready records into one durable WAL batch so
+            // multi-row batches and coalesced writers pay ONE group-commit fsync!
+            let mut ready_batch: Vec<ChangeRecord> = Vec::new();
+            let mut cursor_lsn = state.applier.last_applied_lsn();
+            while let Some((&next_lsn, _)) = state.pending.iter().next() {
+                // Strictly require contiguous LSNs from `cursor_lsn + 1` (even when
+                // `cursor_lsn == 0` after a restart!) so a restarted mirror never
+                // jumps over missed LSNs and always triggers snapshot catch-up.
+                if next_lsn > cursor_lsn + 1 {
+                    break;
+                }
+                let rec = state.pending.remove(&next_lsn).expect("checked");
+                cursor_lsn = cursor_lsn.max(rec.lsn);
+                ready_batch.push(rec);
+            }
+            let progressed = if !ready_batch.is_empty() {
+                let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
+                match state.applier.apply_fenced_batch(
+                    &db,
+                    &ready_batch,
+                    ApplyMode::Replica,
+                    Some(&authority),
+                ) {
+                    Ok(_) => {
+                        if req.ownership_epoch > state.last_epoch {
+                            state.applied_tail.clear();
+                        }
+                        state.remember_applied(ready_batch, &req);
+                        state.last_epoch = state.last_epoch.max(req.ownership_epoch);
+                        state.last_term = state.last_term.max(max_rec_term);
+                        true
+                    }
+                    Err(LogicalApplyError::RangeFenced { reason, .. }) => {
+                        return ClusterRangeBatchReply {
+                            accepted: false,
+                            range_applied_lsn: state.applier.last_applied_lsn(),
+                            fenced: true,
+                            error: format!("apply_fenced_batch rejected stale record: {reason:?}"),
+                        };
+                    }
+                    Err(LogicalApplyError::StaleTermFenced { .. }) => {
+                        return ClusterRangeBatchReply {
+                            accepted: false,
+                            range_applied_lsn: state.applier.last_applied_lsn(),
+                            fenced: true,
+                            error: "stale term fenced at apply boundary".to_string(),
+                        };
+                    }
+                    Err(err) => {
+                        return ClusterRangeBatchReply {
+                            accepted: false,
+                            range_applied_lsn: state.applier.last_applied_lsn(),
+                            fenced: false,
+                            error: err.to_string(),
+                        };
+                    }
+                }
+            } else {
+                false
+            };
+            if progressed {
+                mirror.applied_cv.notify_all();
+            }
+            // Never acknowledge a batch until every record in it has actually
+            // been durably applied past any in-flight preceding pipelined LSN.
+            if target_lsn == 0 || state.applier.last_applied_lsn() >= target_lsn {
+                break;
+            }
+            let now = Instant::now();
+            if now >= wait_deadline {
+                return ClusterRangeBatchReply {
+                    accepted: false,
+                    range_applied_lsn: state.applier.last_applied_lsn(),
+                    fenced: false,
+                    error: format!(
+                        "timed out waiting for preceding range LSN before {target_lsn} (applied={})",
+                        state.applier.last_applied_lsn()
+                    ),
+                };
+            }
+            mirror
+                .applied_cv
+                .wait_until(&mut state, wait_deadline);
+        }
+
+        let applied = state.applier.last_applied_lsn();
+        let term_seen = state.last_term.max(req.term);
+        let epoch_seen = state.last_epoch.max(req.ownership_epoch);
+        drop(state);
+
+        self.record_local_range_watermark(&req.collection, req.range_id, term_seen, applied, epoch_seen);
+
+        ClusterRangeBatchReply {
+            accepted: true,
+            range_applied_lsn: applied,
+            fenced: false,
+            error: String::new(),
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::ReplicateRangeDdl` RPC idempotently.
+    pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
+        if !req.collection.is_empty() && !req.shard_column.is_empty() {
+            self.shard_columns
+                .write()
+                .insert(req.collection.clone(), req.shard_column.clone());
+            self.known_ddl_sqls.write().insert(
+                req.collection.clone(),
+                (req.sql.clone(), req.shard_column.clone()),
+            );
+        } else if !req.collection.is_empty() && req.sql.trim_start().to_ascii_uppercase().starts_with("DROP ") {
+            self.known_ddl_sqls.write().remove(&req.collection);
+        }
+        let runtime = match self.runtime_ref() {
+            Ok(rt) => rt,
+            Err(err) => {
+                return ClusterDdlSyncReply {
+                    ok: false,
+                    error: err.to_string(),
+                };
+            }
+        };
+        let _guard = LocalExecGuard::enter();
+        match runtime.execute_query_with_params(&req.sql, &[]) {
+            Ok(_) => ClusterDdlSyncReply {
+                ok: true,
+                error: String::new(),
+            },
+            Err(err) => {
+                let msg = err.to_string();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("already exists")
+                    || lower.contains("does not exist")
+                    || lower.contains("not found")
+                {
+                    ClusterDdlSyncReply {
+                        ok: true,
+                        error: String::new(),
+                    }
+                } else {
+                    ClusterDdlSyncReply {
+                        ok: false,
+                        error: msg,
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_moved_redirect(
+        &self,
+        hint: &crate::cluster::routing::RoutingHint,
+        shard_key: &[u8],
+        reason: RedirectReason,
+    ) -> MovedRedirect {
+        let slot = Some(u64::from(hash_shard_key_to_slot(shard_key).value()));
+        let mut moved = hint.to_moved_redirect(slot, reason);
+        let owner_id = node_id_from_identity(hint.owner());
+        if let Some(peer) = self.peer_info(&owner_id) {
+            moved.owner_addr = peer.preferred_client_addr();
+        } else {
+            moved.owner_addr = owner_id;
+        }
+        moved
+    }
+
+    fn range_write_lock(&self, collection: &str, range_id: u64) -> Arc<Mutex<RangeWriteState>> {
+        let mut map = self.range_write_locks.lock();
+        Arc::clone(map.entry((collection.to_string(), range_id)).or_default())
+    }
+
+    fn next_range_lsn(&self, collection: &str, range_id: u64) -> u64 {
+        let mut map = self.range_lsn_counters.lock();
+        let entry = map.entry((collection.to_string(), range_id)).or_insert(0);
+        // Ensure a promoted hot-mirror continues monotonically past its applied watermark!
+        let existing_wm = self.local_range_applied_lsn(collection, range_id);
+        if *entry < existing_wm {
+            *entry = existing_wm;
+        }
+        *entry += 1;
+        *entry
+    }
+
+    fn range_mirror_state(&self, collection: &str, range_id: u64) -> Arc<RangeMirror> {
+        let mut map = self.range_mirrors.lock();
+        Arc::clone(
+            map.entry((collection.to_string(), range_id))
+                .or_insert_with(|| Arc::new(RangeMirror::new())),
+        )
+    }
+
+    /// Enqueue encoded `ChangeRecord`s onto the per-`(collection, range_id, peer_addr)`
+    /// ordered coalescing hot-mirror shipper (shared by BOTH `QUORUM`/`AckN`/`RemoteWal`
+    /// and `CommitPolicy::Local`).
+    ///
+    /// Called while holding `range_write_lock` so records enter the channel in
+    /// strict monotonic LSN order; the dedicated background task drains up to 64
+    /// queued items (256 records) per RPC, ships them sequentially so the mirror
+    /// never hits out-of-order `Condvar` stalls, and resolves all coalesced
+    /// `oneshot` waiters simultaneously on RPC completion!
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mirror_batch(
+        &self,
+        collection: &str,
+        range_id: u64,
+        peer_addr: &str,
+        term: u64,
+        ownership_epoch: u64,
+        record_count: u32,
+        encoded_fragments: Arc<Vec<u8>>,
+        await_ack: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<MirrorShipOutcome>> {
+        let handle = self.tokio_handle.get()?;
+        let (ack_tx, ack_rx) = if await_ack {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let key = (collection.to_string(), range_id, peer_addr.to_string());
+        let item = MirrorShipItem {
+            term,
+            ownership_epoch,
+            record_count,
+            encoded_fragments,
+            ack_tx,
+        };
+        let mut shippers = self.mirror_shippers.lock();
+        if let Some(tx) = shippers.get(&key) {
+            match tx.send(item) {
+                Ok(()) => return ack_rx,
+                Err(send_err) => {
+                    shippers.remove(&key);
+                    let recovered = send_err.0;
+                    let (new_tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
+                    let _ = new_tx.send(recovered);
+                    shippers.insert(key, new_tx);
+                    Self::spawn_mirror_shipper_task(
+                        handle,
+                        Arc::clone(&self.supervisor),
+                        collection.to_string(),
+                        range_id,
+                        peer_addr.to_string(),
+                        self.config.node_id.clone(),
+                        rx,
+                    );
+                    return ack_rx;
+                }
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
+        let _ = tx.send(item);
+        shippers.insert(key, tx);
+        Self::spawn_mirror_shipper_task(
+            handle,
+            Arc::clone(&self.supervisor),
+            collection.to_string(),
+            range_id,
+            peer_addr.to_string(),
+            self.config.node_id.clone(),
+            rx,
+        );
+        ack_rx
+    }
+
+    fn spawn_mirror_shipper_task(
+        handle: &tokio::runtime::Handle,
+        sup: Arc<SupervisorNode>,
+        coll: String,
+        range_id: u64,
+        addr: String,
+        owner_id: String,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
+    ) {
+        handle.spawn(async move {
+            // Keep the ordered RPC alive across a slow peer checkpoint. Cancelling
+            // at the writer deadline could leave a hole before the next LSN.
+            // Bound the wait for a hung peer independently of quorum admission.
+            let timeout = Duration::from_secs(30);
+            let flush = |sup: &Arc<SupervisorNode>,
+                         coll: &str,
+                         addr: &str,
+                         owner_id: &str,
+                         term: u64,
+                         epoch: u64,
+                         total_records: u32,
+                         fragments: Vec<Arc<Vec<u8>>>,
+                         waiters: Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>| {
+                let sup = Arc::clone(sup);
+                let slices: Vec<&[u8]> = fragments.iter().map(|f| f.as_slice()).collect();
+                let binary = frame_change_record_fragments(
+                    total_records,
+                    &slices,
+                    DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+                );
+                let req = ClusterRangeBatchRequest {
+                    collection: coll.to_string(),
+                    range_id,
+                    term,
+                    ownership_epoch: epoch,
+                    owner_id: owner_id.to_string(),
+                    change_records_json: Vec::new(),
+                    change_records_binary: binary,
+                    is_range_snapshot: false,
+                    reset_range_before_apply: false,
+                    snapshot_final: false,
+                    snapshot_watermark_lsn: 0,
+                };
+                let addr = addr.to_string();
+                async move {
+                    let outcome = match sup.send_replicate_range_batch_rpc(&addr, req, timeout).await
+                    {
+                        Ok(reply) if reply.accepted => MirrorShipOutcome::Accepted,
+                        Ok(reply) if reply.fenced => MirrorShipOutcome::Fenced(reply.error),
+                        Ok(reply) => MirrorShipOutcome::Failed(reply.error),
+                        Err(err) => MirrorShipOutcome::Failed(err),
+                    };
+                    for tx in waiters {
+                        let _ = tx.send(outcome.clone());
+                    }
+                }
+            };
+
+            while let Some(first) = rx.recv().await {
+                if sup.is_stopped() {
+                    if let Some(tx) = first.ack_tx {
+                        let _ = tx.send(MirrorShipOutcome::Failed("node stopped".into()));
+                    }
+                    break;
+                }
+                let mut cur_term = first.term;
+                let mut cur_epoch = first.ownership_epoch;
+                let mut total_records = first.record_count;
+                let mut fragments = Vec::with_capacity(8);
+                fragments.push(first.encoded_fragments);
+                let mut waiters = Vec::with_capacity(8);
+                if let Some(tx) = first.ack_tx {
+                    waiters.push(tx);
+                }
+                let mut coalesced = 1usize;
+                // Coalesce bursts up to 64 items / 4096 records of the same (term, epoch)
+                // into 1 binary (+ opportunistic zstd) RPC + 1 durable mirror WAL commit!
+                while coalesced < 64 && total_records < 4096 {
+                    match rx.try_recv() {
+                        Ok(next)
+                            if next.term == cur_term && next.ownership_epoch == cur_epoch =>
+                        {
+                            total_records = total_records.saturating_add(next.record_count);
+                            fragments.push(next.encoded_fragments);
+                            if let Some(tx) = next.ack_tx {
+                                waiters.push(tx);
+                            }
+                            coalesced += 1;
+                        }
+                        Ok(next) => {
+                            let send_frags = std::mem::take(&mut fragments);
+                            let send_waiters = std::mem::take(&mut waiters);
+                            let send_count = total_records;
+                            flush(
+                                &sup,
+                                &coll,
+                                &addr,
+                                &owner_id,
+                                cur_term,
+                                cur_epoch,
+                                send_count,
+                                send_frags,
+                                send_waiters,
+                            )
+                            .await;
+                            cur_term = next.term;
+                            cur_epoch = next.ownership_epoch;
+                            total_records = next.record_count;
+                            fragments.push(next.encoded_fragments);
+                            if let Some(tx) = next.ack_tx {
+                                waiters.push(tx);
+                            }
+                            coalesced = 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if total_records > 0 {
+                    flush(
+                        &sup,
+                        &coll,
+                        &addr,
+                        &owner_id,
+                        cur_term,
+                        cur_epoch,
+                        total_records,
+                        fragments,
+                        waiters,
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
+    fn record_owner_commit(
+        &self,
+        collection: &str,
+        range_id: u64,
+        term: u64,
+        lsn: u64,
+        epoch: u64,
+        records: &mut Vec<ChangeRecord>,
+    ) {
+        // Both owner paths hold the range write lock through LSN assignment.
+        let mirror = self.range_mirror_state(collection, range_id);
+        let tail = mirror
+            .state
+            .lock()
+            .record_owner_batch(term, epoch, lsn, records.len());
+        // The promoted owner vouches for its applied prefix under the new
+        // authority. Peers skip LSNs they have and still require a contiguous WAL.
+        if !tail.is_empty() {
+            records.splice(
+                0..0,
+                tail.into_iter().map(|mut r| {
+                    r.term = term;
+                    r.ownership_epoch = Some(epoch);
+                    r
+                }),
+            );
+        }
+        self.record_local_range_watermark(collection, range_id, term, lsn, epoch);
+    }
+
+    fn record_local_range_watermark(
+        &self,
+        collection: &str,
+        range_id: u64,
+        term: u64,
+        lsn: u64,
+        epoch: u64,
+    ) {
+        let mut map = self.range_watermarks.write();
+        let entry = map
+            .entry((collection.to_string(), range_id))
+            .or_insert((0, 0, 0));
+        if (term, lsn) >= (entry.0, entry.1) {
+            *entry = (term, lsn, epoch.max(entry.2));
+        }
+    }
+
+    pub fn local_range_applied_lsn(&self, collection: &str, range_id: u64) -> u64 {
+        self.range_watermarks
+            .read()
+            .get(&(collection.to_string(), range_id))
+            .map(|&(_, lsn, _)| lsn)
+            .unwrap_or(0)
+    }
+}
+
+/// Balance the collection first. When its counts differ by just one, only
+/// move that extra range if doing so strictly reduces catalog-wide skew.
+fn next_rebalance_move(
+    catalog: &ShardOwnershipCatalog,
+    collection: &CollectionId,
+    peers: &[String],
+) -> Option<(u64, String)> {
+    let mut load = BTreeMap::new();
+    for peer in peers {
+        load.insert(node_identity_for_id(peer), (0usize, Vec::new()));
+    }
+    for range in catalog.entries() {
+        if let Some((total, ranges)) = load.get_mut(range.owner()) {
+            *total += 1;
+            if range.collection() == collection {
+                ranges.push(range);
+            }
+        }
+    }
+    let (_, (source_total, source)) = load
+        .iter()
+        .max_by_key(|(_, (total, ranges))| (ranges.len(), *total))?;
+    let (target_id, (target_total, target)) = load
+        .iter()
+        .min_by_key(|(_, (total, ranges))| (ranges.len(), *total))?;
+    let gap = source.len() - target.len();
+    if gap == 0 || (gap == 1 && source_total.saturating_sub(*target_total) < 2) {
+        return None;
+    }
+
+    // Prefer a mirror that already stores this range. The transfer still
+    // checks the owner's watermark and backfills if the mirror is behind.
+    let mirror = source
+        .iter()
+        .rev()
+        .find(|r| r.hot_mirror_replicas().contains(target_id));
+    // Do not create a new physical copy just to swap a collection's remainder.
+    let selected = if gap == 1 {
+        mirror?
+    } else {
+        mirror.or_else(|| source.last())?
+    };
+    Some((
+        selected.range_id().value(),
+        node_id_from_identity(target_id),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// SQL / KV statement classification & shard-key extraction
+// ---------------------------------------------------------------------------
+
+enum ClusterStatement {
+    LocalOnly,
+    TxnEnd,
+    ClusterBroadcastSelect,
+    Ddl {
+        collection: String,
+        shard_column: String,
+        time_bucket_ns: Option<u64>,
+        is_create: bool,
+    },
+    SingleKeyOp {
+        collection: String,
+        shard_key: Vec<u8>,
+        is_write: bool,
+    },
+    MultiRowInsert {
+        collection: String,
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+        shard_keys: Vec<Vec<u8>>,
+    },
+    ScatterRead {
+        collection: String,
+        is_count_star: bool,
+        has_filter: bool,
+        limit: Option<u64>,
+    },
+}
+
+fn classify_cluster_query_with_expr<F, B>(
+    sql: &str,
+    params: &[Value],
+    preparsed_expr: Option<&QueryExpr>,
+    shard_col_lookup: F,
+    time_bucket_lookup: B,
+) -> (ClusterStatement, Option<QueryExpr>)
+where
+    F: Fn(&str) -> String,
+    B: Fn(&str) -> Option<u64>,
+{
+    let bound_expr = if let Some(expr) = preparsed_expr {
+        expr.clone()
+    } else {
+        let Ok(expr) = parse_multi(sql) else {
+            return (ClusterStatement::LocalOnly, None);
+        };
+        if params.is_empty() {
+            expr
+        } else {
+            crate::storage::query::user_params::bind(&expr, params).unwrap_or(expr)
+        }
+    };
+
+    let classified = match &bound_expr {
+        QueryExpr::TransactionControl(ctrl) => match ctrl {
+            reddb_rql::ast::TxnControl::Commit | reddb_rql::ast::TxnControl::Rollback => {
+                ClusterStatement::TxnEnd
+            }
+            _ => ClusterStatement::LocalOnly,
+        },
+        QueryExpr::CreateTable(ct) => {
+            if is_system_collection(&ct.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                let shard_col = ct
+                    .partition_by
+                    .as_ref()
+                    .map(|p| p.column.clone())
+                    .or_else(|| {
+                        ct.columns
+                            .iter()
+                            .find(|c| c.primary_key)
+                            .map(|c| c.name.clone())
+                    })
+                    .or_else(|| {
+                        ct.unique_constraints
+                            .iter()
+                            .find(|u| u.primary_key)
+                            .and_then(|u| u.columns.first().cloned())
+                    })
+                    .or_else(|| ct.columns.first().map(|c| c.name.clone()))
+                    .unwrap_or_else(|| "id".to_string());
+                ClusterStatement::Ddl {
+                    collection: ct.name.clone(),
+                    shard_column: shard_col,
+                    time_bucket_ns: None,
+                    is_create: true,
+                }
+            }
+        }
+        QueryExpr::CreateTimeSeries(ts) => {
+            if is_system_collection(&ts.name) {
+                ClusterStatement::LocalOnly
+            } else if let Some(ht) = &ts.hypertable {
+                // 2D space×time sharding when `SPACE_COLUMN` / `PARTITION BY HASH`
+                // is specified; chunk-aligned time bucketing otherwise!
+                let (shard_col, time_bucket_ns) = match &ht.space_column {
+                    Some(space_col) => (space_col.clone(), None),
+                    None => (ht.time_column.clone(), Some(ht.chunk_interval_ns)),
+                };
+                ClusterStatement::Ddl {
+                    collection: ts.name.clone(),
+                    shard_column: shard_col,
+                    time_bucket_ns,
+                    is_create: true,
+                }
+            } else {
+                let shard_col = ts
+                    .session_key
+                    .clone()
+                    .unwrap_or_else(|| "metric".to_string());
+                ClusterStatement::Ddl {
+                    collection: ts.name.clone(),
+                    shard_column: shard_col,
+                    time_bucket_ns: None,
+                    is_create: true,
+                }
+            }
+        }
+        QueryExpr::DropTimeSeries(dt) => {
+            if is_system_collection(&dt.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: dt.name.clone(),
+                    shard_column: String::new(),
+                    time_bucket_ns: None,
+                    is_create: false,
+                }
+            }
+        }
+        QueryExpr::DropTable(dt) => {
+            if is_system_collection(&dt.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: dt.name.clone(),
+                    shard_column: String::new(),
+                    time_bucket_ns: None,
+                    is_create: false,
+                }
+            }
+        }
+        QueryExpr::CreateCollection(cc) => {
+            if is_system_collection(&cc.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: cc.name.clone(),
+                    shard_column: "id".to_string(),
+                    time_bucket_ns: None,
+                    is_create: true,
+                }
+            }
+        }
+        QueryExpr::Insert(ins) => {
+            classify_insert(ins.clone(), &shard_col_lookup, &time_bucket_lookup)
+        }
+        QueryExpr::Update(upd) => {
+            if is_system_collection(&upd.table) {
+                ClusterStatement::LocalOnly
+            } else {
+                let shard_col = shard_col_lookup(&upd.table);
+                let bucket = time_bucket_lookup(&upd.table);
+                if let Some(key) = extract_equality_key_from_where(
+                    upd.where_expr.as_ref(),
+                    upd.filter.as_ref(),
+                    &shard_col,
+                    bucket,
+                ) {
+                    ClusterStatement::SingleKeyOp {
+                        collection: upd.table.clone(),
+                        shard_key: key,
+                        is_write: true,
+                    }
+                } else {
+                    ClusterStatement::LocalOnly
+                }
+            }
+        }
+        QueryExpr::Delete(del) => {
+            if is_system_collection(&del.table) {
+                ClusterStatement::LocalOnly
+            } else {
+                let shard_col = shard_col_lookup(&del.table);
+                let bucket = time_bucket_lookup(&del.table);
+                if let Some(key) = extract_equality_key_from_where(
+                    del.where_expr.as_ref(),
+                    del.filter.as_ref(),
+                    &shard_col,
+                    bucket,
+                ) {
+                    ClusterStatement::SingleKeyOp {
+                        collection: del.table.clone(),
+                        shard_key: key,
+                        is_write: true,
+                    }
+                } else {
+                    ClusterStatement::LocalOnly
+                }
+            }
+        }
+        QueryExpr::Table(tq) => {
+            classify_table_read(tq.clone(), &shard_col_lookup, &time_bucket_lookup)
+        }
+        QueryExpr::KvCommand(kv) => match kv {
+            KvCommand::Put {
+                collection, key, ..
+            }
+            | KvCommand::Delete {
+                collection, key, ..
+            }
+            | KvCommand::Rotate {
+                collection, key, ..
+            }
+            | KvCommand::Purge { collection, key } => ClusterStatement::SingleKeyOp {
+                collection: collection.clone(),
+                shard_key: key.as_bytes().to_vec(),
+                is_write: true,
+            },
+            KvCommand::Get {
+                collection, key, ..
+            }
+            | KvCommand::Reveal {
+                collection, key, ..
+            }
+            | KvCommand::History { collection, key } => ClusterStatement::SingleKeyOp {
+                collection: collection.clone(),
+                shard_key: key.as_bytes().to_vec(),
+                is_write: false,
+            },
+            _ => ClusterStatement::LocalOnly,
+        },
+        _ => ClusterStatement::LocalOnly,
+    };
+    (classified, Some(bound_expr))
+}
+
+fn classify_insert<F, B>(
+    ins: InsertQuery,
+    shard_col_lookup: &F,
+    time_bucket_lookup: &B,
+) -> ClusterStatement
+where
+    F: Fn(&str) -> String,
+    B: Fn(&str) -> Option<u64>,
+{
+    if is_system_collection(&ins.table) || ins.source.is_some() {
+        return ClusterStatement::LocalOnly;
+    }
+    let shard_col = shard_col_lookup(&ins.table);
+    let time_bucket_ns = time_bucket_lookup(&ins.table);
+    let col_idx = if ins.columns.is_empty() {
+        0usize
+    } else {
+        ins.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&shard_col))
+            .unwrap_or(0)
+    };
+
+    let rows: Vec<Vec<Value>> = if !ins.values.is_empty() {
+        ins.values
+    } else {
+        ins.value_exprs
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|e| match e {
+                        Expr::Literal { value, .. } => value.clone(),
+                        _ => Value::Null,
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    if rows.is_empty() {
+        return ClusterStatement::LocalOnly;
+    }
+
+    let shard_keys: Vec<Vec<u8>> = rows
+        .iter()
+        .filter_map(|row| {
+            row.get(col_idx)
+                .map(|v| value_to_shard_key_bytes_bucketed(v, time_bucket_ns))
+        })
+        .collect();
+    if shard_keys.len() != rows.len() {
+        return ClusterStatement::LocalOnly;
+    }
+
+    if rows.len() == 1 {
+        ClusterStatement::SingleKeyOp {
+            collection: ins.table,
+            shard_key: shard_keys.into_iter().next().unwrap(),
+            is_write: true,
+        }
+    } else {
+        ClusterStatement::MultiRowInsert {
+            collection: ins.table,
+            columns: ins.columns,
+            rows,
+            shard_keys,
+        }
+    }
+}
+
+fn classify_table_read<F, B>(
+    tq: TableQuery,
+    shard_col_lookup: &F,
+    time_bucket_lookup: &B,
+) -> ClusterStatement
+where
+    F: Fn(&str) -> String,
+    B: Fn(&str) -> Option<u64>,
+{
+    // Cluster-wide hypertable maintenance functions (`SELECT HYPERTABLE_DROP_CHUNKS_BEFORE(...)`,
+    // `SELECT HYPERTABLE_SWEEP_EXPIRED(...)`, `SELECT HYPERTABLE_SET_TTL(...)`) parse with
+    // `table = ""` or `"ANY"` or `"dual"` and must fan out to every data node so
+    // chunks drop identically on owners & hot-mirrors!
+    if is_cluster_hypertable_maintenance_select(&tq) {
+        return ClusterStatement::ClusterBroadcastSelect;
+    }
+    if tq.table.is_empty() || is_system_collection(&tq.table) {
+        return ClusterStatement::LocalOnly;
+    }
+    let shard_col = shard_col_lookup(&tq.table);
+    let time_bucket_ns = time_bucket_lookup(&tq.table);
+    if let Some(key) = extract_equality_key_from_where(
+        tq.where_expr.as_ref(),
+        tq.filter.as_ref(),
+        &shard_col,
+        time_bucket_ns,
+    ) {
+        return ClusterStatement::SingleKeyOp {
+            collection: tq.table,
+            shard_key: key,
+            is_write: false,
+        };
+    }
+    // Single-chunk 1-hop fast path for time-bucketed hypertables when the WHERE
+    // time window falls entirely within one chunk interval!
+    if let Some(interval_ns) = time_bucket_ns.filter(|&v| v > 0) {
+        if let Some(chunk_key) = extract_single_chunk_bucket_from_where(
+            tq.where_expr.as_ref(),
+            tq.filter.as_ref(),
+            &shard_col,
+            interval_ns,
+        ) {
+            return ClusterStatement::SingleKeyOp {
+                collection: tq.table,
+                shard_key: chunk_key,
+                is_write: false,
+            };
+        }
+    }
+    let is_count_star = is_count_star_query(&tq);
+    let has_filter = tq.where_expr.is_some() || tq.filter.is_some();
+    ClusterStatement::ScatterRead {
+        collection: tq.table,
+        is_count_star,
+        has_filter,
+        limit: tq.limit,
+    }
+}
+
+fn is_cluster_hypertable_maintenance_select(tq: &TableQuery) -> bool {
+    let matches_fn = |name: &str| {
+        name.eq_ignore_ascii_case("HYPERTABLE_DROP_CHUNKS_BEFORE")
+            || name.eq_ignore_ascii_case("HYPERTABLE_SWEEP_EXPIRED")
+            || name.eq_ignore_ascii_case("HYPERTABLE_SWEEP_ALL_EXPIRED")
+            || name.eq_ignore_ascii_case("HYPERTABLE_SET_TTL")
+    };
+    for item in &tq.select_items {
+        if let SelectItem::Expr {
+            expr: Expr::FunctionCall { name, .. },
+            ..
+        } = item
+        {
+            if matches_fn(name) {
+                return true;
+            }
+        }
+    }
+    for col in &tq.columns {
+        if let Projection::Function(func, _) = col {
+            if matches_fn(func) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_count_star_query(tq: &TableQuery) -> bool {
+    if !tq.group_by.is_empty() || !tq.group_by_exprs.is_empty() {
+        return false;
+    }
+    if tq.select_items.len() == 1 {
+        if let SelectItem::Expr { expr, .. } = &tq.select_items[0] {
+            if let Expr::FunctionCall { name, .. } = expr {
+                if name.eq_ignore_ascii_case("count") {
+                    return true;
+                }
+            }
+        }
+    }
+    if tq.columns.len() == 1 {
+        if let Projection::Function(func, _) = &tq.columns[0] {
+            if func.eq_ignore_ascii_case("count") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_system_collection(name: &str) -> bool {
+    name.starts_with("red.")
+        || name.starts_with("pg_")
+        || name.starts_with("information_schema")
+        || name.eq_ignore_ascii_case("any")
+}
+
+fn extract_equality_key_from_where(
+    where_expr: Option<&Expr>,
+    filter: Option<&Filter>,
+    shard_col: &str,
+    time_bucket_ns: Option<u64>,
+) -> Option<Vec<u8>> {
+    if let Some(expr) = where_expr {
+        if let Some(key) = extract_eq_from_expr(expr, shard_col, time_bucket_ns) {
+            return Some(key);
+        }
+    }
+    if let Some(f) = filter {
+        return extract_eq_from_filter(f, shard_col, time_bucket_ns);
+    }
+    None
+}
+
+fn field_ref_matches(field: &reddb_rql::ast::FieldRef, shard_col: &str) -> bool {
+    match field {
+        reddb_rql::ast::FieldRef::TableColumn { column, .. } => {
+            column.eq_ignore_ascii_case(shard_col)
+        }
+        reddb_rql::ast::FieldRef::NodeProperty { property, .. }
+        | reddb_rql::ast::FieldRef::EdgeProperty { property, .. } => {
+            property.eq_ignore_ascii_case(shard_col)
+        }
+        reddb_rql::ast::FieldRef::NodeId { .. } => shard_col.eq_ignore_ascii_case("id"),
+    }
+}
+
+fn extract_eq_from_expr(
+    expr: &Expr,
+    shard_col: &str,
+    time_bucket_ns: Option<u64>,
+) -> Option<Vec<u8>> {
+    match expr {
+        Expr::BinaryOp { op, lhs, rhs, .. } => match op {
+            reddb_rql::ast::BinOp::Eq => match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. })
+                | (Expr::Literal { value, .. }, Expr::Column { field, .. })
+                    if field_ref_matches(field, shard_col) =>
+                {
+                    Some(value_to_shard_key_bytes_bucketed(value, time_bucket_ns))
+                }
+                _ => None,
+            },
+            reddb_rql::ast::BinOp::And => extract_eq_from_expr(lhs, shard_col, time_bucket_ns)
+                .or_else(|| extract_eq_from_expr(rhs, shard_col, time_bucket_ns)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_eq_from_filter(
+    filter: &Filter,
+    shard_col: &str,
+    time_bucket_ns: Option<u64>,
+) -> Option<Vec<u8>> {
+    match filter {
+        Filter::Compare { field, op, value }
+            if *op == CompareOp::Eq && field_ref_matches(field, shard_col) =>
+        {
+            Some(value_to_shard_key_bytes_bucketed(value, time_bucket_ns))
+        }
+        Filter::And(lhs, rhs) => extract_eq_from_filter(lhs, shard_col, time_bucket_ns)
+            .or_else(|| extract_eq_from_filter(rhs, shard_col, time_bucket_ns)),
+        _ => None,
+    }
+}
+
+fn extract_single_chunk_bucket_from_where(
+    where_expr: Option<&Expr>,
+    filter: Option<&Filter>,
+    time_col: &str,
+    interval_ns: u64,
+) -> Option<Vec<u8>> {
+    let mut lower_inc: Option<u64> = None;
+    let mut upper_inc: Option<u64> = None;
+
+    fn visit_expr(
+        expr: &Expr,
+        time_col: &str,
+        lower: &mut Option<u64>,
+        upper: &mut Option<u64>,
+    ) {
+        if let Expr::BinaryOp { op, lhs, rhs, .. } = expr {
+            match op {
+                reddb_rql::ast::BinOp::And => {
+                    visit_expr(lhs, time_col, lower, upper);
+                    visit_expr(rhs, time_col, lower, upper);
+                }
+                reddb_rql::ast::BinOp::Ge
+                | reddb_rql::ast::BinOp::Gt
+                | reddb_rql::ast::BinOp::Le
+                | reddb_rql::ast::BinOp::Lt => {
+                    if let (Expr::Column { field, .. }, Expr::Literal { value, .. }) =
+                        (lhs.as_ref(), rhs.as_ref())
+                    {
+                        if field_ref_matches(field, time_col) {
+                            if let Some(ts) = value_as_u64_ns(value) {
+                                match op {
+                                    reddb_rql::ast::BinOp::Ge => {
+                                        *lower = Some(lower.map_or(ts, |v| v.max(ts)));
+                                    }
+                                    reddb_rql::ast::BinOp::Gt => {
+                                        let v = ts.saturating_add(1);
+                                        *lower = Some(lower.map_or(v, |cur| cur.max(v)));
+                                    }
+                                    reddb_rql::ast::BinOp::Le => {
+                                        *upper = Some(upper.map_or(ts, |v| v.min(ts)));
+                                    }
+                                    reddb_rql::ast::BinOp::Lt => {
+                                        if ts > 0 {
+                                            let v = ts - 1;
+                                            *upper = Some(upper.map_or(v, |cur| cur.min(v)));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_filter(
+        filter: &Filter,
+        time_col: &str,
+        lower: &mut Option<u64>,
+        upper: &mut Option<u64>,
+    ) {
+        match filter {
+            Filter::And(l, r) => {
+                visit_filter(l, time_col, lower, upper);
+                visit_filter(r, time_col, lower, upper);
+            }
+            Filter::Compare { field, op, value } if field_ref_matches(field, time_col) => {
+                if let Some(ts) = value_as_u64_ns(value) {
+                    match op {
+                        CompareOp::Ge => *lower = Some(lower.map_or(ts, |v| v.max(ts))),
+                        CompareOp::Gt => {
+                            let v = ts.saturating_add(1);
+                            *lower = Some(lower.map_or(v, |cur| cur.max(v)));
+                        }
+                        CompareOp::Le => *upper = Some(upper.map_or(ts, |v| v.min(ts))),
+                        CompareOp::Lt if ts > 0 => {
+                            let v = ts - 1;
+                            *upper = Some(upper.map_or(v, |cur| cur.min(v)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(expr) = where_expr {
+        visit_expr(expr, time_col, &mut lower_inc, &mut upper_inc);
+    }
+    if let Some(f) = filter {
+        visit_filter(f, time_col, &mut lower_inc, &mut upper_inc);
+    }
+    let (lo, hi) = (lower_inc?, upper_inc?);
+    if lo <= hi && (lo / interval_ns) == (hi / interval_ns) {
+        let bucket_start = (lo / interval_ns) * interval_ns;
+        return Some(bucket_start.to_string().into_bytes());
+    }
+    None
+}
+
+fn value_as_u64_ns(val: &Value) -> Option<u64> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) if *n >= 0 => Some(*n as u64),
+        Value::UnsignedInteger(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn mirror_change_entity(
+    store: &UnifiedStore,
+    collection: &str,
+    operation: ChangeOperation,
+    entity_id: u64,
+    kind: &str,
+) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+    let id = EntityId::new(entity_id);
+    match operation {
+        ChangeOperation::Delete => Ok(None),
+        // Public CDC uses a stable logical ID. After an MVCC update, fetching
+        // that physical ID would ship the retired predecessor to both mirrors.
+        ChangeOperation::Update if matches!(kind, "row" | "table") => store
+            .try_get_table_row_by_logical_id(collection, id)?
+            .filter(|row| row.xmax == 0)
+            .map(Some)
+            .ok_or_else(|| {
+                RedDBError::Internal(format!(
+                    "no live row for mirror update of {collection}/{entity_id}"
+                ))
+            }),
+        _ => Ok(store.get(collection, id)),
+    }
+}
+
+fn snapshot_entity(
+    entity: &crate::storage::UnifiedEntity,
+    format_version: u32,
+) -> (String, Vec<u8>) {
+    let (kind, version) = match &entity.data {
+        crate::storage::EntityData::TimeSeries(point)
+            if point.tags.contains_key("__reddb_kind") =>
+        {
+            (RANGE_METRICS_KIND, RANGE_METRICS_FORMAT)
+        }
+        _ => ("row", format_version),
+    };
+    (
+        kind.to_string(),
+        UnifiedStore::serialize_entity(entity, version),
+    )
+}
+
+// A remote_write request has exactly one authenticated tenant and namespace.
+// Keep that batch on one range, including during backfill, split and failover.
+fn metrics_shard_key(tenant: &str, namespace: &str) -> Vec<u8> {
+    format!("{}:{tenant}{namespace}", tenant.len()).into_bytes()
+}
+
+fn extract_entity_shard_key_for_collection(
+    entity: &crate::storage::UnifiedEntity,
+    shard_col: &str,
+    time_bucket_ns: Option<u64>,
+) -> Option<Vec<u8>> {
+    match &entity.data {
+        crate::storage::EntityData::Row(row) => {
+            if let Some(named) = &row.named {
+                if let Some(val) = named
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+                    .map(|(_, v)| v)
+                {
+                    return Some(value_to_shard_key_bytes_bucketed(val, time_bucket_ns));
+                }
+            }
+            if let Some(schema) = &row.schema {
+                if let Some(idx) = schema.iter().position(|n| n.eq_ignore_ascii_case(shard_col)) {
+                    if let Some(val) = row.columns.get(idx) {
+                        return Some(value_to_shard_key_bytes_bucketed(val, time_bucket_ns));
+                    }
+                }
+            }
+            row.columns
+                .first()
+                .map(|v| value_to_shard_key_bytes_bucketed(v, time_bucket_ns))
+        }
+        crate::storage::EntityData::TimeSeries(point)
+            if point.tags.contains_key("__reddb_kind") =>
+        {
+            match (point.tags.get("__tenant_id"), point.tags.get("__namespace")) {
+                (Some(tenant), Some(namespace)) => Some(metrics_shard_key(tenant, namespace)),
+                _ => Some(entity.id.raw().to_be_bytes().to_vec()),
+            }
+        }
+        crate::storage::EntityData::Node(node) => node
+            .properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+            .map(|(_, v)| value_to_shard_key_bytes_bucketed(v, time_bucket_ns))
+            .or_else(|| Some(entity.id.raw().to_be_bytes().to_vec())),
+        _ => Some(entity.id.raw().to_be_bytes().to_vec()),
+    }
+}
+
+fn value_to_shard_key_bytes_bucketed(value: &Value, time_bucket_ns: Option<u64>) -> Vec<u8> {
+    if let Some(interval) = time_bucket_ns.filter(|&v| v > 0) {
+        if let Some(ts_ns) = value_as_u64_ns(value) {
+            let bucket_start = (ts_ns / interval) * interval;
+            return bucket_start.to_string().into_bytes();
+        }
+    }
+    value_to_shard_key_bytes(value)
+}
+
+fn wire_value_to_shard_key_bytes(value: &WireValue, time_bucket_ns: Option<u64>) -> Vec<u8> {
+    if let Some(interval) = time_bucket_ns.filter(|&v| v > 0) {
+        match value {
+            WireValue::I64(n) if *n >= 0 => {
+                let bucket_start = ((*n as u64) / interval) * interval;
+                return bucket_start.to_string().into_bytes();
+            }
+            WireValue::U64(n) | WireValue::Timestamp(n) => {
+                let bucket_start = (*n / interval) * interval;
+                return bucket_start.to_string().into_bytes();
+            }
+            _ => {}
+        }
+    }
+    match value {
+        WireValue::I64(i) => i.to_string().into_bytes(),
+        WireValue::U64(u) | WireValue::Timestamp(u) => u.to_string().into_bytes(),
+        WireValue::F64(f) => f.to_string().into_bytes(),
+        WireValue::Text(s) => s.as_bytes().to_vec(),
+        WireValue::Bool(b) => if *b { b"true".to_vec() } else { b"false".to_vec() },
+        WireValue::Bytes(b) => b.clone(),
+        WireValue::Null => b"Null".to_vec(),
+    }
+}
+
+/// Deterministic canonical byte encoding of a shard-key [`Value`] so SQL,
+/// KV, and smart clients all hash the same key into the exact same slot (`0..16_384`).
+pub fn value_to_shard_key_bytes(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Integer(i) | Value::BigInt(i) | Value::Duration(i) => i.to_string().into_bytes(),
+        Value::UnsignedInteger(u) => u.to_string().into_bytes(),
+        Value::Float(f) => f.to_string().into_bytes(),
+        Value::Text(s) => s.as_bytes().to_vec(),
+        Value::Boolean(b) => if *b { b"true".to_vec() } else { b"false".to_vec() },
+        Value::Blob(b) => b.clone(),
+        Value::Uuid(u) => u.to_vec(),
+        Value::DecimalText(s) => s.as_bytes().to_vec(),
+        Value::Timestamp(t) | Value::TimestampMs(t) => t.to_string().into_bytes(),
+        Value::Date(d) => d.to_string().into_bytes(),
+        Value::Port(p) => p.to_string().into_bytes(),
+        other => format!("{other:?}").into_bytes(),
+    }
+}
+
+/// Compute the 16,384 hash slot for a string shard key.
+pub fn slot_for_key(key: &str) -> HashSlot {
+    hash_shard_key_to_slot(key.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding helpers for ForwardQuery & sub-batch SQL
+// ---------------------------------------------------------------------------
+
+fn build_sub_insert_sql(
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<Value>],
+    indices: &[usize],
+) -> String {
+    let mut sql = String::with_capacity(64 + indices.len() * 48);
+    sql.push_str("INSERT INTO ");
+    sql.push_str(table);
+    if !columns.is_empty() {
+        sql.push_str(" (");
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(c);
+        }
+        sql.push(')');
+    }
+    sql.push_str(" VALUES ");
+    for (ri, &row_idx) in indices.iter().enumerate() {
+        if ri > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for (ci, val) in rows[row_idx].iter().enumerate() {
+            if ci > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format_sql_literal(val));
+        }
+        sql.push(')');
+    }
+    sql
+}
+
+fn format_sql_literal(val: &Value) -> String {
+    match val {
+        Value::Null => "NULL".to_string(),
+        Value::Boolean(b) => if *b { "TRUE".to_string() } else { "FALSE".to_string() },
+        Value::Integer(i) | Value::BigInt(i) | Value::Duration(i) => i.to_string(),
+        Value::UnsignedInteger(u) => u.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::DecimalText(s) => s.clone(),
+        Value::Timestamp(t) | Value::TimestampMs(t) => t.to_string(),
+        other => format!("'{}'", format!("{other:?}").replace('\'', "''")),
+    }
+}
+
+fn encode_values_json(params: &[Value]) -> Vec<u8> {
+    if params.is_empty() {
+        return Vec::new();
+    }
+    let arr: Vec<serde_json::Value> = params.iter().map(value_to_serde_json).collect();
+    serde_json::to_vec(&arr).unwrap_or_default()
+}
+
+fn decode_values_json(bytes: &[u8]) -> Vec<Value> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    else {
+        return Vec::new();
+    };
+    arr.into_iter().map(serde_json_to_value).collect()
+}
+
+fn value_to_serde_json(val: &Value) -> serde_json::Value {
+    match val {
+        Value::Null => serde_json::Value::Null,
+        Value::Boolean(b) => serde_json::Value::Bool(*b),
+        Value::Integer(i) | Value::BigInt(i) | Value::Duration(i) => {
+            serde_json::Value::Number((*i).into())
+        }
+        Value::UnsignedInteger(u) => serde_json::Value::Number((*u).into()),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::Text(s) => serde_json::Value::String(s.to_string()),
+        Value::DecimalText(s) => serde_json::Value::String(s.clone()),
+        Value::Timestamp(t) | Value::TimestampMs(t) => serde_json::Value::Number((*t).into()),
+        Value::Date(d) => serde_json::Value::Number((*d).into()),
+        Value::Port(p) => serde_json::Value::Number((*p).into()),
+        Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(value_to_serde_json).collect())
+        }
+        other => serde_json::Value::String(format!("{other:?}")),
+    }
+}
+
+fn serde_json_to_value(val: serde_json::Value) -> Value {
+    match val {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Boolean(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Integer(i)
+            } else if let Some(u) = n.as_u64() {
+                Value::UnsignedInteger(u)
+            } else if let Some(f) = n.as_f64() {
+                Value::Float(f)
+            } else {
+                Value::Null
+            }
+        }
+        serde_json::Value::String(s) => Value::text(s),
+        serde_json::Value::Array(items) => {
+            Value::Array(items.into_iter().map(serde_json_to_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            Value::Json(serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_default())
+        }
+    }
+}
+
+fn encode_runtime_result_to_forward_reply(res: RuntimeQueryResult) -> ClusterForwardReply {
+    let mut rows_out = Vec::with_capacity(res.result.records.len());
+    for rec in &res.result.records {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in rec.iter_fields() {
+            obj.insert(k.to_string(), value_to_serde_json(v));
+        }
+        rows_out.push(serde_json::Value::Object(obj));
+    }
+    let envelope = serde_json::json!({
+        "columns": res.result.columns,
+        "rows": rows_out,
+    });
+    ClusterForwardReply {
+        ok: true,
+        statement_type: res.statement_type.to_string(),
+        affected: res.affected_rows,
+        rows_json: serde_json::to_vec(&envelope).unwrap_or_default(),
+        bookmark: res.bookmark.unwrap_or_default(),
+        error: String::new(),
+        moved_json: Vec::new(),
+        served_ranges: Vec::new(),
+    }
+}
+
+fn decode_forward_reply_to_runtime_result(
+    sql: &str,
+    reply: ClusterForwardReply,
+) -> RedDBResult<RuntimeQueryResult> {
+    let stmt_type: &'static str = match reply.statement_type.as_str() {
+        "select" => "select",
+        "insert" => "insert",
+        "update" => "update",
+        "delete" => "delete",
+        "create" => "create",
+        "drop" => "drop",
+        "alter" => "alter",
+        _ => "select",
+    };
+
+    let mut unified = UnifiedResult::empty();
+    if !reply.rows_json.is_empty() {
+        if let Ok(serde_json::Value::Object(env)) =
+            serde_json::from_slice::<serde_json::Value>(&reply.rows_json)
+        {
+            if let Some(serde_json::Value::Array(cols)) = env.get("columns") {
+                unified.columns = cols
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
+            if let Some(serde_json::Value::Array(rows)) = env.get("rows") {
+                for row in rows {
+                    if let serde_json::Value::Object(map) = row {
+                        let mut record = UnifiedRecord::new();
+                        for (k, v) in map {
+                            record.set(k.as_str(), serde_json_to_value(v.clone()));
+                        }
+                        unified.push(record);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RuntimeQueryResult {
+        query: sql.to_string(),
+        mode: QueryMode::Sql,
+        statement: stmt_type,
+        engine: "cluster",
+        result: unified,
+        affected_rows: reply.affected,
+        statement_type: stmt_type,
+        bookmark: (!reply.bookmark.is_empty()).then_some(reply.bookmark),
+        notice: None,
+    })
+}
+
+fn build_count_star_result(sql: &str, count: u64) -> RuntimeQueryResult {
+    let mut unified = UnifiedResult::with_columns(vec!["count".to_string()]);
+    let mut rec = UnifiedRecord::new();
+    rec.set("count", Value::Integer(count as i64));
+    unified.push(rec);
+    RuntimeQueryResult {
+        query: sql.to_string(),
+        mode: QueryMode::Sql,
+        statement: "select",
+        engine: "cluster",
+        result: unified,
+        affected_rows: 0,
+        statement_type: "select",
+        bookmark: None,
+        notice: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evict_range_if_unowned_impl(
+    runtime: &RedDBRuntime,
+    catalog: &RwLock<ShardOwnershipCatalog>,
+    local_identity: &NodeIdentity,
+    collection: &str,
+    shard_col: &str,
+    time_bucket: Option<u64>,
+    slot_start: u16,
+    slot_end: u16,
+    counter: &AtomicU64,
+) -> usize {
+    let Ok(coll_id) = CollectionId::new(collection) else {
+        return 0;
+    };
+    let db = runtime.db();
+    let store = db.store();
+    let Some(coll) = store.get_collection(collection) else {
+        return 0;
+    };
+
+    let to_delete: Vec<EntityId> = {
+        let cat = catalog.read();
+        let mut ids = Vec::new();
+        coll.scan_for_each(None, |entity| {
+            if let Some(ent_key) =
+                extract_entity_shard_key_for_collection(entity, shard_col, time_bucket)
+            {
+                let slot = hash_shard_key_to_slot(&ent_key).value();
+                if slot >= slot_start && slot < slot_end {
+                    let is_no_copy = cat
+                        .route_shard_key(&coll_id, &ent_key)
+                        .is_some_and(|r| r.role_of(local_identity) == RangeRole::NoCopy);
+                    if is_no_copy {
+                        ids.push(entity.id);
+                    }
+                }
+            }
+            true
+        });
+        ids
+    };
+
+    if to_delete.is_empty() {
+        return 0;
+    }
+    let _guard = LocalExecGuard::enter();
+    match store.delete_batch(collection, &to_delete) {
+        Ok(deleted) => {
+            let n = deleted.len();
+            counter.fetch_add(n as u64, Ordering::Relaxed);
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
+fn extract_count_star(res: &RuntimeQueryResult) -> Option<u64> {
+    let first = res.result.records.first()?;
+    for (_k, v) in first.iter_fields() {
+        match v {
+            Value::Integer(i) | Value::BigInt(i) if *i >= 0 => return Some(*i as u64),
+            Value::UnsignedInteger(u) => return Some(*u),
+            _ => {}
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Distributed two-phase partial-state aggregations (`SUM`, `AVG`, `MIN`,
+// `MAX`, `COUNT`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistAggKind {
+    CountStar,
+    CountCol,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone)]
+enum DistAggItem {
+    GroupKey {
+        group_idx: usize,
+        output_name: String,
+    },
+    Agg {
+        kind: DistAggKind,
+        arg_col: Option<String>,
+        output_name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DistributedAggSpec {
+    group_cols: Vec<String>,
+    items: Vec<DistAggItem>,
+    order_by: Vec<reddb_rql::ast::OrderByClause>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
+impl DistributedAggSpec {
+    fn init_states(&self) -> Vec<PartialAggState> {
+        self.items.iter().map(|_| PartialAggState::default()).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum OrdGroupValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    Text(String),
+}
+
+impl Eq for OrdGroupValue {}
+
+impl Ord for OrdGroupValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        fn rank(v: &OrdGroupValue) -> u8 {
+            match v {
+                OrdGroupValue::Null => 0,
+                OrdGroupValue::Bool(_) => 1,
+                OrdGroupValue::Int(_) => 2,
+                OrdGroupValue::FloatBits(_) => 3,
+                OrdGroupValue::Text(_) => 4,
+            }
+        }
+        rank(self).cmp(&rank(other)).then_with(|| match (self, other) {
+            (OrdGroupValue::Null, OrdGroupValue::Null) => std::cmp::Ordering::Equal,
+            (OrdGroupValue::Bool(a), OrdGroupValue::Bool(b)) => a.cmp(b),
+            (OrdGroupValue::Int(a), OrdGroupValue::Int(b)) => a.cmp(b),
+            (OrdGroupValue::FloatBits(a), OrdGroupValue::FloatBits(b)) => {
+                f64::from_bits(*a).total_cmp(&f64::from_bits(*b))
+            }
+            (OrdGroupValue::Text(a), OrdGroupValue::Text(b)) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        })
+    }
+}
+
+impl PartialOrd for OrdGroupValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl OrdGroupValue {
+    fn from_value(v: Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Boolean(b) => Self::Bool(b),
+            Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => Self::Int(i),
+            Value::UnsignedInteger(u) => Self::Int(u as i64),
+            Value::Float(f) => Self::FloatBits(f.to_bits()),
+            Value::Text(s) => Self::Text(s.to_string()),
+            other => Self::Text(format!("{other:?}")),
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Boolean(*b),
+            Self::Int(i) => Value::Integer(*i),
+            Self::FloatBits(bits) => Value::Float(f64::from_bits(*bits)),
+            Self::Text(s) => Value::text(s.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PartialAggState {
+    count: u64,
+    sum_f64: f64,
+    sum_i64: i64,
+    all_int: bool,
+    extrema: Option<Value>,
+}
+
+impl Default for PartialAggState {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum_f64: 0.0,
+            sum_i64: 0,
+            all_int: true,
+            extrema: None,
+        }
+    }
+}
+
+impl PartialAggState {
+    fn accumulate(&mut self, kind: DistAggKind, val: Option<&Value>) {
+        match kind {
+            DistAggKind::CountStar => {
+                self.count = self.count.saturating_add(1);
+            }
+            DistAggKind::CountCol => {
+                if let Some(v) = val {
+                    if !matches!(v, Value::Null) {
+                        self.count = self.count.saturating_add(1);
+                    }
+                }
+            }
+            DistAggKind::Sum | DistAggKind::Avg => {
+                let Some(v) = val else {
+                    return;
+                };
+                match v {
+                    Value::Integer(i) | Value::BigInt(i) => {
+                        self.count = self.count.saturating_add(1);
+                        self.sum_f64 += *i as f64;
+                        if self.all_int {
+                            if let Some(next) = self.sum_i64.checked_add(*i) {
+                                self.sum_i64 = next;
+                            } else {
+                                self.all_int = false;
+                            }
+                        }
+                    }
+                    Value::UnsignedInteger(u) => {
+                        self.count = self.count.saturating_add(1);
+                        self.sum_f64 += *u as f64;
+                        if self.all_int {
+                            if let Ok(i) = i64::try_from(*u) {
+                                if let Some(next) = self.sum_i64.checked_add(i) {
+                                    self.sum_i64 = next;
+                                } else {
+                                    self.all_int = false;
+                                }
+                            } else {
+                                self.all_int = false;
+                            }
+                        }
+                    }
+                    Value::Float(f) if f.is_finite() => {
+                        self.count = self.count.saturating_add(1);
+                        self.sum_f64 += *f;
+                        self.all_int = false;
+                    }
+                    _ => {}
+                }
+            }
+            DistAggKind::Min => {
+                let Some(v) = val else {
+                    return;
+                };
+                if matches!(v, Value::Null) {
+                    return;
+                }
+                match &self.extrema {
+                    None => self.extrema = Some(v.clone()),
+                    Some(cur) if compare_values_for_sort(v, cur) == std::cmp::Ordering::Less => {
+                        self.extrema = Some(v.clone());
+                    }
+                    _ => {}
+                }
+            }
+            DistAggKind::Max => {
+                let Some(v) = val else {
+                    return;
+                };
+                if matches!(v, Value::Null) {
+                    return;
+                }
+                match &self.extrema {
+                    None => self.extrema = Some(v.clone()),
+                    Some(cur)
+                        if compare_values_for_sort(v, cur) == std::cmp::Ordering::Greater =>
+                    {
+                        self.extrema = Some(v.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn merge(&mut self, kind: DistAggKind, other: &PartialAggState) {
+        match kind {
+            DistAggKind::CountStar | DistAggKind::CountCol => {
+                self.count = self.count.saturating_add(other.count);
+            }
+            DistAggKind::Sum | DistAggKind::Avg => {
+                if other.count == 0 {
+                    return;
+                }
+                self.count = self.count.saturating_add(other.count);
+                self.sum_f64 += other.sum_f64;
+                if self.all_int && other.all_int {
+                    if let Some(next) = self.sum_i64.checked_add(other.sum_i64) {
+                        self.sum_i64 = next;
+                    } else {
+                        self.all_int = false;
+                    }
+                } else {
+                    self.all_int = false;
+                }
+            }
+            DistAggKind::Min => {
+                if let Some(v) = &other.extrema {
+                    self.accumulate(DistAggKind::Min, Some(v));
+                }
+            }
+            DistAggKind::Max => {
+                if let Some(v) = &other.extrema {
+                    self.accumulate(DistAggKind::Max, Some(v));
+                }
+            }
+        }
+    }
+
+    fn finalize(&self, kind: DistAggKind) -> Value {
+        match kind {
+            DistAggKind::CountStar | DistAggKind::CountCol => Value::Integer(self.count as i64),
+            DistAggKind::Sum => {
+                if self.count == 0 {
+                    Value::Null
+                } else if self.all_int {
+                    Value::Integer(self.sum_i64)
+                } else {
+                    Value::Float(self.sum_f64)
+                }
+            }
+            DistAggKind::Avg => {
+                if self.count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(self.sum_f64 / (self.count as f64))
+                }
+            }
+            DistAggKind::Min | DistAggKind::Max => self.extrema.clone().unwrap_or(Value::Null),
+        }
+    }
+}
+
+fn field_ref_column_name(field: &reddb_rql::ast::FieldRef) -> Option<String> {
+    match field {
+        reddb_rql::ast::FieldRef::TableColumn { column, .. } => Some(column.clone()),
+        reddb_rql::ast::FieldRef::NodeProperty { property, .. }
+        | reddb_rql::ast::FieldRef::EdgeProperty { property, .. } => Some(property.clone()),
+        reddb_rql::ast::FieldRef::NodeId { .. } => Some("id".to_string()),
+    }
+}
+
+fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
+    if tq.distinct
+        || !tq.distinct_on.is_empty()
+        || !tq.grouping_sets.is_empty()
+        || tq.having_expr.is_some()
+        || tq.having.is_some()
+        || tq.sessionize.is_some()
+        || tq.expand.is_some()
+        || tq.select_items.is_empty()
+    {
+        return None;
+    }
+
+    let mut group_cols: Vec<String> = Vec::new();
+    if !tq.group_by_exprs.is_empty() {
+        for expr in &tq.group_by_exprs {
+            if let Expr::Column { field, .. } = expr {
+                let col = field_ref_column_name(field)?;
+                if !group_cols.iter().any(|g| g.eq_ignore_ascii_case(&col)) {
+                    group_cols.push(col);
+                }
+            } else {
+                return None;
+            }
+        }
+    } else {
+        for col in &tq.group_by {
+            if !group_cols.iter().any(|g| g.eq_ignore_ascii_case(col)) {
+                group_cols.push(col.clone());
+            }
+        }
+    }
+
+    let mut items = Vec::with_capacity(tq.select_items.len());
+    let mut has_agg = false;
+    for sel in &tq.select_items {
+        let SelectItem::Expr { expr, alias } = sel else {
+            return None;
+        };
+        match expr {
+            Expr::Column { field, .. } => {
+                let col = field_ref_column_name(field)?;
+                let group_idx = group_cols
+                    .iter()
+                    .position(|g| g.eq_ignore_ascii_case(&col))?;
+                let output_name = alias.clone().unwrap_or(col);
+                items.push(DistAggItem::GroupKey {
+                    group_idx,
+                    output_name,
+                });
+            }
+            Expr::FunctionCall { name, args, .. } => {
+                let upper = name.to_ascii_uppercase();
+                let (kind, arg_col, default_label) = match upper.as_str() {
+                    "COUNT" => {
+                        if args.is_empty() {
+                            (DistAggKind::CountStar, None, "COUNT(*)".to_string())
+                        } else if args.len() == 1 {
+                            match &args[0] {
+                                Expr::Column { field, .. } => {
+                                    let c = field_ref_column_name(field)?;
+                                    if c == "*" {
+                                        (DistAggKind::CountStar, None, "COUNT(*)".to_string())
+                                    } else {
+                                        let lbl = format!("COUNT({c})");
+                                        (DistAggKind::CountCol, Some(c), lbl)
+                                    }
+                                }
+                                Expr::Literal { .. } => {
+                                    (DistAggKind::CountStar, None, "COUNT(*)".to_string())
+                                }
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    "SUM" | "AVG" | "MIN" | "MAX" => {
+                        if args.len() != 1 {
+                            return None;
+                        }
+                        let Expr::Column { field, .. } = &args[0] else {
+                            return None;
+                        };
+                        let col = field_ref_column_name(field)?;
+                        let kind = match upper.as_str() {
+                            "SUM" => DistAggKind::Sum,
+                            "AVG" => DistAggKind::Avg,
+                            "MIN" => DistAggKind::Min,
+                            _ => DistAggKind::Max,
+                        };
+                        let lbl = format!("{upper}({col})");
+                        (kind, Some(col), lbl)
+                    }
+                    _ => return None,
+                };
+                has_agg = true;
+                items.push(DistAggItem::Agg {
+                    kind,
+                    arg_col,
+                    output_name: alias.clone().unwrap_or(default_label),
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    if !has_agg {
+        return None;
+    }
+
+    Some(DistributedAggSpec {
+        group_cols,
+        items,
+        order_by: tq.order_by.clone(),
+        limit: tq.limit,
+        offset: tq.offset,
+    })
+}
+
+fn encode_partial_agg_result(
+    sql: &str,
+    spec: &DistributedAggSpec,
+    partials: &BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
+) -> RuntimeQueryResult {
+    let mut unified = UnifiedResult::empty();
+    for (gkey, states) in partials {
+        let mut rec = UnifiedRecord::new();
+        for (gi, gv) in gkey.iter().enumerate() {
+            rec.set(&format!("__g_{gi}"), gv.to_value());
+        }
+        for (ii, item) in spec.items.iter().enumerate() {
+            let DistAggItem::Agg { kind, .. } = item else {
+                continue;
+            };
+            let st = &states[ii];
+            match kind {
+                DistAggKind::CountStar | DistAggKind::CountCol => {
+                    rec.set(&format!("__c_{ii}"), Value::Integer(st.count as i64));
+                }
+                DistAggKind::Sum => {
+                    rec.set(&format!("__c_{ii}"), Value::Integer(st.count as i64));
+                    rec.set(&format!("__s_{ii}"), Value::Float(st.sum_f64));
+                    rec.set(&format!("__si_{ii}"), Value::Integer(st.sum_i64));
+                    rec.set(&format!("__sint_{ii}"), Value::Boolean(st.all_int));
+                }
+                DistAggKind::Avg => {
+                    rec.set(&format!("__c_{ii}"), Value::Integer(st.count as i64));
+                    rec.set(&format!("__s_{ii}"), Value::Float(st.sum_f64));
+                }
+                DistAggKind::Min | DistAggKind::Max => {
+                    rec.set(
+                        &format!("__m_{ii}"),
+                        st.extrema.clone().unwrap_or(Value::Null),
+                    );
+                }
+            }
+        }
+        unified.push(rec);
+    }
+    RuntimeQueryResult {
+        query: sql.to_string(),
+        mode: QueryMode::Sql,
+        statement: "select",
+        engine: "cluster",
+        result: unified,
+        affected_rows: 0,
+        statement_type: "select",
+        bookmark: None,
+        notice: None,
+    }
+}
+
+fn value_as_u64(val: Option<&Value>) -> u64 {
+    match val {
+        Some(Value::Integer(i) | Value::BigInt(i)) if *i >= 0 => *i as u64,
+        Some(Value::UnsignedInteger(u)) => *u,
+        _ => 0,
+    }
+}
+
+fn value_as_i64(val: Option<&Value>) -> i64 {
+    match val {
+        Some(Value::Integer(i) | Value::BigInt(i)) => *i,
+        Some(Value::UnsignedInteger(u)) => *u as i64,
+        _ => 0,
+    }
+}
+
+fn value_as_f64(val: Option<&Value>) -> f64 {
+    match val {
+        Some(Value::Float(f)) => *f,
+        Some(Value::Integer(i) | Value::BigInt(i)) => *i as f64,
+        Some(Value::UnsignedInteger(u)) => *u as f64,
+        _ => 0.0,
+    }
+}
+
+fn merge_partial_agg_results(
+    sql: &str,
+    spec: &DistributedAggSpec,
+    legs: Vec<RuntimeQueryResult>,
+) -> RuntimeQueryResult {
+    let mut merged: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+    for leg in legs {
+        for rec in &leg.result.records {
+            let group_key: Vec<OrdGroupValue> = (0..spec.group_cols.len())
+                .map(|gi| {
+                    OrdGroupValue::from_value(
+                        rec.get(&format!("__g_{gi}")).cloned().unwrap_or(Value::Null),
+                    )
+                })
+                .collect();
+            let accs = merged
+                .entry(group_key)
+                .or_insert_with(|| spec.init_states());
+            for (ii, item) in spec.items.iter().enumerate() {
+                let DistAggItem::Agg { kind, .. } = item else {
+                    continue;
+                };
+                let partial = match kind {
+                    DistAggKind::CountStar | DistAggKind::CountCol => PartialAggState {
+                        count: value_as_u64(rec.get(&format!("__c_{ii}"))),
+                        ..Default::default()
+                    },
+                    DistAggKind::Sum => PartialAggState {
+                        count: value_as_u64(rec.get(&format!("__c_{ii}"))),
+                        sum_f64: value_as_f64(rec.get(&format!("__s_{ii}"))),
+                        sum_i64: value_as_i64(rec.get(&format!("__si_{ii}"))),
+                        all_int: matches!(rec.get(&format!("__sint_{ii}")), Some(Value::Boolean(true))),
+                        extrema: None,
+                    },
+                    DistAggKind::Avg => PartialAggState {
+                        count: value_as_u64(rec.get(&format!("__c_{ii}"))),
+                        sum_f64: value_as_f64(rec.get(&format!("__s_{ii}"))),
+                        sum_i64: 0,
+                        all_int: false,
+                        extrema: None,
+                    },
+                    DistAggKind::Min | DistAggKind::Max => {
+                        let ext = rec
+                            .get(&format!("__m_{ii}"))
+                            .filter(|v| !matches!(v, Value::Null))
+                            .cloned();
+                        PartialAggState {
+                            extrema: ext,
+                            ..Default::default()
+                        }
+                    }
+                };
+                accs[ii].merge(*kind, &partial);
+            }
+        }
+    }
+
+    // Standard SQL semantics: ungrouped aggregate over 0 rows returns 1 row
+    // with `COUNT = 0` and `SUM/AVG/MIN/MAX = NULL`.
+    if spec.group_cols.is_empty() && merged.is_empty() {
+        merged.insert(Vec::new(), spec.init_states());
+    }
+
+    let columns: Vec<String> = spec
+        .items
+        .iter()
+        .map(|item| match item {
+            DistAggItem::GroupKey { output_name, .. } | DistAggItem::Agg { output_name, .. } => {
+                output_name.clone()
+            }
+        })
+        .collect();
+    let mut unified = UnifiedResult::with_columns(columns);
+    for (gkey, states) in merged {
+        let mut rec = UnifiedRecord::new();
+        for (ii, item) in spec.items.iter().enumerate() {
+            match item {
+                DistAggItem::GroupKey {
+                    group_idx,
+                    output_name,
+                } => {
+                    rec.set(output_name.as_str(), gkey[*group_idx].to_value());
+                }
+                DistAggItem::Agg {
+                    kind, output_name, ..
+                } => {
+                    rec.set(output_name.as_str(), states[ii].finalize(*kind));
+                }
+            }
+        }
+        unified.push(rec);
+    }
+
+    apply_scatter_order_offset_limit(&mut unified.records, &spec.order_by, spec.offset, spec.limit);
+
+    RuntimeQueryResult {
+        query: sql.to_string(),
+        mode: QueryMode::Sql,
+        statement: "select",
+        engine: "cluster",
+        result: unified,
+        affected_rows: 0,
+        statement_type: "select",
+        bookmark: None,
+        notice: None,
+    }
+}
+
+fn compare_values_for_sort(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Less,
+        (_, Value::Null) => std::cmp::Ordering::Greater,
+        (Value::Integer(x) | Value::BigInt(x) | Value::Timestamp(x), Value::Integer(y) | Value::BigInt(y) | Value::Timestamp(y)) => {
+            x.cmp(y)
+        }
+        (Value::UnsignedInteger(x), Value::UnsignedInteger(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
+        (Value::Integer(x) | Value::BigInt(x), Value::Float(y)) => (*x as f64).total_cmp(y),
+        (Value::Float(x), Value::Integer(y) | Value::BigInt(y)) => x.total_cmp(&(*y as f64)),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
+        _ => format!("{a:?}").cmp(&format!("{b:?}")),
+    }
+}
+
+fn order_clause_column_key(clause: &reddb_rql::ast::OrderByClause) -> Option<String> {
+    if let Some(Expr::FunctionCall { name, args, .. }) = &clause.expr {
+        let upper = name.to_ascii_uppercase();
+        if args.is_empty() {
+            return Some(format!("{upper}(*)"));
+        }
+        if let Some(Expr::Column { field, .. }) = args.first() {
+            if let Some(col) = field_ref_column_name(field) {
+                return Some(format!("{upper}({col})"));
+            }
+        }
+    }
+    if let Some(Expr::Column { field, .. }) = &clause.expr {
+        if let Some(col) = field_ref_column_name(field) {
+            return Some(col);
+        }
+    }
+    field_ref_column_name(&clause.field)
+}
+
+fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
+    if let Some(v) = rec.get(col) {
+        return Some(v);
+    }
+    for (k, v) in rec.iter_fields() {
+        if k.eq_ignore_ascii_case(col) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn apply_scatter_order_offset_limit(
+    records: &mut Vec<UnifiedRecord>,
+    order_by: &[reddb_rql::ast::OrderByClause],
+    offset: Option<u64>,
+    limit: Option<u64>,
+) {
+    if !order_by.is_empty() {
+        let keys: Vec<(Option<String>, bool, bool)> = order_by
+            .iter()
+            .map(|c| (order_clause_column_key(c), c.ascending, c.nulls_first))
+            .collect();
+        records.sort_by(|a, b| {
+            for (col_opt, asc, nulls_first) in &keys {
+                let Some(col) = col_opt.as_deref() else {
+                    continue;
+                };
+                let va = record_get_ci(a, col).unwrap_or(&Value::Null);
+                let vb = record_get_ci(b, col).unwrap_or(&Value::Null);
+                let ord = match (matches!(va, Value::Null), matches!(vb, Value::Null)) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => {
+                        if *nulls_first {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    }
+                    (false, true) => {
+                        if *nulls_first {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }
+                    }
+                    (false, false) => {
+                        let base = compare_values_for_sort(va, vb);
+                        if *asc { base } else { base.reverse() }
+                    }
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    if let Some(off) = offset {
+        let off = (off as usize).min(records.len());
+        if off > 0 {
+            records.drain(0..off);
+        }
+    }
+    if let Some(lim) = limit {
+        records.truncate(lim as usize);
+    }
+}
+
+fn active_mirror_stall_grace(rep_lsn: u64, failover_unreachable_ms: u64) -> Duration {
+    if rep_lsn == 0 {
+        // Freshly restarted or empty mirror has no live watermark yet and needs
+        // rapid snapshot catch-up so contiguous-LSN gating clears quickly.
+        Duration::from_millis(250)
+    } else {
+        // An already-active mirror may pause briefly during an automatic `.rdb`
+        // checkpoint or heavy coalesced bulk commit; require a sustained period
+        // of strictly zero forward progress before firing a full-range reset.
+        Duration::from_millis(failover_unreachable_ms.saturating_mul(3).max(5_000))
+    }
+}
+
+fn sanitize_archive_segment(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(format!("{label} must be a non-empty safe identifier"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "{label} `{trimmed}` contains disallowed path characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<u64, String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create dir {}: {err}", parent.display()))?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive"),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|err| format!("create temp file {}: {err}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .map_err(|err| format!("write temp file {}: {err}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("fsync temp file {}: {err}", tmp_path.display()))?;
+    }
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename {} -> {}: {err}", tmp_path.display(), path.display())
+    })?;
+    Ok(bytes.len() as u64)
+}
+
+fn rebalance_target_proven_caught_up(
+    already_replica: bool,
+    owner_lsn: u64,
+    target_lsn: u64,
+) -> bool {
+    already_replica && owner_lsn > 0 && target_lsn >= owner_lsn
+}
+
+fn scatter_partition_is_exact(
+    local_served: &[u64],
+    remote_served_sets: &[&[u64]],
+    expected_all: &BTreeSet<u64>,
+) -> bool {
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    for &rid in local_served {
+        if !expected_all.contains(&rid) || !seen.insert(rid) {
+            return false;
+        }
+    }
+    for served in remote_served_sets {
+        for &rid in *served {
+            if !expected_all.contains(&rid) || !seen.insert(rid) {
+                return false;
+            }
+        }
+    }
+    seen == *expected_all
+}
+
+fn is_transient_epoch_transition_error(err: &RedDBError) -> bool {
+    match err {
+        RedDBError::ReadOnly(msg) | RedDBError::Query(msg) => {
+            !msg.contains("lease expired")
+                && (msg.contains("fenced by hot-mirror replica")
+                    || msg.contains("stale ownership epoch")
+                    || msg.contains("not range owner")
+                    || msg.contains("expected epoch"))
+        }
+        RedDBError::MovedRedirect(_) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc direct storage scan helpers for distributed COUNT / partial aggs
+// ---------------------------------------------------------------------------
+
+struct OwnedHashFilter {
+    spans: Vec<(u16, u16)>,
+    time_bucket_ns: Option<u64>,
+    text_memo: HashMap<String, bool>,
+}
+
+impl OwnedHashFilter {
+    #[inline]
+    fn contains_slot(&self, slot: u16) -> bool {
+        self.spans.iter().any(|&(s, e)| slot >= s && slot < e)
+    }
+
+    #[inline]
+    fn is_value_owned(&mut self, val: &Value) -> bool {
+        match val {
+            Value::Text(s) => {
+                if let Some(&cached) = self.text_memo.get(s.as_ref()) {
+                    return cached;
+                }
+                let slot = hash_shard_key_to_slot(s.as_bytes()).value();
+                let owned = self.contains_slot(slot);
+                if self.text_memo.len() < 4096 {
+                    self.text_memo.insert(s.to_string(), owned);
+                }
+                owned
+            }
+            Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => {
+                let mut buf = [0u8; 24];
+                let slice = if let Some(interval) = self.time_bucket_ns.filter(|&v| v > 0) {
+                    if *i >= 0 {
+                        let bucket = ((*i as u64) / interval) * interval;
+                        fmt_u64_stack(bucket, &mut buf)
+                    } else {
+                        fmt_i64_stack(*i, &mut buf)
+                    }
+                } else {
+                    fmt_i64_stack(*i, &mut buf)
+                };
+                self.contains_slot(hash_shard_key_to_slot(slice).value())
+            }
+            Value::UnsignedInteger(u) => {
+                let mut buf = [0u8; 24];
+                let n = if let Some(interval) = self.time_bucket_ns.filter(|&v| v > 0) {
+                    (*u / interval) * interval
+                } else {
+                    *u
+                };
+                let slice = fmt_u64_stack(n, &mut buf);
+                self.contains_slot(hash_shard_key_to_slot(slice).value())
+            }
+            other => {
+                let bytes = value_to_shard_key_bytes_bucketed(other, self.time_bucket_ns);
+                self.contains_slot(hash_shard_key_to_slot(&bytes).value())
+            }
+        }
+    }
+}
+
+#[inline]
+fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+#[inline]
+fn fmt_i64_stack(n: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectPredOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Debug, Clone)]
+struct DirectColPred {
+    col_name: String,
+    op: DirectPredOp,
+    rhs: Value,
+}
+
+fn flip_direct_op(op: DirectPredOp) -> DirectPredOp {
+    match op {
+        DirectPredOp::Eq => DirectPredOp::Eq,
+        DirectPredOp::Ne => DirectPredOp::Ne,
+        DirectPredOp::Lt => DirectPredOp::Gt,
+        DirectPredOp::Le => DirectPredOp::Ge,
+        DirectPredOp::Gt => DirectPredOp::Lt,
+        DirectPredOp::Ge => DirectPredOp::Le,
+        other => other,
+    }
+}
+
+fn binop_to_direct(op: BinOp) -> Option<DirectPredOp> {
+    match op {
+        BinOp::Eq => Some(DirectPredOp::Eq),
+        BinOp::Ne => Some(DirectPredOp::Ne),
+        BinOp::Lt => Some(DirectPredOp::Lt),
+        BinOp::Le => Some(DirectPredOp::Le),
+        BinOp::Gt => Some(DirectPredOp::Gt),
+        BinOp::Ge => Some(DirectPredOp::Ge),
+        _ => None,
+    }
+}
+
+fn compare_op_to_direct(op: CompareOp) -> DirectPredOp {
+    match op {
+        CompareOp::Eq => DirectPredOp::Eq,
+        CompareOp::Ne => DirectPredOp::Ne,
+        CompareOp::Lt => DirectPredOp::Lt,
+        CompareOp::Le => DirectPredOp::Le,
+        CompareOp::Gt => DirectPredOp::Gt,
+        CompareOp::Ge => DirectPredOp::Ge,
+    }
+}
+
+fn collect_expr_direct_preds(expr: &Expr, out: &mut Vec<DirectColPred>) -> bool {
+    match expr {
+        Expr::BinaryOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => collect_expr_direct_preds(lhs, out) && collect_expr_direct_preds(rhs, out),
+        Expr::BinaryOp { op, lhs, rhs, .. } => {
+            let Some(dop) = binop_to_direct(*op) else {
+                return false;
+            };
+            match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. }) => {
+                    let Some(col) = field_ref_column_name(field) else {
+                        return false;
+                    };
+                    out.push(DirectColPred {
+                        col_name: col,
+                        op: dop,
+                        rhs: value.clone(),
+                    });
+                    true
+                }
+                (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                    let Some(col) = field_ref_column_name(field) else {
+                        return false;
+                    };
+                    out.push(DirectColPred {
+                        col_name: col,
+                        op: flip_direct_op(dop),
+                        rhs: value.clone(),
+                    });
+                    true
+                }
+                _ => false,
+            }
+        }
+        Expr::Between {
+            target,
+            low,
+            high,
+            negated: false,
+            ..
+        } => {
+            let (
+                Expr::Column { field, .. },
+                Expr::Literal { value: lo, .. },
+                Expr::Literal { value: hi, .. },
+            ) = (target.as_ref(), low.as_ref(), high.as_ref())
+            else {
+                return false;
+            };
+            let Some(col) = field_ref_column_name(field) else {
+                return false;
+            };
+            out.push(DirectColPred {
+                col_name: col.clone(),
+                op: DirectPredOp::Ge,
+                rhs: lo.clone(),
+            });
+            out.push(DirectColPred {
+                col_name: col,
+                op: DirectPredOp::Le,
+                rhs: hi.clone(),
+            });
+            true
+        }
+        Expr::IsNull {
+            operand, negated, ..
+        } => {
+            let Expr::Column { field, .. } = operand.as_ref() else {
+                return false;
+            };
+            let Some(col) = field_ref_column_name(field) else {
+                return false;
+            };
+            out.push(DirectColPred {
+                col_name: col,
+                op: if *negated {
+                    DirectPredOp::IsNotNull
+                } else {
+                    DirectPredOp::IsNull
+                },
+                rhs: Value::Null,
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+fn collect_filter_direct_preds(filter: &Filter, out: &mut Vec<DirectColPred>) -> bool {
+    match filter {
+        Filter::And(a, b) => {
+            collect_filter_direct_preds(a, out) && collect_filter_direct_preds(b, out)
+        }
+        Filter::Compare { field, op, value } => {
+            let Some(col) = field_ref_column_name(field) else {
+                return false;
+            };
+            out.push(DirectColPred {
+                col_name: col,
+                op: compare_op_to_direct(*op),
+                rhs: value.clone(),
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+fn compile_direct_predicates(tq: &TableQuery) -> Option<Vec<DirectColPred>> {
+    let mut out = Vec::new();
+    if let Some(expr) = &tq.where_expr {
+        if !collect_expr_direct_preds(expr, &mut out) {
+            return None;
+        }
+        return Some(out);
+    }
+    if let Some(filter) = &tq.filter {
+        if !collect_filter_direct_preds(filter, &mut out) {
+            return None;
+        }
+        return Some(out);
+    }
+    Some(out)
+}
+
+fn build_zone_preds(
+    preds: &[DirectColPred],
+) -> Vec<(&str, crate::storage::unified::segment::ZoneColPred<'_>)> {
+    use crate::storage::unified::segment::ZoneColPred;
+    preds
+        .iter()
+        .filter_map(|p| {
+            if matches!(p.rhs, Value::Null) {
+                return None;
+            }
+            let zp = match p.op {
+                DirectPredOp::Eq => ZoneColPred::Eq(&p.rhs),
+                DirectPredOp::Gt => ZoneColPred::Gt(&p.rhs),
+                DirectPredOp::Ge => ZoneColPred::Gte(&p.rhs),
+                DirectPredOp::Lt => ZoneColPred::Lt(&p.rhs),
+                DirectPredOp::Le => ZoneColPred::Lte(&p.rhs),
+                DirectPredOp::Ne | DirectPredOp::IsNull | DirectPredOp::IsNotNull => return None,
+            };
+            Some((p.col_name.as_str(), zp))
+        })
+        .collect()
+}
+
+#[inline]
+fn value_as_i64_fast(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => Some(*i),
+        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_direct_pred(val: Option<&Value>, pred: &DirectColPred) -> bool {
+    match pred.op {
+        DirectPredOp::IsNull => matches!(val, None | Some(Value::Null)),
+        DirectPredOp::IsNotNull => !matches!(val, None | Some(Value::Null)),
+        _ => {
+            let Some(v) = val else {
+                return false;
+            };
+            if matches!(v, Value::Null) || matches!(pred.rhs, Value::Null) {
+                return false;
+            }
+            let ord = if let (Some(a), Some(b)) = (value_as_i64_fast(v), value_as_i64_fast(&pred.rhs))
+            {
+                a.cmp(&b)
+            } else if let (Value::Text(a), Value::Text(b)) = (v, &pred.rhs) {
+                a.as_ref().cmp(b.as_ref())
+            } else {
+                compare_values_for_sort(v, &pred.rhs)
+            };
+            match pred.op {
+                DirectPredOp::Eq => ord == std::cmp::Ordering::Equal,
+                DirectPredOp::Ne => ord != std::cmp::Ordering::Equal,
+                DirectPredOp::Lt => ord == std::cmp::Ordering::Less,
+                DirectPredOp::Le => ord != std::cmp::Ordering::Greater,
+                DirectPredOp::Gt => ord == std::cmp::Ordering::Greater,
+                DirectPredOp::Ge => ord != std::cmp::Ordering::Less,
+                DirectPredOp::IsNull | DirectPredOp::IsNotNull => unreachable!(),
+            }
+        }
+    }
+}
+
+#[inline]
+fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a Value> {
+    if let Some(named) = &row.named {
+        if let Some((_, v)) = named.iter().find(|(k, _)| k.eq_ignore_ascii_case(col)) {
+            return Some(v);
+        }
+    }
+    if let Some(schema) = &row.schema {
+        if let Some(idx) = schema.iter().position(|c| c.eq_ignore_ascii_case(col)) {
+            return row.columns.get(idx);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_cursor_requires_contiguous_commits_and_current_authority() {
+        let mut state = RangeMirrorState::new();
+        state.record_owner_batch(4, 2, 159, 159);
+        state.record_owner_batch(4, 2, 261, 102);
+        state.record_owner_batch(5, 3, 281, 2);
+        state.record_owner_batch(3, 3, 279, 18);
+        state.record_owner_batch(5, 1, 279, 18);
+        assert_eq!(state.applier.last_applied_lsn(), 261);
+        assert_eq!((state.last_term, state.last_epoch), (4, 2));
+        state.record_owner_batch(5, 3, 279, 18);
+        assert_eq!(state.applier.last_applied_lsn(), 279);
+        let mut restarted = RangeMirrorState::new();
+        restarted.record_owner_batch(5, 3, 281, 2);
+        assert_eq!(restarted.applier.last_applied_lsn(), 0);
+    }
+
+    #[tokio::test]
+    async fn mirror_quorum_timeout_does_not_cancel_delivery_or_report_a_definite_fence() {
+        use tokio::sync::oneshot::channel;
+
+        let (slow, first) = channel();
+        let (fenced, second) = channel();
+        fenced
+            .send(MirrorShipOutcome::Fenced("epoch".into()))
+            .unwrap();
+        let (release, pause) = channel();
+        let delivery = tokio::spawn(async move {
+            pause.await.unwrap();
+            slow.send(MirrorShipOutcome::Accepted).is_err()
+        });
+        let mut failures = Vec::new();
+        let wait = wait_for_mirror_acks(vec![first, second], 1, |e| failures.push(e));
+        let result = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the writer must stop waiting before the delayed mirror replies");
+        assert_eq!(result, (0, None));
+        assert_eq!(failures, ["mirror acknowledgement timeout"]);
+        release.send(()).unwrap();
+        assert!(delivery.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mirror_quorum_accepts_any_peer_and_preserves_failures_and_fences() {
+        use tokio::sync::oneshot::channel;
+
+        let (slow, first) = channel();
+        let (fast, second) = channel();
+        fast.send(MirrorShipOutcome::Accepted).unwrap();
+        let result = wait_for_mirror_acks(vec![first, second], 1, |_| unreachable!()).await;
+        assert_eq!(result, (1, None));
+        assert!(slow.is_closed());
+
+        let (lost, first) = channel();
+        let (failed, second) = channel();
+        let (fenced, third) = channel();
+        let (ok, fourth) = channel();
+        drop(lost);
+        failed
+            .send(MirrorShipOutcome::Failed("timeout".into()))
+            .unwrap();
+        fenced
+            .send(MirrorShipOutcome::Fenced("epoch".into()))
+            .unwrap();
+        let mut failures = Vec::new();
+        let wait =
+            wait_for_mirror_acks(vec![first, second, third, fourth], 2, |e| failures.push(e));
+        let (result, ()) = tokio::join!(wait, async {
+            tokio::task::yield_now().await;
+            ok.send(MirrorShipOutcome::Accepted).unwrap();
+        });
+        assert_eq!(result, (1, Some("epoch".into())));
+        assert_eq!(failures, ["timeout"]);
+    }
+
+    #[test]
+    fn parse_cluster_peers_supports_rich_and_simple_specs() {
+        let rich = parse_cluster_peers(
+            "n1=grpc=127.0.0.1:5001;http=127.0.0.1:8001;wire=127.0.0.1:7001,n2=grpc=http://127.0.0.1:5002;http=http://127.0.0.1:8002,w1=grpc=127.0.0.1:5003;witness",
+        )
+        .expect("parse rich");
+        assert_eq!(rich.len(), 3);
+        assert_eq!(rich[0].grpc_addr, "http://127.0.0.1:5001");
+        assert_eq!(rich[0].http_addr, "http://127.0.0.1:8001");
+        assert_eq!(rich[0].redwire_addr, "127.0.0.1:7001");
+        assert!(!rich[0].is_witness);
+        assert!(rich[2].is_witness);
+
+        let simple = parse_cluster_peers("n1=127.0.0.1:5001,w1=127.0.0.1:5002|witness")
+            .expect("parse simple");
+        assert_eq!(simple.len(), 2);
+        assert!(!simple[0].is_witness);
+        assert!(simple[1].is_witness);
+    }
+
+    #[test]
+    fn wire_range_ownership_round_trips_bounds_epoch_and_replicas() {
+        let range = RangeOwnership::establish(
+            CollectionId::new("orders").unwrap(),
+            RangeId::new(2),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(5461u16.to_be_bytes()),
+                RangeBound::key(10922u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-2"),
+            [node_identity_for_id("node-3"), node_identity_for_id("node-1")],
+            PlacementMetadata::with_replication_factor(3),
+        )
+        .transfer_to(
+            node_identity_for_id("node-3"),
+            [node_identity_for_id("node-1")],
+        );
+
+        let wire = WireRangeOwnership::from_range(&range);
+        assert_eq!(wire.slot_start, 5461);
+        assert_eq!(wire.slot_end, 10922);
+        assert_eq!(wire.owner_id, "node-3");
+        assert_eq!(wire.ownership_epoch, 2);
+        assert_eq!(wire.catalog_version, 2);
+
+        let restored = wire.to_range_ownership().expect("restore");
+        assert_eq!(restored.owner(), range.owner());
+        assert_eq!(restored.epoch(), range.epoch());
+        assert_eq!(restored.version(), range.version());
+        assert_eq!(restored.bounds(), range.bounds());
+    }
+
+    #[test]
+    fn entity_id_node_tags_are_unique_and_non_zero() {
+        let peers = vec![
+            ClusterPeerInfo::data("node-1", "127.0.0.1:5001", "127.0.0.1:8001", ""),
+            ClusterPeerInfo::data("node-2", "127.0.0.1:5002", "127.0.0.1:8002", ""),
+            ClusterPeerInfo::data("node-3", "127.0.0.1:5003", "127.0.0.1:8003", ""),
+        ];
+        let t1 = ClusterConfig::new("c", "node-1", "127.0.0.1:5001", "", "", peers.clone())
+            .entity_id_node_tag();
+        let t2 = ClusterConfig::new("c", "node-2", "127.0.0.1:5002", "", "", peers.clone())
+            .entity_id_node_tag();
+        let t3 = ClusterConfig::new("c", "node-3", "127.0.0.1:5003", "", "", peers)
+            .entity_id_node_tag();
+        assert_eq!((t1, t2, t3), (1, 2, 3));
+    }
+
+    #[test]
+    fn lagging_active_mirror_grace_prevents_checkpoint_snapshot_storm() {
+        // Restarted / empty mirror (`rep_lsn == 0`) heals rapidly.
+        assert_eq!(active_mirror_stall_grace(0, 600), Duration::from_millis(250));
+        assert_eq!(active_mirror_stall_grace(0, 3_000), Duration::from_millis(250));
+        // Active live mirror (`rep_lsn > 0`) must NEVER trigger a snapshot
+        // reset storm during a ~500ms automatic checkpoint or bulk burst.
+        assert_eq!(
+            active_mirror_stall_grace(1_953, 600),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            active_mirror_stall_grace(1_953, 3_000),
+            Duration::from_millis(9_000)
+        );
+    }
+
+    #[test]
+    fn wire_tiering_policy_validates_and_round_trips() {
+        let valid = WireTieringPolicy {
+            collection: "telemetry".to_string(),
+            replication_factor: Some(2),
+            compress_third_replica: false,
+            enabled: true,
+            data_shards: 2,
+            parity_shards: 1,
+            seal_interval_ms: 5_000,
+            min_rows: 10,
+            retain_archives_max: 2,
+            auto_split_rows: 1_000,
+        };
+        assert!(valid.validate().is_ok());
+        let encoded = serde_json::to_string(&valid).expect("serialize policy");
+        let decoded: WireTieringPolicy =
+            serde_json::from_str(&encoded).expect("deserialize policy");
+        assert_eq!(decoded, valid);
+
+        let legacy: WireTieringPolicy =
+            serde_json::from_str(r#"{"collection":"orders"}"#).expect("legacy policy");
+        assert_eq!(legacy.replication_factor, None);
+        assert!(!legacy.compress_third_replica);
+        assert!(!encoded.contains("compress_third_replica"));
+        let mut dense = valid.clone();
+        dense.compress_third_replica = true;
+        assert!(dense.validate().is_err());
+        dense.replication_factor = None;
+        assert!(dense.validate().is_err());
+        dense.replication_factor = Some(3);
+        assert!(dense.validate().is_ok());
+        assert_eq!(
+            serde_json::from_slice::<WireTieringPolicy>(&serde_json::to_vec(&dense).unwrap())
+                .unwrap(),
+            dense
+        );
+        assert!(!serde_json::to_string(&legacy)
+            .expect("serialize legacy policy")
+            .contains("replication_factor"));
+        let mut invalid = valid.clone();
+        invalid.replication_factor = Some(0);
+        assert!(invalid.validate().is_err());
+
+        // Empty collection must be rejected.
+        let mut empty_coll = valid.clone();
+        empty_coll.collection = "   ".to_string();
+        assert!(empty_coll.validate().is_err());
+
+        // Invalid Reed-Solomon scheme (0 parity shards with seal_interval_ms > 0) rejected.
+        let mut bad_rs = valid.clone();
+        bad_rs.parity_shards = 0;
+        assert!(bad_rs.validate().is_err());
+
+        // Split-only policy (seal_interval_ms == 0, k == 0, m == 0) is valid.
+        let split_only = WireTieringPolicy {
+            collection: "hot_events".to_string(),
+            replication_factor: None,
+            compress_third_replica: false,
+            enabled: true,
+            data_shards: 0,
+            parity_shards: 0,
+            seal_interval_ms: 0,
+            min_rows: 1,
+            retain_archives_max: 0,
+            auto_split_rows: 500,
+        };
+        assert!(split_only.validate().is_ok());
+    }
+
+    #[test]
+    fn transient_epoch_transition_error_classifier_distinguishes_rebalance_from_lease_loss() {
+        assert!(is_transient_epoch_transition_error(&RedDBError::Query(
+            "read-only violation: range telemetry/6 fenced by hot-mirror replica: stale ownership epoch 1 < catalog epoch 2".to_string()
+        )));
+        assert!(is_transient_epoch_transition_error(&RedDBError::ReadOnly(
+            "range telemetry/6 fenced by hot-mirror replica: stale ownership epoch".to_string()
+        )));
+        // Quorum lease expiry must NEVER be masked as a transient rebalance retry.
+        assert!(!is_transient_epoch_transition_error(&RedDBError::ReadOnly(
+            "cluster owner lease expired for telemetry/6 — self-fenced until quorum is restored".to_string()
+        )));
+        assert!(!is_transient_epoch_transition_error(&RedDBError::Query(
+            "syntax error near FROM".to_string()
+        )));
+    }
+
+    #[test]
+    fn scatter_partition_is_exact_rejects_overlap_double_count_and_missing_ranges() {
+        let all: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        // Exact disjoint partition across local + 2 remote owners.
+        assert!(scatter_partition_is_exact(&[1], &[&[2, 4], &[3]], &all));
+        // Double-counted range 4 (local stale catalog still owned 4, remote already owns 4).
+        assert!(!scatter_partition_is_exact(&[1, 4], &[&[2, 4], &[3]], &all));
+        // Double-counted range 4 across two remote owners.
+        assert!(!scatter_partition_is_exact(&[1], &[&[2, 4], &[3, 4]], &all));
+        // Missing range 4 (remote owner not yet updated after rebalance).
+        assert!(!scatter_partition_is_exact(&[1], &[&[2], &[3]], &all));
+        // Unexpected newly-split range 5 reported by fresher remote peer.
+        assert!(!scatter_partition_is_exact(&[1], &[&[2, 5], &[3, 4]], &all));
+    }
+
+    #[test]
+    fn rebalance_spreads_remainders_only_when_it_improves_global_load() {
+        let peers = ["n1", "n2", "n3"].map(str::to_string);
+        let mut catalog = ShardOwnershipCatalog::new();
+        let orders = CollectionId::new("orders").expect("orders");
+        for name in ["orders", "events", "metrics"] {
+            let collection = CollectionId::new(name).expect("collection");
+            for (idx, owner) in ["n1", "n2", "n3", "n1"].iter().enumerate() {
+                let lower = idx as u16 * 4096;
+                let mirror = ["n2", "n3", "n1", "n3"][idx];
+                let range = RangeOwnership::establish(
+                    collection.clone(),
+                    RangeId::new(idx as u64 + 1),
+                    ShardKeyMode::Hash,
+                    RangeBounds::new(
+                        RangeBound::key(lower.to_be_bytes()),
+                        RangeBound::key((lower + 4096).to_be_bytes()),
+                    )
+                    .expect("range bounds"),
+                    node_identity_for_id(owner),
+                    [node_identity_for_id(mirror)],
+                    PlacementMetadata::with_replication_factor(2),
+                );
+                catalog.apply_update(range).expect("place range");
+            }
+            if name == "orders" {
+                assert_eq!(next_rebalance_move(&catalog, &orders, &peers), None);
+            }
+        }
+        // Every collection is already locally balanced at 2/1/1. Transfer
+        // to a current mirror, not the last range (which would need a new copy).
+        for (name, id, target) in [("orders", 1, "n2"), ("events", 4, "n3")] {
+            let collection = CollectionId::new(name).expect("collection");
+            assert_eq!(
+                next_rebalance_move(&catalog, &collection, &peers),
+                Some((id, target.to_string()))
+            );
+            let old = catalog
+                .range(&collection, RangeId::new(id))
+                .expect("source");
+            let moved = old.transfer_to(node_identity_for_id(target), [old.owner().clone()]);
+            catalog.apply_update(moved).expect("transfer range");
+        }
+        let metrics = CollectionId::new("metrics").expect("metrics");
+        assert_eq!(next_rebalance_move(&catalog, &metrics, &peers), None);
+    }
+
+    #[test]
+    fn rebalance_target_proven_caught_up_requires_backfill_on_quorum_lag_and_fresh_splits() {
+        // Non-replica always needs backfill.
+        assert!(!rebalance_target_proven_caught_up(false, 30, 30));
+        // Freshly split child (owner_lsn == 0) inherits rows from parent -> must backfill from old owner.
+        assert!(!rebalance_target_proven_caught_up(true, 0, 0));
+        // Hot-mirror lagging under RF=3 QUORUM -> must backfill from old owner before cutover.
+        assert!(!rebalance_target_proven_caught_up(true, 30, 27));
+        // Hot-mirror proven caught up to authoritative owner watermark -> zero-copy cutover allowed.
+        assert!(rebalance_target_proven_caught_up(true, 30, 30));
+        assert!(rebalance_target_proven_caught_up(true, 30, 31));
+    }
+
+    #[test]
+    fn stack_integer_formatting_matches_std_to_string_byte_for_byte() {
+        let mut buf = [0u8; 24];
+        for n in [i64::MIN, -9_999_999_999, -1, 0, 1, 42, 1_700_000_000_000_000_000, i64::MAX] {
+            assert_eq!(fmt_i64_stack(n, &mut buf), n.to_string().as_bytes());
+        }
+        for u in [0u64, 1, 42, 1_700_000_000_000_000_000, u64::MAX] {
+            assert_eq!(fmt_u64_stack(u, &mut buf), u.to_string().as_bytes());
+        }
+    }
+
+    fn two_mirrored_ranges(
+        runtime: RedDBRuntime,
+    ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
+        let peers = vec![
+            ClusterPeerInfo::data("node-1", "127.0.0.1:5001", "127.0.0.1:8001", ""),
+            ClusterPeerInfo::data("node-2", "127.0.0.1:5002", "127.0.0.1:8002", ""),
+            ClusterPeerInfo::data("node-3", "127.0.0.1:5003", "127.0.0.1:8003", ""),
+        ];
+        let sup_peers: Vec<_> = peers.iter().map(ClusterPeerInfo::to_supervisor_peer).collect();
+        let sup = SupervisorNode::new_data(
+            runtime,
+            crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "node-1",
+                "127.0.0.1:5001",
+                sup_peers,
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            ),
+        );
+        let cfg = ClusterConfig::new(
+            "test-cluster",
+            "node-1",
+            "127.0.0.1:5001",
+            "http://127.0.0.1:8001",
+            "",
+            peers,
+        );
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+
+        let coll = CollectionId::new("kv").unwrap();
+        let r0 = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(0),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(0u16.to_be_bytes()),
+                RangeBound::key(8192u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-2"),
+            [node_identity_for_id("node-1"), node_identity_for_id("node-3")],
+            PlacementMetadata::with_replication_factor(3),
+        );
+        let r1 = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(8192u16.to_be_bytes()),
+                RangeBound::key(16384u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-2"),
+            [node_identity_for_id("node-3"), node_identity_for_id("node-1")],
+            PlacementMetadata::with_replication_factor(3),
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "kv".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![
+                WireRangeOwnership::from_range(&r0),
+                WireRangeOwnership::from_range(&r1),
+            ],
+            time_bucket_ns: None,
+        });
+
+        (coord, r0, r1)
+    }
+
+    #[test]
+    fn promoted_mirror_repairs_missing_predecessor_before_acknowledging_new_write() {
+        use crate::replication::cdc::change_record_from_entity;
+        use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
+
+        let replica = || {
+            let rt = RedDBRuntime::in_memory().unwrap();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            let (coord, _, _) = two_mirrored_ranges(rt.clone());
+            assert!(coord.runtime.set(rt).is_ok());
+            coord
+        };
+        let owner = replica();
+        let peer = replica();
+        let row = |lsn: u64, epoch: u64| {
+            let entity = UnifiedEntity::new(
+                EntityId::new(lsn),
+                EntityKind::TableRow {
+                    table: Arc::from("kv"),
+                    row_id: lsn,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![Value::Integer(lsn as i64)],
+                    vec!["id".into()],
+                )),
+            );
+            change_record_from_entity(
+                lsn,
+                lsn,
+                ChangeOperation::Insert,
+                "kv",
+                "row",
+                &entity,
+                crate::api::REDDB_FORMAT_VERSION,
+                None,
+            )
+            .with_term(epoch)
+            .with_range_authority(0, epoch)
+        };
+        let batch = |records: &[ChangeRecord], epoch: u64| ClusterRangeBatchRequest {
+            collection: "kv".into(),
+            range_id: 0,
+            term: epoch,
+            ownership_epoch: epoch,
+            owner_id: if epoch == 1 { "node-2" } else { "node-1" }.into(),
+            change_records_binary: encode_change_batch_binary(records),
+            ..Default::default()
+        };
+
+        let first: Vec<_> = (1..=33).map(|lsn| row(lsn, 1)).collect();
+        assert!(
+            owner
+                .handle_replicate_range_batch(batch(&first, 1))
+                .accepted
+        );
+        assert!(
+            peer.handle_replicate_range_batch(batch(&first[..32], 1))
+                .accepted
+        );
+        let mut next = vec![row(34, 2)];
+        // The same batch without the applied suffix reproduces the original gap.
+        let stalled = peer.handle_replicate_range_batch(batch(&next, 2));
+        assert!(!stalled.accepted && !stalled.fenced);
+        assert_eq!(stalled.range_applied_lsn, 32);
+        assert!(stalled.error.contains("preceding range LSN before 34"));
+        owner.record_owner_commit("kv", 0, 2, 34, 2, &mut next);
+        assert_eq!(next.len(), 17);
+        let reply = peer.handle_replicate_range_batch(batch(&next, 2));
+        assert!(reply.accepted, "{}", reply.error);
+        assert_eq!(reply.range_applied_lsn, 34);
+        assert!(peer.handle_replicate_range_batch(batch(&next, 2)).accepted);
+        assert!(peer.handle_replicate_range_batch(batch(&first, 1)).fenced);
+        let rt = peer.runtime_ref().unwrap();
+        assert_eq!(
+            rt.execute_query(r#"SELECT id FROM "kv""#)
+                .unwrap()
+                .result
+                .records
+                .len(),
+            34
+        );
+        for id in 1..=34 {
+            assert!(rt.db().store().get("kv", EntityId::new(id)).is_some());
+        }
+
+        // A fresh peer still needs a snapshot. A zero watermark cannot
+        // authorize jumping to the start of the retained suffix.
+        let fresh = replica();
+        let gap = fresh.handle_replicate_range_batch(batch(&next, 2));
+        assert!(!gap.accepted && !gap.fenced);
+        assert_eq!(gap.range_applied_lsn, 0);
+        let empty = fresh.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            ..batch(&[], 2)
+        });
+        assert!(empty.accepted);
+        assert_eq!(empty.range_applied_lsn, 0);
+        let mut following = vec![row(35, 2)];
+        owner.record_owner_commit("kv", 0, 2, 35, 2, &mut following);
+        assert_eq!(following.len(), 1);
+    }
+
+    #[test]
+    fn mirror_upsert_ships_the_live_successor_of_the_public_cdc_id() {
+        let db = RedDBRuntime::in_memory().unwrap();
+        db.execute_query("CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        db.execute_query("INSERT INTO events (id, payload) VALUES (7, 'initial')")
+            .unwrap();
+        let cursor = db.cdc_current_lsn();
+        db.execute_query(
+            "INSERT INTO events (id, payload) VALUES (7, 'updated') \
+             ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload",
+        )
+        .unwrap();
+        let event = db
+            .cdc_poll(cursor, 16)
+            .into_iter()
+            .find(|e| e.collection == "events")
+            .unwrap();
+        assert_eq!(event.operation, ChangeOperation::Update);
+        let store = db.db().store();
+        let row = mirror_change_entity(
+            &store,
+            &event.collection,
+            event.operation,
+            event.entity_id,
+            &event.entity_kind,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.logical_id().raw(), event.entity_id);
+        assert_ne!(row.id.raw(), event.entity_id);
+        assert_eq!(row.xmax, 0);
+    }
+
+    #[test]
+    fn kv_put_uses_the_key_to_select_the_compressed_third_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("kv.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap(),
+        )
+        .unwrap();
+        let (coord, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let policy = serde_json::from_value(serde_json::json!({
+            "collection": "kv", "replication_factor": 3, "compress_third_replica": true
+        }))
+        .unwrap();
+        coord.apply_catalog_event(ClusterCatalogEvent::SetTieringPolicy { policy });
+        let store = db.db().store();
+        assert!(store
+            .checkpoint_compression
+            .set(Box::new(move |name| coord.third_replica_rows(name)))
+            .is_ok());
+        db.execute_query(r#"CREATE KV "kv""#).unwrap();
+        let payload = "sensor-reading:".repeat(80);
+        for upper in [false, true] {
+            let key = (0..1000)
+                .map(|n| format!("item{n}"))
+                .find(|key| (hash_shard_key_to_slot(key.as_bytes()).value() >= 8192) == upper)
+                .unwrap();
+            db.execute_query(&format!(r#"KV PUT "kv".{key} = '{payload}'"#))
+                .unwrap();
+        }
+        db.checkpoint().unwrap();
+        let tree = store.get_or_create_btree("kv").unwrap();
+        let mut cursor = tree.cursor_first().unwrap();
+        let mut lengths = Vec::new();
+        while let Some((_, bytes)) = cursor.next().unwrap() {
+            let (entity, _) =
+                UnifiedStore::deserialize_entity_record(&bytes, store.format_version()).unwrap();
+            let row = entity.data.as_row().unwrap();
+            let key = row.get_field("key").unwrap().display_string();
+            let upper = hash_shard_key_to_slot(key.as_bytes()).value() >= 8192;
+            assert_eq!(row.get_field("value"), Some(&Value::text(payload.clone())));
+            lengths.push((upper, bytes.len()));
+        }
+        lengths.sort_unstable();
+        assert_eq!(lengths.len(), 2);
+        assert!(
+            matches!(lengths[..], [(false, 1200..), (true, ..=255)]),
+            "{lengths:?}"
+        );
+    }
+
+    #[test]
+    fn compressed_third_replica_selects_by_range_and_reopens_without_a_coordinator() {
+        use reddb_file::native_value::ReplicaCompression::{Dense, Fast};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("third.rdb");
+        let payload = Value::text("sensor-reading:".repeat(80));
+        let key = |upper: bool| {
+            (1..1000i64)
+                .find(|n| {
+                    (hash_shard_key_to_slot(n.to_string().as_bytes()).value() >= 8192) == upper
+                })
+                .unwrap()
+        };
+        {
+            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+            let (coord, _, _) = two_mirrored_ranges(runtime);
+            let store = UnifiedStore::open(&path).unwrap();
+            let selector = Arc::clone(&coord);
+            assert!(store
+                .checkpoint_compression
+                .set(Box::new(move |name| selector.third_replica_rows(name)))
+                .is_ok());
+            store.create_collection("kv").unwrap();
+            let set_policy = |dense: bool| {
+                let policy = serde_json::from_value(serde_json::json!({
+                    "collection": "kv", "replication_factor": 3,
+                    "compress_third_replica": dense, "enabled": false
+                }))
+                .unwrap();
+                coord.apply_catalog_event(ClusterCatalogEvent::SetTieringPolicy { policy });
+            };
+            let insert = |id, upper| {
+                let row = crate::storage::UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "kv",
+                    id,
+                    vec![Value::Integer(key(upper)), payload.clone()],
+                );
+                store.insert("kv", row).unwrap();
+            };
+            let sizes = || {
+                store.persist().unwrap();
+                let tree = store.get_or_create_btree("kv").unwrap();
+                let mut cursor = tree.cursor_first().unwrap();
+                let mut lengths = Vec::new();
+                while let Some((_, bytes)) = cursor.next().unwrap() {
+                    lengths.push(bytes.len());
+                }
+                lengths
+            };
+            set_policy(true);
+            insert(1, false); // node-1 is the first mirror for the lower half.
+            insert(2, true);
+            let initial = sizes();
+            eprintln!("RF3 checkpoint row bytes [normal, dense]: {initial:?}");
+            assert!(initial[0] > 1200 && initial[1] < 200);
+            let snapshot = store.to_binary_dump_bytes();
+            let restored = UnifiedStore::load_from_bytes(&snapshot).unwrap();
+            let row = restored.get("kv", EntityId::new(2)).unwrap();
+            assert_eq!(row.data.as_row().unwrap().columns[1], payload);
+            // A running checkpoint reacts to new writers without rebuilding
+            // its placement snapshot. Only the second mirror changes mode.
+            let select = coord.third_replica_rows("kv").unwrap();
+            assert_eq!(select(&row), Some(Dense));
+            let first = coord.track_write();
+            let second = coord.track_write();
+            assert_eq!(select(&row), Some(Fast));
+            assert_eq!(select(&restored.get("kv", EntityId::new(1)).unwrap()), None);
+            drop(first);
+            assert_eq!(select(&row), Some(Fast));
+            let fast = store.to_binary_dump_bytes();
+            let busy = UnifiedStore::load_from_bytes(&fast).unwrap();
+            let saved = busy.get("kv", EntityId::new(2)).unwrap();
+            assert_eq!(saved.data.as_row().unwrap().columns[1], payload);
+            drop(second);
+            assert_eq!(select(&row), Some(Dense));
+            set_policy(false);
+            assert!(coord.third_replica_rows("kv").is_none());
+            assert!(store.to_binary_dump_bytes().len() > snapshot.len() + 1000);
+            insert(3, true);
+            assert!(sizes()[2] > 1200);
+            set_policy(true);
+            insert(4, true);
+            let _write = coord.track_write();
+            assert!(sizes()[3] < 200);
+        }
+        let reopened = UnifiedStore::open(&path).unwrap();
+        for id in 1..=4 {
+            let row = reopened.get("kv", EntityId::new(id)).unwrap();
+            assert_eq!(row.data.as_row().unwrap().columns[1], payload);
+        }
+    }
+
+    #[test]
+    fn failover_ranges_event_applies_atomically_across_all_promoted_ranges() {
+        let runtime =
+            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
+        let (coord, r0, r1) = two_mirrored_ranges(runtime);
+        let coll = CollectionId::new("kv").unwrap();
+        // Promote BOTH ranges of dead node-2 in ONE atomic FailoverRanges event.
+        let r0_promoted = r0.transfer_to(
+            node_identity_for_id("node-1"),
+            [node_identity_for_id("node-3")],
+        );
+        let r1_promoted = r1.transfer_to(
+            node_identity_for_id("node-3"),
+            [node_identity_for_id("node-1")],
+        );
+        let event = ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![
+                WireRangeOwnership::from_range(&r0_promoted),
+                WireRangeOwnership::from_range(&r1_promoted),
+            ],
+        };
+        let encoded = serde_json::to_vec(&event).expect("encode FailoverRanges");
+        let decoded: ClusterCatalogEvent =
+            serde_json::from_slice(&encoded).expect("decode FailoverRanges");
+        coord.apply_catalog_event(decoded);
+
+        let cat = coord.catalog.read();
+        let after0 = cat.range(&coll, RangeId::new(0)).unwrap();
+        let after1 = cat.range(&coll, RangeId::new(1)).unwrap();
+        assert_eq!(node_id_from_identity(after0.owner()), "node-1");
+        assert_eq!(after0.epoch().value(), 2);
+        assert_eq!(node_id_from_identity(after1.owner()), "node-3");
+        assert_eq!(after1.epoch().value(), 2);
+    }
+
+    #[test]
+    fn direct_storage_partial_agg_and_filtered_count_match_sql_with_mvcc_and_rf3_mirrors() {
+        let peers = vec![
+            ClusterPeerInfo::data("node-1", "127.0.0.1:5001", "127.0.0.1:8001", ""),
+            ClusterPeerInfo::data("node-2", "127.0.0.1:5002", "127.0.0.1:8002", ""),
+        ];
+        let runtime =
+            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
+        let sup_peers: Vec<_> = peers.iter().map(ClusterPeerInfo::to_supervisor_peer).collect();
+        let sup = SupervisorNode::new_data(
+            runtime.clone(),
+            crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "node-1",
+                "127.0.0.1:5001",
+                sup_peers,
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            ),
+        );
+        let cfg = ClusterConfig::new(
+            "test-cluster",
+            "node-1",
+            "127.0.0.1:5001",
+            "http://127.0.0.1:8001",
+            "",
+            peers,
+        );
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+
+        // Node-1 owns [0, 8192) and mirrors [8192, 16384) (owned by node-2).
+        let coll = CollectionId::new("metrics").unwrap();
+        let r0 = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(0),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(0u16.to_be_bytes()),
+                RangeBound::key(8192u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-1"),
+            [node_identity_for_id("node-2")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        let r1 = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(8192u16.to_be_bytes()),
+                RangeBound::key(16384u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-2"),
+            [node_identity_for_id("node-1")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "metrics".into(),
+            shard_column: "host".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![
+                WireRangeOwnership::from_range(&r0),
+                WireRangeOwnership::from_range(&r1),
+            ],
+            time_bucket_ns: None,
+        });
+
+        runtime
+            .execute_query("CREATE TABLE metrics (host TEXT, ts BIGINT, cpu DOUBLE, mem DOUBLE)")
+            .expect("create table");
+        for i in 0..120i64 {
+            let host = format!("srv-{:02}", i % 12);
+            let ts = 1_000 + (i / 12) * 100;
+            let cpu = 10.0 + (i % 7) as f64 * 5.0;
+            let mem = 50.0 + (i % 5) as f64 * 2.0;
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO metrics (host, ts, cpu, mem) VALUES ('{host}', {ts}, {cpu}, {mem})"
+                ))
+                .expect("insert");
+        }
+        // Delete one window bucket to prove MVCC tombstones (`xmax != 0`) are excluded!
+        runtime
+            .execute_query("DELETE FROM metrics WHERE ts = 1300")
+            .expect("delete mvcc rows");
+
+        // 1. Window multi-agg (zero GROUP BY)
+        let sql_win = "SELECT COUNT(*) AS cnt, AVG(cpu) AS avg_cpu, MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu, SUM(mem) AS sum_mem FROM metrics WHERE ts >= 1200 AND ts < 1600";
+        let QueryExpr::Table(tq_win) = parse_multi(sql_win).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let spec_win = extract_distributed_agg_spec(&tq_win).expect("agg spec");
+        let direct_win = coord
+            .try_compute_local_partial_agg_direct(&runtime, &coll, "host", None, &tq_win, &spec_win)
+            .expect("direct win")
+            .expect("direct eligible");
+        let fallback_win = coord
+            .compute_local_partial_agg_sql_fallback(
+                &runtime, &coll, "host", None, sql_win, &tq_win, &spec_win,
+            )
+            .expect("fallback win");
+        assert_eq!(direct_win.len(), fallback_win.len());
+        assert_eq!(direct_win.len(), 1);
+        let d_st = &direct_win[&Vec::new()];
+        let f_st = &fallback_win[&Vec::new()];
+        for i in 0..d_st.len() {
+            assert_eq!(d_st[i].count, f_st[i].count);
+            assert!((d_st[i].sum_f64 - f_st[i].sum_f64).abs() < 1e-9);
+            assert_eq!(d_st[i].extrema, f_st[i].extrema);
+        }
+        // Confirm non-owned mirror rows were filtered out (< 36 surviving rows in [1200, 1600)).
+        assert!(d_st[0].count > 0 && d_st[0].count < 36);
+
+        // 2. GROUP BY host multi-agg
+        let sql_gb = "SELECT host, COUNT(*) AS pts, AVG(cpu) AS avg_cpu, MAX(cpu) AS max_cpu, MIN(cpu) AS min_cpu FROM metrics WHERE ts >= 1200 AND ts < 1600 GROUP BY host";
+        let QueryExpr::Table(tq_gb) = parse_multi(sql_gb).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let spec_gb = extract_distributed_agg_spec(&tq_gb).expect("agg spec gb");
+        let direct_gb = coord
+            .try_compute_local_partial_agg_direct(&runtime, &coll, "host", None, &tq_gb, &spec_gb)
+            .expect("direct gb")
+            .expect("direct gb eligible");
+        let fallback_gb = coord
+            .compute_local_partial_agg_sql_fallback(
+                &runtime, &coll, "host", None, sql_gb, &tq_gb, &spec_gb,
+            )
+            .expect("fallback gb");
+        assert_eq!(direct_gb.len(), fallback_gb.len());
+        for (gk, f_st) in &fallback_gb {
+            let d_st = direct_gb.get(gk).expect("matching group key");
+            for i in 0..d_st.len() {
+                assert_eq!(d_st[i].count, f_st[i].count);
+                assert!((d_st[i].sum_f64 - f_st[i].sum_f64).abs() < 1e-9);
+                assert_eq!(d_st[i].extrema, f_st[i].extrema);
+            }
+        }
+
+        // 3. Filtered COUNT(*) matches direct multi-agg count identically.
+        let sql_cnt = "SELECT COUNT(*) FROM metrics WHERE ts >= 1200 AND ts < 1600";
+        let QueryExpr::Table(tq_cnt) = parse_multi(sql_cnt).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let direct_cnt = coord
+            .try_count_local_owned_filtered_direct(&runtime, &coll, "host", None, &tq_cnt)
+            .expect("direct cnt")
+            .expect("direct cnt eligible");
+        assert_eq!(direct_cnt, d_st[0].count);
+
+        // 4. Unfiltered COUNT(*) excludes MVCC tombstones + non-owned mirrors.
+        let total_owned = coord
+            .count_local_owned_rows(&runtime, &coll, "host", None)
+            .expect("total owned");
+        assert!(total_owned > 0 && total_owned < 108);
+    }
+}

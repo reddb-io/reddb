@@ -1,0 +1,2959 @@
+{
+  "statement": "SELECT o.id AS owner, p.seq AS seq FROM join_documents p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq",
+  "expected_rows": [
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 2
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 3
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 4
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 5
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 6
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 7
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 8
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 9
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 10
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 11
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 12
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 13
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 14
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 15
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 16
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 17
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 18
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 19
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 20
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 21
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 22
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 23
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 24
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 25
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 26
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 27
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 28
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 29
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 30
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 31
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 32
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 33
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 34
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 35
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 36
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 37
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 38
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 39
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 40
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 41
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 42
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 43
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 44
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 45
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 46
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 47
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 48
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 49
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 50
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 51
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 52
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 53
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 54
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 55
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 56
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 57
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 58
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 59
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 60
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 61
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 62
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 63
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 64
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 16000
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2000
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2001
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2003
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2004
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2005
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2006
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2007
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2008
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2009
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2010
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2011
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2012
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2013
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2014
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2015
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2016
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2017
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2018
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2019
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2020
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2021
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2022
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2023
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2024
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2025
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2026
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2027
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2028
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2029
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2030
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2031
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2032
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2033
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2034
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2035
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2036
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2037
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2038
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2039
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2040
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2041
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2042
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2043
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2044
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2045
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2046
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2047
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2048
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2049
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2050
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2051
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2052
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2053
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2054
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2055
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2056
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2057
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2058
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2059
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2060
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2061
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2062
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2063
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2064
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4000
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4001
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4003
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4004
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4005
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4006
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4007
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4008
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4009
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4010
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4011
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4012
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4013
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4014
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4015
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4016
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4017
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4018
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4019
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4020
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4021
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4022
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4023
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4024
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4025
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4026
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4027
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4028
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4029
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4030
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4031
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4032
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4033
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4034
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4035
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4036
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4037
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4038
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4039
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4040
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4041
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4042
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4043
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4044
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4045
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4046
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4047
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4048
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4049
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4050
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4051
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4052
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4053
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4054
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4055
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4056
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4057
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4058
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4059
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4060
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4061
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4062
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4063
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4064
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6000
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6001
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6003
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6004
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6005
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6006
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6007
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6008
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6009
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6010
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6011
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6012
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6013
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6014
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6015
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6016
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6017
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6018
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6019
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6020
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6021
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6022
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6023
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6024
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6025
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6026
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6027
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6028
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6029
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6030
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6031
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6032
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6033
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6034
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6035
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6036
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6037
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6038
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6039
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6040
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6041
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6042
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6043
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6044
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6045
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6046
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6047
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6048
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6049
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6050
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6051
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6052
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6053
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6054
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6055
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6056
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6057
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6058
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6059
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6060
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6061
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6062
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6063
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6064
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8000
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8001
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8003
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8004
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8005
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8006
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8007
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8008
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8009
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8010
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8011
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8012
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8013
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8014
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8015
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8016
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8017
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8018
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8019
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8020
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8021
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8022
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8023
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8024
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8025
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8026
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8027
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8028
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8029
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8030
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8031
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8032
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8033
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8034
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8035
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8036
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8037
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8038
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8039
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8040
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8041
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8042
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8043
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8044
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8045
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8046
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8047
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8048
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8049
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8050
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8051
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8052
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8053
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8054
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8055
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8056
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8057
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8058
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8059
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8060
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8061
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8062
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8063
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8064
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10000
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10001
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10003
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10004
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10005
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10006
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10007
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10008
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10009
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10010
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10011
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10012
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10013
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10014
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10015
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10016
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10017
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10018
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10019
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10020
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10021
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10022
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10023
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10024
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10025
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10026
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10027
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10028
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10029
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10030
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10031
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10032
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10033
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10034
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10035
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10036
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10037
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10038
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10039
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10040
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10041
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10042
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10043
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10044
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10045
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10046
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10047
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10048
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10049
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10050
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10051
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10052
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10053
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10054
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10055
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10056
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10057
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10058
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10059
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10060
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10061
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10062
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10063
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10064
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12000
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12001
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12003
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12004
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12005
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12006
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12007
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12008
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12009
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12010
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12011
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12012
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12013
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12014
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12015
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12016
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12017
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12018
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12019
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12020
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12021
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12022
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12023
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12024
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12025
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12026
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12027
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12028
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12029
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12030
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12031
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12032
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12033
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12034
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12035
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12036
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12037
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12038
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12039
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12040
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12041
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12042
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12043
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12044
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12045
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12046
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12047
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12048
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12049
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12050
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12051
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12052
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12053
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12054
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12055
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12056
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12057
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12058
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12059
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12060
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12061
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12062
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12063
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12064
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14000
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14001
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14003
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14004
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14005
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14006
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14007
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14008
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14009
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14010
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14011
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14012
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14013
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14014
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14015
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14016
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14017
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14018
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14019
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14020
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14021
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14022
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14023
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14024
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14025
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14026
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14027
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14028
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14029
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14030
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14031
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14032
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14033
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14034
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14035
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14036
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14037
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14038
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14039
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14040
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14041
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14042
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14043
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14044
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14045
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14046
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14047
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14048
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14049
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14050
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14051
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14052
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14053
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14054
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14055
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14056
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14057
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14058
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14059
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14060
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14061
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14062
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14063
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14064
+    },
+    {
+      "owner": "chave-16000-caf\u00e9",
+      "seq": 0
+    }
+  ],
+  "documents": 16000,
+  "body_bytes_per_document": 3072,
+  "key_type": "text",
+  "matches_per_key": 64,
+  "uncheckpointed_writes": [
+    "INSERT INTO join_documents DOCUMENT VALUES ({\"owner\": \"chave-00000-caf\\u00e9\", \"seq\": 16000, \"body\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"})",
+    "UPDATE join_documents SET owner = 'chave-16000-caf\u00e9' WHERE seq = 0",
+    "UPDATE join_documents SET owner = 'chave-00000-caf\u00e9' WHERE seq = 2",
+    "DELETE FROM join_documents WHERE seq = 1"
+  ],
+  "acknowledged_document_mutations": 4,
+  "pending_updates": 0,
+  "engines": {
+    "before": {
+      "revision": "767b234d9f7776e375eb426dbd81f50bf94e89bf",
+      "binary_sha256": "e38e11ef330d7502bd821f02391f542c1002e16f1def9ac051e8cfb3cd0945ee"
+    },
+    "after": {
+      "revision": "60364f95846bd39f0793d7a5a790a86aafeb9b09",
+      "binary_sha256": "5485226c92075ec5fb8474c59ebc21ac40dfed0e9208d691a44d52f03e63d377"
+    }
+  },
+  "publication": {
+    "before": {
+      "ms": 930.61,
+      "file_bytes_before": 84164608,
+      "file_bytes_after": 84574208,
+      "pending_wal_bytes": 12821,
+      "live_query": {
+        "ms": 583.3501,
+        "process_read_bytes": 81920,
+        "rss_bytes_before": 137342976,
+        "rss_bytes_peak": 215707648,
+        "verified_rows": 513
+      },
+      "live_resident_postings": 0,
+      "live_resident_rows": null
+    },
+    "after": {
+      "ms": 323.9618,
+      "file_bytes_before": 84164608,
+      "file_bytes_after": 84574208,
+      "pending_wal_bytes": 12821,
+      "live_query": {
+        "ms": 44.1334,
+        "process_read_bytes": 0,
+        "rss_bytes_before": 137265152,
+        "rss_bytes_peak": 139157504,
+        "verified_rows": 513
+      },
+      "live_resident_postings": 5,
+      "live_resident_rows": 6
+    }
+  },
+  "samples": [
+    {
+      "round": 0,
+      "case": "before",
+      "first": {
+        "ms": 781.7398,
+        "process_read_bytes": 78954496,
+        "rss_bytes_before": 51810304,
+        "rss_bytes_peak": 212410368,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 686.4856,
+          "process_read_bytes": 311296,
+          "rss_bytes_before": 134422528,
+          "rss_bytes_peak": 213389312,
+          "verified_rows": 513
+        },
+        {
+          "ms": 621.1501,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 135979008,
+          "rss_bytes_peak": 213499904,
+          "verified_rows": 513
+        },
+        {
+          "ms": 560.9094,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 136364032,
+          "rss_bytes_peak": 214081536,
+          "verified_rows": 513
+        },
+        {
+          "ms": 563.7019,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136667136,
+          "rss_bytes_peak": 214065152,
+          "verified_rows": 513
+        },
+        {
+          "ms": 580.5214,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136298496,
+          "rss_bytes_peak": 213946368,
+          "verified_rows": 513
+        },
+        {
+          "ms": 590.28,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136339456,
+          "rss_bytes_peak": 214040576,
+          "verified_rows": 513
+        },
+        {
+          "ms": 584.0051,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136310784,
+          "rss_bytes_peak": 214003712,
+          "verified_rows": 513
+        },
+        {
+          "ms": 568.0819,
+          "process_read_bytes": 98304,
+          "rss_bytes_before": 136392704,
+          "rss_bytes_peak": 214511616,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "case": "after",
+      "first": {
+        "ms": 50.8122,
+        "process_read_bytes": 3391488,
+        "rss_bytes_before": 51785728,
+        "rss_bytes_peak": 61501440,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 48.674,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57532416,
+          "rss_bytes_peak": 60993536,
+          "verified_rows": 513
+        },
+        {
+          "ms": 48.8297,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58245120,
+          "rss_bytes_peak": 61214720,
+          "verified_rows": 513
+        },
+        {
+          "ms": 47.0402,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58683392,
+          "rss_bytes_peak": 60891136,
+          "verified_rows": 513
+        },
+        {
+          "ms": 43.0365,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 58744832,
+          "rss_bytes_peak": 61841408,
+          "verified_rows": 513
+        },
+        {
+          "ms": 43.7228,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59305984,
+          "rss_bytes_peak": 62337024,
+          "verified_rows": 513
+        },
+        {
+          "ms": 48.4394,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59314176,
+          "rss_bytes_peak": 61878272,
+          "verified_rows": 513
+        },
+        {
+          "ms": 48.4454,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59256832,
+          "rss_bytes_peak": 61288448,
+          "verified_rows": 513
+        },
+        {
+          "ms": 45.0247,
+          "process_read_bytes": 212992,
+          "rss_bytes_before": 59392000,
+          "rss_bytes_peak": 61849600,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "case": "after",
+      "first": {
+        "ms": 48.4912,
+        "process_read_bytes": 3129344,
+        "rss_bytes_before": 51908608,
+        "rss_bytes_peak": 61923328,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 40.4575,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58540032,
+          "rss_bytes_peak": 59924480,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.6161,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58470400,
+          "rss_bytes_peak": 62009344,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.5348,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59064320,
+          "rss_bytes_peak": 60620800,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.3748,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 59183104,
+          "rss_bytes_peak": 61087744,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.6755,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59506688,
+          "rss_bytes_peak": 63258624,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.456,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59535360,
+          "rss_bytes_peak": 61063168,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.9391,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59539456,
+          "rss_bytes_peak": 61861888,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.1346,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59764736,
+          "rss_bytes_peak": 63393792,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "case": "before",
+      "first": {
+        "ms": 641.6054,
+        "process_read_bytes": 78970880,
+        "rss_bytes_before": 51675136,
+        "rss_bytes_peak": 211685376,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 583.3575,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 134692864,
+          "rss_bytes_peak": 212869120,
+          "verified_rows": 513
+        },
+        {
+          "ms": 552.4519,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135331840,
+          "rss_bytes_peak": 213188608,
+          "verified_rows": 513
+        },
+        {
+          "ms": 556.4806,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 135872512,
+          "rss_bytes_peak": 213491712,
+          "verified_rows": 513
+        },
+        {
+          "ms": 550.0539,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136175616,
+          "rss_bytes_peak": 213450752,
+          "verified_rows": 513
+        },
+        {
+          "ms": 659.6048,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136339456,
+          "rss_bytes_peak": 213536768,
+          "verified_rows": 513
+        },
+        {
+          "ms": 622.4905,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136503296,
+          "rss_bytes_peak": 213499904,
+          "verified_rows": 513
+        },
+        {
+          "ms": 586.0193,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136437760,
+          "rss_bytes_peak": 213651456,
+          "verified_rows": 513
+        },
+        {
+          "ms": 586.0012,
+          "process_read_bytes": 65536,
+          "rss_bytes_before": 136540160,
+          "rss_bytes_peak": 213585920,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "case": "before",
+      "first": {
+        "ms": 616.8454,
+        "process_read_bytes": 78692352,
+        "rss_bytes_before": 51875840,
+        "rss_bytes_peak": 212283392,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 550.5284,
+          "process_read_bytes": 245760,
+          "rss_bytes_before": 134885376,
+          "rss_bytes_peak": 212938752,
+          "verified_rows": 513
+        },
+        {
+          "ms": 631.5948,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135475200,
+          "rss_bytes_peak": 213467136,
+          "verified_rows": 513
+        },
+        {
+          "ms": 600.3309,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 136232960,
+          "rss_bytes_peak": 211689472,
+          "verified_rows": 513
+        },
+        {
+          "ms": 588.9804,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136679424,
+          "rss_bytes_peak": 214020096,
+          "verified_rows": 513
+        },
+        {
+          "ms": 564.0221,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136302592,
+          "rss_bytes_peak": 214163456,
+          "verified_rows": 513
+        },
+        {
+          "ms": 587.8459,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136376320,
+          "rss_bytes_peak": 214138880,
+          "verified_rows": 513
+        },
+        {
+          "ms": 557.6188,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136462336,
+          "rss_bytes_peak": 215523328,
+          "verified_rows": 513
+        },
+        {
+          "ms": 559.4556,
+          "process_read_bytes": 65536,
+          "rss_bytes_before": 136495104,
+          "rss_bytes_peak": 214401024,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "case": "after",
+      "first": {
+        "ms": 56.5659,
+        "process_read_bytes": 3407872,
+        "rss_bytes_before": 51736576,
+        "rss_bytes_peak": 60538880,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 41.963,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57692160,
+          "rss_bytes_peak": 61587456,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.7489,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58339328,
+          "rss_bytes_peak": 60010496,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.7085,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58679296,
+          "rss_bytes_peak": 60772352,
+          "verified_rows": 513
+        },
+        {
+          "ms": 48.6969,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 58912768,
+          "rss_bytes_peak": 60547072,
+          "verified_rows": 513
+        },
+        {
+          "ms": 55.5755,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59191296,
+          "rss_bytes_peak": 61251584,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.3748,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58712064,
+          "rss_bytes_peak": 62042112,
+          "verified_rows": 513
+        },
+        {
+          "ms": 43.4134,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59252736,
+          "rss_bytes_peak": 63078400,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.8844,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59314176,
+          "rss_bytes_peak": 60698624,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "case": "after",
+      "first": {
+        "ms": 47.6336,
+        "process_read_bytes": 3424256,
+        "rss_bytes_before": 51732480,
+        "rss_bytes_peak": 58945536,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 40.9289,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57905152,
+          "rss_bytes_peak": 59908096,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.6978,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57675776,
+          "rss_bytes_peak": 61915136,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.0688,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58449920,
+          "rss_bytes_peak": 60391424,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.7459,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59097088,
+          "rss_bytes_peak": 60710912,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.4306,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 59142144,
+          "rss_bytes_peak": 61566976,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.3786,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59441152,
+          "rss_bytes_peak": 63356928,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.9466,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59899904,
+          "rss_bytes_peak": 60944384,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.794,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59494400,
+          "rss_bytes_peak": 61829120,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "case": "before",
+      "first": {
+        "ms": 635.9,
+        "process_read_bytes": 78954496,
+        "rss_bytes_before": 51806208,
+        "rss_bytes_peak": 212156416,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 588.5425,
+          "process_read_bytes": 245760,
+          "rss_bytes_before": 134942720,
+          "rss_bytes_peak": 213569536,
+          "verified_rows": 513
+        },
+        {
+          "ms": 576.5639,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135606272,
+          "rss_bytes_peak": 213356544,
+          "verified_rows": 513
+        },
+        {
+          "ms": 576.7168,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 136024064,
+          "rss_bytes_peak": 212045824,
+          "verified_rows": 513
+        },
+        {
+          "ms": 625.4098,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136429568,
+          "rss_bytes_peak": 211869696,
+          "verified_rows": 513
+        },
+        {
+          "ms": 656.4742,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136171520,
+          "rss_bytes_peak": 213991424,
+          "verified_rows": 513
+        },
+        {
+          "ms": 645.4473,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136253440,
+          "rss_bytes_peak": 214142976,
+          "verified_rows": 513
+        },
+        {
+          "ms": 605.0163,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 136122368,
+          "rss_bytes_peak": 212484096,
+          "verified_rows": 513
+        },
+        {
+          "ms": 581.3354,
+          "process_read_bytes": 49152,
+          "rss_bytes_before": 135892992,
+          "rss_bytes_peak": 214646784,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 4,
+      "case": "before",
+      "first": {
+        "ms": 613.7122,
+        "process_read_bytes": 78872576,
+        "rss_bytes_before": 51585024,
+        "rss_bytes_peak": 209932288,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 552.0589,
+          "process_read_bytes": 360448,
+          "rss_bytes_before": 134086656,
+          "rss_bytes_peak": 213020672,
+          "verified_rows": 513
+        },
+        {
+          "ms": 557.5145,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135675904,
+          "rss_bytes_peak": 213262336,
+          "verified_rows": 513
+        },
+        {
+          "ms": 556.4011,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 135995392,
+          "rss_bytes_peak": 213762048,
+          "verified_rows": 513
+        },
+        {
+          "ms": 601.1727,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136634368,
+          "rss_bytes_peak": 213864448,
+          "verified_rows": 513
+        },
+        {
+          "ms": 677.0034,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136077312,
+          "rss_bytes_peak": 214007808,
+          "verified_rows": 513
+        },
+        {
+          "ms": 641.8735,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136302592,
+          "rss_bytes_peak": 214085632,
+          "verified_rows": 513
+        },
+        {
+          "ms": 679.6843,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136638464,
+          "rss_bytes_peak": 214294528,
+          "verified_rows": 513
+        },
+        {
+          "ms": 607.613,
+          "process_read_bytes": 49152,
+          "rss_bytes_before": 136929280,
+          "rss_bytes_peak": 214134784,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 4,
+      "case": "after",
+      "first": {
+        "ms": 48.1187,
+        "process_read_bytes": 3407872,
+        "rss_bytes_before": 51818496,
+        "rss_bytes_peak": 61784064,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 40.1481,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57970688,
+          "rss_bytes_peak": 60141568,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.7019,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58839040,
+          "rss_bytes_peak": 60973056,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.6816,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59588608,
+          "rss_bytes_peak": 62898176,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.0958,
+          "process_read_bytes": 147456,
+          "rss_bytes_before": 59637760,
+          "rss_bytes_peak": 60379136,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.706,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 59777024,
+          "rss_bytes_peak": 61194240,
+          "verified_rows": 513
+        },
+        {
+          "ms": 41.209,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59817984,
+          "rss_bytes_peak": 62705664,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.6684,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59838464,
+          "rss_bytes_peak": 60862464,
+          "verified_rows": 513
+        },
+        {
+          "ms": 46.7254,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59695104,
+          "rss_bytes_peak": 61616128,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 5,
+      "case": "after",
+      "first": {
+        "ms": 51.1478,
+        "process_read_bytes": 3391488,
+        "rss_bytes_before": 51793920,
+        "rss_bytes_peak": 61198336,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 42.0305,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57634816,
+          "rss_bytes_peak": 59437056,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.024,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58351616,
+          "rss_bytes_peak": 60289024,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.7611,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 58912768,
+          "rss_bytes_peak": 61575168,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.855,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59052032,
+          "rss_bytes_peak": 61014016,
+          "verified_rows": 513
+        },
+        {
+          "ms": 42.5011,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 59138048,
+          "rss_bytes_peak": 61247488,
+          "verified_rows": 513
+        },
+        {
+          "ms": 49.0022,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59281408,
+          "rss_bytes_peak": 60948480,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.3648,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59162624,
+          "rss_bytes_peak": 61390848,
+          "verified_rows": 513
+        },
+        {
+          "ms": 40.6762,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 59166720,
+          "rss_bytes_peak": 63340544,
+          "verified_rows": 513
+        }
+      ]
+    },
+    {
+      "round": 5,
+      "case": "before",
+      "first": {
+        "ms": 615.5727,
+        "process_read_bytes": 78872576,
+        "rss_bytes_before": 51761152,
+        "rss_bytes_peak": 212164608,
+        "verified_rows": 513
+      },
+      "warm": [
+        {
+          "ms": 545.1665,
+          "process_read_bytes": 327680,
+          "rss_bytes_before": 135647232,
+          "rss_bytes_peak": 213381120,
+          "verified_rows": 513
+        },
+        {
+          "ms": 607.3945,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135946240,
+          "rss_bytes_peak": 214040576,
+          "verified_rows": 513
+        },
+        {
+          "ms": 599.3397,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 136347648,
+          "rss_bytes_peak": 214228992,
+          "verified_rows": 513
+        },
+        {
+          "ms": 581.4044,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136536064,
+          "rss_bytes_peak": 214016000,
+          "verified_rows": 513
+        },
+        {
+          "ms": 579.5074,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136585216,
+          "rss_bytes_peak": 214441984,
+          "verified_rows": 513
+        },
+        {
+          "ms": 576.941,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136683520,
+          "rss_bytes_peak": 214306816,
+          "verified_rows": 513
+        },
+        {
+          "ms": 557.3141,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136777728,
+          "rss_bytes_peak": 214589440,
+          "verified_rows": 513
+        },
+        {
+          "ms": 562.0582,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 136679424,
+          "rss_bytes_peak": 214466560,
+          "verified_rows": 513
+        }
+      ]
+    }
+  ],
+  "complete": true,
+  "candidate_postings": 513,
+  "candidate_retained_bytes": 2858436,
+  "replay_resident_postings": 3,
+  "replay_resident_rows": 3,
+  "median_first": {
+    "before": {
+      "ms": 626.3727,
+      "process_read_bytes": 78913536.0,
+      "rss_bytes_peak": 212160512.0
+    },
+    "after": {
+      "ms": 49.6517,
+      "process_read_bytes": 3399680.0,
+      "rss_bytes_peak": 61349888.0
+    }
+  },
+  "old_reader_verified": true
+}

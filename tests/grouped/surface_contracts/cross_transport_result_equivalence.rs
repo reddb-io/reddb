@@ -749,3 +749,100 @@ async fn cross_transport_document_crud_results_are_equivalent() {
         );
     }
 }
+
+#[tokio::test]
+async fn cross_transport_bigint_results_are_equivalent() {
+    let runtime =
+        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+
+    runtime
+        .execute_query(
+            "CREATE TABLE xport_bigint (id BIGSERIAL PRIMARY KEY, big_num BIGINT NOT NULL, note TEXT NULL)",
+        )
+        .expect("create bigint table");
+    runtime
+        .execute_query(
+            "INSERT INTO xport_bigint (big_num, note) VALUES \
+             (42, 'small'), \
+             (9007199254740993, 'beyond_js_safe'), \
+             (-123456789012345, NULL)",
+        )
+        .expect("insert bigint rows");
+
+    let sql = "SELECT id, big_num, note FROM xport_bigint ORDER BY id";
+    let sql_redwire = "SELECT id, big_num, note FROM xport_bigint WHERE id > $1 ORDER BY id";
+
+    // HTTP
+    let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
+    let http_addr = http_listener.local_addr().expect("http addr");
+    RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
+
+    // gRPC
+    let grpc_port = pick_free_port();
+    let grpc_opts = GrpcServerOptions {
+        bind_addr: format!("127.0.0.1:{grpc_port}"),
+        tls: None,
+    };
+    let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
+    let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
+    tokio::spawn(async move {
+        let _ = grpc_server.serve().await;
+    });
+    await_tcp(grpc_port).await;
+
+    // RedWire
+    let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("redwire bind");
+    let wire_addr = wire_listener.local_addr().expect("redwire addr");
+    tokio::spawn({
+        let rt = Arc::clone(&runtime);
+        async move {
+            let _ = start_redwire_listener_on(wire_listener, rt).await;
+        }
+    });
+    await_tcp(wire_addr.port()).await;
+
+    // PG-wire
+    let pg_port = pick_free_port();
+    let pg_cfg = PgWireConfig {
+        bind_addr: format!("127.0.0.1:{pg_port}"),
+        ..PgWireConfig::default()
+    };
+    tokio::spawn({
+        let rt = Arc::clone(&runtime);
+        async move {
+            let _ = start_pg_wire_listener(pg_cfg, rt).await;
+        }
+    });
+    await_tcp(pg_port).await;
+    let pg_addr: SocketAddr = format!("127.0.0.1:{pg_port}")
+        .parse()
+        .expect("pg addr parse");
+
+    let embedded = drive_embedded_sql(&runtime, sql);
+    let http = drive_http_sql(http_addr, sql);
+    let grpc = drive_grpc_sql(grpc_port, sql).await;
+    let redwire = drive_redwire_sql(wire_addr, sql_redwire).await;
+    let pgwire = drive_pgwire_sql(pg_addr, sql).await;
+
+    assert_eq!(
+        embedded.1,
+        vec![
+            vec!["1", "42", "small"],
+            vec!["2", "9007199254740993", "beyond_js_safe"],
+            vec!["3", "-123456789012345", "null"],
+        ]
+    );
+    for (name, actual) in [
+        ("http", &http),
+        ("grpc", &grpc),
+        ("redwire", &redwire),
+        ("pgwire", &pgwire),
+    ] {
+        assert_eq!(
+            &embedded, actual,
+            "BIGINT cross-transport result diverged for {name}: embedded={embedded:?}, {name}={actual:?}"
+        );
+    }
+}

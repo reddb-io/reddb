@@ -1366,14 +1366,14 @@ impl QueueStore for PrimaryQueueStore {
                 queue: dlq_target.to_string(),
                 position,
             },
-            EntityData::QueueMessage(QueueMessageData {
+            EntityData::QueueMessage(Box::new(QueueMessageData {
                 payload: original,
                 priority: None,
                 enqueued_at_ns: now_unix_ns(),
                 attempts: 0,
                 max_attempts: 0,
                 acked: false,
-            }),
+            })),
         );
         super::vcs_queue::stamp_entity(store.as_ref(), dlq_target, &mut entity)
             .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
@@ -1694,7 +1694,7 @@ fn queue_meta_entity(fields: HashMap<String, Value>) -> UnifiedEntity {
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(fields),
+            named: Some(Box::new(fields)),
             schema: None,
         }),
     )
@@ -2281,14 +2281,14 @@ mod tests {
                             queue: "projection".into(),
                             position: id * 10,
                         },
-                        EntityData::QueueMessage(QueueMessageData {
+                        EntityData::QueueMessage(Box::new(QueueMessageData {
                             payload: Value::Blob(vec![7; payload_bytes]),
                             priority: None,
                             enqueued_at_ns: 0,
                             attempts: 0,
                             max_attempts: 0,
                             acked: id == 64,
-                        }),
+                        })),
                     ))
                     .expect("queue message");
             }

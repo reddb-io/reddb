@@ -4,6 +4,12 @@
 //! implementations, including pager orchestration and allocation fences.
 //! WAL implementation and encryption remain host/runtime policy.
 
+// The bounded pager also runs on dual-core MCUs without native 64-bit atomics.
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::AtomicU64;
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+
 pub mod btree;
 pub mod crc32;
 pub mod entity;
@@ -18,6 +24,7 @@ pub mod page_store;
 pub mod paged_file;
 pub mod pager;
 pub mod pager_io;
+pub mod scan_metrics;
 
 // Canonical resident collection storage used by native and browser hosts.
 #[cfg(feature = "full")]

@@ -97,7 +97,9 @@ impl UnifiedStore {
             .unwrap_or(usize::MAX);
         let previous = self.key_indices.read();
         let mut next = HashMap::with_capacity(live.len());
-        for (name, data) in live {
+        let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
+        ordered_live.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        for (name, data) in ordered_live {
             let secondary =
                 self.checkpoint_secondary_indices(name, data, previous.get(name), pager, limit)?;
             if let Some(index) = previous

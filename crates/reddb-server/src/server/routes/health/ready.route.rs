@@ -34,5 +34,8 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // declared route always has a live handler behind it.
 
 fn health_ready(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if server.runtime.cluster_coordinator().is_some_and(|c| !c.ready_to_route()) {
+        return Some(json_error(503, "waiting for cluster admission and a valid lease"));
+    }
     Some(server.handle_health_ready())
 }

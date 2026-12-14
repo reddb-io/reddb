@@ -63,7 +63,9 @@ impl Snapshot {
 #[derive(Debug, Clone)]
 pub struct TxnContext {
     pub xid: Xid,
+    pub started_unix_ms: i64,
     pub isolation: IsolationLevel,
+    pub read_only: bool,
     /// Snapshot captured at BEGIN (SnapshotIsolation / Serializable) or
     /// refreshed per-statement (ReadCommitted).
     pub snapshot: Snapshot,
@@ -123,6 +125,13 @@ pub struct SnapshotManager {
     replays_changes: std::sync::atomic::AtomicBool,
     visibility_revision: AtomicU64,
     state: parking_lot::RwLock<ManagerState>,
+    /// Count of threads currently parked in `await_real_writers_of`.
+    /// Keeps `commit()`/`rollback()` completely wait-free when nobody waits.
+    active_waiters: std::sync::atomic::AtomicUsize,
+    /// Condition variable notified on writer commit/rollback so waiters wake
+    /// in microseconds instead of sleeping on the OS timer quantum.
+    active_wait_mu: parking_lot::Mutex<u64>,
+    active_wait_cv: parking_lot::Condvar,
     /// Reservation window for the autocommit pool. A single
     /// `parking_lot::Mutex` protects two `u64`s — `next` (next xid to
     /// hand out) and `end` (exclusive upper bound). When `next == end`
@@ -172,6 +181,9 @@ impl AutocommitPool {
 
 #[derive(Default)]
 struct ManagerState {
+    /// An xmax can name only one writer. Each competing writer still hides
+    /// the physical predecessor from its own reads until its xid finishes.
+    contested_predecessors: HashMap<Xid, HashSet<(EntityId, Option<u64>)>>,
     /// xids that have started but not yet committed/rolled back.
     active: HashSet<Xid>,
     /// Active autocommit updates whose publication is fenced by the durable
@@ -238,8 +250,20 @@ impl SnapshotManager {
             replays_changes: std::sync::atomic::AtomicBool::new(false),
             visibility_revision: AtomicU64::new(0),
             state: parking_lot::RwLock::new(ManagerState::default()),
+            active_waiters: std::sync::atomic::AtomicUsize::new(0),
+            active_wait_mu: parking_lot::Mutex::new(0),
+            active_wait_cv: parking_lot::Condvar::new(),
             // Pool starts empty — first caller triggers a refill.
             autocommit_pool: parking_lot::Mutex::new(AutocommitPool::default()),
+        }
+    }
+
+    #[inline]
+    fn notify_active_waiters(&self) {
+        if self.active_waiters.load(Ordering::Acquire) > 0 {
+            let mut seq = self.active_wait_mu.lock();
+            *seq = seq.wrapping_add(1);
+            self.active_wait_cv.notify_all();
         }
     }
 
@@ -432,14 +456,32 @@ impl SnapshotManager {
                     .is_none_or(|scope| &**scope == collection)
             })
         };
+        if !pending() {
+            return true;
+        }
+        struct WaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.active_waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = WaiterGuard(&self.active_waiters);
+
         let deadline = std::time::Instant::now() + wait;
-        while pending() {
+        loop {
+            let seq = *self.active_wait_mu.lock();
+            if !pending() {
+                return true;
+            }
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            let mut mu = self.active_wait_mu.lock();
+            if *mu == seq {
+                let _ = self.active_wait_cv.wait_until(&mut mu, deadline);
+            }
         }
-        true
     }
 
     /// [`real_writer_began_after`](Self::real_writer_began_after) for a
@@ -531,6 +573,7 @@ impl SnapshotManager {
     /// future snapshots; earlier snapshots keep their own view.
     pub fn commit(&self, xid: Xid) {
         let mut state = self.state.write();
+        state.contested_predecessors.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
         state.snapshot_horizons.remove(&xid);
@@ -544,6 +587,10 @@ impl SnapshotManager {
             ssi.committed = true;
         }
         Self::prune_serializable_state(&mut state);
+        drop(state);
+        if was_active {
+            self.notify_active_waiters();
+        }
     }
 
     /// Allocate an xid that is *born committed* — for autocommit
@@ -597,6 +644,7 @@ impl SnapshotManager {
     /// before honouring a row's `xmin`.
     pub fn rollback(&self, xid: Xid) {
         let mut state = self.state.write();
+        state.contested_predecessors.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
@@ -616,6 +664,10 @@ impl SnapshotManager {
             ssi.outgoing_rw.remove(&xid);
         }
         Self::prune_serializable_state(&mut state);
+        drop(state);
+        if was_active {
+            self.notify_active_waiters();
+        }
     }
 
     pub fn begin_serializable(&self, xid: Xid) {
@@ -734,6 +786,14 @@ impl SnapshotManager {
         }
     }
 
+    /// Whether every transaction in a projection is visible to this snapshot.
+    pub fn snapshot_covers_count(&self, snapshot: &Snapshot, min: Xid, max: Xid) -> bool {
+        let affects_count = |xid: &Xid| (min..=max).contains(xid);
+        max <= snapshot.xid
+            && !snapshot.in_progress.iter().any(affects_count)
+            && !self.state.read().aborted.iter().any(affects_count)
+    }
+
     /// Is this xid known to have rolled back? Called by the read path to
     /// skip tuples whose creator never committed.
     pub fn is_aborted(&self, xid: Xid) -> bool {
@@ -761,6 +821,59 @@ impl SnapshotManager {
     /// Is this xid still active?
     pub fn is_active(&self, xid: Xid) -> bool {
         self.state.read().active.contains(&xid)
+    }
+
+    /// Read-locked autocommit visibility check for point reads.
+    ///
+    /// Evaluates exact MVCC visibility for `(xmin, xmax)` under `state.read()`
+    /// without allocating a `Snapshot` or acquiring `state.write()`, even while
+    /// concurrent writers are active on other rows. Returns `None` only when
+    /// WAL replay mode requires a full snapshot.
+    pub fn try_autocommit_point_visible(&self, xmin: Xid, xmax: Xid) -> Option<bool> {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.state.read();
+        if xmin != XID_NONE && (state.active.contains(&xmin) || state.aborted.contains(&xmin)) {
+            return Some(false);
+        }
+        if xmax != XID_NONE && !state.active.contains(&xmax) && !state.aborted.contains(&xmax) {
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    /// Returns `true` iff no active writers exist and replay is inactive.
+    pub fn is_idle_for_point_read(&self) -> bool {
+        !self.replays_changes.load(Ordering::Acquire) && self.state.read().active.is_empty()
+    }
+
+    pub fn record_contested_predecessor(&self, row: EntityId, epoch: Option<u64>, writer: Xid) {
+        let mut state = self.state.write();
+        if state.active.contains(&writer) {
+            state
+                .contested_predecessors
+                .entry(writer)
+                .or_default()
+                .insert((row, epoch));
+        }
+    }
+
+    pub(super) fn hides_contested_predecessor(
+        &self,
+        row: EntityId,
+        epoch: Option<u64>,
+        own: &HashSet<Xid>,
+    ) -> bool {
+        if own.is_empty() {
+            return false;
+        }
+        let state = self.state.read();
+        own.iter().any(|xid| {
+            state.contested_predecessors.get(xid).is_some_and(|rows| {
+                rows.contains(&(row, None)) || (epoch.is_some() && rows.contains(&(row, epoch)))
+            })
+        })
     }
 
     /// Unique-key admission uses current transaction outcomes, not the

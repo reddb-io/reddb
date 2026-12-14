@@ -44,6 +44,17 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         self.tree.root_page_id()
     }
 
+    /// Whether these postings were built for the exact installed primary tree.
+    pub fn covers_source(&self, source: &dyn super::collection_read::CollectionRead) -> bool
+    where
+        P: 'static,
+    {
+        self.source.as_ref().is_some_and(|tree| {
+            super::collection_read::PagedCollection::new(Arc::clone(tree))
+                .shares_primary_with(source)
+        })
+    }
+
     /// Resume a physical inventory after a complete projected-key/ID posting.
     /// Hosts may retain that bounded position instead of pinning a generation
     /// between maintenance ticks, then recheck candidates against current data.

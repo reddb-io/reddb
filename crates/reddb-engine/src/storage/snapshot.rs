@@ -26,7 +26,9 @@ pub trait SnapshotVisitor {
 /// time. Empty collections and the optional legacy tails retain native behavior.
 pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Result<u32, String> {
     let version = reddb_file::decode_native_store_header(bytes).map_err(|err| err.to_string())?;
-    let bytes = reddb_file::native_store_payload(bytes, version).map_err(|err| err.to_string())?;
+    let payload = reddb_file::native_store_payload_decoded(bytes, version)
+        .map_err(|err| err.to_string())?;
+    let bytes = payload.as_ref();
     let mut position = 8;
     let count = reddb_file::decode_native_dump_count(bytes, &mut position)
         .map_err(|err| err.to_string())?;
@@ -43,12 +45,25 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
             position,
             if version >= 7 { 4 } else { 1 },
         )?;
+        let mut names = reddb_file::native_store::SnapshotNamesReader::default();
         for _ in 0..collection.entity_count {
             let (entity, metadata) = if version >= reddb_file::STORE_VERSION_V7 {
                 let record = reddb_file::decode_native_dump_entity_record(bytes, &mut position)
                     .map_err(|err| err.to_string())?;
-                deserialize_entity_record(record, version)
-                    .map_err(|err| format!("Entity record deserialization error: {err}"))?
+                if matches!(
+                    version,
+                    reddb_file::native_store::COMPACT_SNAPSHOT_VERSION
+                        | reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
+                ) {
+                    let frame = names.frame(record).map_err(|err| err.to_string())?;
+                    super::metadata_codec::deserialize_entity_frame(
+                        frame,
+                        reddb_file::STORE_VERSION_V14,
+                    )
+                } else {
+                    deserialize_entity_record(record, version)
+                }
+                .map_err(|err| format!("Entity record deserialization error: {err}"))?
             } else {
                 (
                     super::entity_codec::read_entity_binary(bytes, &mut position, version)

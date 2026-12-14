@@ -90,7 +90,7 @@ pub(super) fn try_resolve_update_entity_by_logical_id(
     table: &str,
     logical_id: EntityId,
 ) -> RedDBResult<Option<UnifiedEntity>> {
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
 
     // Read-modify-write pre-image resolution.
     //
@@ -150,7 +150,7 @@ pub(super) fn update_cdc_item_kind(
 
     match runtime
         .db()
-        .collection_contract(collection)
+        .collection_contract_arc(collection)
         .map(|contract| contract.declared_model)
     {
         Some(crate::catalog::CollectionModel::Document) => "document",

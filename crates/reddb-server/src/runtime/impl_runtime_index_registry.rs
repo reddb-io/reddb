@@ -168,7 +168,7 @@ impl RedDBRuntime {
     pub(crate) fn refresh_runtime_index_queryability(&self) {
         let non_queryable = self
             .inner
-            .db
+            .db.snapshot()
             .index_statuses()
             .into_iter()
             .filter_map(|status| {
@@ -176,17 +176,22 @@ impl RedDBRuntime {
                     .then_some(status.collection)
                     .flatten()
             });
-        self.inner
+        let changed = self
+            .inner
             .index_store
             .replace_non_queryable_collections(non_queryable);
         self.invalidate_plan_cache();
-        self.invalidate_result_cache();
+        // On reopen the durable result cache is already protected by the data
+        // epoch. Flush it when restoring a gate actually changes visibility.
+        if changed {
+            self.invalidate_result_cache();
+        }
     }
 
     pub(crate) fn close_runtime_index_gate(&self, name: &str) {
         if let Some(collection) = self
             .inner
-            .db
+            .db.snapshot()
             .index_status(name)
             .and_then(|status| status.collection)
         {
@@ -209,7 +214,7 @@ impl RedDBRuntime {
         if registered.is_empty() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(table) else {
             return Ok(());
         };
@@ -222,7 +227,33 @@ impl RedDBRuntime {
         &self,
         index: super::index_store::RegisteredIndex,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        self.append_runtime_index_descriptor(&index)?;
+        if self
+            .inner
+            .db.snapshot()
+            .store()
+            .config()
+            .resident_memory_bytes_max
+            .is_some()
+        {
+            match index.method {
+                super::index_store::IndexMethodKind::BTree if !index.columns.is_empty() => {
+                    self.prepare_paged_btree(&index, self.index_store_ref())?;
+                }
+                super::index_store::IndexMethodKind::Hash => {
+                    self.prepare_paged_hash(&index, self.index_store_ref())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_runtime_index_descriptor(
+        &self,
+        index: &super::index_store::RegisteredIndex,
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(RUNTIME_INDEX_REGISTRY_COLLECTION);
         let entity = crate::storage::UnifiedEntity::new(
             crate::storage::EntityId::new(0),
@@ -232,7 +263,7 @@ impl RedDBRuntime {
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         (
                             "collection".to_string(),
@@ -264,7 +295,7 @@ impl RedDBRuntime {
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
@@ -272,17 +303,6 @@ impl RedDBRuntime {
             .insert_auto(RUNTIME_INDEX_REGISTRY_COLLECTION, entity)
             .map(|_| ())
             .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
-        if store.config().resident_memory_bytes_max.is_some() {
-            match index.method {
-                super::index_store::IndexMethodKind::BTree if !index.columns.is_empty() => {
-                    self.prepare_paged_btree(&index, self.index_store_ref())?;
-                }
-                super::index_store::IndexMethodKind::Hash => {
-                    self.prepare_paged_hash(&index, self.index_store_ref())?;
-                }
-                _ => {}
-            }
-        }
         Ok(())
     }
 
@@ -291,7 +311,7 @@ impl RedDBRuntime {
         collection: &str,
         name: &str,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(RUNTIME_INDEX_REGISTRY_COLLECTION);
         let entity = crate::storage::UnifiedEntity::new(
             crate::storage::EntityId::new(0),
@@ -301,7 +321,7 @@ impl RedDBRuntime {
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         (
                             "collection".to_string(),
@@ -315,7 +335,7 @@ impl RedDBRuntime {
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
@@ -324,6 +344,10 @@ impl RedDBRuntime {
             .map(|_| ())
             .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
         store.unregister_secondary_index(collection, name);
+        store.unregister_secondary_index(
+            collection,
+            &super::paged_hash_index::join_storage_name(name),
+        );
         store.unregister_secondary_index(
             collection,
             &super::paged_btree_index::equality_storage_name(name),
@@ -353,7 +377,7 @@ impl RedDBRuntime {
         let overlay_bytes = if manager.has_backing()
             || self
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .config()
                 .resident_memory_bytes_max
@@ -397,8 +421,8 @@ impl RedDBRuntime {
     }
 
     fn reclaim_index_probe_workspace(&self, scratch: usize) -> RedDBResult<()> {
-        let store = self.inner.db.store();
-        if self.inner.db.options().read_only
+        let store = self.inner.db.snapshot().store();
+        if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !store.is_paged()
             || self
@@ -521,6 +545,7 @@ impl RedDBRuntime {
             (registered.len() as u64).saturating_mul(4096),
         )?;
         let prepared = super::index_store::IndexStore::new();
+        prepared.bind_uuid_columns(collection, &self.db());
         let mut resident = false;
         #[cfg(test)]
         let mut rebuilt_unique_indexes = 0usize;
@@ -614,7 +639,7 @@ impl RedDBRuntime {
 
     pub(crate) fn rehydrate_runtime_index_registry(&self) -> RedDBResult<()> {
         let _lifecycle = self.inner.index_store.lifecycle_transition();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(RUNTIME_INDEX_REGISTRY_COLLECTION) else {
             self.refresh_runtime_index_queryability();
             return Ok(());
@@ -703,6 +728,10 @@ impl RedDBRuntime {
                     .push(index);
             } else {
                 store.unregister_secondary_index(&collection, &name);
+                store.unregister_secondary_index(
+                    &collection,
+                    &super::paged_hash_index::join_storage_name(&name),
+                );
                 store.unregister_secondary_index(
                     &collection,
                     &super::paged_btree_index::equality_storage_name(&name),

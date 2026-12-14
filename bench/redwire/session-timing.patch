@@ -1,0 +1,32 @@
+--- a/crates/reddb-server/src/wire/redwire/session.rs
++++ b/crates/reddb-server/src/wire/redwire/session.rs
+@@ -610,13 +610,22 @@
+         }) {
+             let authority = runtime.browser_token_authority();
+             let login = Arc::clone(login);
+-            match redwire_spawn_blocking(&runtime, move || {
+-                authority
+-                    .ok_or(BrowserTokenError::Unavailable)?
+-                    .require_live(&login, crate::auth::now_ms())
+-            })
+-            .await
+-            {
++            let sample = frame.kind == MessageKind::Query && frame.correlation_id % 256 == 0;
++            let dispatch_start = sample.then(std::time::Instant::now);
++            let outcome = redwire_spawn_blocking(&runtime, move || {
++                let read_start = sample.then(std::time::Instant::now);
++                let result = authority.ok_or(BrowserTokenError::Unavailable)
++                    .and_then(|authority| authority.require_live(&login, crate::auth::now_ms()));
++                (result, read_start.map(|t| t.elapsed()))
++            }).await;
++            let total = dispatch_start.map(|t| t.elapsed());
++            let outcome = outcome.map(|(result, inner)| {
++                if let (Some(total), Some(inner)) = (total, inner) {
++                    eprintln!("SESSION_TIMING {} {}", total.as_nanos(), inner.as_nanos());
++                }
++                result
++            });
++            match outcome {
+                 Ok(Ok(())) => {}
+                 Ok(Err(reason)) => {
+                     queue_send(
