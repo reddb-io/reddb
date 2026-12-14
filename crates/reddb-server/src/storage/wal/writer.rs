@@ -466,6 +466,24 @@ impl<V: Vfs> WalWriter<V> {
         &self.fs_profile
     }
 
+    /// Keep buffered growth writes on the same file as the open WAL handle.
+    pub(crate) fn rename_to(&mut self, destination: &Path) -> io::Result<()> {
+        self.vfs.rename(&self.path, destination)?;
+        self.path = destination.to_path_buf();
+        Ok(())
+    }
+
+    fn open_buffered(&self) -> io::Result<V::File> {
+        // The WAL already exists. Never recreate a missing name as a second WAL.
+        self.vfs.open(
+            &self.path,
+            OpenMode {
+                create: false,
+                ..OpenMode::create_keep()
+            },
+        )
+    }
+
     fn capped_prealloc_size(fs_profile: &reddb_file::FsProfile, needed_end: u64) -> u64 {
         let base = reddb_file::next_prealloc_wal_size(needed_end);
         let Some(cap) = fs_profile.recommended_wal_prealloc_cap else {
@@ -501,7 +519,7 @@ impl<V: Vfs> WalWriter<V> {
             // buffered handle into the page cache and flush durably once via
             // `sync_all()` below (identical crash-safety before `synced_vdl_len`
             // advances).
-            match self.vfs.open(&self.path, OpenMode::create_keep()) {
+            match self.open_buffered() {
                 Ok(mut buffered) => {
                     Self::zero_fill_range(&mut buffered, old_vdl, target)?;
                     if !self.fs_profile.is_volatile {
@@ -611,7 +629,7 @@ impl<V: Vfs> WalWriter<V> {
         {
             self.file.flush()?;
             let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
-            if let Ok(mut buffered) = self.vfs.open(&self.path, OpenMode::create_keep()) {
+            if let Ok(mut buffered) = self.open_buffered() {
                 buffered.seek(SeekFrom::Start(record_lsn))?;
                 buffered.write_all(bytes)?;
                 if target > needed_end {

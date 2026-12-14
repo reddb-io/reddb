@@ -1642,7 +1642,7 @@ impl StoreCommitCoordinator {
             if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(211);
             }
-            std::fs::rename(&temporary, &self.wal_path)?;
+            retained.rename_to(&self.wal_path)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(212);
@@ -3714,6 +3714,44 @@ mod tests {
                 reddb_file::encode_wal_file_header()
             );
         }
+    }
+
+    #[test]
+    fn runtime_wal_rewrite_preserves_large_acknowledged_appends() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.wal");
+        let coordinator = StoreCommitCoordinator::open(
+            &path,
+            DurabilityMode::Strict,
+            GroupCommitOptions::default(),
+        )
+        .unwrap();
+        let delta = |size| WalRecord::ProbabilisticDelta {
+            kind: 1,
+            operation: 1,
+            name: "visitors".into(),
+            operands: vec![vec![42; size]],
+        };
+        let first = delta(16);
+        coordinator.append_single_record(first.clone()).unwrap();
+        coordinator.truncate().expect("publish retained WAL");
+
+        // Crossing the V4 reserve reopens a buffered handle on write-through
+        // filesystems. A subsequent small frame uses the original handle.
+        let large = delta(300 * 1024);
+        let last = delta(32);
+        coordinator.append_single_record(large.clone()).unwrap();
+        coordinator.append_single_record(last.clone()).unwrap();
+        drop(coordinator);
+        let records = WalReader::open(&path)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.map(|(_, record)| record))
+            .collect::<io::Result<Vec<_>>>()
+            .expect("no holes between acknowledged frames after a WAL rewrite");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records, vec![first, large, last]);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
