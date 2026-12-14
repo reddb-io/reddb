@@ -103,6 +103,24 @@ fn main() {
             );
         }
         let [allocs, reallocs, requested_bytes] = counts;
+        if case == "insert100" && matches!(stage, "parse" | "parse_multi" | "parse_frontend") {
+            // 104 lexer strings, 3 outer Vecs and, per row, 2 Vecs and at
+            // most one Arc<str>. Allow every short-text cache lookup to miss.
+            assert!(
+                allocs <= 104 + 3 + 100 * 3,
+                "{stage} allocated {allocs} times"
+            );
+            // Warm a single short string. Only six lexer strings, three outer
+            // Vecs and two Vecs per row should allocate, even with placeholders.
+            let template =
+                "INSERT INTO products (id, title, price) VALUES ($1, 'item', $2), ($3, 'item', $4)";
+            run(template);
+            let [template_allocs, _, _] = measure(template, run);
+            assert!(
+                template_allocs <= 6 + 3 + 2 * 2,
+                "{stage} allocated {template_allocs} times for parameterized INSERT"
+            );
+        }
         println!(
             "{}",
             json!({

@@ -141,32 +141,25 @@ impl<'a> Parser<'a> {
         let mut all_value_exprs = Vec::new();
         while source.is_none() {
             self.expect(Token::LParen)?;
-            let row_exprs = self.parse_dml_expr_list()?;
+            // Use the previous row as a hint only. Rows may have different widths.
+            let width = all_value_exprs.last().map_or(0, Vec::len);
+            let row_exprs = self.parse_dml_expr_list_with_capacity(width)?;
             self.expect(Token::RParen)?;
-            // Tolerate `$N` / `?` placeholders in VALUES rows: fold to
-            // Value::Null and rely on `user_params::bind` to substitute
-            // the caller's values before execution. Issue #355.
-            // Tolerate `$N` / `?` placeholders in VALUES rows: if fold
-            // fails on an expression that contains `Expr::Parameter`,
-            // emit a `Value::Null` placeholder. `user_params::bind`
-            // substitutes the caller-supplied value before execution.
-            // Issue #355.
-            let row_values = row_exprs
-                .iter()
-                .map(
-                    |expr| match crate::sql_lowering::fold_insert_template_value(expr.clone()) {
-                        Ok(value) => Ok(value),
-                        Err(msg) => {
-                            if crate::sql_lowering::expr_contains_parameter(expr) {
-                                Ok(Value::Null)
-                            } else {
-                                Err(msg)
-                            }
-                        }
+            let mut row_values = Vec::with_capacity(row_exprs.len());
+            for expr in &row_exprs {
+                // Keep the expression for binding. A bare parameter needs no
+                // attempt to fold it (and no temporary error string). #355.
+                let value = match expr {
+                    Expr::Literal { value, .. } => value.clone(),
+                    Expr::Parameter { .. } => Value::Null,
+                    _ => match crate::sql_lowering::fold_insert_template_value(expr.clone()) {
+                        Ok(value) => value,
+                        Err(_) if crate::sql_lowering::expr_contains_parameter(expr) => Value::Null,
+                        Err(msg) => return Err(ParseError::new(msg, self.position())),
                     },
-                )
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|msg| ParseError::new(msg, self.position()))?;
+                };
+                row_values.push(value);
+            }
             all_value_exprs.push(row_exprs);
             all_values.push(row_values);
             if !self.consume(&Token::Comma)? {
@@ -1108,7 +1101,11 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
-        let mut values = Vec::new();
+        self.parse_dml_expr_list_with_capacity(0)
+    }
+
+    fn parse_dml_expr_list_with_capacity(&mut self, width: usize) -> Result<Vec<Expr>, ParseError> {
+        let mut values = Vec::with_capacity(width);
         loop {
             values.push(self.parse_expr()?);
             if !self.consume(&Token::Comma)? {
@@ -1516,6 +1513,41 @@ mod tests {
             panic!("expected ask query");
         };
         query
+    }
+
+    #[test]
+    fn insert_preserves_expressions_and_folded_values_across_rows() {
+        let query = insert(
+            "INSERT INTO \"catalog.items\" (id, \"título\", price) VALUES \
+             (1, 'São ''Paulo''', 2.5), ($1, 'São ''Paulo''', -3), (3, '', $2)",
+        );
+        assert_eq!(query.table, "catalog.items");
+        assert_eq!(query.columns, ["id", "título", "price"]);
+        assert_eq!(
+            query.values,
+            [
+                vec![
+                    Value::Integer(1),
+                    Value::text("São 'Paulo'"),
+                    Value::Float(2.5)
+                ],
+                vec![Value::Null, Value::text("São 'Paulo'"), Value::Integer(-3)],
+                vec![Value::Integer(3), Value::text(""), Value::Null],
+            ]
+        );
+        assert_eq!(query.value_exprs.len(), 3);
+        assert!(matches!(
+            query.value_exprs[1][0],
+            Expr::Parameter { index: 0, .. }
+        ));
+        assert!(matches!(
+            query.value_exprs[2][2],
+            Expr::Parameter { index: 1, .. }
+        ));
+        for (exprs, values) in query.value_exprs.iter().zip(&query.values) {
+            assert_eq!(exprs.len(), values.len());
+            assert!(matches!(&exprs[1], Expr::Literal { value, .. } if value == &values[1]));
+        }
     }
 
     #[test]

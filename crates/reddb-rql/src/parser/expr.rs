@@ -534,10 +534,10 @@ impl<'a> Parser<'a> {
             });
         }
         if let Token::String(ref s) = *self.peek() {
-            let text = s.clone();
+            let value = Value::text_str(s);
             self.advance()?;
             return Ok(Expr::Literal {
-                value: Value::text(text),
+                value,
                 span: Span::new(start, self.position()),
             });
         }
