@@ -510,7 +510,9 @@ impl<V: Vfs> WalWriter<V> {
         }
         self.file.flush()?;
         let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
-        self.extend_v4(self.synced_vdl_len, target, self.current_lsn)
+        // A partial zero fill can leave the cursor beyond the append frontier.
+        let result = self.extend_v4(self.synced_vdl_len, target, self.current_lsn);
+        self.file.record_write_result(result)
     }
 
     fn extend_v4(&mut self, old_vdl: u64, target: u64, resume_pos: u64) -> io::Result<()> {
@@ -632,15 +634,20 @@ impl<V: Vfs> WalWriter<V> {
             self.file.flush()?;
             let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
             if let Ok(mut buffered) = self.open_buffered() {
-                buffered.seek(SeekFrom::Start(record_lsn))?;
-                buffered.write_all(bytes)?;
-                if target > needed_end {
-                    Self::zero_fill_range(&mut buffered, needed_end, target)?;
-                }
-                if !self.fs_profile.is_volatile {
-                    buffered.sync_all()?;
-                }
-                self.file.get_mut().seek(SeekFrom::Start(needed_end))?;
+                let result = (|| -> io::Result<()> {
+                    buffered.seek(SeekFrom::Start(record_lsn))?;
+                    buffered.write_all(bytes)?;
+                    if target > needed_end {
+                        Self::zero_fill_range(&mut buffered, needed_end, target)?;
+                    }
+                    if !self.fs_profile.is_volatile {
+                        buffered.sync_all()?;
+                    }
+                    self.file.get_mut().seek(SeekFrom::Start(needed_end))?;
+                    Ok(())
+                })();
+                // Even a padding or sync error may leave the whole batch on disk.
+                self.file.record_write_result(result)?;
                 self.current_lsn = needed_end;
                 self.durable_lsn = needed_end;
                 self.synced_vdl_len = target;
@@ -858,7 +865,11 @@ impl<V: Vfs> WalWriter<V> {
 
         if self.preallocated_v4 {
             let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
-            let final_vdl = if self.synced_vdl_len > 1024 * 1024 {
+            // A small cycle needs just one buffer. Rebuilding the full initial
+            // reserve here also reopens a second handle on write-through disks.
+            let final_vdl = if self.current_lsn <= WAL_BUFFER_BYTES as u64 {
+                WAL_BUFFER_BYTES as u64
+            } else if self.synced_vdl_len > 1024 * 1024 {
                 reddb_file::PREALLOC_WAL_INITIAL_BYTES
             } else {
                 self.synced_vdl_len

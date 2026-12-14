@@ -19,6 +19,7 @@ enum Event {
 #[derive(Debug, Clone, Default)]
 struct RecordingVfs {
     state: Arc<Mutex<State>>,
+    write_through: bool,
 }
 
 #[derive(Debug, Default)]
@@ -33,13 +34,19 @@ struct State {
 struct RecordingFile {
     state: Arc<Mutex<State>>,
     position: u64,
+    write_through: bool,
 }
 
 impl VfsFile for RecordingFile {
+    fn is_write_through(&self) -> bool {
+        self.write_through
+    }
+
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             state: Arc::clone(&self.state),
             position: self.position,
+            write_through: self.write_through,
         })
     }
 
@@ -149,6 +156,7 @@ impl Vfs for RecordingVfs {
         Ok(RecordingFile {
             state: Arc::clone(&self.state),
             position: 0,
+            write_through: self.write_through && mode.write_through,
         })
     }
 
@@ -221,6 +229,88 @@ fn wal_append_and_sync_use_the_injected_vfs_in_order() {
             Event::Sync,
         ]
     );
+}
+
+#[test]
+fn v4_small_checkpoint_can_grow_past_the_reduced_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.wal");
+    let mut writer = WalWriter::open_preallocated(&path).unwrap();
+    writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+    writer.sync().unwrap();
+    writer.truncate().unwrap();
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size > 8 && size < reddb_file::PREALLOC_WAL_INITIAL_BYTES);
+    let next = WalRecord::ProbabilisticDelta {
+        kind: 1,
+        operation: 1,
+        name: "visitors".into(),
+        operands: vec![vec![42; size as usize]],
+    };
+    writer.append(&next).unwrap();
+    writer.sync().unwrap();
+    drop(writer);
+    let records = WalReader::open(&path)
+        .unwrap()
+        .iter()
+        .map(|r| r.unwrap().1)
+        .collect::<Vec<_>>();
+    assert_eq!(records, [next]);
+}
+
+#[test]
+fn v4_failed_growth_fences_small_appends_and_preserves_the_durable_prefix() {
+    for write_through in [false, true] {
+        let batch = WalRecord::ProbabilisticDelta {
+            kind: 1,
+            operation: 1,
+            name: "visitors".into(),
+            operands: vec![vec![42; if write_through { 300 * 1024 } else { 80 * 1024 }]],
+        }
+        .encode();
+        // On the bulk path these fail in the frame, its zero padding, and the sync.
+        for budget in [Some(17), Some(batch.len() + 17), None] {
+            let vfs = RecordingVfs {
+                write_through,
+                ..RecordingVfs::default()
+            };
+            let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+            writer.append(&WalRecord::Commit { tx_id: 0 }).unwrap();
+            writer.sync().unwrap();
+            writer.truncate().unwrap();
+            let committed = WalRecord::Commit { tx_id: 1 }.encode();
+            writer.append_bytes(&committed).unwrap();
+            writer.sync().unwrap();
+            let durable = writer.durable_lsn();
+            {
+                let mut state = vfs.state.lock().unwrap();
+                state.write_budget = budget;
+                state.sync_full = budget.is_none();
+            }
+            let error = writer.append_bytes(&batch).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(writer.durable_lsn(), durable);
+            assert_eq!(writer.current_lsn(), durable);
+            let image = {
+                let mut state = vfs.state.lock().unwrap();
+                state.write_budget = None;
+                state.sync_full = false;
+                state.bytes.clone()
+            };
+            let end = durable as usize;
+            assert_eq!(&image[reddb_file::WAL_FILE_HEADER_BYTES..end], committed);
+            if write_through {
+                assert_eq!(&image[end..end + 17], &batch[..17]);
+            }
+            // The small retry fits the old reserve but the file position or
+            // the outcome of the previous bulk write is now uncertain.
+            assert!(writer.append(&WalRecord::Commit { tx_id: 2 }).is_err());
+            assert!(writer.sync().is_err());
+            assert!(writer.truncate().is_err());
+            drop(writer);
+            assert_eq!(vfs.state.lock().unwrap().bytes, image);
+        }
+    }
 }
 
 #[test]
