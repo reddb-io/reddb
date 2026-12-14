@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.59.0
+
+### Minor Changes
+
+- [#3382](https://github.com/reddb-io/reddb/pull/3382) [`a956b93`](https://github.com/reddb-io/reddb/commit/a956b930d9e9a89ed2c026ef22ef032ed10dbbef) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add paired release benchmarks for CPU time, peak memory, storage and indexed HTTP query latency. Consolidate the built-in SQL function catalog while preserving all 141 signatures and their resolution order.
+
+### Patch Changes
+
+- [#3370](https://github.com/reddb-io/reddb/pull/3370) [`fc73aa8`](https://github.com/reddb-io/reddb/commit/fc73aa8314fd3637fc9a2266e2a2d9227799a64d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse the query norm during cosine searches and index construction.
+  Growing vector segments now copy only the vectors and metadata selected for the result.
+
+- [#3381](https://github.com/reddb-io/reddb/pull/3381) [`515e47b`](https://github.com/reddb-io/reddb/commit/515e47b7179f39955f8f755a60c00f56a4a3ba58) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse the PostgreSQL DataRow buffer across result rows and honor binary result formats for direct SELECT projections on tables with declared columns.
+
+  Keep PGWire text and binary parameters consistent for OID and REAL. Reject out-of-range SMALLINT and INTEGER inputs and report invalid hexadecimal BYTEA and UUID text as input errors.
+
+  Node.js applications using the JavaScript driver `pg` 8.23.1 should keep its default text results. Its optional binary decoder can return incorrect integers.
+
+- [#3369](https://github.com/reddb-io/reddb/pull/3369) [`bff8861`](https://github.com/reddb-io/reddb/commit/bff8861dc859289f4e1c89962cc998ae92adf403) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep direct RedWire WebSocket sessions open after the HTTPS upgrade on `/redwire`.
+  Count the connection as active until the WebSocket closes.
+
+- [#3379](https://github.com/reddb-io/reddb/pull/3379) [`cb6259e`](https://github.com/reddb-io/reddb/commit/cb6259e34ce0c1c0d2cabac7881490a5d5360261) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Borrow unescaped SQL text during lexing and avoid temporary string copies in INSERT VALUES on native and WebAssembly builds.
+
+- [#3380](https://github.com/reddb-io/reddb/pull/3380) [`6be91ac`](https://github.com/reddb-io/reddb/commit/6be91aca2ee4360fdbeb38aac640e78fc8f00de4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse INSERT table and column buffers and reduce short-text cache collisions in native and WebAssembly builds.
+
+- [#3371](https://github.com/reddb-io/reddb/pull/3371) [`725a220`](https://github.com/reddb-io/reddb/commit/725a220a609bb7e2698b61a780605a90cba8f5db) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Return the expected HTTP 403 when the private workspace service rejects a request on Windows.
+
 ## 1.58.0
 
 ### Minor Changes
