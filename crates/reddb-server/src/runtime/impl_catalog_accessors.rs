@@ -14,6 +14,15 @@ fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolSt
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn checkpoint_phase(started: std::time::Instant, phase: &'static str) {
+    tracing::debug!(
+        target: "reddb::checkpoint",
+        phase,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "checkpoint progress"
+    );
+}
+
 /// How long a checkpoint waits for scans before it holds writers, when the
 /// store sets no limit on how long a read may run. A scan that outlasts the
 /// wait is waited for three more seconds with the writers held, and then its
@@ -168,6 +177,7 @@ impl RedDBRuntime {
         repack_collection: Option<&str>,
     ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
+        checkpoint_phase(started, "seal_hypertable_chunks");
         self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
         )?;
@@ -188,6 +198,7 @@ impl RedDBRuntime {
         } else {
             self.try_reserve_query_buffer(staging_budget)
         };
+        checkpoint_phase(started, "prepare_primary");
         let (prepared, _reservation) = match staged {
             Some(guard) => match store.prepare_paced_primary(staging_budget)? {
                 Some(prepared) => (Some(prepared), Some(guard)),
@@ -220,18 +231,25 @@ impl RedDBRuntime {
                 // reports itself not ready until the checkpoint ends.
                 patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
             }
+            checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
+        checkpoint_phase(started, "wait_for_admission");
         let _admission = self.index_store_ref().admit_checkpoint();
+        checkpoint_phase(started, "wait_for_publication");
         let publication = store.vault_publication_lock.lock();
+        checkpoint_phase(started, "snapshot_indexes");
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         // Collections created since startup need the compact visibility
         // inventory before their first resident-to-disk publication too.
+        checkpoint_phase(started, "prepare_paged_counts");
         self.prepare_paged_counts()?;
+        checkpoint_phase(started, "persist_probabilistic_snapshots");
         self.persist_probabilistic_snapshots()?;
         let checkpoint_lsn = self.replication_commit_lsn();
+        checkpoint_phase(started, "persist_data");
         self.inner
             .db.snapshot()
             .flush_local_after_runtime_snapshots(
@@ -247,6 +265,7 @@ impl RedDBRuntime {
                     self.inner.probabilistic.replayed_names.lock().clear();
                     parking_lot::ReentrantMutexGuard::unlock_fair(publication);
                     drop(retired_btrees);
+                    checkpoint_phase(started, "publish_catalog");
                     #[cfg(test)]
                     checkpoint_cut_test::after_data_cut();
                 },
@@ -272,6 +291,7 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
+        checkpoint_phase(started, "complete");
         Ok(())
     }
 
