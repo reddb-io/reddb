@@ -385,6 +385,7 @@ impl RedDb for MockServer {
     stub_rpc!(delete_entity, DeleteEntityRequest, OperationReply);
     stub_rpc!(checkpoint, Empty, OperationReply);
     stub_rpc!(replication_status, Empty, PayloadReply);
+    stub_rpc!(exchange_replica_volumes, ReplicaVolume, ReplicaVolumes);
     stub_rpc!(pull_wal_records, JsonPayloadRequest, PayloadReply);
     stub_rpc!(replication_snapshot, Empty, PayloadReply);
     stub_rpc!(ack_replica_lsn, JsonPayloadRequest, PayloadReply);

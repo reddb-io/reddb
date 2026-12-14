@@ -481,8 +481,11 @@ impl RedDBServer {
             if let crate::json::Value::Object(ref mut object) = status {
                 if let Some(coord) = self.runtime.cluster_coordinator() {
                     coord.describe_members(object);
+                    coord.describe_topology(object, volume_bytes, phase.accepts_queries());
                 } else {
-                    object.insert("node_id".into(), crate::json::Value::String(self.runtime.node_id()));
+                    let id = self.runtime.node_id();
+                    object.insert("node_id".into(), crate::json::Value::String(id.clone()));
+                    object.insert("topology".into(), self.runtime.volume_topology(id, volume_bytes));
                 }
             }
         }

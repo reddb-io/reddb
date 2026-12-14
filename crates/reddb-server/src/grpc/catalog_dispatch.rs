@@ -492,6 +492,11 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
         GrpcAuthClass::Read
     ),
     binding!(
+        "ExchangeReplicaVolumes",
+        "ops.replication.snapshot",
+        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+    ),
+    binding!(
         "StreamWalRecords",
         "ops.replication.snapshot",
         GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
@@ -1028,6 +1033,7 @@ mod tests {
         guard!("Checkpoint", Write),
         guard!("Topology", NoGuard),
         guard!("ReplicationStatus", Read),
+        guard!("ExchangeReplicaVolumes", ReplicationStream),
         guard!("StreamWalRecords", ReplicationStream),
         guard!("PullWalRecords", ReplicationStream),
         guard!("ReplicationSnapshot", ReplicationStream),
@@ -1345,7 +1351,7 @@ mod tests {
             REPLICATION_ACK_ACTION,
         );
 
-        for rpc in ["StreamWalRecords", "PullWalRecords", "ReplicationSnapshot"] {
+        for rpc in ["ExchangeReplicaVolumes", "StreamWalRecords", "PullWalRecords", "ReplicationSnapshot"] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Read),
                 Outcome::Allow,
@@ -1383,6 +1389,7 @@ mod tests {
         };
 
         for rpc in [
+            "ExchangeReplicaVolumes",
             "StreamWalRecords",
             "PullWalRecords",
             "ReplicationSnapshot",
@@ -1396,7 +1403,7 @@ mod tests {
 
     /// Only the replication bindings accept an mTLS peer certificate as the
     /// principal, so a cert-bearing client without an API key gains nothing
-    /// on the other 133 RPCs.
+    /// on the other RPCs.
     #[test]
     fn mtls_peer_identity_is_scoped_to_replication_bindings() {
         let peer_bound: Vec<&str> = GRPC_COMMAND_BINDINGS
@@ -1407,6 +1414,7 @@ mod tests {
         assert_eq!(
             peer_bound,
             vec![
+                "ExchangeReplicaVolumes",
                 "StreamWalRecords",
                 "PullWalRecords",
                 "ReplicationSnapshot",

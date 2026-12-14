@@ -644,6 +644,8 @@ impl RedDBRuntime {
                 lease_lifecycle: std::sync::OnceLock::new(),
                 serverless_wal_archive: std::sync::OnceLock::new(),
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
+                #[cfg(not(target_family = "wasm"))]
+                volume_observations: Default::default(),
                 replica_apply_metrics: std::sync::Arc::new(
                     crate::replication::logical::ReplicaApplyMetrics::default(),
                 ),

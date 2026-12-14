@@ -49,6 +49,49 @@ impl LiveClusterCoordinator {
         }
     }
 
+    pub(crate) fn describe_topology(
+        &self,
+        object: &mut Object,
+        volume: Option<(u64, u64)>,
+        ready: bool,
+    ) {
+        let local = self.node_id();
+        let routable = ready && self.ready_to_route();
+        let health = object.get("member_health");
+        let nodes: Vec<_> = self
+            .peers
+            .read()
+            .values()
+            .map(|peer| {
+                let mut fields = health
+                    .and_then(|m| m.get(&peer.node_id))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                fields.insert("node_id".into(), Value::String(peer.node_id.clone()));
+                fields.insert("http_addr".into(), Value::String(peer.http_addr.clone()));
+                let role = if peer.is_witness { "witness" } else { "member" };
+                fields.insert("role".into(), Value::String(role.into()));
+                if peer.node_id == local {
+                    fields.insert("ready".into(), Value::Bool(routable));
+                    fields.insert("age_ms".into(), Value::Integer(0));
+                    if let Some((total, free)) = volume {
+                        fields.insert("volume_total_bytes".into(), Value::Number(total as f64));
+                        fields.insert("volume_available_bytes".into(), Value::Number(free as f64));
+                    }
+                }
+                Value::Object(fields)
+            })
+            .collect();
+        object.insert(
+            "topology".into(),
+            crate::json!({
+                "version": 1, "kind": "sharded", "group_id": self.cluster_id.as_str(),
+                "node_id": local, "nodes": nodes
+            }),
+        );
+    }
+
     /// Serve the last observation immediately and coalesce concurrent panel polls.
     /// Only probe admitted members at addresses from the validated startup inventory.
     pub(crate) fn describe_members(self: &Arc<Self>, object: &mut Object) {

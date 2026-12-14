@@ -1516,6 +1516,8 @@ struct RuntimeInner {
     /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
     replica_apply_metrics: Arc<crate::replication::logical::ReplicaApplyMetrics>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
+    #[cfg(not(target_family = "wasm"))]
+    volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
     /// Issue #1243 (PRD #1237 Phase B) — primary↔replica reconnect counter
     /// bumped by the replica loop's health-persist chokepoint when the link
     /// drops and restores. Surfaced as `reddb_replication_reconnects_total`
@@ -1953,6 +1955,8 @@ mod impl_ranking;
 mod impl_replica_loop;
 mod impl_replication_commit;
 mod impl_routing_topology;
+#[cfg(not(target_family = "wasm"))]
+mod impl_volume_topology;
 mod impl_runtime_index_registry;
 mod impl_sql_joined_dml;
 mod impl_telemetry_accessors;

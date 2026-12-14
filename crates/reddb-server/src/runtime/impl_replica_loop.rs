@@ -1277,6 +1277,13 @@ impl RedDBRuntime {
             // entering the 30-second tail-follow wait on an empty primary.
             // Resume the long wait only after a successful pull, including on reconnect.
             let mut await_data = false;
+            // The loop owns this executor. Its shutdown also drops the observation task.
+            tokio::spawn(self.clone().observe_volumes(
+                client.clone(),
+                request_auth.clone(),
+                replica_id.clone(),
+                endpoint.clone(),
+            ));
             let mut binary_stream_supported = None;
             let mut active_stream: Option<
                 tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
