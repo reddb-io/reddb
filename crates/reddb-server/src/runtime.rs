@@ -1516,6 +1516,7 @@ struct RuntimeInner {
     /// loop on `Gap` / `Divergence` / `Apply` errors so /metrics
     /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
     replica_apply_metrics: Arc<crate::replication::logical::ReplicaApplyMetrics>,
+    replica_relay_materialization: parking_lot::ReentrantMutex<()>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
     #[cfg(not(target_family = "wasm"))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
