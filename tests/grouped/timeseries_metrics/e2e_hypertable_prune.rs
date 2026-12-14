@@ -2,7 +2,8 @@
 //! exposed over SQL for hypertable chunks.
 
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
+use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
@@ -12,6 +13,131 @@ fn rt() -> RedDBRuntime {
 const HOUR_NS: u64 = 3_600_000_000_000;
 const GEOFENCE_POLYGON: &str =
     "POLYGON((38.70 -77.20), (38.82 -77.20), (38.82 -77.05), (38.70 -77.05))";
+
+#[test]
+fn sealed_time_window_prunes_hypertable_after_reopen() {
+    let dir = tempfile::tempdir().expect("temporary database");
+    let options = RedDBOptions::persistent(dir.path().join("events.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_memory_budget(64 << 20)
+        .with_auto_checkpoint(0);
+    let predicate = format!("emitted >= {} AND emitted < {}", HOUR_NS + 2, HOUR_NS + 4);
+    let select = format!("SELECT seq FROM events WHERE {predicate} ORDER BY seq");
+    let selected = |runtime: &RedDBRuntime| -> Vec<Value> {
+        runtime
+            .execute_query(&select)
+            .expect("query events for dashboard")
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("seq").expect("projected sequence").clone())
+            .collect()
+    };
+    let before = {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query(
+            "CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR",
+        )
+        .expect("hypertable");
+        let body = "temperature reading from lab sensor ".repeat(8);
+        let values: Vec<_> = (0..3)
+            .flat_map(|hour| (1..=4).map(move |n| (hour * HOUR_NS + n, hour * 4 + n)))
+            .map(|(time, seq)| format!("({time}, {seq}, '{body}')"))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO events (emitted, seq, body) VALUES {}",
+            values.join(",")
+        ))
+        .expect("insert events");
+        let before = selected(&rt);
+        assert_eq!(before, [Value::Integer(6), Value::Integer(7)]);
+        rt.compact_append_only_history("events")
+            .expect("seal events");
+        before
+    };
+    let rt = RedDBRuntime::with_options(options).expect("reopen");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable result cache");
+    assert_eq!(selected(&rt), before);
+    for (where_sql, expected) in [
+        (&predicate, [2, 8, 1]),
+        (&format!("({predicate}) OR seq = 1"), [3, 0, 12]),
+    ] {
+        let result = rt
+            .execute_query(&format!(
+                "EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE {where_sql}"
+            ))
+            .expect("observe filtered scan");
+        let record = &result.result.records[0];
+        for (name, count) in [
+            "rows_matched",
+            "sealed_rows_pruned",
+            "sealed_block_decompressions",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                record.get(name),
+                Some(&Value::UnsignedInteger(count)),
+                "{name}"
+            );
+        }
+    }
+
+    rt.execute_query(&format!(
+        "INSERT INTO events (emitted, seq) VALUES ({}, 13)",
+        HOUR_NS + 2
+    ))
+    .expect("late event");
+    assert_eq!(
+        selected(&rt),
+        [Value::Integer(6), Value::Integer(7), Value::Integer(13)]
+    );
+    for (where_sql, count) in [
+        (format!("emitted >= {}", 3 * HOUR_NS), 0),
+        (predicate.clone(), 3),
+        (format!("emitted BETWEEN 1 AND {}", 3 * HOUR_NS), 13),
+    ] {
+        let query = format!("SELECT COUNT(*) AS n FROM events WHERE {where_sql}");
+        let result = rt
+            .execute_query(&query)
+            .expect("count sealed rows and live tail");
+        assert_eq!(
+            result.result.records[0].get("n"),
+            Some(&Value::Integer(count))
+        );
+    }
+
+    let execute = |connection, sql: &str| {
+        set_current_connection_id(connection);
+        let result = rt.execute_query(sql);
+        clear_current_connection_id();
+        result.expect("valid snapshot fixture statement")
+    };
+    let count_sql = format!("SELECT COUNT(*) AS n FROM events WHERE {predicate}");
+    execute(10, "BEGIN ISOLATION LEVEL SNAPSHOT");
+    assert_eq!(
+        execute(10, &count_sql).result.records[0].get("n"),
+        Some(&Value::Integer(3))
+    );
+    execute(
+        11,
+        &format!(
+            "INSERT INTO events (emitted, seq) VALUES ({}, 14)",
+            HOUR_NS + 3
+        ),
+    );
+    assert_eq!(
+        execute(10, &count_sql).result.records[0].get("n"),
+        Some(&Value::Integer(3))
+    );
+    assert_eq!(
+        execute(11, &count_sql).result.records[0].get("n"),
+        Some(&Value::Integer(4))
+    );
+    execute(10, "ROLLBACK");
+}
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
     rt.execute_query(query)

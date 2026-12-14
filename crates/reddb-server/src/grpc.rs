@@ -40,10 +40,12 @@ use crate::runtime::{
 use crate::storage::unified::devx::refs::{NodeRef, TableRef};
 use crate::storage::unified::{Metadata, MetadataValue};
 use crate::storage::{EntityData, EntityId, UnifiedEntity};
+use crate::transport::ingress_connection::IngressConnection;
 use prost::Message;
 use reddb_types::Value;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataMap;
+use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::{Request, Response, Status};
 
 // gRPC protobuf types and tonic stubs live in the standalone
@@ -57,14 +59,14 @@ use proto::red_db_server::{RedDb, RedDbServer};
 use proto::{
     ask_stream_event, AskAnswerToken, AskReply, AskRequest, AskSources, AskStreamEvent,
     BatchInsertChunk, BatchInsertReply, BatchQueryReply, BatchQueryRequest, BulkEntityReply,
-    Citation, CollectionRequest, CollectionsReply, DeleteEntityRequest, DeploymentProfileRequest,
-    Empty, EntityReply, ExecutePreparedRequest, ExportRequest, GraphProjectionUpsertRequest,
-    HealthReply, IndexNameRequest, IndexToggleRequest, JsonBulkCreateRequest, JsonCreateRequest,
-    JsonPayloadRequest, KvWatchEvent, KvWatchRequest, ManifestRequest, OperationReply,
-    PayloadReply, PrepareQueryReply, PrepareQueryRequest, QueryReply, QueryRequest, QueryValue,
-    ScanEntity, ScanReply, ScanRequest, StatsReply, TopologyReply, TopologyRequest,
-    TypedCreateRowRequest, UpdateEntityRequest, Validation, ValidationItem,
-    WalCatchup as GrpcWalCatchup, WalStreamChunk as GrpcWalStreamChunk,
+    CausalQueryReply, CausalQueryRequest, Citation, CollectionRequest, CollectionsReply,
+    DeleteEntityRequest, DeploymentProfileRequest, Empty, EntityReply, ExecutePreparedRequest,
+    ExportRequest, GraphProjectionUpsertRequest, HealthReply, IndexNameRequest, IndexToggleRequest,
+    JsonBulkCreateRequest, JsonCreateRequest, JsonPayloadRequest, KvWatchEvent, KvWatchRequest,
+    ManifestRequest, OperationReply, PayloadReply, PrepareQueryReply, PrepareQueryRequest,
+    QueryReply, QueryRequest, QueryValue, ScanEntity, ScanReply, ScanRequest, StatsReply,
+    TopologyReply, TopologyRequest, TypedCreateRowRequest, UpdateEntityRequest, Validation,
+    ValidationItem, WalCatchup as GrpcWalCatchup, WalStreamChunk as GrpcWalStreamChunk,
     WalStreamRecord as GrpcWalStreamRecord, WalStreamRequest as GrpcWalStreamRequest,
 };
 
@@ -73,12 +75,23 @@ pub(crate) mod control_support;
 mod entity_ops;
 mod input_support;
 pub(crate) mod scan_json;
+pub mod supervisor_service;
+
+pub use supervisor_service::{GrpcSupervisorService, WitnessGrpcServer};
 
 use self::catalog_dispatch::*;
 use self::control_support::*;
 use self::entity_ops::*;
 use self::input_support::*;
 use self::scan_json::*;
+
+impl Connected for IngressConnection {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GrpcServerOptions {
@@ -177,6 +190,9 @@ pub struct RedDBGrpcServer {
     /// Build externally via `crate::auth::OAuthValidator::with_verifier`
     /// and attach with [`Self::with_oauth_validator`].
     oauth_validator: Option<Arc<crate::auth::OAuthValidator>>,
+    /// Optional control-plane supervisor mounted alongside `RedDbServer` on
+    /// the same gRPC listener (`reddb.supervisor.v1.RedDbSupervisor`).
+    supervisor: Option<Arc<crate::replication::supervisor::SupervisorNode>>,
 }
 
 impl RedDBGrpcServer {
@@ -226,7 +242,23 @@ impl RedDBGrpcServer {
             auth_store,
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
+            supervisor: None,
         }
+    }
+
+    /// Attach a live [`crate::replication::supervisor::SupervisorNode`] so this
+    /// gRPC listener also mounts `reddb.supervisor.v1.RedDbSupervisor` and runs
+    /// the background heartbeat/election/lease loop.
+    pub fn with_supervisor(
+        mut self,
+        supervisor: Arc<crate::replication::supervisor::SupervisorNode>,
+    ) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
+    pub fn supervisor(&self) -> Option<&Arc<crate::replication::supervisor::SupervisorNode>> {
+        self.supervisor.as_ref()
     }
 
     /// Attach an externally-constructed OAuth/OIDC JWT validator. Once
@@ -272,18 +304,9 @@ impl RedDBGrpcServer {
 
     pub async fn serve(&self) -> Result<(), Box<dyn std::error::Error>> {
         let addr = self.options.bind_addr.parse()?;
-        let mut builder = configured_transport_builder();
-        if let Some(tls) = &self.options.tls {
-            // Constant-time SHA256 fingerprint logged for ops triage —
-            // never the bytes of cert/key themselves.
-            log_grpc_tls_identity(tls);
-            builder = builder.tls_config(tls.to_tonic_config()?)?;
-        }
-        builder
-            .add_service(Self::configured_service(self.grpc_runtime()))
-            .serve(addr)
-            .await?;
-        Ok(())
+        // Keep the socket options previously applied by tonic::Router::serve.
+        let incoming = tonic::transport::server::TcpIncoming::bind(addr)?.with_nodelay(Some(true));
+        self.serve_incoming(incoming).await
     }
 
     pub async fn serve_on(
@@ -292,55 +315,53 @@ impl RedDBGrpcServer {
     ) -> Result<(), Box<dyn std::error::Error>> {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let incoming = TcpListenerStream::new(listener);
-        let mut builder = configured_transport_builder();
-        if let Some(tls) = &self.options.tls {
-            log_grpc_tls_identity(tls);
-            builder = builder.tls_config(tls.to_tonic_config()?)?;
-        }
-        builder
-            .add_service(Self::configured_service(self.grpc_runtime()))
-            .serve_with_incoming(incoming)
-            .await?;
-        Ok(())
+        self.serve_incoming(TcpListenerStream::new(listener)).await
     }
 
-    /// Serve gRPC over a stream of already-accepted connections fed by the
-    /// in-process protocol demux (issue #933). The demux classifies each
-    /// inbound connection on the shared port and hands the HTTP/2 ones
-    /// straight in through `rx` — there is no loopback socket and no
-    /// `copy_bidirectional` hop. The server runs until `rx` closes (the
-    /// demux acceptor dropped its sender) and all in-flight RPCs drain.
+    /// Serve the already-classified sockets delivered by the shared port.
     pub(crate) async fn serve_router_demux(
         &self,
         rx: tokio::sync::mpsc::Receiver<tokio::net::TcpStream>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use tokio_stream::StreamExt;
-        let incoming = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, std::io::Error>);
+        self.serve_incoming(tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok))
+            .await
+    }
+
+    async fn serve_incoming(
+        &self,
+        incoming: impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime::node_load_telemetry::ConnectionTransport;
+        use tokio_stream::StreamExt;
+
         let mut builder = configured_transport_builder();
         if let Some(tls) = &self.options.tls {
             log_grpc_tls_identity(tls);
             builder = builder.tls_config(tls.to_tonic_config()?)?;
         }
-        builder
-            .add_service(Self::configured_service(self.grpc_runtime()))
-            .serve_with_incoming(incoming)
-            .await?;
+        let telemetry = Arc::clone(self.runtime.node_load_telemetry());
+        telemetry.listen(ConnectionTransport::Grpc);
+        let incoming = incoming.map(move |item| {
+            item.map(|stream| IngressConnection {
+                stream,
+                _connection: telemetry.accept(ConnectionTransport::Grpc),
+            })
+        });
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.start_background_loop(&tokio::runtime::Handle::current());
+            builder
+                .add_service(Self::configured_service(self.grpc_runtime()))
+                .add_service(GrpcSupervisorService::new(Arc::clone(supervisor)).into_server())
+                .serve_with_incoming(incoming)
+                .await?;
+        } else {
+            builder
+                .add_service(Self::configured_service(self.grpc_runtime()))
+                .serve_with_incoming(incoming)
+                .await?;
+        }
         Ok(())
-    }
-
-    /// Largest gRPC message accepted on the way in or produced on the way
-    /// out. Bulk inserts ride on this, so it is generous, but it is no longer
-    /// 256 MiB: that let one request pin a quarter gigabyte of decoded
-    /// protobuf per stream before any handler ran. Override with
-    /// `REDDB_GRPC_MAX_MESSAGE_BYTES`; a malformed value keeps the default.
-    pub(crate) fn max_message_bytes() -> usize {
-        const DEFAULT: usize = 32 * 1024 * 1024;
-        std::env::var("REDDB_GRPC_MAX_MESSAGE_BYTES")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT)
     }
 
     fn configured_service(runtime: GrpcRuntime) -> GrpcCatalogService {
@@ -348,7 +369,7 @@ impl RedDBGrpcServer {
         // outbound replies with zstd; sticking to a single send codec keeps
         // CPU predictable while still accepting either on inbound.
         use tonic::codec::CompressionEncoding;
-        let max_message = Self::max_message_bytes();
+        let max_message = crate::transport::grpc_max_message_bytes();
         let service = RedDbServer::new(runtime.clone())
             .max_decoding_message_size(max_message)
             .max_encoding_message_size(max_message)
@@ -437,11 +458,19 @@ struct GrpcIdentityGuard {
     previous_identity: Option<(String, crate::auth::Role)>,
     previous_principal: Option<crate::auth::UserId>,
     previous_tenant: Option<String>,
+    previous_anonymous: bool,
 }
 
 impl GrpcIdentityGuard {
-    fn install(identity: Option<(crate::auth::UserId, crate::auth::Role)>) -> Self {
+    /// `auth_enabled`: a call without identity on a server whose auth store
+    /// is enabled is an anonymous request, never trusted like an embedded
+    /// call.
+    fn install(
+        identity: Option<(crate::auth::UserId, crate::auth::Role)>,
+        auth_enabled: bool,
+    ) -> Self {
         use crate::runtime::execution_context as ctx;
+        let previous_anonymous = ctx::set_anonymous_request(identity.is_none() && auth_enabled);
         let previous_identity = ctx::current_auth_identity_for_audit();
         let previous_principal = ctx::current_auth_principal();
         let previous_tenant = ctx::current_tenant();
@@ -462,6 +491,7 @@ impl GrpcIdentityGuard {
             previous_identity,
             previous_principal,
             previous_tenant,
+            previous_anonymous,
         }
     }
 }
@@ -469,6 +499,7 @@ impl GrpcIdentityGuard {
 impl Drop for GrpcIdentityGuard {
     fn drop(&mut self) {
         use crate::runtime::execution_context as ctx;
+        ctx::set_anonymous_request(self.previous_anonymous);
         match (
             self.previous_principal.take(),
             self.previous_identity.take(),
@@ -499,9 +530,20 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    grpc_spawn_blocking_admitted(runtime, &runtime.execution_admission(), f).await
+}
+
+async fn grpc_spawn_blocking_admitted<F, R>(
+    runtime: &RedDBRuntime,
+    admission: &crate::transport::execution_admission::ExecutionAdmission,
+    f: F,
+) -> Result<R, Status>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
-    let admission = runtime.execution_admission();
     let permit =
         match tokio::time::timeout(runtime.execution_queue_timeout(), admission.acquire()).await {
             Ok(Ok(permit)) => permit,
@@ -541,7 +583,8 @@ fn execute_grpc_query_request(
     if query.trim().is_empty() {
         return Err(Status::invalid_argument("query field cannot be empty"));
     }
-    let _identity = GrpcIdentityGuard::install(identity);
+    let auth_enabled = runtime.auth_store().is_some_and(|store| store.is_enabled());
+    let _identity = GrpcIdentityGuard::install(identity, auth_enabled);
 
     let params = params
         .into_iter()

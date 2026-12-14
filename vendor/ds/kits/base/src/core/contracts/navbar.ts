@@ -1,7 +1,9 @@
-import type { NavbarLink, NavbarCollapse, NavbarAlign } from "../navbar";
+import type { NavbarLink, NavbarCollapse, NavbarAlign, NavbarLogo } from "../navbar";
 
 /** Shared canonical Navbar properties. */
 export interface NavbarContract {
+/** Shows the standard RedDB Logo with `true`, configures a Logo with an object, or omits it with `false` (default). Custom brand content takes precedence. */
+    logo?: boolean | NavbarLogo;
 /**
      * The destinations, in order; shown in the rail and repeated in the compact menu panel. Each
      * entry with an `href` renders a link, one without renders a ghost Button that calls its

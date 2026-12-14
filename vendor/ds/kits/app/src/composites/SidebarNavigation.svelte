@@ -39,7 +39,7 @@
             {#snippet destinationIcon()}
             <Icon
               icon={destinationGlyph}
-              size="sm"
+              size="text"
               color={item.current ? "foreground" : "ink-muted"}
               aria-hidden="true"
             />

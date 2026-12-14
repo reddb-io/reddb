@@ -11,7 +11,7 @@ function read(relativePath) {
   return fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
 }
 
-const MATRIX = "docs/conformance/public-surface-contract-matrix.json";
+const MATRIX = "docs/legacy/conformance/public-surface-contract-matrix.json";
 const VERIFIER = "scripts/verify-contract-matrix.mjs";
 
 test("contract matrix is machine-readable JSON with promises, surfaces, statuses", () => {
@@ -87,12 +87,12 @@ test("contract matrix gate is wired into CI and the release workflow", () => {
 
 test("release-policy ownership is recorded for human sign-off (HITL)", () => {
   const codeowners = read(".github/CODEOWNERS");
-  assert.match(codeowners, /docs\/conformance\//);
+  assert.match(codeowners, /docs\/legacy\/conformance\//);
   assert.match(codeowners, /verify-contract-matrix\.mjs/);
 });
 
 test("docs explain how to add and remove a promised feature", () => {
-  const doc = read("docs/conformance/public-surface-contract-matrix.md");
+  const doc = read("docs/legacy/conformance/public-surface-contract-matrix.md");
   assert.match(doc, /## Adding a promised feature/i);
   assert.match(doc, /## Removing a promised feature/i);
   assert.match(doc, /verify-contract-matrix\.mjs/);

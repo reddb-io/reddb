@@ -29,8 +29,10 @@ pub enum ParamValue {
     Text(String),
     Bytes(Vec<u8>),
     Vector(Vec<f32>),
+    Array(Vec<Value>),
     Json(Vec<u8>),
     Timestamp(i64),
+    TimestampMs(i64),
     Uuid([u8; 16]),
 }
 
@@ -46,8 +48,10 @@ impl From<ParamValue> for Value {
             ParamValue::Text(value) => Self::text(value),
             ParamValue::Bytes(value) => Self::Blob(value),
             ParamValue::Vector(value) => Self::Vector(value),
+            ParamValue::Array(value) => Self::Array(value),
             ParamValue::Json(value) => Self::Json(value),
             ParamValue::Timestamp(value) => Self::Timestamp(value),
+            ParamValue::TimestampMs(value) => Self::TimestampMs(value),
             ParamValue::Uuid(value) => Self::Uuid(value),
         }
     }
@@ -351,10 +355,20 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
-        let shape = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        let shape = super::impl_core::parse_for_binding(sql)?;
         let indices = user_params::collect_indices(&shape);
+        self.prepare_placeholders(runtime, sql, shape, &indices)
+    }
+
+    fn prepare_placeholders(
+        &self,
+        runtime: &RedDBRuntime,
+        sql: &str,
+        shape: QueryExpr,
+        indices: &[usize],
+    ) -> RedDBResult<PreparedQuery> {
         let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
-        user_params::validate(&indices, parameter_count)
+        user_params::validate(indices, parameter_count)
             .map_err(|error| RedDBError::Query(error.to_string()))?;
         Ok(self.insert(
             runtime,
@@ -365,8 +379,8 @@ impl PreparedRegistry {
         ))
     }
 
-    /// Prepare a statement whose parameters are the planner's
-    /// auto-parameterized literals instead of `$N` placeholders.
+    /// Honor explicit `$N` placeholders. For statements without placeholders,
+    /// retain the legacy protocol's auto-parameterized literal slots.
     ///
     /// The legacy binary protocol reports `WHERE id = 5` as one parameter in
     /// PREPARED_OK and its clients bind positionally against that count, so
@@ -378,7 +392,11 @@ impl PreparedRegistry {
         sql: &str,
     ) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
-        let parsed = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        let parsed = super::impl_core::parse_for_binding(sql)?;
+        let indices = user_params::collect_indices(&parsed);
+        if !indices.is_empty() {
+            return self.prepare_placeholders(runtime, sql, parsed, &indices);
+        }
         // Runtime-side view rewrite runs at execute time, not prepare — view
         // bodies may change between the two on another thread, and rewriting
         // here would pin stale bodies into the shape.
@@ -437,9 +455,33 @@ impl PreparedRegistry {
         self.enabled.load(Ordering::Acquire)
     }
 
+    /// Inspect the parsed statement for transport metadata without reparsing SQL.
+    pub(crate) fn with_shape(&self, id: PreparedId, inspect: impl FnOnce(&QueryExpr)) {
+        if let Some(statement) = self.statements.read().get(&id) {
+            inspect(&statement.shape);
+        }
+    }
+
     /// DDL epoch captured when `id` was prepared, or `None` when the entry is
     /// gone. Transports check it themselves to keep the wire's
     /// `prepared_needs_replan` precedence ahead of their arity check.
+    pub(crate) fn insert_on_conflict_do_select(
+        &self,
+        id: PreparedId,
+    ) -> Option<reddb_rql::ast::InsertQuery> {
+        use reddb_rql::ast::OnConflictAction;
+
+        let statements = self.statements.read();
+        let QueryExpr::Insert(insert) = &statements.get(&id)?.shape else {
+            return None;
+        };
+        insert
+            .on_conflict
+            .as_ref()
+            .filter(|clause| matches!(clause.action, OnConflictAction::DoSelect))?;
+        Some(insert.clone())
+    }
+
     pub fn ddl_epoch(&self, id: PreparedId) -> Option<u64> {
         self.statements
             .read()
@@ -506,7 +548,11 @@ impl Default for PreparedRegistry {
 enum BoundStatement {
     Sql { sql: String, params: Vec<Value> },
     // Boxed: a bound `QueryExpr` dwarfs the text variant.
-    Prepared { sql: String, expr: Box<QueryExpr> },
+    Prepared {
+        sql: String,
+        expr: Box<QueryExpr>,
+        params: Vec<Value>,
+    },
 }
 
 /// A request resolved to the statement that will run, before it runs.
@@ -518,6 +564,7 @@ enum BoundStatement {
 pub struct BoundRequest {
     statement: BoundStatement,
     commit_policy: Option<crate::replication::CommitPolicy>,
+    statement_kind: (bool, bool),
 }
 
 impl BoundRequest {
@@ -549,17 +596,19 @@ impl<'a> QueryRequestExecutor<'a> {
             .into_iter()
             .map(Value::from)
             .collect::<Vec<_>>();
-        let statement = match request.source {
+        let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
-                self.reject_weaker_commit_policy(&sql, commit_policy)?;
-                BoundStatement::Sql { sql, params }
+                let kind = commit_statement_kind(&sql, None)?;
+                if kind.0 {
+                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                }
+                (BoundStatement::Sql { sql, params }, kind)
             }
             QuerySource::Prepared(id) => {
                 let prepared = self.prepared.get(id)?;
                 if prepared.ddl_epoch != self.runtime.ddl_epoch() {
                     return Err(RedDBError::Query("prepared_needs_replan".to_string()));
                 }
-                self.reject_weaker_commit_policy(&prepared.sql, commit_policy)?;
                 let expr = match prepared.binding {
                     ParamBinding::UserPlaceholders => {
                         user_params::bind(&prepared.shape, &params)
@@ -577,15 +626,24 @@ impl<'a> QueryRequestExecutor<'a> {
                             .ok_or_else(|| RedDBError::Query("prepared bind failed".to_string()))?
                     }
                 };
-                BoundStatement::Prepared {
-                    sql: prepared.sql,
-                    expr: Box::new(expr),
+                let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
+                if kind.0 {
+                    self.runtime.validated_request_commit_policy(commit_policy)?;
                 }
+                (
+                    BoundStatement::Prepared {
+                        sql: prepared.sql,
+                        expr: Box::new(expr),
+                        params,
+                    },
+                    kind,
+                )
             }
         };
         Ok(BoundRequest {
             statement,
             commit_policy,
+            statement_kind,
         })
     }
 
@@ -595,10 +653,7 @@ impl<'a> QueryRequestExecutor<'a> {
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
         let connection = super::execution_context::current_connection_id();
         let in_transaction = self.runtime.current_xid().is_some();
-        let sql = match &bound.statement {
-            BoundStatement::Sql { sql, .. } | BoundStatement::Prepared { sql, .. } => sql,
-        };
-        let (is_write, is_commit) = commit_statement_kind(sql, bound.prepared_expr())?;
+        let (is_write, is_commit) = bound.statement_kind;
         let is_commit = in_transaction && is_commit;
         let mut effective = None;
         if is_write || is_commit {
@@ -640,11 +695,31 @@ impl<'a> QueryRequestExecutor<'a> {
             }
             effective = Some(policy);
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.runtime.cluster_coordinator() {
+            let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
+                match &bound.statement {
+                    BoundStatement::Sql { sql, params } => (sql.as_str(), params.as_slice(), None),
+                    BoundStatement::Prepared { sql, expr, params } => {
+                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                    }
+                };
+            if let Some(cluster_result) = cluster.intercept_query_with_expr(
+                sql_ref,
+                params_slice,
+                preparsed,
+                bound.commit_policy,
+                0,
+                false,
+            )? {
+                return self.runtime.own_query_result(cluster_result);
+            }
+        }
         let result = match bound.statement {
             BoundStatement::Sql { sql, params } => {
                 self.runtime.execute_query_with_params(&sql, &params)
             }
-            BoundStatement::Prepared { sql, expr } => {
+            BoundStatement::Prepared { sql, expr, .. } => {
                 self.runtime.execute_prepared_query(&sql, *expr)
             }
         };
@@ -657,11 +732,13 @@ impl<'a> QueryRequestExecutor<'a> {
                 .remove(&connection);
         }
         let result = result?;
-        if !still_in_transaction
-            && matches!(
-                result.statement_type,
-                "insert" | "update" | "delete" | "commit"
-            )
+        let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
+        if catalog_commit
+            || (!still_in_transaction
+                && matches!(
+                    result.statement_type,
+                    "insert" | "update" | "delete" | "commit"
+                ))
         {
             let lsn = result
                 .bookmark
@@ -728,6 +805,7 @@ fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult
     };
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
+        || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::Kv)
         || super::statement_frame::statement_is_write(inner)
         // Extension dispatch may accept a statement absent from parse_multi.
         // Validate conservatively before such a statement can mutate data.

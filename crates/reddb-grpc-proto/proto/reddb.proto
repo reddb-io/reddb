@@ -75,6 +75,7 @@ service RedDb {
   rpc Scan(ScanRequest) returns (ScanReply);
   rpc ExplainQuery(QueryRequest) returns (PayloadReply);
   rpc Query(QueryRequest) returns (QueryReply);
+  rpc QueryCausal(CausalQueryRequest) returns (CausalQueryReply);
   rpc BatchQuery(BatchQueryRequest) returns (BatchQueryReply);
   rpc PrepareQuery(PrepareQueryRequest) returns (PrepareQueryReply);
   rpc ExecutePrepared(ExecutePreparedRequest) returns (QueryReply);
@@ -137,6 +138,9 @@ service RedDb {
   // base64-wrapped. Distinct from the human-readable
   // ReplicationStatus observability endpoint below.
   rpc Topology(TopologyRequest) returns (TopologyReply);
+
+  // Operator observations exchanged by registered replication peers only.
+  rpc ExchangeReplicaVolumes(ReplicaVolume) returns (ReplicaVolumes);
 
   // Replication
   rpc ReplicationStatus(Empty) returns (PayloadReply);
@@ -371,6 +375,19 @@ message QueryReply {
   uint64 affected_rows = 8;
 }
 
+// Server-side bookmark validation and the read execute in the same call.
+message CausalQueryRequest {
+  QueryRequest query = 1;
+  string bookmark = 2;
+  uint64 wait_timeout_ms = 3;
+}
+
+message CausalQueryReply {
+  QueryReply query = 1;
+  uint64 bookmark_wait_us = 2;
+  uint64 execution_us = 3;
+}
+
 message AskRequest {
   string question = 1;
   optional string provider = 2;
@@ -560,6 +577,20 @@ message BatchInsertReply {
 // new protobuf fields, so the wire shape stays identical to the
 // HelloAck-embedded form. See ADR 0008 §4.
 message TopologyRequest {}
+
+message ReplicaVolume {
+  string node_id = 1;
+  optional uint64 total_bytes = 2;
+  optional uint64 available_bytes = 3;
+  optional bool ready = 4;
+  string http_addr = 5;
+  uint64 age_ms = 6;
+}
+
+message ReplicaVolumes {
+  string primary_id = 1;
+  repeated ReplicaVolume nodes = 2;
+}
 
 message TopologyReply {
   bytes topology_bytes = 1;

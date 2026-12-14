@@ -14,6 +14,10 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         Some(reddb_rql::ast::TableSource::Subquery(subquery)) => {
             collect_query_expr_result_cache_scopes(scopes, subquery);
         }
+        Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+            collect_query_expr_result_cache_scopes(scopes, left);
+            collect_query_expr_result_cache_scopes(scopes, right);
+        }
         // Graph-collection TVFs (e.g. `louvain(g)`) read the graph store
         // read-only. The result is now cached (issue #802) and scoped to the
         // graph collection named in the first argument, so any mutation on
@@ -21,7 +25,7 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         // entry via `invalidate_result_cache_for_table`. Non-graph or
         // zero-arg functions contribute no scope.
         Some(reddb_rql::ast::TableSource::Function { name, args, .. }) => {
-            if is_graph_tvf_name(name) {
+            if is_graph_tvf_name(name) || name.eq_ignore_ascii_case("directed_path_edges") {
                 if let Some(graph) = args.first() {
                     cache_scope_insert(scopes, graph);
                 }
@@ -35,6 +39,13 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
             collect_query_expr_result_cache_scopes(scopes, nodes);
             collect_query_expr_result_cache_scopes(scopes, edges);
         }
+        Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
+            collect_query_expr_result_cache_scopes(scopes, anchor);
+            collect_query_expr_result_cache_scopes(scopes, term);
+        }
+        Some(
+            reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
+        ) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
 }
@@ -67,7 +78,16 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
     match expr {
         QueryExpr::Table(query) => {
             collect_table_source_scopes(scopes, query);
-            super::having_exists::visit_having_exists(query, |inner| {
+            for item in &query.select_items {
+                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                    reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+                        if let reddb_rql::ast::Expr::Subquery { query, .. } = expr {
+                            collect_query_expr_result_cache_scopes(scopes, &query.query);
+                        }
+                    });
+                }
+            }
+            super::having_exists::visit_table_exists(query, |inner| {
                 collect_query_expr_result_cache_scopes(scopes, inner);
             });
         }

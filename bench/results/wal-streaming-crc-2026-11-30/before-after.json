@@ -1,0 +1,620 @@
+{
+  "host": "Windows-10-10.0.22621-SP0",
+  "processor": "AMD64 Family 23 Model 113 Stepping 0, AuthenticAMD",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "base_revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+  "candidate_revision": "72de0cc99788349cef373ac1b16083f2368cdf27",
+  "binary_sha256": {
+    "baseline": "ecf3bcc6f48c2ac37a451d3b1669e8062d0c4f3de10611902e8976e6161266e0",
+    "candidate": "fa58fbbfc79b3fa4d2b980cb88de333209e2659472a7d903f04b6fc718a3d79a"
+  },
+  "scope": "synthetic in-memory main-WAL frame decoding, same binary fixture parameters and build profile",
+  "pairs": [
+    {
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 169,
+          "elapsed_ns": 350051800,
+          "ns_per_record": 252.84575513128698
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 32,
+          "elapsed_ns": 360436500,
+          "ns_per_record": 10999.649047851562
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 109,
+          "elapsed_ns": 350570700,
+          "ns_per_record": 1570.4321065080276
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 25,
+          "elapsed_ns": 350215200,
+          "ns_per_record": 6840.140625
+        }
+      },
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 536,
+          "elapsed_ns": 350036300,
+          "ns_per_record": 79.71835919280551
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 39,
+          "elapsed_ns": 355797200,
+          "ns_per_record": 8909.18469551282
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 146,
+          "elapsed_ns": 351677000,
+          "ns_per_record": 1176.1457887414383
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 171,
+          "elapsed_ns": 351790200,
+          "ns_per_record": 1004.5178865131579
+        }
+      }
+    },
+    {
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 544,
+          "elapsed_ns": 350214600,
+          "ns_per_record": 78.5860398236443
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 38,
+          "elapsed_ns": 354616700,
+          "ns_per_record": 9113.29923930921
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 150,
+          "elapsed_ns": 352163200,
+          "ns_per_record": 1146.3645833333333
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 176,
+          "elapsed_ns": 350938100,
+          "ns_per_record": 973.6164439808239
+        }
+      },
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 168,
+          "elapsed_ns": 351175800,
+          "ns_per_record": 255.16749790736608
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 32,
+          "elapsed_ns": 356271300,
+          "ns_per_record": 10872.537231445312
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 108,
+          "elapsed_ns": 350063600,
+          "ns_per_record": 1582.6804832175926
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 354795200,
+          "ns_per_record": 6663.070913461538
+        }
+      }
+    },
+    {
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 168,
+          "elapsed_ns": 351305100,
+          "ns_per_record": 255.2614484514509
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 31,
+          "elapsed_ns": 355272000,
+          "ns_per_record": 11191.78427419355
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 109,
+          "elapsed_ns": 350472500,
+          "ns_per_record": 1569.992205418578
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 356880500,
+          "ns_per_record": 6702.232947716346
+        }
+      },
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 539,
+          "elapsed_ns": 350484300,
+          "ns_per_record": 79.37611878913498
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 38,
+          "elapsed_ns": 353610800,
+          "ns_per_record": 9087.448601973685
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 158,
+          "elapsed_ns": 351117300,
+          "ns_per_record": 1085.0885705102849
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 188,
+          "elapsed_ns": 350164200,
+          "ns_per_record": 909.4607089428191
+        }
+      }
+    },
+    {
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 546,
+          "elapsed_ns": 350053800,
+          "ns_per_record": 78.26222849416209
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 38,
+          "elapsed_ns": 353529100,
+          "ns_per_record": 9085.348992598685
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 152,
+          "elapsed_ns": 351204700,
+          "ns_per_record": 1128.2017758018092
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 177,
+          "elapsed_ns": 351137700,
+          "ns_per_record": 968.6664128707627
+        }
+      },
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 170,
+          "elapsed_ns": 350446200,
+          "ns_per_record": 251.64163028492646
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 33,
+          "elapsed_ns": 358949800,
+          "ns_per_record": 10622.330729166666
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 113,
+          "elapsed_ns": 352473200,
+          "ns_per_record": 1523.062430862832
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 356562700,
+          "ns_per_record": 6696.2646484375
+        }
+      }
+    },
+    {
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 168,
+          "elapsed_ns": 351324200,
+          "ns_per_record": 255.27532668340774
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 32,
+          "elapsed_ns": 359004200,
+          "ns_per_record": 10955.938720703125
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 109,
+          "elapsed_ns": 350290300,
+          "ns_per_record": 1569.1760141915138
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 354949900,
+          "ns_per_record": 6665.976186899038
+        }
+      },
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 545,
+          "elapsed_ns": 350158900,
+          "ns_per_record": 78.42936944524082
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 39,
+          "elapsed_ns": 352580400,
+          "ns_per_record": 8828.635817307691
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 149,
+          "elapsed_ns": 352244500,
+          "ns_per_record": 1154.3247299706377
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 172,
+          "elapsed_ns": 350798200,
+          "ns_per_record": 995.8615325218024
+        }
+      }
+    },
+    {
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 540,
+          "elapsed_ns": 350511700,
+          "ns_per_record": 79.23531991464121
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 39,
+          "elapsed_ns": 354702300,
+          "ns_per_record": 8881.768329326924
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 143,
+          "elapsed_ns": 353276100,
+          "ns_per_record": 1206.2803895323427
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 153,
+          "elapsed_ns": 350805200,
+          "ns_per_record": 1119.552951388889
+        }
+      },
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 169,
+          "elapsed_ns": 351532100,
+          "ns_per_record": 253.9149899454512
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 33,
+          "elapsed_ns": 359968100,
+          "ns_per_record": 10652.465080492424
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 109,
+          "elapsed_ns": 352264900,
+          "ns_per_record": 1578.021520212156
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 362299000,
+          "ns_per_record": 6803.992638221154
+        }
+      }
+    },
+    {
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 176,
+          "elapsed_ns": 351628200,
+          "ns_per_record": 243.88275146484375
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 32,
+          "elapsed_ns": 357265500,
+          "ns_per_record": 10902.877807617188
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 110,
+          "elapsed_ns": 352900700,
+          "ns_per_record": 1566.498135653409
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 361766900,
+          "ns_per_record": 6793.999774639423
+        }
+      },
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 559,
+          "elapsed_ns": 350348200,
+          "ns_per_record": 76.50646557748212
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 39,
+          "elapsed_ns": 358050400,
+          "ns_per_record": 8965.604967948719
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 149,
+          "elapsed_ns": 350811700,
+          "ns_per_record": 1149.6293650377518
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 190,
+          "elapsed_ns": 351142500,
+          "ns_per_record": 902.4015727796053
+        }
+      }
+    },
+    {
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 545,
+          "elapsed_ns": 350289700,
+          "ns_per_record": 78.45866632024082
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 39,
+          "elapsed_ns": 352936900,
+          "ns_per_record": 8837.562600160256
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 148,
+          "elapsed_ns": 350151500,
+          "ns_per_record": 1155.2190007390202
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 175,
+          "elapsed_ns": 351029400,
+          "ns_per_record": 979.4347098214286
+        }
+      },
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 168,
+          "elapsed_ns": 350774700,
+          "ns_per_record": 254.87605503627233
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 32,
+          "elapsed_ns": 356759400,
+          "ns_per_record": 10887.432861328125
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 109,
+          "elapsed_ns": 350540500,
+          "ns_per_record": 1570.296821244266
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 358744700,
+          "ns_per_record": 6737.242713341346
+        }
+      }
+    },
+    {
+      "baseline": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 168,
+          "elapsed_ns": 351566500,
+          "ns_per_record": 255.45138404482887
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 33,
+          "elapsed_ns": 358544200,
+          "ns_per_record": 10610.327888257576
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 111,
+          "elapsed_ns": 351004400,
+          "ns_per_record": 1544.043848536036
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 26,
+          "elapsed_ns": 355178300,
+          "ns_per_record": 6670.265549879808
+        }
+      },
+      "candidate": {
+        "commit": {
+          "records_per_pass": 8192,
+          "bytes_per_pass": 237568,
+          "passes": 536,
+          "elapsed_ns": 350090300,
+          "ns_per_record": 79.73065732130364
+        },
+        "batch": {
+          "records_per_pass": 1024,
+          "bytes_per_pass": 17073152,
+          "passes": 39,
+          "elapsed_ns": 354002700,
+          "ns_per_record": 8864.25030048077
+        },
+        "page": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 16869376,
+          "passes": 134,
+          "elapsed_ns": 351792700,
+          "ns_per_record": 1281.8938753498135
+        },
+        "vector": {
+          "records_per_pass": 2048,
+          "bytes_per_pass": 12679168,
+          "passes": 191,
+          "elapsed_ns": 350371700,
+          "ns_per_record": 895.7064483802357
+        }
+      }
+    }
+  ],
+  "median_ns_per_record": {
+    "batch": {
+      "baseline": 10887.432861328125,
+      "candidate": 8909.18469551282,
+      "median_paired_candidate_over_baseline": 0.8223154589226881
+    },
+    "commit": {
+      "baseline": 254.87605503627233,
+      "candidate": 78.5860398236443,
+      "median_paired_candidate_over_baseline": 0.3110066820245444
+    },
+    "page": {
+      "baseline": 1569.992205418578,
+      "candidate": 1154.3247299706377,
+      "median_paired_candidate_over_baseline": 0.7356691964921969
+    },
+    "vector": {
+      "baseline": 6702.232947716346,
+      "candidate": 973.6164439808239,
+      "median_paired_candidate_over_baseline": 0.14537619490565695
+    }
+  },
+  "pgrust_source_revision": "df8a9bb44e98dc01f54e383affe3980aaaef0d49",
+  "discarded_crc_per_vector_value": {
+    "pairs": 7,
+    "median_ns_per_record": {
+      "batch": {
+        "baseline": 10808.636474609375,
+        "candidate": 9000.03083881579,
+        "median_paired_candidate_over_baseline": 0.8396903177821873
+      },
+      "commit": {
+        "baseline": 254.2324449889053,
+        "candidate": 78.91728587696034,
+        "median_paired_candidate_over_baseline": 0.31473174057377346
+      },
+      "page": {
+        "baseline": 1543.7917898367118,
+        "candidate": 1128.112150493421,
+        "median_paired_candidate_over_baseline": 0.7190355927793729
+      },
+      "vector": {
+        "baseline": 6654.845252403846,
+        "candidate": 16180.326704545454,
+        "median_paired_candidate_over_baseline": 2.4417741633392365
+      }
+    }
+  }
+}

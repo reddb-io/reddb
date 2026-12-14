@@ -1,3 +1,4 @@
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -13,6 +14,9 @@ public final class JdbcClient {
                 + "&ApplicationName=pgwire360-jdbc";
         try (Connection conn = DriverManager.getConnection(url, "reddb", "")) {
             conn.setAutoCommit(true);
+            if (!conn.isValid(5)) {
+                throw new AssertionError("connection validation failed");
+            }
             try (Statement st = conn.createStatement()) {
                 st.execute("CREATE TABLE jdbc_items (id INT, name TEXT)");
             }
@@ -32,6 +36,20 @@ public final class JdbcClient {
                             || !"alice".equals(rs.getString(1))) {
                         throw new AssertionError("select row mismatch");
                     }
+                }
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT name FROM jdbc_items WHERE name = ANY(?)")) {
+                Array array = conn.createArrayOf("text", new String[] {"missing", null, "alice"});
+                try {
+                    ps.setArray(1, array);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next() || !"alice".equals(rs.getString(1)) || rs.next()) {
+                            throw new AssertionError("text array membership mismatch");
+                        }
+                    }
+                } finally {
+                    array.free();
                 }
             }
             try (Statement st = conn.createStatement()) {

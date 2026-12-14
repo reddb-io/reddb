@@ -454,7 +454,7 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
     let paths = ["primary.rdb", "first.rdb", "second.rdb"].map(|name| directory.path().join(name));
     let mut primary = spawn_primary(&paths[0], ports[0], ports[1]);
     wait_for_health(&mut primary, ports[0], "primary");
-    let query = |port, sql, policy| {
+    let query = |port, sql: &str, policy: &str| {
         let body = format!(r#"{{"query":"{sql}","commit_policy":"{policy}"}}"#);
         let (status, reply) = http_request(port, "POST", "/query", Some(&body));
         assert_eq!(status, 200, "{sql}: {reply}");
@@ -483,6 +483,26 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
         let result = query(port, "KV GET counters.hot", "local");
         assert_eq!(result["result"]["records"][0]["values"]["value"], 101);
     }
+    // Both replicas have acknowledged the old counter. This new collection
+    // can only reach them through logical replay, including while empty.
+    let created = query(ports[0], "CREATE KV late", "ack_n=2");
+    assert!(
+        created["bookmark"].is_string(),
+        "CREATE must acknowledge its own LSN"
+    );
+    for port in [ports[0], ports[2], ports[4]] {
+        let catalog = query(port, "SHOW COLLECTIONS WHERE name = 'late'", "local");
+        assert_eq!(catalog["result"]["records"][0]["values"]["model"], "kv");
+    }
+    for (delta, expected) in [(1, 1), (2, 3), (4, 7)] {
+        let sql = format!("KV INCR late.hot BY {delta}");
+        let reply = query(ports[0], &sql, "ack_n=2");
+        assert_eq!(reply["result"]["records"][0]["values"]["value"], expected);
+        for port in [ports[0], ports[2], ports[4]] {
+            let reply = query(port, "KV GET late.hot", "local");
+            assert_eq!(reply["result"]["records"][0]["values"]["value"], expected);
+        }
+    }
     drop(primary);
     drop(replicas);
     for path in paths {
@@ -492,6 +512,13 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
                 .expect("native storage profile"),
         )
         .expect("open without a replication source");
+        for (sql, expected) in [("KV GET late.hot", 7), ("KV INCR late.hot BY 4", 11)] {
+            let reply = runtime.execute_query(sql).expect("recovered late KV");
+            assert_eq!(
+                reply.result.records[0].get("value"),
+                Some(&reddb_types::Value::Integer(expected))
+            );
+        }
         let rows = runtime
             .execute_query("SELECT value FROM counters")
             .expect("live counters");

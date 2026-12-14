@@ -15,6 +15,7 @@ use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
 use crate::storage::transaction::snapshot::{Snapshot, SnapshotRetentionGuard, Xid};
 use reddb_rql::ast::QueryExpr;
+use reddb_rql::modes::detect::split_command_word;
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 
 /// Coarse privilege classification for a statement, computed once at
@@ -198,21 +199,9 @@ pub(crate) fn statement_is_write(query: &str) -> bool {
 }
 
 fn statement_kind(query: &str) -> &'static str {
-    let trimmed = query.trim_start();
-    // Skip a leading line / block comment so the classifier doesn't
-    // misread `/* ... */ SELECT ...` as an unknown statement.
-    let trimmed = if let Some(rest) = trimmed.strip_prefix("--") {
-        rest.split_once('\n')
-            .map(|(_, r)| r)
-            .unwrap_or("")
-            .trim_start()
-    } else {
-        trimmed
-    };
-    let mut tokens = trimmed.split(|c: char| c.is_whitespace() || c == '(' || c == ';');
-    let first = tokens.next().unwrap_or("");
-    let second = tokens.next().unwrap_or("");
+    let (first, rest) = split_command_word(query);
     if first.eq_ignore_ascii_case("KV") {
+        let (second, _) = split_command_word(rest);
         if second.eq_ignore_ascii_case("GET")
             || second.eq_ignore_ascii_case("LIST")
             || second.eq_ignore_ascii_case("WATCH")
@@ -222,6 +211,7 @@ fn statement_kind(query: &str) -> &'static str {
         return "write";
     }
     if first.eq_ignore_ascii_case("VAULT") {
+        let (second, _) = split_command_word(rest);
         if second.eq_ignore_ascii_case("GET")
             || second.eq_ignore_ascii_case("REVEAL")
             || second.eq_ignore_ascii_case("UNSEAL")
@@ -312,6 +302,7 @@ fn classify_lock_intent(query: &str) -> LockIntent {
 }
 
 pub(super) struct StatementExecutionFrame {
+    sql_time_ms: i64,
     branch: Option<Arc<reddb_engine::transaction::read::BranchReadView>>,
     tx_local_tenant: Option<Option<String>>,
     snapshot: Snapshot,
@@ -322,6 +313,7 @@ pub(super) struct StatementExecutionFrame {
     cache_data_epoch: Option<u64>,
     cache_revision: u64,
     is_volatile_query: bool,
+    has_volatile_plan: bool,
     cache_safe: bool,
     /// Effective tenant captured at frame-build time after WITHIN /
     /// SET LOCAL TENANT / SET TENANT resolution. Stored on the frame
@@ -363,7 +355,25 @@ pub(super) struct StatementExecutionFrame {
     row_arena: Rc<RefCell<super::query_exec::RowBufferArena>>,
 }
 
+thread_local! {
+    static SQL_TIME_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn sql_transaction_timestamp_ms() -> i64 {
+    SQL_TIME_MS
+        .with(|time| time.get())
+        .unwrap_or_else(reddb_engine::query::runtime::temporal::current_unix_ms)
+}
+
+struct SqlTimeGuard(Option<i64>);
+impl Drop for SqlTimeGuard {
+    fn drop(&mut self) {
+        SQL_TIME_MS.with(|time| time.set(self.0));
+    }
+}
+
 pub(super) struct StatementFrameGuards {
+    _sql_time: SqlTimeGuard,
     _tx_local_guard: TxLocalTenantGuard,
     _config_snapshot_guard: ConfigSnapshotGuard,
     _secret_store_guard: SecretStoreGuard,
@@ -417,13 +427,47 @@ impl<'a> StatementIdentity<'a> {
     }
 }
 
+// Activating the durable result cache can write WAL and validate the embedded
+// artifact. A plain count that already has a resident projection can answer
+// without that I/O. The ordinary statement frame still supplies auth and MVCC.
+fn cold_cache_count(runtime: &RedDBRuntime, sql: &str) -> bool {
+    let store = runtime.db().store();
+    if store.config().embedded_wal_path.is_none()
+        || store.result_cache_format_fenced()
+        || !sql
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b"count"))
+    {
+        return false;
+    }
+    let Ok(parsed) = reddb_rql::parser::parse(sql) else {
+        return false;
+    };
+    let QueryExpr::Table(table) = parsed.query else {
+        return false;
+    };
+    parsed.with_clause.is_none()
+        && super::query_exec::is_scalar_count_query(&table)
+        && table.where_expr.is_none()
+        && table.filter.is_none()
+        && table.having_expr.is_none()
+        && table.having.is_none()
+        && table.as_of.is_none()
+        && table.expand.is_none()
+        && table.order_by.is_empty()
+        && current_tenant().is_none()
+        && !runtime.is_rls_enabled(&table.table)
+        && store.try_resident_row_count(&table.table, None).is_some()
+}
+
 impl StatementExecutionFrame {
     pub(super) fn build(
         runtime: &RedDBRuntime,
         identity_source: StatementIdentity<'_>,
     ) -> RedDBResult<Self> {
         let query = identity_source.text();
-        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query));
+        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query) && !cold_cache_count(runtime, query));
         let (cache_data_epoch, cache_revision) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => runtime.result_cache_snapshot(),
             StatementIdentity::Text(_)
@@ -479,11 +523,16 @@ impl StatementExecutionFrame {
             || graph_insert_xid.is_some()
             || branch.is_some()
             || hidden_writers_only;
+        let has_volatile_plan = match identity_source {
+            StatementIdentity::Text(_) | StatementIdentity::UncachedText(_) => {
+                query_has_volatile_builtin(query) || query_is_ask_statement(query)
+            }
+            StatementIdentity::Expr(_) => true,
+        };
         let (cache_key, is_volatile_query) = match identity_source {
-            StatementIdentity::Text(_) if uses_result_cache => (
-                result_cache_key(query),
-                query_has_volatile_builtin(query) || query_is_ask_statement(query),
-            ),
+            StatementIdentity::Text(_) if uses_result_cache => {
+                (result_cache_key(query), has_volatile_plan)
+            }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
             // or written to, and `is_volatile_query` is set so
@@ -494,7 +543,8 @@ impl StatementExecutionFrame {
         };
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
-        let cache_safe = as_of_floor.is_none()
+        let cache_safe = !super::execution_context::UncachedResults::active()
+            && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
             && runtime.result_cache_safe(conn_id);
@@ -522,19 +572,20 @@ impl StatementExecutionFrame {
         // sites refuse on `None`.
         let visible_collections = match (runtime.inner.auth_store.read().clone(), identity.as_ref())
         {
-            (Some(store), Some((principal, role))) => {
-                let collections = runtime.inner.db.store().list_collections();
-                Some(store.visible_collections_for_scope(
-                    effective_scope.as_deref(),
-                    *role,
-                    principal,
-                    &collections,
-                ))
-            }
+            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                &runtime.inner.db.snapshot(),
+                &store,
+                effective_scope.as_deref(),
+                *role,
+                principal,
+            )),
             _ => None,
         };
 
         Ok(Self {
+            sql_time_ms: tx_context
+                .as_ref()
+                .map_or_else(sql_transaction_timestamp_ms, |txn| txn.started_unix_ms),
             branch,
             tx_local_tenant,
             snapshot,
@@ -545,6 +596,7 @@ impl StatementExecutionFrame {
             cache_data_epoch,
             cache_revision,
             is_volatile_query,
+            has_volatile_plan,
             cache_safe,
             effective_scope,
             identity,
@@ -569,9 +621,10 @@ impl StatementExecutionFrame {
 
     pub(super) fn install(&self, runtime: &RedDBRuntime) -> StatementFrameGuards {
         StatementFrameGuards {
+            _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
             _tx_local_guard: TxLocalTenantGuard::install(self.tx_local_tenant.clone()),
             _config_snapshot_guard: ConfigSnapshotGuard::install(
-                Arc::clone(&runtime.inner.db),
+                runtime.inner.db.snapshot(),
                 runtime.inner.auth_store.read().clone(),
             ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
@@ -648,13 +701,28 @@ impl StatementExecutionFrame {
         result: &RuntimeQueryResult,
         scopes: HashSet<String>,
     ) {
-        if self.should_write_result_cache(result) {
+        self.write_result_cache_for_query(runtime, result, scopes, None);
+    }
+
+    pub(super) fn write_result_cache_for_query(
+        &self,
+        runtime: &RedDBRuntime,
+        result: &RuntimeQueryResult,
+        scopes: HashSet<String>,
+        range: Option<crate::storage::unified::store::ResultCacheRange>,
+    ) {
+        if self.should_write_result_cache(result)
+            && !scopes
+                .iter()
+                .any(|scope| runtime.db().collection_has_timed_visibility(scope))
+        {
             runtime.put_result_cache_entry(
                 self.cache_key(),
                 RuntimeResultCacheEntry {
                     result: result.clone(),
                     cached_at: std::time::Instant::now(),
                     scopes,
+                    range,
                     data_epoch: self.cache_data_epoch.unwrap_or(0),
                 },
                 self.cache_data_epoch,
@@ -669,9 +737,8 @@ impl StatementExecutionFrame {
         // and result cache (rare workload — perf optimization is a
         // follow-up). Inlining substitutes every CTE reference with
         // its body as a subquery in FROM, after which the existing
-        // subquery-in-FROM machinery handles execution. Recursive
-        // CTEs are rejected explicitly until fixpoint execution wires
-        // through the runtime.
+        // subquery-in-FROM machinery handles execution. Recursive CTEs
+        // retain a source that the executor materializes in this snapshot.
         if !has_with_prefix(query) {
             return Ok(None);
         }
@@ -700,27 +767,18 @@ impl StatementExecutionFrame {
 
         // ── Plan cache: reuse only exact-query ASTs ──
         //
-        // DML statements (INSERT/UPDATE/DELETE) almost always have unique literal
-        // values, so caching them burns CPU on eviction bookkeeping (Vec::remove(0)
-        // shifts the entire LRU list) with zero hit rate. Skip the cache entirely
-        // Plan cache applies to statements whose shape can be
-        // normalised + rebound (`UPDATE t SET x=? WHERE _entity_id=?`
-        // reuses the same plan across thousands of varying literals).
-        // INSERT is still bypassed — its shape changes per column set
-        // and bulk paths don't go through here anyway.
-        let first_word = query
-            .trim()
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let is_insert = first_word == "INSERT";
+        // Plan cache applies to SELECT, UPDATE, DELETE, and single-row INSERT
+        // statements whose shape can be normalized + rebound across varying
+        // literals. Multi-row bulk INSERTs (> 2 KiB) bypass the plan cache so
+        // large VALUES payloads don't churn the LRU or burn normalization time.
+        let is_bulk_insert =
+            query.len() > 2048 && split_command_word(query).0.eq_ignore_ascii_case("INSERT");
         // #1370 — volatile queries ($config / $secret resolve mutable runtime
         // state at execution time) must bypass the plan cache too. A cached
         // optimized plan drops the live `$config` resolution, so a later
         // `SET CONFIG` would be ignored and the query would serve a stale value.
         // Re-parse fresh every time so the resolver runs against current state.
-        let bypass_plan_cache = is_insert || self.is_volatile_query;
+        let bypass_plan_cache = is_bulk_insert || self.has_volatile_plan;
 
         // Fused normalize+extract: one byte-scan produces both the
         // cache_key AND the literal bindings. Saves a second Lexer
@@ -730,7 +788,17 @@ impl StatementExecutionFrame {
         let (cache_key, prescan_binds) = if bypass_plan_cache {
             (String::new(), Vec::new())
         } else {
-            crate::storage::query::planner::cache_key::normalize_and_extract(query)
+            let (shape, binds) =
+                crate::storage::query::planner::cache_key::normalize_and_extract(query);
+            // A comparison can fold unary minus into its literal, while an
+            // arithmetic expression can retain the operator in its AST. The
+            // lexical binds contain only the magnitude. Cache the parsed SQL
+            // by exact text when an operator minus survives normalization.
+            if shape.contains('-') {
+                (query.to_owned(), Vec::new())
+            } else {
+                (shape, binds)
+            }
         };
 
         let expr = if bypass_plan_cache {
@@ -786,7 +854,9 @@ impl StatementExecutionFrame {
                 // Cache miss — parse, parameterize, store.
                 let parsed =
                     parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
-                let (cached_expr, parameter_count) = if let Some(prepared) =
+                let (cached_expr, parameter_count) = if prescan_binds.is_empty() {
+                    (parsed.clone(), 0)
+                } else if let Some(prepared) =
                     crate::storage::query::planner::shape::parameterize_query_expr(&parsed)
                 {
                     (prepared.shape, prepared.parameter_count)
@@ -911,6 +981,23 @@ impl StatementExecutionFrame {
         let Some((global_mode, coll_mode)) = intent_lock_modes_for(expr) else {
             return Ok(None);
         };
+        let needs_catalog_exclusive = coll_mode == LockMode::Exclusive
+            || matches!(expr, QueryExpr::CreateIndex(q) if q.concurrently);
+        if !needs_catalog_exclusive
+            && matches!(
+                global_mode,
+                LockMode::IntentShared | LockMode::IntentExclusive
+            )
+            && matches!(
+                coll_mode,
+                LockMode::IntentShared | LockMode::IntentExclusive
+            )
+        {
+            if let Some(guard) = LockerGuard::try_fast_intent(runtime.inner.lock_manager.clone(), 2)
+            {
+                return Ok(Some(guard));
+            }
+        }
         // A failed acquire (timeout, deadlock) used to be discarded and the
         // statement ran unlocked (#2376). Fail it instead; the client retries.
         let acquire = |guard: &mut LockerGuard, resource: Resource, mode: LockMode| {
@@ -926,7 +1013,7 @@ impl StatementExecutionFrame {
         // shared catalog state the collection lock does not cover: the
         // system collections, the physical metadata and a full-store
         // `persist()`. Serialise all DDL on the catalog (#2376).
-        if coll_mode == LockMode::Exclusive {
+        if needs_catalog_exclusive {
             acquire(&mut guard, Resource::Catalog, LockMode::Exclusive)?;
         }
         for collection in collections_referenced(expr) {
@@ -1105,15 +1192,13 @@ impl RedDBRuntime {
             |context| context.snapshot.clone(),
         );
         let visible_collections = match (self.inner.auth_store.read().clone(), identity.as_ref()) {
-            (Some(store), Some((principal, role))) => {
-                let collections = self.inner.db.store().list_collections();
-                Some(store.visible_collections_for_scope(
-                    tenant.as_deref(),
-                    *role,
-                    principal,
-                    &collections,
-                ))
-            }
+            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                &self.inner.db.snapshot(),
+                &store,
+                tenant.as_deref(),
+                *role,
+                principal,
+            )),
             _ => None,
         };
         EffectiveScope {
@@ -1279,7 +1364,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn result_cache_safe(&self, conn_id: u64) -> bool {
+    pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
         let has_unsafe_xids = self
             .inner
             .transaction_state
@@ -1444,6 +1529,39 @@ mod tests {
     fn reset_thread_locals() {
         clear_current_tenant();
         clear_current_auth_identity();
+    }
+
+    #[test]
+    fn sql_comments_and_whitespace_preserve_results() {
+        reset_thread_locals();
+        let rt = fresh_runtime();
+        rt.execute_query("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+            .expect("create users");
+        rt.execute_query("INSERT INTO users (id) VALUES (1)")
+            .expect("seed users");
+        let cte = "/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t";
+        for sql in [
+            "/* report */ SELECT id FROM users",
+            "-- report\r\nSELECT id FROM users",
+            cte,
+        ] {
+            let rows = rt.execute_query(sql).expect("read users").result.records;
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(1)));
+        }
+        let plan = rt.explain_query(cte).expect("explain CTE");
+        assert_eq!(plan.cte_materializations, ["t"]);
+        rt.execute_query("INSERT\tINTO users (id) VALUES (2)")
+            .expect("insert with tab separator");
+        let sql = "-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1";
+        for id in [2, 1] {
+            let value = reddb_types::Value::Integer(id);
+            let result = rt
+                .execute_query_with_params(sql, std::slice::from_ref(&value))
+                .expect("bind CTE query");
+            assert_eq!(result.result.records.len(), 1);
+            assert_eq!(result.result.records[0].get("id"), Some(&value));
+        }
     }
 
     #[test]
@@ -2081,6 +2199,17 @@ mod tests {
 
         let cases = [
             ("SELECT 1", Privilege::Read, LockIntent::Shared),
+            (
+                "/* report */ -- note\nSELECT 1",
+                Privilege::Read,
+                LockIntent::Shared,
+            ),
+            ("KV /* note */ GET key", Privilege::Read, LockIntent::Shared),
+            (
+                "/* report */ INSERT\tINTO t (id) VALUES (1)",
+                Privilege::Write,
+                LockIntent::Exclusive,
+            ),
             ("LIST KV settings", Privilege::Read, LockIntent::Shared),
             (
                 "KV GET settings.feature",
@@ -2450,4 +2579,23 @@ mod tests {
             "expr frame must never serve from the result cache"
         );
     }
+}
+
+/// The collections a principal may read for AI and search scopes. The grant
+/// engine decides per collection; system collections (`red`, `red.*`, the
+/// retired `red_config`) are then removed for a non-admin, after the shared
+/// per-principal cache, by the same rule as sensitive config redaction.
+fn scope_visible_collections(
+    db: &crate::storage::RedDB,
+    store: &crate::auth::store::AuthStore,
+    tenant: Option<&str>,
+    role: crate::auth::Role,
+    principal: &str,
+) -> std::collections::HashSet<String> {
+    let collections = db.store().list_collections();
+    let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
+    if !role.can_admin() {
+        visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
+    }
+    visible
 }

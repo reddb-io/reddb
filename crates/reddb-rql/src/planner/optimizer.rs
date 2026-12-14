@@ -224,6 +224,8 @@ impl JoinReorderingPass {
                 left,
                 right,
                 join_type,
+                lateral,
+                using_columns,
                 on,
                 filter,
                 group_by,
@@ -231,6 +233,8 @@ impl JoinReorderingPass {
                 order_by,
                 limit,
                 offset,
+                limit_param,
+                offset_param,
                 return_items,
                 return_,
             } = query;
@@ -238,6 +242,8 @@ impl JoinReorderingPass {
                 left: right,
                 right: left,
                 join_type,
+                lateral,
+                using_columns,
                 on: swap_condition(on),
                 filter,
                 group_by,
@@ -245,6 +251,8 @@ impl JoinReorderingPass {
                 order_by,
                 limit,
                 offset,
+                limit_param,
+                offset_param,
                 return_items,
                 return_,
             })
@@ -565,6 +573,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         })
     }
 
@@ -603,6 +613,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let large = QueryExpr::Table(TableQuery {
@@ -626,12 +638,16 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let join = QueryExpr::Join(JoinQuery {
             left: Box::new(large.clone()),
             right: Box::new(small.clone()),
             join_type: JoinType::Inner,
+            lateral: false,
+            using_columns: Vec::new(),
             on: JoinCondition {
                 left_field: FieldRef::TableColumn {
                     table: "large".to_string(),
@@ -648,6 +664,8 @@ mod tests {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         });
@@ -681,6 +699,8 @@ mod tests {
             left: Box::new(large),
             right: Box::new(small),
             join_type: JoinType::Inner,
+            lateral: false,
+            using_columns: Vec::new(),
             on: JoinCondition {
                 left_field: FieldRef::TableColumn {
                     table: "large".to_string(),
@@ -697,6 +717,8 @@ mod tests {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         });

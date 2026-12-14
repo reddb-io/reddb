@@ -103,7 +103,7 @@ impl KvAtomicOps<'_> {
         let result = stored.and_then(|()| {
             self.runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|error| RedDBError::Internal(error.to_string()))
@@ -116,7 +116,7 @@ impl KvAtomicOps<'_> {
         manager.commit(writer_xid);
         self.runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .pending_vault_versions
             .write()
@@ -259,7 +259,7 @@ impl RedDBRuntime {
     }
 
     fn store_vault_write(&self, write: &mut PendingVaultWrite) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if let (Some(branch), Some(previous)) = (write.entity.branch_version(), write.previous_id) {
             let mut old = store
                 .try_get(&write.collection, previous, usize::MAX)?
@@ -299,7 +299,7 @@ impl RedDBRuntime {
 
     fn remove_applied_vault_writes(&self, writes: &[PendingVaultWrite]) -> RedDBResult<()> {
         // These live-only rows never entered pager trees or a committed WAL.
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for write in writes.iter().filter(|write| write.applied) {
             if let Some(manager) = store.get_collection(&write.collection) {
                 manager
@@ -333,7 +333,7 @@ impl RedDBRuntime {
         if let Some(writes) = writes {
             for write in writes {
                 self.inner
-                    .db
+                    .db.snapshot()
                     .store()
                     .pending_vault_versions
                     .write()
@@ -422,7 +422,7 @@ mod tests {
             runtime
                 .execute_query("SET SECRET absent = 'pending-new-key'")
                 .unwrap();
-            let vault_store = runtime.inner.db.store();
+            let vault_store = runtime.inner.db.snapshot().store();
             let _publication = vault_store.vault_publication_lock.lock();
             let _: RedDBResult<_> =
                 runtime
@@ -432,7 +432,7 @@ mod tests {
                         runtime.prepare_pending_vault_writes(121, context)?;
                         // Exercise both an incidental pager flush and a full checkpoint
                         // exactly after materialization, before COMMIT's WAL append.
-                        runtime.inner.db.store().pager().unwrap().flush().unwrap();
+                        runtime.inner.db.snapshot().store().pager().unwrap().flush().unwrap();
                         runtime.checkpoint()?;
                         if !operational {
                             runtime.publish_serverless_generation()?;

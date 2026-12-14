@@ -1,0 +1,216 @@
+diff --git a/crates/reddb-file/src/embedded.rs b/crates/reddb-file/src/embedded.rs
+index b3f1ab0be..7b02f770e 100644
+--- a/crates/reddb-file/src/embedded.rs
++++ b/crates/reddb-file/src/embedded.rs
+@@ -7,6 +7,14 @@
+ use crate::vfs::VfsFile;
+ use std::io::SeekFrom;
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++static UPDATE_BENCH_WAL_BYTES: AtomicU64 = AtomicU64::new(0);
++
++#[doc(hidden)]
++pub fn update_bench_wal_bytes() -> u64 {
++    UPDATE_BENCH_WAL_BYTES.load(Ordering::Relaxed)
++}
+
+ #[cfg(all(
+     feature = "full",
+@@ -1284,6 +1292,7 @@ fn append_file(
+     // checksum pass. Normal open/read/scrub always verify snapshot bytes;
+     // this reuse is not a substitute for detecting bit rot on read.
+     let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
++    UPDATE_BENCH_WAL_BYTES.fetch_add(encoded_len, Ordering::Relaxed);
+     Ok(PublishedAppend {
+         open: next_open,
+         #[cfg(feature = "full")]
+diff --git a/crates/reddb-server/src/runtime/impl_dml.rs b/crates/reddb-server/src/runtime/impl_dml.rs
+index 19c482a90..0cddeed3c 100644
+--- a/crates/reddb-server/src/runtime/impl_dml.rs
++++ b/crates/reddb-server/src/runtime/impl_dml.rs
+@@ -1976,6 +1976,7 @@ impl RedDBRuntime {
+         raw_query: &str,
+         query: &UpdateQuery,
+     ) -> RedDBResult<RuntimeQueryResult> {
++        let _update_bench = super::impl_dml_batch::UpdateBenchProbe::start();
+         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+         let branch_store = self.db().store();
+         let _branch_publication = (self.vcs_is_versioned(&query.table)?
+diff --git a/crates/reddb-server/src/runtime/impl_dml_batch.rs b/crates/reddb-server/src/runtime/impl_dml_batch.rs
+index a89961e28..4fb6cbfb0 100644
+--- a/crates/reddb-server/src/runtime/impl_dml_batch.rs
++++ b/crates/reddb-server/src/runtime/impl_dml_batch.rs
+@@ -12,6 +12,70 @@ use super::*;
+ use crate::application::entity::AppliedEntityMutation;
+ use crate::application::ports::entity_row_fields_snapshot;
+
++// Local instrumentation for the versioned UPDATE benchmark.
++thread_local! {
++    static UPDATE_BENCH_NS: std::cell::Cell<Option<[u64; 5]>> = const {
++        std::cell::Cell::new(None)
++    };
++}
++
++pub(super) struct UpdateBenchProbe(std::time::Instant, u64);
++
++impl UpdateBenchProbe {
++    pub(super) fn start() -> Option<Self> {
++        UPDATE_BENCH_NS.with(|cell| {
++            if cell.get().is_some() {
++                return None;
++            }
++            cell.set(Some([0; 5]));
++            Some(Self(
++                std::time::Instant::now(),
++                update_bench_wal_bytes(),
++            ))
++        })
++    }
++}
++
++impl Drop for UpdateBenchProbe {
++    fn drop(&mut self) {
++        let total_ns = self.0.elapsed().as_nanos();
++        let Some([persist, secondary, ordered, equality, cdc]) =
++            UPDATE_BENCH_NS.with(std::cell::Cell::take)
++        else {
++            return;
++        };
++        let wal = update_bench_wal_bytes().saturating_sub(self.1);
++        eprintln!(
++            "versioned_update_probe {{\"total_ns\":{total_ns},\"persist_ns\":{persist},\"secondary_ns\":{secondary},\"ordered_ns\":{ordered},\"equality_ns\":{equality},\"cdc_ns\":{cdc},\"wal_bytes\":{wal}}}"
++        );
++    }
++}
++
++fn update_bench_wal_bytes() -> u64 {
++    reddb_file::embedded::update_bench_wal_bytes()
++        + crate::storage::wal::writer::update_bench_wal_bytes()
++}
++
++pub(super) struct UpdateBenchPhase(std::time::Instant, usize);
++
++impl UpdateBenchPhase {
++    pub(super) fn start(slot: usize) -> Option<Self> {
++        UPDATE_BENCH_NS.with(|cell| cell.get().map(|_| Self(std::time::Instant::now(), slot)))
++    }
++}
++
++impl Drop for UpdateBenchPhase {
++    fn drop(&mut self) {
++        let elapsed = self.0.elapsed().as_nanos() as u64;
++        UPDATE_BENCH_NS.with(|cell| {
++            if let Some(mut times) = cell.get() {
++                times[self.1] += elapsed;
++                cell.set(Some(times));
++            }
++        });
++    }
++}
++
+ #[derive(Default)]
+ pub(crate) struct DeleteBatchResult {
+     pub(crate) affected: u64,
+@@ -285,6 +349,7 @@ impl RedDBRuntime {
+             &applied[0].collection,
+             super::index_store::MutationTestPhase::BeforeEvents,
+         );
++        let _cdc = UpdateBenchPhase::start(4);
+         let mut lsns = Vec::with_capacity(applied.len());
+         for item in applied {
+             let lsn = self.cdc_emit_prebuilt(
+@@ -304,6 +369,7 @@ impl RedDBRuntime {
+         &self,
+         applied: &[AppliedEntityMutation],
+     ) -> RedDBResult<()> {
++        let _persist = UpdateBenchPhase::start(0);
+         // One item cannot amortize a WAL append. Transactions and event-enabled
+         // statements already own their capture. Otherwise publish this bounded
+         // chunk with one durable WAL append,
+@@ -327,6 +393,7 @@ impl RedDBRuntime {
+     }
+
+     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
++        let _secondary = UpdateBenchPhase::start(1);
+         if applied.pre_mutation_fields.is_empty() {
+             return Ok(());
+         }
+diff --git a/crates/reddb-server/src/runtime/index_store.rs b/crates/reddb-server/src/runtime/index_store.rs
+index 0321c246d..9e065f69b 100644
+--- a/crates/reddb-server/src/runtime/index_store.rs
++++ b/crates/reddb-server/src/runtime/index_store.rs
+@@ -2244,9 +2244,14 @@ impl IndexStore {
+         entity_id: EntityId,
+         fields: &[(String, Value)],
+     ) -> Result<(), String> {
+-        self.paged_btree_overlay_insert(collection, entity_id, fields)?;
+-        self.hash
+-            .paged_overlay_insert(collection, entity_id, fields);
++        {
++            let _ordered = super::impl_dml_batch::UpdateBenchPhase::start(2);
++            self.paged_btree_overlay_insert(collection, entity_id, fields)?;
++        }
++        {
++            let _equality = super::impl_dml_batch::UpdateBenchPhase::start(3);
++            self.hash.paged_overlay_insert(collection, entity_id, fields);
++        }
+         let registry = self.registry.read();
+         for idx in registry.values() {
+             if idx.collection != collection || self.index_is_paged(idx) {
+@@ -2333,10 +2338,15 @@ impl IndexStore {
+         entity_id: EntityId,
+         fields: &[(String, Value)],
+     ) -> Result<(), String> {
+-        self.paged_btree_overlay_delete(collection, entity_id, fields)?;
+-        self.hash
+-            .paged_overlay_delete(collection, entity_id, fields);
+-        self.hash.note_paged_retired(collection, entity_id);
++        {
++            let _ordered = super::impl_dml_batch::UpdateBenchPhase::start(2);
++            self.paged_btree_overlay_delete(collection, entity_id, fields)?;
++        }
++        {
++            let _equality = super::impl_dml_batch::UpdateBenchPhase::start(3);
++            self.hash.paged_overlay_delete(collection, entity_id, fields);
++            self.hash.note_paged_retired(collection, entity_id);
++        }
+         let registry = self.registry.read();
+         for idx in registry.values() {
+             if idx.collection != collection || self.index_is_paged(idx) {
+diff --git a/crates/reddb-server/src/storage/wal/writer.rs b/crates/reddb-server/src/storage/wal/writer.rs
+index 895d4265e..7e5f203b1 100644
+--- a/crates/reddb-server/src/storage/wal/writer.rs
++++ b/crates/reddb-server/src/storage/wal/writer.rs
+@@ -2,8 +2,15 @@ use super::record::WalRecord;
+ use reddb_file::{OpenMode, StdVfs, Vfs, VfsFile};
+ use std::io::{self, SeekFrom};
+ use std::path::Path;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+
++static UPDATE_BENCH_WAL_BYTES: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn update_bench_wal_bytes() -> u64 {
++    UPDATE_BENCH_WAL_BYTES.load(Ordering::Relaxed)
++}
++
+ /// User-space buffer size for the WAL writer.
+ ///
+ /// Chosen so that ~5 000 small records (Begin/Commit ≈ 21 bytes,
+@@ -324,6 +331,7 @@ impl<V: Vfs> WalWriter<V> {
+     pub fn append(&mut self, record: &WalRecord) -> io::Result<u64> {
+         let bytes = record.encode();
+         self.file.write_all(&bytes)?;
++        UPDATE_BENCH_WAL_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+
+         let record_lsn = self.current_lsn;
+         self.current_lsn += bytes.len() as u64;
+@@ -345,6 +353,7 @@ impl<V: Vfs> WalWriter<V> {
+     /// counter; this method just appends and advances.
+     pub fn append_bytes(&mut self, bytes: &[u8]) -> io::Result<u64> {
+         self.file.write_all(bytes)?;
++        UPDATE_BENCH_WAL_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+         let record_lsn = self.current_lsn;
+         self.current_lsn += bytes.len() as u64;
+         self.ensure_preallocated()?;

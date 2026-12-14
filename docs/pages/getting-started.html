@@ -1,0 +1,33 @@
+<h1>Getting started</h1>
+<p class="lead">RedDB is a multi-model database. You can store data in several forms within one database and choose how to query each collection.</p>
+<h2 id="collections">What is a collection?</h2>
+<p>A <strong>collection</strong> is a named set of records. Its <strong>model</strong> determines how those records are organized and which operations you can use. A table stores rows with named columns. A document collection stores documents with nested fields. A graph stores nodes and the edges that connect them.</p>
+<p>Choose a model based on how you will read and write the data. The <a href="{{page:collection-models}}">collection model guide</a> covers the supported models, their creation statements and how to inspect existing collections in <code>red.collections</code>.</p>
+<h2 id="learn">Types, queries and the engine</h2>
+<p>When you define a table, each column has a <strong>type</strong> that determines which values it accepts. Use the <a href="{{page:types}}">type reference</a> for SQL declarations and accepted inputs.</p>
+<p>Use the <a href="{{page:reference}}">query reference</a> to check an operation’s arguments and the rows it returns. The <a href="{{page:engine}}">engine guide</a> explains how RedDB selects a graph path or searches a vector index. For an AI prototype that retrieves records by similarity, start with <a href="{{page:collection-models}}#vectors">vector collections</a>, then read how the <a href="{{page:algorithms/vectors/hnsw}}">HNSW index</a> finds candidates.</p>
+<h2 id="deployments">Where RedDB runs</h2>
+<p>Use <a href="{{page:deploy-embedded}}">embedded mode</a> to open the database in your application process. Use a <a href="{{page:deploy-server}}">server</a> when clients connect over the network. A server can act as a primary and replicate writes to read replicas.</p>
+<p>In a <a href="{{page:deploy-cluster}}">cluster</a>, nodes share responsibility for different ranges of a collection. In <a href="{{page:deploy-serverless}}">serverless mode</a>, compute can stop and another instance can recover database state from remote storage.</p>
+<p>To self-host, <a href="#install">install the binary</a> or <a href="{{page:deploy-server}}#container">run the container</a>. For managed hosting, create a database on <a href="https://reddb.io/">RedDB Cloud</a> and use its connection details with a <a href="{{page:drivers}}">language driver</a>.</p>
+<h2 id="browser">Run SQL in your browser</h2>
+<p>These examples run RedDB {{browserVersion}} in your browser using WebAssembly. Select <strong>Run example</strong> to return a literal value without opening a database file.</p>
+{{example:first}}
+<p>The Data Explorer shows one row with <code>LIS</code> in the <code>airport_code</code> column. Select <strong>View query in console</strong> to inspect the SQL and its execution time.</p>
+<h2 id="examples">Explore airport data</h2>
+<p>Open <a href="{{page:collection-models}}#airport-tables">the airport table example</a> to query stored records. The first time an example needs the airport dataset, the Data Explorer asks you to create a local database. Once you confirm, RedDB loads the sample into this browser’s storage and reopens it on later visits.</p>
+<p>For a smaller experiment, <a href="{{page:route-selection}}">compare BFS and Dijkstra on four airports</a>. Each run creates a fresh graph in memory, so you can change a fare and try again.</p>
+<h2 id="install">Install the CLI</h2>
+<p>Download the <code>red</code> executable for your operating system and CPU architecture from the <a href="https://github.com/reddb-io/reddb/releases/latest">latest RedDB release</a>. Rename the binary to <code>red</code> (<code>red.exe</code> on Windows) and place it in a directory on your <code>PATH</code>. On Linux, make it executable with <code>chmod +x red</code> before moving it. Verify the installation in a terminal.</p>
+<pre><code>red version</code></pre>
+<h2 id="start">Start a local server</h2>
+<p>In a writable directory, start RedDB on the loopback address. RedDB creates <code>first-query.rdb</code> in that directory. Leave the server running while you connect.</p>
+<pre><code>red server --path ./first-query.rdb --bind 127.0.0.1:5050</code></pre>
+<h2 id="query">Query with the CLI</h2>
+<p>Open a second terminal and send the same SQL to the server. The response contains one record with <code>airport_code</code> set to <code>LIS</code>.</p>
+<pre><code>red connect --query "SELECT 'LIS' AS airport_code" 127.0.0.1:5050</code></pre>
+<p>To stop the server, press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the first terminal.</p>
+<p>To connect with <code>psql</code> or Go’s <code>pgx</code> driver, follow <a href="{{page:postgresql}}">PostgreSQL connections</a> to start a PostgreSQL listener and use its connection URI.</p>
+<h2 id="license">License and permitted use</h2>
+<p>RedDB is distributed under the Business Source License 1.1 (BSL). It allows copying, modification, redistribution and non-production use. The additional grant covers uses such as development, education, internal production and self-hosting your organization’s own data. Keep the license with original and modified copies.</p>
+<p>A commercial service that lets third parties define or query their own data through RedDB can fall within the license’s definition of a Database Service. Operating such a service requires a separate commercial license during the BSL period. For each version the license changes to GNU AGPLv3 on the earlier of its stated change date and the fourth anniversary of its first public distribution. Version {{serverVersion}} lists June 22, 2030. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/LICENSE">Read the grant, definition and dates for this release</a>.</p>

@@ -157,7 +157,9 @@ async function startNode(protocol, node, membership, calls) {
     server = tcpServer((socket) => socket.on('data', wireSession(node, membership, calls, (bytes) => socket.write(bytes))))
   }
   const sockets = new Set()
+  let connections = 0
   server.on('connection', (socket) => {
+    connections++
     sockets.add(socket)
     socket.on('error', () => {})
     socket.on('close', () => sockets.delete(socket))
@@ -166,6 +168,7 @@ async function startNode(protocol, node, membership, calls) {
   await once(server, 'listening')
   return {
     address: `${protocol}://127.0.0.1:${server.address().port}${protocol === 'http' ? '/cluster-a' : protocol === 'ws' ? '/cluster-a/socket' : ''}`,
+    get connections() { return connections },
     async close() {
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))
@@ -205,6 +208,56 @@ for (const [protocol, factory, runtime] of [
       await db?.close()
       await primary.close()
       await replica.close()
+    }
+  })
+}
+
+async function startLoginServer() {
+  const server = httpServer(async (request, response) => {
+    for await (const _ of request) { /* drain */ }
+    login.count++
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ ok: true, token: 'test-token', username: 'svc', role: 'write', expires_at: Date.now() + 3_600_000 }))
+  })
+  const login = { count: 0 }
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  login.url = `http://127.0.0.1:${server.address().port}/auth/login`
+  login.close = () => new Promise((resolve) => server.close(resolve))
+  return login
+}
+
+for (const [protocol, factory, runtime] of [
+  ['http', connect, 'Node'], ['grpc', connect, 'Node'], ['red', connect, 'Node'], ['ws', connect, 'Node'],
+  ['http', browserConnect, 'browser'], ['ws', browserConnect, 'browser'],
+]) {
+  test(`${runtime}/${protocol}: password auth logs in once; refreshes reuse the token and the seed connection`, { timeout: 10_000 }, async () => {
+    const calls = []
+    let topology
+    const primary = await startNode(protocol, 'primary', () => topology, calls)
+    const replica = await startNode(protocol, 'replica', () => topology, calls)
+    const login = await startLoginServer()
+    topology = { version: 1, epoch: '1', primary: { addr: primary.address },
+      replicas: [{ addr: replica.address, healthy: true, lag_ms: 0, last_applied_lsn: '1', rebootstrapping: false }] }
+    let db
+    try {
+      db = await factory(primary.address, { auth: { username: 'svc', password: 'secret', loginUrl: login.url } })
+      await db.query('SELECT node FROM users')
+      const settledConnections = [primary.connections, replica.connections]
+      for (let cycle = 0; cycle < 10; cycle++) {
+        db.client.refreshAt = 0
+        assert.equal((await db.query('SELECT node FROM users')).rows[0].node, 'primary')
+        assert.equal((await db.queryWithOptions('SELECT node FROM users', { consistency: 'local' })).rows[0].node, 'replica')
+      }
+      assert.equal(login.count, 1, 'ten membership refreshes, one password login')
+      if (protocol !== 'http') {
+        assert.deepEqual([primary.connections, replica.connections], settledConnections, 'refreshes open no new sockets')
+      }
+    } finally {
+      await db?.close()
+      await primary.close()
+      await replica.close()
+      await login.close()
     }
   })
 }

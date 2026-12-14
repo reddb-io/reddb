@@ -3,7 +3,7 @@ SDK Helper Spec — documents.* conformance harness (Python driver port).
 
 Mirrors the Rust harness at ``crates/reddb-client/tests/conformance.rs``
 for the documents.* case IDs defined in §12 of
-``docs/spec/sdk-helpers.md``.
+``docs/legacy/spec/sdk-helpers.md``.
 
 Cases covered (per spec §12):
 

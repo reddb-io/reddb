@@ -28,6 +28,54 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn replicated_counter_queue_flushes_at_eight_and_returns_each_receipt() {
+        let runtime = RedDBRuntime::with_options(
+            crate::RedDBOptions::in_memory()
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("open");
+        runtime.execute_query("CREATE KV counts").expect("catalog");
+        let base = runtime.primary_logical_head_lsn();
+        let row = runtime.inner.rmw_locks.lock_for("counts", "hot");
+        let gate = row.lock();
+        let mut writers = Vec::new();
+        for _ in 0..9 {
+            let rt = runtime.clone();
+            let row = row.clone();
+            writers.push(std::thread::spawn(move || {
+                let receipt =
+                    crate::runtime::transactional_replication::CommitReceiptScope::begin(&rt);
+                let mut head = 0;
+                let value = replicated_increment(&rt, &row, || {
+                    head = rt.primary_logical_head_lsn();
+                    KvAtomicOps::new(&rt).incr_locked(CollectionModel::Kv, "counts", "hot", 1, None)
+                })
+                .expect("published");
+                (value, receipt.lsn().expect("individual receipt"), head)
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while row
+            .counter_waiters
+            .get()
+            .map(|w| w.1.entering.load(Ordering::Relaxed))
+            != Some(9)
+        {
+            assert!(Instant::now() < deadline, "writers did not enter the queue");
+            std::thread::yield_now();
+        }
+        drop(gate);
+        let mut results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        results.sort_unstable();
+        for (index, (value, lsn, head)) in results.into_iter().enumerate() {
+            assert_eq!(value, index as i64 + 1);
+            assert_eq!(lsn, base + index as u64 + 1);
+            assert_eq!(head, if index < 8 { base } else { base + 8 });
+        }
+        assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
+    }
+
+    #[test]
     fn overflow_leaves_the_valid_prefix_on_the_scalar_path() {
         let dir = tempfile::tempdir().expect("database directory");
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
@@ -169,7 +217,66 @@ struct Group {
 }
 
 #[derive(Default)]
-pub(super) struct Waiters(parking_lot::Mutex<Option<Group>>);
+pub(super) struct Waiters(parking_lot::Mutex<Option<Group>>, ReplicatedWaiters);
+
+#[derive(Default)]
+struct ReplicatedWaiters {
+    entering: std::sync::atomic::AtomicUsize,
+    pending: parking_lot::Mutex<Vec<Sender<Result<(), String>>>>,
+}
+
+/// Each writer runs its own authorized mutation and persists its own outbox.
+/// Only projection of these durable bytes is handed off under the key lock.
+pub(super) fn replicated_increment(
+    runtime: &RedDBRuntime,
+    row: &RmwRowLock,
+    mutate: impl FnOnce() -> RedDBResult<i64>,
+) -> RedDBResult<i64> {
+    use super::transactional_replication::CommitReceiptScope;
+    use std::sync::atomic::Ordering;
+
+    let waiters = &row.counter_waiters.get_or_init(Default::default).1;
+    waiters.entering.fetch_add(1, Ordering::Relaxed);
+    let guard = row.lock();
+    waiters.entering.fetch_sub(1, Ordering::Relaxed);
+    // Own the senders while executing: unwinding disconnects every waiter.
+    let mut pending = std::mem::take(&mut *waiters.pending.lock());
+    let receipt = CommitReceiptScope::begin(runtime);
+    receipt.defer_counter_projection();
+    let result = mutate();
+    let lsn = receipt.lsn();
+    drop(receipt);
+    let projected = if result.is_ok()
+        && lsn.is_some()
+        && pending.len() + 1 < reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT
+        && waiters.entering.load(Ordering::Relaxed) > 0
+    {
+        let (send, receive) = mpsc::channel();
+        pending.push(send);
+        *waiters.pending.lock() = pending;
+        drop(guard);
+        receive
+            .recv()
+            .unwrap_or_else(|_| Err("counter WAL publisher interrupted".into()))
+    } else {
+        let projected = if lsn.is_some() || !pending.is_empty() {
+            runtime
+                .recover_transactional_replication()
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        };
+        drop(guard);
+        for sender in pending {
+            let _ = sender.send(projected.clone());
+        }
+        projected
+    };
+    if let (Some(lsn), Err(detail)) = (lsn, projected) {
+        return Err(RedDBError::CommitUncertain { lsn, detail });
+    }
+    result
+}
 
 pub(super) fn increment(
     runtime: &RedDBRuntime,

@@ -99,8 +99,9 @@ pub struct UnifiedRecord {
     schema: Arc<Vec<Arc<str>>>,
     /// Parallel value array. `values[i]` corresponds to `schema[i]`.
     values: Vec<Value>,
-    /// Late-arriving / out-of-schema columns. Lazily allocated.
-    overflow: Option<HashMap<Arc<str>, Value>>,
+    /// Late-arriving / out-of-schema columns. Lazily allocated and boxed so
+    /// schema-backed scan records pay 8 B inline instead of 48 B.
+    overflow: Option<Box<HashMap<Arc<str>, Value>>>,
     /// Matched nodes (for graph data)
     pub nodes: HashMap<String, MatchedNode>,
     /// Matched edges (for graph data)
@@ -152,6 +153,31 @@ pub struct ColumnarRow<'a> {
 pub fn sys_key_rid() -> Arc<str> {
     static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
     Arc::clone(KEY.get_or_init(|| Arc::from("rid")))
+}
+
+pub fn sys_key_rcollection() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rcollection")))
+}
+
+pub fn sys_key_rkind() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rkind")))
+}
+
+pub fn sys_key_rtenant() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rtenant")))
+}
+
+pub fn sys_key_rcreated_at() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rcreated_at")))
+}
+
+pub fn sys_key_rupdated_at() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rupdated_at")))
 }
 
 pub fn sys_key_collection() -> Arc<str> {
@@ -222,7 +248,7 @@ impl UnifiedRecord {
     pub fn with_capacity(capacity: usize) -> Self {
         let mut rec = Self::default();
         if capacity > 0 {
-            rec.overflow = Some(HashMap::with_capacity(capacity));
+            rec.overflow = Some(Box::new(HashMap::with_capacity(capacity)));
         }
         rec
     }
@@ -280,7 +306,7 @@ impl UnifiedRecord {
     /// Schemaless overflow map, if any.
     #[inline]
     pub fn overflow(&self) -> Option<&HashMap<Arc<str>, Value>> {
-        self.overflow.as_ref()
+        self.overflow.as_deref()
     }
 
     /// Look up the slot index of `column` in the shared schema.
@@ -444,7 +470,7 @@ impl UnifiedRecord {
     /// first use. Callers that need to bulk-insert raw HashMap
     /// entries (legacy code that hasn't been migrated) can use this.
     pub fn overflow_mut(&mut self) -> &mut HashMap<Arc<str>, Value> {
-        self.overflow.get_or_insert_with(HashMap::new)
+        self.overflow.get_or_insert_with(Default::default).as_mut()
     }
 
     /// Insert into overflow with a borrowed `&str` key. Useful for

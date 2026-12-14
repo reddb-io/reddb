@@ -1,0 +1,3 @@
+# Keep the upstream bytes verified by the design system receipt on every platform.
+vendor/ds/** text=auto eol=lf
+vendor/ds/**/*.woff2 binary

@@ -92,7 +92,7 @@ impl<'a> KvReadResolver<'a> {
             return Ok(None);
         };
         store.read_keyed(self.collection, key, manager.has_backing(), || {
-            if !self.versioned && !self.runtime.inner.db.is_replica_role() {
+            if !self.versioned && !self.runtime.inner.db.snapshot().is_replica_role() {
                 // Plain KV physically removes the old RID. A promoted replica can
                 // also contain MVCC tombstones from previously replayed replacements.
                 match manager.try_project_key_entity(key, None, false, usize::MAX, |entity| {
@@ -145,14 +145,14 @@ mod tests {
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
                         ("value".to_string(), Value::text(value)),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         )

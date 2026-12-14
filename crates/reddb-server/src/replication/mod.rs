@@ -42,6 +42,8 @@ pub(crate) mod request_auth;
 pub mod rollback;
 pub mod scheduler;
 pub mod signal_plane;
+#[cfg(not(target_family = "wasm"))]
+pub mod supervisor;
 pub mod swap_db;
 pub mod topology_advertiser;
 pub mod witness;
@@ -55,7 +57,7 @@ pub use commit_policy::CommitPolicy;
 pub use commit_waiter::{AwaitOutcome, CommitWaiter};
 pub use control_plane::{
     ControlPlaneConsensus, ControlPlaneEntry, ControlPlaneEntryKind, ControlPlaneLogIndex,
-    ControlPlanePayload, ControlPlaneRole, MemberId, ProposeRefusal,
+    ControlPlanePayload, ControlPlaneRole, DurableControlPlane, MemberId, ProposeRefusal,
 };
 pub use election::{
     quorum_threshold, randomized_election_timeout, ElectionCoordinator, ElectionOutcome,
@@ -84,6 +86,8 @@ pub use signal_plane::{
     SignalPlane, SignalPlaneLimits, SignalPlaneMessage, SignalPlaneMetrics, SignalPlaneSchedule,
     SignalTransportError, SimulatedSignalPlane, TopologyHint, TransportSignalPlane,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use supervisor::{parse_supervisor_peers, SupervisorConfig, SupervisorNode, SupervisorPeer};
 pub use swap_db::{RebootstrapInProgress, SwapDb};
 pub use topology_advertiser::{
     LagConfig, TopologyAdvertiser, TopologyAuthGate, DEFAULT_REPLICA_TIMEOUT_MS,

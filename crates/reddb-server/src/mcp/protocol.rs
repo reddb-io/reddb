@@ -10,7 +10,9 @@
 use crate::json::{Map, Value as JsonValue};
 use reddb_wire::jsonrpc::{self, JsonRpcSerializer};
 
-pub use reddb_wire::jsonrpc::{read_payload, write_message};
+pub use reddb_wire::jsonrpc::{
+    read_payload, read_payload_auto, write_message, write_message_with_framing, JsonRpcFraming,
+};
 
 /// Binds `reddb-server`'s JSON value type to the wire crate's framed JSON-RPC
 /// envelope builders.

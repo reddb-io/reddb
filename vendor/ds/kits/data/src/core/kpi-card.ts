@@ -17,7 +17,7 @@ export function kpiDeltaSentiment(delta: number, polarity: KpiPolarity = "higher
     const better = polarity === "higher-is-better" ? "increase" : "decrease";
     return direction === better ? "improvement" : "regression";
 }
-export { DEPRECATED_KPI_CARD_TONES, KPI_CARD_TONES, type DeprecatedKpiCardTone, type KpiCardTone, } from "../kpi-card.variants";
+export { KPI_CARD_TONES, type KpiCardTone, } from "../kpi-card.variants";
 export function formatKpiDelta(delta: number, suffix = "%"): string {
     return `${delta > 0 ? "+" : ""}${delta}${suffix}`;
 }

@@ -118,6 +118,10 @@ pub struct ServerCommandConfig {
     /// every client to present a cert that chains to a CA in this
     /// bundle (mTLS). When unset, plain server-side TLS only.
     pub http_tls_client_ca: Option<PathBuf>,
+    /// Explicit `Origin` allowlist enabling the RedWire-over-WSS upgrade
+    /// endpoint (`/redwire`, ADR 0036). Empty preserves default-deny unless
+    /// `REDDB_WS_ALLOWED_ORIGINS` / `RED_WS_ALLOWED_ORIGINS` is set.
+    pub ws_allowed_origins: Vec<String>,
     pub wire_bind_addr: Option<String>,
     pub wire_bind_explicit: bool,
     /// TLS-encrypted wire protocol bind address
@@ -272,24 +276,7 @@ const BACKUP_KIND_META: &str = "red.boot.backup.backend_kind";
 /// the lag-monitor wiring entirely.
 const BACKUP_PAUSE_ON_LAG_META: &str = "red.boot.backup.pause_on_lag_secs";
 
-/// Issue #663 — metadata key set by `to_db_options` when the operator
-/// passes `--no-auth` / `--dev`. Read in `build_runtime_with_telemetry`
-/// to (a) skip `AuthStore::bootstrap_from_env` (so a stray
-/// `REDDB_USERNAME`/`REDDB_PASSWORD` cannot auto-create an admin) and
-/// (b) emit the loud "auth disabled" warning. Threaded via `metadata`
-/// — rather than a public `RedDBOptions` field — to keep the flag a
-/// CLI/boot concern with no meaning for library consumers.
-pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
-
-/// Returns `true` when `--no-auth` / `--dev` was active for this boot,
-/// i.e. when `to_db_options` stamped [`NO_AUTH_META`] on `options.metadata`.
-pub(crate) fn no_auth_active(options: &RedDBOptions) -> bool {
-    options
-        .metadata
-        .get(NO_AUTH_META)
-        .map(|v| v == "true")
-        .unwrap_or(false)
-}
+use crate::api::NO_AUTH_META;
 
 /// Loud, unmissable warning printed when the operator opts into
 /// anonymous access via `--no-auth` / `--dev`. Goes to stderr (always
@@ -297,6 +284,60 @@ pub(crate) fn no_auth_active(options: &RedDBOptions) -> bool {
 /// logs once telemetry is wired).
 const NO_AUTH_WARNING: &str =
     "⚠ auth disabled (--no-auth) — anonymous access, do NOT use in production";
+
+/// Keep a writable server's transient files and audit log on its data
+/// volume. The library defaults put both in the system temp dir: embedded
+/// single-file mode keeps the `.rdb` free of siblings (#1375), which for a
+/// server meant an unbounded audit log in a container's small `/tmp`.
+fn apply_server_volume_paths(options: &mut RedDBOptions) {
+    let Some(data_path) = options.data_path.clone() else {
+        return;
+    };
+    if options.read_only
+        || options
+            .metadata
+            .contains_key(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+    {
+        return;
+    }
+    options.scratch_dir = Some(reddb_file::host::server_scratch_dir_for(&data_path));
+    let embedded_single_file = options.storage_profile.deploy_profile
+        == crate::storage::DeployProfile::Embedded
+        && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+    if embedded_single_file && options.layout_overrides.logs.audit_log.is_none() {
+        options.layout_overrides.logs.audit_log = Some(
+            crate::storage::layout::LogDestination::File(reddb_file::layout::audit_log_path_in(
+                &reddb_file::layout::support_dir_for(&data_path),
+            )),
+        );
+    }
+}
+
+/// Earlier versions kept a server's audit log under the system temp dir.
+/// Name what is left there so an operator can move it next to the new log.
+fn warn_legacy_temp_audit_logs(options: &RedDBOptions) {
+    let legacy = reddb_file::host::temp_dir().join("reddb-embedded-runtime");
+    let Ok(entries) = std::fs::read_dir(&legacy) else {
+        return;
+    };
+    let current = options.data_path.as_deref().map(|path| {
+        reddb_file::layout::audit_log_path_in(&reddb_file::layout::support_dir_for(path))
+    });
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("audit-"))
+        {
+            tracing::warn!(
+                target: "reddb::audit",
+                legacy = %entry.path().display(),
+                current = ?current,
+                "audit log from an earlier version found in the system temp dir; this server now writes it on the data volume; archive and remove the old directory"
+            );
+        }
+    }
+}
 
 impl ServerCommandConfig {
     fn to_db_options(&self) -> Result<RedDBOptions, String> {
@@ -331,7 +372,9 @@ impl ServerCommandConfig {
             });
 
         let replication_term = replication_term_from_env()?;
-        options.replication = match self.role.as_str() {
+        let replication_quorum = replication_quorum_from_env()?;
+        let replication_region = replication_region_from_env();
+        let mut replication = match self.role.as_str() {
             "primary" => ReplicationConfig::primary(),
             "replica" => {
                 let primary_addr = self
@@ -348,7 +391,12 @@ impl ServerCommandConfig {
             }
             _ => ReplicationConfig::standalone(),
         }
-        .with_term(replication_term);
+        .with_term(replication_term)
+        .with_quorum(replication_quorum);
+        if let Some(region) = replication_region {
+            replication = replication.with_region(region);
+        }
+        options.replication = replication;
         options.storage_profile = self.storage_profile.validate()?;
 
         let no_auth = self.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
@@ -476,6 +524,8 @@ impl ServerCommandConfig {
             options.storage_profile = selection.validate()?;
         }
 
+        apply_server_volume_paths(&mut options);
+
         Ok(options)
     }
 
@@ -537,6 +587,90 @@ fn parse_replication_term(raw: Option<&str>) -> Result<u64, String> {
         .ok()
         .filter(|term| *term > 0)
         .ok_or_else(|| format!("RED_REPLICATION_TERM must be a positive integer, got `{raw}`"))
+}
+
+fn replication_region_from_env() -> Option<String> {
+    env_nonempty("RED_REPLICATION_REGION").or_else(|| env_nonempty("REDDB_REPLICATION_REGION"))
+}
+
+fn replication_quorum_from_env() -> Result<crate::replication::QuorumConfig, String> {
+    let mode = env_nonempty("RED_REPLICATION_QUORUM_MODE")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_MODE"));
+    let min_replicas = env_nonempty("RED_REPLICATION_QUORUM_MIN_REPLICAS")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_MIN_REPLICAS"));
+    let regions = env_nonempty("RED_REPLICATION_QUORUM_REGIONS")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_REGIONS"));
+    let timeout_ms = env_nonempty("RED_REPLICATION_QUORUM_TIMEOUT_MS")
+        .or_else(|| env_nonempty("REDDB_REPLICATION_QUORUM_TIMEOUT_MS"));
+    parse_replication_quorum(
+        mode.as_deref(),
+        min_replicas.as_deref(),
+        regions.as_deref(),
+        timeout_ms.as_deref(),
+    )
+}
+
+fn parse_replication_quorum(
+    mode: Option<&str>,
+    min_replicas: Option<&str>,
+    regions: Option<&str>,
+    timeout_ms: Option<&str>,
+) -> Result<crate::replication::QuorumConfig, String> {
+    use crate::replication::QuorumConfig;
+
+    let mut config = match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("async") => QuorumConfig::async_commit(),
+        Some("sync") => {
+            let n = match min_replicas {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "RED_REPLICATION_QUORUM_MIN_REPLICAS must be a positive integer, got `{raw}`"
+                        )
+                    })?,
+                None => 1,
+            };
+            QuorumConfig::sync(n)
+        }
+        Some("regions") => {
+            let parsed: Vec<String> = regions
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if parsed.is_empty() {
+                return Err(
+                    "RED_REPLICATION_QUORUM_REGIONS must list at least one region when RED_REPLICATION_QUORUM_MODE=regions"
+                        .to_string(),
+                );
+            }
+            QuorumConfig::regions(parsed)
+        }
+        Some(other) => {
+            return Err(format!(
+                "RED_REPLICATION_QUORUM_MODE must be `async`, `sync`, or `regions`, got `{other}`"
+            ));
+        }
+    };
+    if let Some(raw_timeout) = timeout_ms {
+        let ms = raw_timeout.trim().parse::<u64>().map_err(|_| {
+            format!(
+                "RED_REPLICATION_QUORUM_TIMEOUT_MS must be an unsigned integer, got `{raw_timeout}`"
+            )
+        })?;
+        if ms == 0 {
+            config = config.without_timeout();
+        } else {
+            config = config.with_timeout(std::time::Duration::from_millis(ms));
+        }
+    }
+    Ok(config)
 }
 
 impl BootstrapConfig {
@@ -1787,6 +1921,9 @@ fn build_runtime_with_bootstrap(
             .emit_global();
             msg
         })?;
+    if db_options.scratch_dir.is_some() {
+        warn_legacy_temp_audit_logs(&db_options);
+    }
     let runtime = RedDBRuntime::with_options(db_options.clone()).map_err(|err| {
         // Issue #205 — runtime construction failure is the canonical
         // StartupFailed phase. The audit sink isn't installed yet
@@ -1829,8 +1966,12 @@ fn build_runtime_with_bootstrap(
     // applies hot-reloadable keys without restart.
     {
         let config_path = crate::runtime::config_overlay::config_file_path();
-        let store = runtime.db().store();
-        crate::runtime::config_watcher::ConfigWatcher::new(config_path, store).spawn();
+        let watcher_runtime = runtime.clone();
+        crate::runtime::config_watcher::ConfigWatcher::with_store_provider(
+            config_path,
+            move || watcher_runtime.db().store(),
+        )
+        .spawn();
     }
 
     // Phase 6 logging: merge red.config overrides onto the CLI-built
@@ -1849,7 +1990,7 @@ fn build_runtime_with_bootstrap(
         );
     }
 
-    let no_auth = no_auth_active(&db_options);
+    let no_auth = db_options.no_auth_active();
     let auth_store =
         if db_options.auth.vault_enabled {
             let pager =
@@ -1975,6 +2116,11 @@ fn build_runtime_with_bootstrap(
     // Native wire listeners obtain their authentication authority from the
     // runtime, including deployments without an HTTP or gRPC server object.
     runtime.set_auth_store(Arc::clone(&auth_store));
+    if let Some(secret) = crate::utils::env_with_file_fallback("REDDB_BROWSER_TOKEN_SECRET") {
+        use crate::auth::browser_token::{BrowserTokenAuthority, BrowserTokenConfig};
+        let authority = BrowserTokenAuthority::new(BrowserTokenConfig::new(secret.into_bytes()))?;
+        runtime.set_browser_token_authority(Some(Arc::new(authority)));
+    }
     Ok((runtime, auth_store, telemetry_guard))
 }
 
@@ -2845,6 +2991,53 @@ fn apply_http_limits(
     server.with_http_limits(resolved)
 }
 
+/// Parse a comma-separated list of WebSocket `Origin` values, trimming
+/// whitespace and dropping empty entries.
+pub fn parse_ws_allowed_origins(raw: &str) -> Vec<String> {
+    let mut origins = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !origins.iter().any(|existing| existing == trimmed) {
+            origins.push(trimmed.to_string());
+        }
+    }
+    origins
+}
+
+/// Resolve and apply the RedWire-over-WSS `Origin` allowlist (ADR 0036).
+/// Preserves default-deny (route unmounted -> 404) when neither CLI nor
+/// `REDDB_WS_ALLOWED_ORIGINS` / `RED_WS_ALLOWED_ORIGINS` specifies an origin.
+fn apply_websocket_allowed_origins(
+    server: RedDBServer,
+    config: &ServerCommandConfig,
+) -> RedDBServer {
+    let origins = if !config.ws_allowed_origins.is_empty() {
+        config
+            .ws_allowed_origins
+            .iter()
+            .flat_map(|entry| parse_ws_allowed_origins(entry))
+            .collect()
+    } else if let Some(raw) =
+        env_nonempty("REDDB_WS_ALLOWED_ORIGINS").or_else(|| env_nonempty("RED_WS_ALLOWED_ORIGINS"))
+    {
+        parse_ws_allowed_origins(&raw)
+    } else {
+        Vec::new()
+    };
+
+    if origins.is_empty() {
+        server
+    } else {
+        tracing::info!(
+            target: "reddb::ws",
+            allowed_origins = origins.len(),
+            path = reddb_wire::redwire::REDWIRE_WS_PATH,
+            "redwire websocket upgrade route enabled"
+        );
+        server.with_websocket_allowed_origins(origins)
+    }
+}
+
 /// `red server --ui` (issue #1047, ADR 0051): attach the resolved red-ui
 /// bundle directory to an HTTP server so it also serves the bundle as
 /// static assets. No-op when `--ui` is off.
@@ -3249,6 +3442,197 @@ mod tests {
             .is_none());
     }
 
+    fn row_count(runtime: &RedDBRuntime) -> usize {
+        runtime
+            .execute_query("SELECT * FROM t")
+            .expect("select")
+            .result
+            .records
+            .len()
+    }
+
+    fn server_with_one_row(config: &ServerCommandConfig, checkpoint: bool) {
+        let runtime =
+            RedDBRuntime::with_options(config.to_db_options().expect("options")).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("create");
+        runtime
+            .execute_query("INSERT INTO t (id) VALUES (1)")
+            .expect("insert");
+        runtime.audit_log().record_event(
+            crate::runtime::audit_log::AuditEvent::builder("test/server_run")
+                .principal("operator")
+                .build(),
+        );
+        assert!(runtime
+            .audit_log()
+            .wait_idle(std::time::Duration::from_secs(10)));
+        if checkpoint {
+            runtime.checkpoint().expect("checkpoint");
+        }
+    }
+
+    #[test]
+    fn temp_dir_env_on_the_data_volume_never_touches_the_database() {
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let volume = tempfile::tempdir().expect("data volume");
+        let data_path = volume.path().join("reddb.rdb");
+        let mut config = no_auth_test_config(true);
+        config.path = Some(data_path.clone());
+        server_with_one_row(&config, true);
+        let operator_file = volume.path().join("precious-operator-file.txt");
+        std::fs::write(&operator_file, b"keep me").expect("operator file");
+        let support = reddb_file::layout::support_dir_for(&data_path);
+
+        // SAFETY: env serialised by `no_auth_env_lock`.
+        unsafe { std::env::set_var(reddb_file::host::SCRATCH_DIR_ENV, volume.path()) };
+        let options = config.to_db_options();
+        unsafe { std::env::remove_var(reddb_file::host::SCRATCH_DIR_ENV) };
+        let options = options.expect("options");
+        let scratch = options.scratch_dir.clone().expect("scratch dir");
+        assert_eq!(scratch.parent(), Some(volume.path()));
+        assert!(scratch
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(reddb_file::host::SCRATCH_ENTRY_PREFIX)));
+
+        let runtime = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(row_count(&runtime), 1);
+        assert_eq!(
+            std::fs::read(&operator_file).expect("operator file"),
+            b"keep me"
+        );
+        assert!(support.join("logs").join("audit.log").is_file());
+    }
+
+    /// A paged store written by a writable server, the format the deployed
+    /// control stores run with. Without a checkpoint its WAL stays pending.
+    fn writable_server_store(checkpoint: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+        let volume = tempfile::tempdir().expect("data volume");
+        let data_path = volume.path().join("reddb.rdb");
+        let mut config = no_auth_test_config(true);
+        config.path = Some(data_path.clone());
+        config.bounded_disk_residency = true;
+        server_with_one_row(&config, checkpoint);
+        let support = reddb_file::layout::support_dir_for(&data_path);
+        assert!(support.join(reddb_file::host::SCRATCH_DIR_NAME).is_dir());
+        assert!(support.join("logs").join("audit.log").is_file());
+        #[cfg(unix)]
+        for dir in [
+            support.join(reddb_file::host::SCRATCH_DIR_NAME),
+            support.join("logs"),
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).expect("mode").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
+        (volume, data_path)
+    }
+
+    /// Both tools write `<destination dir>/<source file name>`.
+    fn assert_offline_output(destination: &std::path::Path) {
+        let output = destination.join("reddb.rdb");
+        let support = reddb_file::layout::support_dir_for(&output);
+        assert!(!support.join(reddb_file::host::SCRATCH_DIR_NAME).exists());
+        let audit = std::fs::read_to_string(support.join("logs").join("audit.log"))
+            .expect("audit log copied");
+        assert!(audit.contains("test/server_run"));
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&output).with_bounded_disk_residency(true),
+        )
+        .expect("reopen output");
+        assert_eq!(row_count(&runtime), 1);
+    }
+
+    #[test]
+    fn compaction_and_recovery_accept_a_writable_server_store() {
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+
+        let (volume, data_path) = writable_server_store(true);
+        let destination = volume.path().join("compacted");
+        crate::storage::compact::compact_paged(&data_path, &destination).expect("compact");
+        assert_offline_output(&destination);
+
+        let (volume, data_path) = writable_server_store(false);
+        let destination = volume.path().join("recovered");
+        crate::storage::compact::recover_paged_wal(&data_path, &destination).expect("recover");
+        assert_offline_output(&destination);
+
+        // A file the audit flow does not know is not silently dropped.
+        let support = reddb_file::layout::support_dir_for(&data_path);
+        std::fs::write(support.join("logs").join("notes.txt"), b"x").expect("foreign log");
+        let err =
+            crate::storage::compact::recover_paged_wal(&data_path, &volume.path().join("rejected"))
+                .expect_err("unknown log file");
+        assert!(err.to_string().contains("support logs"), "{err}");
+    }
+
+    #[test]
+    fn writable_server_slow_query_log_never_lands_in_the_temp_dir() {
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let legacy = reddb_file::host::temp_dir()
+            .join("reddb-embedded-runtime")
+            .join(format!("slow-{}", reddb_file::host::instance_id()));
+        let legacy_existed = legacy.exists();
+        // SAFETY: env serialised by `no_auth_env_lock`.
+        unsafe { std::env::set_var("RED_SLOW_QUERY_THRESHOLD_MS", "0") };
+        let (volume, data_path) = writable_server_store(true);
+        unsafe { std::env::remove_var("RED_SLOW_QUERY_THRESHOLD_MS") };
+
+        // Every statement crossed the zero threshold; the default destination
+        // is stderr, so no slow-log file exists anywhere.
+        assert_eq!(legacy.exists(), legacy_existed);
+        let logs = reddb_file::layout::support_dir_for(&data_path).join("logs");
+        let names: Vec<_> = std::fs::read_dir(&logs)
+            .expect("logs")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("audit.log")]);
+        drop(volume);
+    }
+
+    #[test]
+    fn writable_server_keeps_scratch_and_audit_log_on_the_data_volume() {
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let volume = tempfile::tempdir().expect("data volume");
+        let data_path = volume.path().join("reddb.rdb");
+        let support = reddb_file::layout::support_dir_for(&data_path);
+        let scratch = support.join(reddb_file::host::SCRATCH_DIR_NAME);
+        let mut config = no_auth_test_config(true);
+        config.path = Some(data_path.clone());
+
+        let options = config.to_db_options().expect("server options");
+        assert_eq!(options.scratch_dir.as_deref(), Some(scratch.as_path()));
+        assert_eq!(
+            options.layout_overrides.logs.audit_log,
+            Some(crate::storage::layout::LogDestination::File(
+                support.join("logs").join("audit.log")
+            ))
+        );
+
+        // A first run marks the directory as RedDB's; a crashed successor
+        // then leaves a spill batch behind.
+        drop(RedDBRuntime::with_options(options.clone()).expect("first run"));
+        let stale = scratch.join("reddb-agg-stale");
+        std::fs::create_dir_all(&stale).expect("stale spill directory");
+        std::fs::write(stale.join("spill_0.bin"), b"batch").expect("stale spill");
+
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        assert!(!stale.exists(), "open must empty the scratch directory");
+        assert_eq!(reddb_file::host::scratch_dir(), scratch);
+        let Err(second) = RedDBRuntime::with_options(options) else {
+            panic!("a second runtime must not claim the same scratch directory");
+        };
+        assert!(second.to_string().contains("scratch directory"), "{second}");
+        drop(runtime);
+        assert_ne!(reddb_file::host::scratch_dir(), scratch);
+
+        config.read_only = true;
+        let read_only = config.to_db_options().expect("read-only options");
+        assert_eq!(read_only.scratch_dir, None);
+    }
+
     #[test]
     fn server_options_preserve_explicit_disk_residency() {
         let _guard = no_auth_env_lock().lock().unwrap();
@@ -3271,6 +3655,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replication_quorum_parser_handles_async_sync_regions_timeout_and_rejects_invalid() {
+        use crate::replication::quorum::QuorumMode;
+
+        let default_q = parse_replication_quorum(None, None, None, None).expect("default async");
+        assert!(default_q.is_async());
+
+        let sync_q = parse_replication_quorum(Some("sync"), Some("2"), None, Some("7500"))
+            .expect("sync quorum");
+        assert_eq!(sync_q.mode, QuorumMode::Sync { min_replicas: 2 });
+        assert_eq!(sync_q.timeout, Some(std::time::Duration::from_millis(7500)));
+
+        let regions_q = parse_replication_quorum(
+            Some("regions"),
+            None,
+            Some(" us-east-1 , eu-west-1 "),
+            Some("0"),
+        )
+        .expect("regions quorum");
+        match regions_q.mode {
+            QuorumMode::Regions { required } => {
+                assert!(required.contains("us-east-1"));
+                assert!(required.contains("eu-west-1"));
+                assert_eq!(required.len(), 2);
+            }
+            other => panic!("expected regions quorum, got {other:?}"),
+        }
+        assert_eq!(regions_q.timeout, None);
+
+        assert!(parse_replication_quorum(Some("invalid"), None, None, None).is_err());
+        assert!(parse_replication_quorum(Some("sync"), Some("0"), None, None).is_err());
+        assert!(parse_replication_quorum(Some("regions"), None, Some(" , "), None).is_err());
+        assert!(parse_replication_quorum(Some("sync"), Some("1"), None, Some("nan")).is_err());
+    }
+
+    #[test]
+    fn ws_allowed_origins_parse_and_wire_with_default_deny() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::remove_var("REDDB_WS_ALLOWED_ORIGINS");
+            std::env::remove_var("RED_WS_ALLOWED_ORIGINS");
+        }
+        assert_eq!(
+            parse_ws_allowed_origins(
+                " https://app.example.com , , https://admin.example.com, https://app.example.com "
+            ),
+            vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string(),
+            ]
+        );
+
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        // Default-deny: unset config + unset env keeps allowlist empty.
+        let mut config = no_auth_test_config(true);
+        let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
+        assert!(server.websocket_allowed_origins().is_empty());
+
+        // Env fallback populates allowlist when CLI list is empty.
+        // SAFETY: serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::set_var(
+                "REDDB_WS_ALLOWED_ORIGINS",
+                "https://env.example.com, https://two.example.com",
+            );
+        }
+        let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
+        assert_eq!(
+            server.websocket_allowed_origins(),
+            &[
+                "https://env.example.com".to_string(),
+                "https://two.example.com".to_string(),
+            ]
+        );
+
+        // Explicit CLI config takes precedence over env.
+        config.ws_allowed_origins = vec!["https://cli.example.com".to_string()];
+        let server = apply_websocket_allowed_origins(RedDBServer::new(runtime), &config);
+        assert_eq!(
+            server.websocket_allowed_origins(),
+            &["https://cli.example.com".to_string()]
+        );
+
+        // SAFETY: serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::remove_var("REDDB_WS_ALLOWED_ORIGINS");
+        }
+    }
+
     fn no_auth_test_config(no_auth: bool) -> ServerCommandConfig {
         ServerCommandConfig {
             path: None,
@@ -3288,6 +3763,7 @@ mod tests {
             http_tls_cert: None,
             http_tls_key: None,
             http_tls_client_ca: None,
+            ws_allowed_origins: Vec::new(),
             wire_bind_addr: None,
             wire_bind_explicit: false,
             wire_tls_bind_addr: None,
@@ -3329,7 +3805,7 @@ mod tests {
         let config = no_auth_test_config(true);
         let options = config.to_db_options().expect("to_db_options");
 
-        assert!(no_auth_active(&options), "metadata should be stamped");
+        assert!(options.no_auth_active(), "metadata should be stamped");
         assert!(!options.auth.enabled, "auth.enabled must be forced off");
         assert!(
             !options.auth.require_auth,
@@ -3358,7 +3834,7 @@ mod tests {
         let options = config.to_db_options().expect("to_db_options");
 
         assert!(
-            !no_auth_active(&options),
+            !options.no_auth_active(),
             "default boot must not be marked no-auth"
         );
         assert!(
@@ -3389,7 +3865,7 @@ mod tests {
         // build a non-vault AuthStore from `options.auth`, then call
         // `bootstrap_from_env` *only* when the no-auth gate is off.
         let auth_store = AuthStore::new(options.auth.clone());
-        if !no_auth_active(&options) {
+        if !options.no_auth_active() {
             auth_store.bootstrap_from_env();
         }
 
@@ -3496,7 +3972,7 @@ mod tests {
                 "{preset} should require authenticated requests"
             );
             assert!(options.auth.vault_enabled, "{preset} should enable vault");
-            assert!(!no_auth_active(&options));
+            assert!(!options.no_auth_active());
         }
 
         clear_preset_env();
@@ -3517,7 +3993,7 @@ mod tests {
         config.require_auth = true;
         let options = config.to_db_options().expect("to_db_options");
 
-        assert!(no_auth_active(&options));
+        assert!(options.no_auth_active());
         assert!(!options.auth.enabled);
         assert!(!options.auth.require_auth);
         assert!(!options.auth.vault_enabled);
@@ -4480,12 +4956,12 @@ mod tests {
         let options = no_auth_test_config(true)
             .to_db_options()
             .expect("to_db_options");
-        assert!(no_auth_active(&options));
+        assert!(options.no_auth_active());
 
         // Mirror `build_runtime_with_telemetry`: when no_auth_active,
         // `apply_preset` is never called.
         let (runtime, auth_store) = fresh_runtime_and_store();
-        if !no_auth_active(&options) {
+        if !options.no_auth_active() {
             apply_preset(&runtime, &auth_store).expect("would apply preset");
         }
 

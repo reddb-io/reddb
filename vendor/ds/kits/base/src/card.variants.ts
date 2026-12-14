@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 import { TONES, type Tone } from "./tone";
 
 const VARIANT = {
@@ -58,18 +59,6 @@ const TONE = {
     description: "text-[var(--reddb-color-feedback-info-foreground)]",
     body: "text-[var(--reddb-color-feedback-info-foreground)]",
     footer: "text-[var(--reddb-color-feedback-info-foreground)]",
-  },
-  /**
-   * @deprecated The accent is an emphasis, not a tone (ADR 0026): kept one
-   * release with its accent fill, then removed. Use a tone, or `neutral`.
-   */
-  brand: {
-    root: "bg-[var(--reddb-color-primary)] text-[var(--reddb-color-on-primary)]",
-    header: "text-[var(--reddb-color-on-primary)]",
-    title: "text-[var(--reddb-color-on-primary)]",
-    description: "text-[var(--reddb-color-on-primary)]",
-    body: "text-[var(--reddb-color-on-primary)]",
-    footer: "text-[var(--reddb-color-on-primary)]",
   },
 } as const;
 
@@ -135,7 +124,7 @@ const MEDIA_SPAN = {
   background: {
     root: "relative isolate",
     media: "absolute inset-0 size-full",
-    content: "relative z-10",
+    content: "relative z-[var(--reddb-layer-raised)]",
   },
 } as const;
 
@@ -146,10 +135,11 @@ export const card = tv({
     media: "relative shrink-0 overflow-hidden [&>*]:block [&>*]:w-full",
     content: "",
     header: "flex flex-col gap-[var(--reddb-spatial-gap-sm)] border-b",
-    titleRow: "flex items-center gap-[var(--reddb-spatial-gap-sm)]",
+    // The title's glyph follows the title (ADR 0054).
+    titleRow: "flex items-center gap-[var(--reddb-glyph-gap)] [--reddb-glyph-size:var(--reddb-type-body-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-body-glyph-gap)]",
     icon: "shrink-0",
-    title: "text-base font-medium leading-tight",
-    description: "max-w-prose text-sm",
+    title: "text-heading leading-tight",
+    description: "max-w-prose text-body",
     // Keep native inline flow (text + emphasis is still one sentence) while
     // spacing direct body blocks. A flex column would split inline content.
     body: "flow-root flex-1 space-y-[var(--reddb-spatial-layout-gap-sm)]",
@@ -172,15 +162,6 @@ export const card = tv({
       variant: "outline",
       tone: "neutral",
       class: { root: "border-muted", header: "border-muted", footer: "border-muted" },
-    },
-    {
-      variant: "outline",
-      tone: "brand",
-      class: {
-        root: "border-[var(--reddb-color-primary)]",
-        header: "border-[var(--reddb-color-primary)]",
-        footer: "border-[var(--reddb-color-primary)]",
-      },
     },
     {
       variant: "outline",
@@ -257,13 +238,11 @@ export const card = tv({
     ratio: "16/9",
     span: "two-fifths",
   },
-});
+}, typeRoleMerge);
 
 export type CardVariants = VariantProps<typeof card>;
 export type CardVariant = NonNullable<CardVariants["variant"]>;
 export type CardTone = Tone;
-/** @deprecated `brand` is an emphasis, not a tone (ADR 0026). Removed next release. */
-export type DeprecatedCardTone = (typeof DEPRECATED_CARD_TONES)[number];
 export type CardPadding = NonNullable<CardVariants["padding"]>;
 export type CardActionsAlign = NonNullable<CardVariants["actionsAlign"]>;
 export type CardOrientation = NonNullable<CardVariants["orientation"]>;
@@ -275,8 +254,6 @@ export type CardMediaSpan = NonNullable<CardVariants["span"]>;
 export const CARD_VARIANTS = Object.keys(VARIANT) as readonly CardVariant[];
 /** The tones a Card accepts: the shared vocabulary (ADR 0026). */
 export const CARD_TONES = TONES satisfies readonly CardTone[];
-/** Tone values kept for one release (ADR 0026): `brand` still draws its accent fill, and warns. */
-export const DEPRECATED_CARD_TONES = ["brand"] as const;
 export const CARD_PADDINGS = Object.keys(PADDING) as readonly CardPadding[];
 export const CARD_ACTIONS_ALIGNMENTS = Object.keys(
   ACTIONS_ALIGN,

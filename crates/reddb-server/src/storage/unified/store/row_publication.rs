@@ -46,6 +46,10 @@ type RowPreparation =
 struct QueueState {
     active: bool,
     requests: VecDeque<Request>,
+    /// Recent concurrent writers observed during the previous batch, mirroring
+    /// `EmbeddedGroupCommit`'s adaptive window: lone writers flush immediately
+    /// without waiting, while concurrent bursts coalesce within the window.
+    recent_writers: Option<(usize, std::time::Instant)>,
 }
 
 #[derive(Default)]
@@ -106,9 +110,8 @@ impl UnifiedStore {
         if super::commit_bench::legacy_updates() {
             return false;
         }
-        self.commit.is_some()
+        (self.commit.is_some() || self.config.embedded_wal_path.is_some())
             && self.config.durability_mode == DurabilityMode::WalDurableGrouped
-            && self.config.embedded_wal_path.is_none()
             && !self.is_read_only()
             && !Self::deferred_store_wal_capture_active()
             && !self.vault_publication_lock.is_owned_by_current_thread()
@@ -117,7 +120,7 @@ impl UnifiedStore {
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         Self::validate_row_publication(&rows)?;
-        if self.commit.is_none()
+        if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
         {
@@ -154,21 +157,18 @@ impl UnifiedStore {
     }
 
     fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
+        let estimate_entity =
+            |collection: &str, entity: &UnifiedEntity, has_metadata: bool| -> u64 {
+                (crate::storage::unified::memory_size::entity_bytes(entity) as u64)
+                    .saturating_add(collection.len() as u64)
+                    .saturating_add(if has_metadata { 128 } else { 64 })
+            };
         let mut bytes = rows
             .inserts
             .iter()
             .chain(&rows.replacements)
             .fold(0u64, |sum, (collection, entity, metadata)| {
-                sum.saturating_add(
-                    StoreWalAction::upsert_entity(
-                        collection,
-                        entity,
-                        metadata.as_ref(),
-                        self.format_version(),
-                    )
-                    .encode()
-                    .len() as u64,
-                )
+                sum.saturating_add(estimate_entity(collection, entity, metadata.is_some()))
             })
             .saturating_add(
                 rows.deletes
@@ -177,25 +177,17 @@ impl UnifiedStore {
                     .sum::<u64>(),
             );
         if let Some(update) = &rows.versioned_update {
-            let metadata =
-                self.try_get_metadata(&update.collection, update.previous.id, usize::MAX)?;
-            for (entity, metadata) in [
-                (&update.previous, metadata.as_ref()),
-                (
-                    &update.replacement,
-                    update.metadata.as_ref().or(metadata.as_ref()),
-                ),
-            ] {
-                let size = StoreWalAction::upsert_entity(
+            bytes = bytes
+                .saturating_add(estimate_entity(
                     &update.collection,
-                    entity,
-                    metadata,
-                    self.format_version(),
-                )
-                .encode()
-                .len() as u64;
-                bytes = bytes.saturating_add(size);
-            }
+                    &update.previous,
+                    update.metadata.is_some(),
+                ))
+                .saturating_add(estimate_entity(
+                    &update.collection,
+                    &update.replacement,
+                    update.metadata.is_some(),
+                ));
         }
         Ok(bytes)
     }
@@ -214,7 +206,7 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         // A reentrant caller must not wait for another thread to take its lock.
-        if self.commit.is_none()
+        if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
         {
@@ -254,19 +246,40 @@ impl UnifiedStore {
                 continue;
             }
             state.active = true;
+            let started = std::time::Instant::now();
             let options = self.config.group_commit;
-            let deadline =
-                std::time::Instant::now() + StoreCommitCoordinator::resolve_window(&options);
+            let window = StoreCommitCoordinator::resolve_window(&options);
             let limit = options.max_statements.max(1);
-            while state.requests.len() < limit
+            let adaptive_sub_ms =
+                options.window_ms == 0 && window < std::time::Duration::from_millis(1);
+            let target = if adaptive_sub_ms {
+                state
+                    .recent_writers
+                    .filter(|(_, until)| started <= *until)
+                    .map_or(1, |(writers, _)| writers.min(limit))
+            } else {
+                limit
+            };
+            let deadline = started + window;
+            while state.requests.len() < target
                 && state
                     .requests
                     .iter()
                     .map(|request| request.bytes)
                     .sum::<u64>()
                     < options.max_wal_bytes
-                && std::time::Instant::now() < deadline
             {
+                let now = std::time::Instant::now();
+                let Some(remaining) = deadline.checked_duration_since(now) else {
+                    break;
+                };
+                #[cfg(windows)]
+                if remaining <= std::time::Duration::from_millis(2) {
+                    drop(state);
+                    std::thread::yield_now();
+                    state = queue.state.lock();
+                    continue;
+                }
                 queue.changed.wait_until(&mut state, deadline);
             }
             let mut requests = Vec::new();
@@ -288,6 +301,7 @@ impl UnifiedStore {
                 bytes = bytes.saturating_add(request.bytes);
                 requests.push(request);
             }
+            let drained_count = requests.len();
             drop(state);
             #[cfg(test)]
             if let Some(probe) = probe {
@@ -295,6 +309,16 @@ impl UnifiedStore {
             }
             self.publish_prepared_group(requests);
             state = queue.state.lock();
+            let now = std::time::Instant::now();
+            let writers = drained_count.saturating_add(state.requests.len());
+            state.recent_writers = if writers > 1 {
+                let hold = now
+                    .saturating_duration_since(started)
+                    .max(std::time::Duration::from_millis(5));
+                now.checked_add(hold).map(|until| (writers, until))
+            } else {
+                None
+            };
             state.active = false;
             queue.changed.notify_all();
         }
@@ -352,7 +376,15 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[])
+        self.publish_row_group_with_transients(rows, &[], None)
+    }
+
+    pub(super) fn publish_control_rows(
+        &self,
+        rows: RowPublication,
+        replay_wal: DeferredStoreWalActions,
+    ) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal))
     }
 
     /// The caller holds the RMW lock and allocated every RID in this chain.
@@ -396,7 +428,7 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids)?;
+        self.publish_row_group_with_transients(rows, &ids, None)?;
         Ok(true)
     }
 
@@ -404,17 +436,22 @@ impl UnifiedStore {
         &self,
         rows: Vec<RowPublication>,
         transients: &[EntityId],
+        control_wal: Option<DeferredStoreWalActions>,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
             Self::validate_row_publication(request)?;
         }
-        if rows.iter().all(|rows| {
-            rows.inserts.is_empty()
-                && rows.replacements.is_empty()
-                && rows.deletes.is_empty()
-                && rows.versioned_update.is_none()
-        }) {
+        if control_wal
+            .as_ref()
+            .is_none_or(DeferredStoreWalActions::is_empty)
+            && rows.iter().all(|rows| {
+                rows.inserts.is_empty()
+                    && rows.replacements.is_empty()
+                    && rows.deletes.is_empty()
+                    && rows.versioned_update.is_none()
+            })
+        {
             return Ok(());
         }
         let session = self
@@ -462,29 +499,36 @@ impl UnifiedStore {
                 if transients.contains(&id) {
                     continue;
                 }
+                if let Some(update) = update {
+                    let current = self
+                        .get_collection(collection)
+                        .and_then(|mgr| mgr.get_with(id, |e| (e.xmin, e.xmax, e.logical_id())));
+                    let (cur_xmin, cur_xmax, cur_logical) = match current {
+                        Some(tuple) => tuple,
+                        None => {
+                            let fetched = self
+                                .try_get(collection, id, usize::MAX)?
+                                .ok_or(StoreError::EntityNotFound(id))?;
+                            (fetched.xmin, fetched.xmax, fetched.logical_id())
+                        }
+                    };
+                    if cur_xmin != update.previous.xmin
+                        || cur_xmax != update.previous_xmax
+                        || cur_logical != update.previous.logical_id()
+                    {
+                        return Err(StoreError::Io(std::io::Error::other(
+                            "serialization conflict: row changed before grouped update publication",
+                        )));
+                    }
+                    let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
+                    before.push((collection.clone(), id, update.previous.clone(), metadata));
+                    continue;
+                }
                 let entity = self
                     .try_get(collection, id, usize::MAX)?
                     .ok_or(StoreError::EntityNotFound(id))?;
-                if update.is_some_and(|update| {
-                    entity.xmin != update.previous.xmin
-                        || entity.xmax != update.previous_xmax
-                        || entity.logical_id() != update.previous.logical_id()
-                }) {
-                    return Err(StoreError::Io(std::io::Error::other(
-                        "row changed before grouped update publication",
-                    )));
-                }
                 let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
-                before.push((
-                    collection.clone(),
-                    id,
-                    StoreWalAction::upsert_entity(
-                        collection,
-                        &entity,
-                        metadata.as_ref(),
-                        self.format_version(),
-                    ),
-                ));
+                before.push((collection.clone(), id, entity, metadata));
             }
         }
         let capture = StoreWalCaptureGuard::begin(session);
@@ -527,7 +571,9 @@ impl UnifiedStore {
             }
             Ok(())
         })();
-        let mut actions = capture.finish();
+        let durable_control = control_wal.is_some();
+        let mut actions = control_wal.unwrap_or_default();
+        actions.extend(capture.finish());
         let committed = staged.and_then(|()| {
             #[cfg(test)]
             if self
@@ -539,7 +585,8 @@ impl UnifiedStore {
                 )));
             }
             if let Some(commit) = self.commit.as_ref().filter(|_| {
-                self.config.durability_mode == DurabilityMode::WalDurableGrouped
+                !durable_control
+                    && self.config.durability_mode == DurabilityMode::WalDurableGrouped
                     && !self.is_read_only()
             }) {
                 let track =
@@ -556,7 +603,11 @@ impl UnifiedStore {
                 }
                 Ok(())
             } else {
-                self.finish_paged_write(actions.actions)
+                self.finish_paged_write(actions.actions)?;
+                if durable_control && self.config.durability_mode == DurabilityMode::Async {
+                    self.sync_control_metadata()?;
+                }
+                Ok(())
             }
         });
         if let Err(error) = committed {
@@ -569,7 +620,13 @@ impl UnifiedStore {
                     true,
                 )?;
             }
-            for (collection, id, action) in before {
+            for (collection, id, entity, metadata) in before {
+                let action = StoreWalAction::upsert_entity(
+                    &collection,
+                    &entity,
+                    metadata.as_ref(),
+                    self.format_version(),
+                );
                 self.apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
                         collection: collection.clone(),

@@ -623,7 +623,7 @@ pub(super) fn stage_metadata(
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(fields),
+            named: Some(Box::new(fields)),
             schema: None,
         }),
     );

@@ -2,6 +2,9 @@ use super::*;
 use parking_lot::RwLock;
 
 const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
+// Spread large tree writes over the build instead of pushing the entire
+// collection to the device just before publishing the catalog.
+const CHECKPOINT_WRITEBACK_BYTES: usize = 16 * CHECKPOINT_BATCH_BYTES;
 pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 
 /// A checkpoint that held writers for at least this long logs where the time
@@ -11,6 +14,14 @@ pub(super) const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
 #[path = "paced_primary.rs"]
 pub(super) mod paced_primary;
 use paced_primary::PreparedPrimary;
+
+#[derive(Clone, Copy)]
+enum RepackScope<'a> {
+    None,
+    All,
+    Collection(&'a str),
+    HighPagesAtOrAbove(u32),
+}
 
 fn restore_published_tree(
     pager: &Arc<Pager>,
@@ -84,14 +95,22 @@ fn shared_alias_resume_matches(
 
 /// Keep encoded payload memory proportional to a small batch, not a collection.
 /// A single large value retains the existing B-tree value-size contract.
-struct CheckpointTreeBuilder {
+struct CheckpointTreeBuilder<'a> {
     tree: Arc<BTree>,
+    pager: Arc<Pager>,
+    format_version: u32,
+    row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     records: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
+    bytes_since_writeback: usize,
 }
 
-impl CheckpointTreeBuilder {
-    fn new(pager: &Arc<Pager>) -> Result<Self, StoreError> {
+impl<'a> CheckpointTreeBuilder<'a> {
+    fn new(
+        pager: &Arc<Pager>,
+        format_version: u32,
+        row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    ) -> Result<Self, StoreError> {
         pager
             .fence_required_capabilities(
                 reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
@@ -100,8 +119,12 @@ impl CheckpointTreeBuilder {
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         Ok(Self {
             tree: UnifiedStore::new_derived_btree(pager)?,
+            pager: Arc::clone(pager),
+            format_version,
+            row_blocks,
             records: Vec::new(),
             bytes: 0,
+            bytes_since_writeback: 0,
         })
     }
 
@@ -121,9 +144,28 @@ impl CheckpointTreeBuilder {
     }
 
     fn flush(&mut self) -> Result<(), StoreError> {
+        let capabilities = reddb_engine::storage::metadata_codec::pack_checkpoint_records(
+            &mut self.records,
+            self.format_version,
+            self.row_blocks,
+        )?;
+        if capabilities != 0 {
+            self.pager
+                .fence_required_capabilities(capabilities)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
         self.tree
             .bulk_insert_sorted(&self.records)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        self.bytes_since_writeback = self.bytes_since_writeback.saturating_add(self.bytes);
+        if self.bytes_since_writeback >= CHECKPOINT_WRITEBACK_BYTES {
+            // Encoded bytes exclude slack and index pages. Allow up to twice
+            // that budget, leaving the remaining pages for the final sync.
+            self.pager
+                .flush_some_dirty(2 * CHECKPOINT_WRITEBACK_BYTES / reddb_file::PAGED_PAGE_SIZE)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            self.bytes_since_writeback = 0;
+        }
         #[cfg(test)]
         checkpoint_overlap::after_primary_batch(&self.records);
         self.records.clear();
@@ -153,6 +195,70 @@ pub(crate) fn take_republished_collections() -> Vec<String> {
     CHECKPOINT_REPUBLISHED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
+/// The collections this thread's checkpoints left unpublished for a reader
+/// since the last call, each with the reason.
+#[cfg(test)]
+pub(crate) fn take_deferred_collections() -> Vec<String> {
+    CHECKPOINT_DEFERRED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+/// A point of `persist_inner` at which a test kills its own process with
+/// SIGKILL, the way an OOM kill or a node loss stops a store.
+#[cfg(test)]
+static CHECKPOINT_KILL_POINT: parking_lot::Mutex<Option<&'static str>> =
+    parking_lot::Mutex::new(None);
+
+/// Arm (or, with `None`, disarm) the kill at `point` of the next checkpoint:
+/// `collections` once every collection is written and before the catalog
+/// is published, `published` once it is and before the WAL is cut (or kept),
+/// `cut` after that.
+#[cfg(test)]
+pub(crate) fn arm_checkpoint_kill(point: Option<&'static str>) {
+    *CHECKPOINT_KILL_POINT.lock() = point;
+}
+
+#[cfg(test)]
+fn checkpoint_kill_point(point: &str) {
+    if *CHECKPOINT_KILL_POINT.lock() == Some(point) {
+        eprintln!("checkpoint killed at {point}");
+        // SAFETY: sends a signal to this process; touches no memory.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        std::process::abort();
+    }
+}
+
+/// Something a test runs inside the next checkpoint, once every collection is
+/// written and before any base is locked for installation.
+#[cfg(test)]
+static CHECKPOINT_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_checkpoint_hook(hook: impl FnOnce() + Send + 'static) {
+    *CHECKPOINT_HOOK.lock() = Some(Box::new(hook));
+}
+
+impl UnifiedStore {
+    /// Forget what the last checkpoint published of `collection`, as a store
+    /// just opened may not know it: the next checkpoint cannot defer it.
+    #[cfg(test)]
+    pub(crate) fn forget_checkpoint_version_for_test(&self, collection: &str) {
+        self.checkpoint_versions.write().remove(collection);
+    }
+}
+
+#[cfg(test)]
+fn run_checkpoint_hook() {
+    let hook = CHECKPOINT_HOOK.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// A copy of a whole collection staged ahead of the checkpoint counts as a
 /// copy too.
 #[cfg(test)]
@@ -168,6 +274,7 @@ thread_local! {
     static CHECKPOINT_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECKPOINT_REPUBLISHED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static CHECKPOINT_REPUBLISHED_COLLECTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CHECKPOINT_DEFERRED_COLLECTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static REPLAY_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECKPOINT_BUFFERED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -265,7 +372,7 @@ fn publish_paged_metadata(pager: &Pager, meta_data: &[u8]) -> Result<(), PagerEr
     let _ownership = pager.lock_ownership_mutations();
     let retired = switch_paged_catalog(pager, meta_data, Vec::new(), &[])?;
     if !retired.is_empty() {
-        pager.free_retired_pages(&retired)?;
+        pager.free_already_retired_pages(&retired)?;
         pager.sync()?;
     }
     Ok(())
@@ -306,7 +413,9 @@ fn switch_paged_catalog(
         );
     }
     // Publish only after all children, data pages and proof paths are durable.
+    let started = std::time::Instant::now();
     pager.sync()?;
+    let sync_ms = started.elapsed().as_millis() as u64;
     #[cfg(test)]
     checkpoint_overlap::pause_catalog_publication();
     #[cfg(test)]
@@ -317,6 +426,10 @@ fn switch_paged_catalog(
         page_id: root,
         digest,
     })?;
+    let publish_ms = (started.elapsed().as_millis() as u64).saturating_sub(sync_ms);
+    if sync_ms + publish_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
+        tracing::info!(sync_ms, publish_ms, "checkpoint catalog barriers");
+    }
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(198);
@@ -572,11 +685,8 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(false);
         };
-        let header = pager
-            .header()
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         Ok(
-            header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
+            pager.required_capabilities() & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
                 != 0,
         )
     }
@@ -591,12 +701,21 @@ impl UnifiedStore {
         if capabilities == 0 {
             return Ok(());
         }
-        let Some(pager) = &self.pager else {
-            return Ok(());
-        };
-        pager
-            .fence_required_capabilities(capabilities)
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))
+        if let Some(pager) = &self.pager {
+            pager
+                .fence_required_capabilities(capabilities)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
+        if capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS != 0 {
+            self.set_foreign_key_snapshot_floor(true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_foreign_key_snapshot_floor(&self, value: bool) -> bool {
+        self.resident
+            .foreign_keys_required
+            .swap(value, Ordering::AcqRel)
     }
 
     /// Compare and encode one borrowed row at a time. Begin a new tree only at
@@ -607,6 +726,7 @@ impl UnifiedStore {
         pager: &Arc<Pager>,
         manager: &SegmentManager,
         previous: Option<&Arc<BTree>>,
+        row_blocks: Option<&reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
     ) -> Result<Arc<BTree>, StoreError> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
@@ -614,7 +734,7 @@ impl UnifiedStore {
             use reddb_engine::storage::collection_read::{CollectionRead, MergedCollection};
             let merged = MergedCollection::new(base.as_ref(), overlay);
             let mut cursor = merged.cursor()?;
-            let mut builder = CheckpointTreeBuilder::new(pager)?;
+            let mut builder = CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
             while let Some(record) = cursor.next_record(
                 usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(u64::MAX))
                     .unwrap_or(usize::MAX),
@@ -649,7 +769,8 @@ impl UnifiedStore {
                             return Ok(());
                         }
                     }
-                    let mut replacement = CheckpointTreeBuilder::new(pager)?;
+                    let mut replacement =
+                        CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
                     if let Some(previous) = previous {
                         replacement.copy_prefix(previous, matched)?;
                     }
@@ -679,7 +800,8 @@ impl UnifiedStore {
                     return Ok(Arc::clone(previous));
                 }
             }
-            let mut replacement = CheckpointTreeBuilder::new(pager)?;
+            let mut replacement =
+                CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
             if let Some(previous) = previous {
                 replacement.copy_prefix(previous, matched)?;
             }
@@ -693,12 +815,15 @@ impl UnifiedStore {
     /// Publication first, reuse second. The immediately preceding generation
     /// stays in the durable ledger for one more publication. Cursors and cloned
     /// tree handles defer retirement further without holding the writer fence.
+    /// `reserved`: bases this checkpoint holds locked until it installs their
+    /// replacement; what is read of them is read through the reservation.
     fn publish_reclaimable_trees(
         &self,
         pager: &Pager,
         metadata: &mut Vec<u8>,
         live: &HashMap<String, Arc<BTree>>,
         keys: &HashMap<String, PublishedKeyIndex>,
+        reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
     ) -> Result<(), StoreError> {
         // Publication is most of what a checkpoint costs the writers on a store
         // with many collections; its own steps say where that time goes.
@@ -744,7 +869,9 @@ impl UnifiedStore {
                 // this outside the isolated recovery test.
                 #[cfg(test)]
                 if std::env::var_os("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT").is_some() {
-                    roots.push(entry.tree.root_page_id());
+                    let root = entry.tree.root_page_id();
+                    eprintln!("experimental retained released root {root}");
+                    roots.push(root);
                 }
                 reclaim.extend(
                     entry
@@ -773,9 +900,14 @@ impl UnifiedStore {
         // deferred pages below, or those freed nodes would belong to nobody.
         let mut proofs = reddb_file::page_proof::CatalogProofs::new();
         if publishes_proofs {
-            for tree in live
-                .values()
-                .chain(keys.values().flat_map(PublishedKeyIndex::trees))
+            let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
+            ordered_live.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            let mut ordered_keys: Vec<(&String, &PublishedKeyIndex)> = keys.iter().collect();
+            ordered_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            for tree in ordered_live
+                .into_iter()
+                .map(|(_, tree)| tree)
+                .chain(ordered_keys.into_iter().flat_map(|(_, idx)| idx.trees()))
                 .chain(
                     retired
                         .iter()
@@ -860,24 +992,25 @@ impl UnifiedStore {
                 })
             };
             let xid_high_water_mark =
-                self.base_xid_high_water_mark(&collections).map(|mut high| {
-                    // Ordinary metadata flushes retain the old immutable-base
-                    // bound; WAL overlays are observed at boot. Only replacement
-                    // data roots require a borrowed visit over resident headers.
-                    // The publication fence excludes concurrent header mutations.
-                    if publishes_rows {
-                        for manager in collections.values() {
-                            manager.for_each_entity(|entity| {
-                                high = high.max(entity.max_transaction_id());
-                                true
-                            });
+                self.base_xid_high_water_mark(&collections, reserved)
+                    .map(|mut high| {
+                        // Ordinary metadata flushes retain the old immutable-base
+                        // bound; WAL overlays are observed at boot. Only replacement
+                        // data roots require a borrowed visit over resident headers.
+                        // The publication fence excludes concurrent header mutations.
+                        if publishes_rows {
+                            for manager in collections.values() {
+                                manager.for_each_entity(|entity| {
+                                    high = high.max(entity.max_transaction_id());
+                                    true
+                                });
+                            }
                         }
-                    }
-                    if let Some(snapshots) = self.snapshot_manager.get() {
-                        high = high.max(snapshots.peek_next_xid().saturating_sub(1));
-                    }
-                    high
-                });
+                        if let Some(snapshots) = self.snapshot_manager.get() {
+                            high = high.max(snapshots.peek_next_xid().saturating_sub(1));
+                        }
+                        high
+                    });
             for (name, manager) in collections.iter() {
                 let tree = live.get(name);
                 let (entity_next, row_id_next) = manager.identity_counters();
@@ -885,7 +1018,10 @@ impl UnifiedStore {
                 let root_page = tree.map_or(0, |tree| tree.root_page_id());
                 let entities = if root_page == 0 {
                     0
-                } else if let Some(count) = manager.backing_count_at_root(root_page) {
+                } else if let Some(count) = match reserved.get(name) {
+                    Some(reservation) => reservation.count_at_root(root_page),
+                    None => manager.backing_count_at_root(root_page),
+                } {
                     count
                 } else {
                     // Changed projections may exclude pending/aborted rows. Count
@@ -1022,11 +1158,11 @@ impl UnifiedStore {
         });
         if !reclaim.is_empty() {
             pager
-                .free_retired_pages(&reclaim)
+                .free_already_retired_pages(&reclaim)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
         pager
-            .complete_deferred_publication(&retained_pages, &released_pages)
+            .complete_deferred_publication_already_retired(&retained_pages, &released_pages)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         #[cfg(test)]
         if retires_trees
@@ -1194,6 +1330,71 @@ impl UnifiedStore {
         previous.segments = after;
     }
 
+    /// A verified resident tree must change together with its catalog proof.
+    /// Cold trees have additional posting lists and use the checkpoint delta.
+    pub(super) fn project_resident_gc(
+        &self,
+        collection: &str,
+        deleted: &[EntityId],
+    ) -> Result<bool, StoreError> {
+        if self.config.resident_memory_bytes_max.is_some()
+            || self.is_read_only()
+            || self.commit.is_none()
+            || self.config.embedded_wal_path.is_some()
+            || self.key_indices.read().contains_key(collection)
+        {
+            return Ok(false);
+        }
+        {
+            let indices = self.btree_indices.read();
+            let Some(tree) = indices.get(collection) else {
+                return Ok(false);
+            };
+            if !tree.has_page_proofs() {
+                return Ok(false);
+            }
+            let mut published = tree.sorted_probe();
+            let mut present = false;
+            for id in deleted {
+                if published
+                    .contains(&id.raw().to_be_bytes())
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
+                {
+                    present = true;
+                    break;
+                }
+            }
+            // Rollback usually reclaims a version that never reached this tree.
+            if !present {
+                return Ok(true);
+            }
+            if Self::deferred_store_wal_capture_active()
+                || self.ownership_active_epoch.load(Ordering::Acquire) != 0
+                || Arc::strong_count(tree) != 1
+                || tree.has_retirement_readers()
+            {
+                return Ok(false);
+            }
+        }
+        let mut projected = false;
+        self.flush_paged_registry_with(|| {
+            // Prevent a reader from taking this generation between checking its
+            // pins and removing the rows. The publication fence keeps its identity.
+            let indices = self.btree_indices.write();
+            let tree = &indices[collection];
+            if Arc::strong_count(tree) == 1 && !tree.has_retirement_readers() {
+                for id in deleted {
+                    tree.delete(&id.raw().to_be_bytes()).map_err(|error| {
+                        StoreError::Io(std::io::Error::other(error.to_string()))
+                    })?;
+                }
+                projected = true;
+            }
+            Ok(())
+        })?;
+        Ok(projected)
+    }
+
     pub(crate) fn mark_paged_registry_dirty(&self) {
         self.resident.mark_paged_registry_dirty()
     }
@@ -1239,6 +1440,13 @@ impl UnifiedStore {
     }
 
     pub(crate) fn flush_paged_registry(&self) -> Result<(), StoreError> {
+        self.flush_paged_registry_with(|| Ok(()))
+    }
+
+    fn flush_paged_registry_with(
+        &self,
+        change: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -1260,6 +1468,7 @@ impl UnifiedStore {
         }
         let epoch = if let Some(commit) = &self.commit {
             if self.ownership_active_epoch.load(Ordering::Acquire) == 0 {
+                commit.sync_pending().map_err(StoreError::Io)?;
                 commit.force_sync().map_err(StoreError::Io)?;
                 let epoch = commit
                     .next_page_ownership_epoch(self)
@@ -1278,6 +1487,7 @@ impl UnifiedStore {
             pager,
             active: epoch.is_some(),
         };
+        change()?;
 
         match pager.read_manifest_page() {
             Ok(_) => {}
@@ -1367,6 +1577,7 @@ impl UnifiedStore {
             &mut meta_data,
             &self.btree_indices.read(),
             &self.key_indices.read(),
+            &HashMap::new(),
         )?;
         if let Some(epoch) = epoch {
             self.commit
@@ -1442,7 +1653,10 @@ impl UnifiedStore {
         &self.config
     }
 
-    pub fn with_config(config: UnifiedStoreConfig) -> Self {
+    pub fn with_config(mut config: UnifiedStoreConfig) -> Self {
+        // Non-paged (embedded / in-memory) stores never run incremental paged
+        // delta checkpoints, so per-segment dirty-ID tracking is pure overhead.
+        config.manager_config.track_checkpoint_mutations = false;
         Self {
             config,
             resident: reddb_engine::storage::resident_store::ResidentStore::new(),
@@ -1464,17 +1678,20 @@ impl UnifiedStore {
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
             first_publications: parking_lot::Mutex::new(HashMap::new()),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit: None,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
             snapshot_manager: std::sync::OnceLock::new(),
+            checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
@@ -1515,7 +1732,7 @@ impl UnifiedStore {
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
     ) -> Result<Self, StoreError> {
-        Self::open_with_config_for_recovery(path, config, false, None, None)
+        Self::open_with_config_for_recovery(path, config, None)
     }
 
     /// Recover a native database into a private read view. No WAL writer,
@@ -1548,10 +1765,11 @@ impl UnifiedStore {
         let wal_path = reddb_file::layout::unified_wal_path(path);
         StoreCommitCoordinator::restore_checkpoint_page_images_from_path(&store, &wal_path)
             .map_err(StoreError::Io)?;
-        let catalog = store.load_from_pages(false, None)?;
+        let catalog = store.load_from_pages(None)?;
         StoreCommitCoordinator::replay_read_only(&store, &wal_path).map_err(StoreError::Io)?;
         store.load_result_cache_epoch()?;
         store.require_normalized_red_config_keys()?;
+        store.report_retired_collections(path);
         let pending_drops = store.legacy_pending_collection_drops()?.unwrap_or_default();
         for name in pending_drops {
             if !catalog
@@ -1566,13 +1784,43 @@ impl UnifiedStore {
         Ok(store)
     }
 
-    /// Only for an isolated, operator-selected recovery copy. The caller must
-    /// first validate every WAL action addressing the discarded identity.
+    /// Physical collections under a spelling this engine no longer migrates
+    /// (see `system_collection_names::RETIRED_NAMES`). They are left untouched.
+    pub fn retired_collections_present(&self) -> Vec<&'static str> {
+        reddb_engine::storage::system_collection_names::RETIRED_NAMES
+            .iter()
+            .filter(|(retired, _, _)| self.get_collection(retired).is_some())
+            .map(|(retired, _, _)| *retired)
+            .collect()
+    }
+
+    /// Boot is loud, never silent, about a retired physical collection: it is
+    /// neither migrated nor merged, so its rows are invisible to the canonical
+    /// collection until the store is upgraded through the named release.
+    /// Kept out of line so the open path's stack frame does not grow.
+    #[cold]
+    #[inline(never)]
+    fn report_retired_collections(&self, path: &Path) {
+        for &(retired, canonical, last_release) in
+            reddb_engine::storage::system_collection_names::RETIRED_NAMES
+        {
+            if self.get_collection(retired).is_some() {
+                tracing::error!(
+                    collection = retired,
+                    canonical,
+                    last_migrating_release = last_release,
+                    path = %path.display(),
+                    "store contains retired collection '{retired}', which this release no longer migrates into '{canonical}'; it was left untouched — open the store with RedDB {last_release} first to migrate it"
+                );
+            }
+        }
+    }
+
+    /// Open a paged store. Recovery copies use this too; it never retires an
+    /// identity on its own.
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
-        retain_canonical_system_config: bool,
-        boot_wal: Option<&crate::storage::compact::boot_system_wal::BootSystemWalPlan>,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -1599,12 +1847,25 @@ impl UnifiedStore {
         ) {
             pager_config.double_write = false;
         }
+        let existed_before = path.exists();
         let pager_open_started = std::time::Instant::now();
-        let pager = Pager::open(path, pager_config)
+        let pager = Pager::open(path, pager_config.clone())
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         pager
             .enable_deferred_reclamation()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        // Brand-new paged stores start with proof-verified immutable bases from
+        // row #1 so bulk/OLTP inserts go straight through the durable WAL
+        // instead of mutating a throwaway unverified B-tree in PageCache that
+        // would later trigger an 80-fsync guarded DWB flush on first checkpoint.
+        if !existed_before && !pager_config.read_only && pager_config.double_write {
+            pager
+                .fence_required_capabilities(
+                    reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
+                        | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION,
+                )
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        }
         trace_startup_phase(path, "paged_pager_open", pager_open_started);
 
         let header = pager
@@ -1623,9 +1884,15 @@ impl UnifiedStore {
                 .map_err(StoreError::Io)?,
         ));
 
+        let resident = reddb_engine::storage::resident_store::ResidentStore::new();
+        resident.foreign_keys_required.store(
+            header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS
+                != 0,
+            Ordering::Release,
+        );
         let store = Self {
             config,
-            resident: reddb_engine::storage::resident_store::ResidentStore::new(),
+            resident,
             format_version: AtomicU32::new(STORE_VERSION_V11),
             pager: Some(Arc::new(pager)),
             db_path: Some(path.to_path_buf()),
@@ -1644,17 +1911,20 @@ impl UnifiedStore {
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
             first_publications: parking_lot::Mutex::new(HashMap::new()),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
             snapshot_manager: std::sync::OnceLock::new(),
+            checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
@@ -1684,13 +1954,11 @@ impl UnifiedStore {
         );
         // Load existing data from pages if database exists
         let page_load_started = std::time::Instant::now();
-        let catalog_load = store.load_from_pages(retain_canonical_system_config, catalog_plan)?;
+        let catalog_load = store.load_from_pages(catalog_plan)?;
         trace_startup_phase(path, "paged_catalog_and_roots", page_load_started);
         let wal_replay_started = std::time::Instant::now();
         if let Some(commit) = &store.commit {
-            commit
-                .replay_into(&store, boot_wal)
-                .map_err(StoreError::Io)?;
+            commit.replay_into(&store).map_err(StoreError::Io)?;
         }
         store.load_result_cache_epoch()?;
         let normalized_config_keys = store.normalize_red_config_keys()?;
@@ -1701,6 +1969,7 @@ impl UnifiedStore {
             );
         }
         trace_startup_phase(path, "paged_wal_replay", wal_replay_started);
+        store.report_retired_collections(path);
         if catalog_load.migrated {
             // Publish only the renamed catalog keys. Existing row, key and
             // secondary-index roots remain attached and are not rebuilt.
@@ -1761,6 +2030,7 @@ impl UnifiedStore {
                         format_version: self.format_version(),
                         deferred_rows: Some(Arc::default()),
                         has_unprojected_rows: false,
+                        publication_deferral: None,
                     };
                     if previous.manager.ptr_eq(&current.manager)
                         && previous.format_version == current.format_version
@@ -1782,6 +2052,7 @@ impl UnifiedStore {
                                 tree,
                                 previous,
                                 &mut current,
+                                None,
                             )?;
                         }
                     }
@@ -1789,8 +2060,12 @@ impl UnifiedStore {
             }
             let tree = match reusable {
                 Some(tree) => tree,
-                None => {
-                    self.checkpoint_tree(pager, manager, indices.get(name), |entity, metadata| {
+                None => self.checkpoint_tree(
+                    pager,
+                    manager,
+                    indices.get(name),
+                    None,
+                    |entity, metadata| {
                         #[cfg(test)]
                         REPLAY_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
                         Some(Self::serialize_entity_record(
@@ -1798,8 +2073,8 @@ impl UnifiedStore {
                             metadata.as_ref(),
                             self.format_version(),
                         ))
-                    })?
-                }
+                    },
+                )?,
             };
             if indices
                 .get(name)
@@ -1849,6 +2124,7 @@ impl UnifiedStore {
                         format_version: self.format_version(),
                         deferred_rows: Some(Arc::default()),
                         has_unprojected_rows: false,
+                        publication_deferral: None,
                     },
                 );
             }
@@ -1913,7 +2189,6 @@ impl UnifiedStore {
     /// Read the B-tree indices and reconstruct collections from pages.
     fn load_from_pages(
         &self,
-        retain_canonical_system_config: bool,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<CatalogLoadOutcome, StoreError> {
         let pager = match &self.pager {
@@ -1980,21 +2255,6 @@ impl UnifiedStore {
             };
             let mut outcome = CatalogLoadOutcome::default();
             let mut ignored_collections = std::collections::HashSet::new();
-            let recovery_config_identities = resume.as_ref().map_or([false; 2], |resume| {
-                [
-                    resume.collections.contains_key("red_config"),
-                    resume.collections.contains_key("red.config"),
-                ]
-            });
-            if retain_canonical_system_config
-                && !recovery_config_identities.iter().any(|present| *present)
-            {
-                return Err(page_integrity(
-                    1,
-                    None,
-                    "canonical config recovery requires a resume identity",
-                ));
-            }
             if let Some(resume) = &resume {
                 for &(legacy, canonical) in
                     reddb_engine::storage::system_collection_names::LEGACY_NAMES
@@ -2012,9 +2272,8 @@ impl UnifiedStore {
                         legacy_state.entities == 0,
                         canonical_state.entities == 0,
                     ) {
-                        _ if retain_canonical_system_config && legacy == "red_config" => {
-                            (canonical, legacy)
-                        }
+                        // Only an operator-selected recovery copy carries a
+                        // proof that both populated catalogs reconcile.
                         _ if catalog_plan.is_some_and(|plan| plan.retires(legacy, canonical)) => {
                             (canonical, legacy)
                         }
@@ -2232,7 +2491,6 @@ impl UnifiedStore {
                 let mut source_names = std::collections::HashMap::<String, String>::new();
                 let mut migrated_catalog = !outcome.collisions.is_empty();
                 let mut empty_duplicate_roots = std::collections::HashSet::new();
-                let mut recovery_config_roots = [0u8; 2];
                 // Older catalogs have no resume state, so the bounded loader
                 // must already decode every physical entity to restore IDs.
                 // Reuse that complete pass for the transaction floor too.
@@ -2251,34 +2509,6 @@ impl UnifiedStore {
                     // Root page ID for this collection's B-tree
                     let root_page = root.root_page;
                     let stored_name = root.collection;
-                    if retain_canonical_system_config {
-                        let config_index = match stored_name.as_str() {
-                            "red_config" => Some(0),
-                            "red.config" => Some(1),
-                            _ => None,
-                        };
-                        if let Some(index) = config_index {
-                            recovery_config_roots[index] =
-                                recovery_config_roots[index].saturating_add(1);
-                            let Some(state) = resume
-                                .as_ref()
-                                .and_then(|resume| resume.collections.get(&stored_name))
-                            else {
-                                return Err(page_integrity(
-                                    1,
-                                    None,
-                                    "config collection has no matching resume identity",
-                                ));
-                            };
-                            if state.root_page != root_page {
-                                return Err(page_integrity(
-                                    1,
-                                    None,
-                                    "config collection root differs from resume catalog",
-                                ));
-                            }
-                        }
-                    }
                     if ignored_collections.contains(&stored_name) {
                         if resume.is_none() && root_page == 0 {
                             continue;
@@ -2550,6 +2780,7 @@ impl UnifiedStore {
                                         format_version,
                                         deferred_rows: Some(Arc::default()),
                                         has_unprojected_rows: false,
+                                        publication_deferral: None,
                                     },
                                 );
                             }
@@ -2557,24 +2788,6 @@ impl UnifiedStore {
                     }
                 }
 
-                let expected_config_roots = recovery_config_identities.map(u8::from);
-                if retain_canonical_system_config && recovery_config_roots != expected_config_roots
-                {
-                    return Err(page_integrity(
-                        1,
-                        None,
-                        "canonical config recovery requires exactly one root for each resume identity",
-                    ));
-                }
-                if retain_canonical_system_config
-                    && (format_version < STORE_VERSION_V2 || pos + 4 > content.len())
-                {
-                    return Err(page_integrity(
-                        1,
-                        None,
-                        "canonical config recovery requires a complete cross-reference catalog",
-                    ));
-                }
                 if format_version >= STORE_VERSION_V2 && pos + 4 <= content.len() {
                     let cross_ref_count = u32::from_le_bytes([
                         content[pos],
@@ -2588,20 +2801,8 @@ impl UnifiedStore {
                         let cross_ref =
                             match reddb_file::decode_native_paged_cross_ref(content, &mut pos) {
                                 Ok(cross_ref) => cross_ref,
-                                Err(error) if retain_canonical_system_config => {
-                                    return Err(page_integrity(1, None, error.to_string()));
-                                }
                                 Err(_) => break,
                             };
-                        if retain_canonical_system_config
-                            && cross_ref.target_collection == "red_config"
-                        {
-                            return Err(page_integrity(
-                                1,
-                                None,
-                                "legacy red_config has cross-references and cannot be retired",
-                            ));
-                        }
                         let source_id = EntityId::new(cross_ref.source_id);
                         let target_id = EntityId::new(cross_ref.target_id);
                         let ref_type = RefType::from_byte(cross_ref.ref_type);
@@ -2728,7 +2929,6 @@ impl UnifiedStore {
                 if self.config.resident_memory_bytes_max.is_some()
                     && resume.is_none()
                     && !migrated_catalog
-                    && !retain_canonical_system_config
                 {
                     self.remember_startup_xid_high_water_mark(scanned_xid_high_water_mark);
                 }
@@ -2737,13 +2937,6 @@ impl UnifiedStore {
             }
         }
 
-        if retain_canonical_system_config {
-            return Err(page_integrity(
-                1,
-                None,
-                "canonical config recovery requires a complete catalog",
-            ));
-        }
         if self.format_version() < STORE_VERSION_V11 {
             self.set_format_version(STORE_VERSION_V11);
         }
@@ -2797,23 +2990,350 @@ impl UnifiedStore {
     /// Writes all entities to B-tree pages and flushes to disk.
     /// This provides ACID durability guarantees.
     pub fn persist(&self) -> Result<(), StoreError> {
-        self.persist_inner(false, None)
+        self.persist_checkpoint(
+            false,
+            None,
+            super::checkpoint_delta::ReaderDeferral::Never,
+            None,
+            &HashMap::new(),
+        )
     }
 
-    pub(crate) fn persist_after_runtime_snapshots(
-        &self,
-        prepared: Option<&PreparedPrimary>,
-    ) -> Result<(), StoreError> {
-        self.persist_inner(true, prepared)
+    /// Full crash-safe storage compaction for `VACUUM FULL`:
+    /// 1. Flushes any dirty state and reclaims pending retired CoW trees into
+    ///    the pager's freelist.
+    /// 2. Reclaims any immediately contiguous free tail from the `.rdb` file.
+    /// 3. Performs an explicit repacking checkpoint for `target` (or `"*"` for
+    ///    all collections) even when the freelist starts empty—so upgrading a
+    ///    legacy `.rdb` with ~50%-full B-tree leaves rewrites them into dense
+    ///    95%-packed leaves—and if interior holes remain below newly written
+    ///    high pages, runs a second pass to relocate live trees into the lowest
+    ///    free page IDs before truncating the freed tail off disk.
+    ///
+    /// Returns the net number of physical 16 KiB pages truncated from disk.
+    pub fn vacuum_full_compact(&self, target: Option<&str>) -> Result<u32, StoreError> {
+        let pages_at_entry = self
+            .pager
+            .as_ref()
+            .map(|p| p.page_count())
+            .transpose()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+            .unwrap_or(0);
+
+        // When compacting the whole database with no pending unpublished retired
+        // trees, pass 0 immediately calls `persist_checkpoint(..., Some("*"))`,
+        // which flushes every dirty collection, reclaims any already-published
+        // retired trees, and builds compact proof-verified trees in one epoch.
+        let need_entry_persist = target.is_some()
+            || self
+                .retired_btrees
+                .lock()
+                .iter()
+                .any(|entry| !entry.published);
+        if target.is_none()
+            && !need_entry_persist
+            && self.full_compact_clean.load(Ordering::Acquire)
+        {
+            if let Some(pager) = &self.pager {
+                let no_retired = self.retired_btrees.lock().is_empty();
+                let no_deferred = pager
+                    .deferred_reclamation_pages()
+                    .map(|(pending, published)| pending.is_empty() && published.is_empty())
+                    .unwrap_or(false);
+                let free_pages = pager
+                    .free_page_count()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let page_count = pager
+                    .page_count()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let tightly_packed = free_pages <= 4 || free_pages.saturating_mul(4) < page_count;
+                if no_retired
+                    && no_deferred
+                    && tightly_packed
+                    && self.all_collections_match_checkpoint()
+                {
+                    return Ok(0);
+                }
+            }
+        }
+        if need_entry_persist {
+            self.persist()?;
+        }
+        let Some(pager) = &self.pager else {
+            return Ok(0);
+        };
+        if self.is_read_only() {
+            return Ok(0);
+        }
+
+        // Two-epoch retirement: a retired tree published on checkpoint N has its
+        // pages freed into the freelist on checkpoint N+1 once no live superblock
+        // can still reference the old root. Drain both `retired_btrees` and any
+        // pending/published deferred reclamation pages so no stale low pages
+        // stay pinned across compaction passes.
+        for _ in 0..2 {
+            let has_retired = !self.retired_btrees.lock().is_empty();
+            let has_deferred = pager
+                .deferred_reclamation_pages()
+                .map(|(pending, published)| !pending.is_empty() || !published.is_empty())
+                .unwrap_or(false);
+            if !has_retired && !has_deferred {
+                break;
+            }
+            let _ = pager.sort_in_memory_freelist_lowest_first();
+            self.persist()?;
+        }
+
+        if need_entry_persist {
+            let _ = pager
+                .consolidate_and_truncate_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        }
+
+        let pages_at_loop_start = pager
+            .page_count()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        for pass in 0..5u8 {
+            let had_free_before = pager
+                .has_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            if pass > 0 && !had_free_before {
+                break;
+            }
+            let pages_before = pager
+                .page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let free_before = pager
+                .free_page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let allocatable_before = pages_before
+                .saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
+            let frontier = pages_before
+                .saturating_sub(free_before)
+                .max(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
+
+            // On pass >= 2 (tail-only relocation), if no movable collection
+            // owns any page at or above the compact frontier, further passes
+            // cannot lower `page_count` (only immovable metadata remains).
+            if pass >= 2 && target.is_none() && !self.has_collection_pages_at_or_above(frontier) {
+                break;
+            }
+
+            // When fewer than half of the allocatable pages are free on pass 0
+            // (e.g. a clean reopened DB or a fragmented DB with < 50% free),
+            // allocating into low free holes creates a 2-cycle where pass 1
+            // must reuse the same high slots. Evacuating pass 0 to the tail
+            // (never on a fresh store with <= 4 allocatable pages where pass 0
+            // already packs tightly at the front) frees 100% of low slots so
+            // pass 1 packs live trees at the front.
+            //
+            // Similarly, if a straddling tail collection still leaves a small
+            // gap after pass 2, pass 3 evacuates ONLY the collections owning
+            // pages >= `frontier` to the tail (opening `S + M` free slots
+            // strictly below `frontier`), and pass 4 packs them straight down
+            // so the entire tail truncates to 0 holes.
+            let tail_evacuate_pass = pass == 3 && target.is_none();
+            let evacuate_pass = (pass == 0
+                && allocatable_before > 4
+                && free_before.saturating_mul(2) < allocatable_before)
+                || tail_evacuate_pass;
+            let _evacuate_guard = evacuate_pass.then(|| pager.evacuate_to_tail_guard());
+
+            let pass_scope = if pass >= 2 && target.is_none() {
+                RepackScope::HighPagesAtOrAbove(frontier)
+            } else if let Some(collection) = target {
+                RepackScope::Collection(collection)
+            } else {
+                RepackScope::All
+            };
+
+            // Order in-memory free pages lowest-first so repacked live trees and
+            // the new catalog manifest relocate into the lowest free slots,
+            // freeing high-page-ID tails for physical truncation.
+            if !evacuate_pass {
+                let _ = pager.sort_in_memory_freelist_lowest_first();
+            }
+            self.persist_checkpoint_scoped(
+                false,
+                None,
+                super::checkpoint_delta::ReaderDeferral::Never,
+                pass_scope,
+                &HashMap::new(),
+            )?;
+            for _ in 0..2 {
+                let has_retired = !self.retired_btrees.lock().is_empty();
+                let has_deferred = pager
+                    .deferred_reclamation_pages()
+                    .map(|(pending, published)| !pending.is_empty() || !published.is_empty())
+                    .unwrap_or(false);
+                if !has_retired && !has_deferred {
+                    break;
+                }
+                if !evacuate_pass {
+                    let _ = pager.sort_in_memory_freelist_lowest_first();
+                }
+                self.persist()?;
+            }
+            drop(_evacuate_guard);
+            let _ = pager
+                .consolidate_and_truncate_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+
+            // If the catalog manifest root (or its short overflow chain) ended
+            // up pinned at the tail of the file while lower free pages exist,
+            // one lightweight persist relocates the manifest downward and
+            // unlocks the contiguous tail for truncation.
+            if !evacuate_pass {
+                let page_count = pager
+                    .page_count()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let manifest_page = pager
+                    .manifest_page_id()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let has_free_now = pager
+                    .has_free_pages()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                if has_free_now
+                    && manifest_page >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
+                    && manifest_page.saturating_add(4) >= page_count
+                {
+                    let _ = pager.sort_in_memory_freelist_lowest_first();
+                    self.persist()?;
+                    let _ = pager
+                        .consolidate_and_truncate_free_pages()
+                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                }
+            }
+
+            let pages_after = pager
+                .page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let still_has_free = pager
+                .has_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let free_after = pager
+                .free_page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let allocatable_after =
+                pages_after.saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
+            let live_after = allocatable_after.saturating_sub(free_after);
+
+            // After pass 0 evacuation, if almost no free holes opened (<= 2
+            // pages, or fewer free holes than live pages with < 12.5% free),
+            // stop immediately: the file is already packed at the front (e.g. a
+            // fresh store whose first flush filled pass 0) and another full
+            // repack would only spill live pages past the tail.
+            // Never stop early on pass 3 (`tail_evacuate_pass`), whose sole
+            // purpose is to open `S + M` low free slots for pass 4's final pack.
+            let already_tightly_packed = !still_has_free
+                || (pass == 0
+                    && evacuate_pass
+                    && (free_after <= 2
+                        || (free_after < live_after
+                            && free_after.saturating_mul(8) < allocatable_after)))
+                || (!evacuate_pass
+                    && free_after <= 1
+                    && pages_after <= pages_at_loop_start.saturating_add(4));
+            if already_tightly_packed {
+                break;
+            }
+            if !evacuate_pass
+                && ((pages_after <= pages_at_loop_start
+                    && pages_after < pages_before
+                    && free_after.saturating_mul(4) < pages_after)
+                    || (target.is_some() && pass >= 2 && pages_after >= pages_before))
+            {
+                break;
+            }
+        }
+
+        let final_pages = pager
+            .page_count()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if target.is_none() {
+            let final_free = pager.free_page_count().unwrap_or(u32::MAX);
+            let tightly_packed = final_free <= 4 || final_free.saturating_mul(4) < final_pages;
+            let clean = tightly_packed
+                && self.retired_btrees.lock().is_empty()
+                && pager
+                    .deferred_reclamation_pages()
+                    .map(|(pending, published)| pending.is_empty() && published.is_empty())
+                    .unwrap_or(false)
+                && self.all_collections_match_checkpoint();
+            self.full_compact_clean.store(clean, Ordering::Release);
+        } else {
+            self.full_compact_clean.store(false, Ordering::Release);
+        }
+        Ok(pages_at_entry.saturating_sub(final_pages))
     }
 
-    fn persist_inner(
+    fn all_collections_match_checkpoint(&self) -> bool {
+        let collections = self.resident.collections.read();
+        let previous_versions = self.checkpoint_versions.read();
+        if collections.len() != previous_versions.len() {
+            return false;
+        }
+        collections.iter().all(|(name, manager)| {
+            previous_versions
+                .get(name)
+                .is_some_and(|prev| prev.segments == manager.checkpoint_revisions())
+        })
+    }
+
+    fn has_collection_pages_at_or_above(&self, min_page: u32) -> bool {
+        let btree_indices = self.btree_indices.read();
+        if btree_indices.values().any(|tree| {
+            tree.reclaimable_pages()
+                .ok()
+                .is_some_and(|pages| pages.iter().any(|&id| id >= min_page))
+        }) {
+            return true;
+        }
+        drop(btree_indices);
+        self.key_indices.read().values().any(|idx| {
+            idx.trees().any(|tree| {
+                tree.reclaimable_pages()
+                    .ok()
+                    .is_some_and(|pages| pages.iter().any(|&id| id >= min_page))
+            })
+        })
+    }
+
+    pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
         prepared: Option<&PreparedPrimary>,
+        deferral: super::checkpoint_delta::ReaderDeferral,
+        repack_collection: Option<&str>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    ) -> Result<(), StoreError> {
+        let scope = match repack_collection {
+            None => RepackScope::None,
+            Some("*") => RepackScope::All,
+            Some(name) => RepackScope::Collection(name),
+        };
+        self.persist_checkpoint_scoped(
+            runtime_snapshots_durable,
+            prepared,
+            deferral,
+            scope,
+            row_blocks,
+        )
+    }
+
+    fn persist_checkpoint_scoped(
+        &self,
+        runtime_snapshots_durable: bool,
+        prepared: Option<&PreparedPrimary>,
+        deferral: super::checkpoint_delta::ReaderDeferral,
+        repack_scope: RepackScope<'_>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
+        }
+        if matches!(repack_scope, RepackScope::None | RepackScope::Collection(_)) {
+            self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
         let _vault_guard = self.vault_publication_lock.lock();
@@ -2862,6 +3382,7 @@ impl UnifiedStore {
         }
 
         if let Some(commit) = &self.commit {
+            commit.sync_pending().map_err(StoreError::Io)?;
             commit.force_sync().map_err(StoreError::Io)?;
         }
 
@@ -2914,10 +3435,76 @@ impl UnifiedStore {
         let previous_versions = self.checkpoint_versions.read();
         let mut checkpoint_versions = HashMap::with_capacity(collections.len());
         let mut unchanged_bases = HashMap::new();
+        // Collections left where the previous checkpoint published them
+        // because a reader holds them; the WAL is kept for their changes.
+        let mut deferred_for_readers: Vec<String> = Vec::new();
+        // The bases of collections this checkpoint copied, locked for writing
+        // until the copy is installed: a reader that arrived in between would
+        // keep the writers waiting for as long as it reads.
+        let mut reservations: HashMap<
+            String,
+            reddb_engine::storage::manager::BackingReservation<'_>,
+        > = HashMap::new();
+        // Collections this checkpoint gives a new tree, whose base it locks
+        // after every copy is made and before the catalog is published (and
+        // defers if a reader keeps the lock): whether the tree is a staged
+        // copy, owned by the retired-tree ledger already.
+        let mut pending_installs: Vec<(String, bool)> = Vec::new();
+        let wal_has_room = self.reader_wal_has_room();
+        let may_defer = self.may_defer_for_reader(deferral);
+        let due = may_defer && self.deferral_due();
+        // Every wait for a reader below comes out of one budget, so that a
+        // checkpoint with many collections held stays within its caller's.
+        let reader_waits = may_defer.then(|| super::checkpoint_delta::ReaderWaits::new(due));
+        let backing_wait = || {
+            reader_waits
+                .as_ref()
+                .map(super::checkpoint_delta::ReaderWaits::next)
+        };
         let pending_vault = Arc::new(pending_vault_versions.clone());
         let excluded = Arc::new(excluded);
-        for (name, manager) in collections.iter() {
+        // Visit collections in deterministic order (largest collections first
+        // during full repack so large B-trees pack at the lowest free page IDs
+        // and any tail overflow belongs only to tiny metadata collections that
+        // drop down in a single micro-pass).
+        let mut ordered_collections: Vec<(&String, &Arc<SegmentManager>)> =
+            collections.iter().collect();
+        if matches!(repack_scope, RepackScope::All) {
+            ordered_collections.sort_unstable_by(|(a_name, a_mgr), (b_name, b_mgr)| {
+                b_mgr
+                    .count()
+                    .cmp(&a_mgr.count())
+                    .then_with(|| a_name.cmp(b_name))
+            });
+        } else {
+            ordered_collections.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        let existing_keys = matches!(repack_scope, RepackScope::HighPagesAtOrAbove(_))
+            .then(|| self.key_indices.read());
+        for (name, manager) in ordered_collections {
             super::checkpoint_delta::take_declined();
+            let repack = match repack_scope {
+                RepackScope::None => false,
+                RepackScope::All => true,
+                RepackScope::Collection(target) => name.as_str() == target,
+                RepackScope::HighPagesAtOrAbove(min_page) => {
+                    let data_high = btree_indices
+                        .get(name)
+                        .and_then(|tree| tree.reclaimable_pages().ok())
+                        .is_some_and(|pages| pages.iter().any(|&id| id >= min_page));
+                    let key_high = existing_keys
+                        .as_ref()
+                        .and_then(|keys| keys.get(name))
+                        .is_some_and(|idx| {
+                            idx.trees().any(|tree| {
+                                tree.reclaimable_pages()
+                                    .ok()
+                                    .is_some_and(|pages| pages.iter().any(|&id| id >= min_page))
+                            })
+                        });
+                    data_high || key_high
+                }
+            };
             let mut version = CheckpointVersion {
                 manager: Arc::downgrade(manager),
                 segments: manager.checkpoint_revisions(),
@@ -2928,9 +3515,20 @@ impl UnifiedStore {
                 format_version: self.format_version(),
                 deferred_rows: Some(Arc::default()),
                 has_unprojected_rows: false,
+                publication_deferral: None,
             };
+            if manager.count() == 0
+                && !manager.has_backing()
+                && btree_indices
+                    .get(name)
+                    .is_none_or(|tree| tree.root_page_id() == 0)
+            {
+                collection_roots.push((name.clone(), 0));
+                checkpoint_versions.insert(name.clone(), version);
+                continue;
+            }
             if let (Some(previous), Some(tree)) = (
-                previous_versions.get(name),
+                previous_versions.get(name).filter(|_| !repack),
                 btree_indices
                     .get(name)
                     .filter(|tree| tree.has_page_proofs()),
@@ -2954,18 +3552,24 @@ impl UnifiedStore {
                     continue;
                 }
             }
-            if let Some(prepared) = prepared.filter(|p| p.collection == *name) {
+            if let Some(prepared) = prepared.filter(|p| p.collection == *name && !repack) {
                 if hidden_graph_ids.is_empty()
                     && prepared.still_matches(self, manager, &excluded, &pending_vault_versions)
                 {
+                    if reader_waits.is_some() {
+                        pending_installs.push((name.clone(), true));
+                    }
                     collection_roots.push((name.clone(), prepared.tree.root_page_id()));
                     rebuilt_indices.insert(name.clone(), Arc::clone(&prepared.tree));
                     checkpoint_versions.insert(name.clone(), version);
                     continue;
                 }
+                // A stale copy is not published; holding its base would make
+                // this checkpoint take its own copy for a reader.
+                prepared.release_base();
             }
             if let (Some(previous), Some(tree)) = (
-                previous_versions.get(name),
+                previous_versions.get(name).filter(|_| !repack),
                 btree_indices
                     .get(name)
                     .filter(|tree| tree.has_page_proofs()),
@@ -2974,19 +3578,126 @@ impl UnifiedStore {
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.format_version == version.format_version
                 {
-                    if let Some(tree) =
-                        self.sparse_checkpoint_tree(name, manager, tree, previous, &mut version)?
-                    {
+                    let mut sparse = self.sparse_checkpoint_tree(
+                        name,
+                        manager,
+                        tree,
+                        previous,
+                        &mut version,
+                        backing_wait(),
+                    )?;
+                    // A reader that left between the delta's wait and the
+                    // question why it gave up leaves the delta possible now.
+                    if sparse.is_none() {
+                        if let Some(declined) = super::checkpoint_delta::take_declined() {
+                            if declined.reason
+                                == reddb_engine::storage::manager::BackingRefusal::ReaderLeft
+                                    .reason()
+                            {
+                                sparse = self.sparse_checkpoint_tree(
+                                    name,
+                                    manager,
+                                    tree,
+                                    previous,
+                                    &mut version,
+                                    backing_wait(),
+                                )?;
+                            } else {
+                                super::checkpoint_delta::refuse(declined);
+                            }
+                        }
+                    }
+                    if let Some(tree) = sparse {
+                        if let Some(deferral) = &previous.publication_deferral {
+                            tracing::info!(
+                                collection = %name,
+                                deferred_checkpoints = deferral.checkpoints,
+                                deferred_for_ms = deferral.since.elapsed().as_millis() as u64,
+                                "checkpoint publishes the delta of a collection it had deferred"
+                            );
+                        }
                         collection_roots.push((name.clone(), tree.root_page_id()));
                         rebuilt_indices.insert(name.clone(), tree);
                         checkpoint_versions.insert(name.clone(), version);
                         continue;
                     }
+                    // The delta found a reader of the collection in its way
+                    // and nothing else. Copying the collection instead costs
+                    // every row with the writers held (a 3.6-second scan of a
+                    // 308,000-row table held them for 75 seconds that way).
+                    // Leave it where the previous checkpoint published it: its
+                    // changes stay in the WAL, which is not cut, and the next
+                    // checkpoint writes them as one delta.
+                    let declined = super::checkpoint_delta::take_declined();
+                    let by_reader = declined.is_some_and(|declined| declined.reader);
+                    let reason = declined.map_or("", |declined| declined.reason);
+                    // A delta refused for another reason leaves a copy, and
+                    // installing the copy as the collection's base waits for
+                    // a reader of the old one with the writers held, for as
+                    // long as the reader runs. Deferred, the collection is
+                    // copied by a checkpoint that finds no reader.
+                    // A copy is installed as the base, which only a reader of
+                    // the base's lock keeps from happening (a handle on the
+                    // old source does not). A reader holding it now is a
+                    // reason to defer without copying. The copy itself is made
+                    // without the lock; a reader that arrives meanwhile is
+                    // found when the lock is taken, before publication.
+                    let copy_waits_for_reader = !by_reader
+                        && backing_wait()
+                            .is_some_and(|wait| manager.reserve_backing(wait).is_none());
+                    if may_defer && (by_reader || copy_waits_for_reader) {
+                        let reason = if copy_waits_for_reader {
+                            "installing a copy would wait for a reader of the base"
+                        } else {
+                            reason
+                        };
+                        let kept = self.defer_for_reader(name, manager, previous, reason, due);
+                        deferred_for_readers.push(name.clone());
+                        collection_roots.push((name.clone(), tree.root_page_id()));
+                        rebuilt_indices.insert(name.clone(), Arc::clone(tree));
+                        checkpoint_versions.insert(name.clone(), kept);
+                        continue;
+                    }
+                    if (by_reader || copy_waits_for_reader)
+                        && deferral == super::checkpoint_delta::ReaderDeferral::Allowed
+                        && !wal_has_room
+                    {
+                        // Deferral was asked for and a reader was all that
+                        // stood in the way, but the WAL kept for deferrals is
+                        // at its bound: the old copy, with the writers held.
+                        self.note_forced_publication();
+                        tracing::warn!(
+                            collection = %name,
+                            rows = manager.count(),
+                            reason,
+                            wal_bytes = self.wal_bytes(),
+                            wal_bytes_max = self.reader_deferral_wal_bytes_max(),
+                            "checkpoint copies a collection a reader holds: the WAL kept for deferrals is at its bound"
+                        );
+                    }
+                    if let Some(declined) = declined {
+                        super::checkpoint_delta::refuse(declined);
+                    }
                 }
             }
             if previous_versions.contains_key(name) {
                 let reason = super::checkpoint_delta::take_declined()
-                    .unwrap_or("the incremental path was not attempted");
+                    .map_or("the incremental path was not attempted", |declined| {
+                        declined.reason
+                    });
+                if let Some(deferral) = previous_versions
+                    .get(name)
+                    .and_then(|previous| previous.publication_deferral.as_ref())
+                {
+                    tracing::info!(
+                        collection = %name,
+                        rows = manager.count(),
+                        reason,
+                        deferred_checkpoints = deferral.checkpoints,
+                        deferred_for_ms = deferral.since.elapsed().as_millis() as u64,
+                        "checkpoint copies a collection an earlier checkpoint deferred"
+                    );
+                }
                 #[cfg(test)]
                 CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().push(reason));
                 #[cfg(test)]
@@ -2999,10 +3710,12 @@ impl UnifiedStore {
                     "checkpoint republishes a whole collection"
                 );
             }
+            let dense_rows = self.dense_checkpoint_rows(name);
             let btree = self.checkpoint_tree(
                 pager,
                 manager,
-                btree_indices.get(name),
+                btree_indices.get(name).filter(|_| !repack),
+                row_blocks.get(name),
                 |entity, metadata| {
                     #[cfg(test)]
                     CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
@@ -3040,19 +3753,115 @@ impl UnifiedStore {
                                 && !hidden_graph_ids.contains(&reference.target)
                         });
                     }
-                    Some(Self::serialize_entity_record(
+                    Some(serialize_paged_entity_record_with_compression(
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
+                        dense_rows.as_ref().and_then(|select| select(&normalized)),
                     ))
                 },
             )?;
+            let replaced = btree_indices
+                .get(name)
+                .is_some_and(|published| !Arc::ptr_eq(published, &btree));
+            if repack && btree.has_page_proofs() {
+                // Seal proofs immediately alongside each repacked tree so data
+                // pages and their proof nodes allocate contiguously instead of
+                // letting proof pages spill onto the tail after all collections
+                // finish building.
+                let _ = btree.seal_page_proofs().map_err(|error| {
+                    page_integrity(btree.root_page_id(), None, error.to_string())
+                })?;
+            }
+            if replaced && reader_waits.is_some() {
+                pending_installs.push((name.clone(), false));
+            }
             checkpoint_versions.insert(name.clone(), version);
 
             collection_roots.push((name.clone(), btree.root_page_id()));
             rebuilt_indices.insert(name.clone(), btree);
         }
+        drop(existing_keys);
         let collections_ms = phase();
+        #[cfg(test)]
+        checkpoint_kill_point("collections");
+        #[cfg(test)]
+        run_checkpoint_hook();
+        // Lock the base of every collection that gets a new tree, from here
+        // to its installation: no reader can start in between, and the
+        // installation does not wait for one with the writers held. A reader
+        // that holds the lock past the bounded wait leaves the collection
+        // where the previous checkpoint published it.
+        //
+        // A collection that can be neither locked nor deferred (no version of
+        // it was published since the store opened) is installed whatever it
+        // waits for, as without deferral. No base stays locked then: a reader
+        // of that collection may be waiting for another base this loop
+        // locked, and holding that one through the wait would be a cycle.
+        if reader_waits.is_some() {
+            let mut install_blocking = false;
+            for (name, staged) in std::mem::take(&mut pending_installs) {
+                let manager = collections
+                    .get(&name)
+                    .expect("collection in this checkpoint");
+                if !manager.has_backing() {
+                    // A first base is installed after publication if no
+                    // reader holds the collection then, or left for later.
+                    continue;
+                }
+                let wait = backing_wait().unwrap_or_default();
+                if let Some(reservation) = manager.reserve_backing(wait) {
+                    reservations.insert(name, reservation);
+                    continue;
+                }
+                let (Some(previous), Some(published)) =
+                    (previous_versions.get(&name), btree_indices.get(&name))
+                else {
+                    install_blocking = true;
+                    continue;
+                };
+                if !previous.manager.ptr_eq(&Arc::downgrade(manager)) {
+                    install_blocking = true;
+                    continue;
+                }
+                let kept = self.defer_for_reader(
+                    &name,
+                    manager,
+                    previous,
+                    "a reader of the base arrived while the collection was copied",
+                    due,
+                );
+                if let Some(copy) = rebuilt_indices.insert(name.clone(), Arc::clone(published)) {
+                    // An unpublished copy goes back with the retired trees; a
+                    // staged one is owned by their ledger already.
+                    if !staged {
+                        self.retire_btree(copy);
+                    }
+                }
+                if let Some(root) = collection_roots.iter_mut().find(|(root, _)| *root == name) {
+                    root.1 = published.root_page_id();
+                }
+                checkpoint_versions.insert(name.clone(), kept);
+                deferred_for_readers.push(name);
+            }
+            if install_blocking {
+                tracing::info!(
+                    "checkpoint installs every copy without holding a base: a reader holds a collection it cannot defer"
+                );
+                reservations.clear();
+            }
+        }
+        // Collections whose published tree this checkpoint replaces: their
+        // base must be installed, or the collection deferred.
+        let replaced: std::collections::HashSet<String> = rebuilt_indices
+            .iter()
+            .filter(|(name, tree)| {
+                !btree_indices
+                    .get(*name)
+                    .is_some_and(|published| Arc::ptr_eq(published, tree))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
 
         // Write collection metadata to page 1
         let mut meta_data = Vec::with_capacity(4096);
@@ -3132,8 +3941,16 @@ impl UnifiedStore {
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             std::process::exit(196);
         }
-        self.publish_reclaimable_trees(pager, &mut meta_data, &rebuilt_indices, &rebuilt_keys)?;
+        self.publish_reclaimable_trees(
+            pager,
+            &mut meta_data,
+            &rebuilt_indices,
+            &rebuilt_keys,
+            &reservations,
+        )?;
         let publication_ms = phase();
+        #[cfg(test)]
+        checkpoint_kill_point("published");
 
         #[cfg(test)]
         if std::env::var_os("REDDB_TEST_EXIT_AFTER_UNDO_CATALOG_PUBLICATION").is_some() {
@@ -3146,20 +3963,47 @@ impl UnifiedStore {
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
         *self.checkpoint_versions.write() = checkpoint_versions;
-        // Every collection starts a new delta here.
-        self.maintenance_spent.lock().clear();
+        // Every collection starts a new delta here, except those left
+        // unpublished: their delta goes on.
+        self.maintenance_spent
+            .lock()
+            .retain(|name, _| deferred_for_readers.contains(name));
 
         if let Some((commit, epoch, boundary)) = checkpoint {
             commit
                 .finish_page_ownership_epoch(self, epoch)
                 .map_err(StoreError::Io)?;
             ownership.active = false;
-            commit
-                .truncate_through(boundary, runtime_snapshots_durable)
-                .map_err(StoreError::Io)?;
+            // A deferred collection's changes since its last publication are
+            // in the WAL only. Cutting nothing keeps them there, and keeps
+            // the WAL references of its delta valid: recovery replays the
+            // whole WAL over the catalog published here, as it does after a
+            // crash between that publication and the cut. The next
+            // checkpoint that publishes every collection cuts it.
+            if deferred_for_readers.is_empty() {
+                commit
+                    .truncate_through(boundary, runtime_snapshots_durable)
+                    .map_err(StoreError::Io)?;
+            }
         }
-        *self.checkpoint_durable_rows.write() = Default::default();
+        if deferred_for_readers.is_empty() {
+            *self.checkpoint_durable_rows.write() = Default::default();
+            self.note_deferral_state(0, 0);
+        } else {
+            let kept: std::collections::HashSet<&str> =
+                deferred_for_readers.iter().map(String::as_str).collect();
+            self.keep_checkpoint_rows_of(&kept);
+            let wal_bytes = self.wal_bytes();
+            self.note_deferral_state(deferred_for_readers.len(), wal_bytes);
+            tracing::info!(
+                collections = ?deferred_for_readers,
+                wal_bytes,
+                "checkpoint keeps the WAL for collections it deferred"
+            );
+        }
         let wal_truncation_ms = phase();
+        #[cfg(test)]
+        checkpoint_kill_point("cut");
 
         // The epoch is finished and nothing below allocates. Installing a base
         // waits for its readers, and a reader that has to load a page waits for
@@ -3168,10 +4012,9 @@ impl UnifiedStore {
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
             for (name, manager) in collections.iter() {
-                if versions
-                    .get(name)
-                    .is_some_and(|version| !version.has_unprojected_rows)
-                {
+                if versions.get(name).is_some_and(|version| {
+                    !version.has_unprojected_rows && version.publication_deferral.is_none()
+                }) {
                     if let Some(tree) = btree_indices.get(name) {
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
@@ -3186,13 +4029,56 @@ impl UnifiedStore {
                                 PagedCollection::new(Arc::clone(tree))
                             }
                         };
-                        if let Some(installed) = manager.publish_checkpoint_backing(
-                            unchanged_bases.get(name.as_str()),
-                            source,
-                            tree.root_page_id(),
-                            self.format_version(),
-                            usize::try_from(limit).unwrap_or(usize::MAX),
-                        ) {
+                        let cut = unchanged_bases.get(name.as_str());
+                        let root = tree.root_page_id();
+                        let read_max = usize::try_from(limit).unwrap_or(usize::MAX);
+                        let installed = if let Some(reservation) = reservations.remove(name) {
+                            manager.publish_checkpoint_backing_reserved(
+                                reservation,
+                                cut,
+                                source,
+                                root,
+                                self.format_version(),
+                                read_max,
+                            )
+                        } else if let Some(wait) = backing_wait().filter(|_| {
+                            // A base may be left as it is when this checkpoint
+                            // changed it in place (it already reads what was
+                            // published), or when the collection has none yet
+                            // (its rows are all resident; a delta is refused
+                            // until it has one, see `sparse_checkpoint_tree`).
+                            // A replaced tree over an existing base was locked
+                            // above or deferred; one that was not is installed
+                            // whatever it waits for.
+                            !manager.has_backing() || !replaced.contains(name)
+                        }) {
+                            match manager.publish_checkpoint_backing_within(
+                                wait,
+                                cut,
+                                source,
+                                root,
+                                self.format_version(),
+                                read_max,
+                            ) {
+                                Some(installed) => installed,
+                                None => {
+                                    tracing::info!(
+                                        collection = %name,
+                                        "checkpoint leaves the base installed: a reader holds it"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            manager.publish_checkpoint_backing(
+                                cut,
+                                source,
+                                root,
+                                self.format_version(),
+                                read_max,
+                            )
+                        };
+                        if let Some(installed) = installed {
                             if let Some(version) = versions.get_mut(name) {
                                 version.segments = installed;
                             }
@@ -3215,11 +4101,54 @@ impl UnifiedStore {
                 wal_truncation_ms,
                 bases_ms,
                 collections = collections.len(),
+                deferred = deferred_for_readers.len(),
                 "checkpoint held writers"
             );
         }
 
         Ok(())
+    }
+
+    /// Leave `name` where the previous checkpoint published it, for a reader:
+    /// the version kept, with the deferral recorded and reported.
+    fn defer_for_reader(
+        &self,
+        name: &str,
+        manager: &SegmentManager,
+        previous: &CheckpointVersion,
+        reason: &str,
+        due: bool,
+    ) -> CheckpointVersion {
+        let kept = previous.deferred_again();
+        let deferral = kept
+            .publication_deferral
+            .as_ref()
+            .expect("a deferred version records its deferral");
+        if due {
+            tracing::warn!(
+                collection = %name,
+                rows = manager.count(),
+                reason,
+                deferred_checkpoints = deferral.checkpoints,
+                deferred_for_ms = deferral.since.elapsed().as_millis() as u64,
+                wal_bytes = self.wal_bytes(),
+                "checkpoint defers a collection whose reader outlasted its wait"
+            );
+        } else {
+            tracing::info!(
+                collection = %name,
+                rows = manager.count(),
+                reason,
+                deferred_checkpoints = deferral.checkpoints,
+                wal_bytes = self.wal_bytes(),
+                "checkpoint defers a collection a reader holds"
+            );
+        }
+        #[cfg(test)]
+        CHECKPOINT_DEFERRED_COLLECTIONS
+            .with(|log| log.borrow_mut().push(format!("{name}: {reason}")));
+        self.note_reader_deferral();
+        kept
     }
 
     /// Check if the store is using page-based persistence
@@ -3282,6 +4211,70 @@ mod checkpoint_work_tests {
         }
     }
 
+    #[test]
+    fn gc_keeps_reader_pins_and_staged_wal_out_of_the_published_generation() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = UnifiedStore::open(directory.path().join("gc.rdb")).expect("open database");
+        for id in 1..=3 {
+            store.insert_auto("rows", row(id, 1)).expect("seed row");
+        }
+        store.persist().expect("publish original tree");
+        let pinned = Arc::clone(&store.btree_indices.read()["rows"]);
+        store.delete_batch("rows", &[EntityId::new(1)]).expect("GC");
+        assert!(pinned
+            .get(&1_u64.to_be_bytes())
+            .expect("pinned row")
+            .is_some());
+        drop(pinned);
+
+        UnifiedStore::begin_deferred_store_wal_capture();
+        store
+            .delete_batch("rows", &[EntityId::new(2)])
+            .expect("stage GC");
+        let _staged = UnifiedStore::take_deferred_store_wal_capture();
+        let trees = store.btree_indices.read();
+        assert!(trees["rows"]
+            .get(&2_u64.to_be_bytes())
+            .expect("published row")
+            .is_some());
+    }
+
+    #[test]
+    fn interrupted_gc_registry_publication_recovers_logged_removals() {
+        const CHILD: &str = "REDDB_TEST_GC_PUBLICATION_DB";
+        const BEFORE: &str = "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION";
+        const AFTER: &str = "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let store = UnifiedStore::open(path).expect("open database");
+            for id in 1..=3 {
+                store.insert_auto("rows", row(id, 1)).expect("seed row");
+            }
+            store.persist().expect("publish original tree");
+            let hook = std::env::var("REDDB_TEST_GC_PUBLICATION_POINT").expect("crash point");
+            std::env::set_var(hook, "1");
+            store
+                .delete_batch("rows", &[EntityId::new(2)])
+                .expect("remove published row");
+            panic!("GC did not publish its verified tree");
+        }
+        for (hook, code) in [(BEFORE, 197), (AFTER, 198)] {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let path = directory.path().join("gc.rdb");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "storage::unified::store::impl_pages::checkpoint_work_tests::interrupted_gc_registry_publication_recovers_logged_removals"])
+                .env(CHILD, &path)
+                .env("REDDB_TEST_GC_PUBLICATION_POINT", hook)
+                .status()
+                .expect("run crashing writer");
+            assert_eq!(status.code(), Some(code));
+            let recovered = UnifiedStore::open(&path).expect("restore verified catalog and WAL");
+            assert!(recovered.get("rows", EntityId::new(1)).is_some());
+            assert!(recovered.get("rows", EntityId::new(2)).is_none());
+            assert!(recovered.get("rows", EntityId::new(3)).is_some());
+            recovered.persist().expect("checkpoint recovered database");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_inline_sparse_checkpoint_replays_durable_rows() {
@@ -3309,12 +4302,15 @@ mod checkpoint_work_tests {
                     manager.update(row(id, 9)).expect("update version");
                 }
                 let entity = manager.get(EntityId::new(id)).expect("changed entity");
-                actions.push(StoreWalAction::upsert_entity(
-                    "rows",
-                    &entity,
-                    None,
-                    store.format_version(),
-                ));
+                // Sparse publication verifies the exact paged image against the WAL.
+                actions.push(StoreWalAction::UpsertEntityRecord {
+                    collection: "rows".to_owned(),
+                    record: UnifiedStore::serialize_entity_record(
+                        &entity,
+                        None,
+                        store.format_version(),
+                    ),
+                });
             }
             let references = store
                 .commit
@@ -3526,6 +4522,32 @@ mod checkpoint_work_tests {
         drop(cursor);
         store.persist().expect("reclaim after reader release");
         assert!(store.retired_btrees.lock().is_empty());
+    }
+
+    #[test]
+    fn large_tree_drains_dirty_pages_without_advancing_the_catalog() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.rdb");
+        let pager = Arc::new(Pager::open(&path, PagerConfig::default()).unwrap());
+        let mut builder = CheckpointTreeBuilder::new(&pager, STORE_VERSION_CURRENT, None).unwrap();
+        let root = pager.manifest_page_id().unwrap();
+        let rows = CHECKPOINT_WRITEBACK_BYTES / 4096;
+        for id in 0..rows {
+            builder
+                .push(((id as u64).to_be_bytes().to_vec(), vec![42; 4096 - 8]))
+                .unwrap();
+        }
+        assert!(pager.dirty_page_count() > 0);
+        builder.flush().unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+        assert_eq!(pager.manifest_page_id().unwrap(), root);
+        pager.sync().unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+        assert_eq!(pager.manifest_page_id().unwrap(), root);
+        assert_eq!(
+            builder.tree.get(&0u64.to_be_bytes()).unwrap().unwrap(),
+            vec![42; 4096 - 8]
+        );
     }
 
     #[test]
@@ -4272,14 +5294,14 @@ mod checkpoint_work_tests {
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("paged store");
             store
-                .create_collection("red_config")
+                .create_collection("red_queue_meta")
                 .expect("system collection");
             store
                 .insert_auto(
-                    "red_config",
+                    "red_queue_meta",
                     UnifiedEntity::table_row(
                         EntityId::new(1),
-                        "red_config",
+                        "red_queue_meta",
                         1,
                         vec![Value::text("checkpoint")],
                     ),
@@ -4287,7 +5309,7 @@ mod checkpoint_work_tests {
                 .expect("legacy-compatible insert");
             store
                 .register_secondary_index(
-                    "red_config",
+                    "red_queue_meta",
                     "by_id",
                     index_identity.clone(),
                     Arc::new(SystemNameProjection),
@@ -4295,7 +5317,7 @@ mod checkpoint_work_tests {
                 .expect("secondary index");
             store.persist().expect("baseline checkpoint");
             baseline_index_root = store
-                .secondary_index("red.config", "by_id", &index_identity)
+                .secondary_index("red.queue.meta", "by_id", &index_identity)
                 .expect("published secondary index")
                 .root_page_id();
         }
@@ -4312,10 +5334,12 @@ mod checkpoint_work_tests {
                 },
             )
             .expect("open pager");
-            let mut page = pager.read_page(1).expect("catalog page");
-            let bytes = page.as_bytes_mut();
-            let canonical = b"red.config";
-            let legacy = b"red_config";
+            let mut metadata = read_meta_payload(&pager)
+                .expect("read catalog payload")
+                .expect("published catalog payload");
+            let bytes = metadata.as_mut_slice();
+            let canonical = b"red.queue.meta";
+            let legacy = b"red_queue_meta";
             let mut replacements = 0;
             for offset in 0..=bytes.len() - canonical.len() {
                 if &bytes[offset..offset + canonical.len()] == canonical {
@@ -4324,22 +5348,22 @@ mod checkpoint_work_tests {
                 }
             }
             assert!(replacements >= 1, "catalog must contain the canonical name");
-            pager.write_page(1, page).expect("write legacy catalog");
+            publish_paged_metadata(&pager, &metadata).expect("write legacy catalog");
             pager.sync().expect("sync legacy catalog");
         }
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
-            .rename_collections(&[("red.config", "red_config")])
+            .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .expect("restore legacy operational name");
 
         // Append an acknowledged transaction written by a legacy binary. Its
         // payload must replay into the canonical manager during migration.
         let wal_upsert = reddb_file::encode_store_wal_action_frame(
             &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
-                collection: "red_config".to_string(),
+                collection: "red_queue_meta".to_string(),
                 record: UnifiedStore::serialize_entity_record(
                     &UnifiedEntity::table_row(
                         EntityId::new(2),
-                        "red_config",
+                        "red_queue_meta",
                         2,
                         vec![Value::text("legacy WAL")],
                     ),
@@ -4351,7 +5375,7 @@ mod checkpoint_work_tests {
         .expect("legacy WAL action");
         let wal_delete = reddb_file::encode_store_wal_action_frame(
             &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-                collection: "red_config".to_string(),
+                collection: "red_queue_meta".to_string(),
                 entity_id: EntityId::new(1).raw(),
             },
         )
@@ -4371,25 +5395,28 @@ mod checkpoint_work_tests {
         let (root_after_recovery, pages_after_recovery) = {
             let recovered =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("migrate and recover");
-            assert_eq!(recovered.list_collections(), vec!["red.config".to_string()]);
+            assert_eq!(
+                recovered.list_collections(),
+                vec!["red.queue.meta".to_string()]
+            );
             assert!(
-                recovered.get("red.config", EntityId::new(1)).is_none(),
+                recovered.get("red.queue.meta", EntityId::new(1)).is_none(),
                 "legacy WAL deletes must target the canonical collection"
             );
             assert_eq!(
                 recovered
-                    .get("red.config", EntityId::new(2))
+                    .get("red.queue.meta", EntityId::new(2))
                     .expect("WAL row")
                     .kind
                     .collection(),
-                "red.config"
+                "red.queue.meta"
             );
             let root = recovered
-                .collection_root_page("red.config")
+                .collection_root_page("red.queue.meta")
                 .expect("published canonical root");
             assert_eq!(
                 recovered
-                    .secondary_index("red.config", "by_id", &index_identity)
+                    .secondary_index("red.queue.meta", "by_id", &index_identity)
                     .expect("recovered secondary index")
                     .root_page_id(),
                 baseline_index_root,
@@ -4406,13 +5433,13 @@ mod checkpoint_work_tests {
         // Simulate a crash/import boundary where the catalog rename is
         // durable but the operational manifest still has the legacy key.
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
-            .rename_collections(&[("red.config", "red_config")])
+            .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .expect("restore stale manifest identity");
 
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
         let cold = UnifiedStore::open_with_config(&path, config).expect("second cold boot");
         assert_eq!(
-            cold.collection_root_page("red.config"),
+            cold.collection_root_page("red.queue.meta"),
             Some(root_after_recovery),
             "an idempotent cold boot must reuse the published data root"
         );
@@ -4426,14 +5453,14 @@ mod checkpoint_work_tests {
         );
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
         assert_eq!(
-            cold.secondary_index("red.config", "by_id", &index_identity)
+            cold.secondary_index("red.queue.meta", "by_id", &index_identity)
                 .expect("secondary index after cold boot")
                 .root_page_id(),
             baseline_index_root
         );
         assert!(
             crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
-                .recover_or_bootstrap(&["red.config".to_string()])
+                .recover_or_bootstrap(&["red.queue.meta".to_string()])
                 .expect("canonical manifest")
                 .is_empty()
         );
@@ -4450,174 +5477,18 @@ mod checkpoint_work_tests {
         index_identity: super::super::secondary_index::SecondaryIndexIdentity,
     }
 
+    // The fixture pair has equal-length spellings, so roots and checksummed
+    // page layouts stay unchanged while only the catalog identities move.
+    const FIXTURE_LEGACY: &str = "red_queue_meta";
+    const FIXTURE_CANONICAL: &str = "red.queue.meta";
+    const FIXTURE_LEGACY_SOURCE: &str = "qm_legacy_name";
+    const FIXTURE_CANONICAL_SOURCE: &str = "qm.canon_names";
+
     fn duplicate_system_catalog_fixture(
         legacy_populated: bool,
         canonical_populated: bool,
         index_legacy: bool,
     ) -> DuplicateSystemCatalogFixture {
-        duplicate_system_catalog_fixture_with_ref(
-            legacy_populated,
-            canonical_populated,
-            index_legacy,
-            false,
-        )
-    }
-
-    fn duplicate_system_catalog_fixture_with_ref(
-        legacy_populated: bool,
-        canonical_populated: bool,
-        index_legacy: bool,
-        cross_reference_legacy: bool,
-    ) -> DuplicateSystemCatalogFixture {
-        duplicate_system_catalog_fixture_with_key(
-            legacy_populated,
-            canonical_populated,
-            index_legacy,
-            cross_reference_legacy,
-            None,
-        )
-    }
-
-    fn config_recovery_row(id: u64, key: &str, value: i64) -> UnifiedEntity {
-        UnifiedEntity::new(
-            EntityId::new(id),
-            EntityKind::TableRow {
-                table: Arc::from("red.config"),
-                row_id: id,
-            },
-            EntityData::Row(crate::storage::RowData::with_names(
-                vec![Value::text(key), Value::Integer(value)],
-                vec!["key".into(), "value".into()],
-            )),
-        )
-    }
-
-    fn legacy_config_recovery_row(id: u64, key: &str, value: i64) -> UnifiedEntity {
-        UnifiedEntity::new(
-            EntityId::new(id),
-            EntityKind::TableRow {
-                table: Arc::from("red_config"),
-                row_id: id,
-            },
-            EntityData::Row(crate::storage::RowData::with_names(
-                vec![Value::text(key), Value::Integer(value)],
-                vec!["key".into(), "value".into()],
-            )),
-        )
-    }
-
-    fn authorize_fixture_dwb(path: &Path, frame: &[u8]) {
-        use reddb_file::{file_format as f, PAGED_SUPERBLOCK_SLOT_SIZE};
-        use std::io::{Seek, SeekFrom, Write};
-
-        let bytes = std::fs::read(path).expect("fixture headers");
-        let selected = reddb_file::select_paged_superblock(&bytes).expect("valid superblock");
-        let start = selected.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
-        let mut image = [0; PAGED_SUPERBLOCK_SLOT_SIZE];
-        image.copy_from_slice(&bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE]);
-        f::set_database_header_dwb_publication(
-            &mut image,
-            Some(f::DwbPublication {
-                phase: f::DwbPhase::Ready,
-                frame_bytes: u32::try_from(frame.len()).expect("bounded fixture frame"),
-                digest: f::dwb_frame_digest(frame),
-            }),
-        )
-        .expect("known-current DWB authority");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("fixture header writer");
-        for step in 1..=reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
-            let copy = (selected.copy_index + step) % reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT;
-            reddb_file::seal_paged_superblock_slot(
-                &mut image,
-                copy,
-                selected.generation + step as u64,
-            )
-            .expect("fixture header seal");
-            file.seek(SeekFrom::Start(reddb_file::paged_superblock_slot_offset(
-                copy,
-            )))
-            .expect("fixture header offset");
-            file.write_all(&image).expect("persist DWB authority");
-            file.sync_all().expect("durable DWB authority");
-        }
-    }
-
-    fn duplicate_system_catalog_fixture_with_key(
-        legacy_populated: bool,
-        canonical_populated: bool,
-        index_legacy: bool,
-        cross_reference_legacy: bool,
-        config_key: Option<&str>,
-    ) -> DuplicateSystemCatalogFixture {
-        let config_keys = config_key.into_iter().collect::<Vec<_>>();
-        duplicate_system_catalog_fixture_with_keys(
-            legacy_populated,
-            canonical_populated,
-            index_legacy,
-            cross_reference_legacy,
-            &config_keys,
-        )
-    }
-
-    fn duplicate_system_catalog_fixture_with_keys(
-        legacy_populated: bool,
-        canonical_populated: bool,
-        index_legacy: bool,
-        cross_reference_legacy: bool,
-        config_keys: &[&str],
-    ) -> DuplicateSystemCatalogFixture {
-        duplicate_system_catalog_fixture_with_aliases(
-            legacy_populated,
-            canonical_populated,
-            index_legacy,
-            cross_reference_legacy,
-            config_keys,
-            None,
-        )
-    }
-
-    fn duplicate_system_catalog_fixture_with_aliases(
-        legacy_populated: bool,
-        canonical_populated: bool,
-        index_legacy: bool,
-        cross_reference_legacy: bool,
-        config_keys: &[&str],
-        alias_case: Option<&str>,
-    ) -> DuplicateSystemCatalogFixture {
-        system_catalog_fixture_with_aliases(
-            legacy_populated,
-            canonical_populated,
-            index_legacy,
-            cross_reference_legacy,
-            config_keys,
-            alias_case,
-            true,
-        )
-    }
-
-    fn single_legacy_system_catalog_fixture_with_keys(
-        config_keys: &[&str],
-    ) -> DuplicateSystemCatalogFixture {
-        system_catalog_fixture_with_aliases(true, false, false, false, config_keys, None, false)
-    }
-
-    fn single_empty_legacy_system_catalog_fixture() -> DuplicateSystemCatalogFixture {
-        system_catalog_fixture_with_aliases(false, false, false, false, &[], None, false)
-    }
-
-    fn system_catalog_fixture_with_aliases(
-        legacy_populated: bool,
-        canonical_populated: bool,
-        index_legacy: bool,
-        cross_reference_legacy: bool,
-        config_keys: &[&str],
-        alias_case: Option<&str>,
-        canonical_identity: bool,
-    ) -> DuplicateSystemCatalogFixture {
-        assert!(canonical_identity || !canonical_populated);
         let directory = tempfile::tempdir().expect("temporary store");
         let path = directory.path().join("data.rdb");
         let config = UnifiedStoreConfig {
@@ -4633,247 +5504,68 @@ mod checkpoint_work_tests {
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("paged store");
             store
-                .create_collection("cfg_legacy")
+                .create_collection(FIXTURE_LEGACY_SOURCE)
                 .expect("legacy source collection");
             if legacy_populated {
-                if config_keys.is_empty() {
-                    store
-                        .insert_auto(
-                            "cfg_legacy",
-                            UnifiedEntity::table_row(
-                                EntityId::new(1),
-                                "red_config",
-                                1,
-                                vec![Value::text("legacy")],
-                            ),
-                        )
-                        .expect("legacy row");
-                } else {
-                    for (offset, key) in config_keys.iter().enumerate() {
-                        let id = u64::try_from(offset).unwrap() + 1;
-                        let entity = if canonical_identity {
-                            config_recovery_row(id, key, i64::try_from(id).unwrap())
-                        } else {
-                            legacy_config_recovery_row(id, key, i64::try_from(id).unwrap())
-                        };
-                        store
-                            .insert_auto("cfg_legacy", entity)
-                            .expect("legacy config row");
-                    }
-                }
-            }
-            if canonical_identity {
                 store
-                    .create_collection("cfg.canon_")
-                    .expect("canonical source collection");
-            }
-            if canonical_identity && canonical_populated {
-                if config_keys.is_empty() {
-                    store
-                        .insert_auto(
-                            "cfg.canon_",
-                            UnifiedEntity::table_row(
-                                EntityId::new(2),
-                                "red.config",
-                                2,
-                                vec![Value::text("canonical")],
-                            ),
-                        )
-                        .expect("canonical row");
-                } else {
-                    let base = u64::try_from(config_keys.len()).unwrap() + 1;
-                    for (offset, key) in config_keys.iter().enumerate() {
-                        let id = base + u64::try_from(offset).unwrap();
-                        store
-                            .insert_auto(
-                                "cfg.canon_",
-                                config_recovery_row(id, key, i64::try_from(id).unwrap()),
-                            )
-                            .expect("canonical config row");
-                    }
-                }
-            }
-            if cross_reference_legacy {
-                store
-                    .add_cross_ref(
-                        "cfg.canon_",
-                        EntityId::new(2),
-                        "cfg_legacy",
-                        EntityId::new(1),
-                        RefType::RowToNode,
-                        1.0,
+                    .insert_auto(
+                        FIXTURE_LEGACY_SOURCE,
+                        UnifiedEntity::table_row(
+                            EntityId::new(1),
+                            FIXTURE_LEGACY,
+                            1,
+                            vec![Value::text("legacy")],
+                        ),
                     )
-                    .expect("reference to legacy config");
+                    .expect("legacy row");
+            }
+            store
+                .create_collection(FIXTURE_CANONICAL_SOURCE)
+                .expect("canonical source collection");
+            if canonical_populated {
+                store
+                    .insert_auto(
+                        FIXTURE_CANONICAL_SOURCE,
+                        UnifiedEntity::table_row(
+                            EntityId::new(2),
+                            FIXTURE_CANONICAL,
+                            2,
+                            vec![Value::text("canonical")],
+                        ),
+                    )
+                    .expect("canonical row");
             }
             if index_legacy {
                 store
                     .register_secondary_index(
-                        "cfg_legacy",
+                        FIXTURE_LEGACY_SOURCE,
                         "by_id",
                         index_identity.clone(),
                         Arc::new(SystemNameProjection),
                     )
                     .expect("legacy secondary index");
             }
-
-            if let Some(case) = alias_case {
-                use crate::storage::{EntityData, RowData};
-                let pairs = [
-                    (
-                        "old_stats",
-                        "new.query.stats_catalog",
-                        "red_stats",
-                        "red.query.stats_catalog",
-                    ),
-                    (
-                        "old_index_registry",
-                        "new.index.registry",
-                        "red_index_registry",
-                        "red.index.registry",
-                    ),
-                    (
-                        "old_queue_meta",
-                        "new.queue.meta",
-                        "red_queue_meta",
-                        "red.queue.meta",
-                    ),
-                    (
-                        "old_materialized_view_defs",
-                        "new.materialized_view.definitions",
-                        "red_materialized_view_defs",
-                        "red.materialized_view.definitions",
-                    ),
-                ];
-                for (pair_index, (old, new, legacy, canonical)) in pairs.iter().enumerate() {
-                    for (is_old, name, table) in [(true, *old, *legacy), (false, *new, *canonical)]
-                    {
-                        store.create_collection(name).unwrap();
-                        let text = |s: &str| Value::text(s);
-                        let mut fields = match pair_index {
-                            0 => vec![
-                                ("kind", text("table")),
-                                ("table", text("users")),
-                                ("row_count", Value::Integer(if is_old { 1 } else { 2 })),
-                                ("avg_row_size", Value::Integer(20)),
-                                ("page_count", Value::Integer(1)),
-                            ],
-                            1 => vec![
-                                ("collection", text("users")),
-                                (
-                                    "name",
-                                    text(if is_old {
-                                        "legacy_only"
-                                    } else {
-                                        "canonical_only"
-                                    }),
-                                ),
-                                ("columns", text("id")),
-                                ("method", text("hash")),
-                                ("resolution", Value::Integer(0)),
-                                ("unique", Value::Boolean(false)),
-                                ("dropped", Value::Boolean(false)),
-                            ],
-                            2 => vec![
-                                ("kind", text("queue_group")),
-                                ("queue", text("jobs")),
-                                ("group", text("workers")),
-                                (
-                                    "created_at_ns",
-                                    Value::UnsignedInteger(if is_old { 1 } else { 2 }),
-                                ),
-                            ],
-                            _ => vec![
-                                ("name", text("view")),
-                                ("refresh_every_ms", Value::UnsignedInteger(1000)),
-                                ("retention_duration_ms", Value::UnsignedInteger(0)),
-                                ("source_collections", text("users")),
-                                (
-                                    "source_sql",
-                                    text(if case == "view-conflict" && !is_old {
-                                        "SELECT 2"
-                                    } else {
-                                        "SELECT 1"
-                                    }),
-                                ),
-                            ],
-                        };
-                        if case == "queue-delivery" && pair_index == 2 && is_old {
-                            fields[0].1 = text("queue_pending");
-                        }
-                        let id = if is_old {
-                            10000 + pair_index as u64
-                        } else {
-                            100 + pair_index as u64
-                        };
-                        let entity = UnifiedEntity::new(
-                            EntityId::new(id),
-                            EntityKind::TableRow {
-                                table: Arc::from(table),
-                                row_id: id,
-                            },
-                            EntityData::Row(RowData {
-                                columns: vec![],
-                                named: Some(
-                                    fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
-                                ),
-                                schema: None,
-                            }),
-                        );
-                        store.insert_auto(name, entity).unwrap();
-                    }
-                }
-            }
             store.persist().expect("checkpoint duplicate catalog");
-            if !canonical_identity && legacy_populated && !config_keys.is_empty() {
-                let tree = store
-                    .btree_indices
-                    .read()
-                    .get("cfg_legacy")
-                    .cloned()
-                    .expect("legacy config tree");
-                for (offset, key) in config_keys.iter().enumerate() {
-                    let id = u64::try_from(offset).unwrap() + 1;
-                    let entity = legacy_config_recovery_row(id, key, i64::try_from(id).unwrap());
-                    let mut record =
-                        UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_CURRENT);
-                    let canonical = b"red.config";
-                    let legacy = b"red_config";
-                    let mut replacements = 0;
-                    for offset in 0..=record.len() - canonical.len() {
-                        if &record[offset..offset + canonical.len()] == canonical {
-                            record[offset..offset + legacy.len()].copy_from_slice(legacy);
-                            replacements += 1;
-                        }
-                    }
-                    assert_eq!(
-                        replacements, 1,
-                        "persisted fixture row must carry one historical table identity"
-                    );
-                    tree.upsert(&id.to_be_bytes(), &record)
-                        .expect("write authenticated historical config row");
-                }
-                store
-                    .flush_paged_registry()
-                    .expect("publish historical config generation");
-            }
-            legacy_root = store.collection_root_page("cfg_legacy");
+            legacy_root = store.collection_root_page(FIXTURE_LEGACY_SOURCE);
             legacy_key_root = store
                 .key_indices
                 .read()
-                .get("cfg_legacy")
+                .get(FIXTURE_LEGACY_SOURCE)
                 .map(|index| index.tree.root_page_id());
             legacy_secondary_root = index_legacy.then(|| {
                 store
-                    .secondary_index("cfg_legacy", "by_id", &index_identity)
+                    .secondary_index(FIXTURE_LEGACY_SOURCE, "by_id", &index_identity)
                     .expect("legacy secondary root")
                     .root_page_id()
             });
         }
 
-        // Recreate the production shape: a populated legacy collection and an
-        // empty canonical collection published by an intermediate binary.
-        // Every spelling has the same byte length, so roots and checksummed
-        // page layouts stay unchanged while only the catalog identities move.
+        // Recreate the production shape: a legacy collection and a canonical
+        // collection published side by side by an intermediate binary.
+        let names = [
+            (FIXTURE_LEGACY_SOURCE, FIXTURE_LEGACY),
+            (FIXTURE_CANONICAL_SOURCE, FIXTURE_CANONICAL),
+        ];
         {
             let pager = Pager::open(
                 &path,
@@ -4887,27 +5579,9 @@ mod checkpoint_work_tests {
                 .expect("read catalog payload")
                 .expect("published catalog payload");
             let bytes = metadata.as_mut_slice();
-            let mut names = vec![("cfg_legacy", "red_config")];
-            if canonical_identity {
-                names.push(("cfg.canon_", "red.config"));
-            }
-            if alias_case.is_some() {
-                names.extend([
-                    ("old_stats", "red_stats"),
-                    ("new.query.stats_catalog", "red.query.stats_catalog"),
-                    ("old_index_registry", "red_index_registry"),
-                    ("new.index.registry", "red.index.registry"),
-                    ("old_queue_meta", "red_queue_meta"),
-                    ("new.queue.meta", "red.queue.meta"),
-                    ("old_materialized_view_defs", "red_materialized_view_defs"),
-                    (
-                        "new.materialized_view.definitions",
-                        "red.materialized_view.definitions",
-                    ),
-                ]);
-            }
             for (source, destination) in names {
                 let (source, destination) = (source.as_bytes(), destination.as_bytes());
+                assert_eq!(source.len(), destination.len());
                 let mut replacements = 0;
                 for offset in 0..=bytes.len() - source.len() {
                     if &bytes[offset..offset + source.len()] == source {
@@ -4919,46 +5593,10 @@ mod checkpoint_work_tests {
             }
             publish_paged_metadata(&pager, &metadata).expect("write duplicate catalog");
             pager.sync().expect("sync duplicate catalog");
-            if alias_case.is_some() {
-                let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
-                let resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
-                    .unwrap()
-                    .unwrap();
-                let trailer = metadata
-                    .windows(4)
-                    .rposition(|bytes| bytes == b"RDRS")
-                    .unwrap();
-                metadata.truncate(trailer);
-                reddb_file::native_resume::encode_catalog_resume(&mut metadata, &resume).unwrap();
-                publish_paged_metadata(&pager, &metadata).unwrap();
-                pager.sync().unwrap();
-            }
-        }
-        let mut config_names = vec![("cfg_legacy", "red_config")];
-        if canonical_identity {
-            config_names.push(("cfg.canon_", "red.config"));
         }
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
-            .rename_collections(&config_names)
+            .rename_collections(&names)
             .expect("publish duplicate operational names");
-
-        if alias_case.is_some() {
-            crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
-                .rename_collections(&[
-                    ("old_stats", "red_stats"),
-                    ("new.query.stats_catalog", "red.query.stats_catalog"),
-                    ("old_index_registry", "red_index_registry"),
-                    ("new.index.registry", "red.index.registry"),
-                    ("old_queue_meta", "red_queue_meta"),
-                    ("new.queue.meta", "red.queue.meta"),
-                    ("old_materialized_view_defs", "red_materialized_view_defs"),
-                    (
-                        "new.materialized_view.definitions",
-                        "red.materialized_view.definitions",
-                    ),
-                ])
-                .unwrap();
-        }
 
         let pages_before = Pager::open(
             &path,
@@ -4982,719 +5620,191 @@ mod checkpoint_work_tests {
         }
     }
 
-    fn remove_fixture_catalog_resume(fixture: &DuplicateSystemCatalogFixture) {
-        let pager = Pager::open(
-            &fixture.path,
-            PagerConfig {
-                disk_residency: true,
-                ..PagerConfig::default()
-            },
-        )
-        .expect("fixture pager");
-        let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
-        assert!(reddb_file::native_resume::decode_catalog_resume(&metadata)
-            .unwrap()
-            .is_some());
-        let trailer = metadata
-            .windows(4)
-            .rposition(|bytes| bytes == b"RDRS")
-            .unwrap();
-        metadata.truncate(trailer);
-        publish_paged_metadata(&pager, &metadata).unwrap();
-        pager.sync().unwrap();
-        assert!(reddb_file::native_resume::decode_catalog_resume(
-            &read_meta_payload(&pager).unwrap().unwrap()
-        )
-        .unwrap()
-        .is_none());
-    }
+    /// Every still-migrating runtime catalog pair, each populated on both
+    /// sides. Spellings have equal lengths so only catalog identities move.
+    const RUNTIME_CATALOG_PAIRS: [(&str, &str, &str, &str); 4] = [
+        (
+            "old_stats",
+            "new.query.stats_catalog",
+            "red_stats",
+            "red.query.stats_catalog",
+        ),
+        (
+            "old_index_registry",
+            "new.index.registry",
+            "red_index_registry",
+            "red.index.registry",
+        ),
+        (
+            "old_queue_meta",
+            "new.queue.meta",
+            "red_queue_meta",
+            "red.queue.meta",
+        ),
+        (
+            "old_materialized_view_defs",
+            "new.materialized_view.definitions",
+            "red_materialized_view_defs",
+            "red.materialized_view.definitions",
+        ),
+    ];
 
-    fn remove_fixture_catalog_resume_and_proofs(fixture: &DuplicateSystemCatalogFixture) {
-        let pager = Pager::open(
-            &fixture.path,
-            PagerConfig {
-                disk_residency: true,
-                ..PagerConfig::default()
-            },
-        )
-        .expect("fixture pager");
-        let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
-        assert!(reddb_file::native_resume::decode_catalog_resume(&metadata)
-            .unwrap()
-            .is_some());
-        let proofs = metadata
-            .windows(4)
-            .rposition(|bytes| bytes == b"RDTP")
-            .expect("prepared fixture tree proofs");
-        metadata.truncate(proofs);
-        publish_paged_metadata(&pager, &metadata).unwrap();
-        pager.sync().unwrap();
-        assert!(reddb_file::native_resume::decode_catalog_resume(
-            &read_meta_payload(&pager).unwrap().unwrap()
-        )
-        .unwrap()
-        .is_none());
-    }
-
-    #[test]
-    fn no_resume_catalog_keeps_populated_config_beside_zero_root_alias() {
-        for (legacy_populated, canonical_populated) in
-            [(true, false), (false, true), (false, false)]
-        {
-            let fixture =
-                duplicate_system_catalog_fixture(legacy_populated, canonical_populated, false);
-            remove_fixture_catalog_resume(&fixture);
-            let store = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone())
-                .expect("resolve physically empty alias without resume counters");
-            assert_eq!(store.list_collections(), vec!["red.config".to_owned()]);
-            assert_eq!(
-                store.get("red.config", EntityId::new(1)).is_some(),
-                legacy_populated
-            );
-            assert_eq!(
-                store.get("red.config", EntityId::new(2)).is_some(),
-                canonical_populated
-            );
-            if legacy_populated {
-                assert_eq!(
-                    store.collection_root_page("red.config"),
-                    fixture.legacy_root
-                );
-            }
-            store.persist().expect("checkpoint canonical catalog");
-            drop(store);
-            let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config)
-                .expect("cold reopen canonical catalog");
-            assert_eq!(cold.list_collections(), vec!["red.config".to_owned()]);
-            assert_eq!(
-                cold.get("red.config", EntityId::new(1)).is_some(),
-                legacy_populated
-            );
-            assert_eq!(
-                cold.get("red.config", EntityId::new(2)).is_some(),
-                canonical_populated
-            );
-        }
-    }
-
-    #[test]
-    fn no_resume_catalog_refuses_two_populated_config_roots() {
-        let fixture = duplicate_system_catalog_fixture(true, true, false);
-        remove_fixture_catalog_resume(&fixture);
-        let error = UnifiedStore::open_with_config(&fixture.path, fixture.config)
-            .err()
-            .expect("two populated roots require reconciliation");
-        assert!(error.to_string().contains("both legacy collection"));
-    }
-
-    fn alias_duplicate_system_catalog_state_with(
-        fixture: &DuplicateSystemCatalogFixture,
-        mutate_canonical: impl FnOnce(&mut reddb_file::native_resume::CollectionResume),
-    ) {
-        let pager = Pager::open(
-            &fixture.path,
-            PagerConfig {
-                disk_residency: true,
-                ..PagerConfig::default()
-            },
-        )
-        .expect("open duplicate catalog pager");
-        let mut metadata = read_meta_payload(&pager)
-            .expect("read duplicate catalog")
-            .expect("published duplicate catalog");
-        let mut resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
-            .expect("decode duplicate resume")
-            .expect("prepared duplicate resume");
-        let legacy_state = resume
-            .collections
-            .get("red_config")
-            .expect("legacy resume state")
-            .clone();
-        let mut canonical_state = legacy_state.clone();
-        mutate_canonical(&mut canonical_state);
-        resume
-            .collections
-            .insert("red.config".to_string(), canonical_state);
-
-        let header = reddb_file::decode_native_paged_metadata_header(&metadata)
-            .expect("decode metadata header")
-            .expect("native metadata header");
-        let mut position = reddb_file::METADATA_HEADER_BYTES;
-        let mut replaced_root = false;
-        for _ in 0..header.collection_count {
-            let root = reddb_file::decode_native_paged_collection_root(&metadata, &mut position)
-                .expect("decode collection root");
-            if root.collection == "red.config" {
-                metadata[position - 4..position]
-                    .copy_from_slice(&legacy_state.root_page.to_le_bytes());
-                replaced_root = true;
-            }
-        }
-        assert!(replaced_root, "canonical catalog root must be present");
-
-        let trailer = metadata
-            .windows(4)
-            .rposition(|bytes| bytes == b"RDRS")
-            .expect("catalog resume trailer");
-        metadata.truncate(trailer);
-        reddb_file::native_resume::encode_catalog_resume(&mut metadata, &resume)
-            .expect("encode aliased resume");
-        publish_paged_metadata(&pager, &metadata).expect("publish aliased catalog");
-    }
-
-    fn alias_duplicate_system_catalog_state(fixture: &DuplicateSystemCatalogFixture) {
-        alias_duplicate_system_catalog_state_with(fixture, |_| {});
-    }
-
-    #[test]
-    fn populated_legacy_system_collection_replaces_empty_canonical_duplicate() {
-        let fixture = duplicate_system_catalog_fixture(true, false, true);
-        let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone())
-            .expect("resolve empty duplicate");
-        assert_eq!(recovered.list_collections(), vec!["red.config".to_string()]);
-        assert_eq!(
-            recovered
-                .get("red.config", EntityId::new(1))
-                .expect("preserved legacy row")
-                .kind
-                .collection(),
-            "red.config"
-        );
-        assert_eq!(
-            recovered.collection_root_page("red.config"),
-            fixture.legacy_root,
-            "the populated data root must be reused"
-        );
-        assert_eq!(
-            recovered
-                .key_indices
-                .read()
-                .get("red.config")
-                .map(|index| index.tree.root_page_id()),
-            fixture.legacy_key_root,
-            "the populated key-index root must be reused"
-        );
-        assert_eq!(
-            recovered
-                .secondary_index("red.config", "by_id", &fixture.index_identity)
-                .expect("surviving secondary index")
-                .root_page_id(),
-            fixture
-                .legacy_secondary_root
-                .expect("fixture secondary root")
-        );
-        drop(recovered);
-
-        let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config)
-            .expect("idempotent cold boot");
-        assert_eq!(cold.list_collections(), vec!["red.config".to_string()]);
-        assert_eq!(
-            cold.pager()
-                .expect("pager")
-                .page_count()
-                .expect("page count"),
-            fixture.pages_before,
-            "resolving an empty duplicate must not extend the file"
-        );
-    }
-
-    #[test]
-    fn populated_canonical_system_collection_replaces_empty_legacy_duplicate() {
-        let fixture = duplicate_system_catalog_fixture(false, true, false);
-        let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config)
-            .expect("retain populated canonical duplicate");
-        assert_eq!(recovered.list_collections(), vec!["red.config".to_string()]);
-        assert_eq!(
-            recovered
-                .get("red.config", EntityId::new(2))
-                .expect("preserved canonical row")
-                .kind
-                .collection(),
-            "red.config"
-        );
-        assert!(recovered.get("red.config", EntityId::new(1)).is_none());
-    }
-
-    #[test]
-    fn empty_canonical_system_collection_replaces_empty_legacy_duplicate() {
-        let fixture = duplicate_system_catalog_fixture(false, false, false);
-        let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config)
-            .expect("prefer canonical empty duplicate");
-        assert_eq!(recovered.list_collections(), vec!["red.config".to_string()]);
-        assert_eq!(
-            recovered
-                .get_collection("red.config")
-                .expect("canonical collection")
-                .count(),
-            0
-        );
-    }
-
-    #[test]
-    fn populated_system_collection_duplicates_still_fail_closed() {
-        let fixture = duplicate_system_catalog_fixture(true, true, false);
-        let error = match UnifiedStore::open_with_config(&fixture.path, fixture.config) {
-            Ok(_) => panic!("two populated identities are ambiguous"),
-            Err(error) => error,
+    fn legacy_runtime_catalog_fixture(
+        case: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, UnifiedStoreConfig) {
+        use crate::storage::{EntityData, RowData};
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("data.rdb");
+        let config = UnifiedStoreConfig {
+            page_cache_slots: Some(32),
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            ..UnifiedStoreConfig::default()
         };
-        assert!(
-            error
-                .to_string()
-                .contains("both populated legacy collection 'red_config' and canonical collection 'red.config'"),
-            "unexpected error: {error}"
-        );
-        assert!(
-            error.to_string().contains(
-                "data_root_match=false, key_index_root_match=true, secondary_index_state_match=true"
-            ),
-            "the error must identify which physical state diverged without exposing page IDs: {error}"
-        );
-    }
-
-    fn assert_explicit_compaction_promotes_populated_legacy_system_config(without_resume: bool) {
-        let reported_keys = super::super::config_keys::tests::REPORTED_DATABASE_KEYS;
-        let fixture =
-            duplicate_system_catalog_fixture_with_keys(true, false, false, false, reported_keys);
-        if without_resume {
-            remove_fixture_catalog_resume_and_proofs(&fixture);
-            let pager = Pager::open(
-                &fixture.path,
-                PagerConfig {
-                    disk_residency: true,
-                    ..PagerConfig::default()
-                },
-            )
-            .expect("inspect no-resume source");
-            assert!(pager.header().unwrap().requires_disk_residency());
-            assert!(reddb_file::native_resume::decode_catalog_resume(
-                &read_meta_payload(&pager).unwrap().unwrap()
-            )
-            .unwrap()
-            .is_none());
-        }
-        let source_manifest =
-            crate::storage::operational_manifest::OperationalManifest::for_db_path(&fixture.path);
-        source_manifest
-            .create_collection("red_config")
-            .expect("legacy operational identity");
-        source_manifest
-            .create_collection("red.config")
-            .expect("canonical operational identity");
-        let legacy_artifact: &[u8] = if without_resume {
-            &[]
-        } else {
-            b"populated-legacy-operational-artifact"
-        };
-        let legacy_artifact_path = source_manifest.collection_path_for_test("red_config");
-        std::fs::create_dir_all(legacy_artifact_path.parent().unwrap())
-            .expect("operational artifact directory");
-        std::fs::write(&legacy_artifact_path, legacy_artifact)
-            .expect("legacy operational artifact");
-        std::fs::write(
-            source_manifest.collection_path_for_test("red.config"),
-            b"empty-canonical-operational-artifact",
-        )
-        .expect("canonical operational artifact");
-        let original = std::fs::read(&fixture.path).expect("source bytes");
-        let destination = fixture._directory.path().join(if without_resume {
-            "canonical-system-config-no-resume"
-        } else {
-            "canonical-system-config-prepared"
-        });
-
-        let report = crate::storage::compact::compact_paged_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect("rewrite duplicate system config");
-        assert!(report.records > 0);
-        assert_eq!(report.reconciled_system_collections, 1);
-        assert_eq!(report.imported_system_records, reported_keys.len());
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-
-        let rewritten_path = destination.join("data.rdb");
-        let rewritten_manifest =
-            crate::storage::operational_manifest::OperationalManifest::for_db_path(&rewritten_path);
-        assert_eq!(
-            std::fs::read(rewritten_manifest.collection_path_for_test("red_config")).unwrap(),
-            legacy_artifact,
-            "the populated legacy operational artifact must survive under the canonical identity"
-        );
-        assert!(!rewritten_manifest
-            .collection_path_for_test("red.config")
-            .exists());
-        if without_resume {
-            let pager = Pager::open(
-                &rewritten_path,
-                PagerConfig {
-                    disk_residency: true,
-                    ..PagerConfig::default()
-                },
-            )
-            .expect("inspect prepared rewrite");
-            assert!(pager.header().unwrap().requires_disk_residency());
-            assert!(reddb_file::native_resume::decode_catalog_resume(
-                &read_meta_payload(&pager).unwrap().unwrap()
-            )
-            .unwrap()
-            .is_some());
-        }
-        let rewritten = UnifiedStore::open_with_config(&rewritten_path, fixture.config.clone())
-            .expect("open canonical rewrite");
-        assert_eq!(rewritten.list_collections(), vec!["red.config".to_string()]);
-        for (offset, legacy) in reported_keys.iter().enumerate() {
-            let canonical = legacy
-                .strip_prefix("red.config.")
-                .or_else(|| legacy.strip_prefix("red."))
-                .unwrap_or(legacy);
-            assert_eq!(
-                rewritten.get_config(canonical),
-                Some(Value::Integer(i64::try_from(offset).unwrap() + 1)),
-                "the legacy config value must survive as {canonical}"
-            );
-        }
-        assert_eq!(rewritten.legacy_red_config_key_count().unwrap(), 0);
-        drop(rewritten);
-
-        for _ in 0..2 {
-            let cold = UnifiedStore::open_with_config(&rewritten_path, fixture.config.clone())
-                .expect("cold reopen canonical rewrite");
-            assert_eq!(cold.list_collections(), vec!["red.config".to_string()]);
-            assert!(
-                cold.get_collection("red.config")
-                    .expect("canonical collection")
-                    .count()
-                    >= reported_keys.len()
-            );
-            for (offset, legacy) in reported_keys.iter().enumerate() {
-                let canonical = legacy
-                    .strip_prefix("red.config.")
-                    .or_else(|| legacy.strip_prefix("red."))
-                    .unwrap_or(legacy);
-                assert_eq!(
-                    cold.get_config(canonical),
-                    Some(Value::Integer(i64::try_from(offset).unwrap() + 1)),
-                    "cold reopen lost {canonical}"
-                );
-            }
-            assert_eq!(cold.legacy_red_config_key_count().unwrap(), 0);
-        }
-        assert!(
-            crate::storage::operational_manifest::OperationalManifest::for_db_path(&rewritten_path)
-                .recover_or_bootstrap(&["red.config".to_string()])
-                .expect("canonical operational manifest")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn explicit_compaction_promotes_populated_legacy_system_config() {
-        assert_explicit_compaction_promotes_populated_legacy_system_config(false);
-    }
-
-    #[test]
-    fn explicit_compaction_promotes_no_resume_legacy_system_config() {
-        assert_explicit_compaction_promotes_populated_legacy_system_config(true);
-    }
-
-    #[test]
-    fn explicit_compaction_prefers_canonical_populated_system_config_tree() {
-        let fixture = duplicate_system_catalog_fixture(true, true, false);
-        let original = std::fs::read(&fixture.path).expect("source bytes");
-        let destination = fixture._directory.path().join("canonical-system-config");
-
-        let report = crate::storage::compact::compact_paged_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect("explicit repair must retain the populated canonical tree");
-
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert_eq!(report.reconciled_system_collections, 1);
-        assert_eq!(report.imported_system_records, 0);
-        let rewritten_path = destination.join("data.rdb");
         {
-            let rewritten = UnifiedStore::open_with_config(&rewritten_path, fixture.config.clone())
-                .expect("open canonical rewrite");
-            assert_eq!(rewritten.list_collections(), ["red.config"]);
-            assert!(rewritten.get("red.config", EntityId::new(1)).is_none());
-            assert!(rewritten.get("red.config", EntityId::new(2)).is_some());
-            rewritten
-                .create_collection("write_after_repair")
-                .expect("write after repair");
-            rewritten.persist().expect("checkpoint after repair");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("paged store");
+            for (pair_index, (old, new, legacy, canonical)) in
+                RUNTIME_CATALOG_PAIRS.iter().enumerate()
+            {
+                for (is_old, name, table) in [(true, *old, *legacy), (false, *new, *canonical)] {
+                    store.create_collection(name).unwrap();
+                    let text = |s: &str| Value::text(s);
+                    let mut fields = match pair_index {
+                        0 => vec![
+                            ("kind", text("table")),
+                            ("table", text("users")),
+                            ("row_count", Value::Integer(if is_old { 1 } else { 2 })),
+                            ("avg_row_size", Value::Integer(20)),
+                            ("page_count", Value::Integer(1)),
+                        ],
+                        1 => vec![
+                            ("collection", text("users")),
+                            (
+                                "name",
+                                text(if is_old {
+                                    "legacy_only"
+                                } else {
+                                    "canonical_only"
+                                }),
+                            ),
+                            ("columns", text("id")),
+                            ("method", text("hash")),
+                            ("resolution", Value::Integer(0)),
+                            ("unique", Value::Boolean(false)),
+                            ("dropped", Value::Boolean(false)),
+                        ],
+                        2 => vec![
+                            ("kind", text("queue_group")),
+                            ("queue", text("jobs")),
+                            ("group", text("workers")),
+                            (
+                                "created_at_ns",
+                                Value::UnsignedInteger(if is_old { 1 } else { 2 }),
+                            ),
+                        ],
+                        _ => vec![
+                            ("name", text("view")),
+                            ("refresh_every_ms", Value::UnsignedInteger(1000)),
+                            ("retention_duration_ms", Value::UnsignedInteger(0)),
+                            ("source_collections", text("users")),
+                            (
+                                "source_sql",
+                                text(if case == "view-conflict" && !is_old {
+                                    "SELECT 2"
+                                } else {
+                                    "SELECT 1"
+                                }),
+                            ),
+                        ],
+                    };
+                    if case == "queue-delivery" && pair_index == 2 && is_old {
+                        fields[0].1 = text("queue_pending");
+                    }
+                    let id = if is_old {
+                        10000 + pair_index as u64
+                    } else {
+                        100 + pair_index as u64
+                    };
+                    let entity = UnifiedEntity::new(
+                        EntityId::new(id),
+                        EntityKind::TableRow {
+                            table: Arc::from(table),
+                            row_id: id,
+                        },
+                        EntityData::Row(RowData {
+                            columns: vec![],
+                            named: Some(Box::new(
+                                fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            )),
+                            schema: None,
+                        }),
+                    );
+                    store.insert_auto(name, entity).unwrap();
+                }
+            }
+            store
+                .persist()
+                .expect("checkpoint duplicate runtime catalogs");
         }
-        let reopened = UnifiedStore::open_with_config(&rewritten_path, fixture.config.clone())
-            .expect("cold reopen after checkpoint");
-        assert!(reopened.get_collection("write_after_repair").is_some());
-        assert!(!reopened
-            .list_collections()
+        let names: Vec<(&str, &str)> = RUNTIME_CATALOG_PAIRS
             .iter()
-            .any(|name| name == "red_config"));
-        assert!(reopened.get("red.config", EntityId::new(2)).is_some());
-    }
-
-    #[test]
-    fn explicit_compaction_without_resume_refuses_two_populated_config_trees() {
-        let fixture = duplicate_system_catalog_fixture(true, true, false);
-        remove_fixture_catalog_resume_and_proofs(&fixture);
-        let original = std::fs::read(&fixture.path).expect("source bytes");
-        let destination = fixture
-            ._directory
-            .path()
-            .join("ambiguous-no-resume-system-config");
-
-        let error = crate::storage::compact::compact_paged_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect_err("two populated no-resume config trees must not be discarded");
-
-        assert!(error.to_string().contains("refusing lossy migration"));
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert!(!destination.join("data.rdb").exists());
-    }
-
-    #[test]
-    fn canonical_system_config_recovery_promotes_single_legacy_root_with_pending_wal() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-
-        let fixture = single_legacy_system_catalog_fixture_with_keys(&["red.auth.require_auth"]);
-        let wal = reddb_file::unified_wal_path(&fixture.path);
-        let action = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::CreateCollection {
-                name: "pending_collection".into(),
-            },
-        )
-        .expect("encode pending action");
+            .flat_map(|(old, new, legacy, canonical)| [(*old, *legacy), (*new, *canonical)])
+            .collect();
         {
-            let mut writer = WalWriter::open(&wal).expect("open WAL");
-            writer
-                .append(&WalRecord::TxCommitBatch {
-                    tx_id: 999,
-                    actions: vec![action],
-                })
-                .expect("append committed WAL");
-            writer.sync().expect("sync WAL");
-        }
-        let original = std::fs::read(&fixture.path).expect("source bytes");
-        let original_wal = std::fs::read(&wal).expect("WAL bytes");
-        let destination = fixture
-            ._directory
-            .path()
-            .join("recovered-single-legacy-config");
-
-        let report = crate::storage::compact::recover_paged_wal_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect("recover pending WAL and promote the legacy config root");
-
-        assert_eq!(report.reconciled_system_collections, 1);
-        assert_eq!(report.imported_system_records, 1);
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
-        for _ in 0..2 {
-            let recovered = UnifiedStore::open_with_config(
-                destination.join("data.rdb"),
-                fixture.config.clone(),
+            let pager = Pager::open(
+                &path,
+                PagerConfig {
+                    disk_residency: true,
+                    ..PagerConfig::default()
+                },
             )
-            .expect("open recovered store");
-            let mut collections = recovered.list_collections();
-            collections.sort();
-            assert_eq!(collections, ["pending_collection", "red.config"]);
-            assert_eq!(
-                recovered.get_config("auth.require_auth"),
-                Some(Value::Integer(1))
-            );
-            let mut recovered_rows = 0;
-            recovered
-                .get_collection("red.config")
-                .expect("canonical config collection")
-                .try_for_each_entity(4 * 1024 * 1024, |entity| {
-                    recovered_rows += 1;
-                    assert_eq!(entity.kind.collection(), "red.config");
-                    true
-                })
-                .expect("scan recovered config rows");
-            assert_eq!(recovered_rows, 1);
-            assert_eq!(recovered.legacy_red_config_key_count().unwrap(), 0);
+            .expect("open pager");
+            let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
+            let bytes = metadata.as_mut_slice();
+            for (source, destination) in &names {
+                let (source, destination) = (source.as_bytes(), destination.as_bytes());
+                assert_eq!(source.len(), destination.len());
+                let mut replacements = 0;
+                for offset in 0..=bytes.len() - source.len() {
+                    if &bytes[offset..offset + source.len()] == source {
+                        bytes[offset..offset + destination.len()].copy_from_slice(destination);
+                        replacements += 1;
+                    }
+                }
+                assert!(replacements >= 1, "catalog must contain the source name");
+            }
+            // Re-encode the resume trailer so its own framing covers the new names.
+            let resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
+                .unwrap()
+                .unwrap();
+            let trailer = metadata
+                .windows(4)
+                .rposition(|bytes| bytes == b"RDRS")
+                .unwrap();
+            metadata.truncate(trailer);
+            reddb_file::native_resume::encode_catalog_resume(&mut metadata, &resume).unwrap();
+            publish_paged_metadata(&pager, &metadata).unwrap();
+            pager.sync().unwrap();
         }
+        crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
+            .rename_collections(&names)
+            .unwrap();
+        (directory, path, config)
     }
 
     #[test]
-    fn canonical_system_config_recovery_promotes_empty_legacy_root() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-
-        let fixture = single_empty_legacy_system_catalog_fixture();
-        let wal = reddb_file::unified_wal_path(&fixture.path);
-        let action = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::CreateCollection {
-                name: "pending_collection".into(),
-            },
-        )
-        .expect("encode pending action");
-        {
-            let mut writer = WalWriter::open(&wal).expect("open WAL");
-            writer
-                .append(&WalRecord::TxCommitBatch {
-                    tx_id: 1000,
-                    actions: vec![action],
-                })
-                .expect("append committed WAL");
-            writer.sync().expect("sync WAL");
-        }
-        let destination = fixture
-            ._directory
-            .path()
-            .join("recovered-empty-legacy-config");
-
-        let report = crate::storage::compact::recover_paged_wal_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect("recover and promote the empty legacy config root");
-
-        assert_eq!(report.reconciled_system_collections, 1);
-        assert_eq!(report.imported_system_records, 0);
-        for _ in 0..2 {
-            let recovered = UnifiedStore::open_with_config(
-                destination.join("data.rdb"),
-                fixture.config.clone(),
-            )
-            .expect("cold reopen recovered store");
-            let mut collections = recovered.list_collections();
-            collections.sort();
-            assert_eq!(collections, ["pending_collection", "red.config"]);
-            assert_eq!(
-                recovered
-                    .get_collection("red.config")
-                    .expect("canonical config root")
-                    .count(),
-                0
-            );
-        }
-    }
-
-    #[test]
-    fn canonical_system_config_compaction_promotes_empty_legacy_root() {
-        let fixture = single_empty_legacy_system_catalog_fixture();
-        let destination = fixture
-            ._directory
-            .path()
-            .join("compacted-empty-legacy-config");
-
-        let report = crate::storage::compact::compact_paged_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect("compact and promote the empty legacy config root");
-
-        assert_eq!(report.reconciled_system_collections, 1);
-        assert_eq!(report.imported_system_records, 0);
-        let compacted =
-            UnifiedStore::open_with_config(destination.join("data.rdb"), fixture.config.clone())
-                .expect("cold reopen compacted store");
-        assert_eq!(compacted.list_collections(), ["red.config"]);
-        assert_eq!(
-            compacted
-                .get_collection("red.config")
-                .expect("canonical config root")
-                .count(),
-            0
-        );
-    }
-
-    #[test]
-    fn canonical_system_config_recovery_replays_pending_unrelated_wal() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-
-        let fixture = duplicate_system_catalog_fixture(true, true, true);
-        let wal = reddb_file::unified_wal_path(&fixture.path);
-        let action = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::CreateCollection {
-                name: "pending_collection".into(),
-            },
-        )
-        .expect("encode pending action");
-        let canonical_update = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
-                collection: "red.config".into(),
-                record: UnifiedStore::serialize_entity_record(
-                    &UnifiedEntity::table_row(
-                        EntityId::new(3),
-                        "red.config",
-                        3,
-                        vec![Value::text("canonical WAL")],
-                    ),
-                    None,
-                    STORE_VERSION_CURRENT,
-                ),
-            },
-        )
-        .expect("encode canonical update");
-        {
-            let mut writer = WalWriter::open(&wal).expect("open WAL");
-            writer
-                .append(&WalRecord::TxCommitBatch {
-                    tx_id: 999,
-                    actions: vec![action, canonical_update],
-                })
-                .expect("append committed WAL");
-            writer.sync().expect("sync WAL");
-        }
-        let original = std::fs::read(&fixture.path).expect("source bytes");
-        let original_wal = std::fs::read(&wal).expect("WAL bytes");
-        let destination = fixture._directory.path().join("recovered-canonical-config");
-
-        let default_destination = fixture._directory.path().join("default-recovery");
-        let error = crate::storage::compact::recover_paged_wal(&fixture.path, &default_destination)
-            .expect_err("ordinary recovery must reject divergent identities");
-        assert!(error
-            .to_string()
-            .contains("both populated legacy collection"));
-
-        crate::storage::compact::recover_paged_wal_canonical_system_config(
-            &fixture.path,
-            &destination,
-        )
-        .expect("recover pending WAL and retain canonical config");
-
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
-        for _ in 0..2 {
-            let recovered = UnifiedStore::open_with_config(
-                destination.join("data.rdb"),
-                fixture.config.clone(),
-            )
-            .expect("open recovered store");
-            assert!(recovered.get_collection("pending_collection").is_some());
-            assert!(recovered.get("red.config", EntityId::new(1)).is_none());
-            assert!(recovered.get("red.config", EntityId::new(2)).is_some());
-            assert!(recovered.get("red.config", EntityId::new(3)).is_some());
-        }
-    }
-
-    #[test]
-    fn canonical_system_catalog_recovery_reconciles_all_metadata_and_keeps_missing_index() {
+    fn legacy_runtime_catalog_recovery_reconciles_all_pairs_and_keeps_missing_index() {
         use crate::storage::wal::{WalRecord, WalWriter};
         for case in [
             "valid",
+            "valid-without-wal",
             "view-conflict",
             "queue-delivery",
             "legacy-wal",
             "canonical-wal",
         ] {
-            let fixture = duplicate_system_catalog_fixture_with_aliases(
-                true,
-                true,
-                true,
-                false,
-                &["system.pid"],
-                Some(case),
-            );
-            let wal = reddb_file::unified_wal_path(&fixture.path);
-            {
+            let (directory, path, config) = legacy_runtime_catalog_fixture(case);
+            let wal = reddb_file::unified_wal_path(&path);
+            if case != "valid-without-wal" {
                 let mut writer = WalWriter::open(&wal).unwrap();
                 let name = match case {
                     "legacy-wal" => "red_index_registry",
@@ -5714,27 +5824,28 @@ mod checkpoint_work_tests {
                     .unwrap();
                 writer.sync().unwrap();
             }
-            let original = std::fs::read(&fixture.path).unwrap();
-            let original_wal = std::fs::read(&wal).unwrap();
-            let baseline = UnifiedStore::open_with_config_for_recovery(
-                &fixture.path,
-                fixture.config.clone(),
-                true,
-                None,
-                None,
-            )
-            .err()
-            .expect("unproved aliases must still fail");
+            let original = std::fs::read(&path).unwrap();
+            let original_wal = std::fs::read(&wal).ok();
+            let baseline = UnifiedStore::open_with_config_for_recovery(&path, config.clone(), None)
+                .err()
+                .expect("duplicate populated catalogs still fail an ordinary open");
             assert!(baseline.to_string().contains("red_stats"), "{baseline}");
-            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-            let destination = fixture._directory.path().join("catalog-recovered");
-            let result = crate::storage::compact::recover_paged_wal_canonical_system_config(
-                &fixture.path,
-                &destination,
-            );
-            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-            assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
-            if case != "valid" {
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            if case == "valid-without-wal" {
+                let plain = directory.path().join("plain-recovered");
+                let error = crate::storage::compact::recover_paged_wal(&path, &plain)
+                    .expect_err("plain recovery has nothing pending");
+                assert!(error.to_string().contains("no pending recovery"), "{error}");
+            }
+            let destination = directory.path().join("catalog-recovered");
+            let result =
+                crate::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(
+                    &path,
+                    &destination,
+                );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read(&wal).ok(), original_wal);
+            if !case.starts_with("valid") {
                 let error = result.expect_err(case).to_string();
                 let expected = match case {
                     "view-conflict" => "conflicting canonical definition",
@@ -5745,16 +5856,20 @@ mod checkpoint_work_tests {
                 assert!(!destination.join("data.rdb").exists());
                 continue;
             }
-            let report = result.expect("recover all supported aliases together");
+            let report = result.expect("recover all supported pairs together");
             assert_eq!(report.reconciled_system_collections, 4);
             assert_eq!(report.imported_system_records, 1);
             for _ in 0..2 {
-                let store = UnifiedStore::open_with_config(
-                    destination.join("data.rdb"),
-                    fixture.config.clone(),
-                )
-                .unwrap();
-                assert!(store.get_collection("durable_rows").is_some());
+                let store =
+                    UnifiedStore::open_with_config(destination.join("data.rdb"), config.clone())
+                        .unwrap();
+                assert_eq!(
+                    store.get_collection("durable_rows").is_some(),
+                    case == "valid"
+                );
+                for (_, _, legacy, _) in RUNTIME_CATALOG_PAIRS {
+                    assert!(!store.list_collections().iter().any(|name| name == legacy));
+                }
                 let mut imported = Vec::new();
                 store
                     .get_collection("red.index.registry")
@@ -5774,7 +5889,7 @@ mod checkpoint_work_tests {
                     "all retired identities must be reserved first"
                 );
                 assert!(
-                    matches!(imported[0].kind, EntityKind::TableRow{row_id,..} if row_id>10001)
+                    matches!(imported[0].kind, EntityKind::TableRow { row_id, .. } if row_id > 10001)
                 );
                 assert_eq!(imported[0].logical_id(), imported[0].id);
                 assert!(store
@@ -5809,314 +5924,255 @@ mod checkpoint_work_tests {
         }
     }
 
-    #[test]
-    fn canonical_system_config_recovery_retires_boot_wal_without_losing_other_actions() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-        use reddb_file::StoreWalActionFrame as Action;
-        for pending_dwb in [false, true] {
-            let fixture = duplicate_system_catalog_fixture_with_key(
-                true,
-                true,
-                true,
-                false,
-                Some("system.pid"),
-            );
-            let encode = |action| reddb_file::encode_store_wal_action_frame(&action).unwrap();
-            let upsert = |id, value| {
-                encode(Action::UpsertEntityRecord {
-                    collection: "red_config".into(),
-                    record: UnifiedStore::serialize_entity_record(
-                        &config_recovery_row(id, "system.pid", value),
-                        None,
-                        STORE_VERSION_CURRENT,
-                    ),
-                })
-            };
-            let delete = |id| {
-                encode(Action::DeleteEntityRecord {
-                    collection: "red_config".into(),
-                    entity_id: id,
-                })
-            };
-            let wal = reddb_file::unified_wal_path(&fixture.path);
-            {
-                let mut writer = WalWriter::open(&wal).unwrap();
-                writer
-                    .append(&WalRecord::TxCommitBatch {
-                        tx_id: 1001,
-                        actions: vec![
-                            upsert(10000, 3),
-                            delete(1),
-                            encode(Action::CreateCollection {
-                                name: "durable_rows".into(),
-                            }),
-                        ],
-                    })
-                    .unwrap();
-                writer
-                    .append(&WalRecord::TxCommitBatch {
-                        tx_id: 1002,
-                        actions: vec![
-                            upsert(10001, 4),
-                            delete(10000),
-                            encode(Action::UpsertEntityRecord {
-                                collection: "durable_rows".into(),
-                                record: UnifiedStore::serialize_entity_record(
-                                    &UnifiedEntity::table_row(
-                                        EntityId::new(3),
-                                        "durable_rows",
-                                        1,
-                                        vec![Value::text("must survive")],
-                                    ),
-                                    None,
-                                    STORE_VERSION_CURRENT,
-                                ),
-                            }),
-                        ],
-                    })
-                    .unwrap();
-                writer.sync().unwrap();
-            }
-            if pending_dwb {
-                use std::io::{Seek, SeekFrom, Write};
-                let bytes = std::fs::read(&fixture.path).unwrap();
-                let root = fixture.legacy_root.unwrap();
-                let offset = root as usize * PAGE_SIZE;
-                let page: &[u8; PAGE_SIZE] = bytes[offset..offset + PAGE_SIZE].try_into().unwrap();
-                let frame = reddb_file::encode_paged_dwb_frame([(root, page)]);
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&fixture.path)
-                    .unwrap();
-                file.seek(SeekFrom::Start(3 * PAGE_SIZE as u64)).unwrap();
-                file.write_all(&frame).unwrap();
-                // Make raw-source identity inspection impossible: only the staged
-                // DWB replay can restore the legacy configuration leaf.
-                file.seek(SeekFrom::Start(offset as u64)).unwrap();
-                file.write_all(&[0u8; PAGE_SIZE]).unwrap();
-                file.sync_all().unwrap();
-                authorize_fixture_dwb(&fixture.path, &frame);
-            }
-            let original = std::fs::read(&fixture.path).unwrap();
-            let original_wal = std::fs::read(&wal).unwrap();
-            let destination = fixture._directory.path().join("boot-config-recovered");
-            let report = crate::storage::compact::recover_paged_wal_canonical_system_config(
-                &fixture.path,
-                &destination,
-            )
-            .expect("retire only proved boot metadata actions on the isolated copy");
-            assert_eq!(report.retired_boot_system_wal_actions, 4);
-            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-            assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
-            for _ in 0..2 {
-                let recovered = UnifiedStore::open_with_config(
-                    destination.join("data.rdb"),
-                    fixture.config.clone(),
-                )
-                .unwrap();
-                let manager = recovered.get_collection("red.config").unwrap();
-                assert!(manager.identity_counters().0 > 10001);
-                assert!(manager.identity_counters().1 > 10001);
-                assert_eq!(recovered.get_config("system.pid"), Some(Value::Integer(2)));
-                assert!(recovered.get("red.config", EntityId::new(1)).is_none());
-                assert!(recovered.get("red.config", EntityId::new(10000)).is_none());
-                assert!(recovered.get("red.config", EntityId::new(10001)).is_none());
-                assert_eq!(
-                    recovered
-                        .get("durable_rows", EntityId::new(3))
-                        .unwrap()
-                        .data
-                        .as_row()
-                        .unwrap()
-                        .columns,
-                    vec![Value::text("must survive")]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn canonical_system_config_recovery_requires_stable_boot_identity_evidence() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-        let fixture =
-            duplicate_system_catalog_fixture_with_key(true, true, false, false, Some("system.pid"));
-        let original = std::fs::read(&fixture.path).unwrap();
-        let wal = reddb_file::unified_wal_path(&fixture.path);
-        {
-            let mut writer = WalWriter::open(&wal).unwrap();
-            writer
-                .append(&WalRecord::TxCommitBatch {
-                    tx_id: 1004,
-                    actions: vec![reddb_file::encode_store_wal_action_frame(
-                        &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-                            collection: "red_config".into(),
-                            entity_id: 1,
-                        },
-                    )
-                    .unwrap()],
-                })
-                .unwrap();
-            writer
-                .append(&WalRecord::FullPageImage {
-                    tx_id: 1004,
-                    page_id: 1,
-                    ckpt_epoch: 1,
-                    data: original[PAGE_SIZE..2 * PAGE_SIZE].to_vec(),
-                })
-                .unwrap();
-            writer.sync().unwrap();
-        }
-        let original_wal = std::fs::read(&wal).unwrap();
-        let destination = fixture._directory.path().join("unproved-checkpoint");
-        let error = crate::storage::compact::recover_paged_wal_canonical_system_config(
+    fn remove_fixture_catalog_resume(fixture: &DuplicateSystemCatalogFixture) {
+        let pager = Pager::open(
             &fixture.path,
-            &destination,
-        )
-        .expect_err("undo images must be recovered before proving legacy identities");
-        assert!(error
-            .to_string()
-            .contains("requires a stable checkpoint image"));
-        assert!(!destination.exists());
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
-    }
-
-    #[test]
-    fn canonical_system_config_recovery_rejects_unproved_boot_wal() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-        use reddb_file::StoreWalActionFrame as Action;
-        for (case, checkpoint_key, wal_key, delete_id) in [
-            ("unknown-delete", "system.pid", "system.pid", Some(90000)),
-            (
-                "user-key",
-                "system.customer_setting",
-                "system.customer_setting",
-                None,
-            ),
-            (
-                "identity-reuse",
-                "red.config.customer_setting",
-                "system.pid",
-                None,
-            ),
-        ] {
-            let fixture = duplicate_system_catalog_fixture_with_key(
-                true,
-                true,
-                false,
-                false,
-                Some(checkpoint_key),
-            );
-            let action = if let Some(entity_id) = delete_id {
-                Action::DeleteEntityRecord {
-                    collection: "red_config".into(),
-                    entity_id,
-                }
-            } else {
-                Action::UpsertEntityRecord {
-                    collection: "red_config".into(),
-                    record: UnifiedStore::serialize_entity_record(
-                        &config_recovery_row(1, wal_key, 99),
-                        None,
-                        STORE_VERSION_CURRENT,
-                    ),
-                }
-            };
-            let wal = reddb_file::unified_wal_path(&fixture.path);
-            {
-                let mut writer = WalWriter::open(&wal).unwrap();
-                writer
-                    .append(&WalRecord::TxCommitBatch {
-                        tx_id: 1003,
-                        actions: vec![reddb_file::encode_store_wal_action_frame(&action).unwrap()],
-                    })
-                    .unwrap();
-                writer.sync().unwrap();
-            }
-            let original = std::fs::read(&fixture.path).unwrap();
-            let original_wal = std::fs::read(&wal).unwrap();
-            let destination = fixture._directory.path().join(case);
-            let error = crate::storage::compact::recover_paged_wal_canonical_system_config(
-                &fixture.path,
-                &destination,
-            )
-            .expect_err(case);
-            assert!(
-                error
-                    .to_string()
-                    .contains("WAL references divergent legacy red_config"),
-                "{case}: {error}"
-            );
-            assert!(!destination.exists());
-            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-            assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
-        }
-    }
-
-    #[test]
-    fn canonical_system_config_recovery_rejects_legacy_wal_actions() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-
-        let fixture = duplicate_system_catalog_fixture(true, true, false);
-        let wal = reddb_file::unified_wal_path(&fixture.path);
-        let action = reddb_file::encode_store_wal_action_frame(
-            &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-                collection: "red_config".into(),
-                entity_id: 1,
+            PagerConfig {
+                disk_residency: true,
+                ..PagerConfig::default()
             },
         )
-        .unwrap();
-        {
-            let mut writer = WalWriter::open(&wal).unwrap();
-            writer
-                .append(&WalRecord::TxCommitBatch {
-                    tx_id: 999,
-                    actions: vec![action],
-                })
-                .unwrap();
-            writer.sync().unwrap();
-        }
-        let original = std::fs::read(&fixture.path).unwrap();
-        let original_wal = std::fs::read(&wal).unwrap();
-        let destination = fixture._directory.path().join("rejected-legacy-wal");
-        let error = crate::storage::compact::recover_paged_wal_canonical_system_config(
-            &fixture.path,
-            &destination,
+        .expect("fixture pager");
+        let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
+        assert!(reddb_file::native_resume::decode_catalog_resume(&metadata)
+            .unwrap()
+            .is_some());
+        let trailer = metadata
+            .windows(4)
+            .rposition(|bytes| bytes == b"RDRS")
+            .unwrap();
+        metadata.truncate(trailer);
+        publish_paged_metadata(&pager, &metadata).unwrap();
+        pager.sync().unwrap();
+        assert!(reddb_file::native_resume::decode_catalog_resume(
+            &read_meta_payload(&pager).unwrap().unwrap()
         )
-        .expect_err("legacy WAL must not be replayed against the canonical tree");
-        assert!(error
-            .to_string()
-            .contains("WAL references divergent legacy red_config"));
-        assert!(!destination.exists());
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
+        .unwrap()
+        .is_none());
     }
 
     #[test]
-    fn canonical_system_config_recovery_rejects_legacy_cross_references() {
-        use crate::storage::wal::{WalRecord, WalWriter};
-
-        let fixture = duplicate_system_catalog_fixture_with_ref(true, true, false, true);
-        let wal = reddb_file::unified_wal_path(&fixture.path);
+    fn no_resume_catalog_keeps_populated_system_collection_beside_zero_root_alias() {
+        for (legacy_populated, canonical_populated) in
+            [(true, false), (false, true), (false, false)]
         {
-            let mut writer = WalWriter::open(&wal).unwrap();
-            writer.append(&WalRecord::Begin { tx_id: 999 }).unwrap();
-            writer.sync().unwrap();
+            let fixture =
+                duplicate_system_catalog_fixture(legacy_populated, canonical_populated, false);
+            remove_fixture_catalog_resume(&fixture);
+            let store = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone())
+                .expect("resolve physically empty alias without resume counters");
+            assert_eq!(store.list_collections(), vec![FIXTURE_CANONICAL.to_owned()]);
+            assert_eq!(
+                store.get(FIXTURE_CANONICAL, EntityId::new(1)).is_some(),
+                legacy_populated
+            );
+            assert_eq!(
+                store.get(FIXTURE_CANONICAL, EntityId::new(2)).is_some(),
+                canonical_populated
+            );
+            if legacy_populated {
+                assert_eq!(
+                    store.collection_root_page(FIXTURE_CANONICAL),
+                    fixture.legacy_root
+                );
+            }
+            store.persist().expect("checkpoint canonical catalog");
+            drop(store);
+            let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config)
+                .expect("cold reopen canonical catalog");
+            assert_eq!(cold.list_collections(), vec![FIXTURE_CANONICAL.to_owned()]);
+            assert_eq!(
+                cold.get(FIXTURE_CANONICAL, EntityId::new(1)).is_some(),
+                legacy_populated
+            );
+            assert_eq!(
+                cold.get(FIXTURE_CANONICAL, EntityId::new(2)).is_some(),
+                canonical_populated
+            );
         }
-        let original = std::fs::read(&fixture.path).unwrap();
-        let original_wal = std::fs::read(&wal).unwrap();
-        let destination = fixture._directory.path().join("rejected-legacy-reference");
-        let error = crate::storage::compact::recover_paged_wal_canonical_system_config(
+    }
+
+    #[test]
+    fn no_resume_catalog_refuses_two_populated_system_collection_roots() {
+        let fixture = duplicate_system_catalog_fixture(true, true, false);
+        remove_fixture_catalog_resume(&fixture);
+        let error = UnifiedStore::open_with_config(&fixture.path, fixture.config)
+            .err()
+            .expect("two populated roots require reconciliation");
+        assert!(error.to_string().contains("both legacy collection"));
+    }
+
+    fn alias_duplicate_system_catalog_state_with(
+        fixture: &DuplicateSystemCatalogFixture,
+        mutate_canonical: impl FnOnce(&mut reddb_file::native_resume::CollectionResume),
+    ) {
+        let pager = Pager::open(
             &fixture.path,
-            &destination,
+            PagerConfig {
+                disk_residency: true,
+                ..PagerConfig::default()
+            },
         )
-        .expect_err("legacy references must not be retargeted silently");
-        assert!(error
-            .to_string()
-            .contains("legacy red_config has cross-references"));
-        assert!(!destination.join("data.rdb").exists());
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
-        assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
+        .expect("open duplicate catalog pager");
+        let mut metadata = read_meta_payload(&pager)
+            .expect("read duplicate catalog")
+            .expect("published duplicate catalog");
+        let mut resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
+            .expect("decode duplicate resume")
+            .expect("prepared duplicate resume");
+        let legacy_state = resume
+            .collections
+            .get(FIXTURE_LEGACY)
+            .expect("legacy resume state")
+            .clone();
+        let mut canonical_state = legacy_state.clone();
+        mutate_canonical(&mut canonical_state);
+        resume
+            .collections
+            .insert(FIXTURE_CANONICAL.to_string(), canonical_state);
+
+        let header = reddb_file::decode_native_paged_metadata_header(&metadata)
+            .expect("decode metadata header")
+            .expect("native metadata header");
+        let mut position = reddb_file::METADATA_HEADER_BYTES;
+        let mut replaced_root = false;
+        for _ in 0..header.collection_count {
+            let root = reddb_file::decode_native_paged_collection_root(&metadata, &mut position)
+                .expect("decode collection root");
+            if root.collection == FIXTURE_CANONICAL {
+                metadata[position - 4..position]
+                    .copy_from_slice(&legacy_state.root_page.to_le_bytes());
+                replaced_root = true;
+            }
+        }
+        assert!(replaced_root, "canonical catalog root must be present");
+
+        let trailer = metadata
+            .windows(4)
+            .rposition(|bytes| bytes == b"RDRS")
+            .expect("catalog resume trailer");
+        metadata.truncate(trailer);
+        reddb_file::native_resume::encode_catalog_resume(&mut metadata, &resume)
+            .expect("encode aliased resume");
+        publish_paged_metadata(&pager, &metadata).expect("publish aliased catalog");
+    }
+
+    fn alias_duplicate_system_catalog_state(fixture: &DuplicateSystemCatalogFixture) {
+        alias_duplicate_system_catalog_state_with(fixture, |_| {});
+    }
+
+    #[test]
+    fn populated_legacy_system_collection_replaces_empty_canonical_duplicate() {
+        let fixture = duplicate_system_catalog_fixture(true, false, true);
+        let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone())
+            .expect("resolve empty duplicate");
+        assert_eq!(
+            recovered.list_collections(),
+            vec![FIXTURE_CANONICAL.to_string()]
+        );
+        assert_eq!(
+            recovered
+                .get(FIXTURE_CANONICAL, EntityId::new(1))
+                .expect("preserved legacy row")
+                .kind
+                .collection(),
+            FIXTURE_CANONICAL
+        );
+        assert_eq!(
+            recovered.collection_root_page(FIXTURE_CANONICAL),
+            fixture.legacy_root,
+            "the populated data root must be reused"
+        );
+        assert_eq!(
+            recovered
+                .key_indices
+                .read()
+                .get(FIXTURE_CANONICAL)
+                .map(|index| index.tree.root_page_id()),
+            fixture.legacy_key_root,
+            "the populated key-index root must be reused"
+        );
+        assert_eq!(
+            recovered
+                .secondary_index(FIXTURE_CANONICAL, "by_id", &fixture.index_identity)
+                .expect("surviving secondary index")
+                .root_page_id(),
+            fixture
+                .legacy_secondary_root
+                .expect("fixture secondary root")
+        );
+        drop(recovered);
+
+        let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config)
+            .expect("idempotent cold boot");
+        assert_eq!(cold.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
+        assert_eq!(
+            cold.pager()
+                .expect("pager")
+                .page_count()
+                .expect("page count"),
+            fixture.pages_before,
+            "resolving an empty duplicate must not extend the file"
+        );
+    }
+
+    #[test]
+    fn populated_canonical_system_collection_replaces_empty_legacy_duplicate() {
+        let fixture = duplicate_system_catalog_fixture(false, true, false);
+        let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config)
+            .expect("retain populated canonical duplicate");
+        assert_eq!(
+            recovered.list_collections(),
+            vec![FIXTURE_CANONICAL.to_string()]
+        );
+        assert_eq!(
+            recovered
+                .get(FIXTURE_CANONICAL, EntityId::new(2))
+                .expect("preserved canonical row")
+                .kind
+                .collection(),
+            FIXTURE_CANONICAL
+        );
+        assert!(recovered.get(FIXTURE_CANONICAL, EntityId::new(1)).is_none());
+    }
+
+    #[test]
+    fn empty_canonical_system_collection_replaces_empty_legacy_duplicate() {
+        let fixture = duplicate_system_catalog_fixture(false, false, false);
+        let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config)
+            .expect("prefer canonical empty duplicate");
+        assert_eq!(
+            recovered.list_collections(),
+            vec![FIXTURE_CANONICAL.to_string()]
+        );
+        assert_eq!(
+            recovered
+                .get_collection(FIXTURE_CANONICAL)
+                .expect("canonical collection")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn populated_system_collection_duplicates_still_fail_closed() {
+        let fixture = duplicate_system_catalog_fixture(true, true, false);
+        let error = match UnifiedStore::open_with_config(&fixture.path, fixture.config) {
+            Ok(_) => panic!("two populated identities are ambiguous"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("both populated legacy collection '{FIXTURE_LEGACY}' and canonical collection '{FIXTURE_CANONICAL}'")),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains(
+                "data_root_match=false, key_index_root_match=true, secondary_index_state_match=true"
+            ),
+            "the error must identify which physical state diverged without exposing page IDs: {error}"
+        );
     }
 
     #[test]
@@ -6126,17 +6182,20 @@ mod checkpoint_work_tests {
 
         let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone())
             .expect("reconcile identical populated aliases");
-        assert_eq!(recovered.list_collections(), vec!["red.config".to_string()]);
+        assert_eq!(
+            recovered.list_collections(),
+            vec![FIXTURE_CANONICAL.to_string()]
+        );
         assert_eq!(
             recovered
-                .get("red.config", EntityId::new(1))
+                .get(FIXTURE_CANONICAL, EntityId::new(1))
                 .expect("preserved aliased row")
                 .kind
                 .collection(),
-            "red.config"
+            FIXTURE_CANONICAL
         );
         assert_eq!(
-            recovered.collection_root_page("red.config"),
+            recovered.collection_root_page(FIXTURE_CANONICAL),
             fixture.legacy_root,
             "the shared data root must be reused"
         );
@@ -6144,14 +6203,14 @@ mod checkpoint_work_tests {
             recovered
                 .key_indices
                 .read()
-                .get("red.config")
+                .get(FIXTURE_CANONICAL)
                 .map(|index| index.tree.root_page_id()),
             fixture.legacy_key_root,
             "the shared key-index root must be reused"
         );
         assert_eq!(
             recovered
-                .secondary_index("red.config", "by_id", &fixture.index_identity)
+                .secondary_index(FIXTURE_CANONICAL, "by_id", &fixture.index_identity)
                 .expect("shared secondary index")
                 .root_page_id(),
             fixture
@@ -6163,7 +6222,7 @@ mod checkpoint_work_tests {
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
         let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config)
             .expect("idempotent cold boot");
-        assert_eq!(cold.list_collections(), vec!["red.config".to_string()]);
+        assert_eq!(cold.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
         assert_eq!(
             cold.pager()
@@ -6188,13 +6247,13 @@ mod checkpoint_work_tests {
         let recovered = UnifiedStore::open_with_config(&fixture.path, fixture.config.clone())
             .expect("reconcile shared roots with conservative counters");
         let manager = recovered
-            .get_collection("red.config")
+            .get_collection(FIXTURE_CANONICAL)
             .expect("canonical collection");
         assert_eq!(manager.count(), 1, "the shared tree owns the exact count");
         assert_eq!(manager.identity_counters(), (102, 202));
         assert_eq!(manager.sequence_id_next(), 301);
         assert_eq!(
-            recovered.collection_root_page("red.config"),
+            recovered.collection_root_page(FIXTURE_CANONICAL),
             fixture.legacy_root,
             "counter reconciliation must keep the shared data root"
         );
@@ -6204,7 +6263,7 @@ mod checkpoint_work_tests {
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
         let cold = UnifiedStore::open_with_config(&fixture.path, fixture.config)
             .expect("idempotent cold boot after counter reconciliation");
-        assert_eq!(cold.list_collections(), vec!["red.config".to_string()]);
+        assert_eq!(cold.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
         assert_eq!(
             cold.pager()

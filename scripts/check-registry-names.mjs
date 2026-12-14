@@ -8,6 +8,7 @@ const npmPublicPackages = [
   "package.json",
   "drivers/js/package.json",
   "drivers/js-client/package.json",
+  "packages/browser/package.json",
   "drivers/bun/package.json",
   "packages/mcp/package.json",
 ];

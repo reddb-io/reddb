@@ -298,6 +298,97 @@ mod tests {
         (directory, config, cert.der().clone())
     }
 
+    #[tokio::test]
+    async fn wss_upgrade_keeps_the_redwire_session_and_https_connection_alive() {
+        use crate::server::{HttpTransport, RedDBServer};
+        use crate::{RedDBOptions, RedDBRuntime};
+        use futures_util::{SinkExt, StreamExt};
+        use reddb_wire::redwire::{
+            build_client_hello_frame, drain_next_frame, frame_to_bytes, MessageKind,
+            MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC, REDWIRE_WS_PATH, REDWIRE_WS_SUBPROTOCOL,
+        };
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        const ORIGIN: &str = "https://app.example.com";
+        let (_directory, config, certificate) = tls_fixture();
+        let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&config).expect("TLS"));
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).expect("trust the fixture server");
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let telemetry = Arc::clone(runtime.node_load_telemetry());
+        let server = RedDBServer::new(runtime).with_websocket_allowed_origins(vec![ORIGIN.into()]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let edge = tokio::spawn(server.serve_edge_tls(listener, acceptor, HttpTransport::Https));
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let tcp = TcpStream::connect(addr).await.expect("TCP");
+            let name = "localhost".try_into().expect("server name");
+            let tls = connector.connect(name, tcp).await.expect("TLS handshake");
+            let mut request = format!("wss://localhost:{}{REDWIRE_WS_PATH}", addr.port())
+                .into_client_request()
+                .expect("WS request");
+            let headers = request.headers_mut();
+            headers.insert("Origin", ORIGIN.parse().expect("origin"));
+            headers.insert(
+                "Sec-WebSocket-Protocol",
+                REDWIRE_WS_SUBPROTOCOL.parse().expect("subprotocol"),
+            );
+            let (mut ws, response) = tokio_tungstenite::client_async(request, tls)
+                .await
+                .expect("upgrade");
+            assert_eq!(
+                response.headers()["Sec-WebSocket-Protocol"],
+                REDWIRE_WS_SUBPROTOCOL
+            );
+
+            // HTTP 101 alone is insufficient. Hyper must hand the live stream to axum.
+            let hello =
+                build_client_hello_frame(1, ["anonymous"], 0, Some("wss-test")).expect("Hello");
+            let mut bytes = vec![REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];
+            bytes.extend(frame_to_bytes(&hello));
+            ws.send(Message::Binary(bytes.into()))
+                .await
+                .expect("send Hello");
+            let mut received = Vec::new();
+            let ack = loop {
+                let message = ws
+                    .next()
+                    .await
+                    .expect("open socket")
+                    .expect("read HelloAck");
+                let Message::Binary(bytes) = message else {
+                    panic!("expected binary HelloAck")
+                };
+                received.extend_from_slice(&bytes);
+                if let Some(frame) = drain_next_frame(&mut received).expect("decode HelloAck") {
+                    break frame;
+                }
+            };
+            assert_eq!(ack.kind, MessageKind::HelloAck);
+            assert_eq!(ack.correlation_id, hello.correlation_id);
+            let metrics = || {
+                let mut text = String::new();
+                telemetry.render_ingress_metrics(&mut text);
+                text
+            };
+            assert!(metrics().contains(r#"reddb_connections_active{transport="https"} 1"#));
+            ws.close(None).await.expect("close");
+            while !metrics().contains(r#"reddb_connections_active{transport="https"} 0"#) {
+                tokio::task::yield_now().await;
+            }
+            assert!(metrics().contains(r#"reddb_connections_accepted_total{transport="https"} 1"#));
+        })
+        .await
+        .expect("WSS exchange and close within budget");
+        edge.abort();
+    }
+
     fn fixture_client(
         provider: rustls::crypto::CryptoProvider,
         version: &'static rustls::SupportedProtocolVersion,

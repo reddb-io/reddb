@@ -15,7 +15,6 @@
 <script lang="ts">
  import type {CodeFieldContract} from "./core/contracts/codefield";
   import { tick } from "svelte";
-  import { warnDeprecated } from "@reddb-io/design-system/base";
   import {
     variableTokenGrammar,
     type CodeFieldCompletion,
@@ -27,8 +26,6 @@
   interface Props extends CodeFieldContract {
     /** Reports every edit and accepted completion (ADR 0026's value dialect). */
     onvaluechange?: (value: string) => void;
-    /** @deprecated Renamed `onvaluechange` (ADR 0026); removed next release. */
-    onValue?: (value: string) => void;
     /**
      * Extra classes, merged onto the outer wrapper that holds the label, the control and the help
      * text.
@@ -40,7 +37,6 @@
     label,
     value = $bindable(""),
     onvaluechange,
-    onValue,
     grammar,
     resolved = [],
     suggestions = [],
@@ -117,12 +113,7 @@
 
   function reportValue(): void {
     onvaluechange?.(value);
-    onValue?.(value);
   }
-
-  $effect(() => {
-    if (onValue) warnDeprecated("CodeField", "onValue", "onvaluechange");
-  });
 
   function handleInput(event: Event): void {
     const element = event.currentTarget as HTMLInputElement | HTMLTextAreaElement;
@@ -201,7 +192,7 @@
 </script>
 
 <div data-code-field data-mode={gutter ? "gutter" : "single-line"} class={`grid gap-[var(--reddb-spatial-gap-sm)] ${className}`.trim()}>
-  <label for={inputId} class="text-sm font-medium text-foreground">
+  <label for={inputId} class="text-label text-foreground">
     {label}{#if required}<span aria-hidden="true"> *</span>{/if}
   </label>
 
@@ -214,7 +205,7 @@
           bind:this={gutterElement}
           data-code-gutter
           aria-hidden="true"
-          class="pointer-events-none absolute inset-y-0 left-0 z-10 w-[calc(3ch+var(--reddb-spatial-inset-md))] overflow-hidden border-r border-muted bg-muted py-[var(--reddb-spatial-inset-sm)] text-right leading-relaxed text-ink-muted select-none"
+          class="pointer-events-none absolute inset-y-0 left-0 z-[var(--reddb-layer-raised)] w-[calc(3ch+var(--reddb-spatial-inset-md))] overflow-hidden border-r border-muted bg-muted py-[var(--reddb-spatial-inset-sm)] text-right leading-relaxed text-ink-muted select-none"
         >
           {#each lineNumbers as line}
             <span data-code-line-number class="block pr-[var(--reddb-spatial-gap-sm)]">{line}</span>
@@ -260,7 +251,7 @@
           autocapitalize="off"
           spellcheck="false"
           data-code-input
-          class={`relative z-10 block min-h-[inherit] w-full resize-y border-0 bg-transparent text-editable-md text-transparent caret-foreground outline-hidden placeholder:text-ink-muted disabled:cursor-not-allowed disabled:opacity-50 ${paddingClass} leading-relaxed ${inputClass}`.trim()}
+          class={`relative z-[var(--reddb-layer-raised)] block min-h-[inherit] w-full resize-y border-0 bg-transparent text-editable-md text-transparent caret-foreground outline-hidden placeholder:text-ink-muted disabled:cursor-not-allowed disabled:opacity-50 ${paddingClass} leading-relaxed ${inputClass}`.trim()}
           oninput={handleInput}
           onscroll={syncScroll}
           onkeydown={handleKeydown}
@@ -287,7 +278,7 @@
           autocapitalize="off"
           spellcheck="false"
           data-code-input
-          class={`relative z-10 block h-full w-full rounded-md border border-control-edge bg-transparent text-editable-md text-transparent caret-foreground outline-hidden placeholder:text-ink-muted disabled:cursor-not-allowed disabled:opacity-50 ${paddingClass} ${lineClass} ${inputClass}`.trim()}
+          class={`relative z-[var(--reddb-layer-raised)] block h-full w-full rounded-md border border-control-edge bg-transparent text-editable-md text-transparent caret-foreground outline-hidden placeholder:text-ink-muted disabled:cursor-not-allowed disabled:opacity-50 ${paddingClass} ${lineClass} ${inputClass}`.trim()}
           oninput={handleInput}
           onscroll={syncScroll}
           onkeydown={handleKeydown}
@@ -302,7 +293,7 @@
         id={listboxId}
         role="listbox"
         aria-label={`${label} suggestions`}
-        class="absolute z-20 mt-[var(--reddb-spatial-gap-sm)] max-h-64 w-full overflow-y-auto rounded-md border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-inset-sm)] text-sm text-elevation-overlay-foreground shadow-elevation-overlay"
+        class="absolute z-[var(--reddb-layer-sticky)] mt-[var(--reddb-spatial-gap-sm)] max-h-64 w-full overflow-y-auto rounded-md border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-inset-sm)] text-body text-elevation-overlay-foreground shadow-elevation-overlay"
       >
         {#each filteredSuggestions as suggestion, index (suggestion.value)}
           <div
@@ -312,7 +303,7 @@
             aria-selected={activeIndex === index}
             aria-disabled={suggestion.disabled || undefined}
             data-code-suggestion={suggestion.value}
-            class={`flex min-h-[var(--reddb-spatial-control-height-md)] items-center rounded-md px-[var(--reddb-spatial-inset-md)] ${activeIndex === index ? "bg-foreground/10 text-foreground" : "bg-transparent"} ${suggestion.disabled ? "opacity-50" : "cursor-pointer"}`}
+            class={`flex min-h-[var(--reddb-spatial-control-height-md)] items-center rounded-md px-[var(--reddb-spatial-inset-md)] ${activeIndex === index ? "bg-state-selected text-foreground" : "bg-transparent"} ${suggestion.disabled ? "opacity-50" : "cursor-pointer"}`}
             onmousedown={(event) => event.preventDefault()}
             onclick={() => choose(index)}
             onkeydown={(event) => {
@@ -325,6 +316,6 @@
   </div>
 
   {#if help}
-    <p id={helpId} class="m-0 text-sm text-ink-muted">{help}</p>
+    <p id={helpId} class="m-0 text-body text-ink-muted">{help}</p>
   {/if}
 </div>

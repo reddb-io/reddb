@@ -33,7 +33,36 @@ pub fn compare_runtime_values(
     }
 }
 
+/// Evaluate SQL equality against a one-dimensional array, including NULL elements.
+pub(crate) fn equal_any<E>(
+    left: &Value,
+    array: &Value,
+    mut equal: impl FnMut(&Value, &Value) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let Value::Array(elements) = array else {
+        return Ok(None);
+    };
+    if elements.is_empty() {
+        return Ok(Some(false));
+    }
+    if left.is_null() {
+        return Ok(None);
+    }
+    let mut has_null = false;
+    for element in elements {
+        if element.is_null() {
+            has_null = true;
+        } else if equal(left, element)? {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!has_null).then_some(false))
+}
+
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
+    if let (Value::Uuid(left), Value::Uuid(right)) = (left, right) {
+        return left == right;
+    }
     match (left, right) {
         (Value::RowRef(a, id), Value::RowRef(b, other))
         | (Value::VectorRef(a, id), Value::VectorRef(b, other))
@@ -87,6 +116,23 @@ pub fn runtime_partial_cmp(
         let left = secret_input(left.clone())?;
         let right = secret_input(right.clone())?;
         return runtime_partial_cmp(&left, &right, secret_input);
+    }
+    match (left, right) {
+        (Value::Uuid(a), Value::Uuid(b)) => return Some(a.cmp(b)),
+        (Value::Uuid(uuid), Value::Text(text)) | (Value::Text(text), Value::Uuid(uuid)) => {
+            let Value::Uuid(parsed) =
+                reddb_types::coerce::coerce(text, reddb_types::DataType::Uuid, None).ok()?
+            else {
+                return None;
+            };
+            let order = uuid.cmp(&parsed);
+            return Some(if matches!(left, Value::Uuid(_)) {
+                order
+            } else {
+                order.reverse()
+            });
+        }
+        _ => {}
     }
     if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return Some(ordering);
@@ -296,10 +342,10 @@ pub fn runtime_value_text(value: &Value) -> Option<String> {
         Value::Lang5(c) => Some(String::from_utf8_lossy(c).to_string()),
         Value::Currency(c) => Some(String::from_utf8_lossy(c).to_string()),
         Value::AssetCode(code) => Some(code.clone()),
-        Value::Money { .. } => Some(value.display_string()),
+        Value::Money(_) => Some(value.display_string()),
         Value::ColorAlpha([r, g, b, a]) => Some(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a)),
         Value::BigInt(v) => Some(v.to_string()),
-        Value::KeyRef(col, key) => Some(format!("{}:{}", col, key)),
+        Value::KeyRef(pair) => Some(format!("{}:{}", pair.0, pair.1)),
         Value::DocRef(col, id) => Some(format!("{}#{}", col, id)),
         Value::TableRef(name) => Some(name.clone()),
         Value::PageRef(page_id) => Some(format!("page:{}", page_id)),
