@@ -415,6 +415,20 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_commit_with_missing_acks_stays_uncertain_across_forwarding() {
+        let err = RedDBError::CommitUncertain {
+            lsn: 19,
+            detail: "epoch changed after dispatch".into(),
+        };
+        let forwarded = forward_error(&err);
+        assert_eq!(forwarded, FORWARD_UNCERTAIN);
+        assert_eq!(
+            forward_error(&RedDBError::Query(forwarded)),
+            FORWARD_UNCERTAIN
+        );
+    }
+
+    #[test]
     fn forwarding_preserves_the_quorum_error_as_unavailable() {
         let err = RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into());
         assert_eq!(forward_error(&err), MIRROR_QUORUM_UNAVAILABLE);

@@ -5407,7 +5407,12 @@ impl LiveClusterCoordinator {
                                     Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
                                 )
                                 .await
-                                .map_err(RedDBError::Internal)?;
+                                .map_err(|error| {
+                                    // Sibling ranges can already be durable, even if
+                                    // this owner never accepted its connection.
+                                    tracing::warn!(%owner_id, %error, "range batch forward failed");
+                                    RedDBError::Query(FORWARD_UNCERTAIN.into())
+                                })?;
                             if !reply.ok {
                                 return Err(RedDBError::Query(reply.error));
                             }
@@ -9348,7 +9353,10 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
 // signal used by the HTTP handler without changing the wire format.
 fn forward_error(err: &RedDBError) -> String {
     match err {
-        RedDBError::Query(msg) if msg == MIRROR_QUORUM_UNAVAILABLE => msg.clone(),
+        RedDBError::Query(msg) if msg == MIRROR_QUORUM_UNAVAILABLE || msg == FORWARD_UNCERTAIN => {
+            msg.clone()
+        }
+        RedDBError::CommitUncertain { .. } => FORWARD_UNCERTAIN.into(),
         _ => err.to_string(),
     }
 }
