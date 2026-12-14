@@ -2867,6 +2867,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
+        self.check_legacy_uuid_writable(&input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
@@ -2926,6 +2927,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
+        self.check_legacy_uuid_writable(&input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))

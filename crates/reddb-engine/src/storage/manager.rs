@@ -297,6 +297,11 @@ impl PhysicalScanCursor {
 /// Roughly 64 MiB of hint entries per collection at the cap.
 const LIVE_ROW_VERSION_HINTS_MAX: usize = 2_000_000;
 
+struct UuidCheck {
+    signature: [u8; 32],
+    segments: Vec<(u64, u64)>,
+}
+
 /// Segment manager for a collection
 pub struct SegmentManager {
     /// Statement-scoped constraint admission. Reentrant because SQL upserts
@@ -363,6 +368,7 @@ pub struct SegmentManager {
     /// Growing segment is never all-visible (writes are in-flight).
     /// Used by index-only scan decisions.
     visibility_map: VisibilityMap,
+    uuid_check: parking_lot::Mutex<Option<UuidCheck>>,
     physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
     backing: RwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
@@ -382,6 +388,7 @@ impl SegmentManager {
         Self {
             row_constraint_lock: Arc::new(parking_lot::ReentrantMutex::new(())),
             row_update_gate: Arc::new(RwLock::new(())),
+            uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
             backing: RwLock::new(None),
             backing_revision: AtomicU64::new(0),
@@ -2356,6 +2363,20 @@ impl SegmentManager {
             .chain(sealed.iter())
             .map(|segment| segment.read().checkpoint_tracking_bytes())
             .sum()
+    }
+
+    /// Called during exclusive startup, after restoring or checking a table.
+    pub fn remember_verified_uuid(&self, signature: [u8; 32]) {
+        *self.uuid_check.lock() = Some(UuidCheck {
+            signature,
+            segments: self.checkpoint_revisions(),
+        });
+    }
+
+    pub fn verified_uuid(&self) -> Option<[u8; 32]> {
+        let check = self.uuid_check.lock();
+        let check = check.as_ref()?;
+        (check.segments == self.checkpoint_revisions()).then_some(check.signature)
     }
 
     /// Reuse the derived metadata fingerprint only while its rows and stats match.
