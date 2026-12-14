@@ -4,6 +4,12 @@ use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::native_store::write_native_varu32 as write_varu32;
 use reddb_types::Value;
 
+#[path = "native_value/compact.rs"]
+mod compact;
+pub use compact::{ReplicaCompression, StorageValueWriter};
+
+const NATIVE_COMPRESS_THRESHOLD: usize = 2048;
+
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
@@ -73,6 +79,7 @@ impl DecodeBudget {
 /// Checked cursor shared by value decoding and the logical entity adapter.
 pub struct NativeReader<'a, 'p> {
     data: &'a [u8],
+    reference_names: &'a [u8],
     position: &'p mut usize,
     budget: Option<&'p mut DecodeBudget>,
 }
@@ -81,6 +88,7 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn new(data: &'a [u8], position: &'p mut usize) -> Self {
         Self {
             data,
+            reference_names: &[],
             position,
             budget: None,
         }
@@ -92,10 +100,16 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     ) -> Self {
         Self {
             data,
+            reference_names: &[],
             position,
             budget: Some(budget),
         }
     }
+    pub fn with_reference_names(mut self, names: &'a [u8]) -> Self {
+        self.reference_names = names;
+        self
+    }
+
     pub fn reserve_bytes(&mut self, bytes: usize) -> RdbFileResult<()> {
         match self.budget.as_mut() {
             Some(budget) => budget.charge(bytes),
@@ -185,6 +199,14 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn string(&mut self) -> RdbFileResult<String> {
         String::from_utf8(self.owned_bytes()?).map_err(invalid)
     }
+    /// Read a name interned in the record's `RER2` reference vocabulary via a
+    /// varu32 byte offset, charging `DecodeBudget` identically to an inline string.
+    pub fn reference_name(&mut self) -> RdbFileResult<&'a str> {
+        let mut at = self.variable_u32()? as usize;
+        let bytes = NativeReader::new(self.reference_names, &mut at).bytes()?;
+        self.reserve_bytes(bytes.len())?;
+        std::str::from_utf8(bytes).map_err(invalid)
+    }
     pub fn value(&mut self) -> RdbFileResult<Value> {
         read_native_value_from_reader(self)
     }
@@ -217,7 +239,9 @@ fn read_native_value_from_reader(reader: &mut NativeReader<'_, '_>) -> RdbFileRe
     let mut arrays: Vec<(usize, Vec<Value>)> = Vec::new();
     loop {
         let tag = reader.byte()?;
-        if tag == 28 && arrays.len() >= reddb_types::utils::json::JSON_MAX_NESTING_DEPTH as usize {
+        if (tag == 28 || (0xdc..=0xdf).contains(&tag))
+            && arrays.len() >= reddb_types::utils::json::JSON_MAX_NESTING_DEPTH as usize
+        {
             return Err(invalid("native value array nesting limit exceeded"));
         }
         let mut value = if tag == 28 {
@@ -253,6 +277,10 @@ fn read_native_value_from_reader(reader: &mut NativeReader<'_, '_>) -> RdbFileRe
 fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     Ok(match tag {
+        0xd0..=0xd8 => compact::read_reference(reader, tag)?,
+        0xd9 => compact::read_bigint(reader)?,
+        0xda | 0xdb => compact::read_integer(reader, tag == 0xda)?,
+        0xdc..=0xdf => compact::read_array(reader, tag)?,
         0 => Value::Null,
         1 => Value::Boolean(reader.byte()? != 0),
         2 => Value::Integer(i64::from_le_bytes(reader.fixed()?)),
@@ -283,8 +311,8 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
         13 => Value::Uuid(reader.fixed()?),
         14 => Value::NodeRef(reader.string()?),
         15 => Value::EdgeRef(reader.string()?),
-        16 => Value::VectorRef(reader.string()?, u64::from_le_bytes(reader.fixed()?)),
-        17 => Value::RowRef(reader.string()?, u64::from_le_bytes(reader.fixed()?)),
+        16 => Value::VectorRef(reader.string()?.into(), u64::from_le_bytes(reader.fixed()?)),
+        17 => Value::RowRef(reader.string()?.into(), u64::from_le_bytes(reader.fixed()?)),
         18 => Value::Color(reader.fixed()?),
         19 => Value::Email(reader.string()?),
         20 => Value::Url(reader.string()?),
@@ -316,18 +344,19 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
         41 => Value::Currency(reader.fixed()?),
         42 => Value::ColorAlpha(reader.fixed()?),
         43 => Value::BigInt(i64::from_le_bytes(reader.fixed()?)),
-        44 => Value::KeyRef(reader.string()?, reader.string()?),
-        45 => Value::DocRef(reader.string()?, u64::from_le_bytes(reader.fixed()?)),
+        44 => Value::key_ref(reader.string()?, reader.string()?),
+        45 => Value::DocRef(reader.string()?.into(), u64::from_le_bytes(reader.fixed()?)),
         46 => Value::TableRef(reader.string()?),
         47 => Value::PageRef(u32::from_le_bytes(reader.fixed()?)),
         48 => Value::Secret(reader.owned_bytes()?),
         49 => Value::Password(reader.string()?),
         50 => Value::AssetCode(reader.string()?),
-        51 => Value::Money {
-            asset_code: reader.string()?,
-            scale: reader.byte()?,
-            minor_units: i64::from_le_bytes(reader.fixed()?),
-        },
+        51 => {
+            let asset_code = reader.string()?;
+            let scale = reader.byte()?;
+            let minor_units = i64::from_le_bytes(reader.fixed()?);
+            Value::money(asset_code, minor_units, scale)
+        }
         52 => Value::DecimalText(reader.string()?),
         53 => {
             let unit = reddb_types::TemperatureUnit::from_byte(reader.byte()?)
@@ -337,6 +366,17 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
             Value::Temperature(
                 reddb_types::Temperature::new(minor_units, scale, unit).map_err(invalid)?,
             )
+        }
+        54 => {
+            let bytes = reader.bytes()?;
+            if bytes.len() > reddb_types::cron::MAX_ENCODED_LEN {
+                return Err(invalid("cron payload is too long"));
+            }
+            reader.reserve_elements::<reddb_types::CronSchedule>(1)?;
+            reader.reserve_bytes(bytes.len().saturating_mul(2))?;
+            let encoded = std::str::from_utf8(bytes).map_err(invalid)?;
+            let value = reddb_types::CronSchedule::from_encoded(encoded).map_err(invalid)?;
+            Value::Cron(std::sync::Arc::new(value))
         }
         0x85 => reader.text(true)?,
         0x86 => Value::Blob(reader.compressed()?),
@@ -370,8 +410,7 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             // C3 TOAST: compress Text values > 2 KiB with zstd.
             // Type 0x85 = compressed Text; type 5 = uncompressed (existing).
             // Layout for 0x85: [0x85][orig_len: varuint][comp_len: varuint][compressed bytes]
-            const TEXT_COMPRESS_THRESHOLD: usize = 2048;
-            if s.len() >= TEXT_COMPRESS_THRESHOLD {
+            if s.len() >= NATIVE_COMPRESS_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(s.as_bytes(), 3) {
                     if compressed.len() < s.len() {
                         buf.push(0x85); // compressed Text marker
@@ -389,8 +428,7 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
         Value::Blob(bytes) => {
             // C3 TOAST: compress Blob values > 2 KiB with zstd.
             // Type 0x86 = compressed Blob; type 6 = uncompressed (existing).
-            const BLOB_COMPRESS_THRESHOLD: usize = 2048;
-            if bytes.len() >= BLOB_COMPRESS_THRESHOLD {
+            if bytes.len() >= NATIVE_COMPRESS_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(bytes.as_slice(), 3) {
                     if compressed.len() < bytes.len() {
                         buf.push(0x86); // compressed Blob marker
@@ -577,16 +615,12 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             write_varu32(buf, code.len() as u32);
             buf.extend_from_slice(code.as_bytes());
         }
-        Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        } => {
+        Value::Money(money) => {
             buf.push(51);
-            write_varu32(buf, asset_code.len() as u32);
-            buf.extend_from_slice(asset_code.as_bytes());
-            buf.push(*scale);
-            buf.extend_from_slice(&minor_units.to_le_bytes());
+            write_varu32(buf, money.asset_code.len() as u32);
+            buf.extend_from_slice(money.asset_code.as_bytes());
+            buf.push(money.scale);
+            buf.extend_from_slice(&money.minor_units.to_le_bytes());
         }
         Value::ColorAlpha(rgba) => {
             buf.push(42);
@@ -596,12 +630,12 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.push(43);
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        Value::KeyRef(col, key) => {
+        Value::KeyRef(pair) => {
             buf.push(44);
-            write_varu32(buf, col.len() as u32);
-            buf.extend_from_slice(col.as_bytes());
-            write_varu32(buf, key.len() as u32);
-            buf.extend_from_slice(key.as_bytes());
+            write_varu32(buf, pair.0.len() as u32);
+            buf.extend_from_slice(pair.0.as_bytes());
+            write_varu32(buf, pair.1.len() as u32);
+            buf.extend_from_slice(pair.1.as_bytes());
         }
         Value::DocRef(col, id) => {
             buf.push(45);
@@ -633,6 +667,12 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             write_varu32(buf, value.len() as u32);
             buf.extend_from_slice(value.as_bytes());
         }
+        Value::Cron(value) => {
+            buf.push(54);
+            let encoded = value.as_str().as_bytes();
+            write_varu32(buf, encoded.len() as u32);
+            buf.extend_from_slice(encoded);
+        }
         Value::Temperature(value) => {
             buf.push(53);
             buf.push(value.unit() as u8);
@@ -646,6 +686,11 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
 pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType) -> u64 {
     match data_type {
         reddb_types::DataType::Temperature => crate::FILE_CAPABILITY_TEMPERATURE,
+        reddb_types::DataType::Array
+        | reddb_types::DataType::RowRef
+        | reddb_types::DataType::VectorRef
+        | reddb_types::DataType::DocRef => crate::file_format::FILE_CAPABILITY_COMPACT_VALUES,
+        reddb_types::DataType::Cron => crate::file_format::FILE_CAPABILITY_CRON,
         _ => 0,
     }
 }
@@ -653,12 +698,17 @@ pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType
 /// Mandatory paged-file capabilities needed to decode this value.
 pub fn required_file_capabilities(value: &Value) -> u64 {
     match value {
+        Value::Cron(_) => required_file_capabilities_for_data_type(reddb_types::DataType::Cron),
         Value::Temperature(_) => {
             required_file_capabilities_for_data_type(reddb_types::DataType::Temperature)
         }
-        Value::Array(values) => values.iter().fold(0, |required, value| {
-            required | required_file_capabilities(value)
-        }),
+        Value::RowRef(..) | Value::DocRef(..) | Value::VectorRef(..) => {
+            crate::file_format::FILE_CAPABILITY_COMPACT_VALUES
+        }
+        Value::Array(values) => values.iter().fold(
+            crate::file_format::FILE_CAPABILITY_COMPACT_VALUES,
+            |required, value| required | required_file_capabilities(value),
+        ),
         _ => 0,
     }
 }

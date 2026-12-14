@@ -34,6 +34,9 @@ use crate::runtime::write_gate::{LeaseGateState, WriteGate};
 /// `Lifecycle::mark_draining`. Tests pass a recorder.
 pub type MarkDraining = Arc<dyn Fn() + Send + Sync>;
 pub type CurrentTerm = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// Claims the publication head right after the lease is acquired. Generation
+/// mode installs one so the claim also records WAL stream ownership.
+pub type ClaimHook = Arc<dyn Fn(&WriterLease) -> Result<(), String> + Send + Sync>;
 
 /// Drives the serverless writer lease for one database key.
 ///
@@ -55,6 +58,7 @@ pub struct LeaseLifecycle {
     snapshot_publication:
         Option<Arc<crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore>>,
     initial_snapshot_path: Option<PathBuf>,
+    claim_hook: Option<ClaimHook>,
 }
 
 impl LeaseLifecycle {
@@ -82,7 +86,19 @@ impl LeaseLifecycle {
             transition: Mutex::new(()),
             snapshot_publication: None,
             initial_snapshot_path: None,
+            claim_hook: None,
         }
+    }
+
+    /// Replace the single-file snapshot claim with `hook`.
+    pub fn with_claim_hook(mut self, hook: ClaimHook) -> Self {
+        self.claim_hook = Some(hook);
+        self
+    }
+
+    /// Whether the local lease is held right now (deadline included).
+    pub fn is_held(&self) -> bool {
+        self.write_gate.lease_state() == LeaseGateState::Held
     }
 
     pub fn with_snapshot_publication(
@@ -129,6 +145,26 @@ impl LeaseLifecycle {
             term,
         ) {
             Ok(lease) => {
+                let claim = if let Some(hook) = &self.claim_hook {
+                    hook(&lease)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = claim {
+                    let _ = self.store.release(&lease);
+                    self.audit_log.record_event(
+                        AuditEvent::builder("lease/acquire")
+                            .principal(self.holder_id.clone())
+                            .source(AuditAuthSource::System)
+                            .resource(self.database_key.clone())
+                            .outcome(Outcome::Error)
+                            .field(AuditFieldEscaper::field("error", err.clone()))
+                            .build(),
+                    );
+                    return Err(RedDBError::ReadOnly(format!(
+                        "writer lease acquired but generation head claim failed: {err}"
+                    )));
+                }
                 if let Some(publication) = &self.snapshot_publication {
                     let local_snapshot =
                         self.initial_snapshot_path.as_deref().ok_or_else(|| {
@@ -202,6 +238,25 @@ impl LeaseLifecycle {
         let Some(publication) = &self.snapshot_publication else {
             return Ok(false);
         };
+        // Hold the transition lock only to read a consistent lease. Capture
+        // and upload run without it so lease refresh never waits on object
+        // storage: a long upload must not cost the writer its lease. The
+        // head CAS inside `publish` is the fence against a successor.
+        let lease = self.held_lease_for_publication()?;
+        let local_snapshot = prepare_snapshot()?;
+        if let Err(err) = publication.publish(&lease, local_snapshot.path()) {
+            let _transition = self.transition.lock().expect("poisoned lease transition");
+            self.on_refresh_lost(&err);
+            return Err(RedDBError::ReadOnly(format!(
+                "writer snapshot publication lost its fence: {err}"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Snapshot of the held lease for a publication, or `ReadOnly` when the
+    /// local deadline already passed. Never held across an upload.
+    pub fn held_lease_for_publication(&self) -> RedDBResult<WriterLease> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         if self.write_gate.lease_state() != LeaseGateState::Held {
             self.on_refresh_lost("local writer lease expired before snapshot publication");
@@ -209,8 +264,7 @@ impl LeaseLifecycle {
                 "writer lease expired before snapshot publication".to_string(),
             ));
         }
-        let lease = self
-            .current
+        self.current
             .lock()
             .expect("poisoned lease mutex")
             .clone()
@@ -218,15 +272,14 @@ impl LeaseLifecycle {
                 RedDBError::ReadOnly(
                     "snapshot publication requires an acquired writer lease".to_string(),
                 )
-            })?;
-        let local_snapshot = prepare_snapshot()?;
-        if let Err(err) = publication.publish(&lease, local_snapshot.path()) {
-            self.on_refresh_lost(&err);
-            return Err(RedDBError::ReadOnly(format!(
-                "writer snapshot publication lost its fence: {err}"
-            )));
-        }
-        Ok(true)
+            })
+    }
+
+    /// A publication lost its fence (a successor claimed the head): give up
+    /// the lease locally, exactly as a failed refresh does.
+    pub fn mark_publication_fenced(&self, reason: &str) {
+        let _transition = self.transition.lock().expect("poisoned lease transition");
+        self.on_refresh_lost(reason);
     }
 
     /// Refresh the held lease. On success, updates the in-memory
@@ -495,6 +548,61 @@ mod tests {
             current_term_value,
             prefix,
         )
+    }
+
+    /// A publication whose capture/upload outlives the lease TTL must not
+    /// block renewal: the transition lock is only held to read the lease.
+    #[test]
+    fn long_snapshot_upload_never_costs_the_lease() {
+        let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("long-upload");
+        let remote = prefix.join("remote").join("main.rdb");
+        let publication = Arc::new(
+            crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore::new(
+                Arc::new(LocalBackend),
+                remote.to_string_lossy().to_string(),
+            ),
+        );
+        publication.observe_for_boot().expect("observe empty head");
+        let initial = prefix.join("initial.rdb");
+        std::fs::write(&initial, b"initial").unwrap();
+        {
+            let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+            owned.ttl_ms = 900;
+            owned.snapshot_publication = Some(publication);
+            owned.initial_snapshot_path = Some(initial);
+        }
+        lifecycle
+            .try_acquire()
+            .expect("acquire with initial snapshot");
+
+        let renewing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let refresher = {
+            let lifecycle = Arc::clone(&lifecycle);
+            let renewing = Arc::clone(&renewing);
+            std::thread::spawn(move || {
+                while renewing.load(Ordering::SeqCst) {
+                    lifecycle.refresh().expect("renewal keeps succeeding");
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            })
+        };
+        let published = lifecycle
+            .publish_snapshot(|| {
+                // Capture + upload slower than the whole lease TTL.
+                std::thread::sleep(Duration::from_millis(2_500));
+                let payload = reddb_file::ServerlessWriterLeaseTempFile::new("slow-upload");
+                payload.write_bytes(b"slow").unwrap();
+                Ok(payload)
+            })
+            .expect("slow publication succeeds");
+        renewing.store(false, Ordering::SeqCst);
+        refresher
+            .join()
+            .expect("refresh thread never lost the lease");
+        assert!(published);
+        assert_eq!(gate.lease_state(), LeaseGateState::Held);
+        assert_eq!(drain.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 
     #[test]

@@ -350,15 +350,16 @@ pub fn summarize_value(value: &Value) -> String {
         Value::Lang5(c) => format!("lang({})", String::from_utf8_lossy(c)),
         Value::Currency(c) => format!("currency({})", String::from_utf8_lossy(c)),
         Value::AssetCode(code) => format!("asset_code({})", code),
-        Value::Money { .. } => format!("money({})", value.display_string()),
+        Value::Money(_) => format!("money({})", value.display_string()),
         Value::ColorAlpha([r, g, b, a]) => format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a),
         Value::BigInt(v) => format!("bigint({})", v),
-        Value::KeyRef(col, key) => format!("key_ref({}:{})", col, key),
+        Value::KeyRef(pair) => format!("key_ref({}:{})", pair.0, pair.1),
         Value::DocRef(col, id) => format!("doc_ref({}#{})", col, id),
         Value::TableRef(name) => format!("table_ref({})", name),
         Value::PageRef(page_id) => format!("page_ref({})", page_id),
         Value::Secret(bytes) => format!("secret({} bytes)", bytes.len()),
         Value::Password(_) => "password(***)".to_string(),
         Value::Temperature(value) => format!("CAST('{value}' AS TEMPERATURE)"),
+        Value::Cron(value) => format!("CAST('{value}' AS CRON)"),
     }
 }

@@ -54,6 +54,8 @@ impl WindowHost for NativeWindowHost<'_> {
             record,
             table_name: self.table_name,
             table_alias: self.table_alias,
+            regex_cache: None,
+            exists: None,
         };
         // The pure typed evaluator rejects visited context functions. Keep its
         // existing fast path and propagate operating failures from the fallback.

@@ -49,8 +49,8 @@
 //!   surfaces as [`EvalError::ArithmeticOverflow`] rather than wrap
 //!   or panic.
 //! - **Division.** Division by zero surfaces as
-//!   [`EvalError::DivisionByZero`]. Integer `/` always promotes to
-//!   `Float` per the operator catalog; integer `%` stays integer.
+//!   [`EvalError::DivisionByZero`]. Integer `/` truncates towards zero
+//!   and returns an integer, as does integer `%`.
 //! - **Implicit cast triggers.** When the operator catalog has no
 //!   exact-type overload, the spine returns the per-operand
 //!   coercions; this evaluator applies them via
@@ -62,7 +62,8 @@
 
 use std::sync::Arc;
 
-use super::runtime::values::runtime_exact_integer_cmp;
+use super::runtime::text::{regex_is_match, RegexCache};
+use super::runtime::values::runtime_exact_numeric_cmp;
 use reddb_rql::ast::{BinOp, Expr, FieldRef, UnaryOp};
 use reddb_types::coerce::coerce_via_catalog;
 use reddb_types::coercion_spine;
@@ -86,6 +87,20 @@ pub trait Row {
     /// of treating a denied read as an unknown or NULL column.
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self.get(field))
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        None
+    }
+
+    fn evaluate_exists(
+        &self,
+        _query: &reddb_rql::ast::QueryExpr,
+        _parameters: &[Value],
+    ) -> Result<bool, EvalError> {
+        Err(EvalError::ExistsFailed(
+            "EXISTS is only supported in HAVING over a single table".into(),
+        ))
     }
 }
 
@@ -120,11 +135,17 @@ pub enum EvalError {
         rhs: DataType,
     },
     /// Unary operator doesn't accept the operand type.
-    UnaryMismatch { op: UnaryOp, operand: DataType },
+    UnaryMismatch {
+        op: UnaryOp,
+        operand: DataType,
+    },
     /// Function catalog has no overload matching this call's
     /// argument types. Includes user-defined functions because
     /// today's catalog is the static built-in table only.
-    UnknownFunction { name: String, args: Vec<DataType> },
+    UnknownFunction {
+        name: String,
+        args: Vec<DataType>,
+    },
     /// Implicit cast required by the spine failed at runtime — the
     /// catalog said the conversion was legal at `Implicit` context
     /// but the value's bytes couldn't be converted (e.g. overflow on
@@ -141,14 +162,27 @@ pub enum EvalError {
         reason: String,
     },
     /// Signed-integer overflow during arithmetic.
-    ArithmeticOverflow { op: BinOp },
+    ArithmeticOverflow {
+        op: BinOp,
+    },
     /// `n / 0` or `n % 0`.
     DivisionByZero,
     /// Numeric scalar evaluation produced an undefined or non-finite
     /// float result (domain error, overflow, NaN, or infinity).
-    InvalidNumericResult { function: String, reason: String },
+    InvalidNumericResult {
+        function: String,
+        reason: String,
+    },
     /// JSON_PARSE input was not valid JSON text.
-    JsonParseFailed { reason: String },
+    JsonParseFailed {
+        reason: String,
+    },
+    InvalidRegularExpression,
+    InvalidTextFunctionArgument(&'static str),
+    InvalidArrayFunctionArgument(&'static str),
+    RegexArgumentType,
+    CronFailed(String),
+    ExistsFailed(String),
     /// Decoding an expression input would exceed the host's read allowance.
     ReadLimitExceeded {
         required_bytes: usize,
@@ -164,6 +198,7 @@ impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EvalError::UnknownColumn(field) => write!(f, "unknown column: {field:?}"),
+            EvalError::InvalidArrayFunctionArgument(reason) => f.write_str(reason),
             EvalError::UnboundParameter(idx) => {
                 write!(f, "unbound query parameter: ${idx}")
             }
@@ -189,9 +224,14 @@ impl std::fmt::Display for EvalError {
             EvalError::InvalidNumericResult { function, reason } => {
                 write!(f, "invalid numeric result in {function}: {reason}")
             }
+            EvalError::CronFailed(message) => f.write_str(message),
+            EvalError::ExistsFailed(message) => f.write_str(message),
             EvalError::JsonParseFailed { reason } => {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
+            EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
+            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
+            EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
                 limit_bytes,
@@ -316,6 +356,22 @@ fn eval_binary(
     // and short-circuit on Null *after* type-checking; arithmetic /
     // comparison / concat short-circuit before dispatch.
     let l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
+    if op == BinOp::Eq {
+        if let Some(array) = rhs.any_array_operand() {
+            let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
+            if !matches!(array, Value::Null | Value::Array(_)) {
+                return Err(EvalError::OperatorMismatch {
+                    op,
+                    lhs: l.data_type(),
+                    rhs: array.data_type(),
+                });
+            }
+            let result = super::runtime::values::equal_any(&l, &array, |left, right| {
+                Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
+            })?;
+            return Ok(result.map_or(Value::Null, Value::Boolean));
+        }
+    }
     let r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
 
     match op {
@@ -325,19 +381,30 @@ fn eval_binary(
     }
 
     if l.is_null() || r.is_null() {
+        if op.is_distinctness_comparison() {
+            let both_null = l.is_null() && r.is_null();
+            return Ok(Value::Boolean(both_null != (op == BinOp::IsDistinctFrom)));
+        }
         return Ok(Value::Null);
     }
 
-    // Compare integer representations before numeric promotion can round large
-    // values or reject a u64 that exceeds the signed range.
+    // Compare exact numerics before promotion can round large values or
+    // reject an unsigned integer outside the signed range.
     if matches!(
         op,
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::IsDistinctFrom
+            | BinOp::IsNotDistinctFrom
     ) {
-        if let Some(order) = runtime_exact_integer_cmp(&l, &r) {
+        if let Some(order) = runtime_exact_numeric_cmp(&l, &r) {
             return Ok(Value::Boolean(match op {
-                BinOp::Eq => order.is_eq(),
-                BinOp::Ne => !order.is_eq(),
+                BinOp::Eq | BinOp::IsNotDistinctFrom => order.is_eq(),
+                BinOp::Ne | BinOp::IsDistinctFrom => !order.is_eq(),
                 BinOp::Lt => order.is_lt(),
                 BinOp::Le => !order.is_gt(),
                 BinOp::Gt => order.is_gt(),
@@ -393,8 +460,8 @@ fn dispatch_binop(
                 rhs: r.data_type(),
             }),
         },
-        BinOp::Eq => Ok(Value::Boolean(values_equal(&l, &r))),
-        BinOp::Ne => Ok(Value::Boolean(!values_equal(&l, &r))),
+        BinOp::Eq | BinOp::IsNotDistinctFrom => Ok(Value::Boolean(values_equal(&l, &r))),
+        BinOp::Ne | BinOp::IsDistinctFrom => Ok(Value::Boolean(!values_equal(&l, &r))),
         BinOp::Lt => cmp_op(op, l, r, |o| o == std::cmp::Ordering::Less),
         BinOp::Le => cmp_op(op, l, r, |o| o != std::cmp::Ordering::Greater),
         BinOp::Gt => cmp_op(op, l, r, |o| o == std::cmp::Ordering::Greater),
@@ -493,9 +560,9 @@ fn arith_mul(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
 }
 
 fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalError> {
-    // Operator catalog promotes integer / integer to Float —
-    // mirror that here so behavior stays identical to the typer.
     match entry.return_type {
+        DataType::Integer | DataType::BigInt => divide_signed_integers(&l, &r)
+            .expect("integer division overload must have signed integer operands"),
         DataType::Float => {
             let denom = as_f64(&r);
             if denom == 0.0 {
@@ -509,6 +576,24 @@ fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
             rhs: other,
         }),
     }
+}
+
+pub(crate) fn divide_signed_integers(l: &Value, r: &Value) -> Option<Result<Value, EvalError>> {
+    let (numerator, denominator, result): (i64, i64, fn(i64) -> Value) = match (l, r) {
+        (Value::Integer(a), Value::Integer(b)) => (*a, *b, Value::Integer),
+        (Value::BigInt(a), Value::Integer(b) | Value::BigInt(b))
+        | (Value::Integer(a), Value::BigInt(b)) => (*a, *b, Value::BigInt),
+        _ => return None,
+    };
+    if denominator == 0 {
+        return Some(Err(EvalError::DivisionByZero));
+    }
+    Some(
+        numerator
+            .checked_div(denominator)
+            .map(result)
+            .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Div }),
+    )
 }
 
 fn arith_mod(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalError> {
@@ -591,7 +676,7 @@ where
 /// the values aren't comparable — callers surface this as
 /// [`EvalError::OperatorMismatch`].
 fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    if let Some(order) = runtime_exact_integer_cmp(a, b) {
+    if let Some(order) = runtime_exact_numeric_cmp(a, b) {
         return Some(order);
     }
     match (a, b) {
@@ -620,7 +705,7 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
-    if let Some(order) = runtime_exact_integer_cmp(a, b) {
+    if let Some(order) = runtime_exact_numeric_cmp(a, b) {
         return order.is_eq();
     }
     match (a, b) {
@@ -680,6 +765,20 @@ fn eval_cast(
     if src == target {
         return Ok(v);
     }
+    if let (Value::Text(text), DataType::Json) = (&v, target) {
+        return reddb_types::coerce::cast_text_to_sql_json(text).map_err(|reason| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason,
+            }
+        });
+    }
+    if target == DataType::Text {
+        if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
+            return Ok(Value::text(text));
+        }
+    }
     coerce_via_catalog(&v, src, target, None).map_err(|reason| EvalError::CastFailed {
         from: src,
         to: target,
@@ -693,6 +792,25 @@ fn eval_function(
     row: &dyn Row,
     decode_literal: &impl Fn(&Value) -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
+    if name == reddb_rql::ast::EXISTS_EXPR {
+        let Some((Expr::Subquery { query, .. }, parameters)) = args.split_first() else {
+            return Err(EvalError::ExistsFailed(
+                "EXISTS requires a SELECT subquery".into(),
+            ));
+        };
+        let parameters = parameters
+            .iter()
+            .map(|arg| evaluate_with_literal_decoder(arg, row, decode_literal))
+            .collect::<Result<Vec<_>, _>>()?;
+        return row
+            .evaluate_exists(&query.query, &parameters)
+            .map(Value::Boolean);
+    }
+    if name.eq_ignore_ascii_case("CRON_OCCURRENCES") {
+        return Err(EvalError::CronFailed(
+            "cron_occurrences requires a top-level SELECT projection".into(),
+        ));
+    }
     // COALESCE has SQL-special semantics that the catalog can't
     // express (variadic + uniform arg type unifies poorly with
     // first-non-null). Handle it before catalog dispatch so we
@@ -712,6 +830,68 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    let sql_name = name.to_ascii_uppercase();
+    if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+        return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
+    if reddb_rql::sql_lowering::is_sql_temporal_function(&sql_name) {
+        return super::runtime::temporal::sql_temporal_function(&sql_name, &arg_values).ok_or_else(
+            || EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            },
+        );
+    }
+    if sql_name == "ILIKE" {
+        return super::runtime::filter::evaluate_ilike(&arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
+    if sql_name == "__COLLATE_C" {
+        return match arg_values.as_slice() {
+            [value @ (Value::Text(_) | Value::Null)] => Ok(value.clone()),
+            _ => Err(EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }),
+        };
+    }
+    if reddb_types::sql_array::is_array_function(name) {
+        return reddb_types::sql_array::evaluate_array_function(name, &arg_values)
+            .map_err(EvalError::InvalidArrayFunctionArgument);
+    }
+    if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
+        return function
+            .evaluate(&arg_values)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.to_owned(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            });
+    }
+    if name.eq_ignore_ascii_case("REGEXP_LIKE") {
+        return match arg_values.as_slice() {
+            [Value::Text(text), Value::Text(pattern)] => row
+                .regex_cache()
+                .map_or_else(
+                    || regex_is_match(text, pattern),
+                    |cache| cache.is_match(text, pattern),
+                )
+                .map(Value::Boolean)
+                .map_err(|_| EvalError::InvalidRegularExpression),
+            [Value::Null, Value::Null | Value::Text(_)] | [Value::Text(_), Value::Null] => {
+                Ok(Value::Null)
+            }
+            _ => Err(EvalError::RegexArgumentType),
+        };
+    }
     let arg_types: Vec<DataType> = arg_values.iter().map(|v| v.data_type()).collect();
 
     // Strict NULL propagation applies only to non-variadic built-ins.
@@ -762,6 +942,10 @@ fn eval_function(
 
 fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
+        "CRON" | "CRON_NEXT" | "CRON_OVERLAPS" => {
+            super::runtime::value_functions::evaluate_cron_function(name, args)
+                .map_err(|reason| EvalError::CronFailed(format!("{name}: {reason}")))
+        }
         "TEMPERATURE" | "TEMPERATURE_UNIT" | "TEMPERATURE_VALUE" => {
             super::runtime::value_functions::temperature_function(name, args).ok_or_else(|| {
                 EvalError::UnknownFunction {
@@ -794,6 +978,19 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 args: vec![other.data_type()],
             }),
         },
+        "STARTS_WITH" | "STRPOS" => super::runtime::text::postgres_text_search(name, args)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.into(),
+                args: args.iter().map(Value::data_type).collect(),
+            }),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::runtime::text::postgres_text_function(name, args)
+                .map_err(EvalError::InvalidTextFunctionArgument)?
+                .ok_or_else(|| EvalError::UnknownFunction {
+                    name: name.into(),
+                    args: args.iter().map(Value::data_type).collect(),
+                })
+        }
         "OCTET_LENGTH" => match &args[0] {
             Value::Text(s) => Ok(Value::Integer(s.len() as i64)),
             Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),
@@ -1482,10 +1679,38 @@ mod tests {
     }
 
     #[test]
-    fn integer_division_promotes_to_float() {
-        let expr = binop(BinOp::Div, lit(Value::Integer(7)), lit(Value::Integer(2)));
-        let v = evaluate(&expr, &empty_row()).unwrap();
-        assert_eq!(v, Value::Float(3.5));
+    fn integer_division_truncates_towards_zero() {
+        let cases = [
+            (Value::Integer(7), Value::Integer(2), Value::Integer(3)),
+            (Value::Integer(-7), Value::Integer(2), Value::Integer(-3)),
+            (Value::Integer(7), Value::BigInt(-2), Value::BigInt(-3)),
+            (
+                Value::BigInt(9_007_199_254_740_995),
+                Value::Integer(2),
+                Value::BigInt(4_503_599_627_370_497),
+            ),
+            (Value::BigInt(-7), Value::BigInt(-2), Value::BigInt(3)),
+            (Value::Integer(7), Value::Float(2.0), Value::Float(3.5)),
+            (Value::Float(7.0), Value::BigInt(2), Value::Float(3.5)),
+            (Value::Null, Value::Integer(0), Value::Null),
+        ];
+        for (lhs, rhs, expected) in cases {
+            let expr = binop(BinOp::Div, lit(lhs), lit(rhs));
+            assert_eq!(evaluate(&expr, &empty_row()), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn integer_division_overflow_is_eval_error() {
+        let expr = binop(
+            BinOp::Div,
+            lit(Value::BigInt(i64::MIN)),
+            lit(Value::Integer(-1)),
+        );
+        assert_eq!(
+            evaluate(&expr, &empty_row()),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Div })
+        );
     }
 
     #[test]

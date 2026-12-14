@@ -736,9 +736,10 @@ pub fn pager_orchestration_allocation_fence() {
     }
     initial.sync().expect("persist freelist trunk");
     let baseline = pager_state(&initial);
-    // Each ownership fence writes and flushes a superblock, then flushes the
-    // file. Neither copy may still own the trunk when its pages are reused.
-    for fail_at in 1..=6 {
+    // Each ownership fence writes a superblock and flushes it; the flush
+    // covers the file, so there are four operations to fail at. Neither copy
+    // may still own the trunk when its pages are reused.
+    for fail_at in 1..=4 {
         let pager = open_pager(MemoryFile::from_bytes(baseline.clone()), false);
         let trunk = pager.header().expect("header").freelist_head;
         assert_ne!(trunk, 0);

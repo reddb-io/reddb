@@ -5,13 +5,17 @@ use std::collections::HashSet;
 type Source = Arc<dyn CollectionRead + Send + Sync>;
 
 struct Input {
-    base: Option<Source>,
+    /// The base the copy was made from. Holding it keeps a delta of the
+    /// collection from having the base to itself, as a reader would; a copy
+    /// that turns out stale lets go of it (`PreparedPrimary::release_base`).
+    base: parking_lot::Mutex<Option<Source>>,
     overlay: Arc<FrozenOverlay>,
 }
 
 impl Input {
     fn capture(
         store: &UnifiedStore,
+        collection: &str,
         manager: &SegmentManager,
         excluded: &HashSet<u64>,
         pending: &HashSet<EntityId>,
@@ -24,6 +28,7 @@ impl Input {
         let mut used = removed.len() * ENTRY;
         let mut rows: FrozenOverlay = removed.into_iter().map(|id| (id, None)).collect();
         let mut complete = true;
+        let dense_rows = store.dense_checkpoint_rows(collection);
         manager.for_each_entity_with_metadata(|entity, metadata| {
             if !matches!(&entity.kind, EntityKind::TableRow { .. })
                 || entity.branch_version().is_some()
@@ -37,10 +42,18 @@ impl Input {
                 complete = false;
                 return false;
             }
-            let bytes = UnifiedStore::serialize_entity_record(
+            // Capture runs twice under the publication lock. Use the fast
+            // mode both times so a change in writer activity alone cannot
+            // invalidate an otherwise identical prepared tree.
+            let compression = dense_rows
+                .as_ref()
+                .and_then(|select| select(entity))
+                .map(|_| reddb_file::native_value::ReplicaCompression::Fast);
+            let bytes = serialize_paged_entity_record_with_compression(
                 entity,
                 metadata.as_ref(),
                 store.format_version(),
+                compression,
             );
             used = used.saturating_add(ENTRY).saturating_add(bytes.len());
             if used > limit {
@@ -51,7 +64,7 @@ impl Input {
             true
         });
         complete.then(|| Self {
-            base,
+            base: parking_lot::Mutex::new(base),
             overlay: Arc::new(rows),
         })
     }
@@ -64,6 +77,7 @@ pub(crate) struct PreparedPrimary {
     input: Input,
     version: u32,
     limit: usize,
+    released: std::sync::atomic::AtomicBool,
 }
 
 impl PreparedPrimary {
@@ -78,15 +92,30 @@ impl PreparedPrimary {
         {
             return false;
         }
-        let Some(now) = Input::capture(store, manager, excluded, pending, self.limit) else {
+        let Some(now) = Input::capture(
+            store,
+            &self.collection,
+            manager,
+            excluded,
+            pending,
+            self.limit,
+        ) else {
             return false;
         };
-        let same_base = match (&self.input.base, &now.base) {
+        let same_base = match (&*self.input.base.lock(), &*now.base.lock()) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            (None, None) => true,
+            (None, None) => !self.released.load(std::sync::atomic::Ordering::Acquire),
             _ => false,
         };
         same_base && self.input.overlay == now.overlay
+    }
+
+    /// Let go of the base the copy was made from, once the checkpoint knows
+    /// it will not publish the copy.
+    pub(super) fn release_base(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.input.base.lock().take();
     }
 }
 
@@ -139,18 +168,36 @@ impl UnifiedStore {
                 let before = versions
                     .get(&name)
                     .map_or(&[][..], |v| v.segments.as_slice());
-                if manager
-                    .checkpoint_mutations_since(before)
-                    .is_some_and(|ids| ids.len() <= CHECKPOINT_BATCH_ROWS)
-                {
-                    continue;
-                }
-                let Some(input) = Input::capture(self, &manager, &excluded, &pending, limit) else {
+                // Copying a collection in durable batches is the expensive way
+                // to publish it. Leave to the incremental checkpoint every
+                // delta it is certain to have the means to apply, however
+                // many rows that is; anything else keeps the staged copy, so
+                // publishing it does not hold other collections' writers.
+                let reason = match manager.checkpoint_mutations_since(before) {
+                    None => "the mutation journal no longer reaches the previous checkpoint",
+                    Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
+                    Some(ids) => match self.delta_not_ready(&name, &manager, &ids) {
+                        None => continue,
+                        Some(reason) => reason,
+                    },
+                };
+                let Some(input) = Input::capture(self, &name, &manager, &excluded, &pending, limit)
+                else {
                     continue;
                 };
                 if input.overlay.len() <= CHECKPOINT_BATCH_ROWS {
                     continue;
                 }
+                // The copy is made in durable batches between other writers'
+                // commits and says nothing else about itself: without this
+                // line a table copied after every restart looked like a slow
+                // statement.
+                tracing::info!(
+                    collection = %name,
+                    rows = manager.count(),
+                    reason,
+                    "a whole collection is copied ahead of its checkpoint"
+                );
                 chosen = Some(PreparedPrimary {
                     collection: name,
                     tree: Self::new_derived_btree(pager)?,
@@ -158,6 +205,7 @@ impl UnifiedStore {
                     input,
                     version: self.format_version(),
                     limit,
+                    released: std::sync::atomic::AtomicBool::new(false),
                 });
                 break;
             }
@@ -166,6 +214,8 @@ impl UnifiedStore {
         let Some(prepared) = prepared else {
             return Ok(None);
         };
+        #[cfg(test)]
+        super::impl_pages::note_staged_copy(&prepared.collection);
         let mut records = Vec::new();
         let mut bytes = 0usize;
         let mut accept = |id: EntityId, value: &[u8]| -> Result<(), StoreError> {
@@ -181,7 +231,8 @@ impl UnifiedStore {
             records.push((id.raw().to_be_bytes().to_vec(), value.to_vec()));
             Ok(())
         };
-        if let Some(base) = &prepared.input.base {
+        let base = prepared.input.base.lock().clone();
+        if let Some(base) = &base {
             let view = MergedCollection::new(base.as_ref(), Arc::clone(&prepared.input.overlay));
             let mut cursor = view.cursor()?;
             loop {

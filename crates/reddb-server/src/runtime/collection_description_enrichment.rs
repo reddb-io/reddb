@@ -101,7 +101,7 @@ impl RedDBRuntime {
         if !self.config_bool(CONFIG_KEY, false) {
             return Ok(());
         }
-        let Some(contract) = self.inner.db.collection_contract(collection) else {
+        let Some(contract) = self.inner.db.snapshot().collection_contract(collection) else {
             return Ok(());
         };
         let needs_collection = contract.description.is_none() || contract.description_generated;
@@ -185,7 +185,7 @@ impl RedDBRuntime {
         }
         if self
             .inner
-            .db
+            .db.snapshot()
             .save_generated_descriptions_if_version(
                 collection,
                 contract.version,
@@ -221,7 +221,7 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.execute_query("BEGIN").expect("begin");
@@ -251,7 +251,7 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.execute_query("BEGIN").expect("begin");
@@ -306,13 +306,13 @@ mod tests {
             "test-key".to_string(),
         );
         runtime.set_auth_store(auth);
-        runtime.inner.db.store().set_config_tree(
+        runtime.inner.db.snapshot().store().set_config_tree(
             "ai.providers.openai.base_url",
             &crate::serde_json::Value::String(api_base),
         );
         runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.schema_vocabulary_apply(
@@ -327,7 +327,7 @@ mod tests {
         loop {
             let contract = runtime
                 .inner
-                .db
+                .db.snapshot()
                 .collection_contract("contacts_for_ai")
                 .unwrap();
             if contract.description.as_deref() == Some("Reading contacts") {

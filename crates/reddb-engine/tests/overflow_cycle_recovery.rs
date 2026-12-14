@@ -138,7 +138,8 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
     );
     drop(recovered);
 
-    let (page_id, mut page) = (FIRST_ALLOCATABLE_PAGE..pager.page_count().unwrap())
+    let (page_id, mut page) = (FIRST_ALLOCATABLE_PAGE
+        ..pager.page_count().expect("read fixture page count"))
         .filter_map(|page_id| pager.read_page(page_id).ok().map(|page| (page_id, page)))
         .find(|(_, page)| {
             page.page_type().ok() == Some(PageType::Overflow)

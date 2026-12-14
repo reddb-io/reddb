@@ -28,6 +28,11 @@ macro_rules! buggify {
     }};
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::AtomicU64;
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+
 pub mod ai_model_cache;
 pub mod append_only_segment;
 pub mod audit_log;
@@ -45,10 +50,12 @@ pub mod control_store;
 pub mod dst;
 pub mod embedded;
 pub mod file_format;
+pub mod fs_probe;
 pub mod graph_label_registry;
 pub mod graph_record;
 pub mod graph_store;
 pub mod graph_table_index;
+pub mod host;
 pub mod layout;
 pub mod local_backend;
 pub mod logical_wal;
@@ -68,7 +75,7 @@ pub mod primary_replica;
 pub mod profile;
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub mod salvage;
@@ -107,7 +114,9 @@ pub use append_only_segment::{
     AppendOnlySegmentBloom, AppendOnlySegmentChunkChecksum, AppendOnlySegmentCodec,
     AppendOnlySegmentRow, APPEND_ONLY_SEGMENT_CHUNK_BYTES, APPEND_ONLY_SEGMENT_VERSION,
 };
-pub use audit_log::{rotate_audit_log, AuditLogRotation};
+pub use audit_log::{
+    prune_audit_log_archives, rotate_audit_log, AuditArchivePrune, AuditLogRotation,
+};
 pub use backup_manifest::{
     archived_snapshot_key, archived_wal_segment_key, backup_head_artifact, backup_head_key,
     backup_root_from_snapshot_prefix, backup_snapshot_dir, backup_snapshot_dir_prefix,
@@ -159,14 +168,16 @@ pub use column_block::{
     COLUMN_BLOCK_DIR_ENTRY_LEN, COLUMN_BLOCK_FOOTER_LEN, COLUMN_BLOCK_HEADER_LEN,
 };
 pub use control_store::{
-    DurableLastVote, FileLastVoteStore, FileTermStore, DEFAULT_FILE_TERM, LAST_VOTE_TEMP_EXTENSION,
-    TERM_TEMP_EXTENSION,
+    DurableControlPlaneEntry, DurableControlPlaneKind, DurableControlPlaneLogState,
+    DurableLastVote, FileControlPlaneLog, FileLastVoteStore, FileTermStore, FileWatermarkStore,
+    CONTROL_PLANE_LOG_TEMP_EXTENSION, DEFAULT_FILE_TERM, LAST_VOTE_TEMP_EXTENSION,
+    TERM_TEMP_EXTENSION, WATERMARK_TEMP_EXTENSION,
 };
 #[cfg(feature = "full")]
 pub use dst::{FaultClass, FaultDecision, FaultRecord, SimulationContext};
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub use embedded::EmbeddedRdbWriterLock;
@@ -199,9 +210,10 @@ pub use file_format::{
     PagedDwbFrameError, PagedEncryptionHeader, PagedPageHeader, PagedSuperblockSelection,
     PhysicalFileHeader, BLOOM_SEGMENT_V2_MAGIC, COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1,
     DWB_MAGIC, FILE_CAPABILITIES_SUPPORTED, FILE_CAPABILITY_CATALOG_ROOT,
-    FILE_CAPABILITY_DISK_RESIDENCY, FILE_CAPABILITY_TEMPERATURE, PAGED_CELL_HEADER_SIZE,
-    PAGED_CELL_POINTER_SIZE, PAGED_DWB_ENTRY_HEADER_SIZE, PAGED_DWB_ENTRY_SIZE,
-    PAGED_DWB_HEADER_SIZE, PAGED_ENCRYPTION_HEADER_SIZE, PAGED_ENCRYPTION_KEY_CHECK_BLOB_SIZE,
+    FILE_CAPABILITY_COMPACT_VALUES, FILE_CAPABILITY_CRON, FILE_CAPABILITY_DISK_RESIDENCY,
+    FILE_CAPABILITY_TEMPERATURE, PAGED_CELL_HEADER_SIZE, PAGED_CELL_POINTER_SIZE,
+    PAGED_DWB_ENTRY_HEADER_SIZE, PAGED_DWB_ENTRY_SIZE, PAGED_DWB_HEADER_SIZE,
+    PAGED_ENCRYPTION_HEADER_SIZE, PAGED_ENCRYPTION_KEY_CHECK_BLOB_SIZE,
     PAGED_ENCRYPTION_KEY_CHECK_PLAINTEXT_SIZE, PAGED_ENCRYPTION_MARKER,
     PAGED_ENCRYPTION_MARKER_OFFSET, PAGED_ENCRYPTION_SALT_SIZE, PAGED_PAGE_HEADER_SIZE,
     PAGED_PAGE_SIZE, PAGED_SUPERBLOCK_SLOT_COUNT, PAGED_SUPERBLOCK_SLOT_SIZE,
@@ -209,6 +221,7 @@ pub use file_format::{
     PAGE_FILE_MAGIC, PAGE_FILE_VERSION, PAGE_REQUIRED_CAPABILITIES_FILE_VERSION,
     VECTOR_BTREE_FORMAT_VERSION, VECTOR_BTREE_FORMAT_VERSION_V1, VECTOR_BTREE_FORMAT_VERSION_V2,
 };
+pub use fs_probe::{FsKind, FsProfile, FAT32_MAX_FILE_BYTES};
 pub use graph_label_registry::{
     decode_graph_label_registry_frame, encode_graph_label_registry_frame, GraphLabelRegistryEntry,
     GraphLabelRegistryFrameError, GRAPH_LABEL_REGISTRY_MAX_LABEL_LEN,
@@ -234,21 +247,23 @@ pub use graph_table_index::{
     GRAPH_TABLE_INDEX_MAX_NODE_ID_LEN,
 };
 pub use layout::{
-    audit_log_rotated_compressed_path, audit_log_rotated_plain_path, data_file_name,
-    default_database_path, default_service_database_path, embedded_writer_lock_path,
-    engine_wal_path, legacy_audit_log_path, legacy_logical_slots_path,
-    legacy_logical_slots_temp_path, legacy_slow_query_log_path, local_cas_lock_path,
-    local_upload_temp_path, logical_wal_path, logical_wal_path_in, logical_wal_temp_path,
-    pager_dwb_path, pager_dwb_shadow_path, pager_legacy_wal_path, pager_shadow_sidecar_paths,
-    parse_audit_log_rotated_timestamp, physical_export_data_path, physical_metadata_binary_path,
-    physical_metadata_journal_path, physical_metadata_journal_prefix, physical_metadata_json_path,
-    primary_replica_root, primary_wal_segment_file_name, rebootstrap_intent_log_path,
-    rebootstrap_pending_path, rebootstrap_previous_path, rebootstrap_ready_marker_path,
-    rebootstrap_staging_root, relay_segment_relative_path, serverless_cache_root,
+    audit_log_rotated_compressed_path, audit_log_rotated_plain_path, control_plane_log_path,
+    data_file_name, default_database_path, default_service_database_path,
+    election_last_vote_path, embedded_writer_lock_path, engine_wal_path, legacy_audit_log_path,
+    legacy_logical_slots_path, legacy_logical_slots_temp_path, legacy_slow_query_log_path,
+    local_cas_lock_path, local_upload_temp_path, logical_wal_path, logical_wal_path_in,
+    logical_wal_temp_path, pager_dwb_path, pager_dwb_shadow_path, pager_legacy_wal_path,
+    pager_shadow_sidecar_paths, parse_audit_log_rotated_timestamp, physical_export_data_path,
+    physical_metadata_binary_path, physical_metadata_journal_path,
+    physical_metadata_journal_prefix, physical_metadata_json_path, primary_replica_root,
+    primary_wal_segment_file_name, rebootstrap_intent_log_path, rebootstrap_pending_path,
+    rebootstrap_previous_path, rebootstrap_ready_marker_path, rebootstrap_staging_root,
+    relay_segment_relative_path, replication_term_path, serverless_cache_root,
     serverless_namespace, serverless_root, shm_path, sibling_path, sidecar_file_name,
     store_commit_coord_temp_wal_file_name, store_commit_coord_temp_wal_path, support_dir_for,
-    temp_path, temp_path_in, unified_wal_path, unified_wal_path_in, LayoutOverrides, LayoutToggles,
-    LogDestination, LogRoutingOverrides, StorageLayout, TieredLayoutPaths,
+    temp_path, temp_path_in, unified_wal_path, unified_wal_path_in, witness_control_plane_log_path,
+    witness_last_vote_path, witness_term_path, witness_watermark_path, LayoutOverrides,
+    LayoutToggles, LogDestination, LogRoutingOverrides, StorageLayout, TieredLayoutPaths,
     DEFAULT_DATABASE_FILE_NAME, DEFAULT_SERVICE_DATABASE_PATH,
 };
 pub use local_backend::{local_backend_atomic_upload, local_backend_download};
@@ -269,7 +284,8 @@ pub use native_index_artifact::{
     NATIVE_DOC_PATHVALUE_MAGIC, NATIVE_FULLTEXT_MAGIC, NATIVE_GRAPH_ADJACENCY_MAGIC,
 };
 pub use native_store::{
-    append_native_store_crc32_footer, decode_native_blob_page, decode_native_catalog_summary_page,
+    append_native_store_crc32_footer, compress_native_store_snapshot_if_smaller,
+    decode_native_blob_page, decode_native_catalog_summary_page,
     decode_native_collection_roots_page, decode_native_dump_collection_header,
     decode_native_dump_count, decode_native_dump_cross_ref, decode_native_dump_entity_record,
     decode_native_entity_record_frame, decode_native_len_prefixed_bytes,
@@ -292,15 +308,15 @@ pub use native_store::{
     encode_native_registry_summary_page, encode_native_store_header,
     encode_native_vector_artifact_store_page, is_supported_store_version,
     native_blob_chunk_capacity, native_store_magic_matches, native_store_page_checksum,
-    native_store_payload, verify_native_store_crc32_footer, write_native_store_bytes_atomically,
-    NativeCatalogCollectionSummary, NativeCatalogSummary, NativeDumpCollectionHeader,
-    NativeDumpCrossRef, NativeEntityRecordFrame, NativeExportSummary, NativeManifestEntrySummary,
-    NativeManifestSummary, NativeMetadataOverflowContinuationHeader, NativeMetadataOverflowHeader,
-    NativeMetadataStateSummary, NativePagedCollectionRoot, NativePagedCrossRef,
-    NativePagedMetadataHeader, NativeRecoverySummary, NativeRegistryIndexSummary,
-    NativeRegistryJobSummary, NativeRegistryProjectionSummary, NativeRegistrySummary,
-    NativeSnapshotSummary, NativeVectorArtifactPageSummary, NativeVectorArtifactSummary,
-    ENTITY_RECORD_MAGIC, METADATA_HEADER_BYTES, METADATA_MAGIC,
+    native_store_payload, native_store_payload_decoded, verify_native_store_crc32_footer,
+    write_native_store_bytes_atomically, NativeCatalogCollectionSummary, NativeCatalogSummary,
+    NativeDumpCollectionHeader, NativeDumpCrossRef, NativeEntityRecordFrame, NativeExportSummary,
+    NativeManifestEntrySummary, NativeManifestSummary, NativeMetadataOverflowContinuationHeader,
+    NativeMetadataOverflowHeader, NativeMetadataStateSummary, NativePagedCollectionRoot,
+    NativePagedCrossRef, NativePagedMetadataHeader, NativeRecoverySummary,
+    NativeRegistryIndexSummary, NativeRegistryJobSummary, NativeRegistryProjectionSummary,
+    NativeRegistrySummary, NativeSnapshotSummary, NativeVectorArtifactPageSummary,
+    NativeVectorArtifactSummary, ENTITY_RECORD_MAGIC, METADATA_HEADER_BYTES, METADATA_MAGIC,
     METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES, METADATA_OVERFLOW_HEADER_BYTES,
     METADATA_OVERFLOW_MAGIC, NATIVE_BLOB_MAGIC, NATIVE_BLOB_PAGE_HEADER_BYTES,
     NATIVE_CATALOG_MAGIC, NATIVE_COLLECTION_ROOTS_MAGIC, NATIVE_MANIFEST_MAGIC,
@@ -391,16 +407,16 @@ pub use primary_replica::{
     promote_rebootstrap_pending_database, read_rebootstrap_ready_marker,
     write_rebootstrap_ready_marker, BaseBackupChunkRef, BaseBackupPlan,
     PrimaryReplicaBaseBackupManifest, PrimaryReplicaFilePlan, PrimaryReplicaWalRecord,
-    PrimaryReplicaWalSegment, PromotionCandidate, RejoinDecision, RelayLogSegmentRef, ReplicaAck,
-    ReplicaCatchupMode, ReplicaRebootstrapReadyMarker, ReplicaRelayLogManifest,
-    ReplicaRelayLogRecord, ReplicaRelayLogSegment, ReplicationDurability, ReplicationSlot,
-    ReplicationSlotCatalog, ReplicationSlotInvalidationCause, TimelineHistory,
+    PrimaryReplicaWalSegment, PrimaryWalAppendCache, PromotionCandidate, RejoinDecision,
+    RelayLogSegmentRef, ReplicaAck, ReplicaCatchupMode, ReplicaRebootstrapReadyMarker,
+    ReplicaRelayLogManifest, ReplicaRelayLogRecord, ReplicaRelayLogSegment, ReplicationDurability,
+    ReplicationSlot, ReplicationSlotCatalog, ReplicationSlotInvalidationCause, TimelineHistory,
     TimelineHistoryEntry, TimelineId, WalPruneResult, WalRetentionPlan, WalRetentionPolicy,
 };
 pub use profile::{FileArtifactKind, FileProfile};
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub use salvage::{
@@ -409,6 +425,19 @@ pub use salvage::{
 };
 pub use scrub::{
     scrub_embedded_store, StorageScrubFinding, StorageScrubReport, StorageScrubVerifiedCounters,
+};
+#[cfg(feature = "full")]
+pub use serverless::{
+    decode_serverless_generation_manifest_json, decode_serverless_wal_segment,
+    encode_serverless_generation_manifest_json, encode_serverless_wal_segment,
+    parse_serverless_sha256_hex, parse_serverless_wal_segment_key,
+    push_serverless_wal_segment_frame, serverless_generation_manifest_key,
+    serverless_generation_prefix, serverless_generations_root, serverless_root_key,
+    serverless_sha256_hex, serverless_wal_epoch_prefix, serverless_wal_prefix,
+    serverless_wal_segment_key, validate_serverless_generation_relative_path,
+    ServerlessGenerationFile, ServerlessGenerationFileRole, ServerlessGenerationManifest,
+    ServerlessGenerationRef, ServerlessWalEpoch, ServerlessWalSegment, ServerlessWalSegmentHeader,
+    SERVERLESS_GENERATION_HEAD_FORMAT_VERSION,
 };
 #[cfg(feature = "full")]
 pub use serverless::{
@@ -434,8 +463,10 @@ pub use spill::{
     SPILL_FILE_HEADER_LEN, SPILL_FILE_MAGIC, SPILL_FILE_VERSION_V1, SPILL_FILE_VERSION_V2,
 };
 pub use store_wal::{
-    decode_store_wal_action_frame, encode_store_wal_action_frame, visit_store_wal_entity_records,
-    StoreWalActionFrame, STORE_WAL_ACTION_VERSION,
+    decode_store_wal_action_frame, encode_store_wal_action_frame,
+    encode_store_wal_action_frame_ref, store_wal_entity_record_count,
+    visit_store_wal_entity_records, StoreWalActionFrame, StoreWalActionFrameRef,
+    STORE_WAL_ACTION_VERSION,
 };
 pub use table_def::{decode_table_def, encode_table_def, TABLE_DEF_MAGIC};
 pub use transaction_wal::{
@@ -455,17 +486,18 @@ pub use vault_export_envelope::{
     VAULT_LOGICAL_EXPORT_AAD, VAULT_LOGICAL_EXPORT_MAGIC, VAULT_LOGICAL_EXPORT_VERSION,
 };
 pub use wal_header::{
-    decode_wal_file_header, encode_wal_file_header, next_main_wal_segment_boundary, WalFileHeader,
-    MAIN_WAL_SEGMENT_BYTES, WAL_FILE_HEADER_BYTES, WAL_FILE_MAGIC, WAL_FILE_VERSION,
-    WAL_FILE_VERSION_V2,
+    decode_wal_file_header, encode_wal_file_header, encode_wal_file_header_v4,
+    next_main_wal_segment_boundary, next_prealloc_wal_size, WalFileHeader, MAIN_WAL_SEGMENT_BYTES,
+    PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES, WAL_FILE_MAGIC, WAL_FILE_VERSION,
+    WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
 };
 pub use wal_record::{
     decode_main_wal_record_frame, decode_main_wal_record_frame_with_authority,
     encode_main_wal_commit_batch_with_visitor, encode_main_wal_record_frame,
     encode_main_wal_record_frame_into, encode_main_wal_record_frame_with_authority,
-    encode_main_wal_record_frame_with_authority_into, MainWalCompression, MainWalRecordAuthority,
-    MainWalRecordFrame, MainWalRecordFrameRef, MainWalRecordType,
-    MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
+    encode_main_wal_record_frame_with_authority_into, visit_main_wal_commit_batch_actions,
+    MainWalCompression, MainWalRecordAuthority, MainWalRecordFrame, MainWalRecordFrameRef,
+    MainWalRecordType, MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
 };
 pub use zone_map::{
     read_zone_map_sidecar, write_zone_map_sidecar, PersistedZone, ZoneMapPersistError,

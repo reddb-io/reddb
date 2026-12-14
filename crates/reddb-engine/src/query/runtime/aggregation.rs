@@ -1,8 +1,12 @@
 //! Canonical native slot-indexed aggregate kernels over admitted values.
 //! Hosts retain scan/visibility, secret input/output policy, memory admission and spill I/O.
 use crate::query::runtime::projection::field_ref_name;
-use reddb_rql::ast::Projection;
-use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
+use reddb_rql::ast::{Expr, Projection};
+use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label, sum_distinct_input};
+use reddb_rql::sql_lowering::{array_agg_order, projection_to_expr, ARRAY_AGG_DISTINCT};
+use reddb_types::types::DECIMAL_SCALE;
+use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
+use std::collections::BTreeSet;
 
 pub trait AggregateHost {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering>;
@@ -15,7 +19,22 @@ pub fn has_aggregate_projections(projections: &[Projection]) -> bool {
             p,
             Projection::Function(name, _)
                 if is_aggregate_function(base_function_name(name))
-        )
+        ) || computed_aggregate_projection(p).is_some()
+    })
+}
+
+pub fn computed_aggregate_projection(projection: &Projection) -> Option<(Expr, String)> {
+    if !matches!(
+        projection,
+        Projection::Function(..) | Projection::Expression(..)
+    ) {
+        return None;
+    }
+    let (expression, alias) = projection_to_expr(projection)?;
+    reddb_rql::parser::is_computed_array_aggregate(&expression).then(|| {
+        let label =
+            alias.unwrap_or_else(|| crate::query::runtime::projection::projection_name(projection));
+        (expression, label)
     })
 }
 
@@ -41,6 +60,7 @@ pub fn is_aggregate_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
     )
 }
 
@@ -61,10 +81,14 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
     let col_name = aggregate_argument_key(args)?;
     let result_name = aggregate_output_name(projection, func_name, &col_name);
     let slot_key = aggregate_storage_key(args);
+    let (inputs, filter) = aggregate_filter_projection(args)
+        .map_or((args.as_slice(), None), |(inputs, filter)| {
+            (inputs, Some(filter))
+        });
 
     let result_value = match func_name {
         "COUNT" => {
-            if col_name == "*" {
+            if col_name == "*" && filter.is_none() {
                 Value::Integer(state.count as i64)
             } else {
                 let idx = plan.slot_for(AggStorageGroup::Count, &slot_key)?;
@@ -78,6 +102,10 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             } else {
                 sum_f64_to_value(state.sums[idx])
             }
+        }
+        "SUM_DISTINCT" => {
+            let idx = plan.slot_for(AggStorageGroup::SumDistinct, &slot_key)?;
+            sum_distinct_values(&state.sum_distinct_values[idx])
         }
         "AVG" => {
             let idx = plan.slot_for(AggStorageGroup::SumCount, &slot_key)?;
@@ -135,7 +163,7 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             }
         }
         "PERCENTILE" => {
-            let pct = resolve_static_projection_number(host, args.get(1))
+            let pct = resolve_static_projection_number(host, inputs.get(1))
                 .unwrap_or(0.5)
                 .clamp(0.0, 1.0);
             let idx = plan.slot_for(AggStorageGroup::AllValues, &slot_key)?;
@@ -155,7 +183,7 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             if values.is_empty() {
                 Value::Null
             } else {
-                let separator = resolve_static_projection_text(host, args.get(1))
+                let separator = resolve_static_projection_text(host, inputs.get(1))
                     .unwrap_or_else(|| ", ".to_string());
                 Value::text(values.join(separator.as_str()))
             }
@@ -170,7 +198,25 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
         }
         "ARRAY_AGG" => {
             let idx = plan.slot_for(AggStorageGroup::Array, &slot_key)?;
-            let values = state.array_values[idx].clone();
+            let mut values = state.array_values[idx].clone();
+            let order = array_agg_order_keys(func_name, inputs).collect::<Vec<_>>();
+            if !order.is_empty() {
+                values.sort_by(|left, right| compare_array_agg_rows(host, &order, left, right));
+                values = values
+                    .into_iter()
+                    .filter_map(|value| match value {
+                        Value::Array(row) => row.into_iter().next(),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            if matches!(inputs.get(1), Some(Projection::Function(name, _)) if name == ARRAY_AGG_DISTINCT)
+            {
+                let mut seen = std::collections::HashSet::new();
+                values.retain(|value| {
+                    seen.insert(build_aggregate_group_key(std::slice::from_ref(value)))
+                });
+            }
             if values.is_empty() {
                 Value::Null
             } else {
@@ -204,10 +250,36 @@ pub fn aggregate_output_name(
     func_name: &str,
     column_name: &str,
 ) -> String {
-    if let Projection::Function(name, _) = projection {
+    if let Projection::Function(name, args) = projection {
         if let Some((_, alias)) = name.split_once(':') {
             return alias.to_string();
         }
+        let inputs =
+            aggregate_filter_projection(args).map_or(args.as_slice(), |(inputs, _)| inputs);
+        if func_name == "ARRAY_AGG" && inputs.len() > 1 {
+            if let Some((mut expression, _)) = projection_to_expr(projection) {
+                if let Expr::FunctionCall { name, .. } = &mut expression {
+                    name.make_ascii_lowercase();
+                }
+                return render_expr_label(&expression);
+            }
+        }
+        let invocation = if func_name == "SUM_DISTINCT" {
+            let input = args
+                .first()
+                .and_then(sum_distinct_input)
+                .map(render_expr_label);
+            format!("sum(DISTINCT {})", input.as_deref().unwrap_or(column_name))
+        } else {
+            format!("{}({column_name})", func_name.to_lowercase())
+        };
+        if let Some((_, predicate)) = aggregate_filter_projection(args) {
+            return format!(
+                "{invocation} FILTER (WHERE {})",
+                render_expr_label(predicate)
+            );
+        }
+        return invocation;
     }
 
     if column_name == "*" {
@@ -221,7 +293,21 @@ pub fn aggregate_output_name(
 // instead of its display label. Derived Debug distinguishes literals/fields and
 // remains reflexive for NaN; it is never persisted or exposed as an output name.
 fn aggregate_storage_key(arguments: &[Projection]) -> String {
-    format!("{:?}", arguments.first())
+    let (inputs, filter) = aggregate_filter_projection(arguments)
+        .map_or((arguments, None), |(inputs, predicate)| {
+            (inputs, Some(predicate))
+        });
+    let array_modifier = inputs.iter().skip(1).any(|arg| {
+        matches!(arg, Projection::Function(name, _)
+            if name == ARRAY_AGG_DISTINCT || array_agg_order(name).is_some())
+    });
+    if array_modifier {
+        return format!("{inputs:?} FILTER {filter:?}");
+    }
+    if let Some(predicate) = filter {
+        return format!("{:?} FILTER {predicate:?}", inputs.first());
+    }
+    format!("{:?}", inputs.first())
 }
 
 fn render_aggregate_argument_key(arg: &Projection) -> String {
@@ -264,6 +350,59 @@ fn resolve_static_projection_text<H: AggregateHost>(
         Value::Text(text) => text.to_string(),
         other => other.display_string(),
     })
+}
+
+pub fn array_agg_order_keys<'a>(
+    name: &str,
+    arguments: &'a [Projection],
+) -> impl Iterator<Item = (bool, bool, &'a Projection)> + 'a {
+    let ordered = name == "ARRAY_AGG";
+    arguments
+        .iter()
+        .skip(1)
+        .filter_map(move |argument| match argument {
+            Projection::Function(name, keys) if ordered => {
+                let (ascending, nulls_first) = array_agg_order(name)?;
+                Some((ascending, nulls_first, keys.first()?))
+            }
+            _ => None,
+        })
+}
+
+fn compare_array_agg_rows<H: AggregateHost>(
+    host: &H,
+    order: &[(bool, bool, &Projection)],
+    left: &Value,
+    right: &Value,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (Value::Array(left), Value::Array(right)) = (left, right) else {
+        return Equal;
+    };
+    for ((ascending, nulls_first, _), (left, right)) in order
+        .iter()
+        .zip(left.iter().skip(1).zip(right.iter().skip(1)))
+    {
+        let comparison = match (left.is_null(), right.is_null()) {
+            (true, true) => Equal,
+            (true, false) if *nulls_first => Less,
+            (false, true) if *nulls_first => Greater,
+            (true, false) => Greater,
+            (false, true) => Less,
+            (false, false) => {
+                let comparison = host.compare_values(left, right).unwrap_or(Equal);
+                if *ascending {
+                    comparison
+                } else {
+                    comparison.reverse()
+                }
+            }
+        };
+        if comparison != Equal {
+            return comparison;
+        }
+    }
+    Equal
 }
 
 pub fn build_aggregate_group_key(values: &[Value]) -> AggregateGroupKey {
@@ -344,6 +483,7 @@ enum AggStorageGroup {
     Last = 7,
     Array = 8,    // ARRAY_AGG
     Distinct = 9, // COUNT_DISTINCT
+    SumDistinct = 10,
 }
 
 fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
@@ -358,6 +498,7 @@ fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
         "LAST" => Some(AggStorageGroup::Last),
         "ARRAY_AGG" => Some(AggStorageGroup::Array),
         "COUNT_DISTINCT" => Some(AggStorageGroup::Distinct),
+        "SUM_DISTINCT" => Some(AggStorageGroup::SumDistinct),
         _ => None,
     }
 }
@@ -384,6 +525,7 @@ pub enum ProjSlot {
     Last(usize),
     Array(usize),
     Distinct(usize),
+    SumDistinct(usize),
 }
 
 /// Compiled per-query aggregation plan: slot assignments for all projections.
@@ -401,6 +543,7 @@ pub struct CompiledAggPlan {
     n_last: usize,
     n_array: usize,
     n_distinct: usize,
+    n_sum_distinct: usize,
     /// Reverse lookup for result building: (group, typed argument key) → slot_idx.
     result_slot_map: std::collections::HashMap<(AggStorageGroup, String), usize>,
 }
@@ -412,7 +555,7 @@ impl CompiledAggPlan {
         }
         use std::collections::HashMap;
         let mut slot_key_to_idx: HashMap<(AggStorageGroup, String), usize> = HashMap::new();
-        let mut counters = [0usize; 10];
+        let mut counters = [0usize; 11];
         let mut proj_slots = Vec::with_capacity(projections.len());
         // Tracks whether each SumCount slot needs sum_squares.
         let mut sum_count_needs_sq: Vec<bool> = Vec::new();
@@ -425,7 +568,10 @@ impl CompiledAggPlan {
             let func_name = base_function_name(func);
             let col_name = aggregate_argument_key(args).unwrap_or_default();
 
-            if func_name == "COUNT" && col_name == "*" {
+            if func_name == "COUNT"
+                && col_name == "*"
+                && aggregate_filter_projection(args).is_none()
+            {
                 proj_slots.push(ProjSlot::CountStar);
                 continue;
             }
@@ -477,6 +623,7 @@ impl CompiledAggPlan {
                 AggStorageGroup::Last => ProjSlot::Last(idx),
                 AggStorageGroup::Array => ProjSlot::Array(idx),
                 AggStorageGroup::Distinct => ProjSlot::Distinct(idx),
+                AggStorageGroup::SumDistinct => ProjSlot::SumDistinct(idx),
             };
             proj_slots.push(ps);
         }
@@ -503,6 +650,7 @@ impl CompiledAggPlan {
             n_last: counters[7],
             n_array: counters[8],
             n_distinct: counters[9],
+            n_sum_distinct: counters[10],
             result_slot_map: slot_key_to_idx,
         })
     }
@@ -513,12 +661,29 @@ impl CompiledAggPlan {
             .get(&(group, argument_key.to_string()))
             .copied()
     }
+
+    /// Resolve the shared accumulator for a SUM or AVG argument.
+    pub fn sum_count_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::SumCount, &aggregate_storage_key(arguments))
+    }
+
+    /// Resolve the count slot for COUNT(expr) or a filtered COUNT(*).
+    pub fn count_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::Count, &aggregate_storage_key(arguments))
+    }
+
+    pub fn sum_distinct_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(
+            AggStorageGroup::SumDistinct,
+            &aggregate_storage_key(arguments),
+        )
+    }
 }
 
 /// Vec-indexed replacement for the old HashMap-based `AggState`.
 /// Allocated once per group; hot-path writes are direct array assignments.
 #[derive(Clone)]
-// Public fields are retained for the native spill codec's unchanged wire layout.
+// Public fields are retained for the native spill codec.
 // Hosts must reconstruct this state from the same compiled plan before use.
 #[doc(hidden)]
 pub struct SlottedAggState {
@@ -535,6 +700,7 @@ pub struct SlottedAggState {
     pub last_values: Vec<Option<Value>>,
     pub array_values: Vec<Vec<Value>>,
     pub distinct_sets: Vec<Option<std::collections::HashSet<String>>>,
+    pub sum_distinct_values: Vec<BTreeSet<CanonicalKey>>,
 }
 
 impl SlottedAggState {
@@ -553,6 +719,7 @@ impl SlottedAggState {
             last_values: vec![None; plan.n_last],
             array_values: vec![Vec::new(); plan.n_array],
             distinct_sets: vec![None; plan.n_distinct],
+            sum_distinct_values: vec![BTreeSet::new(); plan.n_sum_distinct],
         }
     }
 }
@@ -587,6 +754,85 @@ pub fn sum_f64_to_value(f: f64) -> Value {
     } else {
         Value::Float(f)
     }
+}
+
+const DECIMAL_FACTOR: i64 = 10_i64.pow(DECIMAL_SCALE as u32);
+
+fn sum_distinct_key(value: &Value) -> Option<CanonicalKey> {
+    use CanonicalKeyFamily::Integer;
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(CanonicalKey::Signed(Integer, *n)),
+        Value::UnsignedInteger(n) => i64::try_from(*n)
+            .ok()
+            .map(|n| CanonicalKey::Signed(Integer, n))
+            .or_else(|| value_to_canonical_key(value)),
+        Value::Decimal(n) if n % DECIMAL_FACTOR == 0 => {
+            Some(CanonicalKey::Signed(Integer, n / DECIMAL_FACTOR))
+        }
+        Value::Decimal(_) => value_to_canonical_key(value),
+        Value::Float(n) => {
+            let n = if *n == 0.0 {
+                0.0
+            } else if n.is_nan() {
+                f64::NAN
+            } else {
+                *n
+            };
+            Some(CanonicalKey::Float(n.to_bits()))
+        }
+        _ => None,
+    }
+}
+
+fn sum_distinct_values(values: &BTreeSet<CanonicalKey>) -> Value {
+    use CanonicalKeyFamily::{Decimal, Integer, UnsignedInteger};
+    if values.is_empty() {
+        return Value::Null;
+    }
+    let mut integers = 0_i128;
+    let mut decimals = 0_i128;
+    let mut floats = None;
+    let mut has_decimal = false;
+    for key in values {
+        match key {
+            CanonicalKey::Signed(Integer, value) => integers += i128::from(*value),
+            CanonicalKey::Unsigned(UnsignedInteger, value) => integers += i128::from(*value),
+            CanonicalKey::Signed(Decimal, value) => {
+                has_decimal = true;
+                decimals += i128::from(*value);
+            }
+            CanonicalKey::Float(bits) => *floats.get_or_insert(0.0) += f64::from_bits(*bits),
+            _ => unreachable!("SUM DISTINCT stores numeric keys"),
+        }
+    }
+    if let Some(floats) = floats {
+        return Value::Float(floats + integers as f64 + decimals as f64 / DECIMAL_FACTOR as f64);
+    }
+    if !has_decimal {
+        return i64::try_from(integers)
+            .map(Value::Integer)
+            .unwrap_or_else(|_| Value::DecimalText(integers.to_string()));
+    }
+
+    let scale = i128::from(DECIMAL_FACTOR);
+    let whole = integers + decimals.div_euclid(scale);
+    let fraction = decimals.rem_euclid(scale);
+    if let Some(scaled) = whole
+        .checked_mul(scale)
+        .and_then(|n| n.checked_add(fraction))
+        .and_then(|n| i64::try_from(n).ok())
+    {
+        return Value::Decimal(scaled);
+    }
+    let (sign, whole, fraction) = match (whole, fraction) {
+        (whole, fraction) if whole < 0 && fraction != 0 => {
+            ("-", (whole + 1).unsigned_abs(), scale - fraction)
+        }
+        (whole, fraction) if whole < 0 => ("-", whole.unsigned_abs(), fraction),
+        (whole, fraction) => ("", whole.unsigned_abs(), fraction),
+    };
+    let digits = usize::from(DECIMAL_SCALE);
+    Value::DecimalText(format!("{sign}{whole}.{fraction:0digits$}"))
 }
 
 /// Convert values accepted by `SUM` and `AVG` into their accumulator form.
@@ -701,6 +947,11 @@ impl SlottedAggState {
                         .insert(group_value_key(&val));
                 }
             }
+            ProjSlot::SumDistinct(idx) => {
+                if let Some(key) = sum_distinct_key(&val) {
+                    state.sum_distinct_values[*idx].insert(key);
+                }
+            }
         }
     }
     /// Merge states from the same plan in batch order, retaining native FIRST/LAST rules.
@@ -782,6 +1033,9 @@ impl SlottedAggState {
                         .extend(set);
                 }
             }
+        }
+        for (left, mut right) in s.sum_distinct_values.iter_mut().zip(o.sum_distinct_values) {
+            left.append(&mut right);
         }
     }
 }

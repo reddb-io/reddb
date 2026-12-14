@@ -28,9 +28,70 @@ pub trait FilterHost {
         ))
     }
     fn evaluate_expression(&self, expression: &Expr) -> Result<Option<Value>, Self::Error>;
+    fn reject_non_boolean_predicate(&self) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
 }
 
 pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
+    host: &H,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    table_name: Option<&str>,
+    table_alias: Option<&str>,
+) -> Result<bool, H::Error> {
+    evaluate_filter_truth(filter, &|filter| {
+        if let Some((column, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
+            return match host.evaluate_expression(column)? {
+                Some(Value::Boolean(value)) => Ok(Some(value == expected)),
+                Some(Value::Null) | None => Ok(None),
+                Some(_) => host.reject_non_boolean_predicate(),
+            };
+        }
+        match filter {
+            Filter::CompareExpr {
+                lhs,
+                op: CompareOp::Eq,
+                rhs,
+            } if rhs.any_array_operand().is_some() => {
+                let array = rhs.any_array_operand().expect("ANY operand checked");
+                let left = host.evaluate_expression(lhs)?.unwrap_or(Value::Null);
+                let array = host.evaluate_expression(array)?.unwrap_or(Value::Null);
+                super::values::equal_any(&left, &array, |left, right| {
+                    host.try_compare_values(left, right, CompareOp::Eq)
+                })
+            }
+            _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
+        }
+    })
+    .map(|truth| truth == Some(true))
+}
+
+pub fn evaluate_filter_truth<E>(
+    filter: &Filter,
+    evaluate_leaf: &impl Fn(&Filter) -> Result<Option<bool>, E>,
+) -> Result<Option<bool>, E> {
+    let evaluate = |child| evaluate_filter_truth(child, evaluate_leaf);
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            let decisive = matches!(filter, Filter::Or(..));
+            let left = evaluate(left)?;
+            if left == Some(decisive) {
+                return Ok(left);
+            }
+            let right = evaluate(right)?;
+            Ok(if right == Some(decisive) {
+                right
+            } else {
+                left.zip(right).map(|_| !decisive)
+            })
+        }
+        Filter::Not(inner) => evaluate(inner).map(|truth| truth.map(|value| !value)),
+        _ => evaluate_leaf(filter),
+    }
+}
+
+fn evaluate_filter_leaf<H: FilterHost>(
     host: &H,
     record: &UnifiedRecord,
     filter: &Filter,
@@ -76,39 +137,9 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
                 _ => false,
             },
         ),
-        Filter::And(left, right) => Ok(evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            left,
-            table_name,
-            table_alias,
-        )? && evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            right,
-            table_name,
-            table_alias,
-        )?),
-        Filter::Or(left, right) => Ok(evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            left,
-            table_name,
-            table_alias,
-        )? || evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            right,
-            table_name,
-            table_alias,
-        )?),
-        Filter::Not(inner) => Ok(!evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            inner,
-            table_name,
-            table_alias,
-        )?),
+        Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
+            unreachable!("boolean filter is handled before leaf evaluation")
+        }
         Filter::IsNull(field) => Ok(
             resolve_filter_field(record, field, table_name, table_alias)?
                 .map(|value| value == Value::Null)
@@ -288,6 +319,65 @@ pub fn evaluate_metadata_field_in(
         }
     }
     Some(false)
+}
+
+pub(in crate::query) fn evaluate_ilike(args: &[Value]) -> Option<Value> {
+    let [text, pattern] = args else { return None };
+    if text.is_null() || pattern.is_null() {
+        return Some(Value::Null);
+    }
+    let text: Vec<_> = text.as_text()?.to_lowercase().chars().collect();
+    let pattern = pattern.as_text()?.to_lowercase();
+    #[derive(PartialEq)]
+    enum Pattern {
+        Literal(char),
+        One,
+        Many,
+    }
+    let mut parts = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(character) = chars.next() {
+        parts.push(match character {
+            '%' => Pattern::Many,
+            '_' => Pattern::One,
+            '\\' => Pattern::Literal(chars.next()?),
+            other => Pattern::Literal(other),
+        });
+    }
+
+    let (mut text_index, mut pattern_index) = (0, 0);
+    let mut wildcard = None;
+    let mut comparisons_left = 1_000_000usize;
+    while let Some(&character) = text.get(text_index) {
+        comparisons_left = comparisons_left.checked_sub(1)?;
+        match parts.get(pattern_index) {
+            Some(Pattern::One) => {
+                text_index += 1;
+                pattern_index += 1;
+            }
+            Some(Pattern::Literal(expected)) if *expected == character => {
+                text_index += 1;
+                pattern_index += 1;
+            }
+            Some(Pattern::Many) => {
+                pattern_index += 1;
+                wildcard = Some((text_index, pattern_index));
+            }
+            _ => {
+                let Some((matched, resume)) = &mut wildcard else {
+                    return Some(Value::Boolean(false));
+                };
+                *matched += 1;
+                text_index = *matched;
+                pattern_index = *resume;
+            }
+        }
+    }
+    Some(Value::Boolean(
+        parts[pattern_index..]
+            .iter()
+            .all(|part| *part == Pattern::Many),
+    ))
 }
 
 pub fn like_matches(value: &str, pattern: &str) -> bool {

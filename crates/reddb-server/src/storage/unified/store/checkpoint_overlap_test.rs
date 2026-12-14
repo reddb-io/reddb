@@ -26,17 +26,21 @@ pub(super) fn after_primary_batch(records: &[(Vec<u8>, Vec<u8>)]) {
 }
 
 fn open(path: &Path) -> RedDBRuntime {
+    open_with_budget(path, 64 * 1024 * 1024)
+}
+
+fn open_with_budget(path: &Path, bytes: u64) -> RedDBRuntime {
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path.to_owned())
             .with_bounded_disk_residency(true)
-            .with_memory_budget(64 * 1024 * 1024)
+            .with_memory_budget(bytes)
             .with_durability_mode(DurabilityMode::Strict),
     )
     .unwrap()
 }
 
 #[test]
-fn checkpoint_publishes_one_data_catalog_and_one_metadata_catalog() {
+fn checkpoint_publishes_data_and_metadata_in_one_catalog() {
     let directory = tempfile::tempdir().expect("temporary database");
     let db = open(&directory.path().join("catalog-count.rdb"));
     db.execute_query("CREATE TABLE catalog_count (v INTEGER)")
@@ -55,7 +59,7 @@ fn checkpoint_publishes_one_data_catalog_and_one_metadata_catalog() {
         store
             .published_ownership_epoch()
             .expect("read final catalog"),
-        before + 2
+        before + 1
     );
 }
 
@@ -228,11 +232,15 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
     const CHILD: &str = "REDDB_TEST_PAUSED_PRIMARY_DATABASE";
     const ACKNOWLEDGED: i32 = 72;
     const BLOCKED: i32 = 73;
+    // More rows than a delta takes, so the checkpoint copies table A in
+    // staged batches, and a budget whose staging share holds them.
+    const ROWS: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX + 1024;
+    let open = |path: &Path| open_with_budget(path, 256 * 1024 * 1024);
     if let Some(path) = std::env::var_os(CHILD) {
         let db = Arc::new(open(Path::new(&path)));
         let mode = std::env::var("REDDB_TEST_PAUSED_PRIMARY_MODE").unwrap();
-        let values = (0..1536).map(|i| format!("({i})")).collect::<Vec<_>>();
-        for chunk in values.chunks(128) {
+        let values = (0..ROWS).map(|i| format!("({i})")).collect::<Vec<_>>();
+        for chunk in values.chunks(1024) {
             db.execute_query(&format!(
                 "INSERT INTO checkpoint_a (v) VALUES {}",
                 chunk.join(",")
@@ -326,12 +334,12 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             .records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&reddb_types::Value::Integer(42)));
-        let mut expected: Vec<i64> = (0..1536).collect();
+        let mut expected: Vec<i64> = (0..ROWS as i64).collect();
         if mode != "interrupted" {
             expected.insert(0, if mode == "changed" { -2 } else { -1 });
         }
         let rows = db
-            .execute_query("SELECT v FROM checkpoint_a ORDER BY v LIMIT 2000")
+            .execute_query("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000")
             .unwrap()
             .result
             .records;
@@ -376,10 +384,14 @@ pub(super) fn pause_catalog_publication() {
     });
 }
 
+/// An SQL statement is admitted after a checkpoint and appends under its
+/// publication fence: with the publication paused it waits, and a process
+/// that dies then recovers without its row.
 #[test]
-fn unrelated_insert_recovers_while_sparse_catalog_publication_is_paused() {
+fn an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it() {
     sparse_catalog_recovery(
-        "unrelated_insert_recovers_while_sparse_catalog_publication_is_paused",
+        "an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it",
+        true,
         |db| {
             let result = db
                 .execute_query("INSERT INTO sparse_b (v) VALUES (42)")
@@ -393,6 +405,7 @@ fn unrelated_insert_recovers_while_sparse_catalog_publication_is_paused() {
 fn unrelated_wal_commit_recovers_while_sparse_catalog_publication_is_paused() {
     sparse_catalog_recovery(
         "unrelated_wal_commit_recovers_while_sparse_catalog_publication_is_paused",
+        false,
         |db| {
             use super::{EntityId, StoreWalAction, UnifiedEntity};
             let store = db.db().store();
@@ -416,7 +429,11 @@ fn unrelated_wal_commit_recovers_while_sparse_catalog_publication_is_paused() {
     );
 }
 
-fn sparse_catalog_recovery(test_name: &str, write: fn(&RedDBRuntime)) {
+fn sparse_catalog_recovery(
+    test_name: &str,
+    sql_waits_for_publication: bool,
+    write: fn(&RedDBRuntime),
+) {
     const CHILD: &str = "REDDB_TEST_SPARSE_CATALOG_DATABASE";
     if let Some(path) = std::env::var_os(CHILD) {
         let db = Arc::new(open(Path::new(&path)));
@@ -470,26 +487,38 @@ fn sparse_catalog_recovery(test_name: &str, write: fn(&RedDBRuntime)) {
         .env(CHILD, &path)
         .output()
         .unwrap();
-    assert_ne!(
-        child.status.code(),
-        Some(73),
-        "{test_name}: the writer was blocked at catalog publication"
-    );
-    assert_eq!(
-        child.status.code(),
-        Some(72),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    // A strict WAL append does not wait for the publication; an SQL
+    // statement does, by design: it is admitted after the checkpoint
+    // (`admit_checkpoint`) and appends under the publication fence
+    // (`insert_auto`). What matters here is recovery after the process dies
+    // with the publication half done: the row is there if and only if its
+    // statement returned.
+    let committed = match child.status.code() {
+        Some(72) if !sql_waits_for_publication => true,
+        Some(73) if sql_waits_for_publication => false,
+        _ => panic!(
+            "{test_name}: {:?}: {}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        ),
+    };
     let db = open(&path);
-    assert_eq!(
-        db.execute_query("SELECT v FROM sparse_b")
-            .unwrap()
-            .result
-            .records[0]
-            .get("v"),
-        Some(&reddb_types::Value::Integer(42))
-    );
+    let written = db
+        .execute_query("SELECT v FROM sparse_b")
+        .unwrap()
+        .result
+        .records;
+    if committed {
+        assert_eq!(
+            written.first().and_then(|row| row.get("v")),
+            Some(&reddb_types::Value::Integer(42))
+        );
+    } else {
+        assert!(
+            written.is_empty(),
+            "{test_name}: an unreturned write recovered"
+        );
+    }
     let rows = db
         .execute_query("SELECT v FROM sparse_a ORDER BY v")
         .unwrap()

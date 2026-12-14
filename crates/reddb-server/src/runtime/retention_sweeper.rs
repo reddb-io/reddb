@@ -30,6 +30,7 @@ use std::collections::HashMap;
 thread_local! {
     static DELETE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     static TTL_EXPIRY_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    static EXPLICIT_RETENTION_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static TIMESTAMP_CONTEXT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static DELETE_CANDIDATES: RefCell<Option<Vec<crate::storage::EntityId>>> = const { RefCell::new(None) };
 }
@@ -53,6 +54,34 @@ pub(crate) fn with_ttl_delete_candidates<T>(
 
 pub(crate) fn ttl_expiry_now_ms() -> Option<u64> {
     TTL_EXPIRY_NOW_MS.with(Cell::get)
+}
+
+pub(crate) fn with_explicit_retention_delete_candidates<T>(
+    candidates: Vec<crate::storage::EntityId>,
+    collection: &str,
+    now_ms: u64,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPLICIT_RETENTION_NOW_MS.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = EXPLICIT_RETENTION_NOW_MS.with(|slot| slot.replace(Some(now_ms)));
+    let _restore = Restore(previous);
+    with_delete_candidates(candidates, collection, "rid", f)
+}
+
+pub(crate) fn explicit_retention_now_ms(collection: &str) -> Option<u64> {
+    let same_collection = TIMESTAMP_CONTEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|(name, _)| name == collection)
+    });
+    same_collection
+        .then(|| EXPLICIT_RETENTION_NOW_MS.with(Cell::get))
+        .flatten()
 }
 
 pub(crate) fn with_delete_candidates<T>(
@@ -197,10 +226,90 @@ pub(crate) struct SweeperState {
 }
 
 /// Per-runtime sweeper state map. Keyed by collection name.
+/// What the sweeper did to one collection over a reporting interval.
+#[derive(Debug, Clone)]
+pub(crate) struct SweepActivity {
+    since: std::time::Instant,
+    pub(crate) ticks: u64,
+    /// Positions inspected.
+    pub(crate) positions: u64,
+    /// Rows handed to the removing statement.
+    pub(crate) candidates: u64,
+    pub(crate) removed: u64,
+    /// Ticks whose every candidate was read as expired.
+    pub(crate) ordered_ticks: u64,
+}
+
+impl SweepActivity {
+    fn starting(since: std::time::Instant) -> Self {
+        Self {
+            since,
+            ticks: 0,
+            positions: 0,
+            candidates: 0,
+            removed: 0,
+            ordered_ticks: 0,
+        }
+    }
+}
+
+/// How often a retention sweep that removes nothing is reported.
+const UNREMOVED_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What stands between an expired row and its removal, for the log: whether
+/// the row can be read by id, whether it is already deleted, what kind of
+/// value its timestamp column holds, and its age. No row content.
+pub(crate) fn describe_unremoved(
+    store: &crate::storage::unified::store::UnifiedStore,
+    collection: &str,
+    column: &str,
+    id: crate::storage::EntityId,
+    now_ms: u64,
+) -> String {
+    let entity = match store.try_get(collection, id, usize::MAX) {
+        Ok(Some(entity)) => entity,
+        Ok(None) => return "row not found by id".to_string(),
+        Err(err) => return format!("row unreadable by id: {err}"),
+    };
+    let field = match entity.data.as_row().and_then(|row| row.get_field(column)) {
+        None => "absent",
+        Some(reddb_types::Value::TimestampMs(_)) => "TimestampMs",
+        Some(reddb_types::Value::Timestamp(_)) => "Timestamp",
+        Some(reddb_types::Value::BigInt(_)) => "BigInt",
+        Some(reddb_types::Value::Integer(_)) => "Integer",
+        Some(reddb_types::Value::UnsignedInteger(_)) => "UnsignedInteger",
+        Some(reddb_types::Value::Null) => "Null",
+        Some(_) => "other",
+    };
+    let age_days = (now_ms / 1_000).saturating_sub(entity.created_at) / 86_400;
+    format!(
+        "stored_in={} deleted={} {column}_field={field} age_days={age_days}",
+        entity.kind.collection(),
+        entity.xmax != 0,
+    )
+}
+
+/// How often the pass over a collection swept in id order visits every
+/// position instead, as the first pass after a start does. An event stamped
+/// ahead of time stops every ordered pass in front of it, and one stamped by
+/// a clock that later stepped back sits behind newer ids; this pass reaches
+/// the expired rows behind both.
+const ORDERED_FULL_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
 #[derive(Default)]
 pub(crate) struct RetentionSweeperState {
     states: HashMap<String, SweeperState>,
     cursors: HashMap<String, crate::storage::unified::store::MvccReclaimCursor>,
+    /// Collections swept in id order: when their last pass over every
+    /// position ended, or `None` while one is under way.
+    full_passes: HashMap<String, Option<std::time::Instant>>,
+    /// When a sweep that removed nothing was last reported, per collection.
+    reported: HashMap<String, std::time::Instant>,
+    /// Where the last ordered pass over a collection ended. Everything before
+    /// it was expired then, so the next ordered pass starts there.
+    ordered_from: HashMap<String, Vec<u8>>,
+    /// What the sweeper did to each collection since its last summary.
+    activity: HashMap<String, SweepActivity>,
     ttl_projection_cursors: HashMap<String, crate::storage::unified::store::MvccReclaimCursor>,
     next_collection: Option<String>,
     next_ttl_collection: Option<String>,
@@ -211,30 +320,78 @@ impl RetentionSweeperState {
         Self {
             states: HashMap::new(),
             cursors: HashMap::new(),
+            full_passes: HashMap::new(),
+            reported: HashMap::new(),
+            ordered_from: HashMap::new(),
+            activity: HashMap::new(),
             ttl_projection_cursors: HashMap::new(),
             next_collection: None,
             next_ttl_collection: None,
         }
     }
 
+    /// `ordered` is the expiry test of a collection whose rows expire in the
+    /// order of their ids; its pass ends at the first row inside the window.
+    /// The last value says whether every candidate was read as expired, which
+    /// only an ordered pass can say: the others list every position.
     pub(crate) fn scan_tick(
         &mut self,
         store: &crate::storage::unified::store::UnifiedStore,
         collection: &str,
         budget: usize,
-    ) -> Result<(Vec<crate::storage::EntityId>, usize), crate::storage::StoreError> {
+        ordered: Option<&dyn Fn(&crate::storage::UnifiedEntity) -> bool>,
+    ) -> Result<(Vec<crate::storage::EntityId>, usize, bool), crate::storage::StoreError> {
         if !self.cursors.contains_key(collection) {
             let Some(cursor) = store.mvcc_reclaim_cursor(collection.to_owned()) else {
-                return Ok((Vec::new(), 0));
+                return Ok((Vec::new(), 0, false));
             };
             self.cursors.insert(collection.to_owned(), cursor);
+            let due = ordered.is_some()
+                && self
+                    .full_passes
+                    .get(collection)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|ended| ended.elapsed() >= ORDERED_FULL_PASS_INTERVAL);
+            if due {
+                self.full_passes.insert(collection.to_owned(), None);
+            } else if ordered.is_some() {
+                // Rows before this point were read as expired by an earlier
+                // pass. Walking them again on every pass re-read every
+                // removed event still waiting for its version to be reclaimed.
+                if let Some(from) = self.ordered_from.get(collection) {
+                    self.cursors
+                        .get_mut(collection)
+                        .expect("cursor was inserted")
+                        .resume_after(from.clone());
+                }
+            }
         }
         let cursor = self
             .cursors
             .get_mut(collection)
             .expect("cursor was inserted");
-        let result = store.retention_scan_tick(cursor, budget)?;
+        let full = self.full_passes.get(collection) == Some(&None);
+        // An ordered tick on a collection with nothing on disk also lists
+        // every resident position.
+        let in_order = ordered.is_some() && !full && cursor.reads_the_base_in_order();
+        let (ids, scanned) = match ordered {
+            Some(expired) if !full => store.retention_scan_ordered_tick(cursor, budget, expired)?,
+            _ => store.retention_scan_tick(cursor, budget)?,
+        };
+        let result = (
+            ids,
+            scanned,
+            in_order && !cursor.followed_into_resident_rows(),
+        );
+        if let Some(position) = cursor.ordered_position() {
+            self.ordered_from.insert(collection.to_owned(), position);
+        }
         if cursor.finished() {
+            if ordered.is_some() && full && cursor.visited_every_position() {
+                self.full_passes
+                    .insert(collection.to_owned(), Some(std::time::Instant::now()));
+            }
             self.cursors.remove(collection);
         }
         Ok(result)
@@ -242,6 +399,61 @@ impl RetentionSweeperState {
 
     pub(crate) fn next_collection(&self) -> Option<&str> {
         self.next_collection.as_deref()
+    }
+
+    /// Adds one tick to the collection's running summary and returns the
+    /// summary once [`UNREMOVED_REPORT_INTERVAL`] has passed, if the sweeper
+    /// submitted anything in it. An idle sweeper stays silent.
+    pub(crate) fn note_activity(
+        &mut self,
+        collection: &str,
+        positions: usize,
+        candidates: usize,
+        removed: u64,
+        in_order: bool,
+    ) -> Option<SweepActivity> {
+        let now = std::time::Instant::now();
+        let activity = self
+            .activity
+            .entry(collection.to_owned())
+            .or_insert_with(|| SweepActivity::starting(now));
+        activity.ticks += 1;
+        activity.positions += positions as u64;
+        activity.candidates += candidates as u64;
+        activity.removed += removed;
+        activity.ordered_ticks += u64::from(in_order);
+        if now.duration_since(activity.since) < UNREMOVED_REPORT_INTERVAL {
+            return None;
+        }
+        let summary = std::mem::replace(activity, SweepActivity::starting(now));
+        (summary.candidates != 0).then_some(summary)
+    }
+
+    /// Whether a sweep of `collection` that removed nothing is due a log line.
+    /// The sweeper ticks twice a second; a standing fault says so once every
+    /// [`UNREMOVED_REPORT_INTERVAL`].
+    pub(crate) fn report_unremoved(&mut self, collection: &str) -> bool {
+        let now = std::time::Instant::now();
+        match self.reported.get(collection) {
+            Some(last) if now.duration_since(*last) < UNREMOVED_REPORT_INTERVAL => false,
+            _ => {
+                self.reported.insert(collection.to_owned(), now);
+                true
+            }
+        }
+    }
+
+    /// Whether a pass over the collection is under way.
+    #[cfg(test)]
+    pub(crate) fn pass_in_progress(&self, collection: &str) -> bool {
+        self.cursors.contains_key(collection)
+    }
+
+    /// Whether a sweep of the collection was ever reported as removing none
+    /// of the rows it read as expired.
+    #[cfg(test)]
+    pub(crate) fn unremoved_reported(&self, collection: &str) -> bool {
+        self.reported.contains_key(collection)
     }
 
     pub(crate) fn rebuild_ttl_projection_tick(
@@ -592,13 +804,16 @@ mod tests {
                 .expect("TTL payload");
         }
         runtime.checkpoint().expect("initial checkpoint");
-        let initial_page_count = runtime
-            .db()
-            .store()
-            .pager()
-            .expect("pager")
-            .page_count()
-            .expect("initial page count");
+        let (initial_page_count, initial_in_use) = {
+            let db = runtime.db();
+            let store = db.store();
+            let pager = store.pager().expect("pager");
+            let pages = pager.page_count().expect("initial page count");
+            (
+                pages,
+                pages - pager.free_page_count().expect("initial free pages"),
+            )
+        };
         let mut swept = 0;
         while swept < 8 {
             swept += runtime.sweep_individual_ttl_tick_at(2, 2);
@@ -645,9 +860,18 @@ mod tests {
         }
         runtime.checkpoint().expect("reuse checkpoint");
         let total_after_reuse = pager.page_count().expect("page count after reuse");
+        let in_use_after_reuse =
+            total_after_reuse - pager.free_page_count().expect("free pages after reuse");
+        // Pages a checkpoint retires are free from the next publication, so
+        // the file may grow by one checkpoint's rewrite after the sweep. The
+        // replacement payloads must fit in the pages the reclaim returned,
+        // and no reclaimed page may stay in use.
         assert!(
-            total_after_reuse <= initial_page_count.saturating_add(16),
-            "replacement TTL payloads failed to reuse the initial allocation: initial={initial_page_count}, before reuse={total_before_reuse}, free before reuse={free_before_reuse}, after reuse={total_after_reuse}"
+            total_after_reuse <= total_before_reuse.saturating_add(16)
+                && in_use_after_reuse <= initial_in_use.saturating_add(16),
+            "replacement TTL payloads failed to reuse the initial allocation: \
+             initial={initial_page_count} (in use {initial_in_use}), before reuse={total_before_reuse} \
+             (free {free_before_reuse}), after reuse={total_after_reuse} (in use {in_use_after_reuse})"
         );
     }
 

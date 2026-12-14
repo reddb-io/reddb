@@ -1,6 +1,6 @@
 {
   "name": "@reddb-io/mcp",
-  "version": "1.40.0",
+  "version": "1.59.1",
   "description": "Zero-install npx launcher for the RedDB MCP surface — fetches the matching red binary and spawns `red mcp` over stdio.",
   "type": "module",
   "bin": {
@@ -14,7 +14,7 @@
     "test": "node test/launcher.test.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "keywords": [
     "reddb",

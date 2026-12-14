@@ -31,6 +31,16 @@ pub struct SnapshotContext {
     pub serializable_reader: Option<super::snapshot::Xid>,
 }
 
+impl SnapshotContext {
+    pub fn hides_contested_predecessor(&self, id: crate::storage::entity::EntityId) -> bool {
+        self.manager.hides_contested_predecessor(
+            id,
+            self.branch.as_ref().map(|view| view.writer_epoch),
+            &self.own_xids,
+        )
+    }
+}
+
 /// Each inherited epoch is frozen at its fork/merge snapshot. Only the current
 /// writer epoch follows the connection's live transaction snapshot.
 #[derive(Clone, Debug)]
@@ -84,6 +94,11 @@ pub fn entity_visibility_check(
     ctx: &SnapshotContext,
     entity: &crate::storage::entity::UnifiedEntity,
 ) -> bool {
+    if (entity.xmax != 0 || entity.branch_version().is_some())
+        && ctx.hides_contested_predecessor(entity.id)
+    {
+        return false;
+    }
     let (Some(view), Some(version)) = (&ctx.branch, entity.branch_version()) else {
         return visibility_check(ctx, entity.xmin, entity.xmax);
     };
@@ -100,95 +115,6 @@ pub fn entity_visibility_check(
             .deletions
             .iter()
             .any(|&(epoch, xid)| visible_xid(epoch, xid))
-}
-
-#[cfg(test)]
-mod branch_tests {
-    use super::*;
-    use crate::storage::entity::{EntityId, UnifiedEntity};
-    use crate::transaction::snapshot::{Snapshot, SnapshotManager};
-    use std::collections::{BTreeMap, HashSet};
-
-    fn context(epoch: u64, inherited: u64) -> SnapshotContext {
-        let mut epochs = BTreeMap::from([(
-            0,
-            Snapshot {
-                xid: inherited,
-                in_progress: HashSet::new(),
-            },
-        )]);
-        epochs.insert(
-            epoch,
-            Snapshot {
-                xid: 100,
-                in_progress: HashSet::new(),
-            },
-        );
-        SnapshotContext {
-            branch: Some(Arc::new(BranchReadView {
-                writer_epoch: epoch,
-                epochs,
-            })),
-            snapshot: Snapshot {
-                xid: 100,
-                in_progress: HashSet::new(),
-            },
-            manager: Arc::new(SnapshotManager::new()),
-            own_xids: HashSet::new(),
-            requires_index_fallback: true,
-            hidden_writers_only: false,
-            serializable_reader: None,
-        }
-    }
-
-    #[test]
-    fn sibling_updates_and_deletes_have_independent_visibility() {
-        let mut base = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
-        base.set_xmin(10);
-        base.set_branch_origin(0);
-        base.set_branch_xmax(0, 30);
-        base.set_branch_xmax(1, 40);
-        let main = context(0, 100);
-        let first = context(1, 20);
-        let second = context(2, 20);
-        assert!(!entity_visibility_check(&main, &base));
-        assert!(!entity_visibility_check(&first, &base));
-        assert!(entity_visibility_check(&second, &base));
-        base.set_branch_xmax(2, 50);
-        base.set_branch_xmax(1, 0);
-        assert!(
-            entity_visibility_check(&first, &base),
-            "rollback only revives its branch"
-        );
-        assert!(!entity_visibility_check(&second, &base));
-        let mut replacement = base.clone();
-        replacement.set_branch_origin(1);
-        replacement.set_xmin(40);
-        replacement.set_xmax(0);
-        assert!(entity_visibility_check(&first, &replacement));
-        assert!(!entity_visibility_check(&main, &replacement));
-        assert!(!entity_visibility_check(&second, &replacement));
-    }
-
-    #[test]
-    fn active_and_aborted_branch_deletes_remain_invisible() {
-        let mut entity = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
-        entity.set_branch_origin(0);
-        entity.set_xmin(10);
-        entity.set_branch_xmax(1, 40);
-        let mut reader = context(1, 20);
-        Arc::make_mut(reader.branch.as_mut().expect("view"))
-            .epochs
-            .get_mut(&1)
-            .expect("writer epoch")
-            .in_progress
-            .insert(40);
-        assert!(entity_visibility_check(&reader, &entity));
-        reader.own_xids.insert(40);
-        assert!(!entity_visibility_check(&reader, &entity));
-        reader.manager.rollback(40);
-        assert!(entity_visibility_check(&reader, &entity));
-    }
 }
 
 /// Record an admitted table-row read after the host has applied visibility and
@@ -338,4 +264,93 @@ pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
         true
     })?;
     Ok(selected)
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+    use crate::storage::entity::{EntityId, UnifiedEntity};
+    use crate::transaction::snapshot::{Snapshot, SnapshotManager};
+    use std::collections::{BTreeMap, HashSet};
+
+    fn context(epoch: u64, inherited: u64) -> SnapshotContext {
+        let mut epochs = BTreeMap::from([(
+            0,
+            Snapshot {
+                xid: inherited,
+                in_progress: HashSet::new(),
+            },
+        )]);
+        epochs.insert(
+            epoch,
+            Snapshot {
+                xid: 100,
+                in_progress: HashSet::new(),
+            },
+        );
+        SnapshotContext {
+            branch: Some(Arc::new(BranchReadView {
+                writer_epoch: epoch,
+                epochs,
+            })),
+            snapshot: Snapshot {
+                xid: 100,
+                in_progress: HashSet::new(),
+            },
+            manager: Arc::new(SnapshotManager::new()),
+            own_xids: HashSet::new(),
+            requires_index_fallback: true,
+            hidden_writers_only: false,
+            serializable_reader: None,
+        }
+    }
+
+    #[test]
+    fn sibling_updates_and_deletes_have_independent_visibility() {
+        let mut base = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
+        base.set_xmin(10);
+        base.set_branch_origin(0);
+        base.set_branch_xmax(0, 30);
+        base.set_branch_xmax(1, 40);
+        let main = context(0, 100);
+        let first = context(1, 20);
+        let second = context(2, 20);
+        assert!(!entity_visibility_check(&main, &base));
+        assert!(!entity_visibility_check(&first, &base));
+        assert!(entity_visibility_check(&second, &base));
+        base.set_branch_xmax(2, 50);
+        base.set_branch_xmax(1, 0);
+        assert!(
+            entity_visibility_check(&first, &base),
+            "rollback only revives its branch"
+        );
+        assert!(!entity_visibility_check(&second, &base));
+        let mut replacement = base.clone();
+        replacement.set_branch_origin(1);
+        replacement.set_xmin(40);
+        replacement.set_xmax(0);
+        assert!(entity_visibility_check(&first, &replacement));
+        assert!(!entity_visibility_check(&main, &replacement));
+        assert!(!entity_visibility_check(&second, &replacement));
+    }
+
+    #[test]
+    fn active_and_aborted_branch_deletes_remain_invisible() {
+        let mut entity = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
+        entity.set_branch_origin(0);
+        entity.set_xmin(10);
+        entity.set_branch_xmax(1, 40);
+        let mut reader = context(1, 20);
+        Arc::make_mut(reader.branch.as_mut().expect("view"))
+            .epochs
+            .get_mut(&1)
+            .expect("writer epoch")
+            .in_progress
+            .insert(40);
+        assert!(entity_visibility_check(&reader, &entity));
+        reader.own_xids.insert(40);
+        assert!(!entity_visibility_check(&reader, &entity));
+        reader.manager.rollback(40);
+        assert!(entity_visibility_check(&reader, &entity));
+    }
 }

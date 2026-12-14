@@ -1,20 +1,25 @@
 use super::*;
 use crate::storage::query::evaluator;
-use reddb_rql::ast::{Expr, SelectItem};
+use reddb_rql::ast::{BinOp, Expr, SelectItem};
 use reddb_rql::sql_lowering::{
     effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
     effective_table_projections,
 };
 
 mod aggregate;
+pub(super) use aggregate::is_scalar_count_query;
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
+mod cron_occurrences;
+mod enhanced_select;
+mod expression_residual;
 mod filter_compiled;
 mod helpers;
 mod hybrid;
 mod indexed_scan;
 mod join;
 mod json_writers;
+pub(super) mod lateral;
 mod row_stream;
 pub(crate) mod table;
 mod vector;
@@ -28,7 +33,8 @@ mod vector;
 // not just super-path).
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
 pub(crate) use helpers::{
-    evaluate_entity_filter, evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
+    bind_typed_filter, bound_table_filter, evaluate_entity_filter,
+    evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
     extract_entity_id_from_filter, extract_select_column_names, extract_zone_predicates,
     try_hash_eq_lookup,
 };
@@ -40,7 +46,7 @@ pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFI
 pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 
 // Private imports used by functions still in query_exec.rs.
-use aggregate::{execute_aggregate_query, has_aggregate_projections};
+use aggregate::has_aggregate_projections;
 use table::{
     execute_runtime_canonical_table_node, execute_runtime_canonical_table_query_indexed,
     take_last_segment_scan_stats, RuntimeTableExecutionContext,
@@ -87,7 +93,18 @@ pub(super) fn execute_runtime_table_query_in(
     index_store: Option<&super::index_store::IndexStore>,
     arena: Option<std::rc::Rc<std::cell::RefCell<RowBufferArena>>>,
 ) -> RedDBResult<UnifiedResult> {
-    let materialized = execute_runtime_table_query_materialized(db, query, index_store)?;
+    execute_runtime_table_query_with_exists(db, query, index_store, arena, None)
+}
+
+pub(super) fn execute_runtime_table_query_with_exists(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: Option<&super::index_store::IndexStore>,
+    arena: Option<std::rc::Rc<std::cell::RefCell<RowBufferArena>>>,
+    exists: Option<&super::join_filter::ExistsEvaluator<'_>>,
+) -> RedDBResult<UnifiedResult> {
+    let materialized =
+        execute_runtime_table_query_materialized_with_exists(db, query, index_store, exists)?;
     let stream = RowStream::from_unified(materialized, DEFAULT_HIGH_WATER_MARK);
     let stream = match arena {
         Some(arena) => stream.with_arena(arena),
@@ -101,10 +118,30 @@ fn execute_runtime_table_query_materialized(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<UnifiedResult> {
+    execute_runtime_table_query_materialized_with_exists(db, query, index_store, None)
+}
+
+fn execute_runtime_table_query_materialized_with_exists(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: Option<&super::index_store::IndexStore>,
+    exists: Option<&super::join_filter::ExistsEvaluator<'_>>,
+) -> RedDBResult<UnifiedResult> {
+    validate_projection_functions(&query.select_items)?;
     let effective_projections = effective_table_projections(query);
+    if let Some(index) = cron_occurrences::projection_index(query) {
+        return cron_occurrences::execute(db, query, index_store, index, &effective_projections);
+    }
     let effective_filter = effective_table_filter(query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
+
+    if !query.grouping_sets.is_empty() {
+        return enhanced_select::execute_grouping_sets(db, query, index_store, exists);
+    }
+    if !query.distinct_on.is_empty() && !table_query_is_implicit_scalar_select(query) {
+        return enhanced_select::execute_distinct_on(db, query, index_store);
+    }
 
     // Scalar SELECT without FROM: evaluate once against an empty row
     // instead of scanning implicit universal records.
@@ -162,10 +199,10 @@ fn execute_runtime_table_query_materialized(
         || !effective_group_by.is_empty()
         || effective_having.is_some()
     {
-        return execute_aggregate_query(db, query);
+        return aggregate::execute_aggregate_query(db, query, index_store, exists);
     }
 
-    // ── FAST ENTITY-ID PATH: O(1) lookup for WHERE _entity_id = N ──
+    // ── FAST ENTITY-ID PATH: point lookup for WHERE rid = N ──
     //
     // Previously this path emitted only `pre_serialized_json` and
     // left `records` empty, which broke every consumer that walks
@@ -174,11 +211,13 @@ fn execute_runtime_table_query_materialized(
     // a `UnifiedRecord` as well — JSON callers still get the fast
     // pre-serialized blob, but non-HTTP callers see the row too.
     if effective_filter.is_some()
+        && !query.distinct
         && query.order_by.is_empty()
         && effective_group_by.is_empty()
         && effective_having.is_none()
         && query.expand.is_none()
         && query.offset.is_none()
+        && query.limit != Some(0)
         && !effective_projections.iter().any(|p| {
             matches!(
                 p,
@@ -187,9 +226,10 @@ fn execute_runtime_table_query_materialized(
         })
         && !is_universal_query_source(&query.table)
     {
-        if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+        if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             if let Some(entity) =
-                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))
+                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?
+                    .filter(|entity| db.entity_visible_at_read(&query.table, entity))
             {
                 let json = execute_runtime_serialize_single_entity(&entity);
                 // Honor explicit column projections on the fast
@@ -224,8 +264,25 @@ fn execute_runtime_table_query_materialized(
         }
     }
 
+    // The table scan applies its own pagination. Feed DISTINCT the entire
+    // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
+    let unpaginated = if query.distinct
+        && query.limit != Some(0)
+        && (query.limit.is_some() || query.offset.is_some())
+    {
+        let mut unpaginated = query.clone();
+        unpaginated.limit = None;
+        unpaginated.offset = None;
+        Some(unpaginated)
+    } else {
+        None
+    };
     let _ = take_last_segment_scan_stats();
-    let mut records = table::execute_runtime_canonical_table_query_current(db, query, index_store)?;
+    let mut records = table::execute_runtime_canonical_table_query_current(
+        db,
+        unpaginated.as_ref().unwrap_or(query),
+        index_store,
+    )?;
     let segment_scan_stats = take_last_segment_scan_stats();
     // Issue #580 — DeclarativeRetention slice 1. Lazy-on-scan: drop
     // rows older than `now - retention_duration_ms` after the scan
@@ -245,13 +302,17 @@ fn execute_runtime_table_query_materialized(
     }
     let columns = projected_columns(&records, &effective_projections);
 
-    // `SELECT DISTINCT` — collapse duplicate projected rows (issue
-    // #1126). Runs after projection (so dedup keys off the projected
-    // columns) and before the caller's ORDER BY / LIMIT semantics would
-    // slice the set. First occurrence wins, so any upstream ordering the
-    // scan already applied survives.
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
+        if let Some(offset) = query.offset {
+            let offset = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(records.len());
+            records.drain(..offset);
+        }
+        if let Some(limit) = query.limit {
+            records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
     }
 
     Ok(UnifiedResult {
@@ -265,6 +326,83 @@ fn execute_runtime_table_query_materialized(
         },
         pre_serialized_json: None,
     })
+}
+
+fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
+    for item in items {
+        let SelectItem::Expr { expr, .. } = item else {
+            continue;
+        };
+        let mut unknown = None;
+        let mut quantified_operands = Vec::new();
+        reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+            if unknown.is_some() {
+                return;
+            }
+            if let Expr::BinaryOp {
+                op: BinOp::Eq, rhs, ..
+            } = expr
+            {
+                if rhs.any_array_operand().is_some() {
+                    // ANY is part of the comparison syntax, rather than a scalar function.
+                    quantified_operands.push(rhs.as_ref());
+                }
+            }
+            if quantified_operands
+                .iter()
+                .any(|operand| std::ptr::eq(*operand, expr))
+            {
+                return;
+            }
+            if let Expr::FunctionCall { name, .. } = expr {
+                if !is_projection_function(name) {
+                    unknown = Some(name.to_ascii_lowercase());
+                }
+            }
+        });
+        if let Some(name) = unknown {
+            return Err(RedDBError::Query(format!("function {name} does not exist")));
+        }
+    }
+    Ok(())
+}
+
+fn is_projection_function(name: &str) -> bool {
+    if matches!(
+        name,
+        reddb_rql::sql_lowering::AGGREGATE_FILTER | reddb_rql::sql_lowering::ARRAY_AGG_DISTINCT
+    ) || reddb_rql::sql_lowering::array_agg_order(name).is_some()
+        || reddb_types::sql_array::is_array_function(name)
+        || reddb_rql::sql_lowering::is_sql_json_function(name)
+        || reddb_rql::sql_lowering::is_sql_temporal_function(name)
+        || reddb_types::function_catalog::FUNCTION_CATALOG
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+
+    let name = name.to_ascii_uppercase();
+    reddb_engine::query::runtime::aggregation::is_aggregate_function(&name)
+        // Legacy scalar dispatch and native contextual calls outside the signature catalog.
+        || matches!(
+            name.as_str(),
+            "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
+                | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
+                | "__COLLATE_C" | "ILIKE"
+                | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
+                | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
+                | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
+                | "EMBED" | "ML_CLASSIFY" | "ML_PREDICT_PROBA"
+                | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
+                | "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
+                | "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" | "LIST_MODELS" | "SHOW_MODELS"
+                | "HYPERTABLE_PRUNE_CHUNKS" | "HYPERTABLE_DROP_CHUNKS_BEFORE"
+                | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"
+                | "HYPERTABLE_SWEEP_ALL_EXPIRED" | "HYPERTABLE_SET_TTL"
+                | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
+                | "MODEL_REGISTER" | "MODEL_DROP" | "RED.LCA"
+        )
 }
 
 /// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue
@@ -293,15 +431,26 @@ fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) 
     });
 }
 
+fn extract_point_entity_id(filter: &Option<Filter>) -> Option<u64> {
+    // A point shortcut returns the record without evaluating residual predicates.
+    if matches!(filter, Some(Filter::Compare { .. })) {
+        extract_entity_id_from_filter(filter)
+    } else {
+        None
+    }
+}
+
 fn resolve_table_row_by_logical_id(
     db: &RedDB,
     table: &str,
     logical_id: EntityId,
-) -> Option<UnifiedEntity> {
+) -> RedDBResult<Option<UnifiedEntity>> {
     let store = db.store();
-    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot)
-        .resolve_logical_id(&store, table, logical_id)
+    // The resident version map does not cover rows evicted by a checkpoint.
+    let entity =
+        crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
+            .try_resolve_logical_id(&store, table, logical_id)?;
+    Ok(entity.filter(|entity| db.entity_visible_at_read(table, entity)))
 }
 
 pub(super) use reddb_engine::query::runtime::field_resolution::runtime_record_has_document_capability;
@@ -337,7 +486,7 @@ fn select_item_is_source_free_scalar(item: &SelectItem) -> bool {
     }
 }
 
-fn expr_is_source_free(expr: &Expr) -> bool {
+pub(super) fn expr_is_source_free(expr: &Expr) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Parameter { .. } => true,
         Expr::Column { .. } => false,
@@ -399,7 +548,8 @@ fn project_scalar_via_evaluator(
     source: &UnifiedRecord,
 ) -> RedDBResult<UnifiedRecord> {
     let empty_row: &dyn evaluator::Row = &|_: &FieldRef| -> Option<Value> { None };
-    let mut record = UnifiedRecord::new();
+    let mut columns = Vec::with_capacity(projections.len());
+    let mut values = Vec::with_capacity(projections.len());
     for (item, proj) in items.iter().zip(projections.iter()) {
         let SelectItem::Expr { expr, .. } = item else {
             continue;
@@ -448,9 +598,15 @@ fn project_scalar_via_evaluator(
         } else {
             value
         };
-        record.set(&col_name, value);
+        columns.push(std::sync::Arc::from(col_name));
+        values.push(value);
     }
-    Ok(record)
+    // SQL projections can repeat a label. Keep each evaluated value in its
+    // own slot so positional consumers can return both without renaming them.
+    Ok(UnifiedRecord::with_schema(
+        std::sync::Arc::new(columns),
+        values,
+    ))
 }
 
 /// Resolve the PG session-context functions (`CURRENT_USER`, `CURRENT_ROLE`,
@@ -531,11 +687,20 @@ pub(super) fn execute_runtime_canonical_expr_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     expr: &QueryExpr,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     match expr {
         QueryExpr::Table(table) => {
             if runtime.is_rls_enabled(&table.table)
-                || matches!(table.source, Some(reddb_rql::ast::TableSource::Subquery(_)))
+                || matches!(
+                    table.source,
+                    Some(
+                        reddb_rql::ast::TableSource::Subquery(_)
+                            | reddb_rql::ast::TableSource::SetOperation { .. }
+                            | reddb_rql::ast::TableSource::Values { .. }
+                            | reddb_rql::ast::TableSource::Unnest { .. }
+                    )
+                )
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.
@@ -545,6 +710,7 @@ pub(super) fn execute_runtime_canonical_expr_node(
             let table_alias = table.alias.as_deref().unwrap_or(table_name);
             let context = RuntimeTableExecutionContext {
                 query: table,
+                candidate_ids: None,
                 table_name,
                 table_alias,
             };

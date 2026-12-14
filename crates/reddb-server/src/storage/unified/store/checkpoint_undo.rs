@@ -57,7 +57,9 @@ impl StoreCommitCoordinator {
             let (_, record) = match item {
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    return validate_incomplete_wal_tail(&mut records, &journal);
+                    // The epoch may still be pending: restore its images below.
+                    validate_incomplete_wal_tail(&mut records, &journal)?;
+                    break;
                 }
                 Err(error) => {
                     return Err(invalid(&format!("incomplete checkpoint undo WAL: {error}")))
@@ -136,7 +138,11 @@ impl StoreCommitCoordinator {
         }
 
         for item in WalReader::open(wal_path)?.iter() {
-            let (_, record) = item?;
+            let (_, record) = match item {
+                // The torn frame the validation above accepted.
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                item => item?,
+            };
             if let WalRecord::FullPageImage {
                 page_id,
                 ckpt_epoch,
@@ -421,24 +427,41 @@ mod tests {
                         "validate all images before restoring any page"
                     );
                 }
-                let mut truncated = baseline_wal.clone();
+                // A WAL that ends inside a frame written beside the pending
+                // epoch (a page image, or a commit batch) describes no write the
+                // file holds: the store recovers as from the WAL before it.
                 let frame = original_image.encode();
-                truncated.extend_from_slice(&frame[..frame.len() / 2]);
-                std::fs::write(&wal_path, truncated).expect("incomplete undo WAL");
-                assert!(UnifiedStore::open_with_config(&path, config()).is_err());
-                let mut partial_sql = baseline_wal.clone();
                 let sql_frame = WalRecord::TxCommitBatch {
                     tx_id: 8,
                     actions: vec![],
                 }
                 .encode();
-                partial_sql.extend_from_slice(&sql_frame[..17]);
-                std::fs::write(&wal_path, &partial_sql).expect("incomplete SQL during undo");
-                assert!(UnifiedStore::open_with_config(&path, config()).is_err());
-                assert_eq!(
-                    std::fs::read(&wal_path).expect("preserved WAL"),
-                    partial_sql
-                );
+                for tail in [&frame[..frame.len() / 2], &sql_frame[..17]] {
+                    let torn_directory = tempfile::tempdir().expect("torn tail fixture");
+                    let torn_path = torn_directory.path().join("torn.rdb");
+                    let torn_wal_path = reddb_file::layout::unified_wal_path(&torn_path);
+                    std::fs::create_dir_all(torn_wal_path.parent().expect("WAL parent"))
+                        .expect("torn support directory");
+                    std::fs::write(&torn_path, &baseline_pages).expect("copy pages");
+                    let mut torn = baseline_wal.clone();
+                    torn.extend_from_slice(tail);
+                    std::fs::write(&torn_wal_path, &torn).expect("torn WAL");
+                    let recovered = UnifiedStore::open_with_config(&torn_path, config())
+                        .expect("a torn WAL tail recovers");
+                    assert_eq!(recovered.get_collection("rows").expect("rows").count(), 32);
+                    for id in 1..=32 {
+                        assert_eq!(
+                            recovered
+                                .get("rows", EntityId::new(id))
+                                .expect("row after a torn tail")
+                                .data
+                                .as_row()
+                                .expect("row")
+                                .columns,
+                            row(id, 2).data.as_row().expect("expected row").columns
+                        );
+                    }
+                }
                 assert_eq!(
                     std::fs::read(&path).expect("unchanged pages"),
                     baseline_pages

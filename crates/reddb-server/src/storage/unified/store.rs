@@ -39,6 +39,8 @@ use crate::physical::{ManifestEvent, ManifestEventKind};
 use crate::storage::engine::pager::PagerError;
 use crate::storage::engine::{BTree, BTreeError, Pager, PagerConfig, PhysicalFileHeader};
 use crate::storage::primitives::encoding::read_varu64;
+use reddb_engine::storage::metadata_codec::serialize_paged_entity_record_with_compression;
+pub(crate) use reddb_engine::storage::metadata_codec::DenseCheckpointRows;
 use reddb_types::types::Value;
 
 pub(crate) fn trace_startup_phase(path: &Path, phase: &'static str, started: std::time::Instant) {
@@ -263,9 +265,35 @@ struct CheckpointVersion {
     deferred_rows: Option<Arc<Vec<EntityId>>>,
     /// The resident image includes rows omitted or normalized in the checkpoint.
     has_unprojected_rows: bool,
+    /// Set when a checkpoint left this collection where the previous one
+    /// published it because a reader held it: this version is that previous
+    /// one, and the next delta covers every change since.
+    publication_deferral: Option<checkpoint_delta::PublicationDeferral>,
 }
 
 impl CheckpointVersion {
+    /// This version, kept by a checkpoint that defers the collection again.
+    fn deferred_again(&self) -> Self {
+        Self {
+            manager: self.manager.clone(),
+            segments: self.segments.clone(),
+            visibility_revision: self.visibility_revision,
+            untracked_visibility_revision: self.untracked_visibility_revision,
+            excluded_xids: Arc::clone(&self.excluded_xids),
+            pending_vault: Arc::clone(&self.pending_vault),
+            format_version: self.format_version,
+            deferred_rows: self.deferred_rows.clone(),
+            has_unprojected_rows: self.has_unprojected_rows,
+            publication_deferral: Some(
+                self.publication_deferral
+                    .as_ref()
+                    .map_or_else(checkpoint_delta::PublicationDeferral::first, |deferral| {
+                        deferral.again()
+                    }),
+            ),
+        }
+    }
+
     fn remember_deferred_row(&mut self, id: EntityId) {
         self.has_unprojected_rows = true;
         let Some(rows) = self.deferred_rows.as_mut() else {
@@ -278,6 +306,8 @@ impl CheckpointVersion {
         }
     }
 }
+
+type CheckpointCompression = Box<dyn Fn(&str) -> Option<DenseCheckpointRows> + Send + Sync>;
 
 /// Unified storage for tables, graphs, and vectors
 ///
@@ -343,7 +373,21 @@ pub struct UnifiedStore {
     recovery_xid_summary: RwLock<Option<recovery_xid::RecoveryXidSummary>>,
     /// Reuse only a successfully published generation with the same live rows.
     checkpoint_versions: RwLock<HashMap<String, CheckpointVersion>>,
+    /// Rows background maintenance changed in each collection since the last
+    /// checkpoint, which it must not outrun: see `maintenance_allowance`.
+    maintenance_spent: parking_lot::Mutex<HashMap<String, checkpoint_delta::MaintenanceSpend>>,
+    /// When `collection_outgrowing_its_delta` last looked, and when a
+    /// checkpoint was last taken, and warned about, for that reason (unix ms).
+    delta_sampled_ms: std::sync::atomic::AtomicU64,
+    volume_checkpoint_ms: std::sync::atomic::AtomicU64,
+    volume_warned_ms: std::sync::atomic::AtomicU64,
+    /// Large collections with no rows on disk whose first publication was
+    /// asked for by volume: how many times, and when last.
+    first_publications: parking_lot::Mutex<HashMap<String, (u8, u64)>>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
+    /// Collections checkpoints left unpublished because a reader held them,
+    /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
+    reader_deferrals: checkpoint_delta::ReaderDeferrals,
     /// `red.config` values already read, valid for one state of that
     /// collection. Statements consult configuration on every execution and
     /// must not queue behind the publication fence to do it.
@@ -357,6 +401,10 @@ pub struct UnifiedStore {
     /// Epoch in the durable catalog and the epoch being published, if any.
     ownership_catalog_epoch: AtomicU64,
     ownership_active_epoch: AtomicU64,
+    /// True after a whole-database `VACUUM FULL` finishes with zero free pages
+    /// and zero retired/deferred pages; cleared by any subsequent non-compact
+    /// checkpoint or reopen so repeat no-op `VACUUM FULL` calls return early.
+    full_compact_clean: std::sync::atomic::AtomicBool,
     /// Detached artifact pages stay unavailable until native metadata is durable.
     detached_native_blob_pages: parking_lot::Mutex<std::collections::BTreeSet<u32>>,
     /// Logical store WAL / grouped durability coordinator for paged mode.
@@ -388,6 +436,7 @@ pub struct UnifiedStore {
     /// this, aborted physical versions are reopened as committed rows.
     pub(crate) snapshot_manager:
         std::sync::OnceLock<Arc<crate::storage::transaction::snapshot::SnapshotManager>>,
+    pub(crate) checkpoint_compression: std::sync::OnceLock<CheckpointCompression>,
     embedded_commit_session: std::sync::OnceLock<crate::storage::embedded::EmbeddedCommitSession>,
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
@@ -418,6 +467,8 @@ mod checkpoint_cold_append;
 mod checkpoint_delta;
 mod checkpoint_wal;
 mod commit;
+#[cfg(test)]
+mod commit_bench;
 mod config_keys;
 mod impl_entities;
 mod impl_file;
@@ -425,7 +476,25 @@ mod impl_native_a;
 mod impl_native_b;
 mod impl_native_c;
 mod impl_pages;
+#[cfg(test)]
+pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
+#[cfg(test)]
+pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
+pub(crate) use checkpoint_delta::{
+    volume_checkpoint_deferral_enabled, CheckpointDeferralStats, ReaderDeferral,
+    DEFERRING_READER_PATIENCE,
+};
+#[cfg(test)]
+pub(crate) use checkpoint_delta::{
+    DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
+};
+pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
+#[cfg(test)]
+pub(crate) use impl_pages::{
+    arm_checkpoint_kill, set_checkpoint_hook, take_deferred_collections,
+    take_republished_collections,
+};
 
 /// Identity of the `red.config` contents a cached read was taken from: the
 /// collection itself, its published base and that base's read allowance, its
@@ -434,6 +503,12 @@ pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 type ConfigStamp = (usize, Option<u32>, Option<usize>, usize, Vec<(u64, u64)>);
 
 impl UnifiedStore {
+    fn dense_checkpoint_rows(&self, name: &str) -> Option<DenseCheckpointRows> {
+        self.checkpoint_compression
+            .get()
+            .and_then(|select| select(name))
+    }
+
     /// The collections under version control, read once per state of the VCS
     /// settings collection `settings`.
     pub(crate) fn versioned_collections_cached<E>(
@@ -469,8 +544,13 @@ mod impl_vault_import;
 mod key_index;
 mod keyed_write;
 mod result_cache_epoch;
+pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
-pub(crate) use row_publication::RowPublication;
+mod wal_archive_tap;
+pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
+pub(crate) use wal_archive_tap::{
+    SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
+};
 mod mvcc_reclaim;
 pub(crate) use mvcc_reclaim::MvccReclaimCursor;
 pub(crate) mod count_index;
@@ -479,7 +559,7 @@ mod recovery_xid;
 pub mod secondary_index;
 
 pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
-use self::commit::{StoreCommitCoordinator, StoreWalAction};
+use self::commit::StoreCommitCoordinator;
 use self::native_helpers::*;
 
 #[cfg(test)]

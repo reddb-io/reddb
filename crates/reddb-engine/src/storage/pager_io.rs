@@ -104,6 +104,33 @@ pub fn write_page<F: VfsFile>(file: &mut F, page_id: u32, page: &Page) -> Result
     Ok(())
 }
 
+/// Only homes covered by an unpublished reservation or a durable before-image.
+/// Leave gaps, DWB frames and all publication barriers to the caller.
+pub(super) fn write_unpublished_pages<F: VfsFile>(
+    file: &mut F,
+    pages: &[(u32, &Page)],
+) -> Result<(), PagerIoError> {
+    const MAX_RUN: usize = 1024 * 1024 / PAGE_SIZE;
+    let mut buf = Vec::new();
+    for run in pages.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+        for chunk in run.chunks(MAX_RUN) {
+            let (first, page) = chunk[0];
+            if chunk.len() == 1 {
+                write_page(file, first, page)?;
+                continue;
+            }
+            buf.clear();
+            buf.reserve_exact(chunk.len() * PAGE_SIZE);
+            for (_, page) in chunk {
+                buf.extend_from_slice(page.as_bytes());
+            }
+            file.seek(SeekFrom::Start(u64::from(first) * PAGE_SIZE as u64))?;
+            file.write_all(&buf)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn read_superblock_zone<F: VfsFile>(
     file: &mut F,
 ) -> Result<[u8; PAGED_SUPERBLOCK_ZONE_SIZE], PagerIoError> {
@@ -179,24 +206,28 @@ pub fn dwb_zone_is_clear(buffer: &[u8]) -> bool {
 /// With DWB enabled: stage+sync and home pages+sync for each bounded frame,
 /// then clear+sync once. With DWB disabled, the caller's proven atomic-write
 /// policy applies.
-pub fn write_pages<F: VfsFile>(
+pub fn write_pages<F: VfsFile, P: std::borrow::Borrow<Page>>(
     file: &mut F,
-    pages: &[(u32, Page)],
+    pages: &[(u32, P)],
     double_write: bool,
 ) -> Result<(), PagerIoError> {
+    if pages.is_empty() {
+        return Ok(());
+    }
     if !double_write {
         for (page_id, page) in pages {
-            write_page(file, *page_id, page)?;
+            write_page(file, *page_id, page.borrow())?;
         }
         return Ok(());
     }
 
-    let protected = dwb_publication::enabled(file)?;
+    let mut authority = dwb_publication::authority(file)?;
+    let protected = authority.is_some();
     for chunk in pages.chunks(DWB_MAX_PAGES_PER_FRAME.max(1)) {
         let buffer = reddb_file::encode_paged_dwb_frame(
             chunk
                 .iter()
-                .map(|(page_id, page)| (*page_id, page.as_bytes())),
+                .map(|(page_id, page)| (*page_id, page.borrow().as_bytes())),
         );
         assert!(buffer.len() <= DWB_ZONE_BYTES, "DWB frame fits its zone");
         let mut publication = protected.then(|| dwb_publication::publication(&buffer));
@@ -212,27 +243,27 @@ pub fn write_pages<F: VfsFile>(
                 ));
             }
         }
-        if let Some(publication) = publication {
-            dwb_publication::publish(file, publication)?;
+        if let (Some(auth), Some(publication)) = (authority.as_mut(), publication) {
+            auth.publish_both(file, publication)?;
         }
         file.seek(SeekFrom::Start(dwb_zone_offset()))?;
         file.write_all(&buffer)?;
         file.sync_all()?;
-        if let Some(publication) = publication.as_mut() {
+        if let (Some(auth), Some(publication)) = (authority.as_mut(), publication.as_mut()) {
             publication.phase = reddb_file::file_format::DwbPhase::Ready;
-            dwb_publication::publish(file, *publication)?;
+            auth.publish_ready_single(file, *publication)?;
         }
         for (page_id, page) in chunk {
-            write_page(file, *page_id, page)?;
+            write_page(file, *page_id, page.borrow())?;
         }
         file.sync_all()?;
-        if let Some(publication) = publication {
+        if let (Some(auth), Some(publication)) = (authority.as_mut(), publication) {
             // A live writer started with a recovered zone and overwrote only
             // this prefix. Include the last partial page when restoring it.
             let dirty_pages = publication
                 .frame_bytes
                 .div_ceil(u32::try_from(PAGE_SIZE).expect("page size fits u32"));
-            dwb_publication::consume(file, publication, dirty_pages)?;
+            auth.consume(file, publication, dirty_pages)?;
         }
     }
     // Legacy frames' home pages are durable before the next frame replaces their
@@ -240,7 +271,7 @@ pub fn write_pages<F: VfsFile>(
     // discard an incomplete new one: neither can lose those durable homes.
     // Only the final legacy frame needs clearing before returning to the owner.
     // Guarded frames fence Consumed and clear before the next Preparing phase.
-    if !protected && !pages.is_empty() {
+    if !protected {
         clear_dwb_zone(file)?;
     }
     Ok(())

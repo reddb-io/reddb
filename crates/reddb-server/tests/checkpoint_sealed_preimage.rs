@@ -77,6 +77,12 @@ fn qualify_preimage(seal_before_update: bool) {
         .store()
         .get_collection("checkpoint_payload")
         .expect("collection");
+    // The trees the baseline retired are freed by the next publication, one
+    // checkpoint later: walk them here so that the reads counted below are
+    // those of the pre-image relocation.
+    runtime
+        .checkpoint()
+        .expect("checkpoint that frees the baseline's trees");
     let (preimage_id, sequence_before) = identity(&runtime, 999);
     assert!(sequence_before > 0);
     if seal_before_update {

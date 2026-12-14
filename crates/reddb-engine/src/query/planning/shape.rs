@@ -1,7 +1,9 @@
+use crate::query::parameters::bind_available_parameters;
 use reddb_rql::ast::{
-    Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, JoinQuery, NodePattern,
-    NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter, QueryExpr, SelectItem,
-    TableQuery, TableSource, VectorQuery, VectorSource,
+    DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, InsertQuery,
+    JoinQuery, NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter,
+    QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp, UpdateQuery, VectorQuery,
+    VectorSource,
 };
 use reddb_rql::sql_lowering::{
     expr_to_filter, filter_to_expr, projection_from_literal, PARAMETER_PROJECTION_PREFIX,
@@ -79,6 +81,15 @@ fn parameterize_query_expr_inner(expr: &QueryExpr, next_index: &mut usize) -> Op
         QueryExpr::Hybrid(query) => Some(QueryExpr::Hybrid(parameterize_hybrid_query(
             query, next_index,
         )?)),
+        QueryExpr::Insert(query) => Some(QueryExpr::Insert(parameterize_insert_query(
+            query, next_index,
+        )?)),
+        QueryExpr::Update(query) => Some(QueryExpr::Update(parameterize_update_query(
+            query, next_index,
+        )?)),
+        QueryExpr::Delete(query) => Some(QueryExpr::Delete(parameterize_delete_query(
+            query, next_index,
+        )?)),
         _ => None,
     }
 }
@@ -100,9 +111,16 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
     }
     let source = match &query.source {
         Some(TableSource::Name(name)) => Some(TableSource::Name(name.clone())),
+        Some(other @ (TableSource::Values { .. } | TableSource::Recursive { .. })) => {
+            Some(other.clone())
+        }
+        // The parameters of a FROM expression follow the SELECT arguments
+        // in SQL, while this legacy shape walker visits the source first.
+        Some(TableSource::Unnest { .. }) => return None,
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             parameterize_query_expr_inner(inner, next_index)?,
         ))),
+        Some(TableSource::SetOperation { .. }) => return None,
         // Table-valued functions have no parameterizable subexpressions
         // (identifier args only); preserve them verbatim (issue #795). The
         // inline-graph form (issue #799) is likewise preserved verbatim — its
@@ -178,6 +196,20 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         as_of: query.as_of.clone(),
         sessionize: query.sessionize.clone(),
         distinct: query.distinct,
+        distinct_on: query
+            .distinct_on
+            .iter()
+            .map(|expr| parameterize_expr(expr, next_index))
+            .collect(),
+        grouping_sets: query
+            .grouping_sets
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|expr| parameterize_expr(expr, next_index))
+                    .collect()
+            })
+            .collect(),
     })
 }
 
@@ -208,8 +240,31 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
         Expr::Literal { value, span } => {
             let index = *next_index;
             *next_index += 1;
-            let _ = value;
-            Expr::Parameter { index, span: *span }
+            let param = Expr::Parameter { index, span: *span };
+            // `normalize_cache_key` / `normalize_and_extract` keep unary `-` in
+            // the cache key (`-?`) and bind only the unsigned positive literal.
+            // Parsers that fold `-5` into `Expr::Literal(-5)` (such as
+            // `parse_filter` and `parse_between_bound`) would otherwise lose the
+            // minus sign on warm plan-cache hits and bind `+9` for `-9`.
+            let folded_negative = matches!(
+                value,
+                Value::Integer(n) if *n < 0
+            ) || matches!(
+                value,
+                Value::BigInt(n) if *n < 0
+            ) || matches!(
+                value,
+                Value::Float(f) if f.is_sign_negative()
+            );
+            if folded_negative {
+                Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(param),
+                    span: *span,
+                }
+            } else {
+                param
+            }
         }
         Expr::Column { .. } | Expr::Parameter { .. } => expr.clone(),
         Expr::BinaryOp { op, lhs, rhs, span } => Expr::BinaryOp {
@@ -236,7 +291,29 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| parameterize_expr(arg, next_index))
+                .enumerate()
+                .map(|(index, arg)| match arg {
+                    _ if index == 0
+                        && matches!(
+                            name.as_str(),
+                            reddb_types::sql_array::ARRAY_CONSTRUCTOR
+                                | reddb_types::sql_array::ARRAY_CAST
+                        ) =>
+                    {
+                        arg.clone()
+                    }
+                    Expr::Subquery { query, span } if name == reddb_rql::ast::EXISTS_EXPR => {
+                        parameterize_query_expr_inner(&query.query, next_index)
+                            .map(|query| Expr::Subquery {
+                                query: reddb_rql::ast::ExprSubquery {
+                                    query: Box::new(query),
+                                },
+                                span: *span,
+                            })
+                            .unwrap_or_else(|| arg.clone())
+                    }
+                    _ => parameterize_expr(arg, next_index),
+                })
                 .collect(),
             span: *span,
         },
@@ -311,8 +388,239 @@ fn bind_query_expr_inner(expr: &QueryExpr, binds: &[Value]) -> Option<QueryExpr>
         QueryExpr::Path(query) => Some(QueryExpr::Path(bind_path_query(query, binds)?)),
         QueryExpr::Vector(query) => Some(QueryExpr::Vector(bind_vector_query(query, binds)?)),
         QueryExpr::Hybrid(query) => Some(QueryExpr::Hybrid(bind_hybrid_query(query, binds)?)),
+        QueryExpr::Insert(query) => Some(QueryExpr::Insert(bind_insert_query(query, binds)?)),
+        QueryExpr::Update(query) => Some(QueryExpr::Update(bind_update_query(query, binds)?)),
+        QueryExpr::Delete(query) => Some(QueryExpr::Delete(bind_delete_query(query, binds)?)),
         _ => None,
     }
+}
+
+fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Option<InsertQuery> {
+    // Only parameterize single-row INSERTs without extra literal-bearing
+    // clauses (SELECT source, ON CONFLICT, RETURNING, TTL, EXPIRES AT,
+    // METADATA, AUTO_EMBED) so lexical literal order matches
+    // `normalize_and_extract` 1:1.
+    if query.source.is_some()
+        || query.on_conflict.is_some()
+        || query.returning.is_some()
+        || query.ttl_ms.is_some()
+        || query.expires_at_ms.is_some()
+        || !query.with_metadata.is_empty()
+        || query.auto_embed.is_some()
+        || query.values.len() > 1
+        || query.value_exprs.len() > 1
+    {
+        return None;
+    }
+    let parameterized_row: Vec<Expr> = if let Some(expr_row) = query.value_exprs.first() {
+        if expr_row.is_empty() {
+            return None;
+        }
+        expr_row
+            .iter()
+            .map(|expr| parameterize_expr(expr, next_index))
+            .collect()
+    } else if let Some(val_row) = query.values.first() {
+        if val_row.is_empty() {
+            return None;
+        }
+        val_row
+            .iter()
+            .map(|val| {
+                parameterize_expr(
+                    &Expr::Literal {
+                        value: val.clone(),
+                        span: Default::default(),
+                    },
+                    next_index,
+                )
+            })
+            .collect()
+    } else {
+        return None;
+    };
+    Some(InsertQuery {
+        table: query.table.clone(),
+        entity_type: query.entity_type,
+        columns: query.columns.clone(),
+        value_exprs: vec![parameterized_row],
+        values: Vec::new(),
+        source: None,
+        on_conflict: None,
+        returning: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        auto_embed: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn bind_insert_query(query: &InsertQuery, binds: &[Value]) -> Option<InsertQuery> {
+    let expr_row = query.value_exprs.first()?;
+    let mut bound_exprs = Vec::with_capacity(expr_row.len());
+    let mut all_literals = true;
+    for expr in expr_row {
+        let bound = bind_expr(expr, binds)?;
+        if !matches!(bound, Expr::Literal { .. }) {
+            all_literals = false;
+        }
+        bound_exprs.push(bound);
+    }
+    let values = if all_literals {
+        vec![bound_exprs
+            .iter()
+            .map(|expr| match expr {
+                Expr::Literal { value, .. } => value.clone(),
+                _ => unreachable!(),
+            })
+            .collect()]
+    } else {
+        Vec::new()
+    };
+    Some(InsertQuery {
+        table: query.table.clone(),
+        entity_type: query.entity_type,
+        columns: query.columns.clone(),
+        value_exprs: vec![bound_exprs],
+        values,
+        source: None,
+        on_conflict: None,
+        returning: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        auto_embed: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Option<UpdateQuery> {
+    // Only parameterize simple single-table UPDATEs without extra literal-bearing
+    // clauses (FROM, TTL, EXPIRES AT, METADATA, RETURNING, CLAIM, ORDER BY, LIMIT)
+    // so lexical literal order matches `normalize_and_extract` 1:1.
+    if query.source.is_some()
+        || query.ttl_ms.is_some()
+        || query.expires_at_ms.is_some()
+        || !query.with_metadata.is_empty()
+        || query.returning.is_some()
+        || query.claim_limit.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.assignment_exprs.is_empty()
+    {
+        return None;
+    }
+    let assignment_exprs = query
+        .assignment_exprs
+        .iter()
+        .map(|(col, expr)| (col.clone(), parameterize_expr(expr, next_index)))
+        .collect();
+    let where_expr = query
+        .where_expr
+        .as_ref()
+        .map(|expr| parameterize_expr(expr, next_index))
+        .or_else(|| {
+            query
+                .filter
+                .as_ref()
+                .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
+        });
+    Some(UpdateQuery {
+        table: query.table.clone(),
+        source: None,
+        target: query.target,
+        assignment_exprs,
+        compound_assignment_ops: query.compound_assignment_ops.clone(),
+        assignments: Vec::new(),
+        where_expr,
+        filter: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        returning: None,
+        claim_limit: None,
+        claim_exact: false,
+        order_by: Vec::new(),
+        limit: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn bind_update_query(query: &UpdateQuery, binds: &[Value]) -> Option<UpdateQuery> {
+    let mut assignment_exprs = Vec::with_capacity(query.assignment_exprs.len());
+    let mut assignments = Vec::with_capacity(query.assignment_exprs.len());
+    let mut all_literal = true;
+    for (col, expr) in &query.assignment_exprs {
+        let bound = bind_expr(expr, binds)?;
+        if let Expr::Literal { value, .. } = &bound {
+            assignments.push((col.clone(), value.clone()));
+        } else {
+            all_literal = false;
+        }
+        assignment_exprs.push((col.clone(), bound));
+    }
+    if !all_literal {
+        assignments.clear();
+    }
+    let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
+    let filter = where_expr.as_ref().map(expr_to_filter);
+    Some(UpdateQuery {
+        table: query.table.clone(),
+        source: None,
+        target: query.target,
+        assignment_exprs,
+        compound_assignment_ops: query.compound_assignment_ops.clone(),
+        assignments,
+        where_expr,
+        filter,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        returning: None,
+        claim_limit: None,
+        claim_exact: false,
+        order_by: Vec::new(),
+        limit: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn parameterize_delete_query(query: &DeleteQuery, next_index: &mut usize) -> Option<DeleteQuery> {
+    if query.source.is_some() || query.returning.is_some() {
+        return None;
+    }
+    let where_expr = query
+        .where_expr
+        .as_ref()
+        .map(|expr| parameterize_expr(expr, next_index))
+        .or_else(|| {
+            query
+                .filter
+                .as_ref()
+                .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
+        });
+    Some(DeleteQuery {
+        table: query.table.clone(),
+        source: None,
+        where_expr,
+        filter: None,
+        returning: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn bind_delete_query(query: &DeleteQuery, binds: &[Value]) -> Option<DeleteQuery> {
+    let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
+    let filter = where_expr.as_ref().map(expr_to_filter);
+    Some(DeleteQuery {
+        table: query.table.clone(),
+        source: None,
+        where_expr,
+        filter,
+        returning: None,
+        suppress_events: query.suppress_events,
+    })
 }
 
 fn parameterize_vector_query(query: &VectorQuery, next_index: &mut usize) -> Option<VectorQuery> {
@@ -678,7 +986,14 @@ fn parameterize_join_query(query: &JoinQuery, next_index: &mut usize) -> Option<
         left: Box::new(parameterize_query_expr_inner(&query.left, next_index)?),
         right: Box::new(parameterize_query_expr_inner(&query.right, next_index)?),
         join_type: query.join_type,
+        lateral: query.lateral,
+        using_columns: query.using_columns.clone(),
         on: query.on.clone(),
+        group_by: query.group_by.clone(),
+        having: query
+            .having
+            .as_ref()
+            .map(|expr| parameterize_expr(expr, next_index)),
         filter: query
             .filter
             .as_ref()
@@ -690,6 +1005,8 @@ fn parameterize_join_query(query: &JoinQuery, next_index: &mut usize) -> Option<
             .collect::<Option<Vec<_>>>()?,
         limit: query.limit,
         offset: query.offset,
+        limit_param: query.limit_param,
+        offset_param: query.offset_param,
         return_items: query
             .return_items
             .iter()
@@ -708,11 +1025,18 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
         left: Box::new(bind_query_expr_inner(&query.left, binds)?),
         right: Box::new(bind_query_expr_inner(&query.right, binds)?),
         join_type: query.join_type,
+        lateral: query.lateral,
+        using_columns: query.using_columns.clone(),
         on: query.on.clone(),
-        filter: query
-            .filter
-            .as_ref()
-            .and_then(|filter| bind_filter(filter, binds)),
+        group_by: query.group_by.clone(),
+        having: match &query.having {
+            Some(expr) => Some(bind_expr(expr, binds)?),
+            None => None,
+        },
+        filter: match &query.filter {
+            Some(filter) => Some(bind_filter(filter, binds)?),
+            None => None,
+        },
         order_by: query
             .order_by
             .iter()
@@ -720,6 +1044,8 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
             .collect::<Option<Vec<_>>>()?,
         limit: query.limit,
         offset: query.offset,
+        limit_param: query.limit_param,
+        offset_param: query.offset_param,
         return_items: query
             .return_items
             .iter()
@@ -1229,6 +1555,42 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             bind_query_expr_inner(inner, binds)?,
         ))),
+        Some(TableSource::SetOperation {
+            left,
+            right,
+            operator,
+        }) => Some(TableSource::SetOperation {
+            left: Box::new(bind_available_parameters(left, binds).ok()?),
+            right: Box::new(bind_available_parameters(right, binds).ok()?),
+            operator: *operator,
+        }),
+        Some(TableSource::Recursive {
+            name,
+            columns,
+            anchor,
+            term,
+        }) => Some(TableSource::Recursive {
+            name: name.clone(),
+            columns: columns.clone(),
+            anchor: Box::new(bind_query_expr_inner(anchor, binds)?),
+            term: Box::new(bind_query_expr_inner(term, binds)?),
+        }),
+        Some(TableSource::Values { columns, rows }) => Some(TableSource::Values {
+            columns: columns.clone(),
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|expr| bind_expr(expr, binds)).collect())
+                .collect::<Option<_>>()?,
+        }),
+        Some(TableSource::Unnest {
+            column,
+            array,
+            ordinality,
+        }) => Some(TableSource::Unnest {
+            column: column.clone(),
+            ordinality: ordinality.clone(),
+            array: Box::new(bind_expr(array, binds)?),
+        }),
         // Table-valued functions take identifier args only — nothing to bind;
         // preserve them verbatim (issue #795). The inline-graph form (issue
         // #799) is preserved verbatim for the same reason (no plan params).
@@ -1252,10 +1614,7 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
             .iter()
             .map(|projection| bind_projection(projection, binds))
             .collect::<Option<Vec<_>>>()?,
-        where_expr: query
-            .where_expr
-            .as_ref()
-            .and_then(|expr| bind_expr(expr, binds)),
+        where_expr: bind_optional_expr(query.where_expr.as_ref(), binds)?,
         filter: None,
         group_by_exprs: query
             .group_by_exprs
@@ -1263,10 +1622,7 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
             .map(|expr| bind_expr(expr, binds))
             .collect::<Option<Vec<_>>>()?,
         group_by: Vec::new(),
-        having_expr: query
-            .having_expr
-            .as_ref()
-            .and_then(|expr| bind_expr(expr, binds)),
+        having_expr: bind_optional_expr(query.having_expr.as_ref(), binds)?,
         having: None,
         order_by: query
             .order_by
@@ -1281,6 +1637,20 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         as_of: query.as_of.clone(),
         sessionize: query.sessionize.clone(),
         distinct: query.distinct,
+        distinct_on: query
+            .distinct_on
+            .iter()
+            .map(|expr| bind_expr(expr, binds))
+            .collect::<Option<Vec<_>>>()?,
+        grouping_sets: query
+            .grouping_sets
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|expr| bind_expr(expr, binds))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()?,
     })
 }
 
@@ -1297,10 +1667,17 @@ fn bind_select_item(item: &SelectItem, binds: &[Value]) -> Option<SelectItem> {
 fn bind_order_by(clause: &OrderByClause, binds: &[Value]) -> Option<OrderByClause> {
     Some(OrderByClause {
         field: clause.field.clone(),
-        expr: clause.expr.as_ref().and_then(|expr| bind_expr(expr, binds)),
+        expr: bind_optional_expr(clause.expr.as_ref(), binds)?,
         ascending: clause.ascending,
         nulls_first: clause.nulls_first,
     })
+}
+
+fn bind_optional_expr(expr: Option<&Expr>, binds: &[Value]) -> Option<Option<Expr>> {
+    match expr {
+        Some(expr) => bind_expr(expr, binds).map(Some),
+        None => Some(None),
+    }
 }
 
 fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
@@ -1316,11 +1693,49 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             rhs: Box::new(bind_expr(rhs, binds)?),
             span: *span,
         }),
-        Expr::UnaryOp { op, operand, span } => Some(Expr::UnaryOp {
-            op: *op,
-            operand: Box::new(bind_expr(operand, binds)?),
-            span: *span,
-        }),
+        Expr::UnaryOp { op, operand, span } => {
+            let bound_operand = bind_expr(operand, binds)?;
+            if *op == UnaryOp::Neg {
+                if let Expr::Literal { value, .. } = &bound_operand {
+                    match value {
+                        Value::Integer(n) => {
+                            if let Some(neg) = n.checked_neg() {
+                                return Some(Expr::Literal {
+                                    value: Value::Integer(neg),
+                                    span: *span,
+                                });
+                            }
+                        }
+                        Value::BigInt(n) => {
+                            if let Some(neg) = n.checked_neg() {
+                                return Some(Expr::Literal {
+                                    value: Value::BigInt(neg),
+                                    span: *span,
+                                });
+                            }
+                        }
+                        Value::UnsignedInteger(n) if *n == i64::MIN.unsigned_abs() => {
+                            return Some(Expr::Literal {
+                                value: Value::Integer(i64::MIN),
+                                span: *span,
+                            });
+                        }
+                        Value::Float(f) => {
+                            return Some(Expr::Literal {
+                                value: Value::Float(-f),
+                                span: *span,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(Expr::UnaryOp {
+                op: *op,
+                operand: Box::new(bound_operand),
+                span: *span,
+            })
+        }
         Expr::Cast {
             inner,
             target,
@@ -1334,7 +1749,17 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| bind_expr(arg, binds))
+                .map(|arg| match arg {
+                    Expr::Subquery { query, span } if name == reddb_rql::ast::EXISTS_EXPR => {
+                        Some(Expr::Subquery {
+                            query: reddb_rql::ast::ExprSubquery {
+                                query: Box::new(bind_query_expr_inner(&query.query, binds)?),
+                            },
+                            span: *span,
+                        })
+                    }
+                    _ => bind_expr(arg, binds),
+                })
                 .collect::<Option<Vec<_>>>()?,
             span: *span,
         }),
@@ -1347,9 +1772,7 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
                 .iter()
                 .map(|(cond, value)| Some((bind_expr(cond, binds)?, bind_expr(value, binds)?)))
                 .collect::<Option<Vec<_>>>()?,
-            else_: else_
-                .as_ref()
-                .and_then(|expr| bind_expr(expr, binds).map(Box::new)),
+            else_: bind_optional_expr(else_.as_deref(), binds)?.map(Box::new),
             span: *span,
         }),
         Expr::IsNull {
@@ -1388,7 +1811,14 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             negated: *negated,
             span: *span,
         }),
-        Expr::Subquery { .. } => Some(expr.clone()),
+        Expr::Subquery { query, span } => Some(Expr::Subquery {
+            query: reddb_rql::ast::ExprSubquery {
+                // A scalar or IN subquery uses the parent statement's parameter
+                // numbers and may reference only a subset of that statement's binds.
+                query: Box::new(bind_available_parameters(&query.query, binds).ok()?),
+            },
+            span: *span,
+        }),
         Expr::WindowFunctionCall { .. } => Some(expr.clone()),
     }
 }
@@ -1445,6 +1875,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let prepared = parameterize_query_expr(&query).unwrap();
@@ -1479,6 +1911,46 @@ mod tests {
         assert_eq!(
             bound_table.columns,
             vec![Projection::Column("LIT:42".into())]
+        );
+    }
+
+    #[test]
+    fn folded_negative_literals_preserve_sign_on_rebind() {
+        let update = parse_multi("UPDATE ledger SET delta = -5 WHERE amount = -10").unwrap();
+        let prepared = parameterize_query_expr(&update).expect("parameterize update");
+        assert_eq!(prepared.parameter_count, 2);
+        // `normalize_and_extract` leaves `-` in the cache key (`-?`) and binds
+        // positive magnitudes `[9, 25]`.
+        let rebound = bind_parameterized_query(
+            &prepared.shape,
+            &[Value::Integer(9), Value::Integer(25)],
+            prepared.parameter_count,
+        )
+        .expect("rebind update");
+        let QueryExpr::Update(bound) = rebound else {
+            panic!("expected update query");
+        };
+        assert_eq!(
+            bound.assignments,
+            vec![("delta".to_string(), Value::Integer(-9))]
+        );
+        assert_eq!(
+            bound.where_expr,
+            Some(Expr::BinaryOp {
+                op: BinOp::Eq,
+                lhs: Box::new(Expr::Column {
+                    field: FieldRef::TableColumn {
+                        table: String::new(),
+                        column: "amount".to_string(),
+                    },
+                    span: reddb_rql::ast::Span::synthetic(),
+                }),
+                rhs: Box::new(Expr::Literal {
+                    value: Value::Integer(-25),
+                    span: reddb_rql::ast::Span::synthetic(),
+                }),
+                span: reddb_rql::ast::Span::synthetic(),
+            })
         );
     }
 }

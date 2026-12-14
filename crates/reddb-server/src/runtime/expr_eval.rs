@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::RedDB;
 use reddb_rql::ast::{Expr, FieldRef};
+use reddb_types::conditional::ConditionalFunction;
 use reddb_types::Value;
 
 /// Evaluate typed scalar-subquery literals without changing the original AST.
@@ -129,7 +130,16 @@ pub(super) fn try_evaluate_projection_function(
         arguments.to_vec(),
     );
     if let Some((expression, _)) = reddb_rql::sql_lowering::projection_to_expr(&projection) {
-        if expression_reads_context(&expression) {
+        if expression_requires_fallible_evaluation(&expression)
+            || matches!(
+                name.split(':')
+                    .next()
+                    .unwrap_or(name)
+                    .to_ascii_uppercase()
+                    .as_str(),
+                "CRON" | "CRON_NEXT" | "CRON_OVERLAPS"
+            )
+        {
             return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
         }
     }
@@ -138,15 +148,17 @@ pub(super) fn try_evaluate_projection_function(
     ))
 }
 
-fn expression_reads_context(expression: &Expr) -> bool {
+fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
         match expression {
             Expr::FunctionCall { name, args, .. } => {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
-                ) {
+                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
+                ) || ConditionalFunction::from_name(name).is_some()
+                    || reddb_types::sql_array::is_array_function(name)
+                {
                     return true;
                 }
                 pending.extend(args);
@@ -237,6 +249,35 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         }
     }
     fn evaluate_function(&self, name: &str, args: &[Value]) -> crate::RedDBResult<Option<Value>> {
+        if reddb_types::sql_array::is_array_function(name) {
+            return reddb_types::sql_array::evaluate_array_function(name, args)
+                .map(Some)
+                .map_err(|message| crate::RedDBError::Query(message.into()));
+        }
+        if name == "CRON_OCCURRENCES" {
+            return Err(crate::RedDBError::Query(
+                "cron_occurrences requires a top-level SELECT projection".into(),
+            ));
+        }
+        if matches!(name, "CRON" | "CRON_NEXT" | "CRON_OVERLAPS") {
+            return reddb_engine::query::runtime::value_functions::evaluate_cron_function(
+                name, args,
+            )
+            .map(Some)
+            .map_err(crate::RedDBError::Query);
+        }
+        if matches!(name, "CHR" | "SPLIT_PART") {
+            return reddb_engine::query::runtime::text::postgres_text_function(name, args)
+                .map_err(|message| crate::RedDBError::Query(message.into()));
+        }
+        if let Some(function) = ConditionalFunction::from_name(name) {
+            return function.evaluate(args).map(Some).ok_or_else(|| {
+                let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
+                crate::RedDBError::Query(format!(
+                    "{name} cannot compare arguments of types {argument_types:?}",
+                ))
+            });
+        }
         Ok(
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
                 self, name, args,
@@ -1408,7 +1449,7 @@ fn dispatch_builtin_function(name: &str, args: &[Value]) -> Option<Value> {
 struct NativeValueFunctionHost;
 impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for NativeValueFunctionHost {
     fn current_unix_ms(&self) -> i64 {
-        reddb_engine::query::runtime::temporal::current_unix_ms()
+        super::sql_transaction_timestamp_ms()
     }
     fn fallback_function(&self, name: &str, args: &[Value]) -> Option<Value> {
         match name {
@@ -1691,23 +1732,12 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
-            value,
-            Value::Money {
-                asset_code: "BTC".to_string(),
-                minor_units: 125,
-                scale: 3,
-            }
-        );
+        assert_eq!(value, Value::money("BTC", 125, 3));
     }
 
     #[test]
     fn test_money_extractors() {
-        let money = Value::Money {
-            asset_code: "USDT".to_string(),
-            minor_units: 12345,
-            scale: 2,
-        };
+        let money = Value::money("USDT", 12345, 2);
         assert_eq!(
             dispatch_builtin_function("MONEY_ASSET", std::slice::from_ref(&money)).unwrap(),
             Value::AssetCode("USDT".to_string())

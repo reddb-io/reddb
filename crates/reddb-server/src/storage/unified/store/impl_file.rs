@@ -19,6 +19,13 @@ impl UnifiedStore {
         self.resident.next_entity_id()
     }
 
+    /// Lock-free atomic snapshot of the current entity-ID counter (for
+    /// read-path memory-accounting staleness detection).
+    #[inline]
+    pub(crate) fn next_entity_id_snapshot(&self) -> u64 {
+        self.resident.next_entity_id.load(Ordering::Acquire)
+    }
+
     /// Reserve `n` contiguous global entity IDs with one fetch_add.
     /// Caller assigns `id = EntityId::new(start + i)` per entity.
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {
@@ -27,6 +34,12 @@ impl UnifiedStore {
 
     pub(crate) fn register_entity_id(&self, id: EntityId) {
         self.resident.register_entity_id(id)
+    }
+
+    /// Assign a 16-bit node prefix (`1..=65535`) so concurrent cluster writers
+    /// allocate globally collision-free `EntityId`s.
+    pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
+        self.resident.set_cluster_entity_id_prefix(node_tag);
     }
 
     /// Load store from binary file
@@ -54,8 +67,9 @@ impl UnifiedStore {
 
     pub(crate) fn load_from_bytes_with_config(
         buf: &[u8],
-        config: UnifiedStoreConfig,
+        mut config: UnifiedStoreConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        config.manager_config.track_checkpoint_mutations = false;
         let (resident, version) =
             reddb_engine::storage::resident_store::ResidentStore::from_snapshot(
                 buf,
@@ -66,7 +80,9 @@ impl UnifiedStore {
         let mut store = Self::with_config(config);
         store.resident = resident;
         store.note_result_cache_snapshot_version(version);
-        store.set_format_version(version.max(STORE_VERSION_CURRENT));
+        // The snapshot envelope has its own version. New logical records
+        // (including WAL and Vault exports) use the current entity schema.
+        store.set_format_version(STORE_VERSION_CURRENT);
         store.load_result_cache_epoch()?;
 
         Ok(store)
@@ -89,10 +105,14 @@ impl UnifiedStore {
             || (0, Default::default()),
             |manager| manager.checkpoint_excluded_state(),
         );
-        self.resident
-            .snapshot_bytes(&pending_vault_versions, &excluded, || {
+        self.resident.snapshot_bytes_with_compression(
+            &pending_vault_versions,
+            &excluded,
+            |name| self.dense_checkpoint_rows(name),
+            || {
                 self.set_format_version(STORE_VERSION_CURRENT);
-            })
+            },
+        )
     }
 
     /// Read entity using the canonical native/browser logical codec.
@@ -206,18 +226,18 @@ mod aux_metadata_dump_tests {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
         store
             .insert_auto(
-                "red_config",
+                "red_queue_meta",
                 UnifiedEntity::table_row(
                     EntityId::new(1),
-                    "red_config",
+                    "red_queue_meta",
                     1,
                     vec![Value::text("preserved")],
                 ),
             )
             .expect("config row");
         let mut legacy = store.to_binary_dump_bytes();
-        let canonical = b"red.config";
-        let old = b"red_config";
+        let canonical = b"red.queue.meta";
+        let old = b"red_queue_meta";
         let mut replacements = 0;
         for offset in 0..=legacy.len() - canonical.len() {
             if &legacy[offset..offset + canonical.len()] == canonical {
@@ -233,14 +253,17 @@ mod aux_metadata_dump_tests {
         reddb_file::append_native_store_crc32_footer(&mut legacy);
 
         let migrated = UnifiedStore::load_from_bytes(&legacy).expect("legacy snapshot");
-        assert_eq!(migrated.list_collections(), vec!["red.config".to_string()]);
+        assert_eq!(
+            migrated.list_collections(),
+            vec!["red.queue.meta".to_string()]
+        );
         assert_eq!(
             migrated
-                .get("red.config", EntityId::new(1))
+                .get("red.queue.meta", EntityId::new(1))
                 .expect("preserved row")
                 .kind
                 .collection(),
-            "red.config"
+            "red.queue.meta"
         );
         let republished = migrated.to_binary_dump_bytes();
         assert!(
@@ -270,14 +293,14 @@ mod aux_metadata_dump_tests {
                         series: "cpu_metrics".to_string(),
                         metric: "cpu.idle".to_string(),
                     })),
-                    EntityData::TimeSeries(crate::storage::TimeSeriesData {
+                    EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                         metric: "cpu.idle".to_string(),
                         series_id: None,
                         timestamp_ns,
                         value: 94.8,
                         tags: tags.clone(),
                         fields: HashMap::new(),
-                    }),
+                    })),
                 );
                 UnifiedStore::serialize_entity_record(&entity, None, reddb_file::STORE_VERSION_V10)
                     .len()
@@ -309,7 +332,7 @@ mod aux_metadata_dump_tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(dictionary_fields),
+                named: Some(Box::new(dictionary_fields)),
                 schema: None,
             }),
         );
@@ -324,14 +347,14 @@ mod aux_metadata_dump_tests {
                             series: "cpu_metrics".to_string(),
                             metric: "cpu.idle".to_string(),
                         })),
-                        EntityData::TimeSeries(crate::storage::TimeSeriesData {
+                        EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                             metric: "cpu.idle".to_string(),
                             series_id: Some(0),
                             timestamp_ns,
                             value: 94.8,
                             tags: HashMap::new(),
                             fields: HashMap::new(),
-                        }),
+                        })),
                     );
                     UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11).len()
                 })

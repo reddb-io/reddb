@@ -7,23 +7,33 @@ use super::super::*;
 use super::policy_columns::*;
 use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
-use reddb_rql::ast::TableSource;
+use reddb_rql::ast::{Expr, TableSource};
 
 impl RedDBRuntime {
     /// Apply table-level read authorization and RLS rewriting for a
     /// relational SELECT leaf.
     pub(crate) fn authorize_relational_table_select(
         &self,
-        mut table: TableQuery,
+        table: TableQuery,
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<Option<TableQuery>> {
-        if let Some(TableSource::Subquery(inner)) = table.source.take() {
-            let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+        self.authorize_relational_table_select_with_columns(table, frame, Default::default())
+    }
+
+    pub(in crate::runtime) fn authorize_relational_table_select_with_columns(
+        &self,
+        mut table: TableQuery,
+        frame: &dyn super::super::statement_frame::ReadFrame,
+        columns: BTreeSet<String>,
+    ) -> RedDBResult<Option<TableQuery>> {
+        if let Some(TableSource::Subquery(inner)) = &mut table.source {
+            let authorized_inner =
+                self.authorize_relational_select_expr((**inner).clone(), frame)?;
             table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
             return Ok(Some(table));
         }
 
-        self.check_table_column_projection_authz(&table, frame)?;
+        self.check_table_column_projection_authz_with_columns(&table, frame, columns)?;
 
         if self.inner.rls_enabled_tables.read().contains(&table.table) {
             return Ok(inject_rls_filters(self, frame, table));
@@ -39,6 +49,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<JoinQuery>> {
         self.check_join_column_projection_authz(&join, frame)?;
         join.left = Box::new(self.authorize_relational_join_child(*join.left, frame)?);
+        if join.lateral {
+            // Each side enters the normal read path before evaluating a
+            // correlated expression, including any row policy on the left.
+            return Ok(Some(join));
+        }
         join.right = Box::new(self.authorize_relational_join_child(*join.right, frame)?);
         Ok(inject_rls_into_join(self, frame, join))
     }
@@ -50,8 +65,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<QueryExpr> {
         match expr {
             QueryExpr::Table(mut table) => {
-                if let Some(TableSource::Subquery(inner)) = table.source.take() {
-                    let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+                if let Some(TableSource::Subquery(inner)) = &mut table.source {
+                    let authorized_inner =
+                        self.authorize_relational_select_expr((**inner).clone(), frame)?;
                     table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
                 }
                 Ok(QueryExpr::Table(table))
@@ -93,12 +109,30 @@ impl RedDBRuntime {
         table: &TableQuery,
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
+        self.check_table_column_projection_authz_with_columns(table, frame, Default::default())
+    }
+
+    pub(in crate::runtime) fn check_table_column_projection_authz_with_columns(
+        &self,
+        table: &TableQuery,
+        frame: &dyn super::super::statement_frame::ReadFrame,
+        mut columns: BTreeSet<String>,
+    ) -> RedDBResult<()> {
         // A source-free scalar SELECT (`SELECT CURRENT_USER()`, `SELECT 1`,
         // ...) parses to the synthetic `any` table but reads no user rows,
         // so table-read authorization does not apply. Secret/KV/CONFIG
         // scalars carry their own action gates enforced at execution time,
         // so skipping the table gate here does not weaken those.
-        if super::super::query_exec::table_query_is_implicit_scalar_select(table) {
+        if super::super::query_exec::table_query_is_implicit_scalar_select(table)
+            || matches!(
+                table.source,
+                Some(
+                    TableSource::Values { .. }
+                        | TableSource::Recursive { .. }
+                        | TableSource::Unnest { .. }
+                )
+            )
+        {
             return Ok(());
         }
         let Some((username, role)) = frame.identity() else {
@@ -111,8 +145,8 @@ impl RedDBRuntime {
         // Resolve the projection after deciding whether the principal may
         // read the table at all: resolving first turned "no such table" into
         // an existence oracle for principals with no grant on it.
-        let columns = match self.resolved_table_projection_columns(table) {
-            Ok(columns) => columns,
+        match self.resolved_table_projection_columns(table) {
+            Ok(projected) => columns.extend(projected),
             Err(resolve_err) => {
                 let probe = ColumnAccessRequest::select(table.table.clone(), Vec::<String>::new());
                 let principal = UserId::from_parts(frame.effective_scope(), username);
@@ -126,25 +160,37 @@ impl RedDBRuntime {
                     table.table
                 )));
             }
-        };
-        let request = ColumnAccessRequest::select(table.table.clone(), columns);
-        let principal = UserId::from_parts(frame.effective_scope(), username);
-        let ctx = runtime_iam_context(role, frame.effective_scope());
-        let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
-        if outcome.allowed() || legacy_role_fallback_allows(&auth_store, role, &outcome) {
-            return Ok(());
         }
+        check_select_columns(
+            &auth_store,
+            username,
+            role,
+            frame.effective_scope(),
+            &table.table,
+            columns.into_iter().collect(),
+        )
+    }
 
-        if let Some(denied) = outcome.first_denied_column() {
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{username}` cannot select column `{}`",
-                denied.resource.name
-            )));
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{username}` cannot select table `{}`",
-            table.table
-        )))
+    pub(crate) fn check_insert_conflict_select_columns(
+        &self,
+        table: &str,
+        columns: Vec<String>,
+    ) -> RedDBResult<()> {
+        let Some((username, role)) = super::super::impl_core::current_auth_identity() else {
+            return Ok(());
+        };
+        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+            return Ok(());
+        };
+        let tenant = super::super::impl_core::current_tenant();
+        check_select_columns(
+            &auth_store,
+            &username,
+            role,
+            tenant.as_deref(),
+            table,
+            columns,
+        )
     }
 
     pub(crate) fn check_join_column_projection_authz(
@@ -153,7 +199,59 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
         let mut by_table: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        if !join.using_columns.is_empty() {
+            for input in [join.left.as_ref(), join.right.as_ref()] {
+                if let QueryExpr::Table(input) = input {
+                    let name = input.alias.as_deref().unwrap_or(&input.table);
+                    projections.extend(
+                        join.using_columns
+                            .iter()
+                            .map(|column| Projection::Field(FieldRef::column(name, column), None)),
+                    );
+                }
+            }
+        }
+        projections.extend(
+            join.group_by
+                .iter()
+                .cloned()
+                .map(|field| Projection::Field(field, None)),
+        );
+        if let Some(having) = &join.having {
+            reddb_engine::query::parameters::visit_expr(having, &mut |expr| {
+                if let Expr::Column { field, .. } = expr {
+                    if !matches!(field, FieldRef::TableColumn { table, column } if table.is_empty() && column == "*")
+                    {
+                        projections.push(Projection::Field(field.clone(), None));
+                    }
+                }
+            });
+        }
+        if join.lateral {
+            use super::super::query_exec::lateral::{inputs, outer_column};
+
+            let (left, right, inner) = inputs(join)?;
+            let left_name = left.alias.as_deref().unwrap_or(&left.table);
+            let mut authorize_outer = |field: &FieldRef| {
+                if let Some(column) = outer_column(left, inner, field) {
+                    projections.push(Projection::Field(FieldRef::column(left_name, column), None));
+                }
+            };
+            reddb_engine::query::parameters::visit_query_expr(
+                &QueryExpr::Table(right.clone()),
+                &mut |expr| {
+                    if let Expr::Column { field, .. } = expr {
+                        authorize_outer(field);
+                    }
+                },
+            );
+            for order in &inner.order_by {
+                if order.expr.is_none() {
+                    authorize_outer(&order.field);
+                }
+            }
+        }
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {
@@ -178,6 +276,8 @@ impl RedDBRuntime {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             };
             self.check_table_column_projection_authz(&query, frame)?;
         }
@@ -191,7 +291,11 @@ impl RedDBRuntime {
         out: &mut HashMap<String, BTreeSet<String>>,
     ) -> RedDBResult<()> {
         let left = table_side_context(join.left.as_ref());
-        let right = table_side_context(join.right.as_ref());
+        let right = if join.lateral {
+            None
+        } else {
+            table_side_context(join.right.as_ref())
+        };
 
         if projections
             .iter()
@@ -237,11 +341,32 @@ impl RedDBRuntime {
                 &mut columns,
             );
         }
+        for expr in table
+            .distinct_on
+            .iter()
+            .chain(table.grouping_sets.iter().flatten())
+        {
+            collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
+        }
+        if !table.distinct_on.is_empty() {
+            for order in &table.order_by {
+                if let Some(expr) = order.expr.as_ref() {
+                    collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
+                } else {
+                    collect_field_ref_column(
+                        &order.field,
+                        &table.table,
+                        table.alias.as_deref(),
+                        &mut columns,
+                    );
+                }
+            }
+        }
         Ok(columns.into_iter().collect())
     }
 
     pub(crate) fn table_all_projection_columns(&self, table: &str) -> RedDBResult<Vec<String>> {
-        if let Some(contract) = self.inner.db.collection_contract_arc(table) {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(table) {
             let columns: Vec<String> = contract
                 .declared_columns
                 .iter()
@@ -252,7 +377,7 @@ impl RedDBRuntime {
             }
         }
 
-        let records = scan_runtime_table_source_records_limited(&self.inner.db, table, Some(1))?;
+        let records = scan_runtime_table_source_records_limited(&self.inner.db.snapshot(), table, Some(1))?;
         Ok(records
             .first()
             .map(|record| {
@@ -264,6 +389,32 @@ impl RedDBRuntime {
             })
             .unwrap_or_default())
     }
+}
+
+fn check_select_columns(
+    auth_store: &crate::auth::store::AuthStore,
+    username: &str,
+    role: crate::auth::Role,
+    tenant: Option<&str>,
+    table: &str,
+    columns: Vec<String>,
+) -> RedDBResult<()> {
+    let request = ColumnAccessRequest::select(table.to_string(), columns);
+    let principal = UserId::from_parts(tenant, username);
+    let ctx = runtime_iam_context(role, tenant);
+    let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
+    if outcome.allowed() || legacy_role_fallback_allows(auth_store, role, &outcome) {
+        return Ok(());
+    }
+    if let Some(denied) = outcome.first_denied_column() {
+        return Err(RedDBError::Query(format!(
+            "permission denied: principal=`{username}` cannot select column `{}`",
+            denied.resource.name
+        )));
+    }
+    Err(RedDBError::Query(format!(
+        "permission denied: principal=`{username}` cannot select table `{table}`"
+    )))
 }
 
 /// In `LegacyRbac` mode the primary privilege gate lets a principal with no

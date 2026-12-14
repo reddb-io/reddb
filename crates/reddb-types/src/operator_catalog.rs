@@ -142,10 +142,12 @@ pub const OPERATOR_CATALOG: &[OperatorEntry] = &[
     infix("*", DataType::Integer, DataType::Integer, DataType::Integer),
     infix("*", DataType::Float, DataType::Float, DataType::Float),
     infix("*", DataType::BigInt, DataType::BigInt, DataType::BigInt),
-    // ── Arithmetic: / (always produces Float) ──
-    infix("/", DataType::Integer, DataType::Integer, DataType::Float),
+    // ── Arithmetic: / ──
+    infix("/", DataType::Integer, DataType::Integer, DataType::Integer),
+    infix("/", DataType::Integer, DataType::BigInt, DataType::BigInt),
+    infix("/", DataType::BigInt, DataType::Integer, DataType::BigInt),
+    infix("/", DataType::BigInt, DataType::BigInt, DataType::BigInt),
     infix("/", DataType::Float, DataType::Float, DataType::Float),
-    infix("/", DataType::BigInt, DataType::BigInt, DataType::Float),
     // ── Arithmetic: % (modulo) ──
     infix("%", DataType::Integer, DataType::Integer, DataType::Integer),
     infix("%", DataType::BigInt, DataType::BigInt, DataType::BigInt),
@@ -201,6 +203,42 @@ pub const OPERATOR_CATALOG: &[OperatorEntry] = &[
     ),
     infix(">=", DataType::Float, DataType::Float, DataType::Boolean),
     infix(">=", DataType::Text, DataType::Text, DataType::Boolean),
+    infix(
+        "=",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        "<>",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        "<",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        "<=",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        ">",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        ">=",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
     // ── Logical: AND / OR ──
     infix(
         "AND",

@@ -256,7 +256,7 @@ pub(crate) fn push_returning_policy_column(columns: &mut Vec<String>, column: &s
 pub(crate) fn returning_public_envelope_column(column: &str) -> bool {
     matches!(
         column.to_ascii_lowercase().as_str(),
-        "rid" | "collection" | "kind" | "tenant" | "created_at" | "updated_at"
+        "rid" | "rcollection" | "rkind" | "rtenant" | "rcreated_at" | "rupdated_at"
     )
 }
 
@@ -340,6 +340,13 @@ pub(crate) fn requested_table_columns_for_policy(
     }
     for expr in effective_table_group_by_exprs(table) {
         collect_expr_columns(&expr, table_name, table_alias, &mut columns);
+    }
+    for expr in table
+        .distinct_on
+        .iter()
+        .chain(table.grouping_sets.iter().flatten())
+    {
+        collect_expr_columns(expr, table_name, table_alias, &mut columns);
     }
     if let Some(filter) = effective_table_having_filter(table) {
         collect_filter_columns(&filter, table_name, table_alias, &mut columns);
@@ -567,10 +574,21 @@ pub(crate) struct JoinTableSide {
 
 pub(crate) fn table_side_context(expr: &QueryExpr) -> Option<JoinTableSide> {
     match expr {
-        QueryExpr::Table(table) => Some(JoinTableSide {
-            table: table.table.clone(),
-            alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
-        }),
+        QueryExpr::Table(table)
+            if !matches!(
+                table.source,
+                Some(
+                    reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Unnest { .. }
+                        | reddb_rql::ast::TableSource::Recursive { .. }
+                )
+            ) =>
+        {
+            Some(JoinTableSide {
+                table: table.table.clone(),
+                alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
+            })
+        }
         _ => None,
     }
 }
@@ -581,6 +599,10 @@ pub(crate) fn collect_projection_columns_for_table(
     alias: Option<&str>,
     out: &mut BTreeSet<String>,
 ) {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+        collect_expr_columns(input, table, alias, out);
+        return;
+    }
     match projection {
         Projection::Column(column) | Projection::Alias(column, _) => {
             match split_qualified_column(column) {
@@ -629,6 +651,10 @@ pub(crate) fn collect_projection_columns_for_table(
             for arg in args {
                 collect_projection_columns_for_table(arg, table, alias, out);
             }
+            if let Some((_, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args)
+            {
+                collect_expr_columns(predicate, table, alias, out);
+            }
         }
         Projection::Expression(_, _) | Projection::All | Projection::Field(_, _) => {}
         Projection::Window { args, .. } => {
@@ -645,6 +671,9 @@ pub(crate) fn collect_projection_columns_for_join_side(
     right: Option<&JoinTableSide>,
     out: &mut HashMap<String, BTreeSet<String>>,
 ) -> RedDBResult<()> {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+        return collect_expr_columns_for_join_side(input, left, right, out);
+    }
     match projection {
         Projection::Column(column) | Projection::Alias(column, _) => {
             if let Some((qualifier, column)) = split_qualified_column(column) {
@@ -672,6 +701,10 @@ pub(crate) fn collect_projection_columns_for_join_side(
             for arg in args {
                 collect_projection_columns_for_join_side(arg, left, right, out)?;
             }
+            if let Some((_, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args)
+            {
+                collect_expr_columns_for_join_side(predicate, left, right, out)?;
+            }
         }
         Projection::Expression(_, _) | Projection::All | Projection::Field(_, _) => {}
         Projection::Window { args, .. } => {
@@ -679,6 +712,24 @@ pub(crate) fn collect_projection_columns_for_join_side(
                 collect_projection_columns_for_join_side(arg, left, right, out)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn collect_expr_columns_for_join_side(
+    expr: &reddb_rql::ast::Expr,
+    left: Option<&JoinTableSide>,
+    right: Option<&JoinTableSide>,
+    out: &mut HashMap<String, BTreeSet<String>>,
+) -> RedDBResult<()> {
+    let mut columns = Vec::new();
+    reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+        if let reddb_rql::ast::Expr::Column { field, .. } = expr {
+            columns.push(Projection::Field(field.clone(), None));
+        }
+    });
+    for column in &columns {
+        collect_projection_columns_for_join_side(column, left, right, out)?;
     }
     Ok(())
 }

@@ -1638,6 +1638,38 @@ fn graph_shortest_path_resolves_labels_for_both_endpoints() {
 }
 
 #[test]
+fn directed_path_keeps_visible_native_edge_identity_after_a_policy_change() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    rt.execute_query("CREATE GRAPH tales")
+        .expect("create graph");
+    let source = insert_graph_node(&rt, "LIS", "Lisbon");
+    let target = insert_graph_node(&rt, "CIA", "Rome");
+    let mut ids = Vec::new();
+    for (weight, visible) in [(90, true), (10, false)] {
+        let added = rt.execute_query(&format!(
+            "INSERT INTO tales EDGE (label, from, to, weight, visible) VALUES ('flight',{source},{target},{weight},{visible}) RETURNING *"
+        )).expect("insert parallel edge");
+        ids.push(uint_at(&added, 0, "rid"));
+    }
+    let sql = r#"SELECT * FROM directed_path_edges(tales, 'dijkstra', '["LIS"]', '["CIA"]') ORDER BY step"#;
+    assert_eq!(
+        uint_at(&rt.execute_query(sql).expect("initial path"), 0, "edge_rid"),
+        ids[1]
+    );
+    for ddl in [
+        "CREATE POLICY all_nodes ON NODES OF tales USING (true)",
+        "CREATE POLICY visible_edges ON EDGES OF tales USING (properties.visible=true)",
+        "ALTER TABLE tales ENABLE ROW LEVEL SECURITY",
+    ] {
+        rt.execute_query(ddl).expect("configure graph policies");
+    }
+    assert_eq!(
+        uint_at(&rt.execute_query(sql).expect("visible path"), 0, "edge_rid"),
+        ids[0]
+    );
+}
+
+#[test]
 fn graph_shortest_path_no_path_is_explicit() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
@@ -2544,6 +2576,178 @@ fn insert_on_conflict_do_nothing_skips_later_duplicates_in_the_same_batch() {
 }
 
 #[test]
+fn insert_on_conflict_do_select_returns_existing_row_without_cdc() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    runtime
+        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, name TEXT) WITH timestamps = true")
+        .expect("create accounts");
+    let before_insert = runtime.cdc_current_lsn();
+    let created = runtime
+        .execute_query(
+            "INSERT INTO accounts (id, email, name) VALUES (1, 'ada@example.com', 'Ada') \
+         ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at",
+        )
+        .expect("create account");
+    let after_insert = runtime.cdc_current_lsn();
+    assert!(after_insert > before_insert);
+    let selected = runtime
+        .execute_query(
+            "INSERT INTO accounts (id, email, name) VALUES (2, 'ada@example.com', 'Grace') \
+         ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at",
+        )
+        .expect("return existing account");
+    assert_eq!(created.affected_rows, 1);
+    assert_eq!(selected.affected_rows, 1);
+    assert_eq!(selected.result.records.len(), 1);
+    assert_eq!(uint_at(&selected, 0, "rid"), uint_at(&created, 0, "rid"));
+    assert_eq!(int_at(&selected, 0, "id"), 1);
+    assert_eq!(text_at(&selected, 0, "name"), "Ada");
+    assert_eq!(
+        selected.result.records[0].get("created_at"),
+        created.result.records[0].get("created_at"),
+    );
+    assert_eq!(runtime.cdc_current_lsn(), after_insert);
+
+    let other_key = runtime
+        .execute_query(
+            "INSERT INTO accounts (id, email) VALUES (1, 'grace@example.com') \
+         ON CONFLICT (email) DO SELECT RETURNING id",
+        )
+        .expect_err("the email target cannot handle a primary-key conflict");
+    assert!(other_key.to_string().contains("primary key"), "{other_key}");
+    let invalid_target = runtime
+        .execute_query(
+            "INSERT INTO accounts (id, name) VALUES (2, 'Grace') \
+         ON CONFLICT (name) DO SELECT RETURNING id",
+        )
+        .expect_err("name is not unique");
+    assert!(
+        invalid_target.to_string().contains("no unique"),
+        "{invalid_target}"
+    );
+}
+
+#[test]
+fn concurrent_insert_on_conflict_do_select_returns_one_rid() {
+    const WRITERS: usize = 8;
+    let runtime =
+        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots"));
+    runtime
+        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
+        .expect("create accounts");
+    let start_lsn = runtime.cdc_current_lsn();
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let runtime = Arc::clone(&runtime);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let result = runtime
+                    .execute_query(&format!(
+                        "INSERT INTO accounts (id, name) VALUES (1, 'writer-{writer}') \
+                 ON CONFLICT (id) DO SELECT RETURNING rid, name"
+                    ))
+                    .expect("create or read account");
+                assert_eq!(result.affected_rows, 1);
+                (
+                    uint_at(&result, 0, "rid"),
+                    text_at(&result, 0, "name").to_string(),
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = writers
+        .into_iter()
+        .map(|writer| writer.join().expect("writer thread"))
+        .collect();
+    assert!(results.iter().all(|row| row == &results[0]));
+    let stored = runtime
+        .execute_query("SELECT id FROM accounts")
+        .expect("read accounts");
+    assert_eq!(stored.result.records.len(), 1);
+    assert_eq!(runtime.cdc_current_lsn(), start_lsn + 1);
+}
+
+#[test]
+fn insert_on_conflict_do_select_respects_transaction_visibility() {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    runtime
+        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
+        .expect("create accounts");
+    let sql = "INSERT INTO accounts (id, name) VALUES (1, 'Ada') ON CONFLICT (id) DO SELECT RETURNING rid";
+    set_current_connection_id(93_001);
+    runtime
+        .execute_query("BEGIN")
+        .expect("begin writer transaction");
+    let inserted = runtime.execute_query(sql).expect("insert uncommitted row");
+    let own = runtime.execute_query(sql).expect("read own pending row");
+    assert_eq!(uint_at(&own, 0, "rid"), uint_at(&inserted, 0, "rid"));
+
+    set_current_connection_id(93_002);
+    runtime
+        .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .expect("begin reader transaction");
+    let pending = runtime
+        .execute_query(sql)
+        .expect_err("another transaction owns this key");
+    assert!(
+        pending.to_string().contains("serialization conflict"),
+        "{pending}"
+    );
+    runtime
+        .execute_query("ROLLBACK")
+        .expect("end reader transaction");
+    runtime
+        .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .expect("capture snapshot before commit");
+
+    set_current_connection_id(93_001);
+    runtime
+        .execute_query("COMMIT")
+        .expect("publish writer transaction");
+    set_current_connection_id(93_002);
+    let hidden = runtime
+        .execute_query(sql)
+        .expect_err("row was committed after the snapshot");
+    assert!(
+        hidden.to_string().contains("serialization conflict"),
+        "{hidden}"
+    );
+    runtime
+        .execute_query("ROLLBACK")
+        .expect("release stale snapshot");
+
+    set_current_connection_id(93_001);
+    runtime
+        .execute_query("BEGIN")
+        .expect("begin another writer transaction");
+    let rollback_sql = sql.replace("(1, 'Ada')", "(2, 'Ada')");
+    runtime
+        .execute_query(&rollback_sql)
+        .expect("insert row to roll back");
+    set_current_connection_id(93_002);
+    let pending = runtime
+        .execute_query(&rollback_sql)
+        .expect_err("wait for the conflicting transaction");
+    assert!(
+        pending.to_string().contains("serialization conflict"),
+        "{pending}"
+    );
+    set_current_connection_id(93_001);
+    runtime
+        .execute_query("ROLLBACK")
+        .expect("release unique key");
+    set_current_connection_id(93_002);
+    runtime
+        .execute_query(&rollback_sql)
+        .expect("create row after rollback");
+    clear_current_connection_id();
+}
+
+#[test]
 fn concurrent_insert_on_conflict_do_nothing_has_one_winner() {
     const WRITERS: usize = 8;
 
@@ -2889,8 +3093,8 @@ fn insert_multi_row_edge_failure_is_atomic() {
 // to `FIRST_USER_ENTITY_ID` after seeding so the first user INSERT always gets
 // that id — stable regardless of how many config defaults the build ships
 // (#1369; previously the offset drifted up by one per config default). The
-// offset is part of the documented contract in `docs/data-models/graphs.md` and
-// `docs/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
+// offset is part of the documented contract in `docs/legacy/data-models/graphs.md` and
+// `docs/legacy/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
 // docs in the same commit — the number IS the contract for users computing ids
 // off-thread.
 
@@ -2907,7 +3111,7 @@ fn first_user_entity_id_is_the_reserved_floor() {
         id, 1024,
         "first user-inserted entity id must be FIRST_USER_ENTITY_ID (1024, the \
          reserved internal-id floor). If you changed FIRST_USER_ENTITY_ID, update \
-         docs/data-models/graphs.md AND docs/engine/file-format.md."
+         docs/legacy/data-models/graphs.md AND docs/legacy/engine/file-format.md."
     );
 }
 

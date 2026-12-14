@@ -45,6 +45,8 @@ impl ValidatedCandidate {
 /// surfaces an error and is never returned for execution.
 pub fn validate_candidate(rql: &str) -> RedDBResult<ValidatedCandidate> {
     let trimmed = rql.trim();
+    // A model can terminate its single SQL statement like an interactive client.
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
     if trimmed.is_empty() {
         return Err(RedDBError::Query(
             "ASK planner produced an empty RQL candidate".to_string(),
@@ -124,6 +126,20 @@ mod tests {
         assert!(
             err.to_string().contains("invalid RQL candidate"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn single_terminator_preserves_literals_and_statement_validation() {
+        let candidate = validate_candidate(" SELECT 'a;b' ; ").unwrap();
+        assert_eq!(candidate.rql, "SELECT 'a;b'");
+        assert_eq!(candidate.disposition, CandidateDisposition::ReadOnly);
+        assert!(validate_candidate("SELECT 1; SELECT 2;").is_err());
+        assert_eq!(
+            validate_candidate("DELETE FROM items;")
+                .unwrap()
+                .disposition,
+            CandidateDisposition::Mutating
         );
     }
 

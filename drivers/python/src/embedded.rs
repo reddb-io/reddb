@@ -8,8 +8,8 @@ use std::sync::Arc;
 use reddb::api::RedDBOptions;
 use reddb::runtime::RedDBRuntime;
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb_types::Value as SchemaValue;
 use reddb::RuntimeEntityPort;
+use reddb_types::Value as SchemaValue;
 
 pub use reddb_types::Value as ParamValue;
 
@@ -52,7 +52,15 @@ impl EmbeddedRuntime {
     }
 
     pub fn in_memory() -> Result<Self, String> {
-        let rt = RedDBRuntime::in_memory().map_err(|e| e.to_string())?;
+        let rt = RedDBRuntime::memory_only().map_err(|e| e.to_string())?;
+        Ok(Self {
+            runtime: Arc::new(rt),
+        })
+    }
+
+    pub fn temporary() -> Result<Self, String> {
+        let rt =
+            RedDBRuntime::with_options(RedDBOptions::temporary()).map_err(|e| e.to_string())?;
         Ok(Self {
             runtime: Arc::new(rt),
         })

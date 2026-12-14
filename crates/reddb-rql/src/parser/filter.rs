@@ -28,9 +28,13 @@ fn token_can_start_field_ref(token: &Token) -> bool {
             | Token::Le
             | Token::Ge
             | Token::Arrow
+            | Token::ArrowText
+            | Token::JsonContains
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -41,10 +45,7 @@ fn token_can_start_field_ref(token: &Token) -> bool {
 
 fn token_is_bare_zero_arg_function(token: &Token) -> bool {
     match token {
-        Token::Ident(name) => matches!(
-            name.to_ascii_uppercase().as_str(),
-            "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME"
-        ),
+        Token::Ident(name) => super::expr::bare_zero_arg_function_name(name).is_some(),
         _ => false,
     }
 }
@@ -102,118 +103,88 @@ impl<'a> Parser<'a> {
 
     /// Parse primary filter (comparison, parenthesized, etc.)
     fn parse_primary_filter(&mut self) -> Result<Filter, ParseError> {
+        let filter = self.parse_primary_filter_leaf()?;
+        if self.peek_distinctness_comparison()?.is_some() {
+            let left = crate::sql_lowering::filter_to_expr(&filter);
+            let expression = self.parse_is_predicate(left)?;
+            return Ok(crate::sql_lowering::expr_to_filter(&expression));
+        }
+        Ok(filter)
+    }
+
+    fn parse_primary_filter_leaf(&mut self) -> Result<Filter, ParseError> {
         let lhs = self.parse_filter_operand_expr()?;
         let lhs_field = expr_as_field_ref(&lhs);
 
-        // IS NULL / IS NOT NULL
-        if self.consume(&Token::Is)? {
-            let negated = self.consume(&Token::Not)?;
-            self.expect(Token::Null)?;
-            return Ok(if let Some(field) = lhs_field.clone() {
-                if negated {
-                    Filter::IsNotNull(field)
-                } else {
-                    Filter::IsNull(field)
-                }
-            } else {
-                Filter::CompareExpr {
-                    lhs: Expr::IsNull {
-                        operand: Box::new(lhs),
-                        negated,
-                        span: Span::synthetic(),
-                    },
-                    op: CompareOp::Eq,
-                    rhs: Expr::Literal {
-                        value: Value::Boolean(true),
-                        span: Span::synthetic(),
-                    },
-                }
-            });
+        if self.check(&Token::Is) {
+            return self
+                .parse_is_predicate(lhs)
+                .map(|expression| crate::sql_lowering::expr_to_filter(&expression));
         }
 
         // Infix `NOT IN` / `NOT LIKE`. A prefix `NOT` is consumed earlier at
         // `parse_not_expr`, so reaching this point with `NOT` means the user
         // wrote the infix negated form `lhs NOT IN (...)` / `lhs NOT LIKE '…'`.
-        // Only `IN` and `LIKE` follow an infix NOT here; anything else stays an
+        // Only `IN`, `LIKE` and `ILIKE` follow an infix NOT here; anything else stays an
         // error so we don't silently swallow malformed input.
-        let negated = matches!(self.peek(), Token::Not)
-            && matches!(self.peek_next()?, Token::In | Token::Like);
+        let negated = if self.check(&Token::Not) {
+            match self.peek_next()? {
+                Token::In | Token::Like => true,
+                Token::Ident(name) => name.eq_ignore_ascii_case("ILIKE"),
+                _ => false,
+            }
+        } else {
+            false
+        };
         if negated {
             self.advance()?;
         }
 
         if self.consume(&Token::Between)? {
-            if let Some(field) = lhs_field.clone() {
-                let low = self.parse_value_or_field()?;
-                self.expect(Token::And)?;
-                let high = self.parse_value_or_field()?;
-                return Ok(match (low, high) {
-                    (ValueOrField::Value(low), ValueOrField::Value(high)) => {
-                        Filter::Between { field, low, high }
-                    }
-                    (ValueOrField::Field(low_field), ValueOrField::Field(high_field)) => {
-                        Filter::And(
-                            Box::new(Filter::CompareFields {
-                                left: field.clone(),
-                                op: CompareOp::Ge,
-                                right: low_field,
-                            }),
-                            Box::new(Filter::CompareFields {
-                                left: field,
-                                op: CompareOp::Le,
-                                right: high_field,
-                            }),
-                        )
-                    }
-                    (ValueOrField::Value(low), ValueOrField::Field(high_field)) => Filter::And(
-                        Box::new(Filter::Compare {
-                            field: field.clone(),
-                            op: CompareOp::Ge,
-                            value: low,
-                        }),
-                        Box::new(Filter::CompareFields {
-                            left: field,
-                            op: CompareOp::Le,
-                            right: high_field,
-                        }),
-                    ),
-                    (ValueOrField::Field(low_field), ValueOrField::Value(high)) => Filter::And(
-                        Box::new(Filter::CompareFields {
+            let column_target = lhs_field.is_some();
+            let low = self.parse_between_bound(column_target)?;
+            self.expect(Token::And)?;
+            let high = self.parse_between_bound(column_target)?;
+            if let Some(field) = lhs_field {
+                if matches!(
+                    (&low, &high),
+                    (
+                        Expr::Column { .. },
+                        Expr::Column { .. } | Expr::Literal { .. }
+                    ) | (Expr::Literal { .. }, Expr::Column { .. })
+                ) {
+                    let compare = |op, bound| match bound {
+                        Expr::Column { field: right, .. } => Filter::CompareFields {
                             left: field.clone(),
-                            op: CompareOp::Ge,
-                            right: low_field,
-                        }),
-                        Box::new(Filter::Compare {
-                            field,
-                            op: CompareOp::Le,
-                            value: high,
-                        }),
-                    ),
-                });
+                            op,
+                            right,
+                        },
+                        Expr::Literal { value, .. } => Filter::Compare {
+                            field: field.clone(),
+                            op,
+                            value,
+                        },
+                        _ => unreachable!("checked BETWEEN bounds"),
+                    };
+                    return Ok(Filter::And(
+                        Box::new(compare(CompareOp::Ge, low)),
+                        Box::new(compare(CompareOp::Le, high)),
+                    ));
+                }
             }
 
-            let low = self.parse_filter_operand_expr()?;
-            self.expect(Token::And)?;
-            let high = self.parse_filter_operand_expr()?;
-            return Ok(Filter::CompareExpr {
-                lhs: Expr::Between {
-                    target: Box::new(lhs),
-                    low: Box::new(low),
-                    high: Box::new(high),
-                    negated: false,
-                    span: Span::synthetic(),
-                },
-                op: CompareOp::Eq,
-                rhs: Expr::Literal {
-                    value: Value::Boolean(true),
-                    span: Span::synthetic(),
-                },
-            });
+            return Ok(crate::sql_lowering::expr_to_filter(&Expr::Between {
+                target: Box::new(lhs),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: false,
+                span: Span::synthetic(),
+            }));
         }
 
         // IN
         if self.consume(&Token::In)? {
-            if let Some(field) = lhs_field.clone() {
+            if lhs_field.is_some() {
                 self.expect(Token::LParen)?;
                 if self.check(&Token::Select) {
                     // Bracket the subquery recursion in the depth counter so a
@@ -226,31 +197,35 @@ impl<'a> Parser<'a> {
                     self.exit_depth();
                     let query = query?;
                     self.expect(Token::RParen)?;
-                    return Ok(negate_if(
-                        negated,
-                        Filter::CompareExpr {
-                            lhs: Expr::InList {
-                                target: Box::new(lhs),
-                                values: vec![Expr::Subquery {
-                                    query: crate::ast::ExprSubquery {
-                                        query: Box::new(query),
-                                    },
-                                    span: Span::synthetic(),
-                                }],
-                                negated: false,
-                                span: Span::synthetic(),
-                            },
-                            op: CompareOp::Eq,
-                            rhs: Expr::Literal {
-                                value: Value::Boolean(true),
-                                span: Span::synthetic(),
-                            },
-                        },
+                    // Keep NOT IN within the expression so a NULL comparison
+                    // stays unknown until the WHERE truth test.
+                    return Ok(Filter::CompareExpr {
+                        lhs: super::expr::in_select_expr(lhs, query, negated, Span::synthetic()),
+                        op: CompareOp::Eq,
+                        rhs: Expr::lit(Value::Boolean(true)),
+                    });
+                }
+                if self.check(&Token::RParen) {
+                    return Err(ParseError::new(
+                        "IN requires at least one value",
+                        self.position(),
                     ));
                 }
-                let values = self.parse_value_list()?;
+                let values = self.parse_filter_expr_list()?;
                 self.expect(Token::RParen)?;
-                return Ok(negate_if(negated, Filter::In { field, values }));
+                // Keep bound placeholders as expressions. With only known
+                // literals the lowering retains the indexed membership path.
+                let typed_not = negated && values.iter().any(|value| !matches!(value, Expr::Literal { value, .. } if !matches!(value, Value::Null)));
+                let expr = Expr::InList {
+                    target: Box::new(lhs),
+                    values,
+                    negated: typed_not,
+                    span: Span::synthetic(),
+                };
+                return Ok(negate_if(
+                    negated && !typed_not,
+                    crate::sql_lowering::expr_to_filter(&expr),
+                ));
             }
 
             self.expect(Token::LParen)?;
@@ -274,21 +249,35 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        if self.consume_ident_ci("ILIKE")? {
+            let predicate = self.parse_ilike_predicate(lhs, negated)?;
+            return Ok(crate::sql_lowering::expr_to_filter(&predicate));
+        }
+
         // LIKE
         if self.consume(&Token::Like)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "LIKE requires a column reference on the left-hand side".to_string(),
                     self.position(),
                 ));
             };
+            if !negated && matches!(self.peek(), Token::Dollar | Token::Question) {
+                let pattern = self.parse_filter_operand_expr()?;
+                let predicate = Expr::FunctionCall {
+                    name: "LIKE".to_string(),
+                    args: vec![lhs, pattern],
+                    span: Span::synthetic(),
+                };
+                return Ok(crate::sql_lowering::expr_to_filter(&predicate));
+            }
             let pattern = self.parse_string()?;
             return Ok(negate_if(negated, Filter::Like { field, pattern }));
         }
 
         // STARTS WITH
         if self.consume(&Token::Starts)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "STARTS WITH requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -301,7 +290,7 @@ impl<'a> Parser<'a> {
 
         // ENDS WITH
         if self.consume(&Token::Ends)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "ENDS WITH requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -314,7 +303,7 @@ impl<'a> Parser<'a> {
 
         // CONTAINS
         if self.consume(&Token::Contains)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "CONTAINS requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -329,17 +318,34 @@ impl<'a> Parser<'a> {
         // a function that returns boolean — the latter is recognised
         // wherever it appears (before `ORDER BY`, `LIMIT`, …) as long as
         // the user did not go on to compare it, as in `... = TRUE`.
-        let at_clause_boundary = matches!(
-            self.peek(),
-            Token::And | Token::Or | Token::RParen | Token::Eof
-        );
         let compared = matches!(
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
         );
-        if (at_clause_boundary && expr_is_booleanish(&lhs))
-            || (!compared && expr_is_boolean_function_call(&lhs))
+        // Every predicate operator that can follow an operand (IS, BETWEEN,
+        // IN, LIKE, CONTAINS) was consumed above, so an uncompared operand ends
+        // the predicate here: before AND/OR/`)`/EOF and equally before
+        // ORDER BY, LIMIT, GROUP BY, RETURNING, `;` and the other clauses.
+        // `... AND (a IS NULL OR a <= $5) ORDER BY id` used to fail with
+        // "expected: =, <>, ...".
+        let at_clause_boundary = !compared;
+        if at_clause_boundary && lhs_field.is_some() {
+            return Ok(crate::sql_lowering::strict_boolean_predicate(lhs));
+        }
+        if (at_clause_boundary
+            && (expr_is_booleanish(&lhs) || crate::sql_lowering::is_coalesce_call(&lhs)))
+            || (!compared
+                && matches!(
+                    lhs,
+                    Expr::BinaryOp { op, .. } if op.is_distinctness_comparison()
+                ))
         {
+            // Parentheses carry no meaning of their own: `(id = $1)` and
+            // `(id = $1 OR id = $2)` lower to the typed form they have
+            // without them, which index selection and DML targeting match.
+            return Ok(crate::sql_lowering::expr_to_filter(&lhs));
+        }
+        if !compared && expr_is_boolean_function_call(&lhs) {
             return Ok(Filter::CompareExpr {
                 lhs,
                 op: CompareOp::Eq,
@@ -373,20 +379,24 @@ impl<'a> Parser<'a> {
                         field: right,
                         span: Span::new(start, self.position()),
                     },
-                    0,
+                    35,
                 )?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
-            if self.rhs_looks_like_expression() {
-                let rhs = self.parse_filter_operand_expr()?;
+            if self.rhs_looks_like_expression()? {
+                let rhs = self.parse_comparison_rhs(35, op == CompareOp::Eq)?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
             let value = self.parse_value()?;
-            return Ok(Filter::Compare { field, op, value });
+            return Ok(Filter::Compare {
+                field: field.clone(),
+                op,
+                value,
+            });
         }
 
-        let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression() {
-            self.parse_filter_operand_expr()?
+        let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression()? {
+            self.parse_comparison_rhs(35, op == CompareOp::Eq)?
         } else {
             Expr::Literal {
                 value: self.parse_value()?,
@@ -420,15 +430,23 @@ impl<'a> Parser<'a> {
     /// any identifier that isn't already in the literal-value set).
     /// Used by `parse_primary_filter` to decide between the fast
     /// `Compare` form and the general `CompareExpr` form.
-    fn rhs_looks_like_expression(&self) -> bool {
-        match self.peek() {
+    fn rhs_looks_like_expression(&mut self) -> Result<bool, ParseError> {
+        Ok(match self.peek() {
             // Literal tokens stay on the fast path.
             Token::Integer(_)
             | Token::Float(_)
             | Token::String(_)
             | Token::True
             | Token::False
-            | Token::Null => false,
+            | Token::Null => matches!(
+                self.peek_next()?,
+                Token::DoubleColon
+                    | Token::Tilde
+                    | Token::Arrow
+                    | Token::ArrowText
+                    | Token::JsonContains
+                    | Token::LBracket
+            ),
             // Minus is ambiguous — `-5` is a literal, `-col` is an
             // expression. The legacy `parse_value` already handles
             // the literal case, so err on the literal side.
@@ -439,7 +457,7 @@ impl<'a> Parser<'a> {
             Token::LParen => true,
             token if token_can_start_field_ref(token) => true,
             _ => false,
-        }
+        })
     }
 
     /// Bare RHS identifiers should stay on the `CompareFields` fast
@@ -471,29 +489,65 @@ impl<'a> Parser<'a> {
                 | Token::Slash
                 | Token::Percent
                 | Token::DoublePipe
+                | Token::DoubleColon
+                | Token::Tilde
+                | Token::Arrow
+                | Token::ArrowText
+                | Token::JsonContains
+                | Token::LBracket
                 | Token::Is
                 | Token::Between
                 | Token::In
-        )
+        ) || matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("AT"))
     }
 
-    /// Parse either a literal Value or a FieldRef. Used by BETWEEN
-    /// and other RHS positions that tolerate column-to-column
-    /// predicates. Decides based on the next token — literals
-    /// (Integer / Float / String / TRUE / FALSE / NULL / minus)
-    /// go through parse_value; anything else is treated as an
-    /// identifier / qualified column reference.
-    pub(super) fn parse_value_or_field(&mut self) -> Result<ValueOrField, ParseError> {
-        match self.peek() {
-            Token::Integer(_)
-            | Token::Float(_)
-            | Token::String(_)
-            | Token::True
-            | Token::False
-            | Token::Null
-            | Token::Dash => Ok(ValueOrField::Value(self.parse_value()?)),
-            _ => Ok(ValueOrField::Field(self.parse_field_ref()?)),
+    fn parse_between_bound(&mut self, column_target: bool) -> Result<Expr, ParseError> {
+        let expr = self.parse_filter_operand_expr()?;
+        // Fold a standalone signed numeric literal (`-1`, `-2.5`) back into
+        // `Expr::Literal` so column-target `BETWEEN` keeps range-index
+        // eligibility, while still allowing full arithmetic expressions like
+        // `temp BETWEEN -2 + $1 AND $2`.
+        if column_target {
+            if let Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                operand,
+                span,
+            } = expr
+            {
+                return Ok(match *operand {
+                    Expr::Literal {
+                        value: Value::Integer(n),
+                        ..
+                    } => match n.checked_neg() {
+                        Some(neg) => Expr::Literal {
+                            value: Value::Integer(neg),
+                            span,
+                        },
+                        None => Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            operand: Box::new(Expr::Literal {
+                                value: Value::Integer(n),
+                                span,
+                            }),
+                            span,
+                        },
+                    },
+                    Expr::Literal {
+                        value: Value::Float(f),
+                        ..
+                    } => Expr::Literal {
+                        value: Value::Float(-f),
+                        span,
+                    },
+                    other => Expr::UnaryOp {
+                        op: UnaryOp::Neg,
+                        operand: Box::new(other),
+                        span,
+                    },
+                });
+            }
         }
+        Ok(expr)
     }
 
     /// Parse comparison operator
@@ -519,25 +573,26 @@ impl<'a> Parser<'a> {
 
     /// Parse field reference (table.column or just column)
     pub fn parse_field_ref(&mut self) -> Result<FieldRef, ParseError> {
-        let mut segments = vec![self.parse_field_ref_segment()?];
-        while self.consume(&Token::Dot)? {
-            segments.push(self.parse_field_ref_segment()?);
-        }
-
-        match segments.len() {
-            0 => unreachable!("field reference must have at least one segment"),
-            1 => Ok(FieldRef::TableColumn {
-                table: String::new(),
-                column: segments.pop().unwrap(),
-            }),
-            _ => Ok(FieldRef::TableColumn {
-                table: segments.remove(0),
-                column: segments.join("."),
-            }),
-        }
+        let first = self.parse_field_ref_segment()?;
+        let (table, column) = if self.consume(&Token::Dot)? {
+            (first, self.parse_field_ref_tail()?)
+        } else {
+            (String::new(), first)
+        };
+        Ok(FieldRef::TableColumn { table, column })
     }
 
-    fn parse_field_ref_segment(&mut self) -> Result<String, ParseError> {
+    pub(super) fn parse_field_ref_tail(&mut self) -> Result<String, ParseError> {
+        let mut column = self.parse_field_ref_segment()?;
+        while self.consume(&Token::Dot)? {
+            let segment = self.parse_field_ref_segment()?;
+            column.push('.');
+            column.push_str(&segment);
+        }
+        Ok(column)
+    }
+
+    pub(super) fn parse_field_ref_segment(&mut self) -> Result<String, ParseError> {
         match &self.current.token {
             Token::Ident(_) | Token::QuotedIdent(_) => self.expect_ident(),
             Token::Eof
@@ -553,9 +608,13 @@ impl<'a> Parser<'a> {
             | Token::Le
             | Token::Ge
             | Token::Arrow
+            | Token::ArrowText
+            | Token::JsonContains
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -573,14 +632,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Result of parsing an RHS that accepts either a literal value or a
-/// column reference. Temporary shim until Fase 2 introduces a proper
-/// `Expr` AST that can unify the two under one walker.
-pub(super) enum ValueOrField {
-    Value(Value),
-    Field(FieldRef),
-}
-
 /// Wrap `filter` in `Filter::Not` when `negated` is set. Used by the infix
 /// `NOT IN` / `NOT LIKE` forms, which reuse the positive predicate construction
 /// and negate the whole result.
@@ -592,9 +643,9 @@ fn negate_if(negated: bool, filter: Filter) -> Filter {
     }
 }
 
-fn expr_as_field_ref(expr: &Expr) -> Option<FieldRef> {
+fn expr_as_field_ref(expr: &Expr) -> Option<&FieldRef> {
     match expr {
-        Expr::Column { field, .. } => Some(field.clone()),
+        Expr::Column { field, .. } => Some(field),
         _ => None,
     }
 }
@@ -622,6 +673,7 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
         | Expr::IsNull { .. }
         | Expr::InList { .. }
         | Expr::Between { .. } => true,
+        Expr::FunctionCall { name, .. } => matches!(name.as_str(), "LIKE" | "ILIKE"),
         _ => false,
     }
 }
@@ -630,7 +682,14 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
 /// alone as a WHERE predicate — `WHERE GEO_WITHIN(loc, POLYGON(...))`
 /// needs no `= TRUE` to be a filter.
 fn expr_is_boolean_function_call(expr: &Expr) -> bool {
-    matches!(expr, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("GEO_WITHIN"))
+    matches!(expr, Expr::FunctionCall { name, .. }
+        if name.eq_ignore_ascii_case("GEO_WITHIN")
+            || name.eq_ignore_ascii_case("CRON_OVERLAPS")
+            || name == crate::ast::EXISTS_EXPR
+            || name.eq_ignore_ascii_case("REGEXP_LIKE")
+            || matches!(name.as_str(),
+                "__SQL_JSONB_CONTAINS" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP")
+            || name.eq_ignore_ascii_case("STARTS_WITH"))
 }
 
 #[cfg(test)]
@@ -649,6 +708,94 @@ mod tests {
             "filter did not consume all input: {input:?}"
         );
         filter
+    }
+
+    #[test]
+    fn a_parenthesised_predicate_parses_to_its_typed_form() {
+        let Filter::And(left, right) = parse("completed_at IS NULL AND (id = 7)") else {
+            panic!("expected AND");
+        };
+        assert!(matches!(*left, Filter::IsNull(_)));
+        assert_compare_integer(&right, "id", CompareOp::Eq, 7);
+        let Filter::Or(first, second) = parse("(id = 1 OR id = 2)") else {
+            panic!("expected OR");
+        };
+        assert_compare_integer(&first, "id", CompareOp::Eq, 1);
+        assert_compare_integer(&second, "id", CompareOp::Eq, 2);
+        assert_eq!(parse("(id = 1 OR id = 2)"), parse("id = 1 OR id = 2"));
+        assert_eq!(parse("NOT (id = 3)"), parse("NOT id = 3"));
+    }
+
+    #[test]
+    fn a_parenthesised_predicate_ends_before_any_following_clause() {
+        for clause in [
+            "ORDER BY id",
+            "LIMIT 10",
+            "GROUP BY id",
+            "OFFSET 5",
+            "RETURNING id",
+        ] {
+            let input = format!("a = 1 AND (b IS NULL OR b <= 5) {clause}");
+            let mut parser = Parser::new(&input).unwrap();
+            let filter = parser
+                .parse_filter()
+                .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"));
+            assert_eq!(filter, parse("a = 1 AND (b IS NULL OR b <= 5)"), "{input}");
+            assert!(
+                matches!(
+                    parser.peek(),
+                    Token::Order | Token::Limit | Token::Group | Token::Offset | Token::Returning
+                ),
+                "{input}: stopped at {:?}",
+                parser.peek()
+            );
+        }
+        // A comparison after the parentheses still compares the expression.
+        assert!(matches!(
+            parse("(a = 1) = TRUE"),
+            Filter::CompareExpr { .. }
+        ));
+        // An operand known to be non-boolean before a clause is still an error.
+        let mut parser = Parser::new("1 ORDER BY id").unwrap();
+        assert!(parser.parse_filter().is_err());
+    }
+
+    #[test]
+    fn a_select_with_a_parenthesised_or_and_placeholders_parses() {
+        for sql in [
+            "SELECT id FROM t WHERE env = $1 AND id > $4 AND (retry_after IS NULL OR retry_after <= $5) ORDER BY id LIMIT 10",
+            "SELECT id FROM t WHERE env = $1 AND (retry_after <= $2) ORDER BY id LIMIT 10",
+            "SELECT id FROM t WHERE (retry_after IS NULL OR retry_after <= 'z') LIMIT 10",
+        ] {
+            crate::parser::parse(sql).unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err:?}"));
+        }
+    }
+
+    #[test]
+    fn a_parenthesised_like_predicate_keeps_bound_patterns() {
+        let Filter::Or(left, right) =
+            parse("((source_resource LIKE $2 OR destination_resource LIKE $3))")
+        else {
+            panic!("expected OR");
+        };
+        for (branch, parameter) in [(left, 1), (right, 2)] {
+            let Filter::CompareExpr {
+                lhs: Expr::FunctionCall { name, args, .. },
+                ..
+            } = *branch
+            else {
+                panic!("expected LIKE function");
+            };
+            assert_eq!(name, "LIKE");
+            assert!(matches!(
+                args.as_slice(),
+                [Expr::Column { .. }, Expr::Parameter { index, .. }] if *index == parameter
+            ));
+        }
+        assert!(matches!(
+            parse("(resource LIKE 'peer%')"),
+            Filter::Like { .. }
+        ));
     }
 
     fn parse_err(input: &str) -> ParseError {
@@ -812,6 +959,40 @@ mod tests {
             panic!("expected InList lhs");
         };
         assert!(matches!(&values[..], [Expr::Subquery { .. }]));
+
+        let filter = parse("id NOT IN (SELECT user_id FROM users)");
+        let Filter::CompareExpr { lhs, rhs, .. } = filter else {
+            panic!("expected subquery NOT IN as CompareExpr");
+        };
+        assert_true_literal(&rhs);
+        assert!(matches!(lhs, Expr::InList { negated: true, .. }));
+    }
+
+    #[test]
+    fn parse_between_accepts_parameters_and_signed_expression_bounds() {
+        for sql in [
+            "ABS(temp) BETWEEN -2 + $1 AND $2",
+            "temp BETWEEN -2 + $1 AND $2",
+        ] {
+            let filter = parse(sql);
+            let Filter::CompareExpr {
+                lhs: Expr::Between { low, high, .. },
+                ..
+            } = filter
+            else {
+                panic!("expected expression BETWEEN with parameters for {sql}");
+            };
+            assert!(matches!(*low, Expr::BinaryOp { op: BinOp::Add, .. }));
+            assert!(matches!(*high, Expr::Parameter { index: 1, .. }));
+        }
+
+        let range = parse("temp BETWEEN -1 AND 2");
+        let Filter::Between { field, low, high } = range else {
+            panic!("expected literal Filter::Between for signed numeric bounds");
+        };
+        assert_table_column(&field, "", "temp");
+        assert_eq!(low, Value::Integer(-1));
+        assert_eq!(high, Value::Integer(2));
     }
 
     #[test]
@@ -964,8 +1145,32 @@ mod tests {
     }
 
     #[test]
+    fn bare_boolean_column_survives_filter_expression_roundtrip() {
+        use crate::sql_lowering::{boolean_column_test, expr_to_filter, filter_to_expr};
+
+        let filter = expr_to_filter(&filter_to_expr(&parse("zones.enabled")));
+        let (Expr::Column { field, .. }, true) =
+            boolean_column_test(&filter).expect("strict column predicate")
+        else {
+            panic!("expected a positive column test");
+        };
+        assert_table_column(field, "zones", "enabled");
+        assert!(matches!(
+            parse("zones.enabled = TRUE"),
+            Filter::Compare { .. }
+        ));
+        let Filter::Not(negated) = parse("NOT (zones.enabled OR zones.id = 'disabled')") else {
+            panic!("expected negated expression");
+        };
+        let Filter::Or(left, _) = negated.as_ref() else {
+            panic!("expected nested disjunction");
+        };
+        assert!(boolean_column_test(left).is_some());
+    }
+
+    #[test]
     fn compare_operator_error_reports_expected_ops() {
-        let err = parse_err("age AND active = true");
+        let err = parse_err("age + 1 AND active = true");
         let message = err.to_string();
         assert!(message.contains("="), "{message}");
         assert!(message.contains("<="), "{message}");

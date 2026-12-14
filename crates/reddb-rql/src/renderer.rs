@@ -127,7 +127,26 @@ fn render_insert(iq: &InsertQuery) -> String {
         }
         match &clause.action {
             crate::ast::OnConflictAction::DoNothing => sql.push_str(" DO NOTHING"),
-            crate::ast::OnConflictAction::DoUpdate { assignments } => {
+            crate::ast::OnConflictAction::DoSelect => {
+                sql.push_str(" DO SELECT");
+                if let Some(items) = &iq.returning {
+                    sql.push_str(" RETURNING ");
+                    sql.push_str(
+                        &items
+                            .iter()
+                            .map(|item| match item {
+                                crate::ast::ReturningItem::All => "*".to_string(),
+                                crate::ast::ReturningItem::Column(name) => render_identifier(name),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                }
+            }
+            crate::ast::OnConflictAction::DoUpdate {
+                assignments,
+                predicate,
+            } => {
                 sql.push_str(" DO UPDATE SET ");
                 sql.push_str(
                     &assignments
@@ -138,6 +157,10 @@ fn render_insert(iq: &InsertQuery) -> String {
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
+                if let Some(predicate) = predicate {
+                    sql.push_str(" WHERE ");
+                    sql.push_str(&render_expr_sql(predicate));
+                }
             }
         }
     }
@@ -260,6 +283,8 @@ fn render_bin_op(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => "IS DISTINCT FROM",
+        BinOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
         BinOp::And => "AND",
         BinOp::Or => "OR",
         _ => "",

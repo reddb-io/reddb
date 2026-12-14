@@ -110,6 +110,11 @@ pub trait SecondaryIndexProjector: Send + Sync {
 #[derive(Clone)]
 pub(super) struct SecondaryIndexSpec {
     pub(super) identity: SecondaryIndexIdentity,
+    /// Identities under which the same index was published before columns
+    /// were appended to the collection's schema. Every row has the same key
+    /// under them as under `identity`, so such a tree answers reads until the
+    /// next checkpoint publishes this index under `identity`.
+    pub(super) predecessors: Vec<SecondaryIndexIdentity>,
     pub(super) projector: Arc<dyn SecondaryIndexProjector>,
     pub(super) deferred: bool,
     /// Reads answer without it, by walking the collection. Its tree is built
@@ -256,7 +261,22 @@ impl UnifiedStore {
         identity: SecondaryIndexIdentity,
         projector: Arc<dyn SecondaryIndexProjector>,
     ) -> Result<(), StoreError> {
-        self.register_secondary_index_as(collection, name, identity, projector, false)
+        self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
+    }
+
+    /// As [`Self::register_secondary_index`], for an index whose identity
+    /// moved because columns were appended to the collection's schema: a
+    /// tree published under one of `predecessors` holds the same key for
+    /// every row.
+    pub(super) fn register_secondary_index_after(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: SecondaryIndexIdentity,
+        predecessors: Vec<SecondaryIndexIdentity>,
+        projector: Arc<dyn SecondaryIndexProjector>,
+    ) -> Result<(), StoreError> {
+        self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
     }
 
     /// Register an index that statements can do without: one a user declared.
@@ -268,7 +288,24 @@ impl UnifiedStore {
         identity: SecondaryIndexIdentity,
         projector: Arc<dyn SecondaryIndexProjector>,
     ) -> Result<(), StoreError> {
-        self.register_secondary_index_as(collection, name, identity, projector, true)
+        self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, true)
+    }
+
+    /// As [`Self::register_optional_secondary_index`], for an index whose
+    /// identity moved because columns were appended to the collection's
+    /// schema. A tree published under one of `predecessors` holds the same
+    /// key for every row and keeps answering reads; without this, declaring a
+    /// column leaves every index of the collection unread after the next
+    /// restart until a checkpoint completes.
+    pub fn register_optional_secondary_index_after(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: SecondaryIndexIdentity,
+        predecessors: Vec<SecondaryIndexIdentity>,
+        projector: Arc<dyn SecondaryIndexProjector>,
+    ) -> Result<(), StoreError> {
+        self.register_secondary_index_as(collection, name, identity, predecessors, projector, true)
     }
 
     fn register_secondary_index_as(
@@ -276,6 +313,7 @@ impl UnifiedStore {
         collection: &str,
         name: &str,
         identity: SecondaryIndexIdentity,
+        predecessors: Vec<SecondaryIndexIdentity>,
         projector: Arc<dyn SecondaryIndexProjector>,
         optional: bool,
     ) -> Result<(), StoreError> {
@@ -307,6 +345,7 @@ impl UnifiedStore {
             name.to_owned(),
             SecondaryIndexSpec {
                 identity,
+                predecessors,
                 projector,
                 deferred: false,
                 optional,
@@ -344,7 +383,9 @@ impl UnifiedStore {
     }
 
     /// Pin an immutable index only if both the data generation and definition
-    /// still match. A miss requires rebuilding or a correct scan fallback.
+    /// still match, or the tree was published under a definition this one
+    /// declares as a predecessor. A miss requires rebuilding or a correct scan
+    /// fallback.
     /// This is a physical base index: callers must merge the live WAL overlay.
     pub fn secondary_index(
         &self,
@@ -354,16 +395,65 @@ impl UnifiedStore {
     ) -> Option<SecondaryIndexRead> {
         let collection = Self::canonical_collection(collection);
         let _publication = self.vault_publication_lock.lock();
-        let trees = self.btree_indices.read();
-        let data = trees.get(collection)?;
-        let keys = self.key_indices.read();
-        let generation = keys.get(collection)?;
-        if !generation.source.ptr_eq(&Arc::downgrade(data)) {
-            return None;
-        }
-        let index = generation.secondary.get(name)?;
-        (index.identity == *identity)
-            .then(|| SecondaryIndexRead::with_source(Arc::clone(&index.tree), Arc::clone(data)))
+        let (published, tree, data) = {
+            let trees = self.btree_indices.read();
+            let data = trees.get(collection)?;
+            let keys = self.key_indices.read();
+            let generation = keys.get(collection)?;
+            if !generation.source.ptr_eq(&Arc::downgrade(data)) {
+                return None;
+            }
+            let index = generation.secondary.get(name)?;
+            (
+                index.identity.clone(),
+                Arc::clone(&index.tree),
+                Arc::clone(data),
+            )
+        };
+        // The publication lock keeps the registration and the published
+        // generation consistent. The spec table is read on its own, so this
+        // path adds no ordering between it and the generation locks.
+        let readable = published == *identity
+            || self
+                .secondary_index_specs
+                .read()
+                .get(collection)
+                .and_then(|indices| indices.get(name))
+                .is_some_and(|spec| {
+                    spec.identity == *identity && spec.predecessors.contains(&published)
+                });
+        readable.then(|| SecondaryIndexRead::with_source(tree, data))
+    }
+
+    /// [`Self::secondary_index`] without the publication lock, for a reader that
+    /// must not wait for a checkpoint. The data tree and the key generation are
+    /// read under their own locks; a checkpoint between the two reads makes
+    /// them disagree and the answer is `None`, as it is for a generation that
+    /// is not this index's: the caller then takes the fenced path. The returned
+    /// handle pins both trees, so their pages outlive a retirement.
+    pub(crate) fn secondary_index_unfenced(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: &SecondaryIndexIdentity,
+    ) -> Option<SecondaryIndexRead> {
+        let collection = Self::canonical_collection(collection);
+        let (published, tree, data) = {
+            let trees = self.btree_indices.read();
+            let data = trees.get(collection)?;
+            let keys = self.key_indices.read();
+            let generation = keys.get(collection)?;
+            if !generation.source.ptr_eq(&Arc::downgrade(data)) {
+                return None;
+            }
+            let index = generation.secondary.get(name)?;
+            (
+                index.identity.clone(),
+                Arc::clone(&index.tree),
+                Arc::clone(data),
+            )
+        };
+        (published == *identity).then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
     /// The next checkpoint publishes the removal. Already-pinned readers keep
@@ -412,7 +502,12 @@ impl UnifiedStore {
             {
                 continue;
             }
-            if spec.deferred {
+            // The background worker builds a deferred projection over the
+            // generation it was declared on. A republished collection is a new
+            // generation: that build has just lost its source, and leaving the
+            // projection out would republish the collection at every
+            // checkpoint that comes before a new build ends.
+            if spec.deferred && same_generation.is_some() {
                 continue;
             }
             if name == super::count_index::NAME {
@@ -440,13 +535,15 @@ impl UnifiedStore {
         let source = PagedCollection::new(Arc::clone(data));
         let mut cursor = source.scan()?;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
+        let run_bytes = (limit_bytes / 8).min(POSTING_RUNS_BYTES_MAX) / builds.len();
+        let mut runs: Vec<PostingRun> = builds.iter().map(|_| PostingRun::default()).collect();
         while let Some(record) = cursor.next_record(limit_bytes)? {
             let (entity, _) = record.decode_with_budget(self.format_version(), limit_bytes)?;
             #[cfg(test)]
             if checkpoint_skips_secondary_index_entity(collection, entity.id.raw()) {
                 continue;
             }
-            for (_, spec, tree) in &builds {
+            for ((_, spec, _), run) in builds.iter().zip(&mut runs) {
                 let Some(length) = spec.projector.project(&entity, &mut key)? else {
                     continue;
                 };
@@ -458,9 +555,14 @@ impl UnifiedStore {
                 let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
                 posting[..length].copy_from_slice(&key[..length]);
                 posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
-                tree.insert(&posting[..length + 8], &[])
-                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+                run.push(&posting[..length + 8]);
+                if run.bytes() >= run_bytes {
+                    run.spill(pager)?;
+                }
             }
+        }
+        for ((_, _, tree), run) in builds.iter().zip(runs) {
+            run.finish(self, pager, tree)?;
         }
         for (name, spec, tree) in builds {
             next.insert(
@@ -473,6 +575,130 @@ impl UnifiedStore {
         }
         Ok(next)
     }
+}
+
+/// Postings buffered for every index a checkpoint rebuilds, in total.
+pub(super) const POSTING_RUNS_BYTES_MAX: usize = 64 * 1024 * 1024;
+
+/// Postings of one derived tree, collected in row order and loaded in key order.
+///
+/// A tree filled one posting at a time pays a root-to-leaf walk and a leaf
+/// rewrite per posting, each page proven on the way: about a millisecond per
+/// posting, which made the rebuild the cost of the checkpoint. Sorted, the
+/// same postings fill each leaf once.
+///
+/// A rebuild larger than one run sorts each run into a tree of its own and
+/// merges them at the end. It used to go back to one posting at a time for
+/// everything after the first run: past about 120,000 rows on a 256 MiB
+/// store, where copying a 172,800-row table rebuilt its indexes for 14
+/// seconds with every writer waiting.
+#[derive(Default)]
+pub(super) struct PostingRun {
+    bytes: Vec<u8>,
+    spans: Vec<(u32, u16)>,
+    spilled: Vec<Arc<BTree>>,
+}
+
+impl PostingRun {
+    pub(super) fn push(&mut self, posting: &[u8]) {
+        self.spans
+            .push((self.bytes.len() as u32, posting.len() as u16));
+        self.bytes.extend_from_slice(posting);
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes.len() + self.spans.len() * std::mem::size_of::<(u32, u16)>()
+    }
+
+    /// Set the postings collected so far aside, sorted, in a tree of their own.
+    pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> Result<(), StoreError> {
+        if self.spans.is_empty() {
+            return Ok(());
+        }
+        let tree = UnifiedStore::new_derived_btree(pager)?;
+        self.write_sorted(&tree)?;
+        self.spilled.push(tree);
+        #[cfg(test)]
+        POSTING_RUNS_SPILLED.with(|spilled| spilled.set(spilled.get() + 1));
+        Ok(())
+    }
+
+    /// Load every posting pushed into `tree`, which must be empty.
+    pub(super) fn finish(
+        mut self,
+        store: &UnifiedStore,
+        pager: &Arc<Pager>,
+        tree: &BTree,
+    ) -> Result<(), StoreError> {
+        if self.spilled.is_empty() {
+            return self.write_sorted(tree);
+        }
+        self.spill(pager)?;
+        let failed = |error: reddb_engine::storage::btree::BTreeError| {
+            StoreError::Io(std::io::Error::other(error.to_string()))
+        };
+        let mut cursors = Vec::with_capacity(self.spilled.len());
+        let mut heads = std::collections::BinaryHeap::with_capacity(self.spilled.len());
+        for (run, spilled) in self.spilled.iter().enumerate() {
+            let mut cursor = spilled.cursor_first_frozen().map_err(failed)?;
+            if let Some((posting, _)) = cursor.next().map_err(failed)? {
+                heads.push(std::cmp::Reverse((posting, run)));
+            }
+            cursors.push(cursor);
+        }
+        let mut batch = Vec::with_capacity(POSTING_BATCH);
+        while let Some(std::cmp::Reverse((posting, run))) = heads.pop() {
+            batch.push((posting, Vec::new()));
+            if batch.len() == POSTING_BATCH {
+                tree.bulk_insert_sorted(&batch).map_err(failed)?;
+                batch.clear();
+            }
+            if let Some((posting, _)) = cursors[run].next().map_err(failed)? {
+                heads.push(std::cmp::Reverse((posting, run)));
+            }
+        }
+        tree.bulk_insert_sorted(&batch).map_err(failed)?;
+        drop(cursors);
+        self.discard(store);
+        Ok(())
+    }
+
+    /// Give back the trees of a rebuild that is not going to be loaded.
+    pub(super) fn discard(self, store: &UnifiedStore) {
+        for spilled in self.spilled {
+            store.retire_btree(spilled);
+        }
+    }
+
+    fn write_sorted(&mut self, tree: &BTree) -> Result<(), StoreError> {
+        let failed = |error: reddb_engine::storage::btree::BTreeError| {
+            StoreError::Io(std::io::Error::other(error.to_string()))
+        };
+        let bytes = &self.bytes;
+        let posting = |&(start, length): &(u32, u16)| {
+            &bytes[start as usize..start as usize + usize::from(length)]
+        };
+        self.spans
+            .sort_unstable_by(|a, b| posting(a).cmp(posting(b)));
+        for chunk in self.spans.chunks(POSTING_BATCH) {
+            let items: Vec<_> = chunk
+                .iter()
+                .map(|span| (posting(span).to_vec(), Vec::new()))
+                .collect();
+            tree.bulk_insert_sorted(&items).map_err(failed)?;
+        }
+        self.spans.clear();
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+/// Postings handed to a tree in one sorted call.
+const POSTING_BATCH: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static POSTING_RUNS_SPILLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

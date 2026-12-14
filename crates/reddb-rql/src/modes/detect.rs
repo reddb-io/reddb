@@ -2,6 +2,8 @@
 //!
 //! Automatically detects the query language based on syntax patterns.
 
+use crate::lexer::Lexer;
+
 /// Supported query modes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryMode {
@@ -21,10 +23,49 @@ pub enum QueryMode {
     Unknown,
 }
 
+/// Read one command word past whitespace and comments, leaving the original
+/// suffix for the next word. Stop at punctuation rather than consuming it.
+pub fn split_command_word(input: &str) -> (&str, &str) {
+    let input = Lexer::after_trivia(input);
+    let end = input
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(input.len());
+    input.split_at(end)
+}
+
+/// The runtime must retain the WITH prelude instead of dispatching just its body.
+pub fn has_with_prefix(input: &str) -> bool {
+    split_command_word(input).0.eq_ignore_ascii_case("with")
+}
+
+// Only command words need normalizing. As in the lexer, all keywords fit
+// in 16 ASCII bytes. An oversized word must never match a truncated prefix.
+fn lowercase_keyword<'a>(word: &str, buf: &'a mut [u8; 16]) -> &'a str {
+    let len = if word.is_ascii() {
+        let Some(bytes) = buf.get_mut(..word.len()) else {
+            return "";
+        };
+        bytes.copy_from_slice(word.as_bytes());
+        bytes.make_ascii_lowercase();
+        bytes.len()
+    } else {
+        // Preserve Unicode lowercase mappings to ASCII (e.g. K -> k).
+        let mut len = 0;
+        for ch in word.chars().flat_map(char::to_lowercase) {
+            if !ch.is_ascii() || len == buf.len() {
+                return "";
+            }
+            buf[len] = ch as u8;
+            len += 1;
+        }
+        len
+    };
+    std::str::from_utf8(&buf[..len]).expect("keyword contains only ASCII")
+}
+
 /// Detect the query mode from input string
 pub fn detect_mode(input: &str) -> QueryMode {
-    let trimmed = input.trim();
-    let lower = trimmed.to_lowercase();
+    let trimmed = Lexer::after_trivia(input).trim_end();
 
     // Check for quoted natural language (starts with quote)
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
@@ -32,203 +73,244 @@ pub fn detect_mode(input: &str) -> QueryMode {
     }
 
     // Gremlin: starts with g. or __.
-    if lower.starts_with("g.") || lower.starts_with("__.") {
+    if trimmed.starts_with("g.") || trimmed.starts_with("G.") || trimmed.starts_with("__.") {
         return QueryMode::Gremlin;
     }
 
-    // Path: PATH or PATHS keyword at start
-    if lower.starts_with("path ") || lower.starts_with("paths ") {
+    // Split only the command words. The SQL parser still receives the original
+    // source, including comments, literals and offsets.
+    let (head, rest) = split_command_word(trimmed);
+    let mut head_buf = [0; 16];
+    let head = lowercase_keyword(head, &mut head_buf);
+    if matches!(head, "path" | "paths") && !rest.is_empty() {
         return QueryMode::Path;
     }
 
     // SPARQL: has ?variable pattern or PREFIX keyword
-    if lower.starts_with("prefix ") || has_sparql_pattern(&lower) {
+    if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(trimmed) {
         return QueryMode::Sparql;
     }
 
     // Cypher: MATCH keyword at start
-    if lower.starts_with("match ") || lower.starts_with("match(") {
+    if head == "match" && !rest.is_empty() {
         return QueryMode::Cypher;
     }
 
-    // SQL: SELECT, FROM, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, GRAPH, SEARCH at start
-    // Plus transaction / admin one-word commands that have no trailing
-    // clause (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/VACUUM/ANALYZE/
-    // RESET/TENANT/etc.) — matched by equality on the trimmed token.
-    let first_token = lower.split_whitespace().next().unwrap_or("");
-    if matches!(
-        first_token,
-        "call"
-            | "begin"
-            | "start"
-            | "commit"
-            | "rollback"
-            | "savepoint"
-            | "release"
-            | "end"
-            | "vacuum"
-            | "analyze"
-            | "reset"
-            | "checkpoint"
-            | "checkout"
-            | "merge"
-            | "cherry"
-            | "revert"
-            | "resolve"
-            | "scrub"
-            | "fork"
-            | "promote"
-            | "copy"
-            | "refresh"
-            | "explain"
-            | "grant"
-            | "revoke"
-            | "attach"
-            | "detach"
-            | "simulate"
-            | "lint"
-            | "migrate"
-            | "apply"
-            | "events"
-            | "describe"
-            | "desc"
-    ) {
+    if (!rest.is_empty()
+        && matches!(
+            head,
+            "select"
+                | "with"
+                | "from"
+                | "insert"
+                | "update"
+                | "delete"
+                | "truncate"
+                | "create"
+                | "drop"
+                | "alter"
+                | "vector"
+                | "hybrid"
+                | "graph"
+                | "queue"
+                | "tree"
+                | "hll"
+                | "sketch"
+                | "filter"
+                | "vault"
+                | "search"
+                | "ask"
+                | "kv"
+                | "zrank"
+                | "zrange"
+        ))
+        || matches!(
+            head,
+            "call"
+                | "begin"
+                | "start"
+                | "commit"
+                | "rollback"
+                | "savepoint"
+                | "release"
+                | "end"
+                | "vacuum"
+                | "analyze"
+                | "reset"
+                | "checkpoint"
+                | "checkout"
+                | "merge"
+                | "cherry"
+                | "revert"
+                | "resolve"
+                | "scrub"
+                | "fork"
+                | "promote"
+                | "copy"
+                | "refresh"
+                | "explain"
+                | "grant"
+                | "revoke"
+                | "attach"
+                | "detach"
+                | "simulate"
+                | "lint"
+                | "migrate"
+                | "apply"
+                | "events"
+                | "describe"
+                | "desc"
+        )
+    {
         return QueryMode::Sql;
     }
-    if lower.starts_with("select ")
-        || lower.starts_with("from ")
-        || lower.starts_with("insert ")
-        || lower.starts_with("update ")
-        || lower.starts_with("delete ")
-        || lower.starts_with("truncate ")
-        || lower.starts_with("create ")
-        || lower.starts_with("drop ")
-        || lower.starts_with("alter ")
-        || lower.starts_with("vector ")
-        || lower.starts_with("hybrid ")
-        || lower.starts_with("graph ")
-        || lower.starts_with("queue ")
-        || lower.starts_with("events ")
-        || lower.starts_with("tree ")
-        || lower.starts_with("hll ")
-        || lower.starts_with("sketch ")
-        || lower.starts_with("filter ")
-        || lower.starts_with("vault ")
-        || lower.starts_with("unseal vault ")
-        || lower.starts_with("rotate vault ")
-        || lower.starts_with("history vault ")
-        || lower.starts_with("list vault ")
-        || lower.starts_with("list kv ")
-        || lower.starts_with("watch vault ")
-        || lower.starts_with("delete vault ")
-        || lower.starts_with("purge vault ")
-        || lower.starts_with("search ")
-        || lower.starts_with("ask ")
-        || lower.starts_with("put config ")
-        || lower.starts_with("get config ")
-        || lower.starts_with("resolve config ")
-        || lower.starts_with("rotate config ")
-        || lower.starts_with("delete config ")
-        || lower.starts_with("history config ")
-        || lower.starts_with("list config ")
-        || lower.starts_with("watch config ")
-        || lower.starts_with("incr config ")
-        || lower.starts_with("decr config ")
-        || lower.starts_with("add config ")
-        || lower.starts_with("invalidate config ")
-        || lower.starts_with("invalidate tags ")
-        || lower.starts_with("set config ")
-        || lower.starts_with("set secret ")
-        || lower.starts_with("set kv ")
-        || lower.starts_with("set tenant")
-        || lower.starts_with("show create ")
-        || lower.starts_with("show function")
-        || lower.starts_with("show config")
-        || lower.starts_with("show collections")
-        || lower.starts_with("show tables")
-        || lower.starts_with("show queues")
-        || lower.starts_with("show vectors")
-        || lower.starts_with("show documents")
-        || lower.starts_with("show timeseries")
-        || lower.starts_with("show graphs")
-        || lower.starts_with("kv ")
-        || lower.starts_with("show kv")
-        || lower.starts_with("show configs")
-        || lower.starts_with("show vaults")
-        || lower.starts_with("show schema")
-        || lower.starts_with("show indices")
-        || lower.starts_with("show indexes")
-        || lower.starts_with("show sample ")
-        || lower.starts_with("show secret")
-        || lower.starts_with("show stats")
-        || lower.starts_with("show tenant")
-        || lower.starts_with("show policies")
-        || lower.starts_with("show effective ")
-        || lower.starts_with("rank of ")
-        || lower.starts_with("rank range ")
-        || lower.starts_with("approx rank of ")
-        || lower.starts_with("approximate rank of ")
-        || lower.starts_with("zrank ")
-        || lower.starts_with("zrange ")
-        || lower.starts_with("describe ")
-        || lower.starts_with("desc ")
-    {
-        // But check if it's SPARQL-style SELECT with ?variable.
-        // Bare SQL placeholders (`?`) and numbered placeholders (`?1`)
-        // must stay in SQL mode for parameter binding.
-        if lower.starts_with("select ") && has_sparql_variable(&lower) {
-            return QueryMode::Sparql;
+
+    // Some command verbs also start natural-language queries (e.g. "show me").
+    let (second, tail) = split_command_word(rest);
+    let mut second_buf = [0; 16];
+    let second = lowercase_keyword(second, &mut second_buf);
+    let sql = match head {
+        "show" => matches!(
+            second,
+            "create"
+                | "function"
+                | "functions"
+                | "config"
+                | "configs"
+                | "collections"
+                | "tables"
+                | "queues"
+                | "vectors"
+                | "documents"
+                | "timeseries"
+                | "graphs"
+                | "kv"
+                | "kvs"
+                | "vaults"
+                | "schema"
+                | "indices"
+                | "indexes"
+                | "sample"
+                | "secret"
+                | "secrets"
+                | "stats"
+                | "tenant"
+                | "policies"
+                | "effective"
+        ),
+        "set" => matches!(second, "config" | "secret" | "kv" | "tenant"),
+        "list" => matches!(second, "vault" | "kv" | "config"),
+        "unseal" | "purge" => second == "vault",
+        "rotate" | "history" | "watch" => matches!(second, "vault" | "config"),
+        "put" | "get" | "incr" | "decr" | "add" => second == "config",
+        "invalidate" => matches!(second, "config" | "tags"),
+        "rank" => matches!(second, "of" | "range"),
+        "approx" | "approximate" => {
+            second == "rank" && split_command_word(tail).0.eq_ignore_ascii_case("of")
         }
+        _ => false,
+    };
+    if sql {
         return QueryMode::Sql;
     }
 
     // Natural language detection: common question words and patterns
-    if is_natural_language(&lower) {
+    if is_natural_language(trimmed, head, rest) {
         return QueryMode::Natural;
     }
 
     QueryMode::Unknown
 }
 
+fn contains_ignore_ascii_case(input: &str, pattern: &str) -> bool {
+    input
+        .as_bytes()
+        .windows(pattern.len())
+        .any(|window| window.eq_ignore_ascii_case(pattern.as_bytes()))
+}
+
 /// Check for SPARQL-specific patterns
-fn has_sparql_pattern(lower: &str) -> bool {
-    // SPARQL variables start with ? or $
-    // SPARQL has WHERE { } with triple patterns
-
-    // Check for ?variable pattern. Bare SQL placeholders (`?`) and
-    // numbered placeholders (`?1`) are not SPARQL variables.
-    let has_var = has_sparql_variable(lower);
-
-    // Check for typical SPARQL structure
-    let has_triple_pattern = lower.contains(" where {") || lower.contains(" where{");
-
-    // Check for RDF predicates (prefixed URIs like :predicate or prefix:pred)
-    let has_prefix_pattern = lower.contains(":")
-        && (lower.contains(":<")
-            || lower.contains("> :")
-            || lower.contains(" :") && lower.contains("?"));
-
-    has_var || has_triple_pattern || has_prefix_pattern
+fn has_sparql_pattern(input: &str) -> bool {
+    if !input
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'?' | b'{' | b':'))
+    {
+        return false;
+    }
+    let mut has_question_mark = false;
+    let mut has_prefixed_name = false;
+    for chunk in unquoted_chunks(input) {
+        if chunk.split('?').skip(1).any(is_sparql_variable_start)
+            || (chunk.contains('{')
+                && (contains_ignore_ascii_case(chunk, " where {")
+                    || contains_ignore_ascii_case(chunk, " where{")))
+            || chunk.contains(":<")
+            || chunk.contains("> :")
+        {
+            return true;
+        }
+        has_question_mark |= chunk.contains('?');
+        has_prefixed_name |= chunk.split(" :").skip(1).any(is_sparql_variable_start);
+    }
+    has_question_mark && has_prefixed_name
 }
 
-fn has_sparql_variable(input: &str) -> bool {
-    let bytes = input.as_bytes();
-    bytes
-        .windows(2)
-        .any(|pair| pair[0] == b'?' && is_sparql_variable_start(pair[1]))
+fn unquoted_chunks(mut query: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if query.is_empty() {
+            return None;
+        }
+        let Some(open) = query.find(['\'', '"', '-', '/']) else {
+            return Some(std::mem::take(&mut query));
+        };
+        let plain = &query[..open];
+        let rest = &query[open..];
+        if rest.starts_with("--") || rest.starts_with("/*") {
+            query = Lexer::after_trivia(rest);
+            return Some(plain);
+        }
+        let quote = char::from(query.as_bytes()[open]);
+        if matches!(quote, '-' | '/') {
+            query = &rest[1..];
+            return Some(plain);
+        }
+        let quoted = &query[open + 1..];
+        let mut chars = quoted.char_indices().peekable();
+        query = "";
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == quote {
+                if chars.peek().is_some_and(|(_, next)| *next == quote) {
+                    chars.next();
+                } else {
+                    query = &quoted[index + 1..];
+                    break;
+                }
+            }
+        }
+        Some(plain)
+    })
 }
 
-fn is_sparql_variable_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
+fn is_sparql_variable_start(input: &str) -> bool {
+    input
+        .chars()
+        .next()
+        .and_then(|ch| ch.to_lowercase().next())
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
 }
 
 /// Detect natural language patterns
-fn is_natural_language(lower: &str) -> bool {
-    // Question words
+fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
     let question_starters = [
-        "find ", "show ", "list ", "what ", "which ", "where ", "how ", "who ", "get ", "give ",
-        "tell ", "display ", "search ", "look ",
+        "find", "show", "list", "what", "which", "where", "how", "who", "get", "give", "tell",
+        "display", "search", "look",
     ];
+    if rest.starts_with(' ') && question_starters.contains(&head) {
+        return true;
+    }
 
     // Common natural language verbs/phrases
     let nl_patterns = [
@@ -259,22 +341,40 @@ fn is_natural_language(lower: &str) -> bool {
         "critical",
     ];
 
-    // Check starters
-    for starter in question_starters.iter() {
-        if lower.starts_with(starter) {
-            return true;
-        }
-    }
-
-    // Check for multiple natural language patterns (at least 2)
-    let pattern_count = nl_patterns.iter().filter(|p| lower.contains(*p)).count();
-
-    pattern_count >= 2
+    // Count distinct patterns, even when a word occurs more than once.
+    nl_patterns
+        .iter()
+        .filter(|pattern| contains_ignore_ascii_case(input, pattern))
+        .nth(1)
+        .is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_case_detection_preserves_word_boundaries_and_precedence() {
+        for (input, expected) in [
+            ("aPpRoXiMaTe/* rank */RaNk\tOf x", QueryMode::Sql),
+            ("sHoW -- types\nCoLlEcTiOnS", QueryMode::Sql),
+            ("SELECT ' WhErE {' /* ?s */ FROM t", QueryMode::Sql),
+            ("SeLeCt * wHeRe { :x :y :z }", QueryMode::Sparql),
+            ("SeLeCt * WhErE{ :x :y :z }", QueryMode::Sparql),
+            ("SeLeCt ? FROM t WHERE id = ?1", QueryMode::Sql),
+            ("SELECT ?É FROM t", QueryMode::Sql),
+            ("SELECT ?İ FROM t", QueryMode::Sparql),
+            ("SELECT ? :K", QueryMode::Sparql),
+            ("KV GET t", QueryMode::Sql),
+            ("LOOK For abc", QueryMode::Natural),
+            ("abc UsEr HoSt", QueryMode::Natural),
+            ("abc UsEr UsEr", QueryMode::Unknown),
+            ("selectÁ x", QueryMode::Unknown),
+            ("approximate_long_identifier rank of x", QueryMode::Unknown),
+        ] {
+            assert_eq!(detect_mode(input), expected, "{input}");
+        }
+    }
 
     #[test]
     fn test_sql_detection() {
@@ -326,6 +426,14 @@ mod tests {
         );
         assert_eq!(
             detect_mode("SELECT name FROM t WHERE id = ?1"),
+            QueryMode::Sql
+        );
+        assert_eq!(
+            detect_mode("SELECT 'O''Brien' ~ '(?i)where {' AS matched"),
+            QueryMode::Sql
+        );
+        assert_eq!(
+            detect_mode("SELECT COUNT(*) FILTER (WHERE n :: text ~ ?) FROM t"),
             QueryMode::Sql
         );
         assert_eq!(
@@ -480,6 +588,10 @@ mod tests {
 
         // Case insensitivity
         assert_eq!(detect_mode("SELECT"), QueryMode::Unknown); // No space after
+        assert_eq!(
+            detect_mode("SELECT\n -- projection\n id FROM t"),
+            QueryMode::Sql
+        );
         assert_eq!(detect_mode("G.V()"), QueryMode::Gremlin);
         assert_eq!(detect_mode("Match (a) RETURN a"), QueryMode::Cypher);
     }

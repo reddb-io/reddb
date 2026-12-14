@@ -424,7 +424,7 @@ fn literal_type(v: &Value) -> DataType {
         Value::Lang5(_) => DataType::Lang5,
         Value::Currency(_) => DataType::Currency,
         Value::AssetCode(_) => DataType::AssetCode,
-        Value::Money { .. } => DataType::Money,
+        Value::Money(_) => DataType::Money,
         Value::Color(_) => DataType::Color,
         Value::ColorAlpha(_) => DataType::ColorAlpha,
         Value::Email(_) => DataType::Email,
@@ -440,23 +440,47 @@ fn literal_type(v: &Value) -> DataType {
         Value::EdgeRef(_) => DataType::EdgeRef,
         Value::VectorRef(_, _) => DataType::VectorRef,
         Value::RowRef(_, _) => DataType::RowRef,
-        Value::KeyRef(_, _) => DataType::KeyRef,
+        Value::KeyRef(_) => DataType::KeyRef,
         Value::DocRef(_, _) => DataType::DocRef,
         Value::TableRef(_) => DataType::TableRef,
         Value::PageRef(_) => DataType::PageRef,
         Value::Secret(_) => DataType::Secret,
         Value::Password(_) => DataType::Password,
         Value::Temperature(_) => DataType::Temperature,
+        Value::Cron(_) => DataType::Cron,
     }
 }
 
 fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType {
+    if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
+        return function
+            .result_type(arg_types.iter().copied())
+            .unwrap_or(DataType::Nullable);
+    }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
+        reddb_types::sql_array::ARRAY_CONSTRUCTOR | reddb_types::sql_array::ARRAY_CAST => {
+            DataType::Array
+        }
         // CONCAT stringifies every non-null argument at runtime, so the
         // return type is always text even when the catalog match is
         // intentionally loose.
-        "CONCAT" | "CONCAT_WS" | "QUOTE_LITERAL" => DataType::Text,
+        "CONCAT" | "CONCAT_WS" | "QUOTE_LITERAL" | "__COLLATE_C" | "__SQL_LOCAL_TIMESTAMP_TEXT" => {
+            DataType::Text
+        }
+        "__SQL_LOCAL_TIMESTAMP"
+        | "__SQL_LOCAL_TO_ZONED"
+        | "__SQL_ZONED_TO_LOCAL"
+        | "DATE_TRUNC"
+        | "DATE_BIN" => DataType::TimestampMs,
+        "__SQL_JSON_GET" | "JSONB_SET" => DataType::Json,
+        "__SQL_JSON_GET_TEXT" | "__SQL_JSONB_TEXT" | "__SQL_JSONB_TEXT_PATH" => DataType::Text,
+        "__SQL_JSON_ARRAY_TEXT_VALUES" => DataType::Array,
+        "__SQL_JSONB_CONTAINS" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP" | "ILIKE" => {
+            DataType::Boolean
+        }
+        "EXTRACT" => DataType::DecimalText,
+        "MAKE_INTERVAL_SECS" | "__SQL_FIXED_INTERVAL" => DataType::Duration,
         "MONEY" => DataType::Money,
         "MONEY_ASSET" => DataType::AssetCode,
         "MONEY_MINOR" => DataType::BigInt,
@@ -531,7 +555,12 @@ fn binop_result_type(op: BinOp, lhs: DataType, rhs: DataType) -> Result<DataType
                 Err(TypeError::OperatorMismatch { op, lhs, rhs })
             }
         }
-        Eq | Ne | Lt | Le | Gt | Ge => {
+        IsDistinctFrom | IsNotDistinctFrom
+            if lhs == DataType::Nullable || rhs == DataType::Nullable =>
+        {
+            Ok(DataType::Boolean)
+        }
+        Eq | Ne | Lt | Le | Gt | Ge | IsDistinctFrom | IsNotDistinctFrom => {
             // Same type → trivial. Different types → must share a
             // category and have an implicit-cast bridge in either
             // direction.
@@ -676,14 +705,7 @@ mod tests {
             (Value::Lang5(*b"pt-BR"), DataType::Lang5),
             (Value::Currency(*b"BRL"), DataType::Currency),
             (Value::AssetCode("BTC".to_string()), DataType::AssetCode),
-            (
-                Value::Money {
-                    asset_code: "BRL".to_string(),
-                    minor_units: 123,
-                    scale: 2,
-                },
-                DataType::Money,
-            ),
+            (Value::money("BRL", 123, 2), DataType::Money),
             (Value::Color([1, 2, 3]), DataType::Color),
             (Value::ColorAlpha([1, 2, 3, 4]), DataType::ColorAlpha),
             (Value::Email("a@example.com".to_string()), DataType::Email),
@@ -697,13 +719,10 @@ mod tests {
             (Value::EnumValue(1), DataType::Enum),
             (Value::NodeRef("n1".to_string()), DataType::NodeRef),
             (Value::EdgeRef("e1".to_string()), DataType::EdgeRef),
-            (Value::VectorRef("vecs".to_string(), 1), DataType::VectorRef),
-            (Value::RowRef("rows".to_string(), 1), DataType::RowRef),
-            (
-                Value::KeyRef("kv".to_string(), "k".to_string()),
-                DataType::KeyRef,
-            ),
-            (Value::DocRef("docs".to_string(), 1), DataType::DocRef),
+            (Value::VectorRef("vecs".into(), 1), DataType::VectorRef),
+            (Value::RowRef("rows".into(), 1), DataType::RowRef),
+            (Value::key_ref("kv", "k"), DataType::KeyRef),
+            (Value::DocRef("docs".into(), 1), DataType::DocRef),
             (Value::TableRef("users".to_string()), DataType::TableRef),
             (Value::PageRef(7), DataType::PageRef),
             (Value::Secret(vec![1, 2, 3]), DataType::Secret),
@@ -795,11 +814,7 @@ mod tests {
 
         let money_minor = Expr::FunctionCall {
             name: "money_minor".to_string(),
-            args: vec![lit(Value::Money {
-                asset_code: "BRL".to_string(),
-                minor_units: 10,
-                scale: 2,
-            })],
+            args: vec![lit(Value::money("BRL", 10, 2))],
             span: span(),
         };
         assert_eq!(

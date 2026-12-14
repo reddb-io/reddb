@@ -2,10 +2,153 @@ use crate::ast::{
     BinOp, CompareOp, DeleteQuery, Expr, FieldRef, Filter, GraphQuery, InsertQuery, JoinQuery,
     PathQuery, Projection, SelectItem, Span, TableQuery, UnaryOp, UpdateQuery, VectorQuery,
 };
-use reddb_types::types::Value;
+use reddb_types::types::{DataType, Value};
 use reddb_types::vector_metadata::MetadataFilter;
 
 pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
+
+// A trailing argument carried by the compatibility AST. Keeping the predicate
+// as an Expr retains ordinary parameter binding and column authorization.
+pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
+pub const ARRAY_AGG_DISTINCT: &str = "__ARRAY_AGG_DISTINCT";
+const ARRAY_AGG_ORDERS: [[&str; 2]; 2] = [
+    ["__ARRAY_AGG_DESC_LAST", "__ARRAY_AGG_DESC_FIRST"],
+    ["__ARRAY_AGG_ASC_LAST", "__ARRAY_AGG_ASC_FIRST"],
+];
+
+pub fn array_agg_order_marker(ascending: bool, nulls_first: bool) -> &'static str {
+    ARRAY_AGG_ORDERS[usize::from(ascending)][usize::from(nulls_first)]
+}
+
+pub fn array_agg_order(name: &str) -> Option<(bool, bool)> {
+    ARRAY_AGG_ORDERS
+        .iter()
+        .enumerate()
+        .find_map(|(ascending, orders)| {
+            orders
+                .iter()
+                .position(|marker| *marker == name)
+                .map(|nulls_first| (ascending == 1, nulls_first == 1))
+        })
+}
+
+const SUM_DISTINCT_INPUT: &str = "__SUM_DISTINCT_INPUT";
+const POSTGRES_TEXT_ARGUMENT: &str = "__POSTGRES_TEXT_ARGUMENT";
+
+pub fn aggregate_filter_expr(args: &[Expr]) -> Option<(&[Expr], &Expr)> {
+    let (Expr::FunctionCall { name, args, .. }, inputs) = args.split_last()? else {
+        return None;
+    };
+    match (name.as_str(), args.as_slice()) {
+        (AGGREGATE_FILTER, [predicate]) => Some((inputs, predicate)),
+        _ => None,
+    }
+}
+
+pub fn aggregate_filter_projection(args: &[Projection]) -> Option<(&[Projection], &Expr)> {
+    let (Projection::Function(name, args), inputs) = args.split_last()? else {
+        return None;
+    };
+    let (AGGREGATE_FILTER, [condition]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    Some((inputs, condition_projection_expr(condition)?))
+}
+
+/// SUM(DISTINCT) retains its typed input through legacy projection lowering.
+pub fn sum_distinct_input(projection: &Projection) -> Option<&Expr> {
+    let Projection::Function(name, args) = projection else {
+        return None;
+    };
+    let (SUM_DISTINCT_INPUT, [input]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    condition_projection_expr(input)
+}
+
+pub fn postgres_text_argument(projection: &Projection) -> Option<&Expr> {
+    let Projection::Function(name, args) = projection else {
+        return None;
+    };
+    let (POSTGRES_TEXT_ARGUMENT, [argument]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    condition_projection_expr(argument)
+}
+
+pub fn is_sql_json_function(name: &str) -> bool {
+    [
+        "__SQL_JSON_GET",
+        "__SQL_JSON_GET_TEXT",
+        "__SQL_JSONB_CONTAINS",
+        "__SQL_CONTAINED_BY",
+        "__SQL_ARRAY_OVERLAP",
+        "__SQL_JSONB_TEXT_PATH",
+        "__SQL_JSONB_TEXT",
+        "__SQL_JSON_ARRAY_TEXT_VALUES",
+        "JSONB_SET",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
+pub fn is_sql_temporal_function(name: &str) -> bool {
+    [
+        "__SQL_LOCAL_TIMESTAMP",
+        "__SQL_LOCAL_TIMESTAMP_TEXT",
+        "__SQL_LOCAL_TO_ZONED",
+        "__SQL_ZONED_TO_LOCAL",
+        "__SQL_FIXED_INTERVAL",
+        "DATE_TRUNC",
+        "DATE_BIN",
+        "EXTRACT",
+        "MAKE_INTERVAL_SECS",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
+pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
+    if matches!(
+        name.to_ascii_uppercase().as_str(),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" | "ILIKE"
+    ) || reddb_types::sql_array::is_array_function(name)
+        || array_agg_order(name).is_some()
+        || is_sql_json_function(name)
+        || is_sql_temporal_function(name)
+    {
+        // These functions need empty and numeric-looking text to stay text,
+        // and their arguments can contain ordinary SQL expressions.
+        return Some(
+            args.iter()
+                .map(|arg| {
+                    Projection::Function(
+                        POSTGRES_TEXT_ARGUMENT.to_string(),
+                        vec![case_condition_projection(arg.clone())],
+                    )
+                })
+                .collect(),
+        );
+    }
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            if index == 0 && name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1 {
+                Some(Projection::Function(
+                    POSTGRES_TEXT_ARGUMENT.to_string(),
+                    vec![case_condition_projection(arg.clone())],
+                ))
+            } else if index == 0 && name.eq_ignore_ascii_case("SUM_DISTINCT") {
+                Some(Projection::Function(
+                    SUM_DISTINCT_INPUT.to_string(),
+                    vec![case_condition_projection(arg.clone())],
+                ))
+            } else {
+                expr_to_projection(arg)
+            }
+        })
+        .collect()
+}
 
 /// Recursively check whether `expr` contains any `Expr::Parameter` node.
 /// Used by the INSERT parser to know when to defer literal folding to
@@ -93,11 +236,18 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
                 Projection::Column(format!("TYPE:{target}")),
             ],
         )),
+        Expr::FunctionCall { name, args, .. } if name == AGGREGATE_FILTER => {
+            let [predicate] = args.as_slice() else {
+                return None;
+            };
+            Some(Projection::Function(
+                name.clone(),
+                vec![case_condition_projection(predicate.clone())],
+            ))
+        }
         Expr::FunctionCall { name, args, .. } => Some(Projection::Function(
             name.to_uppercase(),
-            args.iter()
-                .map(expr_to_projection)
-                .collect::<Option<Vec<_>>>()?,
+            function_args_to_projections(name, args)?,
         )),
         Expr::Case {
             branches, else_, ..
@@ -133,10 +283,80 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
     }
 }
 
+/// Recognize the conditional maximum used to project an existence flag.
+/// Its inputs are always 0 or 1, including when the condition is NULL.
+pub(crate) fn conditional_max_condition(expr: &Expr) -> Option<&Expr> {
+    let Expr::BinaryOp {
+        op: BinOp::Gt,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let Expr::FunctionCall { name, args, .. } = lhs.as_ref() else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("MAX")
+        || !matches!(
+            rhs.as_ref(),
+            Expr::Literal {
+                value: Value::Integer(0),
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let [Expr::Case {
+        branches,
+        else_: Some(other),
+        ..
+    }] = args.as_slice()
+    else {
+        return None;
+    };
+    let [(
+        condition,
+        Expr::Literal {
+            value: Value::Integer(1),
+            ..
+        },
+    )] = branches.as_slice()
+    else {
+        return None;
+    };
+    matches!(
+        other.as_ref(),
+        Expr::Literal {
+            value: Value::Integer(0),
+            ..
+        }
+    )
+    .then_some(condition)
+}
+
 pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
     match item {
         SelectItem::Wildcard => Some(Projection::All),
         SelectItem::Expr { expr, alias } => {
+            if let Some(condition) = conditional_max_condition(expr) {
+                // MAX over false/true is equivalent to the final > 0 comparison,
+                // and retains the existing MAX result of NULL on empty input.
+                let flag = Expr::Case {
+                    branches: vec![(condition.clone(), Expr::lit(Value::Boolean(true)))],
+                    else_: Some(Box::new(Expr::lit(Value::Boolean(false)))),
+                    span: Span::synthetic(),
+                };
+                return Some(Projection::Function(
+                    format!(
+                        "MAX:{}",
+                        alias.clone().unwrap_or_else(|| render_expr_label(expr))
+                    ),
+                    vec![expr_to_projection(&flag)?],
+                ));
+            }
             let projection = expr_to_projection(expr)?;
             // Attach ONLY an explicit alias here. The previous
             // `.or_else(|| Some(render_expr_label(expr)))` synthesized an implicit
@@ -153,10 +373,37 @@ pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
 
 pub fn effective_table_projections(query: &TableQuery) -> Vec<Projection> {
     if !query.select_items.is_empty() {
+        // Group bindings compare qualified field identities before reading a row.
+        if !query.group_by.is_empty() || !query.group_by_exprs.is_empty() {
+            return query
+                .select_items
+                .iter()
+                .filter_map(select_item_to_projection)
+                .collect();
+        }
         return query
             .select_items
             .iter()
-            .filter_map(select_item_to_projection)
+            .filter_map(|item| {
+                // Ordinary row slots are keyed by the bare column name.
+                if let SelectItem::Expr {
+                    expr:
+                        Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        },
+                    alias,
+                } = item
+                {
+                    if !table.is_empty() && table == query.alias.as_ref().unwrap_or(&query.table) {
+                        return Some(attach_projection_alias(
+                            Projection::Column(column.clone()),
+                            alias.clone(),
+                        ));
+                    }
+                }
+                select_item_to_projection(item)
+            })
             .collect();
     }
     if query.columns.is_empty() {
@@ -206,6 +453,20 @@ pub fn effective_update_filter(query: &UpdateQuery) -> Option<Filter> {
         .or_else(|| query.where_expr.as_ref().map(expr_to_filter))
 }
 
+pub fn is_insert_current_timestamp(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { name, args, .. }
+        if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") && args.is_empty())
+}
+
+/// The expression tree retains the clock until the executor has a transaction.
+pub fn fold_insert_template_value(expr: Expr) -> Result<Value, String> {
+    if is_insert_current_timestamp(&expr) {
+        Ok(Value::Null)
+    } else {
+        fold_expr_to_value(expr)
+    }
+}
+
 pub fn effective_insert_rows(query: &InsertQuery) -> Result<Vec<Vec<Value>>, String> {
     if !query.value_exprs.is_empty() {
         return query
@@ -250,6 +511,12 @@ pub fn effective_vector_filter(query: &VectorQuery) -> Option<MetadataFilter> {
 }
 
 pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<String>)> {
+    if let Some(input) = sum_distinct_input(projection) {
+        return Some((input.clone(), None));
+    }
+    if let Some(argument) = postgres_text_argument(projection) {
+        return Some((argument.clone(), None));
+    }
     match projection {
         Projection::All => Some((
             Expr::Column {
@@ -267,27 +534,26 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
         }
         Projection::Function(name, args) => {
             let (name, alias) = split_projection_function_alias(name);
+            if name == AGGREGATE_FILTER {
+                let [condition] = args.as_slice() else {
+                    return None;
+                };
+                return Some((
+                    Expr::FunctionCall {
+                        name,
+                        args: vec![condition_projection_expr(condition)?.clone()],
+                        span: Span::synthetic(),
+                    },
+                    alias,
+                ));
+            }
             if name == "CASE" {
                 if args.len() < 2 {
                     return None;
                 }
                 let mut branches = Vec::with_capacity(args.len() / 2);
                 for pair in args.chunks_exact(2) {
-                    let Projection::Expression(filter, None) = &pair[0] else {
-                        return None;
-                    };
-                    let Filter::CompareExpr {
-                        lhs,
-                        op: CompareOp::Eq,
-                        rhs:
-                            Expr::Literal {
-                                value: Value::Boolean(true),
-                                ..
-                            },
-                    } = filter.as_ref()
-                    else {
-                        return None;
-                    };
+                    let lhs = condition_projection_expr(&pair[0])?;
                     branches.push((lhs.clone(), projection_to_expr(&pair[1])?.0));
                 }
                 let else_ = if args.len() % 2 == 1 {
@@ -304,16 +570,29 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                     alias,
                 ));
             }
-            if name == "__SECRET_LITERAL" {
+            if name == "CAST" {
+                if let [inner, Projection::Column(target)] = args.as_slice() {
+                    let target = target
+                        .strip_prefix("TYPE:")
+                        .and_then(DataType::from_sql_name);
+                    if let Some(target @ (DataType::Cron | DataType::TimestampMs)) = target {
+                        return Some((
+                            Expr::Cast {
+                                inner: Box::new(projection_to_expr(inner)?.0),
+                                target,
+                                span: Span::synthetic(),
+                            },
+                            alias,
+                        ));
+                    }
+                }
+            }
+            if matches!(name.as_str(), "__SECRET_LITERAL" | "__TYPED_LITERAL") {
                 let [Projection::Expression(filter, None)] = args.as_slice() else {
                     return None;
                 };
                 let Filter::CompareExpr {
-                    lhs:
-                        lhs @ Expr::Literal {
-                            value: Value::Secret(_),
-                            ..
-                        },
+                    lhs: lhs @ Expr::Literal { value, .. },
                     op: CompareOp::Eq,
                     rhs:
                         Expr::Literal {
@@ -324,7 +603,24 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                 else {
                     return None;
                 };
-                return Some((lhs.clone(), alias));
+                return match (name.as_str(), value) {
+                    ("__SECRET_LITERAL", Value::Secret(_))
+                    | (
+                        "__TYPED_LITERAL",
+                        Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_),
+                    ) => Some((lhs.clone(), alias)),
+                    _ => None,
+                };
+            }
+            if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
+                return Some((
+                    Expr::binop(
+                        BinOp::Div,
+                        projection_to_expr(lhs)?.0,
+                        projection_to_expr(rhs)?.0,
+                    ),
+                    alias,
+                ));
             }
             let args = args
                 .iter()
@@ -430,6 +726,10 @@ pub fn effective_join_projections(query: &JoinQuery) -> Vec<Projection> {
 
 pub fn expr_to_filter(expr: &Expr) -> Filter {
     match expr {
+        Expr::Column { .. } => strict_boolean_predicate(expr.clone()),
+        Expr::FunctionCall { .. } if is_coalesce_call(expr) => {
+            strict_boolean_predicate(expr.clone())
+        }
         Expr::BinaryOp { op, lhs, rhs, .. } => match op {
             BinOp::And => Filter::And(Box::new(expr_to_filter(lhs)), Box::new(expr_to_filter(rhs))),
             BinOp::Or => Filter::Or(Box::new(expr_to_filter(lhs)), Box::new(expr_to_filter(rhs))),
@@ -442,13 +742,18 @@ pub fn expr_to_filter(expr: &Expr) -> Filter {
                     }
                 })
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat => {
-                Filter::CompareExpr {
-                    lhs: expr.clone(),
-                    op: CompareOp::Eq,
-                    rhs: Expr::lit(Value::Boolean(true)),
-                }
-            }
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Concat
+            | BinOp::IsDistinctFrom
+            | BinOp::IsNotDistinctFrom => Filter::CompareExpr {
+                lhs: expr.clone(),
+                op: CompareOp::Eq,
+                rhs: Expr::lit(Value::Boolean(true)),
+            },
         },
         Expr::UnaryOp {
             op: UnaryOp::Not,
@@ -591,6 +896,56 @@ pub fn boolean_expr_projection(expr: Expr) -> Projection {
         }),
         None,
     )
+}
+
+pub(crate) fn is_coalesce_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("COALESCE"))
+}
+
+pub(crate) fn strict_boolean_predicate(operand: Expr) -> Filter {
+    Filter::CompareExpr {
+        lhs: Expr::UnaryOp {
+            op: UnaryOp::Not,
+            operand: Box::new(operand),
+            span: Span::synthetic(),
+        },
+        op: CompareOp::Eq,
+        rhs: Expr::lit(Value::Boolean(false)),
+    }
+}
+
+/// A strict boolean predicate encoded as a comparison so it survives
+/// both the Filter and Expr query representations without implicit coercion.
+pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
+    let Filter::CompareExpr {
+        lhs,
+        op: CompareOp::Eq,
+        rhs: Expr::Literal {
+            value: Value::Boolean(expected),
+            ..
+        },
+    } = filter
+    else {
+        return None;
+    };
+    match lhs {
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } if matches!(operand.as_ref(), Expr::Column { .. }) || is_coalesce_call(operand) => {
+            Some((operand, !expected))
+        }
+        Expr::FunctionCall { name, .. }
+            if matches!(
+                name.as_str(),
+                "ILIKE" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP"
+            ) =>
+        {
+            Some((lhs, *expected))
+        }
+        _ => None,
+    }
 }
 
 pub fn filter_to_expr(filter: &Filter) -> Expr {
@@ -751,10 +1106,16 @@ pub fn filter_to_expr(filter: &Filter) -> Expr {
 
 pub fn projection_from_literal(value: &Value) -> Option<Projection> {
     match value {
+        Value::Integer(n) => Some(Projection::Column(format!("LIT:{n}"))),
+        Value::Text(s) => Some(Projection::Column(format!("LIT:{s}"))),
         // Scalar subqueries return typed encrypted values. Carry the literal
         // in the existing expression payload instead of rendering it as text.
         Value::Secret(_) => Some(Projection::Function(
             "__SECRET_LITERAL".into(),
+            vec![case_condition_projection(Expr::lit(value.clone()))],
+        )),
+        Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_) => Some(Projection::Function(
+            "__TYPED_LITERAL".into(),
             vec![case_condition_projection(Expr::lit(value.clone()))],
         )),
         Value::Boolean(_) => Some(boolean_expr_projection(Expr::Literal {
@@ -782,6 +1143,24 @@ pub fn case_condition_projection(condition: Expr) -> Projection {
     )
 }
 
+fn condition_projection_expr(projection: &Projection) -> Option<&Expr> {
+    let Projection::Expression(filter, None) = projection else {
+        return None;
+    };
+    match filter.as_ref() {
+        Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs:
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    ..
+                },
+        } => Some(lhs),
+        _ => None,
+    }
+}
+
 pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
     match expr {
         Expr::Literal { value, .. } => Ok(value),
@@ -802,6 +1181,13 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
                 } else {
                     Value::Secret(format!("@@plain@@{plaintext}").into_bytes())
                 });
+            }
+            if name.eq_ignore_ascii_case("CRON") {
+                let arguments = args
+                    .into_iter()
+                    .map(fold_expr_to_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                return reddb_types::cron::construct(&arguments);
             }
             // ADR 0067 (#1721): `JSON_PARSE('{…}')` is the sanctioned escape
             // hatch for writing JSON from a runtime string. Fold a literal
@@ -840,6 +1226,23 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
                 )),
             }
         }
+        Expr::Cast {
+            inner,
+            target: DataType::Cron,
+            ..
+        } => match fold_expr_to_value(*inner)? {
+            value @ Value::Cron(_) => Ok(value),
+            value => reddb_types::cron::construct(&[value]),
+        },
+        Expr::Cast {
+            inner,
+            target: DataType::Json,
+            ..
+        } => match fold_expr_to_value(*inner)? {
+            value @ (Value::Json(_) | Value::Null) => Ok(value),
+            Value::Text(text) => reddb_types::coerce::cast_text_to_sql_json(&text),
+            other => Err(format!("cannot cast {} to JSON", other.data_type())),
+        },
         Expr::Cast { inner, .. } => fold_expr_to_value(*inner),
         other => Err(format!("expression is not a foldable literal: {other:?}")),
     }
@@ -859,6 +1262,8 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         | BinOp::Le
         | BinOp::Gt
         | BinOp::Ge
+        | BinOp::IsDistinctFrom
+        | BinOp::IsNotDistinctFrom
         | BinOp::And
         | BinOp::Or => {
             unreachable!("boolean operators are lowered through Projection::Expression")
@@ -870,8 +1275,39 @@ fn projection_binop_name(op: BinOp) -> &'static str {
 // the pre-move module (no live caller today); kept for the upcoming Fase 2
 // projection-aliasing work rather than dropped during the byte-faithful move.
 #[allow(dead_code)]
-fn render_expr_label(expr: &Expr) -> String {
+pub fn render_expr_label(expr: &Expr) -> String {
     render_expr_label_prec(expr, 0)
+}
+
+fn render_array_agg(name: &str, inputs: &[Expr]) -> Option<String> {
+    use std::fmt::Write;
+    let (input, modifiers) = inputs.split_first()?;
+    let distinct = matches!(modifiers.first(), Some(Expr::FunctionCall { name, .. })
+        if name == ARRAY_AGG_DISTINCT);
+    let mut result = format!(
+        "{name}({}{}",
+        if distinct { "DISTINCT " } else { "" },
+        render_expr_label(input)
+    );
+    let mut first = true;
+    for modifier in modifiers.iter().skip(usize::from(distinct)) {
+        let Expr::FunctionCall { name, args, .. } = modifier else {
+            return None;
+        };
+        let (ascending, nulls_first) = array_agg_order(name)?;
+        let [key] = args.as_slice() else { return None };
+        let _ = write!(
+            result,
+            "{}{} {} NULLS {}",
+            if first { " ORDER BY " } else { ", " },
+            render_expr_label(key),
+            if ascending { "ASC" } else { "DESC" },
+            if nulls_first { "FIRST" } else { "LAST" }
+        );
+        first = false;
+    }
+    result.push(')');
+    Some(result)
 }
 
 #[allow(dead_code)]
@@ -902,12 +1338,31 @@ fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
             format!("CAST({} AS {target})", render_expr_label(inner))
         }
         Expr::FunctionCall { name, args, .. } => {
-            let args = args
-                .iter()
-                .map(render_expr_label)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name}({args})")
+            let format_call = |inputs: &[Expr]| {
+                if name.eq_ignore_ascii_case("ARRAY_AGG") {
+                    if let Some(sql) = render_array_agg(name, inputs) {
+                        return sql;
+                    }
+                }
+                let inputs = inputs
+                    .iter()
+                    .map(render_expr_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if name.eq_ignore_ascii_case("SUM_DISTINCT") {
+                    format!("SUM(DISTINCT {inputs})")
+                } else {
+                    format!("{name}({inputs})")
+                }
+            };
+            if let Some((inputs, predicate)) = aggregate_filter_expr(args) {
+                return format!(
+                    "{} FILTER (WHERE {})",
+                    format_call(inputs),
+                    render_expr_label(predicate)
+                );
+            }
+            format_call(args)
         }
         Expr::Case {
             branches, else_, ..
@@ -988,6 +1443,8 @@ fn render_binop_label(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => "IS DISTINCT FROM",
+        BinOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
         BinOp::And => "AND",
         BinOp::Or => "OR",
     }
@@ -1147,6 +1604,94 @@ fn serialize_value_json(value: &Value) -> String {
 }
 
 fn try_specialized_compare_filter(lhs: &Expr, op: BinOp, rhs: &Expr) -> Option<Filter> {
+    if matches!(
+        (op, rhs),
+        (
+            BinOp::Eq,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                ..
+            }
+        )
+    ) {
+        match lhs {
+            Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("LIKE") => {
+                if matches!(
+                    args.as_slice(),
+                    [
+                        _,
+                        Expr::Literal {
+                            value: Value::Null,
+                            ..
+                        }
+                    ]
+                ) {
+                    return Some(Filter::CompareExpr {
+                        lhs: Expr::lit(Value::Null),
+                        op: CompareOp::Eq,
+                        rhs: Expr::lit(Value::Boolean(true)),
+                    });
+                }
+                return string_predicate_from_function_call(name, args);
+            }
+            // Parameterized `col BETWEEN $1 AND $2` and `col IN ($1, $2)` are
+            // carried through the parser as `CompareExpr(Expr::Between / InList, =, TRUE)`
+            // so `filter_to_expr` emits `BinaryOp(Eq, Expr::Between / InList, TRUE)`.
+            // Once parameter binding substitutes concrete non-null literals, unwrap
+            // back to typed `Filter::Between` / `Filter::In` / `Filter::IsNull` so
+            // B-Tree, composite, Hash-IN, and compiled entity filters all fire.
+            Expr::Between {
+                target,
+                low,
+                high,
+                negated: false,
+                ..
+            } => {
+                if let (Expr::Column { field, .. }, Some(low), Some(high)) = (
+                    target.as_ref(),
+                    literal_expr_value(low),
+                    literal_expr_value(high),
+                ) {
+                    if !low.is_null() && !high.is_null() {
+                        return Some(Filter::Between {
+                            field: field.clone(),
+                            low,
+                            high,
+                        });
+                    }
+                }
+            }
+            Expr::InList {
+                target,
+                values,
+                negated: false,
+                ..
+            } => {
+                if let (Expr::Column { field, .. }, Some(values)) =
+                    (target.as_ref(), all_literal_values(values))
+                {
+                    if !values.iter().any(Value::is_null) {
+                        return Some(Filter::In {
+                            field: field.clone(),
+                            values,
+                        });
+                    }
+                }
+            }
+            Expr::IsNull {
+                operand, negated, ..
+            } => {
+                if let Expr::Column { field, .. } = operand.as_ref() {
+                    return Some(if *negated {
+                        Filter::IsNotNull(field.clone())
+                    } else {
+                        Filter::IsNull(field.clone())
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
     let op = binop_to_compare_op(op);
     match (lhs, rhs) {
         (Expr::Column { field, .. }, Expr::Literal { value, .. }) => Some(Filter::Compare {
@@ -1637,6 +2182,7 @@ mod tests {
                 },
             ]],
             values: Vec::new(),
+            source: None,
             on_conflict: None,
             returning: None,
             ttl_ms: None,
@@ -1654,6 +2200,7 @@ mod tests {
 
         let update = UpdateQuery {
             table: "users".to_string(),
+            source: None,
             target: crate::ast::UpdateTarget::Rows,
             assignment_exprs: Vec::new(),
             compound_assignment_ops: Vec::new(),
@@ -1681,6 +2228,7 @@ mod tests {
 
         let delete = DeleteQuery {
             table: "users".to_string(),
+            source: None,
             where_expr: Some(Expr::IsNull {
                 operand: Box::new(col("deleted_at")),
                 negated: false,
@@ -1905,6 +2453,7 @@ mod tests {
             columns: vec!["id".to_string()],
             value_exprs: Vec::new(),
             values: vec![vec![Value::Integer(1)]],
+            source: None,
             on_conflict: None,
             returning: None,
             ttl_ms: None,
@@ -1994,6 +2543,30 @@ mod tests {
         assert_eq!(serialize_value_json(&Value::Null), "null");
     }
     #[test]
+    fn postgres_text_arguments_roundtrip_with_original_types_and_expressions() {
+        let negative_index = Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand: Box::new(lit(Value::Integer(1))),
+            span: Span::synthetic(),
+        };
+        for (name, args) in [
+            ("ASCII", vec![lit(Value::text(""))]),
+            (
+                "SPLIT_PART",
+                vec![col("label"), lit(Value::text("0")), negative_index],
+            ),
+        ] {
+            let expression = Expr::FunctionCall {
+                name: name.into(),
+                args,
+                span: Span::synthetic(),
+            };
+            let projection = expr_to_projection(&expression).expect("text function projection");
+            assert_eq!(projection_to_expr(&projection), Some((expression, None)));
+        }
+    }
+
+    #[test]
     fn secret_projection_literals_preserve_ciphertext_and_type() {
         let secret = Value::Secret(vec![1, 2, 3, 4]);
         let projection = projection_from_literal(&secret).expect("projection");
@@ -2008,7 +2581,9 @@ mod tests {
 
         for (value, expected) in [
             (Value::Integer(8), "LIT:8"),
+            (Value::Integer(i64::MIN), "LIT:-9223372036854775808"),
             (Value::text("ordinary"), "LIT:ordinary"),
+            (Value::text("São Paulo: d'água"), "LIT:São Paulo: d'água"),
             (Value::Null, "LIT:"),
         ] {
             assert_eq!(
@@ -2050,5 +2625,77 @@ mod tests {
             vec![Projection::Column("LIT:invalid".into())],
         ))
         .is_none());
+    }
+
+    #[test]
+    fn bound_between_and_in_wrapped_with_eq_true_lower_to_typed_filters() {
+        let wrapped_between = bin(
+            BinOp::Eq,
+            Expr::Between {
+                target: Box::new(col("score")),
+                low: Box::new(lit(Value::Float(10.0))),
+                high: Box::new(lit(Value::Float(90.0))),
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert_eq!(
+            expr_to_filter(&wrapped_between),
+            Filter::Between {
+                field: field("score"),
+                low: Value::Float(10.0),
+                high: Value::Float(90.0),
+            }
+        );
+
+        let wrapped_null_between = bin(
+            BinOp::Eq,
+            Expr::Between {
+                target: Box::new(col("score")),
+                low: Box::new(lit(Value::Null)),
+                high: Box::new(lit(Value::Float(90.0))),
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert!(matches!(
+            expr_to_filter(&wrapped_null_between),
+            Filter::CompareExpr { .. }
+        ));
+
+        let wrapped_in = bin(
+            BinOp::Eq,
+            Expr::InList {
+                target: Box::new(col("id")),
+                values: vec![lit(Value::BigInt(1)), lit(Value::BigInt(2))],
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert_eq!(
+            expr_to_filter(&wrapped_in),
+            Filter::In {
+                field: field("id"),
+                values: vec![Value::BigInt(1), Value::BigInt(2)],
+            }
+        );
+
+        let wrapped_null_in = bin(
+            BinOp::Eq,
+            Expr::InList {
+                target: Box::new(col("id")),
+                values: vec![lit(Value::BigInt(1)), lit(Value::Null)],
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert!(matches!(
+            expr_to_filter(&wrapped_null_in),
+            Filter::CompareExpr { .. }
+        ));
     }
 }

@@ -180,6 +180,19 @@ function normalizeQueryReply(reply) {
   // `records` are `{ values, meta }` objects; the caller wants the `values`.
   const canonical = normalizeQueryResult(parsed)
   const rows = normalizeExactNumbers(Array.isArray(canonical?.rows) ? canonical.rows : [])
+  // RedDB 1.45 sends bare i64s in gRPC result_json. For a large counter,
+  // recover its original integer token before JavaScript rounding. Match each
+  // whole JSON string so digits or escaped quotes inside the key stay opaque.
+  const counter = rows[0]?.value
+  if (reply.statement === 'kv_incr' && typeof counter === 'number' && !Number.isSafeInteger(counter)) {
+    const fields = reply.result_json.matchAll(/("(?:[^"\\]|\\.)*")(?:\s*:\s*(-?\d+)(?=\s*[,}]))?/g)
+    for (const [, field, integer] of fields) {
+      if (field === '"value"' && integer !== undefined) {
+        rows[0].value = BigInt(integer)
+        break
+      }
+    }
+  }
   return {
     ok: reply.ok,
     statement: canonical?.statement || reply.statement || '',

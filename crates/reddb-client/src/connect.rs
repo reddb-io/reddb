@@ -99,6 +99,8 @@ mod tests {
     fn parses_memory() {
         assert_eq!(parse("memory://").unwrap(), ConnectionTarget::Memory);
         assert_eq!(parse("memory:").unwrap(), ConnectionTarget::Memory);
+        assert_eq!(parse("tmp://").unwrap(), ConnectionTarget::Temporary);
+        assert_eq!(parse("tmp:").unwrap(), ConnectionTarget::Temporary);
     }
 
     #[test]

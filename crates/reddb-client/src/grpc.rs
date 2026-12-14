@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::connector::RedDBClient;
 
 use crate::bookmark_routing::{
-    BookmarkTarget, BookmarkWaiter, CausalReadOptions, QueryOptions, RoutingTable,
+    BookmarkTarget, BookmarkWaiter, CausalReadOptions, QueryOptions, ReadConsistency, RoutingTable,
 };
 use crate::error::{ClientError, ErrorCode, Result};
 use crate::params::Value as ParamValue;
@@ -493,12 +493,11 @@ impl GrpcClient {
             let (mut client, idx) = self.read_endpoint();
             return self.query_on_endpoint(&mut client, idx, sql).await;
         }
+        if let ReadConsistency::Causal { bookmark, opts } = options.consistency {
+            return self.query_causal(sql, bookmark, opts).await;
+        }
         let membership = self.topology.read().unwrap().membership.clone();
-        let term = match &options.consistency {
-            crate::bookmark_routing::ReadConsistency::Causal { bookmark, .. } => bookmark.term(),
-            _ => 0,
-        };
-        let table = RoutingTable::from_membership(membership, term);
+        let table = RoutingTable::from_membership(membership, 0);
         let mut waiter = MembershipFrontierWaiter::new(&self.topology);
         let decision = table.route_read(&options, &mut waiter);
         let (mut client, idx) = self.endpoint_by_addr(&decision.endpoint.addr);
@@ -511,13 +510,56 @@ impl GrpcClient {
         bookmark: BookmarkTarget,
         opts: CausalReadOptions,
     ) -> Result<QueryResult> {
-        let membership = self.topology.read().unwrap().membership.clone();
-        let table = RoutingTable::from_membership(membership, bookmark.term());
-        let mut waiter = MembershipFrontierWaiter::new(&self.topology);
-        let options = QueryOptions::causal(bookmark, opts);
-        let decision = table.route_read(&options, &mut waiter);
-        let (mut client, idx) = self.endpoint_by_addr(&decision.endpoint.addr);
-        self.query_on_endpoint(&mut client, idx, sql).await
+        decode_query_reply(self.causal_query_reply(sql, &[], bookmark, &opts).await?)
+    }
+
+    async fn causal_query_reply(
+        &self,
+        sql: &str,
+        params: &[ParamValue],
+        bookmark: BookmarkTarget,
+        opts: &CausalReadOptions,
+    ) -> Result<reddb_grpc_proto::QueryReply> {
+        let (mut client, index, fallback) = if self.force_primary {
+            (self.primary_client(), 0, None)
+        } else {
+            let membership = self.topology.read().unwrap().membership.clone();
+            let table = RoutingTable::from_membership(membership, bookmark.term());
+            let (target, fallback) =
+                table.causal_rpc_endpoints(bookmark, opts.preferred_region.as_deref());
+            let (client, index) = self.endpoint_by_addr(&target.addr);
+            (client, index, fallback)
+        };
+        let started = Instant::now();
+        let reply = match client
+            .query_causal_reply(sql, params_to_grpc_values(params), bookmark, opts.deadline)
+            .await
+        {
+            Ok(reply) => {
+                self.observe(index, Outcome::Rtt(started.elapsed()));
+                reply
+            }
+            Err(error) if error.code() == tonic::Code::DeadlineExceeded && fallback.is_some() => {
+                let target = fallback.expect("fallback selected for timed out target");
+                let (mut client, index) = self.endpoint_by_addr(&target.addr);
+                let started = Instant::now();
+                let reply = client
+                    .query_causal_reply(
+                        sql,
+                        params_to_grpc_values(params),
+                        bookmark,
+                        Duration::ZERO,
+                    )
+                    .await
+                    .map_err(causal_rpc_error)?;
+                self.observe(index, Outcome::Rtt(started.elapsed()));
+                reply
+            }
+            Err(error) => return Err(causal_rpc_error(error)),
+        };
+        reply
+            .query
+            .ok_or_else(|| ClientError::new(ErrorCode::Protocol, "missing causal query result"))
     }
 
     async fn query_on_endpoint(
@@ -543,16 +585,7 @@ impl GrpcClient {
                 return Err(query_rpc_error(e));
             }
         };
-        let mut result = parse_query_json(&reply.result_json)?;
-        // `QueryReply.result_json` carries `records` but not the affected-row
-        // count — that travels in the dedicated `affected_rows` proto field
-        // (added in 1.2 / field 8). Mirror the embedded path (which surfaces
-        // `affected_rows`) so DML helpers like `documents.delete` / `kv.delete`
-        // report a non-zero `affected` over the wire (spec §4.5 / §5.4).
-        if result.affected == 0 {
-            result.affected = reply.affected_rows;
-        }
-        Ok(result)
+        decode_query_reply(reply)
     }
 
     pub async fn query_with(&self, sql: &str, params: &[ParamValue]) -> Result<QueryResult> {
@@ -583,11 +616,26 @@ impl GrpcClient {
     }
 
     pub async fn query_json(&self, sql: &str, params: &[ParamValue]) -> Result<serde_json::Value> {
-        let reply = self
-            .primary_client()
-            .query_reply_with_params(sql, params_to_grpc_values(params))
-            .await
-            .map_err(query_rpc_error)?;
+        self.query_json_with_options(sql, params, None).await
+    }
+
+    pub(crate) async fn query_json_with_options(
+        &self,
+        sql: &str,
+        params: &[ParamValue],
+        options: Option<QueryOptions>,
+    ) -> Result<serde_json::Value> {
+        let reply = match options.map(|options| options.consistency) {
+            Some(ReadConsistency::Causal { bookmark, opts }) => {
+                self.causal_query_reply(sql, params, bookmark, &opts)
+                    .await?
+            }
+            _ => self
+                .primary_client()
+                .query_reply_with_params(sql, params_to_grpc_values(params))
+                .await
+                .map_err(query_rpc_error)?,
+        };
         let mut value: serde_json::Value = serde_json::from_str(&reply.result_json)
             .map_err(|error| ClientError::new(ErrorCode::Protocol, error.to_string()))?;
         if let Some(object) = value.as_object_mut() {
@@ -794,6 +842,26 @@ impl BookmarkWaiter for MembershipFrontierWaiter<'_> {
             .map(|replica| replica.last_applied_lsn)
             .unwrap_or(0)
     }
+}
+
+fn decode_query_reply(reply: reddb_grpc_proto::QueryReply) -> Result<QueryResult> {
+    let mut result = parse_query_json(&reply.result_json)?;
+    // QueryReply.result_json carries the records. DML's affected-row count
+    // travels in the dedicated protobuf field.
+    if result.affected == 0 {
+        result.affected = reply.affected_rows;
+    }
+    Ok(result)
+}
+
+fn causal_rpc_error(error: tonic::Status) -> ClientError {
+    if error.code() == tonic::Code::Unimplemented {
+        return ClientError::new(
+            ErrorCode::ConsistencyUnsupported,
+            "server does not support causal gRPC queries",
+        );
+    }
+    query_rpc_error(Box::new(error))
 }
 
 fn query_rpc_error(error: Box<dyn std::error::Error>) -> ClientError {

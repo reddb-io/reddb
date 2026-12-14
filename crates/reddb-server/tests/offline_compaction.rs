@@ -1041,6 +1041,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
             .unwrap();
     }
     let wal = reddb_file::unified_wal_path(&source);
+    let record_end;
     {
         let mut writer = WalWriter::open(&wal).unwrap();
         writer.append(&WalRecord::Begin { tx_id: 999 }).unwrap();
@@ -1059,6 +1060,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
             })
             .unwrap();
         writer.sync().unwrap();
+        record_end = writer.current_lsn() as usize;
     }
     let source_image = std::fs::read(&source).unwrap();
     let wal_image = std::fs::read(&wal).unwrap();
@@ -1082,8 +1084,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
             );
         }
     }
-    let mut truncated = wal_image.clone();
-    truncated.pop();
+    let truncated = wal_image[..record_end - 1].to_vec();
     std::fs::write(&wal, &truncated).unwrap();
     let failed = directory.path().join("truncated");
     assert!(recover_paged_wal(&source, &failed).is_err());
@@ -1091,8 +1092,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
     assert_eq!(std::fs::read(&source).unwrap(), source_image);
     assert_eq!(std::fs::read(&wal).unwrap(), truncated);
     let mut corrupt = wal_image.clone();
-    let last = corrupt.len() - 1;
-    corrupt[last] ^= 1;
+    corrupt[record_end - 1] ^= 1;
     std::fs::write(&wal, &corrupt).unwrap();
     let failed = directory.path().join("corrupt-wal");
     assert!(recover_paged_wal(&source, &failed).is_err());
@@ -1858,7 +1858,9 @@ fn system_collection_aliases_persist_under_canonical_names_without_renaming_user
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("names.rdb");
     let names = [
-        ("red_config", "red.config"),
+        ("red_index_registry", "red.index.registry"),
+        // Retired spelling: no longer mapped, so it persists under its own name.
+        ("red_config", "red_config"),
         ("red_queue_meta", "red.queue.meta"),
         ("red.timeseries.meta", "red.timeseries.meta"),
         ("red_queue_meta_user", "red_queue_meta_user"),
@@ -2951,7 +2953,7 @@ fn collection_salvage_never_discards_damaged_system_collections() {
             collection_count: 1,
         },
     );
-    reddb_file::encode_native_paged_collection_root(&mut metadata, "red_config", root);
+    reddb_file::encode_native_paged_collection_root(&mut metadata, "red.config", root);
     metadata.extend_from_slice(&0u32.to_le_bytes());
     let mut catalog = Page::new(PageType::Header, 1);
     catalog.content_mut()[..metadata.len()].copy_from_slice(&metadata);

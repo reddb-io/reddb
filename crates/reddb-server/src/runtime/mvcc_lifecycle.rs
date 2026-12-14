@@ -26,6 +26,7 @@ thread_local! {
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_GRAPH_WRITER: std::cell::RefCell<Option<GraphInsertWriter>> = const { std::cell::RefCell::new(None) };
+    static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct GraphInsertWriter {
@@ -98,6 +99,25 @@ impl Drop for DeferredUpdate {
 }
 
 struct DeferredUpdates;
+
+/// What a commit needs of a resident version of a row it wrote.
+struct RowVersion {
+    id: crate::storage::unified::entity::EntityId,
+    xmin: crate::storage::transaction::snapshot::Xid,
+    xmax: crate::storage::transaction::snapshot::Xid,
+    branch_origin: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Collections this thread's commits walked for the other versions of
+    /// the rows they wrote.
+    pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Resident versions by collection and logical row.
+type WrittenRowVersions =
+    HashMap<String, HashMap<crate::storage::unified::entity::EntityId, Vec<RowVersion>>>;
 
 impl DeferredUpdates {
     fn begin() -> Self {
@@ -361,7 +381,7 @@ impl RedDBRuntime {
             });
             return result;
         }
-        self.drain_committed_writes_under_pressure(0)?;
+        self.checkpoint_before_statement()?;
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
@@ -378,7 +398,7 @@ impl RedDBRuntime {
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner
-                .db
+                .db.snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -540,16 +560,88 @@ impl RedDBRuntime {
         }
     }
 
+    /// The caller holds the publication fence. Keep individual WAL actions
+    /// bounded while appending the complete set before CDC or row visibility.
+    pub(super) fn persist_delete_postimages(
+        &self,
+        collection: &str,
+        entities: &[UnifiedEntity],
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        if entities.len() > 1
+            && (store.config().embedded_wal_path.is_some()
+                || entities.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
+                || store.pager().is_none())
+        {
+            let stamp = entities[0].xmax;
+            if stamp != 0
+                && entities
+                    .iter()
+                    .all(|e| e.xmax == stamp && e.branch_version().is_none())
+            {
+                let ids: Vec<EntityId> = entities.iter().map(|e| e.id).collect();
+                store.persist_bulk_stamp_xmax(collection, stamp, None, &ids)?;
+                return Ok(());
+            }
+        }
+        let size = super::impl_dml::UPDATE_APPLY_CHUNK_SIZE;
+        let capture = (entities.len() > size && !UnifiedStore::deferred_store_wal_capture_active())
+            .then(|| DmlWalCapture::begin(self, false));
+        for chunk in entities.chunks(size) {
+            store.persist_entities_to_pager_wal_only(collection, chunk)?;
+        }
+        if let Some(capture) = capture {
+            store.append_deferred_store_wal_actions(capture.finish().actions)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_deferred_store_wal_for_dml<T>(
         &self,
         capture_autocommit_events: bool,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        self.with_deferred_store_wal(capture_autocommit_events, true, f)
+    }
+
+    /// One chunk of a statement that is already running. The statement took
+    /// its checkpoint by volume, if one was due, before it began; between its
+    /// chunks only memory can ask for another, unless the statement said the
+    /// collection is one a checkpoint should not be left to copy.
+    pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
+        &self,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        let by_volume = CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get());
+        self.with_deferred_store_wal(true, by_volume, f)
+    }
+
+    /// Decide, for the chunks a statement is about to write, whether a
+    /// checkpoint by volume may come between them. Holds until dropped.
+    pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
+        let allowed = self
+            .inner
+            .db.snapshot()
+            .store()
+            .chunks_checkpoint_by_volume(collection, rows);
+        ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))
+    }
+
+    fn with_deferred_store_wal<T>(
+        &self,
+        capture_autocommit_events: bool,
+        by_volume: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
         if self.inner.transaction_state.in_transaction(conn_id) {
             return self.with_deferred_store_wal_if_transaction(f);
         }
-        self.drain_committed_writes_under_pressure(0)?;
+        if by_volume {
+            self.checkpoint_before_statement()?;
+        } else {
+            self.drain_committed_writes_under_pressure(0)?;
+        }
         if !capture_autocommit_events {
             return f();
         }
@@ -569,7 +661,7 @@ impl RedDBRuntime {
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner
-                .db
+                .db.snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -669,19 +761,29 @@ impl RedDBRuntime {
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> bool {
-        xid != 0
-            && !own_xids.contains(&xid)
-            && !self
-                .inner
-                .transaction_state
-                .snapshot_manager()
-                .is_aborted(xid)
-            && !self
-                .inner
-                .transaction_state
-                .snapshot_manager()
-                .is_active(xid)
+        !own_xids.contains(&xid)
             && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
+            && self.xid_is_committed(xid)
+    }
+
+    pub(crate) fn xid_is_committed(&self, xid: u64) -> bool {
+        if xid == 0 {
+            return false;
+        }
+        let snapshots = self.snapshot_manager();
+        !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
+    }
+
+    pub(crate) fn check_autocommit_predecessor(
+        &self,
+        collection: &str,
+        logical_id: crate::storage::EntityId,
+        xmax: u64,
+    ) -> RedDBResult<()> {
+        if xmax != 0 && !self.snapshot_manager().is_aborted(xmax) {
+            return Err(Self::conflict_error(collection, logical_id, xmax));
+        }
+        Ok(())
     }
 
     pub(super) fn conflict_error(
@@ -695,30 +797,67 @@ impl RedDBRuntime {
         ))
     }
 
+    /// The resident versions of the rows a transaction wrote, by collection
+    /// and logical row, from one walk of each collection. A walk for each
+    /// written row made the commit of n rows cost n walks of the collection,
+    /// each copying every row it passed.
+    fn written_row_versions<'a>(
+        &self,
+        written: impl Iterator<Item = (&'a str, crate::storage::unified::entity::EntityId)>,
+    ) -> WrittenRowVersions {
+        let mut rows = HashMap::<&str, HashSet<crate::storage::unified::entity::EntityId>>::new();
+        for (collection, logical_id) in written {
+            rows.entry(collection).or_default().insert(logical_id);
+        }
+        let store = self.inner.db.snapshot().store();
+        let mut versions = WrittenRowVersions::new();
+        for (collection, rows) in rows {
+            let Some(manager) = store.get_collection(collection) else {
+                continue;
+            };
+            #[cfg(test)]
+            COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
+            let of_collection = versions.entry(collection.to_string()).or_default();
+            for candidate in manager.query_all(|entity| rows.contains(&entity.logical_id())) {
+                of_collection
+                    .entry(candidate.logical_id())
+                    .or_default()
+                    .push(RowVersion {
+                        id: candidate.id,
+                        xmin: candidate.xmin,
+                        xmax: candidate.xmax,
+                        branch_origin: candidate.branch_version().map(|version| version.origin),
+                    });
+            }
+        }
+        versions
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_logical_row_conflict(
         &self,
         collection: &str,
         logical_id: crate::storage::unified::entity::EntityId,
         excluded_ids: &[crate::storage::unified::entity::EntityId],
+        versions: &WrittenRowVersions,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
         branch_epoch: Option<u64>,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
-        let Some(manager) = store.get_collection(collection) else {
-            return Ok(());
-        };
-
-        for candidate in manager.query_all(|_| true) {
+        let candidates = versions
+            .get(collection)
+            .and_then(|rows| rows.get(&logical_id))
+            .map_or(&[][..], Vec::as_slice);
+        for candidate in candidates {
             if let Some(epoch) = branch_epoch {
                 if candidate
-                    .branch_version()
-                    .is_some_and(|version| version.origin != epoch)
+                    .branch_origin
+                    .is_some_and(|origin| origin != epoch)
                 {
                     continue;
                 }
             }
-            if excluded_ids.contains(&candidate.id) || candidate.logical_id() != logical_id {
+            if excluded_ids.contains(&candidate.id) {
                 continue;
             }
             if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
@@ -754,19 +893,59 @@ impl RedDBRuntime {
             .unwrap_or_default();
 
         let mut serializable_write_set = std::collections::HashSet::new();
-        let store = self.inner.db.store();
-        for (collection, old_id, new_id, xid, previous_xmax) in versioned_updates {
-            let Some(manager) = store.get_collection(&collection) else {
-                continue;
-            };
-            let Some(old) = manager.get(old_id) else {
-                continue;
-            };
-            let logical_id = old.logical_id();
-            let epoch = manager
-                .get(new_id)
-                .and_then(|entity| entity.branch_version().map(|version| version.origin));
-            let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+        let store = self.inner.db.snapshot().store();
+        // Resolve what was written first, so that the other versions of every
+        // written row come from one walk of its collection.
+        let versioned_updates = versioned_updates
+            .into_iter()
+            .filter_map(|(collection, old_id, new_id, xid, previous_xmax)| {
+                let manager = store.get_collection(&collection)?;
+                let old = manager.get(old_id)?;
+                let epoch = manager
+                    .get(new_id)
+                    .and_then(|entity| entity.branch_version().map(|version| version.origin));
+                let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+                Some((
+                    collection,
+                    old.logical_id(),
+                    old_id,
+                    new_id,
+                    xid,
+                    previous_xmax,
+                    old_xmax,
+                    epoch,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let tombstones = tombstones
+            .into_iter()
+            .filter_map(|(collection, id, xid, previous_xmax, epoch)| {
+                let entity = store.get_collection(&collection)?.get(id)?;
+                let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+                Some((
+                    collection,
+                    entity.logical_id(),
+                    id,
+                    xid,
+                    previous_xmax,
+                    xmax,
+                    epoch,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let versions = self.written_row_versions(
+            versioned_updates
+                .iter()
+                .map(|update| (update.0.as_str(), update.1))
+                .chain(
+                    tombstones
+                        .iter()
+                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1)),
+                ),
+        );
+        for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
+            versioned_updates
+        {
             serializable_write_set.insert((collection.clone(), logical_id));
             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
@@ -778,21 +957,14 @@ impl RedDBRuntime {
                 &collection,
                 logical_id,
                 &[old_id, new_id],
+                &versions,
                 snapshot,
                 own_xids,
                 epoch,
             )?;
         }
 
-        for (collection, id, xid, previous_xmax, epoch) in tombstones {
-            let Some(manager) = store.get_collection(&collection) else {
-                continue;
-            };
-            let Some(entity) = manager.get(id) else {
-                continue;
-            };
-            let logical_id = entity.logical_id();
-            let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+        for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
             serializable_write_set.insert((collection.clone(), logical_id));
             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
@@ -804,6 +976,7 @@ impl RedDBRuntime {
                 &collection,
                 logical_id,
                 &[id],
+                &versions,
                 snapshot,
                 own_xids,
                 epoch,
@@ -845,7 +1018,7 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(crate::runtime::impl_queue::QUEUE_META_COLLECTION)
         else {
             return Ok(());
@@ -898,7 +1071,7 @@ impl RedDBRuntime {
             .cloned()
             .unwrap_or_default();
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, old_id, new_id, xid, _previous_xmax) in versioned_updates {
             if let Some(manager) = store.get_collection(&collection) {
@@ -944,7 +1117,7 @@ impl RedDBRuntime {
         let Some(pending) = self.inner.pending_queue_dedup.write().remove(&conn_id) else {
             return;
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for (_queue, _dedup_key, metadata_id) in pending {
             let _ = store.delete(
                 crate::runtime::impl_queue::QUEUE_META_COLLECTION,
@@ -992,7 +1165,7 @@ impl RedDBRuntime {
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<()> {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let epoch = store
             .get(collection, new_id)
@@ -1045,7 +1218,7 @@ impl RedDBRuntime {
             return;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for (collection, id, _xid, _previous_xmax, _epoch) in pending {
             if let Some(manager) = store.get_collection(&collection) {
                 manager.remove_metadata_expiry(id);
@@ -1054,7 +1227,7 @@ impl RedDBRuntime {
             self.invalidate_result_cache_for_table(&collection);
             // Primary CDC identities are allocated before the durable outbox
             // captures their restart frontier.
-            if self.inner.db.replication.is_none() {
+            if self.primary_replication().is_none() {
                 self.inner.cdc.emit(
                     crate::replication::cdc::ChangeOperation::Delete,
                     &collection,
@@ -1076,7 +1249,7 @@ impl RedDBRuntime {
             return;
         };
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, id, xid, previous_xmax, epoch) in pending {
             let Some(manager) = store.get_collection(&collection) else {
@@ -1134,6 +1307,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn release_pending_claim_locks(&self, conn_id: u64) {
+        self.inner.row_reservations.release(conn_id, 0);
         self.inner
             .pending_claim_locks
             .write()
@@ -1182,7 +1356,7 @@ impl RedDBRuntime {
         let Some(xid) = self.current_xid() else {
             return;
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return;
         };
@@ -1200,7 +1374,7 @@ impl RedDBRuntime {
     ///
     /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut guard = self.inner.pending_tombstones.write();
         let Some(pending) = guard.get_mut(&conn_id) else {
@@ -1311,9 +1485,14 @@ impl RedDBRuntime {
         &self,
         collection: &str,
     ) -> RedDBResult<crate::storage::transaction::snapshot::Xid> {
-        let addressable_by_as_of = collection.starts_with("red_")
-            || collection.starts_with("red.")
-            || self.vcs_is_versioned(collection)?;
+        // The control-event ledger is outside the VCS, and its reads hide an
+        // expired event by the clock whatever they are `AS OF`: no read can
+        // address an event that retention removed. Honouring commit pins there
+        // kept every removed event on disk for as long as any commit existed.
+        let addressable_by_as_of = collection != super::control_events::CONTROL_EVENTS_COLLECTION
+            && (collection.starts_with("red_")
+                || collection.starts_with("red.")
+                || self.vcs_is_versioned(collection)?);
         Ok(self.mvcc_cutoff_xid(addressable_by_as_of))
     }
 
@@ -1349,5 +1528,14 @@ impl RedDBRuntime {
         self.inner
             .transaction_state
             .own_xids(current_connection_id())
+    }
+}
+
+/// The answer of [`RedDBRuntime::chunk_checkpoints_for`], in force while it lives.
+pub(crate) struct ChunkCheckpoints(bool);
+
+impl Drop for ChunkCheckpoints {
+    fn drop(&mut self) {
+        CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.set(self.0));
     }
 }

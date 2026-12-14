@@ -412,6 +412,59 @@ fn secondary_sparse_projection_failure_keeps_published_generation() {
     );
 }
 
+/// A rebuild that does not fit one run of postings sorts each run into a
+/// tree of its own and merges them. Everything past the first run used to be
+/// loaded one posting at a time.
+#[test]
+fn secondary_rebuild_larger_than_one_run_merges_its_sorted_runs() {
+    const ROWS: u64 = 24_000;
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("runs.rdb");
+    let visits = Arc::new(AtomicUsize::new(0));
+    let expected: Vec<(u64, u64)> = (0..3u64)
+        .flat_map(|key| {
+            (1..=ROWS)
+                .filter(move |id| id % 3 == key)
+                .map(move |id| (key, id))
+        })
+        .collect();
+    {
+        let store = UnifiedStore::open_with_config(&path, config()).expect("open");
+        store.create_collection("rows").expect("collection");
+        for id in 1..=ROWS {
+            insert(&store, id);
+            if id % 4_000 == 0 {
+                store.persist().expect("publish rows");
+            }
+        }
+        // The index is declared over rows already on disk: one rebuild.
+        register(&store, &visits, usize::MAX);
+        POSTING_RUNS_SPILLED.with(|spilled| spilled.set(0));
+        store.persist().expect("publish index");
+        let runs = POSTING_RUNS_SPILLED.with(|spilled| spilled.get());
+        assert!(runs >= 3, "the rebuild fitted {runs} run(s)");
+        let index = store
+            .secondary_index("rows", "by_remainder", &identity())
+            .expect("index");
+        assert_eq!(postings(&index), expected);
+    }
+    let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
+    register(&store, &visits, usize::MAX);
+    let index = store
+        .secondary_index("rows", "by_remainder", &identity())
+        .expect("resumed");
+    assert_eq!(postings(&index), expected);
+    drop(index);
+    drop(store);
+    let scrub = crate::storage::compact::scrub_paged(&path).expect("offline verification");
+    assert!(
+        scrub.trees.findings.is_empty(),
+        "{:?}",
+        scrub.trees.findings
+    );
+    assert_eq!(scrub.unclassified_pages, 0, "the run trees leaked pages");
+}
+
 #[test]
 fn secondary_cold_reopen_keeps_postings_without_backfill() {
     let directory = tempfile::tempdir().expect("fixture");
@@ -777,4 +830,47 @@ fn secondary_constant_live_data_churn_reuses_pages() {
             );
         }
     }
+}
+
+#[test]
+fn secondary_rebuild_larger_than_one_run_keeps_every_posting_in_key_order() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("runs.rdb");
+    let visits = Arc::new(AtomicUsize::new(0));
+    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
+    store.create_collection("rows").expect("collection");
+    // The fixture's memory limit holds about twelve thousand postings a run:
+    // the first is loaded sorted, the rest land among it.
+    let rows = 30_000;
+    for id in 1..=rows {
+        insert(&store, id);
+    }
+    register(&store, &visits, usize::MAX);
+    store.persist().expect("checkpoint");
+    let expected: Vec<(u64, u64)> = (0..3)
+        .flat_map(|key| {
+            (1..=rows)
+                .filter(move |id| id % 3 == key)
+                .map(move |id| (key, id))
+        })
+        .collect();
+    assert_eq!(
+        postings(
+            &store
+                .secondary_index("rows", "by_remainder", &identity())
+                .expect("published index")
+        ),
+        expected
+    );
+    drop(store);
+    let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
+    register(&store, &visits, usize::MAX);
+    assert_eq!(
+        postings(
+            &store
+                .secondary_index("rows", "by_remainder", &identity())
+                .expect("reopened index")
+        ),
+        expected
+    );
 }

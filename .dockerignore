@@ -15,5 +15,6 @@
 !docker-bin/
 !docker-bin/**
 !docs/
-!docs/spec/
-!docs/spec/**
+!docs/legacy/
+!docs/legacy/spec/
+!docs/legacy/spec/**

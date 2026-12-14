@@ -48,6 +48,23 @@ fn assert_float(actual: &Value, expected: f64, sql: &str) {
 macro_rules! exact_function_cases {
     ($case:ident) => {
         $case!("UPPER", "SELECT UPPER('RedDB') AS value", Value::text("REDDB"));
+        $case!(
+            "CRON",
+            "SELECT CRON('0 9 * * *', 'UTC') AS value",
+            Value::Cron(std::sync::Arc::new(
+                reddb_types::CronSchedule::new("0 9 * * *", "UTC").expect("schedule")
+            ))
+        );
+        $case!(
+            "CRON_NEXT",
+            "SELECT CRON_NEXT(CRON('0 9 * * *', 'UTC'), CAST('2026-11-27T12:00:00Z' AS TIMESTAMPTZ)) AS value",
+            Value::TimestampMs(1_795_856_400_000)
+        );
+        $case!(
+            "CRON_OVERLAPS",
+            "SELECT CRON_OVERLAPS(CRON('0 9 * * *', 'UTC'), CAST('2026-11-27T12:00:00Z' AS TIMESTAMPTZ), CAST('2026-11-28T12:00:00Z' AS TIMESTAMPTZ)) AS value",
+            Value::Boolean(true)
+        );
         $case!("LOWER", "SELECT LOWER('RedDB') AS value", Value::text("reddb"));
         $case!("LENGTH", "SELECT LENGTH('é') AS value", Value::Integer(1));
         $case!("CHAR_LENGTH", "SELECT CHAR_LENGTH('é') AS value", Value::Integer(1));
@@ -70,7 +87,7 @@ macro_rules! exact_function_cases {
         $case!("COALESCE", "SELECT COALESCE(NULL, 'fallback') AS value", Value::text("fallback"));
         $case!("ABS", "SELECT ABS(-7) AS value", Value::Integer(7));
         $case!("TIME_BUCKET", "SELECT TIME_BUCKET('5s', 7000000000) AS value", Value::UnsignedInteger(5_000_000_000));
-        $case!("MONEY", "SELECT MONEY('USD 12.34') AS value", Value::Money { asset_code: "USD".to_string(), minor_units: 1_234, scale: 2 });
+        $case!("MONEY", "SELECT MONEY('USD 12.34') AS value", Value::money("USD", 1_234, 2));
         $case!("MONEY_ASSET", "SELECT MONEY_ASSET(MONEY('USD 12.34')) AS value", Value::AssetCode("USD".to_string()));
         $case!("MONEY_MINOR", "SELECT MONEY_MINOR(MONEY('USD 12.34')) AS value", Value::BigInt(1_234));
         $case!("MONEY_SCALE", "SELECT MONEY_SCALE(MONEY('USD 12.34')) AS value", Value::Integer(2));

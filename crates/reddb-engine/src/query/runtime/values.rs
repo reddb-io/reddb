@@ -33,8 +33,43 @@ pub fn compare_runtime_values(
     }
 }
 
+/// Evaluate SQL equality against a one-dimensional array, including NULL elements.
+pub(crate) fn equal_any<E>(
+    left: &Value,
+    array: &Value,
+    mut equal: impl FnMut(&Value, &Value) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let Value::Array(elements) = array else {
+        return Ok(None);
+    };
+    if elements.is_empty() {
+        return Ok(Some(false));
+    }
+    if left.is_null() {
+        return Ok(None);
+    }
+    let mut has_null = false;
+    for element in elements {
+        if element.is_null() {
+            has_null = true;
+        } else if equal(left, element)? {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!has_null).then_some(false))
+}
+
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
-    if let Some(ordering) = runtime_exact_integer_cmp(left, right) {
+    if let (Value::Uuid(left), Value::Uuid(right)) = (left, right) {
+        return left == right;
+    }
+    match (left, right) {
+        (Value::RowRef(a, id), Value::RowRef(b, other))
+        | (Value::VectorRef(a, id), Value::VectorRef(b, other))
+        | (Value::DocRef(a, id), Value::DocRef(b, other)) => return id == other && a == b,
+        _ => {}
+    }
+    if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return ordering == Ordering::Equal;
     }
 
@@ -45,6 +80,21 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     // Equality: prefer borrow path to avoid two String clones.
     if let (Some(ls), Some(rs)) = (runtime_value_text_str(left), runtime_value_text_str(right)) {
         return ls == rs;
+    }
+    // A text predicate accepts the same spellings as a column assignment,
+    // including hyphenated UUIDs and compressed IPv6 addresses.
+    if let (Value::Text(literal), native) | (native, Value::Text(literal)) = (left, right) {
+        if matches!(
+            native,
+            Value::Uuid(_)
+                | Value::MacAddr(_)
+                | Value::IpAddr(_)
+                | Value::RowRef(_, _)
+                | Value::VectorRef(_, _)
+        ) {
+            return reddb_types::coerce::coerce(literal, native.data_type(), None)
+                .is_ok_and(|parsed| parsed == *native);
+        }
     }
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return left == right;
@@ -67,7 +117,24 @@ pub fn runtime_partial_cmp(
         let right = secret_input(right.clone())?;
         return runtime_partial_cmp(&left, &right, secret_input);
     }
-    if let Some(ordering) = runtime_exact_integer_cmp(left, right) {
+    match (left, right) {
+        (Value::Uuid(a), Value::Uuid(b)) => return Some(a.cmp(b)),
+        (Value::Uuid(uuid), Value::Text(text)) | (Value::Text(text), Value::Uuid(uuid)) => {
+            let Value::Uuid(parsed) =
+                reddb_types::coerce::coerce(text, reddb_types::DataType::Uuid, None).ok()?
+            else {
+                return None;
+            };
+            let order = uuid.cmp(&parsed);
+            return Some(if matches!(left, Value::Uuid(_)) {
+                order
+            } else {
+                order.reverse()
+            });
+        }
+        _ => {}
+    }
+    if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return Some(ordering);
     }
 
@@ -107,7 +174,27 @@ pub fn runtime_partial_cmp(
     }
 }
 
+pub fn runtime_exact_numeric_cmp(left: &Value, right: &Value) -> Option<Ordering> {
+    runtime_exact_integer_cmp(left, right).or_else(|| {
+        if matches!(left, Value::DecimalText(_)) || matches!(right, Value::DecimalText(_)) {
+            reddb_types::value_compare::partial_compare_values(left, right)
+        } else {
+            None
+        }
+    })
+}
+
 pub fn runtime_exact_integer_cmp(left: &Value, right: &Value) -> Option<Ordering> {
+    // A wide integer SUM uses DecimalText beyond the signed 64-bit range.
+    if matches!(left, Value::DecimalText(_)) || matches!(right, Value::DecimalText(_)) {
+        let integer = |value: &Value| match value {
+            Value::Integer(value) | Value::BigInt(value) => Some(i128::from(*value)),
+            Value::UnsignedInteger(value) => Some(i128::from(*value)),
+            Value::DecimalText(value) => value.parse::<i128>().ok(),
+            _ => None,
+        };
+        return Some(integer(left)?.cmp(&integer(right)?));
+    }
     match (left, right) {
         (
             Value::Integer(left) | Value::BigInt(left),
@@ -255,15 +342,16 @@ pub fn runtime_value_text(value: &Value) -> Option<String> {
         Value::Lang5(c) => Some(String::from_utf8_lossy(c).to_string()),
         Value::Currency(c) => Some(String::from_utf8_lossy(c).to_string()),
         Value::AssetCode(code) => Some(code.clone()),
-        Value::Money { .. } => Some(value.display_string()),
+        Value::Money(_) => Some(value.display_string()),
         Value::ColorAlpha([r, g, b, a]) => Some(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a)),
         Value::BigInt(v) => Some(v.to_string()),
-        Value::KeyRef(col, key) => Some(format!("{}:{}", col, key)),
+        Value::KeyRef(pair) => Some(format!("{}:{}", pair.0, pair.1)),
         Value::DocRef(col, id) => Some(format!("{}#{}", col, id)),
         Value::TableRef(name) => Some(name.clone()),
         Value::PageRef(page_id) => Some(format!("page:{}", page_id)),
         Value::Secret(_) | Value::Password(_) => Some("***".to_string()),
         Value::Temperature(value) => Some(value.to_string()),
+        Value::Cron(value) => Some(value.to_string()),
     }
 }
 
@@ -306,5 +394,32 @@ pub fn table_column_name(field: &FieldRef) -> Option<&str> {
     match field {
         FieldRef::TableColumn { column, .. } => Some(column.as_str()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_equality_preserves_formatted_comparisons() {
+        for kind in [Value::RowRef, Value::VectorRef, Value::DocRef] {
+            let value = kind("tenant:a#1".into(), u64::MAX);
+            for other in [
+                value.clone(),
+                kind("tenant:a#2".into(), u64::MAX),
+                kind("tenant:a#1".into(), u64::MAX - 1),
+                Value::RowRef("tenant:a#1".into(), u64::MAX),
+                Value::VectorRef("tenant:a#1".into(), u64::MAX),
+                Value::DocRef("tenant:a#1".into(), u64::MAX),
+            ] {
+                let expected = runtime_value_text(&value) == runtime_value_text(&other);
+                assert_eq!(runtime_values_equal(&value, &other), expected);
+                assert_eq!(
+                    compare_runtime_values(&value, &other, CompareOp::Ne, &Some),
+                    !expected
+                );
+            }
+        }
     }
 }

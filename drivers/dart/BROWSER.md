@@ -72,7 +72,7 @@ The adapter uses `dart:js_interop`, with no FFI, native plugin or server process
 It delegates to the shared Rust/WASM Worker; it does not evaluate RQL in Dart.
 `BrowserDatabaseSession` opens OPFS `.rdb` files and executes local table
 SELECT/CREATE/INSERT/UPDATE/DELETE and BEGIN/COMMIT/ROLLBACK. `BrowserRuntime`
-retains storage-free scalar execution. The same [browser support contract](../../docs/clients/browser.md)
+retains storage-free scalar execution. The same [browser support contract](../../docs/legacy/clients/browser.md)
 applies: other collection models, AI and synchronization remain unavailable.
 `validateQuery` checks syntax, not execution support.
 

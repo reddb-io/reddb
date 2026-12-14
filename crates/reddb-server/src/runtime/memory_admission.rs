@@ -5,6 +5,11 @@ use crate::storage::memory_pools::{MemoryPool, MEMORY_POOLS};
 use crate::storage::unified::entity::UnifiedEntity;
 use reddb_types::Value;
 
+// Keep each replica's publication well inside the mutation journal, leaving
+// room for a large statement and writes between maintenance ticks.
+pub(super) const CLUSTER_DELTA_ROWS: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
+
 /// Reservations stay charged until a sample taken after their operation finishes.
 /// The mutex serializes sampling and admission, never the mutation itself.
 #[derive(Debug, Default)]
@@ -175,6 +180,36 @@ impl crate::RedDBRuntime {
         self.try_reserve_query_buffer_from_sample(bytes)
     }
 
+    /// Lock-free fast path for small materialized read results (`<= 64 KiB`)
+    /// when no storage/index/cache/DDL state has changed since the last exact
+    /// accounting sample and no mutation reservations are pending. Falls back
+    /// to a full [`Self::try_reserve_query_buffer`] refresh whenever anything
+    /// changed or headroom is tight.
+    pub(super) fn try_reserve_query_buffer_for_result(
+        &self,
+        bytes: usize,
+    ) -> Option<QueryBufferReservation> {
+        use std::sync::atomic::Ordering;
+        const SMALL_RESULT_FAST_MAX_BYTES: usize = 64 * 1024;
+        if bytes <= SMALL_RESULT_FAST_MAX_BYTES
+            && !self
+                .inner
+                .accounting_has_pending_reservations
+                .load(Ordering::Acquire)
+        {
+            let cached = self
+                .inner
+                .last_accounting_fingerprint
+                .load(Ordering::Acquire);
+            if cached != 0 && cached == self.accounting_state_fingerprint() {
+                if let Some(reservation) = self.try_reserve_query_buffer_from_sample(bytes) {
+                    return Some(reservation);
+                }
+            }
+        }
+        self.try_reserve_query_buffer(bytes)
+    }
+
     /// For storage callbacks after their caller has sampled outside the scan.
     /// The ledger includes all concurrent query owners and mutation reservations;
     /// it never waits for storage or the sampler/publication mutex.
@@ -293,27 +328,53 @@ impl crate::RedDBRuntime {
     /// Drain before admitting a new mutation, never after acknowledging it or
     /// inside an unfinished WAL capture. Keep checkpoint workspace below the
     /// shared ceiling by starting at three quarters of the resident arena share.
+    /// A checkpoint is also taken here when a large collection's changes are
+    /// about to outgrow a delta.
+    /// Before an autocommit statement: a checkpoint may be due by memory or
+    /// by write volume.
+    pub(super) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
+        self.checkpoint_when_due(0, true)
+    }
+
+    /// While a statement admits the growth of its own rows: by memory only.
+    /// By volume there too, one UPDATE of 24,000 rows took six checkpoints
+    /// between its chunks: 24 s instead of 10.6, with every other writer
+    /// held through each of them.
     pub(super) fn drain_committed_writes_under_pressure(
         &self,
         growth_bytes: u64,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
-        let Some(limit) = store.config().resident_memory_bytes_max else {
-            return Ok(());
-        };
-        let threshold = limit.saturating_sub(limit / 4);
-        if self.inner.db.options().read_only
+        self.checkpoint_when_due(growth_bytes, false)
+    }
+
+    fn checkpoint_when_due(&self, growth_bytes: u64, by_volume: bool) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !store.is_paged()
-            || self
-                .memory_accounting()
-                .used_bytes(MemoryPool::SegmentArena)
-                .saturating_add(growth_bytes)
-                < threshold
             || store.vault_publication_lock.is_owned_by_current_thread()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
             || self.current_xid().is_some()
         {
+            return Ok(());
+        }
+        let threshold = store
+            .config()
+            .resident_memory_bytes_max
+            .map(|limit| limit.saturating_sub(limit / 4));
+        let memory = threshold.is_some_and(|threshold| {
+            self.memory_accounting()
+                .used_bytes(MemoryPool::SegmentArena)
+                .saturating_add(growth_bytes)
+                >= threshold
+        });
+        // By volume too: see `collection_outgrowing_its_delta`.
+        let outgrowing = if memory || !by_volume {
+            None
+        } else {
+            store.collection_outgrowing_its_delta()
+        };
+        if !memory && outgrowing.is_none() {
             return Ok(());
         }
         // Never wait while a caller may hold row/index locks. A competing
@@ -321,10 +382,64 @@ impl crate::RedDBRuntime {
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return Ok(());
         };
-        if store.segment_memory_bytes().saturating_add(growth_bytes) < threshold {
-            return Ok(());
+        match (&outgrowing, threshold) {
+            (Some(collection), _) => {
+                if let Some(seconds_apart) = store.note_volume_checkpoint() {
+                    tracing::warn!(
+                        target: "reddb::checkpoint",
+                        collection = %collection,
+                        seconds_apart,
+                        "checkpoints by write volume are close together"
+                    );
+                }
+            }
+            (None, Some(threshold)) => {
+                if store.segment_memory_bytes().saturating_add(growth_bytes) < threshold {
+                    return Ok(());
+                }
+            }
+            (None, None) => return Ok(()),
         }
-        self.checkpoint_local()
+        // A checkpoint by volume may leave a table a scan holds for later,
+        // as a periodic one may: copying it would hold this statement and
+        // every other writer for the whole table. One by memory pressure may
+        // not: it is taken to make resident rows evictable, and a deferred
+        // table keeps every changed row resident and its WAL uncut.
+        self.checkpoint_for_pressure(outgrowing.is_some())
+    }
+
+    fn checkpoint_for_pressure(&self, by_volume: bool) -> RedDBResult<()> {
+        let deferral = if by_volume
+            && self.reader_deferral_available()
+            && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
+        {
+            crate::storage::unified::store::ReaderDeferral::Allowed
+        } else {
+            crate::storage::unified::store::ReaderDeferral::Never
+        };
+        self.checkpoint_local_with(deferral, None)
+    }
+
+    /// Run on the runtime's single maintenance worker. Enter through normal
+    /// checkpoint admission, with no statement, range or publication lock held.
+    pub(super) fn checkpoint_cluster_delta(&self, threshold: usize) -> RedDBResult<bool> {
+        let db = self.db();
+        if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
+            || db.options().read_only
+            || db.options().auto_checkpoint_pages == 0
+            || !self.reader_deferral_available()
+            || !db.store().cluster_delta_due(threshold)
+        {
+            return Ok(false);
+        }
+        let started = std::time::Instant::now();
+        self.checkpoint_for_pressure(true)?;
+        tracing::info!(
+            target: "reddb::checkpoint",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "cluster background checkpoint completed"
+        );
+        Ok(true)
     }
 
     pub(super) fn try_reserve_memory_growth(
@@ -340,6 +455,9 @@ impl crate::RedDBRuntime {
             return None;
         }
         reservations.reserved_bytes += growth_bytes;
+        self.inner
+            .accounting_has_pending_reservations
+            .store(true, std::sync::atomic::Ordering::Release);
         Some(MemoryReservation {
             reservations: &self.inner.memory_reservations,
             bytes: growth_bytes,
@@ -373,6 +491,45 @@ impl crate::RedDBRuntime {
              largest consumers: {consumers}; {reserved} bytes reserved - raise the budget or reclaim (see red.stats budget)"
         )
     }
+}
+
+pub(crate) fn estimate_columnar_rows_growth(schema: &[String], rows: &[Vec<Value>]) -> u64 {
+    let kind_slot = schema.iter().position(|s| s == "kind");
+    let queue_slot = schema.iter().position(|s| s == "queue");
+    let dedup_slot = schema.iter().position(|s| s == "dedup_key");
+    let key_slot = schema.iter().position(|s| s == "key");
+    let base_per_row = entity_base_bytes()
+        .saturating_add((schema.len() as u64).saturating_mul(std::mem::size_of::<Value>() as u64));
+    let mut total = 0u64;
+    for row in rows {
+        let mut row_bytes = base_per_row;
+        if kind_slot.is_some() || queue_slot.is_some() || dedup_slot.is_some() {
+            row_bytes = row_bytes.saturating_add(
+                crate::storage::unified::memory_size::queue_dedup_growth_bytes(
+                    kind_slot.and_then(|i| row.get(i)),
+                    queue_slot.and_then(|i| row.get(i)),
+                    dedup_slot.and_then(|i| row.get(i)),
+                ) as u64,
+            );
+        }
+        if let Some(i) = key_slot {
+            row_bytes = row_bytes.saturating_add(
+                crate::storage::unified::memory_size::key_lookup_growth_bytes(row.get(i)) as u64,
+            );
+        }
+        for val in row {
+            row_bytes =
+                row_bytes
+                    .saturating_add(
+                        crate::storage::unified::memory_size::value_heap_bytes(val) as u64
+                    )
+                    .saturating_add(
+                        crate::storage::unified::memory_size::zone_growth_bytes(val) as u64
+                    );
+        }
+        total = total.saturating_add(row_bytes);
+    }
+    total
 }
 
 pub(crate) fn estimate_row_growth(fields: &[(String, Value)]) -> u64 {
@@ -430,21 +587,45 @@ pub(crate) fn estimate_timeseries_point_growth(
 }
 
 pub(crate) fn estimate_index_growth(rows: &[Vec<(String, Value)>], columns: &[String]) -> u64 {
-    rows.iter()
-        .map(|fields| {
-            INDEX_ENTRY_BYTES.saturating_add(
-                columns
-                    .iter()
-                    .filter_map(|column| {
-                        fields
-                            .iter()
-                            .find(|(name, _)| name == column)
-                            .map(|(_, value)| estimate_value_bytes(value))
-                    })
-                    .fold(0, u64::saturating_add),
-            )
-        })
-        .fold(0, u64::saturating_add)
+    estimate_index_growth_iter(rows.iter().map(Vec::as_slice), columns)
+}
+
+pub(crate) fn estimate_index_growth_for_entities(
+    rows: &[(crate::storage::unified::EntityId, Vec<(String, Value)>)],
+    columns: &[String],
+) -> u64 {
+    estimate_index_growth_iter(rows.iter().map(|(_, fields)| fields.as_slice()), columns)
+}
+
+/// Streaming equivalent of [`estimate_index_growth_for_entities`] for one
+/// entity's projected column values (no `Vec<(String, Value)>` materialization).
+#[inline]
+pub(crate) fn estimate_index_entry_growth_values<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+) -> u64 {
+    values.into_iter().fold(INDEX_ENTRY_BYTES, |acc, value| {
+        acc.saturating_add(estimate_value_bytes(value))
+    })
+}
+
+fn estimate_index_growth_iter<'a>(
+    rows: impl Iterator<Item = &'a [(String, Value)]>,
+    columns: &[String],
+) -> u64 {
+    rows.map(|fields| {
+        INDEX_ENTRY_BYTES.saturating_add(
+            columns
+                .iter()
+                .filter_map(|column| {
+                    fields
+                        .iter()
+                        .find(|(name, _)| name == column)
+                        .map(|(_, value)| estimate_value_bytes(value))
+                })
+                .fold(0, u64::saturating_add),
+        )
+    })
+    .fold(0, u64::saturating_add)
 }
 
 fn estimate_value_bytes(value: &Value) -> u64 {

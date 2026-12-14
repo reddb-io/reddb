@@ -13,13 +13,16 @@ pub fn arith_binop(op: &str, a: Value, b: Value) -> Value {
         return value;
     }
 
+    if op == "DIV" {
+        if let Some(result) = super::super::evaluator::divide_signed_integers(&a, &b) {
+            return result.unwrap_or(Value::Null);
+        }
+    }
+
     let (lhs, rhs) = match (value_as_number(&a), value_as_number(&b)) {
         (Some(l), Some(r)) => (l, r),
         _ => return Value::Null,
     };
-    // Integer fast path when both operands are integers and the op
-    // doesn't force a float (division always floats for predictability
-    // — avoids surprising truncation).
     let force_float = matches!(op, "DIV") || lhs.is_float || rhs.is_float;
     let out = match op {
         "ADD" => lhs.as_f64() + rhs.as_f64(),
@@ -138,7 +141,13 @@ pub fn value_as_number(v: &Value) -> Option<NumOperand> {
 pub fn cast_value_to(src: &Value, target: reddb_types::DataType) -> Value {
     use reddb_types::types::DataType as DT;
     match (src, target) {
-        (v, DT::Text) => Value::text(v.display_string()),
+        (Value::Json(_), DT::Json) => src.clone(),
+        (Value::Text(text), DT::Json) => {
+            reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
+        }
+        (v, DT::Text) => Value::text(
+            reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),
+        ),
         (Value::Integer(n), DT::Float) => Value::Float(*n as f64),
         (Value::Integer(n), DT::BigInt) => Value::BigInt(*n),
         (Value::Integer(n), DT::UnsignedInteger) if *n >= 0 => Value::UnsignedInteger(*n as u64),

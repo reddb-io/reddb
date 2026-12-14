@@ -97,7 +97,9 @@ impl UnifiedStore {
             .unwrap_or(usize::MAX);
         let previous = self.key_indices.read();
         let mut next = HashMap::with_capacity(live.len());
-        for (name, data) in live {
+        let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
+        ordered_live.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        for (name, data) in ordered_live {
             let secondary =
                 self.checkpoint_secondary_indices(name, data, previous.get(name), pager, limit)?;
             if let Some(index) = previous
@@ -113,6 +115,8 @@ impl UnifiedStore {
             let source = PagedCollection::new(Arc::clone(data));
             let mut cursor = source.scan()?;
             let mut indexed = true;
+            let run_bytes = (limit / 8).min(super::secondary_index::POSTING_RUNS_BYTES_MAX);
+            let mut run = super::secondary_index::PostingRun::default();
             while let Some(record) = cursor.next_record(limit)? {
                 let (entity, _) = record.decode_with_budget(self.format_version(), limit)?;
                 // A legacy positional row has no durable column names. Never
@@ -129,17 +133,17 @@ impl UnifiedStore {
                         &fingerprint,
                         entity.id.raw(),
                     );
-                    keys.insert(&candidate, &[]).map_err(|error| {
-                        StoreError::Io(std::io::Error::other(error.to_string()))
-                    })?;
+                    run.push(&candidate);
+                    if run.bytes() >= run_bytes {
+                        run.spill(pager)?;
+                    }
                 }
             }
-            let keys = if indexed {
-                keys
+            if indexed {
+                run.finish(self, pager, &keys)?;
             } else {
-                self.retire_btree(keys);
-                Self::new_derived_btree(pager)?
-            };
+                run.discard(self);
+            }
             next.insert(
                 name.clone(),
                 PublishedKeyIndex {

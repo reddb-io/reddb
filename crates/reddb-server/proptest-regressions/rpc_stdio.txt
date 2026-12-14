@@ -5,3 +5,6 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc d9ae37cf9f2797b491ab2dfcc1221cac2a66d0f868b82a7f9539551f9cd8b235 # shrinks to names = ["if", "bppo", "yguu"]
+cc 9289c241537b6ebd456410916e57e5ba3b16a97e3ce9de139b8d6c9a20d29e9c # shrinks to names = ["qqymc", "a", "rrdx", "khhx", "at", "li", "wvnik", "vcewm", "jneqcz", "io"]
+cc 19bee1394ac23ae79b14b529343c1e2a1fc33934d95a9589a40942f1e00245ac # shrinks to names = ["iswnsca", "djtkbzxa", "fhzfh", "ryundcs", "wjwplsgk", "r", "leo", "iceeyf", "atujg"]
+cc e09e6c025111f7f4fa71c95c986e82a91d005e92eabb7d6beccd30f108cf4a0e # shrinks to names = ["nb", "cubyftv", "ultfoc", "dgu"]

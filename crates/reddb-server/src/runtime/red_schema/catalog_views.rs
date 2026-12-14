@@ -141,6 +141,7 @@ fn index_method_kind_name(kind: super::index_store::IndexMethodKind) -> &'static
         super::index_store::IndexMethodKind::Hash => "hash",
         super::index_store::IndexMethodKind::BTree => "btree",
         super::index_store::IndexMethodKind::Bitmap => "bitmap",
+        super::index_store::IndexMethodKind::Cron => "cron",
         super::index_store::IndexMethodKind::H3 { .. } => "spatial.h3",
     }
 }
@@ -307,10 +308,56 @@ fn render_show_create_table_ddl(
     let mut elements = contract
         .declared_columns
         .iter()
-        .map(render_show_create_column)
+        .map(|column| {
+            let expr = contract
+                .table_def
+                .as_ref()
+                .and_then(|table| table.get_column(&column.name))
+                .and_then(|col| col.metadata.get("default_expression"))
+                .is_some_and(|v| v == "CURRENT_TIMESTAMP");
+            render_show_create_column(column, expr)
+        })
         .collect::<Vec<_>>();
     if let Some(table) = &contract.table_def {
         for constraint in &table.constraints {
+            let columns = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|name| render_sql_identifier(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if constraint.constraint_type.is_foreign_key() {
+                if let (Some(parent), Some(remote)) =
+                    (&constraint.ref_table, &constraint.ref_columns)
+                {
+                    elements.push(format!(
+                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
+                        render_sql_identifier(&constraint.name),
+                        columns(&constraint.columns),
+                        render_sql_identifier(parent),
+                        columns(remote),
+                        if constraint.constraint_type
+                            == reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
+                        {
+                            " ON DELETE CASCADE"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                continue;
+            }
+            if constraint.constraint_type == reddb_types::ConstraintType::PrimaryKey
+                && !contract.declared_columns.iter().any(|c| c.primary_key)
+            {
+                elements.push(format!(
+                    "CONSTRAINT {} PRIMARY KEY ({})",
+                    render_sql_identifier(&constraint.name),
+                    columns(&constraint.columns)
+                ));
+                continue;
+            }
             if constraint.constraint_type != reddb_types::ConstraintType::Unique {
                 continue;
             }
@@ -368,7 +415,10 @@ fn render_show_create_table_ddl(
     format!("{};", statements.join(";\n"))
 }
 
-fn render_show_create_column(column: &crate::physical::DeclaredColumnContract) -> String {
+fn render_show_create_column(
+    column: &crate::physical::DeclaredColumnContract,
+    default_current_timestamp: bool,
+) -> String {
     let mut parts = vec![
         render_sql_identifier(&column.name),
         column
@@ -384,7 +434,11 @@ fn render_show_create_column(column: &crate::physical::DeclaredColumnContract) -
     if let Some(default) = column.default.as_deref() {
         parts.push(format!(
             "DEFAULT = {}",
-            render_show_create_default(column, default)
+            if default_current_timestamp {
+                "CURRENT_TIMESTAMP".into()
+            } else {
+                render_show_create_default(column, default)
+            }
         ));
     }
     if let Some(compress) = column.compress {
@@ -442,6 +496,7 @@ fn render_index_method_for_ddl(method: super::index_store::IndexMethodKind) -> &
         super::index_store::IndexMethodKind::Hash => "HASH",
         super::index_store::IndexMethodKind::BTree => "BTREE",
         super::index_store::IndexMethodKind::Bitmap => "BITMAP",
+        super::index_store::IndexMethodKind::Cron => "CRON",
         super::index_store::IndexMethodKind::H3 { .. } => "H3",
     }
 }
@@ -519,31 +574,35 @@ fn filter_references_column(filter: &Filter, expected: &str) -> bool {
     }
 }
 
-fn collections_query_needs_on_disk_bytes(query: &TableQuery) -> bool {
-    let projection_needs_bytes =
+fn collections_query_needs_column(query: &TableQuery, name: &str) -> bool {
+    let projection_needs_column =
         effective_table_projections(query)
             .iter()
             .any(|projection| match projection {
                 Projection::All => true,
-                Projection::Column(column) | Projection::Alias(column, _) => {
-                    column == "on_disk_bytes"
-                }
-                Projection::Field(field, _) => field_is_column(field, "on_disk_bytes"),
+                Projection::Column(column) | Projection::Alias(column, _) => column == name,
+                Projection::Field(field, _) => field_is_column(field, name),
                 // Functions, expressions, and windows may contain nested field
                 // references. Be conservative rather than returning a wrong row.
                 Projection::Function(_, _)
                 | Projection::Expression(_, _)
                 | Projection::Window { .. } => true,
             });
-    let filter_needs_bytes = effective_table_filter(query)
+    let filter_needs_column = effective_table_filter(query)
         .as_ref()
-        .is_some_and(|filter| filter_references_column(filter, "on_disk_bytes"));
-    let order_needs_bytes = query
+        .is_some_and(|filter| filter_references_column(filter, name));
+    let order_needs_column = query
         .order_by
         .iter()
-        .any(|order| field_is_column(&order.field, "on_disk_bytes") || order.expr.is_some());
+        .any(|order| field_is_column(&order.field, name) || order.expr.is_some());
 
-    projection_needs_bytes || filter_needs_bytes || order_needs_bytes
+    projection_needs_column
+        || filter_needs_column
+        || order_needs_column
+        || !query.group_by.is_empty()
+        || !query.group_by_exprs.is_empty()
+        || query.having.is_some()
+        || query.having_expr.is_some()
 }
 
 fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
@@ -609,9 +668,10 @@ pub(super) fn collections_snapshot(
     );
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
-    let needs_on_disk_bytes = collections_query_needs_on_disk_bytes(query);
+    let needs_on_disk_bytes = collections_query_needs_column(query, "on_disk_bytes");
+    let needs_entities = collections_query_needs_column(query, "entities");
 
-    Ok(snapshot
+    snapshot
         .collections
         .into_iter()
         .filter(|collection| {
@@ -622,13 +682,7 @@ pub(super) fn collections_snapshot(
         .filter(|collection| {
             visible_collections.is_none_or(|visible| visible.contains(&collection.name))
         })
-        .filter(|collection| {
-            tenant.is_none_or(|tenant| {
-                collection_tenant(store.as_ref(), &collection.name)
-                    .as_deref()
-                    .is_none_or(|owner| owner == tenant)
-            })
-        })
+        .filter(|collection| catalog_collection_visible(runtime, tenant, &collection.name))
         .map(|collection| {
             let contract = runtime.db().collection_contract(&collection.name);
             let collection_tenant = collection_tenant(store.as_ref(), &collection.name);
@@ -676,13 +730,22 @@ pub(super) fn collections_snapshot(
                     .list_indices(&collection.name)
                     .len()
             };
-            UnifiedRecord::with_schema(
+            let entities = if !needs_entities {
+                Value::Null
+            } else if runtime.is_rls_enabled(&collection.name) {
+                // The catalog's stored total includes every tenant. Use the same
+                // authorized aggregate and statement snapshot as a direct read.
+                scoped_entity_count(runtime, &collection.name)?
+            } else {
+                Value::UnsignedInteger(collection.entities as u64)
+            };
+            Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
                     Value::text(collection.name),
                     Value::text(collection_model_name(collection.model)),
                     Value::text(schema_mode_name(collection.schema_mode)),
-                    Value::UnsignedInteger(collection.entities as u64),
+                    entities,
                     Value::UnsignedInteger(collection.segments as u64),
                     Value::UnsignedInteger(index_count as u64),
                     Value::UnsignedInteger(in_memory_bytes),
@@ -705,9 +768,29 @@ pub(super) fn collections_snapshot(
                             .is_some_and(|contract| contract.description_generated),
                     ),
                 ],
-            )
+            ))
         })
-        .collect())
+        .collect()
+}
+
+fn scoped_entity_count(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<Value> {
+    let identifier = render_sql_identifier(collection);
+    let query = format!("SELECT COUNT(*) AS visible_count FROM {identifier}");
+    let result = runtime.execute_query(&query)?;
+    // A deny-all RLS policy can short-circuit SELECT before aggregation.
+    match result
+        .result
+        .records
+        .first()
+        .and_then(|row| row.get("visible_count"))
+    {
+        Some(Value::UnsignedInteger(count)) => Ok(Value::UnsignedInteger(*count)),
+        Some(Value::Integer(count)) if *count >= 0 => Ok(Value::UnsignedInteger(*count as u64)),
+        None if result.result.records.is_empty() => Ok(Value::UnsignedInteger(0)),
+        _ => Err(RedDBError::Internal(
+            "unexpected catalog COUNT(*) result".into(),
+        )),
+    }
 }
 
 /// Number of most-common values surfaced per column in `red.stats`.
@@ -1823,6 +1906,7 @@ fn most_common_values(
 
 pub(super) fn columns_snapshot(
     runtime: &RedDBRuntime,
+    frame: &dyn crate::runtime::statement_frame::ReadFrame,
     visible_collections: Option<&std::collections::HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db = runtime.db();
@@ -1842,6 +1926,9 @@ pub(super) fn columns_snapshot(
 
     for collection in snapshot.collections {
         if visible_collections.is_some_and(|visible| !visible.contains(&collection.name)) {
+            continue;
+        }
+        if !catalog_collection_visible(runtime, frame.effective_scope(), &collection.name) {
             continue;
         }
         let Some(contract) = contracts_by_name.get(collection.name.as_str()).copied() else {
@@ -1878,6 +1965,20 @@ pub(super) fn columns_snapshot(
         }
     }
 
+    if frame.identity().is_some() {
+        records.retain(|row| {
+            let (Some(Value::Text(collection)), Some(Value::Text(field))) =
+                (row.get("collection"), row.get("name"))
+            else {
+                return false;
+            };
+            let mut select = TableQuery::new(collection);
+            select.columns.push(Projection::Column(field.to_string()));
+            runtime
+                .check_table_column_projection_authz(&select, frame)
+                .is_ok()
+        });
+    }
     Ok(records)
 }
 
@@ -1927,7 +2028,12 @@ fn infer_document_columns(
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Vec::new();
     };
+    let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+    let mut policies = HashMap::new();
     manager.for_each_entity(|entity| {
+        if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
+            return true;
+        }
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -2167,7 +2273,8 @@ mod scoped_stats_memory_tests {
                     Some(&Value::UnsignedInteger(2))
                 );
                 (
-                    columns_snapshot(&runtime, Some(&visible)).expect("column catalog"),
+                    columns_snapshot(&runtime, &runtime.ai_scope(), Some(&visible))
+                        .expect("column catalog"),
                     stats,
                 )
             })

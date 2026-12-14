@@ -56,6 +56,7 @@ mod probabilistic_commands;
 mod queue;
 mod search_commands;
 mod table;
+pub use table::is_computed_array_aggregate;
 mod timeseries;
 mod tree;
 mod vector;
@@ -70,14 +71,72 @@ mod tests;
 pub use error::{ParseError, ParseErrorKind, SafeTokenDisplay};
 pub use limits::ParserLimits;
 
-use crate::ast::{QueryExpr, QueryWithCte, Span};
+use crate::ast::{Expr, InsertQuery, QueryExpr, QueryWithCte, Span};
 use crate::lexer::{Lexer, Position, Spanned, Token};
 use limits::DepthCounter;
 use reddb_types::types::Value;
 
+/// Optional storage for repeated INSERTs. Results still own their rows. Call
+/// `recycle` only after the caller has finished using an INSERT.
+#[derive(Default)]
+pub struct InsertRowBuffers {
+    table: String,
+    columns: Vec<String>,
+    exprs: Vec<Vec<Expr>>,
+    values: Vec<Vec<Value>>,
+}
+
+impl InsertRowBuffers {
+    fn parser<'a>(&'a mut self, input: &'a str) -> Result<Parser<'a>, ParseError> {
+        let mut parser = Parser::new(input)?;
+        if parser.check(&Token::Insert) {
+            parser.insert_rows = Some(self);
+        }
+        Ok(parser)
+    }
+
+    /// Equivalent to [`parse`] with optional row reuse.
+    pub fn parse(&mut self, input: &str) -> Result<QueryWithCte, ParseError> {
+        self.parser(input)?.parse_with_cte()
+    }
+
+    /// Equivalent to [`crate::parse_frontend`] with optional row reuse.
+    pub fn parse_frontend(&mut self, input: &str) -> Result<crate::FrontendStatement, ParseError> {
+        crate::sql::finish_frontend(self.parser(input)?)
+    }
+
+    /// Clear names and drop all row contents. Keep at most 128 KiB of string
+    /// and vector storage per instance, including unused capacity.
+    pub fn recycle(&mut self, mut insert: InsertQuery) {
+        fn clear_rows<T>(rows: &mut Vec<Vec<T>>) -> usize {
+            let mut bytes = rows.capacity() * size_of::<Vec<T>>();
+            for row in rows {
+                row.clear();
+                bytes += row.capacity() * size_of::<T>();
+            }
+            bytes
+        }
+
+        insert.table.clear();
+        let mut bytes = insert.table.capacity() + insert.columns.capacity() * size_of::<String>();
+        for column in &mut insert.columns {
+            column.clear();
+            bytes += column.capacity();
+        }
+        bytes += clear_rows(&mut insert.value_exprs) + clear_rows(&mut insert.values);
+        if bytes <= 128 * 1024 {
+            self.table = insert.table;
+            self.columns = insert.columns;
+            self.exprs = insert.value_exprs;
+            self.values = insert.values;
+        }
+    }
+}
+
 /// RQL Parser
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
+    insert_rows: Option<&'a mut InsertRowBuffers>,
     /// Current token
     pub(crate) current: Spanned,
     /// Recursion-depth tracker. Each enter/exit of a recursive
@@ -91,10 +150,12 @@ pub struct Parser<'a> {
     /// Counter for `?` positional placeholders, numbered 1-based
     /// in source. Unused when mode is `Dollar` or `None`.
     pub(crate) question_count: usize,
-    /// Number of tokens consumed through `advance`.
+    /// Number of tokens consumed, including borrowed INSERT literals.
     pub(crate) tokens_consumed: usize,
     /// Maximum token budget for this parse.
     pub(crate) max_tokens: usize,
+    /// EXISTS expressions are currently admitted in table HAVING predicates.
+    allow_exists: bool,
 }
 
 /// Placeholder style locked in by the first placeholder seen.
@@ -106,6 +167,10 @@ pub(crate) enum PlaceholderMode {
 }
 
 impl<'a> Parser<'a> {
+    pub(crate) fn source_through_current_token(&self) -> &'a str {
+        &self.lexer.source()[..self.current.end.offset as usize]
+    }
+
     /// Create a new parser with default DoS limits.
     pub fn new(input: &'a str) -> Result<Self, ParseError> {
         Self::with_limits(input, ParserLimits::default())
@@ -128,12 +193,14 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             lexer,
+            insert_rows: None,
             current,
             depth: DepthCounter::new(limits.max_depth),
             placeholder_mode: PlaceholderMode::None,
             question_count: 0,
             tokens_consumed: 0,
             max_tokens: limits.max_tokens,
+            allow_exists: false,
         })
     }
 
@@ -167,8 +234,7 @@ impl<'a> Parser<'a> {
         self.current.start
     }
 
-    /// Advance to next token
-    pub fn advance(&mut self) -> Result<Token, ParseError> {
+    fn count_token(&mut self) -> Result<(), ParseError> {
         self.tokens_consumed += 1;
         if self.tokens_consumed > self.max_tokens {
             return Err(ParseError::token_limit(
@@ -177,6 +243,12 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
+        Ok(())
+    }
+
+    /// Advance to next token
+    pub fn advance(&mut self) -> Result<Token, ParseError> {
+        self.count_token()?;
         let old = std::mem::replace(&mut self.current, self.lexer.next_token()?);
         Ok(old.token)
     }
@@ -203,8 +275,13 @@ impl<'a> Parser<'a> {
 
     /// Consume a specific token or error
     pub fn expect(&mut self, expected: Token) -> Result<Token, ParseError> {
-        if self.check(&expected) {
-            self.advance()
+        self.require(&expected)?;
+        self.advance()
+    }
+
+    fn require(&self, expected: &Token) -> Result<(), ParseError> {
+        if self.check(expected) {
+            Ok(())
         } else {
             Err(ParseError::expected(
                 vec![&expected.to_string()],
@@ -230,15 +307,21 @@ impl<'a> Parser<'a> {
                         self.position(),
                     ));
                 }
-                let name = name.clone();
-                self.advance()?;
-                Ok(name)
+                self.advance_ident()
             }
             other => Err(ParseError::expected(
                 vec!["identifier"],
                 other,
                 self.position(),
             )),
+        }
+    }
+
+    /// Take the token's string after the caller validates its spelling.
+    fn advance_ident(&mut self) -> Result<String, ParseError> {
+        match self.advance()? {
+            Token::Ident(name) | Token::QuotedIdent(name) => Ok(name),
+            _ => unreachable!("identifier already checked"),
         }
     }
 
@@ -260,9 +343,7 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-            let name = name.clone();
-            self.advance()?;
-            Ok(name)
+            self.advance_ident()
         } else if matches!(self.peek(), Token::Ident(_)) || !allow_keyword {
             self.expect_ident()
         } else {
@@ -315,6 +396,7 @@ impl<'a> Parser<'a> {
             Token::Min => "min".to_string(),
             Token::Max => "max".to_string(),
             Token::Weight => "weight".to_string(),
+            Token::Collection => "collection".to_string(),
             other => {
                 return Err(ParseError::expected(
                     vec!["identifier"],
@@ -340,6 +422,7 @@ impl<'a> Parser<'a> {
             Token::Avg => "avg".to_string(),
             Token::Min => "min".to_string(),
             Token::Max => "max".to_string(),
+            Token::Collection => "collection".to_string(),
             // Keywords that can be type names (convert to uppercase for type matching)
             Token::Contains => "CONTAINS".to_string(),
             Token::Left => "LEFT".to_string(),
@@ -384,9 +467,13 @@ impl<'a> Parser<'a> {
             | Token::Le
             | Token::Ge
             | Token::Arrow
+            | Token::ArrowText
+            | Token::JsonContains
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -415,7 +502,7 @@ impl<'a> Parser<'a> {
 
     /// Try to consume an identifier case-insensitively (for keywords not in Token enum)
     pub fn consume_ident_ci(&mut self, expected: &str) -> Result<bool, ParseError> {
-        match self.peek().clone() {
+        match self.peek() {
             Token::Ident(name) if name.eq_ignore_ascii_case(expected) => {
                 self.advance()?;
                 Ok(true)

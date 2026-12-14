@@ -36,7 +36,6 @@
 use super::page::PageType;
 use super::page::{Page, PAGE_SIZE};
 use crate::storage::wal::writer::WalWriter;
-use fs2::FileExt;
 pub use reddb_engine::storage::pager::{DatabaseHeader, ExtentId, PagerError, PhysicalFileHeader};
 use reddb_engine::storage::pager::{
     Pager as SharedPager, PagerConfig as SharedPagerConfig, WalBarrier,
@@ -176,7 +175,7 @@ impl Drop for NativePagerFile {
         // descriptor is not a pager owner. Release our fence at the end of the
         // actual owner's lifetime, rather than waiting for every inherited FD.
         // File close remains the fallback if the explicit unlock fails.
-        let _ = fs2::FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -254,8 +253,30 @@ impl reddb_file::VfsFile for NativePagerFile {
 /// Durable ownership callbacks installed only while a fenced epoch is active.
 pub(crate) trait PageOwnershipRecorder: Send + Sync {
     fn reserve_pages(&self, start: u32, count: u32) -> std::io::Result<()>;
+    /// Makes every reservation recorded so far durable. A recorder that
+    /// records them durably has nothing to do.
+    fn flush_page_ownership(&self) -> std::io::Result<()> {
+        Ok(())
+    }
     fn detach_free_pages(&self, pages: &[u32]) -> std::io::Result<()>;
     fn retire_pages(&self, pages: &[u32]) -> std::io::Result<()>;
+    /// A page freed while reclamation is deferred: until
+    /// `generation_published` the record may be queued behind
+    /// `flush_page_ownership`; afterwards it must be durable on return.
+    fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
+        self.retire_pages(&[page_id])
+    }
+    /// The manifest reference of the generation is about to be written.
+    fn generation_published(&self) {}
+    /// Whether the page was reserved for a generation not yet published.
+    fn unpublished_reservation(&self, _page_id: u32) -> bool {
+        false
+    }
+    /// Whether the page's first image was captured for a generation not yet
+    /// published, so that recovery restores it.
+    fn unpublished_overwrite(&self, _page_id: u32) -> bool {
+        false
+    }
     fn needs_page_image(&self, _page_id: u32) -> std::io::Result<bool> {
         Ok(false)
     }
@@ -347,6 +368,13 @@ impl WalBarrier for NativeWalBarrier {
         Ok(())
     }
 
+    fn flush_page_ownership(&self) -> std::io::Result<()> {
+        if let Some(recorder) = self.ownership_recorder()? {
+            recorder.flush_page_ownership()?;
+        }
+        Ok(())
+    }
+
     fn detach_free_pages(&self, pages: &[u32]) -> std::io::Result<()> {
         if let Some(recorder) = self.ownership_recorder()? {
             recorder.detach_free_pages(pages)?;
@@ -359,6 +387,33 @@ impl WalBarrier for NativeWalBarrier {
             recorder.retire_pages(pages)?;
         }
         Ok(())
+    }
+
+    fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
+        if let Some(recorder) = self.ownership_recorder()? {
+            recorder.retire_deferred_page(page_id)?;
+        }
+        Ok(())
+    }
+
+    fn generation_published(&self) {
+        if let Ok(Some(recorder)) = self.ownership_recorder() {
+            recorder.generation_published();
+        }
+    }
+
+    fn unpublished_reservation(&self, page_id: u32) -> bool {
+        matches!(
+            self.ownership_recorder(),
+            Ok(Some(recorder)) if recorder.unpublished_reservation(page_id)
+        )
+    }
+
+    fn unpublished_overwrite(&self, page_id: u32) -> bool {
+        matches!(
+            self.ownership_recorder(),
+            Ok(Some(recorder)) if recorder.unpublished_overwrite(page_id)
+        )
     }
 }
 
@@ -378,6 +433,9 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
     }
     fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
         self.core.try_read_page(id)
+    }
+    fn wait_to_retry_read(&self) {
+        self.core.wait_to_retry_read()
     }
     fn ownership_guard(&self) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
         Some(self.core.lock_ownership_mutations())
@@ -422,8 +480,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_pager_drop_releases_lock_with_inherited_descriptor() {
-        use fs2::FileExt;
-        let directory = tempfile::tempdir().expect("lock fixture");
+                let directory = tempfile::tempdir().expect("lock fixture");
         let path = directory.path().join("owner.rdb");
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -431,7 +488,7 @@ mod tests {
             .create_new(true)
             .open(&path)
             .expect("owner file");
-        file.try_lock_exclusive().expect("owner lock");
+        file.try_lock().expect("owner lock");
         let owner = NativePagerFile(file);
         // dup and fork retain the same open file description. A concurrent
         // spawn may hold this non-owner descriptor until the child execs,
@@ -443,12 +500,12 @@ mod tests {
             .open(&path)
             .expect("independent contender");
         assert!(
-            contender.try_lock_exclusive().is_err(),
+            contender.try_lock().is_err(),
             "live owner must exclude a second writer"
         );
         drop(owner);
         contender
-            .try_lock_exclusive()
+            .try_lock()
             .expect("closed owner must permit immediate reopen, before the child execs");
         // Releasing the inherited descriptor must not unlock the new owner.
         drop(inherited);
@@ -458,7 +515,7 @@ mod tests {
             .open(&path)
             .expect("third handle");
         assert!(
-            third.try_lock_exclusive().is_err(),
+            third.try_lock().is_err(),
             "replacement writer retains its independent fence"
         );
     }

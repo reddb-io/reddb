@@ -2008,6 +2008,7 @@ checksum = "fcefdcefac59ac8f8401852e3427d55610481fc41e6625c39bac62d2d771623a"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
@@ -2900,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "agent-client-protocol-schema",
  "jsonwebtoken",
@@ -2930,9 +2931,10 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-client"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "async-trait",
+ "blake3",
  "csv",
  "futures-util",
  "getrandom 0.4.3",
@@ -2961,14 +2963,14 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-client-connector"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "reddb-io-grpc-proto",
 ]
 
 [[package]]
 name = "reddb-io-crypto"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2979,11 +2981,12 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-engine"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "crc32fast",
  "hex",
  "parking_lot",
+ "portable-atomic",
  "proptest",
  "rayon",
  "reddb-io-crypto",
@@ -3005,14 +3008,16 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-file"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "blake3",
  "crc32fast",
  "fs2",
+ "getrandom 0.4.3",
  "hex",
  "libc",
  "lz4_flex",
+ "portable-atomic",
  "reddb-io-types",
  "serde",
  "serde_json",
@@ -3025,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-grpc-proto"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "bytes",
  "prost",
@@ -3038,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-mcu"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "reddb-io-engine",
  "reddb-io-file",
@@ -3048,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-rql"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "proptest",
  "reddb-io-types",
@@ -3057,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-server"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3082,6 +3087,7 @@ dependencies = [
  "indexmap 2.14.0",
  "insta",
  "itoa",
+ "jiff",
  "jsonwebtoken",
  "libc",
  "lru",
@@ -3130,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-tonic"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3166,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-tonic-prost"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "bytes",
  "http-body",
@@ -3179,9 +3185,10 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-types"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "criterion",
+ "jiff",
  "proptest",
  "zstd",
 ]
@@ -3200,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-wire"
-version = "1.40.0"
+version = "1.59.1"
 dependencies = [
  "hmac",
  "insta",

@@ -23,6 +23,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
     args: &[Value],
 ) -> Option<Value> {
     match name {
+        name if reddb_types::sql_array::is_array_function(name) => {
+            reddb_types::sql_array::evaluate_array_function(name, args).ok()
+        }
         "UPPER" => match args.first()? {
             Value::Text(s) => Some(Value::text(s.to_uppercase())),
             other => Some(other.clone()),
@@ -79,6 +82,12 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
                     Some(Value::text(substring_text(text, start, count)?))
                 }
             }
+        }
+        "STARTS_WITH" | "STRPOS" => super::text::postgres_text_search(name, args),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::text::postgres_text_function(name, args)
+                .ok()
+                .flatten()
         }
         "POSITION" => {
             let needle = match args.first()? {
@@ -204,6 +213,20 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             .find(|v| !matches!(v, Value::Null))
             .cloned()
             .or(Some(Value::Null)),
+        "NULLIF" | "GREATEST" | "LEAST" => {
+            reddb_types::conditional::ConditionalFunction::from_name(name)?.evaluate(args)
+        }
+        "ILIKE" => super::filter::evaluate_ilike(args),
+        "__COLLATE_C" => match args {
+            [value @ (Value::Text(_) | Value::Null)] => Some(value.clone()),
+            _ => None,
+        },
+        name if reddb_rql::sql_lowering::is_sql_json_function(name) => {
+            super::sql_json::evaluate(name, args)
+        }
+        name if reddb_rql::sql_lowering::is_sql_temporal_function(name) => {
+            super::temporal::sql_temporal_function(name, args)
+        }
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),
@@ -260,20 +283,21 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             let exp = value_as_f64(args.get(1)?)?;
             Some(Value::Float(base.powf(exp)))
         }
+        "CRON" | "CRON_NEXT" | "CRON_OVERLAPS" => evaluate_cron_function(name, args).ok(),
         "TEMPERATURE" | "TEMPERATURE_UNIT" | "TEMPERATURE_VALUE" => {
             temperature_function(name, args)
         }
         "MONEY" => money_from_args(args),
         "MONEY_ASSET" => match args.first()? {
-            Value::Money { asset_code, .. } => Some(Value::AssetCode(asset_code.clone())),
+            Value::Money(money) => Some(Value::AssetCode(money.asset_code.clone())),
             _ => Some(Value::Null),
         },
         "MONEY_MINOR" => match args.first()? {
-            Value::Money { minor_units, .. } => Some(Value::BigInt(*minor_units)),
+            Value::Money(money) => Some(Value::BigInt(money.minor_units)),
             _ => Some(Value::Null),
         },
         "MONEY_SCALE" => match args.first()? {
-            Value::Money { scale, .. } => Some(Value::Integer(i64::from(*scale))),
+            Value::Money(money) => Some(Value::Integer(i64::from(money.scale))),
             _ => Some(Value::Null),
         },
         // ─────────────────────────────────────────────────────────────
@@ -419,6 +443,34 @@ pub fn value_as_f64(value: &Value) -> Option<f64> {
         Value::UnsignedInteger(value) => Some(*value as f64),
         Value::BigInt(value) => Some(*value as f64),
         _ => None,
+    }
+}
+
+pub fn cron_timestamp_ms(value: &Value) -> Result<i64, String> {
+    match value {
+        Value::TimestampMs(ms) => Ok(*ms),
+        Value::Timestamp(seconds) => seconds
+            .checked_mul(1000)
+            .ok_or_else(|| "cron timestamp is out of range".to_string()),
+        _ => Err("cron requires timestamp arguments".into()),
+    }
+}
+
+pub fn evaluate_cron_function(name: &str, args: &[Value]) -> Result<Value, String> {
+    if name == "CRON" {
+        return reddb_types::cron::construct(args);
+    }
+    match (name, args) {
+        ("CRON_NEXT", [_, _]) | ("CRON_OVERLAPS", [_, _, _]) if args.iter().any(Value::is_null) => {
+            Ok(Value::Null)
+        }
+        ("CRON_NEXT", [Value::Cron(schedule), start]) => Ok(schedule
+            .next(cron_timestamp_ms(start)?)?
+            .map_or(Value::Null, Value::TimestampMs)),
+        ("CRON_OVERLAPS", [Value::Cron(schedule), start, end]) => Ok(Value::Boolean(
+            schedule.overlaps(cron_timestamp_ms(start)?, cron_timestamp_ms(end)?)?,
+        )),
+        _ => Err(format!("invalid arguments to {name}")),
     }
 }
 

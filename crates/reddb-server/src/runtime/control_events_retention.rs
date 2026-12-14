@@ -85,7 +85,7 @@ impl RedDBRuntime {
     /// contract and receive its sweeper deletes through the WAL.
     pub(crate) fn apply_control_events_retention(&self) -> RedDBResult<Option<u64>> {
         let window = self.control_events_retention_ms();
-        let db = &self.inner.db;
+        let db = self.inner.db.snapshot();
         if db.is_replica_role()
             || db
                 .store()
@@ -115,7 +115,13 @@ impl RedDBRuntime {
             return Ok(window);
         }
         db.save_collection_contract(contract)
-            .and_then(|_| db.persist_metadata())
+            .and_then(|_| {
+                if db.contract_save_publishes_immediately() {
+                    Ok(())
+                } else {
+                    db.persist_metadata()
+                }
+            })
             .map_err(|err| RedDBError::Internal(format!("{CONFIG_KEY}: {err}")))?;
         self.invalidate_result_cache();
         Ok(window)
@@ -166,7 +172,7 @@ mod tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );
@@ -271,6 +277,216 @@ mod tests {
         assert_eq!(
             swept.result.records[0].get("rows_swept_total"),
             Some(&Value::UnsignedInteger(1))
+        );
+    }
+
+    fn swept_total(runtime: &RedDBRuntime) -> Option<Value> {
+        let swept = runtime
+            .execute_query(
+                "SELECT rows_swept_total FROM red.retention WHERE name = 'red.control_events'",
+            )
+            .expect("sweeper counters");
+        swept.result.records[0].get("rows_swept_total").cloned()
+    }
+
+    /// A ledger written by `seed`, reopened with every row of it on disk.
+    fn ledger_on_disk(
+        name: &str,
+        seed: impl FnOnce(&RedDBRuntime),
+    ) -> (tempfile::TempDir, RedDBRuntime) {
+        let directory = tempfile::tempdir().expect("ledger fixture");
+        let options = crate::RedDBOptions::persistent(directory.path().join(name))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        {
+            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            drop(runtime.background_tasks.take());
+            runtime
+                .apply_control_events_retention()
+                .expect("boot policy");
+            seed(&runtime);
+            runtime.flush().expect("persist the ledger");
+        }
+        let mut runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options)
+        })
+        .expect("reopen disk-resident runtime");
+        drop(runtime.background_tasks.take());
+        (directory, runtime)
+    }
+
+    fn pass_in_progress(runtime: &RedDBRuntime) -> bool {
+        runtime
+            .inner
+            .retention_sweeper
+            .read()
+            .pass_in_progress(CONTROL_EVENTS_COLLECTION)
+    }
+
+    /// The first pass after a start visits every position. The events here
+    /// expire only once the window narrows, which leaves them to later passes.
+    fn narrow_the_window_after_the_first_pass(runtime: &RedDBRuntime) {
+        runtime.sweep_retention_tick(1_000);
+        assert!(!pass_in_progress(runtime), "the first pass has ended");
+        assert_eq!(swept_total(runtime), Some(Value::UnsignedInteger(0)));
+        runtime
+            .execute_query("SET CONFIG control_events.retention = '48h'")
+            .expect("narrow the window");
+    }
+
+    #[test]
+    fn a_pass_over_the_ledger_on_disk_ends_at_the_first_event_inside_the_window() {
+        let (_directory, runtime) = ledger_on_disk("ledger.rdb", |runtime| {
+            for n in 0..3 {
+                insert_event(runtime, &format!("stale-{n}"), 3 * 86_400);
+            }
+            for n in 0..400 {
+                insert_event(runtime, &format!("fresh-{n:03}"), 3_600);
+            }
+        });
+        narrow_the_window_after_the_first_pass(&runtime);
+
+        // Far fewer positions than the ledger holds.
+        runtime.sweep_retention_tick(16);
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
+        assert!(
+            !pass_in_progress(&runtime),
+            "the first event inside the window ends the pass"
+        );
+
+        // The removals wait in the base for a checkpoint. They are not
+        // candidates again, and the pass still ends at once.
+        runtime.sweep_retention_tick(16);
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
+        assert!(!pass_in_progress(&runtime));
+        assert_eq!(visible_ids(&runtime).len(), 400);
+    }
+
+    #[test]
+    fn a_ledger_expired_on_disk_is_followed_into_memory() {
+        let (_directory, runtime) = ledger_on_disk("ledger-expired.rdb", |runtime| {
+            for n in 0..3 {
+                insert_event(runtime, &format!("stale-{n}"), 3 * 86_400);
+            }
+        });
+        narrow_the_window_after_the_first_pass(&runtime);
+        insert_event(&runtime, "stale-resident", 3 * 86_400);
+        insert_event(&runtime, "fresh-resident", 3_600);
+
+        for _ in 0..4 {
+            runtime.sweep_retention_tick(1_000);
+        }
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(4)));
+        assert_eq!(visible_ids(&runtime), vec!["fresh-resident".to_string()]);
+    }
+
+    #[test]
+    fn the_first_pass_after_a_start_reaches_an_expired_event_behind_a_newer_one() {
+        let (_directory, runtime) = ledger_on_disk("ledger-unordered.rdb", |runtime| {
+            insert_event(runtime, "fresh", 3_600);
+            insert_event(runtime, "stale", 8 * 86_400);
+        });
+
+        runtime.sweep_retention_tick(1_000);
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(1)));
+        assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
+    }
+
+    fn ledger_entities(runtime: &RedDBRuntime) -> usize {
+        runtime
+            .db()
+            .store()
+            .get_collection(CONTROL_EVENTS_COLLECTION)
+            .expect("ledger collection")
+            .count()
+    }
+
+    #[test]
+    fn an_event_already_removed_is_not_submitted_again() {
+        let (_directory, runtime) = ledger_on_disk("ledger-resubmit.rdb", |runtime| {
+            for n in 0..3 {
+                insert_event(runtime, &format!("stale-{n}"), 3 * 86_400);
+            }
+            insert_event(runtime, "fresh", 3_600);
+        });
+        narrow_the_window_after_the_first_pass(&runtime);
+        runtime.sweep_retention_tick(1_000);
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
+
+        // The three versions stay in the base until they are reclaimed. A pass
+        // that submitted them again would remove nothing and be reported.
+        for _ in 0..4 {
+            runtime.sweep_retention_tick(1_000);
+        }
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
+        assert!(!runtime
+            .inner
+            .retention_sweeper
+            .read()
+            .unremoved_reported(CONTROL_EVENTS_COLLECTION));
+    }
+
+    #[test]
+    fn removed_events_are_reclaimed_although_a_vcs_commit_pins_history() {
+        let (_directory, runtime) = ledger_on_disk("ledger-pinned.rdb", |runtime| {
+            for n in 0..3 {
+                insert_event(runtime, &format!("stale-{n}"), 8 * 86_400);
+            }
+            insert_event(runtime, "fresh", 3_600);
+        });
+        // A VCS commit pins the history of everything a commit can address.
+        runtime
+            .execute_query("CHECKPOINT 'pin history'")
+            .expect("vcs commit");
+        runtime.sweep_retention_tick(1_000);
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
+        let removed_logically = ledger_entities(&runtime);
+
+        // Every collection takes its turn; the ledger's comes within these.
+        for _ in 0..2_000 {
+            runtime.try_reclaim_history_tick();
+            if ledger_entities(&runtime) + 3 <= removed_logically {
+                break;
+            }
+        }
+        assert_eq!(
+            ledger_entities(&runtime) + 3,
+            removed_logically,
+            "the removed events are still on disk"
+        );
+        assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
+    }
+
+    /// Marking an event removed changes it. A sweep over a large expired
+    /// backlog changed more rows between two checkpoints than a delta takes.
+    #[test]
+    fn a_sweep_of_a_large_ledger_takes_a_share_of_each_checkpoint() {
+        use crate::storage::unified::store::{
+            MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
+        };
+        let share = MAINTENANCE_ROWS_PER_CHECKPOINT as u64;
+        let (_directory, runtime) = ledger_on_disk("ledger-paced.rdb", |runtime| {
+            for n in 0..MAINTENANCE_PACED_FROM_ROWS + 100 {
+                insert_event(runtime, &format!("stale-{n}"), 8 * 86_400);
+            }
+            insert_event(runtime, "fresh", 3_600);
+        });
+        for _ in 0..40 {
+            runtime.sweep_retention_tick(1_000);
+        }
+        assert_eq!(
+            swept_total(&runtime),
+            Some(Value::UnsignedInteger(share)),
+            "the sweep did not stop at its share of the next checkpoint"
+        );
+        runtime.checkpoint().expect("checkpoint");
+        for _ in 0..40 {
+            runtime.sweep_retention_tick(1_000);
+        }
+        assert_eq!(
+            swept_total(&runtime),
+            Some(Value::UnsignedInteger(2 * share)),
+            "the sweep did not go on after the checkpoint"
         );
     }
 

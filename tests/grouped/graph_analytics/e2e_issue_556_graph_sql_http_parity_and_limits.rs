@@ -190,7 +190,7 @@ fn match_query_returns_same_envelope_via_sql_dsl_and_http() {
 
 fn graph_commands_doc() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
+        .join("docs/legacy")
         .join("query")
         .join("graph-commands.md");
     std::fs::read_to_string(&path).unwrap_or_else(|err| {

@@ -236,14 +236,33 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime
         .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
         .expect("isolate checkpoint");
-    let bounded_checkpoint = |phase: &str| {
+    // What the bound catches is a checkpoint that reads the history again:
+    // 1,000 rows of 4 KiB are at least 333 pages. A warm checkpoint here reads
+    // 43 to 63 pages. The first one after the reopen also pays for opening
+    // the file, 125 pages on a developer machine, and that count moves by a
+    // few pages with what touched the table before it: 130 on some CI runs,
+    // 132 here after one SELECT over the table, with the same twelve cache
+    // misses. Neither fsync or read latency, CPU count, memory, the
+    // filesystem, parallel tests nor pauses anywhere in this test change it
+    // locally, so the first checkpoint gets a bound of its own instead of one
+    // three pages above its usual count. Since a checkpoint publishes data and
+    // metadata together, the trees a publication retires are reclaimed by the
+    // next one: the first checkpoint after the reopen reclaims those of the
+    // last two publications before it (six small system trees, 46 pages), and
+    // a debug build also walks each retired tree to check its proof. It reads
+    // about 275 pages; history read again would add at least 333.
+    let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
         runtime.checkpoint().expect(phase);
         let after = pager.cache_stats();
         let reads = after.hits + after.misses - before.hits - before.misses;
+        eprintln!(
+            "{phase}: {reads} page reads, {} cache misses",
+            after.misses - before.misses
+        );
         assert!(
-            reads < 128,
+            reads < limit,
             "{phase} scanned unchanged history: {reads} page reads"
         );
     };
@@ -257,11 +276,11 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime
         .execute_query("UPDATE pending_payload SET n=2 WHERE id=2")
         .expect("acknowledged row");
-    bounded_checkpoint("committed row beside pending row");
+    bounded_checkpoint("committed row beside pending row", 320);
     set_current_connection_id(101);
     runtime.execute_query("ROLLBACK").expect("rollback");
     set_current_connection_id(202);
-    bounded_checkpoint("rollback visibility");
+    bounded_checkpoint("rollback visibility", 128);
 
     set_current_connection_id(303);
     runtime.execute_query("BEGIN").expect("later commit");
@@ -269,13 +288,13 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
         .execute_query("UPDATE pending_payload SET n=3 WHERE id=3")
         .expect("later row");
     set_current_connection_id(202);
-    bounded_checkpoint("second pending row");
+    bounded_checkpoint("second pending row", 128);
     set_current_connection_id(303);
     runtime
         .execute_query("COMMIT")
         .expect("commit after checkpoint");
     set_current_connection_id(202);
-    bounded_checkpoint("committed visibility without a new row mutation");
+    bounded_checkpoint("committed visibility without a new row mutation", 128);
     drop(runtime);
     clear_current_connection_id();
 
@@ -475,7 +494,12 @@ fn sparse_root_crash_worker() {
             .expect("acknowledged update");
         std::fs::write(path.with_extension("expected"), revision.to_string())
             .expect("acknowledged value");
+        // Earlier checkpoints can split other trees or publish this tree's first root.
+        // Interrupt only this table's checkpoint after recording the acknowledged update.
+        const CRASH: &str = "REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE";
+        std::env::set_var(CRASH, "checkpoint_payload");
         runtime.checkpoint().expect("checkpoint before root split");
+        std::env::remove_var(CRASH);
     }
     panic!("sparse projection did not reach the root-change crash point");
 }
@@ -488,7 +512,6 @@ fn interrupted_sparse_root_publication_preserves_all_acknowledged_rows() {
     let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", "sparse_root_crash_worker", "--nocapture"])
         .env("REDDB_SPARSE_ROOT_CRASH_PATH", &path)
-        .env("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE", "1")
         .status()
         .expect("crash worker");
     assert_eq!(
@@ -684,5 +707,162 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
             result.result.records[0].get("n").expect("n").to_string(),
             expected
         );
+    }
+}
+
+/// A transaction left open (or just committed) when the process dies, after
+/// checkpoints that deferred its rows instead of copying the table: recovery
+/// shows exactly the committed rows, by a walk, by key and by index.
+#[test]
+fn deferred_rows_of_an_open_transaction_survive_process_exit() {
+    use reddb_server::runtime::mvcc::set_current_connection_id;
+    use std::collections::BTreeMap;
+    const CHILD_PATH: &str = "REDDB_TEST_DEFERRED_ROWS_PATH";
+    const CHILD_COMMITS: &str = "REDDB_TEST_DEFERRED_ROWS_COMMIT";
+    let options = |path: &std::path::Path| {
+        RedDBOptions::persistent(path)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+    };
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let commits = std::env::var_os(CHILD_COMMITS).is_some();
+        let runtime =
+            RedDBRuntime::with_options(options(std::path::Path::new(&path))).expect("runtime");
+        for query in [
+            "CREATE TABLE deferred (id INTEGER PRIMARY KEY, grp INTEGER)",
+            "CREATE INDEX deferred_grp ON deferred (grp)",
+        ] {
+            runtime.execute_query(query).expect("schema");
+        }
+        for start in (0..3_000).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, {})", id % 5))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO deferred (id, grp) VALUES {values}"))
+                .expect("rows");
+        }
+        runtime.checkpoint().expect("baseline");
+        set_current_connection_id(61);
+        runtime.execute_query("BEGIN").expect("begin");
+        runtime
+            .execute_query("UPDATE deferred SET grp = 7 WHERE id < 40")
+            .expect("pending update");
+        runtime
+            .execute_query("DELETE FROM deferred WHERE id >= 100 AND id < 110")
+            .expect("pending delete");
+        set_current_connection_id(62);
+        runtime
+            .execute_query("UPDATE deferred SET grp = 3 WHERE id >= 200 AND id < 220")
+            .expect("acknowledged update");
+        runtime
+            .checkpoint()
+            .expect("checkpoint beside the transaction");
+        runtime
+            .execute_query("UPDATE deferred SET grp = 4 WHERE id = 300")
+            .expect("acknowledged row");
+        runtime
+            .checkpoint()
+            .expect("second checkpoint beside the transaction");
+        if commits {
+            set_current_connection_id(61);
+            runtime.execute_query("COMMIT").expect("commit");
+        }
+        // Bypass every runtime/session destructor.
+        std::process::exit(73);
+    }
+    for commits in [false, true] {
+        let directory = tempfile::tempdir().expect("crash fixture");
+        let path = directory.path().join("deferred.rdb");
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        child
+            .args([
+                "--exact",
+                "deferred_rows_of_an_open_transaction_survive_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path);
+        if commits {
+            child.env(CHILD_COMMITS, "1");
+        }
+        let output = child.output().expect("crash child");
+        assert_eq!(
+            output.status.code(),
+            Some(73),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut model: BTreeMap<i64, i64> = (0..3_000).map(|id| (id, id % 5)).collect();
+        for id in 200..220 {
+            model.insert(id, 3);
+        }
+        model.insert(300, 4);
+        if commits {
+            for id in 0..40 {
+                model.insert(id, 7);
+            }
+            for id in 100..110 {
+                model.remove(&id);
+            }
+        }
+        let integer = |value: Option<&reddb_types::Value>| match value {
+            Some(reddb_types::Value::Integer(n)) => *n,
+            Some(reddb_types::Value::UnsignedInteger(n)) => *n as i64,
+            other => panic!("expected an integer, got {other:?}"),
+        };
+        let check = |runtime: &RedDBRuntime, phase: &str| {
+            let walked = runtime
+                .execute_query("SELECT id, grp FROM deferred")
+                .expect("walk")
+                .result
+                .records
+                .iter()
+                .map(|record| (integer(record.get("id")), integer(record.get("grp"))))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(walked, model, "commit={commits} {phase}: the rows");
+            for grp in [0, 1, 2, 3, 4, 7] {
+                let mut indexed = runtime
+                    .execute_query(&format!("SELECT id FROM deferred WHERE grp = {grp}"))
+                    .expect("by index")
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| integer(record.get("id")))
+                    .collect::<Vec<_>>();
+                indexed.sort_unstable();
+                let expected = model
+                    .iter()
+                    .filter(|(_, g)| **g == grp)
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    indexed, expected,
+                    "commit={commits} {phase}: group {grp} by index"
+                );
+            }
+            for id in [5, 105, 205, 300] {
+                let found = runtime
+                    .execute_query(&format!("SELECT grp FROM deferred WHERE id = {id}"))
+                    .expect("by key")
+                    .result
+                    .records
+                    .first()
+                    .map(|record| integer(record.get("grp")));
+                assert_eq!(
+                    found,
+                    model.get(&id).copied(),
+                    "commit={commits} {phase}: row {id}"
+                );
+            }
+        };
+        let recovered = RedDBRuntime::with_options(options(&path)).expect("recover");
+        check(&recovered, "after recovery");
+        recovered.checkpoint().expect("checkpoint after recovery");
+        check(&recovered, "after the first checkpoint");
+        drop(recovered);
+        let reopened = RedDBRuntime::with_options(options(&path)).expect("reopen");
+        check(&reopened, "after a clean reopen");
     }
 }

@@ -203,6 +203,10 @@ pub struct ExprSubquery {
     pub query: Box<QueryExpr>,
 }
 
+/// Internal expression name for SQL EXISTS. Its first argument is the
+/// subquery; the aggregate planner can attach values from the outer group.
+pub const EXISTS_EXPR: &str = "__SQL_EXISTS";
+
 impl PartialEq for ExprSubquery {
     fn eq(&self, other: &Self) -> bool {
         format!("{:?}", self.query) == format!("{:?}", other.query)
@@ -210,6 +214,18 @@ impl PartialEq for ExprSubquery {
 }
 
 impl Expr {
+    /// Array operand of the PostgreSQL spelling of quantified equality.
+    pub fn any_array_operand(&self) -> Option<&Expr> {
+        if let Self::FunctionCall { name, args, .. } = self {
+            if name.eq_ignore_ascii_case("ANY") {
+                if let [array] = args.as_slice() {
+                    return Some(array);
+                }
+            }
+        }
+        None
+    }
+
     /// Extract the span of this expression. Synthetic nodes return
     /// `Span::synthetic()` — callers that need a real location should
     /// check `span.is_synthetic()` before rendering diagnostics.

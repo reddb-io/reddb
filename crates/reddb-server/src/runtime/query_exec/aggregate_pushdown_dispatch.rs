@@ -35,18 +35,9 @@ use reddb_rql::sql_lowering::{
     effective_table_projections,
 };
 use reddb_types::Value;
+use std::sync::Arc;
 
 use super::TableQuery;
-
-/// One aggregate slot we lowered out of the SQL AST plus the
-/// resolver that reads its input from a `UnifiedEntity`. The
-/// resolver is built once at plan time so the per-row scan does no
-/// string compares.
-struct LoweredAggregate {
-    expr: AggregateExpr,
-    /// `None` for `COUNT(*)` — there is no input column.
-    input_kind: Option<EntityFieldKind>,
-}
 
 /// Try to execute `query` via the push-down planner. Returns
 /// `Ok(None)` when the AST shape is outside the supported envelope
@@ -71,12 +62,12 @@ pub(super) fn try_execute_pushdown_aggregate(
     if group_by.len() != 1 {
         return Ok(None);
     }
-    let Some((group_col_name, group_label)) = simple_column_group_by(&group_by[0]) else {
+    let Some(group_column) = simple_column_group_by(&group_by[0]) else {
         return Ok(None);
     };
 
     let projections = effective_table_projections(query);
-    let Some(plan_pieces) = lower_projections(&projections, &group_label, &group_col_name) else {
+    let Some(plan_pieces) = lower_projections(&projections, group_column) else {
         return Ok(None);
     };
 
@@ -86,39 +77,36 @@ pub(super) fn try_execute_pushdown_aggregate(
 
     let group_field = FieldRef::TableColumn {
         table: String::new(),
-        column: group_col_name.clone(),
+        column: group_column.to_owned(),
     };
     let group_kind = classify_field(&group_field, table_name, table_alias);
     if !is_fast_kind(&group_kind) {
         return Ok(None);
     }
 
-    let mut lowered: Vec<LoweredAggregate> = Vec::with_capacity(plan_pieces.aggregates.len());
-    for piece in plan_pieces.aggregates {
-        let input_kind = match piece.input_column.as_deref() {
-            None => None,
-            Some(col) => {
-                let field = FieldRef::TableColumn {
-                    table: String::new(),
-                    column: col.to_string(),
-                };
-                let kind = classify_field(&field, table_name, table_alias);
-                if !is_fast_kind(&kind) {
-                    return Ok(None);
-                }
-                Some(kind)
+    let mut aggregates = Vec::with_capacity(plan_pieces.aggregates.len());
+    let mut input_kinds = Vec::new();
+    for mut piece in plan_pieces.aggregates {
+        if let Some(column) = piece.input_column {
+            let field = FieldRef::TableColumn {
+                table: String::new(),
+                column,
+            };
+            let kind = classify_field(&field, table_name, table_alias);
+            if !is_fast_kind(&kind) {
+                return Ok(None);
             }
-        };
-        lowered.push(LoweredAggregate {
-            expr: piece.expr,
-            input_kind,
-        });
+            // COUNT(*) consumes no input slot. Other aggregates index only resolved columns.
+            piece.expr.input_index = input_kinds.len();
+            input_kinds.push(kind);
+        }
+        aggregates.push(piece.expr);
     }
 
     // ── Build the AST the planner consumes ──────────────────────
     let ast = AggregateQueryAst {
-        group_by_output_name: group_label.clone(),
-        aggregates: lowered.iter().map(|l| l.expr.clone()).collect(),
+        group_by_output_name: group_column.to_owned(),
+        aggregates,
     };
 
     // Fold each input while scanning: O(groups * aggregate slots) retained
@@ -140,7 +128,7 @@ pub(super) fn try_execute_pushdown_aggregate(
 
     let groups_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let mut planner = AggregateQueryPlanner::new(&ast, groups_max).map_err(planner_error)?;
-    let mut agg_inputs = Vec::with_capacity(lowered.len());
+    let mut agg_inputs = Vec::with_capacity(input_kinds.len());
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
@@ -153,18 +141,16 @@ pub(super) fn try_execute_pushdown_aggregate(
                     return Ok(true);
                 }
             }
+            // A row without the column holds NULL in it: the NULL group.
             let group_key = match resolve_kind(&group_kind, entity) {
                 Some(v) => v.into_owned(),
-                None => return Ok(true),
+                None => Value::Null,
             };
             agg_inputs.clear();
-            for slot in &lowered {
-                let value = match &slot.input_kind {
+            for kind in &input_kinds {
+                let value = match resolve_kind(kind, entity) {
+                    Some(v) => v.into_owned(),
                     None => Value::Null,
-                    Some(kind) => match resolve_kind(kind, entity) {
-                        Some(v) => v.into_owned(),
-                        None => Value::Null,
-                    },
                 };
                 agg_inputs.push(value);
             }
@@ -175,32 +161,30 @@ pub(super) fn try_execute_pushdown_aggregate(
         },
     )?;
 
-    let stream = planner.finish();
-
     // ── Project planner output back into UnifiedRecord ──────────
     let mut columns: Vec<String> = Vec::with_capacity(1 + ast.aggregates.len());
-    columns.push(group_label.clone());
+    columns.push(group_column.to_owned());
     for agg in &ast.aggregates {
         columns.push(agg.output_name.clone());
     }
 
-    let group_count = stream.len();
-    let mut records: Vec<UnifiedRecord> = Vec::with_capacity(group_count);
-    for row in stream {
-        let mut record = UnifiedRecord::new();
-        record.set(&group_label, row.group_key.clone());
-        // Also set under the original column key so downstream
-        // ordering / projection paths that still reference the
-        // raw column name find the value (matches the legacy
-        // path's two-key insertion).
-        if group_label != group_col_name {
-            record.set(&group_col_name, row.group_key);
+    // An aggregate with the same label overwrites the group key in the record.
+    // Keep the original column list for the SQL result in either case.
+    let key_shadowed = columns[1..].iter().any(|column| column == group_column);
+    let schema = Arc::new(
+        columns[usize::from(key_shadowed)..]
+            .iter()
+            .map(|name| Arc::<str>::from(name.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let mut records = planner.finish_with(|key, aggregates| {
+        let mut values = Vec::with_capacity(schema.len());
+        if !key_shadowed {
+            values.push(key);
         }
-        for (agg, value) in ast.aggregates.iter().zip(row.aggregate_values) {
-            record.set(&agg.output_name, value);
-        }
-        records.push(record);
-    }
+        values.extend(aggregates);
+        UnifiedRecord::with_schema(Arc::clone(&schema), values)
+    });
 
     // OFFSET / LIMIT applied here so the planner can stay narrow.
     if let Some(offset) = query.offset {
@@ -241,11 +225,7 @@ struct LoweredPlan {
 ///   column reference.
 ///
 /// Anything else returns `None` to signal "not eligible".
-fn lower_projections(
-    projections: &[Projection],
-    group_label: &str,
-    group_col_name: &str,
-) -> Option<LoweredPlan> {
+fn lower_projections(projections: &[Projection], group_column: &str) -> Option<LoweredPlan> {
     let mut aggregates: Vec<LoweredPiece> = Vec::new();
     let mut saw_group_column = false;
 
@@ -253,19 +233,17 @@ fn lower_projections(
         match proj {
             // GROUP BY pass-through — labelled either by the
             // canonical column name or by an explicit alias.
-            Projection::Column(name) if name == group_col_name || name == group_label => {
+            Projection::Column(name) if name == group_column => {
                 saw_group_column = true;
             }
-            Projection::Alias(name, alias)
-                if (name == group_col_name || name == group_label) && alias == group_label =>
-            {
+            Projection::Alias(name, alias) if name == group_column && alias == group_column => {
                 saw_group_column = true;
             }
             Projection::Field(field, alias) => {
                 match field {
                     FieldRef::TableColumn { column, .. }
-                        if column == group_col_name
-                            && alias.as_deref().is_none_or(|a| a == group_label) =>
+                        if column == group_column
+                            && alias.as_deref().is_none_or(|a| a == group_column) =>
                     {
                         saw_group_column = true;
                         continue;
@@ -292,20 +270,15 @@ fn lower_projections(
         return None;
     }
 
-    // Re-index the aggregate input slots so they match the
-    // ScanRow.agg_inputs order (one slot per aggregate, in AST
-    // order). The legacy path used a separate slot indirection;
-    // for our narrow scope a positional layout is fine.
-    for (idx, piece) in aggregates.iter_mut().enumerate() {
-        piece.expr.input_index = idx;
-    }
-
     Some(LoweredPlan { aggregates })
 }
 
 /// Lower one `Projection::Function(name, args)` into an aggregate
 /// piece, or return `None` if the shape is unsupported.
 fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPiece> {
+    if reddb_rql::sql_lowering::aggregate_filter_projection(args).is_some() {
+        return None;
+    }
     let base = name.split(':').next().unwrap_or(name);
     let upper = base.to_ascii_uppercase();
     let op = match upper.as_str() {
@@ -331,11 +304,14 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
         input_column.as_ref()?;
     }
 
-    let output_name = render_aggregate_label(&upper, args);
+    let output_name = name
+        .split_once(':')
+        .map(|(_, alias)| alias.to_string())
+        .unwrap_or_else(|| render_aggregate_label(&upper, args));
     Some(LoweredPiece {
         expr: AggregateExpr {
             op,
-            // Re-indexed by the caller after collection.
+            // The caller assigns a slot when this aggregate reads a column.
             input_index: 0,
             output_name,
         },
@@ -369,15 +345,13 @@ fn render_aggregate_label(name: &str, args: &[Projection]) -> String {
     format!("{name}({arg_str})")
 }
 
-/// Recognise GROUP BY shapes the planner can lower. Returns
-/// `(canonical_column_name, output_label)` — for now both are the
-/// column name; aliased GROUP BYs fall through to the legacy path.
-fn simple_column_group_by(expr: &Expr) -> Option<(String, String)> {
+/// The column name is also the output label. Other shapes use the legacy path.
+fn simple_column_group_by(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Column {
             field: FieldRef::TableColumn { column, .. },
             ..
-        } => Some((column.clone(), column.clone())),
+        } => Some(column),
         _ => None,
     }
 }

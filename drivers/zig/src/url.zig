@@ -88,6 +88,13 @@ pub fn parse(allocator: Allocator, uri: []const u8) !ParsedUri {
     if (std.mem.startsWith(u8, uri, "memory://") or std.mem.eql(u8, uri, "memory:")) {
         return ParsedUri{ .kind = .embedded, .original_uri = uri };
     }
+    if (std.mem.eql(u8, uri, "tmp://") or std.mem.eql(u8, uri, "tmp:")) {
+        return ParsedUri{
+            .kind = .embedded,
+            .path = try allocator.dupe(u8, "tmp://"),
+            .original_uri = uri,
+        };
+    }
     if (std.mem.startsWith(u8, uri, "file://")) {
         const path = uri["file://".len..];
         if (path.len == 0) return Error.UnparseableUri;

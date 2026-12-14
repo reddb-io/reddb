@@ -126,6 +126,12 @@ fn bounded_and_legacy_decoders_agree_for_every_registered_uncompressed_tag() {
         if kind == DataType::IpAddr {
             bytes[1] = 4;
         }
+        if kind == DataType::Cron {
+            // An empty schedule is not a value, so the zero payload decodes to nothing.
+            let schedule = reddb_types::CronSchedule::new("0 0 * * *", "UTC").expect("schedule");
+            let encoded = Value::Cron(std::sync::Arc::new(schedule)).to_bytes();
+            bytes[..encoded.len()].copy_from_slice(&encoded);
+        }
         let expected = Value::from_bytes(&bytes).expect("valid zero/default payload");
         assert_eq!(
             Value::from_bytes_with_limit(&bytes, 4096).expect("bounded default"),
@@ -162,13 +168,9 @@ fn nonempty_references_vectors_and_nested_values_keep_their_canonical_layout() {
         Value::VectorRef("vectors".into(), 7),
         Value::RowRef("rows".into(), 9),
         Value::DocRef("docs".into(), 3),
-        Value::KeyRef("settings".into(), "theme".into()),
+        Value::KeyRef(Box::new(("settings".into(), "theme".into()))),
         Value::TableRef("events".into()),
-        Value::Money {
-            asset_code: "USD".into(),
-            minor_units: 12345,
-            scale: 2,
-        },
+        Value::money("USD", 12345, 2),
         Value::Vector(vec![1.0, 2.0, 3.0]),
         Value::Array(vec![Value::text("nested"), Value::Secret(vec![7; 17])]),
     ]);

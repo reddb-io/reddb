@@ -6,9 +6,8 @@
 //!
 //! # Scope (Phase 3.1)
 //!
-//! * Startup message negotiation (protocol version 3.0 / 196608).
-//! * Authentication: `trust` only (no password). Clients that send an
-//!   actual password are accepted — the password is ignored.
+//! * Startup negotiation for versions 3.0 and 3.2.
+//! * Loopback trust, password, SCRAM-SHA-256 and SCRAM-SHA-256-PLUS authentication.
 //! * Simple query protocol (`Q` frames): parse → execute → stream rows.
 //! * Extended query protocol (`Parse` / `Bind` / `Describe` / `Execute` /
 //!   `Close` / `Sync`), including prepared statements, portals,
@@ -24,18 +23,32 @@
 //!   password is only challenged over an encrypted link or a loopback bind
 //!   (see `authenticate_startup`).
 //!
+//! * Simple-query CSV COPY, forward SQL cursors, and autocommit notifications.
+//!
 //! Not in this phase (future 3.1.x):
-//! * SASL / SCRAM auth, GSSAPI encryption.
+//! * GSSAPI encryption.
 //! * Function-call protocol.
-//! * COPY protocol.
-//! * NOTIFY / LISTEN.
+//! * Extended-query COPY and COPY formats other than CSV.
+//! * Transactional NOTIFY / LISTEN.
 
 pub mod protocol;
 pub mod server;
 pub mod types;
 
+mod arrays;
 mod catalog_views;
+mod copy_csv;
+mod parameters;
+mod replication;
+mod returning;
+mod scram;
+mod session;
+mod sql_session;
 
+pub(crate) use catalog_views::pg_type_oid;
 pub use protocol::{BackendMessage, FrontendMessage, PgWireError};
 pub use server::{start_pg_wire_listener, start_pg_wire_listener_on, PgWireConfig};
 pub use types::{value_to_pg_wire_bytes, PgOid};
+
+#[cfg(test)]
+mod release_tests;

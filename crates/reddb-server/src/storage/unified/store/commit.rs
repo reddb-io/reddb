@@ -11,6 +11,57 @@ use std::sync::{Arc, Condvar, Mutex};
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
+/// Write the WAL header and every archived (logical) frame in
+/// `[header, end)` of `source` to `destination`. Refuses a WAL that still
+/// holds page ownership records: those belong to an in-flight epoch whose
+/// pages a generation must not capture half-published.
+fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut file = std::fs::File::open(source)?;
+    let length = usize::try_from(end)
+        .map_err(|_| io::Error::other("WAL prefix exceeds addressable memory"))?;
+    let mut bytes = vec![0u8; length];
+    file.read_exact(&mut bytes)?;
+    let header_len = reddb_file::WAL_FILE_HEADER_BYTES;
+    if bytes.len() < header_len {
+        return Err(io::Error::other("WAL prefix is shorter than its header"));
+    }
+    let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+    header.copy_from_slice(&bytes[..header_len]);
+    let version = reddb_file::decode_wal_file_header(&header)?.version;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    // Logical prefix copies are compact (EOF-terminated) and share identical
+    // record framing between V3 and V4; normalize V4 header to V3 for archive
+    // readers expecting EOF-bounded WAL files.
+    let out_header = if version == reddb_file::WAL_FILE_VERSION_V4 {
+        reddb_file::encode_wal_file_header()
+    } else {
+        header
+    };
+    output.write_all(&out_header)?;
+    let mut position = header_len;
+    while position < bytes.len() {
+        let mut cursor = io::Cursor::new(&bytes[position..]);
+        let Some((_, record)) = WalRecord::read_with_format_version(&mut cursor, version)? else {
+            break;
+        };
+        let frame_end = position + cursor.position() as usize;
+        if matches!(record, WalRecord::PageOwnership { .. }) {
+            return Err(io::Error::other(
+                "WAL holds an in-flight page ownership epoch; retry the generation after the next checkpoint",
+            ));
+        }
+        if super::wal_archive_tap::archived_record(&record) {
+            output.write_all(&bytes[position..frame_end])?;
+        }
+        position = frame_end;
+    }
+    output.sync_all()
+}
+
 fn validate_incomplete_wal_tail(
     records: &mut crate::storage::wal::reader::WalIterator,
     ownership_journal: &[u8],
@@ -18,11 +69,14 @@ fn validate_incomplete_wal_tail(
     if ownership_journal.is_empty() {
         return Ok(());
     }
-    // A complete Finish closes the pager's obligations. A later torn SQL
-    // batch has no replayable actions and cannot contain a physical intent.
-    if reddb_file::page_ownership_journal::pending_epoch(ownership_journal)?.is_none()
-        && records.incomplete_frame_is_commit_batch()?
-    {
+    // The file ends inside this frame: the process stopped while writing it.
+    // Nothing waits on a frame before it is durable. A commit batch is
+    // acknowledged only then, and the page images and ownership records a
+    // checkpoint queues are made durable (`flush_page_ownership`) before the
+    // pages they describe are written, so a torn one describes no write the
+    // file holds. Recovery then sees the WAL as it was just before this frame
+    // was written, pending epoch included, which it already recovers.
+    if records.incomplete_frame_is_written_before_its_effects()? {
         return Ok(());
     }
     Err(io::Error::new(
@@ -59,6 +113,25 @@ impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<
     fn delete(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
         self.store
             .apply_replayed_delete(collection, id, self.update_btrees)
+    }
+    fn bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+    ) -> Result<(), StoreError> {
+        self.store.apply_replayed_bulk_stamp_xmax(
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+            self.update_btrees,
+        )
+    }
+    fn bulk_delete(&self, collection: &str, entity_ids: &[u64]) -> Result<(), StoreError> {
+        self.store
+            .apply_replayed_bulk_delete(collection, entity_ids, self.update_btrees)
     }
     fn refresh(&self, collection: &str, records: &[Vec<u8>]) -> Result<(), StoreError> {
         self.store
@@ -204,6 +277,8 @@ struct CommitState {
     pending_statements: usize,
     pending_wal_bytes: u64,
     first_pending_at: Option<Instant>,
+    next_pending_at: Option<Instant>,
+    flushing: bool,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -216,6 +291,8 @@ impl CommitState {
             pending_statements: 0,
             pending_wal_bytes: 0,
             first_pending_at: None,
+            next_pending_at: None,
+            flushing: false,
             shutdown: false,
             last_error: None,
         }
@@ -238,7 +315,7 @@ impl CommitState {
 pub(crate) struct WalAppendQueue {
     /// Keep reserved offsets valid until their callers observe durability.
     /// Reset also excludes an old flusher publishing state into the new WAL.
-    epoch: parking_lot::RwLock<()>,
+    epoch: Arc<parking_lot::RwLock<()>>,
     /// Tuple of (monotonically-increasing LSN, pending-bytes vec)
     /// protected by one mutex. Keeping the LSN reservation AND the
     /// push under the same lock guarantees that every queue entry
@@ -269,7 +346,7 @@ struct WalQueueState {
 impl WalAppendQueue {
     fn new(initial_lsn: u64) -> Self {
         Self {
-            epoch: parking_lot::RwLock::new(()),
+            epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
                 entries: Vec::with_capacity(64),
@@ -348,6 +425,7 @@ pub(super) struct CheckpointWalBoundary {
 pub(crate) struct StoreCommitCoordinator {
     mode: DurabilityMode,
     config: crate::api::GroupCommitOptions,
+    window: Duration,
     wal_path: PathBuf,
     wal: Arc<WalMutex>,
     /// Lock-free front door for writers. Populated alongside
@@ -364,6 +442,10 @@ pub(crate) struct StoreCommitCoordinator {
     /// commits go through `force_sync` which also bumps this.
     fsync_count: Arc<AtomicU64>,
     wal_generation: AtomicU64,
+    /// WAL generation and end LSN of reservations and page images queued
+    /// without waiting for durability. The pager flushes them before any page
+    /// or allocator state reaches the file.
+    deferred_ownership: parking_lot::Mutex<Option<(u64, u64)>>,
     /// Bytes admitted by the ownership recorder. Lets a quiet checkpoint
     /// truncate directly even though it appended its own page journal.
     ownership_bytes: AtomicU64,
@@ -371,8 +453,18 @@ pub(crate) struct StoreCommitCoordinator {
     ownership_last_epoch: AtomicU64,
     // 0: existing WAL not scanned; 1: no ownership records; 2: protected.
     ownership_wal_state: AtomicU8,
+    /// How far the ownership journal in the WAL of a generation has been
+    /// found complete, and the last epoch it finished: (generation, offset,
+    /// epoch). The next validation reads only what was appended since. Each
+    /// checkpoint validates before it cuts the WAL, and while a deferral
+    /// keeps the WAL uncut, reading all of it every time held the writers
+    /// for as long as reading the whole retained WAL takes.
+    ownership_validated: parking_lot::Mutex<Option<(u64, u64, u64)>>,
     // 0: existing WAL not scanned; 1: no runtime records; 2: retained.
     runtime_wal_state: AtomicU8,
+    /// Serverless remote WAL archive. Captures frames before a checkpoint
+    /// discards them; commits never touch it.
+    archive_tap: parking_lot::Mutex<Option<Arc<super::wal_archive_tap::WalArchiveTap>>>,
 }
 
 /// Connects a fenced pager ownership epoch to the store's durable WAL.
@@ -381,6 +473,9 @@ struct StoreOwnershipRecorder {
     coordinator: Arc<StoreCommitCoordinator>,
     epoch: u64,
     images: parking_lot::Mutex<CheckpointPageImages>,
+    /// The manifest reference of this epoch's generation has been, or is
+    /// being, written: recovery now acts on the epoch's retirements.
+    published: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -399,6 +494,7 @@ impl StoreOwnershipRecorder {
             coordinator,
             epoch,
             images: parking_lot::Mutex::new(CheckpointPageImages::default()),
+            published: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -447,7 +543,10 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
             crate::storage::wal::record::WAL_DEFAULT_TERM,
             &mut bytes,
         )?;
-        self.coordinator.append_durable_ownership_bytes(bytes)?;
+        // The old image only has to be durable before the page is overwritten
+        // in the file, and `flush_page_ownership` precedes every such write.
+        // Waiting here cost one sync per page a checkpoint touched.
+        self.coordinator.append_deferred_ownership_bytes(bytes)?;
         images.captured.insert(page_id);
         Ok(())
     }
@@ -466,12 +565,19 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
                     page_id,
                 })
                 .collect();
+            // Queued, not awaited: a tree build reserves a page per leaf and
+            // waiting for each one made the reservation the cost of the build.
+            // `flush_page_ownership` is the durability point.
             self.coordinator
-                .append_durable_page_ownership_batch(&records)?;
+                .append_deferred_page_ownership_batch(&records)?;
             self.images.lock().reserved.insert_range(next..chunk_end);
             next = chunk_end;
         }
         Ok(())
+    }
+
+    fn flush_page_ownership(&self) -> io::Result<()> {
+        self.coordinator.flush_deferred_page_ownership()
     }
 
     fn detach_free_pages(&self, pages: &[u32]) -> io::Result<()> {
@@ -485,6 +591,36 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
             reddb_file::page_ownership_journal::PageOwnershipRecord::Retire { epoch, page_id }
         })
     }
+
+    fn retire_deferred_page(&self, page_id: u32) -> io::Result<()> {
+        if self.published.load(Ordering::Acquire) {
+            // A crash from here on finds the generation published and frees
+            // exactly the retirements it can read.
+            return self.retire_pages(&[page_id]);
+        }
+        // An unpublished generation's retirements are not acted on, and the
+        // manifest is not written before `flush_page_ownership`. A checkpoint
+        // frees a page for every node it replaces; waiting for each record
+        // was 284 of the 407 syncs of one that changed 20 small tables.
+        self.coordinator.append_deferred_page_ownership_batch(&[
+            reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
+                epoch: self.epoch,
+                page_id,
+            },
+        ])
+    }
+
+    fn generation_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    fn unpublished_reservation(&self, page_id: u32) -> bool {
+        !self.published.load(Ordering::Acquire) && self.images.lock().reserved.contains(page_id)
+    }
+
+    fn unpublished_overwrite(&self, page_id: u32) -> bool {
+        !self.published.load(Ordering::Acquire) && self.images.lock().captured.contains(page_id)
+    }
 }
 
 impl StoreCommitCoordinator {
@@ -494,7 +630,8 @@ impl StoreCommitCoordinator {
         config: crate::api::GroupCommitOptions,
     ) -> io::Result<Self> {
         let wal_path = wal_path.into();
-        let wal = WalWriter::open(&wal_path)?;
+        let wal = WalWriter::open_preallocated(&wal_path)?;
+        let fs_recommended_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
         let initial_durable_lsn = wal.durable_lsn();
         let initial_current_lsn = wal.current_lsn();
         let wal = Arc::new(WalMutex::new(wal));
@@ -504,6 +641,14 @@ impl StoreCommitCoordinator {
             CommitStateCondvar::new(),
         ));
         let fsync_count = Arc::new(AtomicU64::new(0));
+
+        let mut effective_config = config;
+        if effective_config.window_ms == 0 {
+            if let Some(ms) = fs_recommended_window_ms {
+                effective_config.window_ms = ms;
+            }
+        }
+        let window = Self::resolve_window(&effective_config);
 
         if matches!(
             mode,
@@ -520,6 +665,9 @@ impl StoreCommitCoordinator {
             // microsecond floor (`DEFAULT_ADAPTIVE_WINDOW_US`, override
             // via `REDDB_GROUP_COMMIT_WINDOW_US`) so a pipelined writer
             // can drop a second statement into the same drain cycle.
+            // On network filesystems (NFS/SMB) where each flush is a
+            // synchronous network RPC, widen the default window to the FS
+            // profile's recommendation so concurrent writers coalesce.
             // Explicit non-zero `window_ms` config takes precedence.
             //
             // The loop already short-circuits on
@@ -527,7 +675,6 @@ impl StoreCommitCoordinator {
             // `pending_wal_bytes >= max_wal_bytes`, so the window only
             // delays the leader when the queue is otherwise empty —
             // exactly the case we want to coalesce.
-            let window = Self::resolve_window(&config);
             let max_statements = config.max_statements.max(1);
             let max_wal_bytes = config.max_wal_bytes.max(1);
             std::thread::spawn(move || {
@@ -543,20 +690,113 @@ impl StoreCommitCoordinator {
             });
         }
 
+        let wal_starts_empty = initial_current_lsn == reddb_file::WAL_FILE_HEADER_BYTES as u64;
         Ok(Self {
             mode,
             config,
+            window,
             wal_path,
             wal,
             queue,
             state,
             fsync_count,
             wal_generation: AtomicU64::new(0),
+            deferred_ownership: parking_lot::Mutex::new(None),
             ownership_bytes: AtomicU64::new(0),
             ownership_last_epoch: AtomicU64::new(0),
-            ownership_wal_state: AtomicU8::new(0),
-            runtime_wal_state: AtomicU8::new(0),
+            ownership_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
+            ownership_validated: parking_lot::Mutex::new(if wal_starts_empty {
+                Some((0, initial_current_lsn, 0))
+            } else {
+                None
+            }),
+            runtime_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
+            archive_tap: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Start archiving frames written after the current durable end. Frames
+    /// already in the local WAL belong to the restored or published state.
+    pub(crate) fn attach_archive_tap(
+        &self,
+        tap: Arc<super::wal_archive_tap::WalArchiveTap>,
+    ) -> io::Result<()> {
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.reset_cursor(
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            self.wal_format_version()?,
+        );
+        *self.archive_tap.lock() = Some(tap);
+        Ok(())
+    }
+
+    pub(crate) fn archive_tap(&self) -> Option<Arc<super::wal_archive_tap::WalArchiveTap>> {
+        self.archive_tap.lock().clone()
+    }
+
+    /// Copy durable logical frames into the archive tap. Runs off the commit
+    /// path; the shared epoch lease only excludes a concurrent WAL rewrite.
+    pub(crate) fn capture_archive_frames(&self) -> io::Result<()> {
+        let Some(tap) = self.archive_tap() else {
+            return Ok(());
+        };
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.capture(
+            &self.wal_path,
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+        )
+    }
+
+    /// Cut a physical generation: make queued frames durable, capture them,
+    /// seal the archive batch, and copy the logical frames of the local WAL up
+    /// to the same boundary into `destination`. The generation's files then
+    /// contain exactly the stream through the returned LSN.
+    pub(crate) fn cut_archive_generation(
+        &self,
+        destination: &Path,
+    ) -> io::Result<super::wal_archive_tap::WalArchiveCut> {
+        let tap = self
+            .archive_tap()
+            .ok_or_else(|| io::Error::other("WAL archive tap is not attached"))?;
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.cut(
+            &self.wal_path,
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            |end| copy_logical_wal_prefix(&self.wal_path, end, destination),
+        )
+    }
+
+    pub(crate) fn wal_path(&self) -> &Path {
+        &self.wal_path
+    }
+
+    pub(crate) fn restart_archive_after_discontinuity(&self) -> io::Result<()> {
+        let Some(tap) = self.archive_tap() else {
+            return Ok(());
+        };
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.restart_after_discontinuity(
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            self.wal_format_version()?,
+        )
+    }
+
+    fn wal_format_version(&self) -> io::Result<u8> {
+        use std::io::Read;
+        let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+        std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
+        Ok(reddb_file::decode_wal_file_header(&header)?.version)
     }
 
     /// Resolve the effective group-commit window from the configured
@@ -568,10 +808,21 @@ impl StoreCommitCoordinator {
     ///   3. `DEFAULT_ADAPTIVE_WINDOW_US` — adaptive floor for the
     ///      historical zero-default. Set the env var to 0 to opt out.
     pub(super) fn resolve_window(config: &crate::api::GroupCommitOptions) -> Duration {
-        if let Ok(raw) = std::env::var("REDDB_GROUP_COMMIT_WINDOW_US") {
-            if let Ok(parsed) = raw.parse::<u64>() {
-                return Duration::from_micros(parsed);
-            }
+        #[cfg(test)]
+        let env_override = std::env::var("REDDB_GROUP_COMMIT_WINDOW_US")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok());
+        #[cfg(not(test))]
+        let env_override = {
+            static ENV_WINDOW_US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            *ENV_WINDOW_US.get_or_init(|| {
+                std::env::var("REDDB_GROUP_COMMIT_WINDOW_US")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+            })
+        };
+        if let Some(parsed) = env_override {
+            return Duration::from_micros(parsed);
         }
         if config.window_ms != 0 {
             return Duration::from_millis(config.window_ms);
@@ -613,6 +864,55 @@ impl StoreCommitCoordinator {
         retain: bool,
     ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
         self.append_actions_impl(actions, retain, true)
+    }
+
+    /// Enqueue a batch into the paged group-commit WAL without blocking on
+    /// `fsync` yet. The caller holds `vault_publication_lock` while calling
+    /// this, receives a `'static` epoch read lease + target LSN, drops
+    /// `vault_publication_lock`, and then awaits `wait_until_durable_batch`
+    /// so concurrent writers coalesce into a single durable `fsync`.
+    pub(super) fn enqueue_paged_actions(
+        &self,
+        actions: &[StoreWalAction],
+        retain: bool,
+    ) -> io::Result<(
+        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+        u64,
+        u64,
+        super::checkpoint_wal::CheckpointWalBatch,
+    )> {
+        use super::checkpoint_wal::CheckpointWalBatch;
+        self.check_write_error()?;
+        debug_assert!(matches!(self.mode, DurabilityMode::WalDurableGrouped));
+        let epoch = Arc::clone(&self.queue.epoch).read_arc();
+        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::SeqCst);
+        let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
+        let wal_bytes = encoded.iter().fold(0u64, |total, action| {
+            total.saturating_add(action.len() as u64)
+        });
+        let (blob, mut references) = if retain {
+            CheckpointWalBatch::encode(
+                tx_id,
+                &encoded,
+                self.wal_generation.load(Ordering::Acquire),
+            )?
+        } else {
+            (
+                WalRecord::TxCommitBatch {
+                    tx_id,
+                    actions: encoded,
+                }
+                .encode(),
+                CheckpointWalBatch::default(),
+            )
+        };
+        let length = blob.len() as u64;
+        let end = self.queue.enqueue(blob);
+        let start_lsn = end.checked_sub(length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid WAL batch offset")
+        })?;
+        references.relocate(start_lsn)?;
+        Ok((epoch, end, wal_bytes, references))
     }
 
     fn append_actions_impl(
@@ -812,41 +1112,203 @@ impl StoreCommitCoordinator {
         self.append_durable_ownership_bytes(bytes)
     }
 
-    fn append_durable_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
+    /// Queue reservations behind the same ordered log without waiting for
+    /// them. Anything that is appended durably afterwards, and
+    /// `flush_deferred_page_ownership`, makes them durable first.
+    pub(super) fn append_deferred_page_ownership_batch(
+        &self,
+        records: &[reddb_file::page_ownership_journal::PageOwnershipRecord],
+    ) -> io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        for &record in records {
+            reddb_file::page_ownership_journal::encode(record)?;
+            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
+        }
+        for record in records {
+            self.ownership_last_epoch
+                .fetch_max(record.epoch(), Ordering::AcqRel);
+        }
+        self.append_deferred_ownership_bytes(bytes)
+    }
+
+    /// Queue ownership bytes, in log order, without waiting for them.
+    fn append_deferred_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.check_write_error()?;
         let _epoch = self.queue.epoch.read();
-        // Set before writing: a failed or uncertain append must never allow
-        // checkpoint truncation to discard the ownership journal.
         self.ownership_wal_state.store(2, Ordering::Release);
         let length = bytes.len() as u64;
+        let target = if matches!(self.mode, DurabilityMode::Strict) {
+            self.wal.lock().append_bytes(&bytes)? + length
+        } else {
+            let target = self.queue.enqueue(bytes);
+            let (state_lock, cond) = &*self.state;
+            let mut state = state_lock.lock();
+            state.pending_target_lsn = state.pending_target_lsn.max(target);
+            state.pending_statements = state.pending_statements.saturating_add(1);
+            state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
+            state.first_pending_at.get_or_insert_with(Instant::now);
+            cond.notify_all();
+            target
+        };
+        self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        let mut deferred = self.deferred_ownership.lock();
+        *deferred = Some(match *deferred {
+            Some((queued, lsn)) if queued == generation => (generation, lsn.max(target)),
+            _ => (generation, target),
+        });
+        Ok(())
+    }
+
+    /// Drain and fsync the append queue directly on the calling thread when no
+    /// background flush is active, avoiding OS thread wakeups and group-commit
+    /// window delays on checkpoint / ownership barriers. Caller must hold a
+    /// read lease on `self.queue.epoch`.
+    fn flush_queue_inline(&self, target: u64, generation: u64) -> io::Result<()> {
+        let (state_lock, cond) = &*self.state;
+        loop {
+            let mut state = state_lock.lock();
+            if let Some(error) = state.last_error.clone() {
+                return Err(io::Error::other(error));
+            }
+            if state.durable_lsn >= target
+                || generation != self.wal_generation.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            if state.flushing {
+                cond.wait(&mut state);
+                continue;
+            }
+            state.flushing = true;
+            drop(state);
+
+            let batches = self.queue.drain_sorted();
+            let sync_result = {
+                let mut wal = self.wal.lock();
+                let mut write_err: Option<io::Error> = None;
+                for (_lsn, bytes) in batches {
+                    if let Err(e) = wal.append_bytes(&bytes) {
+                        write_err = Some(e);
+                        break;
+                    }
+                }
+                match write_err {
+                    Some(e) => Err(e),
+                    None => wal.sync().map(|_| {
+                        self.fsync_count.fetch_add(1, Ordering::Relaxed);
+                        wal.durable_lsn()
+                    }),
+                }
+            };
+
+            let more_pending = self.queue.has_pending();
+            let mut guard = state_lock.lock();
+            guard.flushing = false;
+            match sync_result {
+                Ok(durable_lsn) => {
+                    guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
+                    if !more_pending {
+                        guard.pending_statements = 0;
+                        guard.pending_wal_bytes = 0;
+                        guard.first_pending_at = None;
+                    }
+                    guard.last_error = None;
+                    cond.notify_all();
+                    if guard.durable_lsn >= target {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("WAL failed; reopen required: {err}");
+                    guard.last_error = Some(msg.clone());
+                    cond.notify_all();
+                    return Err(io::Error::other(msg));
+                }
+            }
+        }
+    }
+
+    /// Make every queued reservation and page image durable. A WAL that was
+    /// reset since they were queued had already made them durable: an epoch is
+    /// finished, durably, before its log can be released.
+    pub(super) fn flush_deferred_page_ownership(&self) -> io::Result<()> {
+        let Some((generation, target)) = *self.deferred_ownership.lock() else {
+            return Ok(());
+        };
+        if generation == self.wal_generation.load(Ordering::Acquire) {
+            if matches!(self.mode, DurabilityMode::Strict) {
+                self.sync_wal(Some(target))?;
+            } else {
+                self.check_write_error()?;
+                let _epoch = self.queue.epoch.read_recursive();
+                self.flush_queue_inline(target, generation)?;
+            }
+        }
+        let mut deferred = self.deferred_ownership.lock();
+        if *deferred == Some((generation, target)) {
+            *deferred = None;
+        }
+        Ok(())
+    }
+
+    fn append_durable_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.check_write_error()?;
+        let _epoch = self.queue.epoch.read_recursive();
+        // Set before writing: a failed or uncertain append must never allow
+        // checkpoint truncation to discard the ownership journal.
+        let prev_ownership_state = self.ownership_wal_state.swap(2, Ordering::AcqRel);
+        let length = bytes.len() as u64;
+        let generation = self.wal_generation.load(Ordering::Acquire);
         if matches!(self.mode, DurabilityMode::Strict) {
             let start = self.wal.lock().append_bytes(&bytes)?;
+            if prev_ownership_state == 1 {
+                let mut validated = self.ownership_validated.lock();
+                if matches!(*validated, Some((g, _, 0)) if g == generation) {
+                    *validated = Some((generation, start, 0));
+                }
+            }
             self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
             return self.sync_wal(Some(start + length));
         }
 
         let target = self.queue.enqueue(bytes);
-        self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
-        let (state_lock, cond) = &*self.state;
-        let mut state = state_lock.lock();
-        state.pending_target_lsn = state.pending_target_lsn.max(target);
-        state.pending_statements = state.pending_statements.saturating_add(1);
-        state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
-        state.first_pending_at.get_or_insert_with(Instant::now);
-        cond.notify_all();
-        loop {
-            if let Some(error) = state.last_error.clone() {
-                return Err(io::Error::other(error));
+        if prev_ownership_state == 1 {
+            let start = target.saturating_sub(length);
+            let mut validated = self.ownership_validated.lock();
+            if matches!(*validated, Some((g, _, 0)) if g == generation) {
+                *validated = Some((generation, start, 0));
             }
-            if state.durable_lsn >= target {
-                return Ok(());
-            }
-            cond.wait(&mut state);
         }
+        self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
+        {
+            let (state_lock, _) = &*self.state;
+            let mut state = state_lock.lock();
+            state.pending_target_lsn = state.pending_target_lsn.max(target);
+            state.pending_statements = state.pending_statements.saturating_add(1);
+            state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
+            state.first_pending_at.get_or_insert_with(Instant::now);
+        }
+        self.flush_queue_inline(target, generation)
     }
 
     pub(crate) fn force_sync(&self) -> io::Result<()> {
         self.sync_wal(None)
+    }
+
+    /// Make the next checkpoint read the whole WAL to validate its ownership
+    /// journal, as every checkpoint did before validation became incremental.
+    #[cfg(test)]
+    pub(crate) fn forget_ownership_validation_for_test(&self) {
+        *self.ownership_validated.lock() = None;
+    }
+
+    /// Bytes written to the WAL file since it was last cut, header included.
+    pub(super) fn wal_len(&self) -> u64 {
+        self.wal.lock().current_lsn()
     }
 
     // A target belongs to an append whose caller still holds its epoch lease.
@@ -914,7 +1376,7 @@ impl StoreCommitCoordinator {
     /// Control records need a durable boundary even when user DML is async.
     /// Observe the queue's end under the epoch lease: syncing only WalWriter
     /// would miss records that have been accepted but not drained yet.
-    fn sync_pending(&self) -> io::Result<()> {
+    pub(super) fn sync_pending(&self) -> io::Result<()> {
         if matches!(self.mode, DurabilityMode::Strict) {
             return self.force_sync();
         }
@@ -970,7 +1432,7 @@ impl StoreCommitCoordinator {
         }
         // Async appenders may have returned while their entries remain queued.
         // Drain them before deciding what the checkpoint may discard.
-        {
+        let synced_end = {
             let mut wal = self.wal.lock();
             for (offset, bytes) in self.queue.drain_sorted() {
                 if offset != wal.current_lsn() {
@@ -979,6 +1441,17 @@ impl StoreCommitCoordinator {
                 wal.append_bytes(&bytes)?;
             }
             wal.sync()?;
+            wal.current_lsn()
+        };
+        // The remote archive must see every frame before the checkpoint can
+        // discard it; otherwise the archived stream would have a hole.
+        let archive_tap = self.archive_tap();
+        if let Some(tap) = &archive_tap {
+            tap.capture(
+                &self.wal_path,
+                self.wal_generation.load(Ordering::Acquire),
+                synced_end,
+            )?;
         }
         if self.ownership_wal_state.load(Ordering::Acquire) == 0 {
             let reader = WalReader::open(&self.wal_path)?;
@@ -1036,10 +1509,20 @@ impl StoreCommitCoordinator {
         } else {
             wal.truncate()?;
             self.runtime_wal_state.store(1, Ordering::Release);
+            let new_gen = self.wal_generation.load(Ordering::Acquire);
+            *self.ownership_validated.lock() = Some((new_gen, wal.current_lsn(), 0));
         }
         let durable = wal.durable_lsn();
         let current = wal.current_lsn();
         drop(wal);
+        if let Some(tap) = &archive_tap {
+            // Retained frames were captured above; continue after them.
+            tap.reset_cursor(
+                self.wal_generation.load(Ordering::Acquire),
+                current,
+                self.wal_format_version()?,
+            );
+        }
 
         // Queue's next_lsn tracks byte offsets in the same space as
         // wal.current_lsn. After truncate both must be reset together
@@ -1087,7 +1570,7 @@ impl StoreCommitCoordinator {
             .to_os_string();
         name.push(format!(
             ".{}.{}.runtime.tmp",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         let temporary = self.wal_path.with_file_name(name);
@@ -1104,12 +1587,17 @@ impl StoreCommitCoordinator {
             let mut source = std::fs::File::open(&self.wal_path)?;
             let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
             source.read_exact(&mut header)?;
-            reddb_file::decode_wal_file_header(&header)
+            let decoded_header = reddb_file::decode_wal_file_header(&header)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            temp_file.write_all(&header)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-            let mut retained = WalWriter::open(&temporary)?;
+            let mut retained = if decoded_header.version == reddb_file::WAL_FILE_VERSION_V4 {
+                drop(temp_file);
+                WalWriter::open_preallocated(&temporary)?
+            } else {
+                temp_file.write_all(&header)?;
+                temp_file.sync_all()?;
+                drop(temp_file);
+                WalWriter::open(&temporary)?
+            };
             let mut previous = None;
             let end = wal.current_lsn();
             let mut buffer = [0u8; 64 * 1024];
@@ -1171,9 +1659,23 @@ impl StoreCommitCoordinator {
     fn release_completed_ownership_wal(&self) -> io::Result<()> {
         use reddb_file::page_ownership_journal::{encode, pending_epoch, PageOwnershipRecord};
         let _epoch = self.queue.epoch.write();
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        // Resume after the part of this generation's WAL already found
+        // complete. Its last finished epoch stands in for it, so that the
+        // journal read now must still begin a later one.
+        let (start, finished) = match *self.ownership_validated.lock() {
+            Some((validated, offset, epoch)) if validated == generation => (offset, epoch),
+            _ => (0, 0),
+        };
         let mut journal = Vec::new();
         let mut last = None;
-        for item in WalReader::open(&self.wal_path)?.iter() {
+        if finished != 0 {
+            journal.extend_from_slice(&encode(PageOwnershipRecord::Begin { epoch: finished })?);
+            journal.extend_from_slice(&encode(PageOwnershipRecord::Finish { epoch: finished })?);
+            last = Some(PageOwnershipRecord::Finish { epoch: finished });
+        }
+        let mut records = WalReader::open_at(&self.wal_path, start)?.iter();
+        for item in records.by_ref() {
             match item {
                 Ok((_, WalRecord::PageOwnership { record })) => {
                     journal.extend_from_slice(&encode(record)?);
@@ -1189,11 +1691,13 @@ impl StoreCommitCoordinator {
                 Err(error) => return Err(error),
             }
         }
-        if pending_epoch(&journal)?.is_some()
-            || !matches!(last, Some(PageOwnershipRecord::Finish { .. }))
-        {
+        let Some(PageOwnershipRecord::Finish { epoch: finished }) = last else {
+            return Err(io::Error::other("page ownership WAL is not complete"));
+        };
+        if pending_epoch(&journal)?.is_some() {
             return Err(io::Error::other("page ownership WAL is not complete"));
         }
+        *self.ownership_validated.lock() = Some((generation, records.next_record_lsn(), finished));
         self.ownership_wal_state.store(1, Ordering::Release);
         Ok(())
     }
@@ -1402,23 +1906,18 @@ impl StoreCommitCoordinator {
         }
     }
 
-    pub(crate) fn replay_into(
-        &self,
-        store: &UnifiedStore,
-        boot_wal: Option<&crate::storage::compact::boot_system_wal::BootSystemWalPlan>,
-    ) -> io::Result<()> {
-        Self::replay_from_wal(store, &self.wal_path, Some(self), boot_wal)
+    pub(crate) fn replay_into(&self, store: &UnifiedStore) -> io::Result<()> {
+        Self::replay_from_wal(store, &self.wal_path, Some(self))
     }
 
     pub(crate) fn replay_read_only(store: &UnifiedStore, wal_path: &Path) -> io::Result<()> {
-        Self::replay_from_wal(store, wal_path, None, None)
+        Self::replay_from_wal(store, wal_path, None)
     }
 
     fn replay_from_wal(
         store: &UnifiedStore,
         wal_path: &Path,
         coordinator: Option<&Self>,
-        boot_wal: Option<&crate::storage::compact::boot_system_wal::BootSystemWalPlan>,
     ) -> io::Result<()> {
         if !wal_path.exists() {
             return Ok(());
@@ -1436,6 +1935,8 @@ impl StoreCommitCoordinator {
         let mut latest_ownership_epoch = 0;
         let mut incomplete_wal_tail = None;
         let mut applied = false;
+        let replay_coordinator =
+            coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
 
         let mut records = reader.iter();
         while let Some(record) = records.next() {
@@ -1460,10 +1961,16 @@ impl StoreCommitCoordinator {
                         .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
                 }
                 WalRecord::TxCommitBatch { actions, .. } => {
-                    for (index, payload) in actions.into_iter().enumerate() {
-                        if boot_wal.is_some_and(|proof| proof.skips_action(lsn, index)) {
-                            continue;
-                        }
+                    if let Some(coordinator) = replay_coordinator {
+                        // The iterator advances only after a complete frame passes its CRC.
+                        let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
+                            lsn..records.next_record_lsn(),
+                            &actions,
+                            coordinator.wal_generation.load(Ordering::Acquire),
+                        );
+                        store.remember_replayed_rows(references);
+                    }
+                    for payload in actions {
                         let action = StoreWalAction::decode(&payload)?;
                         applied = true;
                         store.apply_replayed_action(&action, false).map_err(|err| {
@@ -1526,6 +2033,9 @@ impl StoreCommitCoordinator {
 
         if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
             coordinator.truncate_incomplete_tail(valid_lsn)?;
+            store.carry_replayed_rows_past_tail_cut(
+                coordinator.wal_generation.load(Ordering::Acquire),
+            );
         }
         Self::recover_page_ownership(coordinator, store, &ownership_journal)?;
 
@@ -1629,8 +2139,18 @@ impl StoreCommitCoordinator {
                 Ok(())
             }
             DurabilityMode::WalDurableGrouped => {
+                #[cfg(test)]
+                let probe = super::commit_bench::probe();
+                #[cfg(test)]
+                let wait_started = probe.map(|_| Instant::now());
                 let (state_lock, cond) = &*self.state;
                 let mut state = state_lock.lock();
+                if let Some(err) = state.last_error.clone() {
+                    return Err(io::Error::other(err));
+                }
+                if state.durable_lsn >= target_lsn {
+                    return Ok(());
+                }
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
                 state.pending_statements = state.pending_statements.saturating_add(1);
                 if ready {
@@ -1639,19 +2159,113 @@ impl StoreCommitCoordinator {
                         .max(self.config.max_statements.max(1));
                 }
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
-                state.first_pending_at.get_or_insert_with(Instant::now);
-                cond.notify_all();
+                if state.flushing {
+                    state.next_pending_at.get_or_insert_with(Instant::now);
+                } else {
+                    state.first_pending_at.get_or_insert_with(Instant::now);
+                }
+
+                // Leader-in-thread direct flush: when the batch is already
+                // formed (`ready`) or group-commit window is zero and no flush
+                // is currently in flight, drain and sync directly on the
+                // caller thread to avoid two OS thread wakeups per commit.
+                if (ready || self.window.is_zero()) && !state.flushing && !state.shutdown {
+                    state.flushing = true;
+                    let drained_stmts = state.pending_statements;
+                    let drained_bytes = state.pending_wal_bytes;
+                    drop(state);
+
+                    let _epoch = self.queue.epoch.read_recursive();
+                    let batches = self.queue.drain_sorted();
+                    let sync_result = if batches.is_empty() {
+                        Ok(self.wal.lock().durable_lsn())
+                    } else {
+                        let mut wal = self.wal.lock();
+                        let mut write_err: Option<io::Error> = None;
+                        for (_lsn, bytes) in batches {
+                            if let Err(e) = wal.append_bytes(&bytes) {
+                                write_err = Some(e);
+                                break;
+                            }
+                        }
+                        match write_err {
+                            Some(e) => Err(e),
+                            None => {
+                                #[cfg(test)]
+                                let started = probe.map(|_| Instant::now());
+                                wal.sync().map(|_| {
+                                    #[cfg(test)]
+                                    if let (Some(probe), Some(started)) = (probe, started) {
+                                        probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                                        super::commit_bench::add_elapsed(
+                                            &probe.wal_sync_ns,
+                                            started,
+                                        );
+                                    }
+                                    self.fsync_count.fetch_add(1, Ordering::Relaxed);
+                                    wal.durable_lsn()
+                                })
+                            }
+                        }
+                    };
+                    let more_pending = self.queue.has_pending();
+
+                    state = state_lock.lock();
+                    state.flushing = false;
+                    match sync_result {
+                        Ok(durable_lsn) => {
+                            state.durable_lsn = durable_lsn;
+                            if !more_pending && state.pending_target_lsn <= durable_lsn {
+                                state.pending_statements = 0;
+                                state.pending_wal_bytes = 0;
+                                state.first_pending_at = None;
+                                state.next_pending_at = None;
+                            } else {
+                                state.pending_statements =
+                                    state.pending_statements.saturating_sub(drained_stmts);
+                                state.pending_wal_bytes =
+                                    state.pending_wal_bytes.saturating_sub(drained_bytes);
+                                state.first_pending_at =
+                                    state.next_pending_at.take().or_else(|| Some(Instant::now()));
+                            }
+                            state.last_error = None;
+                            cond.notify_all();
+                            if state.durable_lsn >= target_lsn {
+                                return Ok(());
+                            }
+                        }
+                        Err(err) => {
+                            state.last_error = Some(format!("WAL failed; reopen required: {err}"));
+                            cond.notify_all();
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    cond.notify_all();
+                }
 
                 loop {
                     if let Some(err) = state.last_error.clone() {
                         return Err(io::Error::other(err));
                     }
                     if state.durable_lsn >= target_lsn {
+                        #[cfg(test)]
+                        if let (Some(probe), Some(started)) = (probe, wait_started) {
+                            probe.wal_waiters.fetch_add(1, Ordering::Relaxed);
+                            super::commit_bench::add_elapsed(&probe.wal_wait_ns, started);
+                        }
                         return Ok(());
                     }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
                     cond.wait(&mut state);
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
+                        if state.durable_lsn < target_lsn && state.last_error.is_none() {
+                            probe.wal_empty_wakes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -1667,11 +2281,18 @@ impl StoreCommitCoordinator {
         max_wal_bytes: u64,
     ) {
         let (state_lock, cond) = &*state;
+        // Observed concurrent writers from the previous drain cycle: lone
+        // writers flush immediately with zero timer stall, while concurrent
+        // bursts coalesce cleanly within `window`.
+        let mut recent_writers: Option<(usize, Instant)> = None;
+        let adaptive_sub_ms = window < Duration::from_millis(1);
         loop {
-            let target_lsn = {
+            let (target_lsn, started, drained_stmts, drained_bytes) = {
                 let mut guard = state_lock.lock();
 
-                while !guard.shutdown && guard.pending_target_lsn <= guard.durable_lsn {
+                while !guard.shutdown
+                    && (guard.flushing || guard.pending_target_lsn <= guard.durable_lsn)
+                {
                     cond.wait(&mut guard);
                 }
 
@@ -1679,35 +2300,66 @@ impl StoreCommitCoordinator {
                     return;
                 }
 
+                let started = Instant::now();
+                let target_stmts = if adaptive_sub_ms {
+                    recent_writers
+                        .filter(|(_, until)| started <= *until)
+                        .map_or(1, |(writers, _)| writers.min(max_statements))
+                } else {
+                    max_statements
+                };
+
                 let immediate = window.is_zero()
-                    || guard.pending_statements >= max_statements
+                    || guard.pending_statements >= target_stmts
                     || guard.pending_wal_bytes >= max_wal_bytes;
 
                 if !immediate {
-                    let deadline = guard.first_pending_at.unwrap_or_else(Instant::now) + window;
-                    let now = Instant::now();
-                    if now < deadline {
+                    let deadline = guard.first_pending_at.unwrap_or(started) + window;
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline
+                            || guard.pending_statements >= target_stmts
+                            || guard.pending_wal_bytes >= max_wal_bytes
+                        {
+                            break;
+                        }
                         let timeout = deadline.saturating_duration_since(now);
+                        #[cfg(windows)]
+                        if timeout <= Duration::from_millis(2) {
+                            // Windows `Condvar::wait_for` rounds sub-ms waits up to
+                            // the 15.625 ms kernel tick. Yield briefly instead so
+                            // microsecond group-commit windows never stall 78x longer.
+                            drop(guard);
+                            std::thread::yield_now();
+                            guard = state_lock.lock();
+                            if guard.shutdown {
+                                return;
+                            }
+                            if guard.pending_target_lsn <= guard.durable_lsn {
+                                break;
+                            }
+                            continue;
+                        }
                         let _ = cond.wait_for(&mut guard, timeout);
                         if guard.shutdown {
                             return;
                         }
                         if guard.pending_target_lsn <= guard.durable_lsn {
-                            continue;
+                            break;
                         }
-                        let should_wait_again = guard.pending_statements < max_statements
-                            && guard.pending_wal_bytes < max_wal_bytes
-                            && guard
-                                .first_pending_at
-                                .map(|first| first.elapsed() < window)
-                                .unwrap_or(false);
-                        if should_wait_again {
-                            continue;
-                        }
+                    }
+                    if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
+                        continue;
                     }
                 }
 
-                guard.pending_target_lsn
+                if guard.flushing {
+                    continue;
+                }
+                guard.flushing = true;
+                let drained_stmts = guard.pending_statements;
+                let drained_bytes = guard.pending_wal_bytes;
+                (guard.pending_target_lsn, started, drained_stmts, drained_bytes)
             };
 
             // Drain the current epoch even when reset is waiting: outstanding
@@ -1722,6 +2374,7 @@ impl StoreCommitCoordinator {
             // starting at `wal.current_lsn()` — no gaps, no leftover
             // handling.
             let batches = queue.drain_sorted();
+            let drained_count = batches.len();
 
             let sync_result = {
                 let mut wal = wal.lock();
@@ -1734,14 +2387,25 @@ impl StoreCommitCoordinator {
                 }
                 match write_err {
                     Some(e) => Err(e),
-                    None => wal.sync().map(|_| {
-                        // Count the fsync exactly once per drain
-                        // cycle so tests can compare it against the
-                        // number of `append_actions` callers that
-                        // entered the queue.
-                        fsync_count.fetch_add(1, Ordering::Relaxed);
-                        wal.durable_lsn()
-                    }),
+                    None => {
+                        #[cfg(test)]
+                        let probe = super::commit_bench::probe();
+                        #[cfg(test)]
+                        let started = probe.map(|_| Instant::now());
+                        wal.sync().map(|_| {
+                            #[cfg(test)]
+                            if let (Some(probe), Some(started)) = (probe, started) {
+                                probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                                super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
+                            }
+                            // Count the fsync exactly once per drain
+                            // cycle so tests can compare it against the
+                            // number of `append_actions` callers that
+                            // entered the queue.
+                            fsync_count.fetch_add(1, Ordering::Relaxed);
+                            wal.durable_lsn()
+                        })
+                    }
                 }
             };
 
@@ -1752,14 +2416,42 @@ impl StoreCommitCoordinator {
             let more_pending = queue.has_pending();
 
             let mut guard = state_lock.lock();
+            guard.flushing = false;
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = durable_lsn;
-                    if !more_pending {
-                        guard.pending_statements = 0;
-                        guard.pending_wal_bytes = 0;
-                        guard.first_pending_at = None;
-                    }
+                    let now = Instant::now();
+                    let overlapping_writers = if more_pending {
+                        guard.pending_statements =
+                            guard.pending_statements.saturating_sub(drained_stmts);
+                        guard.pending_wal_bytes =
+                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                        guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
+                        drained_count.saturating_add(guard.pending_statements.max(1))
+                    } else {
+                        if guard.pending_target_lsn <= durable_lsn {
+                            guard.pending_statements = 0;
+                            guard.pending_wal_bytes = 0;
+                            guard.first_pending_at = None;
+                            guard.next_pending_at = None;
+                        } else {
+                            guard.pending_statements =
+                                guard.pending_statements.saturating_sub(drained_stmts);
+                            guard.pending_wal_bytes =
+                                guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                            guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
+                        }
+                        drained_count
+                    };
+                    recent_writers = if overlapping_writers > 1 {
+                        let hold = now
+                            .saturating_duration_since(started)
+                            .max(Duration::from_millis(5));
+                        now.checked_add(hold)
+                            .map(|until| (overlapping_writers, until))
+                    } else {
+                        None
+                    };
                     guard.last_error = None;
                     let _ = target_lsn;
                 }
@@ -1786,12 +2478,32 @@ impl Drop for StoreCommitCoordinator {
     }
 }
 
-pub(super) struct PendingResultCacheAppend {
-    pending: crate::storage::embedded::PendingEmbeddedAppend,
+struct PendingPagedAppend {
+    commit: Arc<StoreCommitCoordinator>,
+    _epoch: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+    target_lsn: u64,
+    wal_bytes: u64,
+    references: super::checkpoint_wal::CheckpointWalBatch,
+    actions: Vec<StoreWalAction>,
+    track: bool,
+}
+
+enum PendingGroupedBackend {
+    Embedded(crate::storage::embedded::PendingEmbeddedAppend),
+    Paged(Option<PendingPagedAppend>),
+}
+
+pub(crate) struct PendingResultCacheAppend {
+    backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
 
 impl UnifiedStore {
+    #[cfg(test)]
+    pub(crate) fn wal_fsync_count(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |c| c.fsync_count())
+    }
+
     #[cfg(test)]
     pub(crate) fn test_fail_wal_flush_after(&self, bytes: usize) {
         self.commit
@@ -1820,6 +2532,74 @@ impl UnifiedStore {
 
     pub(crate) fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
         take_deferred_store_wal_capture()
+    }
+
+    /// Split-phase variant of [`Self::append_deferred_store_wal_actions`]:
+    /// checks fences and enqueues WAL bytes under `vault_publication_lock`,
+    /// returning a pending group-commit handle when `WalDurableGrouped` mode
+    /// is active (both paged external WAL and embedded single-file WAL) so
+    /// callers (e.g. concurrent hot-mirror range streams) can drop
+    /// `vault_publication_lock` before awaiting `fsync`.
+    pub(crate) fn enqueue_deferred_store_wal_actions(
+        &self,
+        actions: DeferredStoreWalActions,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        if actions.actions.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_pager_writeback_available()?;
+        #[cfg(test)]
+        if self
+            .test_require_deferred_publication_fence
+            .swap(false, Ordering::AcqRel)
+            && !self.vault_publication_lock.is_owned_by_current_thread()
+        {
+            return Err(StoreError::Io(io::Error::other(
+                "deferred WAL missing checkpoint publication fence",
+            )));
+        }
+        #[cfg(test)]
+        if self
+            .test_fail_deferred_wal_append
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(StoreError::Io(io::Error::other(
+                "injected deferred WAL append failure",
+            )));
+        }
+        if self.config.durability_mode == DurabilityMode::WalDurableGrouped {
+            if self.config.embedded_wal_path.is_some() {
+                if let Some(pending) =
+                    self.enqueue_grouped_actions_with_projection(&actions.actions, true)?
+                {
+                    return Ok(Some((pending, actions.actions)));
+                }
+            } else if let Some(commit) = &self.commit {
+                let _publication = self.vault_publication_lock.lock();
+                let mut actions_vec = actions.actions;
+                let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+                let (epoch, target_lsn, wal_bytes, references) = commit
+                    .enqueue_paged_actions(&actions_vec, true)
+                    .map_err(StoreError::Io)?;
+                return Ok(Some((
+                    PendingResultCacheAppend {
+                        backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                            commit: Arc::clone(commit),
+                            _epoch: epoch,
+                            target_lsn,
+                            wal_bytes,
+                            references,
+                            actions: actions_vec,
+                            track: true,
+                        })),
+                        epoch_guard,
+                    },
+                    Vec::new(),
+                )));
+            }
+        }
+        self.append_deferred_store_wal_actions(actions)?;
+        Ok(None)
     }
 
     pub(crate) fn append_deferred_store_wal_actions(
@@ -1917,10 +2697,13 @@ impl UnifiedStore {
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
     ) -> Result<(), StoreError> {
-        self.finish_paged_write_for_projection(
-            actions,
-            self.config.resident_memory_bytes_max.is_some(),
-        )
+        // A store whose published trees are immutable between checkpoints
+        // (bounded residency, or a file with tree proofs) applies a row to
+        // its tree only at a checkpoint, from the WAL image kept here. Without
+        // it every checkpoint after a single insert copied the collection.
+        let track =
+            self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
+        self.finish_paged_write_for_projection(actions, track)
     }
 
     pub(crate) fn finish_paged_write_for_projection(
@@ -1931,6 +2714,7 @@ impl UnifiedStore {
         if self.is_read_only() {
             return Ok(());
         }
+        self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
         let actions: Vec<StoreWalAction> = actions.into_iter().collect();
         if deferred_store_wal_capture_active() {
@@ -1939,7 +2723,7 @@ impl UnifiedStore {
             return Ok(());
         }
         if self.config.embedded_wal_path.is_some() {
-            return self.append_embedded_store_wal_actions(&actions);
+            return self.append_embedded_store_wal_actions_with_resident(&actions, true);
         }
         let _publication = self.vault_publication_lock.lock();
         let mut actions = actions;
@@ -1960,13 +2744,14 @@ impl UnifiedStore {
             }
             DurabilityMode::WalDurableGrouped | DurabilityMode::Async => {
                 if let Some(commit) = &self.commit {
-                    if track {
-                        references = commit
-                            .append_checkpoint_actions(&actions)
-                            .map_err(StoreError::Io)?;
-                    } else {
-                        commit.append_actions(&actions).map_err(StoreError::Io)?;
-                    }
+                    // `_publication` (`vault_publication_lock`) is already held
+                    // here, so no sibling writer can enter the queue to coalesce
+                    // during a group-commit window. Pass `ready = true` so
+                    // `WalDurableGrouped` flushes directly on the caller thread
+                    // without two OS thread wakeups (`Async` ignores `ready`).
+                    references = commit
+                        .append_ready_actions(&actions, track)
+                        .map_err(StoreError::Io)?;
                     Ok(())
                 } else {
                     self.flush_paged_state()
@@ -1992,6 +2777,14 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
     ) -> Result<(), StoreError> {
+        self.append_embedded_store_wal_actions_with_resident(actions, false)
+    }
+
+    fn append_embedded_store_wal_actions_with_resident(
+        &self,
+        actions: &[StoreWalAction],
+        resident_covers_actions: bool,
+    ) -> Result<(), StoreError> {
         let Some(path) = self.config.embedded_wal_path.as_deref() else {
             return Ok(());
         };
@@ -1999,9 +2792,15 @@ impl UnifiedStore {
             return Ok(());
         }
         let _publication = self.vault_publication_lock.lock();
-        let mut actions = actions.to_vec();
-        let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
-        let payloads: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
+        let mut extra_actions = Vec::new();
+        let epoch_guard = self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+        for action in actions {
+            payloads.push(action.encode());
+        }
+        for action in &extra_actions {
+            payloads.push(action.encode());
+        }
         let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
             .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
         let result = match self.append_embedded_payloads(path, &payloads) {
@@ -2009,7 +2808,13 @@ impl UnifiedStore {
             Err(crate::api::RedDBError::InvalidOperation(msg))
                 if msg.contains("embedded wal region full") =>
             {
-                self.recover_full_embedded_wal(path, &payloads, encoded_len)
+                self.recover_full_embedded_wal_inner(
+                    path,
+                    &payloads,
+                    encoded_len,
+                    resident_covers_actions,
+                    false,
+                )
             }
             Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
         };
@@ -2021,21 +2826,34 @@ impl UnifiedStore {
         result
     }
 
+    #[cfg(test)]
     fn recover_full_embedded_wal(
         &self,
         path: &Path,
         payloads: &[Vec<u8>],
         encoded_len: u64,
     ) -> Result<(), StoreError> {
+        self.recover_full_embedded_wal_inner(path, payloads, encoded_len, false, true)
+    }
+
+    fn recover_full_embedded_wal_inner(
+        &self,
+        path: &Path,
+        payloads: &[Vec<u8>],
+        encoded_len: u64,
+        resident_covers_actions: bool,
+        retry_before_checkpoint: bool,
+    ) -> Result<(), StoreError> {
         let _vault_guard = self.vault_publication_lock.lock();
-        // The failed append preceded this lock: another writer may already
-        // have reclaimed space. Retry through the same FIFO coordinator so
-        // stale full results cannot each serialize another complete snapshot.
-        match self.append_embedded_payloads(path, payloads) {
-            Ok(_) => return Ok(()),
-            Err(crate::api::RedDBError::InvalidOperation(message))
-                if message.contains("embedded wal region full") => {}
-            Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
+        // When invoked outside the caller's publication lock, another writer
+        // may already have reclaimed space; retry before checkpointing.
+        if retry_before_checkpoint {
+            match self.append_embedded_payloads(path, payloads) {
+                Ok(_) => return Ok(()),
+                Err(crate::api::RedDBError::InvalidOperation(message))
+                    if message.contains("embedded wal region full") => {}
+                Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
+            }
         }
         // A checkpoint can fail after publishing its image. Preserve the
         // session failure fence through errors and unwinding, just as append's
@@ -2055,7 +2873,16 @@ impl UnifiedStore {
         ));
         let started = Instant::now();
         let snapshot = self.to_binary_dump_bytes();
-        let capacity = encoded_len.max((snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT));
+        // When `resident_covers_actions` is true, every row in the overflowing
+        // autocommit batch (and any updated result-cache epoch marker) is
+        // already materialized inside `snapshot`. Publishing the snapshot IS
+        // the atomic durability barrier, so we do not need to re-append the
+        // multi-MiB WAL payload or bloat `wal_region_bytes` to `encoded_len`!
+        let capacity = if resident_covers_actions {
+            (snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT)
+        } else {
+            encoded_len.max((snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT))
+        };
         let checkpoint = crate::storage::EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
             path, &snapshot, capacity,
         )
@@ -2065,9 +2892,13 @@ impl UnifiedStore {
             target: "reddb::embedded_checkpoint",
             snapshot_bytes = snapshot.len(),
             wal_region_bytes = checkpoint.manifest.wal_region_bytes,
+            resident_covers_actions,
             elapsed_us = started.elapsed().as_micros() as u64,
             "embedded WAL overflow checkpoint"
         );
+        if resident_covers_actions {
+            return Ok(());
+        }
         self.append_embedded_payloads(path, payloads)
             .map(|_| ())
             .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))
@@ -2102,53 +2933,128 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
     ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+        let track =
+            self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
+        self.enqueue_grouped_actions_with_projection(actions, track)
+    }
+
+    pub(super) fn enqueue_grouped_actions_with_projection(
+        &self,
+        actions: &[StoreWalAction],
+        track: bool,
+    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
         if self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || deferred_store_wal_capture_active()
+            || self.is_read_only()
+            || actions.is_empty()
         {
             return Ok(None);
         }
-        let Some(path) = self.config.embedded_wal_path.as_deref() else {
+        if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            let _publication = self.vault_publication_lock.lock();
+            let mut extra_actions = Vec::new();
+            let epoch_guard =
+                self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
+            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+            for action in actions {
+                payloads.push(action.encode());
+            }
+            for action in &extra_actions {
+                payloads.push(action.encode());
+            }
+            let options = self.config.group_commit;
+            return session
+                .enqueue(
+                    &payloads,
+                    reddb_file::embedded::EmbeddedGroupCommitOptions {
+                        window: StoreCommitCoordinator::resolve_window(&options),
+                        max_statements: options.max_statements,
+                        max_wal_bytes: options.max_wal_bytes,
+                    },
+                )
+                .map(|pending| {
+                    Some(PendingResultCacheAppend {
+                        backend: PendingGroupedBackend::Embedded(pending),
+                        epoch_guard,
+                    })
+                })
+                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())));
+        }
+        let Some(commit) = &self.commit else {
             return Ok(None);
         };
-        let session = self
-            .embedded_commit_session
-            .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+        self.full_compact_clean.store(false, Ordering::Release);
+        self.ensure_pager_writeback_available()?;
         let _publication = self.vault_publication_lock.lock();
-        let mut actions = actions.to_vec();
-        let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
-        let payloads: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
-        let options = self.config.group_commit;
-        session
-            .enqueue(
-                &payloads,
-                reddb_file::embedded::EmbeddedGroupCommitOptions {
-                    window: StoreCommitCoordinator::resolve_window(&options),
-                    max_statements: options.max_statements,
-                    max_wal_bytes: options.max_wal_bytes,
-                },
-            )
-            .map(|pending| {
-                Some(PendingResultCacheAppend {
-                    pending,
-                    epoch_guard,
-                })
-            })
-            .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))
+        let mut actions_vec = actions.to_vec();
+        let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+        let (epoch, target_lsn, wal_bytes, references) = commit
+            .enqueue_paged_actions(&actions_vec, track)
+            .map_err(StoreError::Io)?;
+        Ok(Some(PendingResultCacheAppend {
+            backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                commit: Arc::clone(commit),
+                _epoch: epoch,
+                target_lsn,
+                wal_bytes,
+                references,
+                actions: if track { actions_vec } else { Vec::new() },
+                track,
+            })),
+            epoch_guard,
+        }))
     }
 
-    pub(super) fn complete_grouped_actions(
+    pub(crate) fn complete_grouped_actions(
         &self,
         pending: &mut PendingResultCacheAppend,
         actions: &[StoreWalAction],
     ) -> Result<(), StoreError> {
-        let result = match pending.pending.wait() {
-            Ok(_) => Ok(()),
-            Err(crate::RedDBError::InvalidOperation(message))
-                if message.contains("embedded wal region full") =>
-            {
-                self.append_embedded_store_wal_actions(actions)
+        let result = match &mut pending.backend {
+            PendingGroupedBackend::Embedded(embedded) => match embedded.wait() {
+                Ok(_) => Ok(()),
+                Err(crate::RedDBError::InvalidOperation(message))
+                    if message.contains("embedded wal region full") =>
+                {
+                    self.append_embedded_store_wal_actions(actions)
+                }
+                Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
+            },
+            PendingGroupedBackend::Paged(slot) => {
+                // Take ownership so `paged._epoch` is ALWAYS released before
+                // returning (including on error), preserving strict canonical
+                // lock order (`vault_publication_lock` -> `queue.epoch`) on
+                // any caller rollback path.
+                let Some(paged) = slot.take() else {
+                    return Ok(());
+                };
+                let PendingPagedAppend {
+                    commit,
+                    _epoch,
+                    target_lsn,
+                    wal_bytes,
+                    references,
+                    actions,
+                    track,
+                } = paged;
+                let wait_res = commit.wait_until_durable_batch(target_lsn, wal_bytes, false);
+                match wait_res {
+                    Ok(()) => {
+                        if track {
+                            self.remember_checkpoint_rows(actions, references);
+                        }
+                        drop(_epoch);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        drop(_epoch);
+                        Err(StoreError::Io(error))
+                    }
+                }
             }
-            Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
         };
         if result.is_ok() {
             if let Some(guard) = pending.epoch_guard.take() {
@@ -2403,6 +3309,82 @@ impl UnifiedStore {
             }
         })
     }
+
+    fn apply_replayed_bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+        update_btrees: bool,
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let stamped_ids = self.resident.apply_replayed_bulk_stamp_xmax(
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+        )?;
+        let immutable = self.immutable_paged_base()?;
+        if !stamped_ids.is_empty() && update_btrees && !immutable {
+            if let (Some(pager), Some(manager)) = (&self.pager, self.get_collection(collection)) {
+                let fv = self.format_version();
+                let mut serialized = Vec::with_capacity(stamped_ids.len());
+                for &id in &stamped_ids {
+                    if let Some(record) = manager.get_with(id, |entity| {
+                        let metadata = manager.get_metadata(id);
+                        Self::serialize_entity_record(entity, metadata.as_ref(), fv)
+                    }) {
+                        serialized.push((id.raw().to_be_bytes().to_vec(), record));
+                    }
+                }
+                serialized.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if !serialized.is_empty() {
+                    let mut btree_indices = self.btree_indices.write();
+                    let btree = btree_indices
+                        .entry(collection.to_string())
+                        .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
+                    let root_before = btree.root_page_id();
+                    btree.upsert_batch_sorted(&serialized).map_err(|err| {
+                        StoreError::Io(io::Error::other(format!(
+                            "replay bulk xmax btree error: {err}"
+                        )))
+                    })?;
+                    if root_before != btree.root_page_id() {
+                        self.mark_paged_registry_dirty();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_replayed_bulk_delete(
+        &self,
+        collection: &str,
+        entity_ids: &[u64],
+        update_btrees: bool,
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let immutable = self.immutable_paged_base()?;
+        let deleted_ids = self
+            .resident
+            .apply_replayed_bulk_delete(collection, entity_ids)?;
+        if !deleted_ids.is_empty() && self.pager.is_some() && update_btrees && !immutable {
+            let btree_indices = self.btree_indices.read();
+            if let Some(btree) = btree_indices.get(collection) {
+                let root_before = btree.root_page_id();
+                for id in &deleted_ids {
+                    let key = id.raw().to_be_bytes();
+                    let _ = btree.delete(&key);
+                }
+                if root_before != btree.root_page_id() {
+                    self.mark_paged_registry_dirty();
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2599,9 +3581,14 @@ mod tests {
                 coordinator.append_actions(&[create("after_trim")]).unwrap();
                 let next = coordinator.checkpoint_boundary();
                 coordinator.truncate_through(next, true).unwrap();
-                assert_eq!(
-                    std::fs::read(&path).unwrap(),
-                    reddb_file::encode_wal_file_header()
+                assert_eq!(WalReader::open(&path).unwrap().iter().count(), 0);
+                let after_bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    after_bytes[..reddb_file::WAL_FILE_HEADER_BYTES]
+                        == reddb_file::encode_wal_file_header_v4()
+                        && after_bytes[reddb_file::WAL_FILE_HEADER_BYTES..]
+                            .iter()
+                            .all(|&b| b == 0)
                 );
             }
         }
@@ -2827,6 +3814,132 @@ mod tests {
         assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
     }
 
+    /// A published page a checkpoint rewrites has its first image in the WAL
+    /// before the file is touched, and recovery restores it for a generation
+    /// that was not published: until then its home write needs no
+    /// double-write frame. Once the generation is published nothing undoes it.
+    #[test]
+    fn a_rewritten_page_is_undoable_until_its_generation_is_published() {
+        use crate::storage::engine::pager::PageOwnershipRecorder;
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                directory.path().join("ownership.wal"),
+                DurabilityMode::Strict,
+                GroupCommitOptions::default(),
+            )
+            .expect("open WAL"),
+        );
+        let recorder =
+            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
+        recorder.reserve_pages(90, 1).expect("reserve");
+        let mut rewritten =
+            crate::storage::engine::Page::new(crate::storage::engine::PageType::BTreeLeaf, 80);
+        rewritten.update_checksum();
+        assert!(recorder.needs_page_image(80).expect("ask"));
+        assert!(!recorder.unpublished_overwrite(80), "not captured yet");
+        recorder.capture_page_image(&rewritten).expect("capture");
+        recorder.flush_page_ownership().expect("flush the image");
+        assert!(recorder.unpublished_overwrite(80));
+        assert!(!recorder.unpublished_overwrite(81), "never captured");
+        assert!(
+            !recorder.unpublished_overwrite(90),
+            "reserved, not rewritten"
+        );
+        assert!(
+            !recorder.unpublished_overwrite(3),
+            "the manifest pages are never an undo target"
+        );
+
+        recorder.generation_published();
+        assert!(
+            !recorder.unpublished_overwrite(80),
+            "a page of a published generation is double-written again"
+        );
+    }
+
+    /// A checkpoint frees a page for every node it replaces. Recovery acts on
+    /// a retirement only once its generation is published, so until then the
+    /// record is queued; after that it is awaited again.
+    #[test]
+    fn a_deferred_retirement_waits_only_once_the_generation_is_published() {
+        use crate::storage::engine::pager::PageOwnershipRecorder;
+        use reddb_file::page_ownership_journal::PageOwnershipRecord;
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let wal_path = directory.path().join("ownership.wal");
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                &wal_path,
+                DurabilityMode::Strict,
+                GroupCommitOptions::default(),
+            )
+            .expect("open WAL"),
+        );
+        let recorder =
+            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
+        // A page reserved for the unpublished generation is nobody's to read:
+        // its home write needs no double-write frame.
+        recorder.reserve_pages(90, 2).expect("reserve");
+        recorder.flush_page_ownership().expect("flush reservations");
+        assert!(recorder.unpublished_reservation(90));
+        assert!(recorder.unpublished_reservation(91));
+        assert!(!recorder.unpublished_reservation(92), "never reserved");
+        let begun = coordinator.fsync_count();
+
+        recorder.retire_deferred_page(70).expect("queue");
+        recorder.retire_deferred_page(71).expect("queue");
+        assert_eq!(
+            coordinator.fsync_count(),
+            begun,
+            "a retirement of an unpublished generation was awaited"
+        );
+        recorder.flush_page_ownership().expect("flush");
+        assert_eq!(
+            coordinator.fsync_count(),
+            begun + 1,
+            "one sync makes both durable"
+        );
+
+        recorder.generation_published();
+        assert!(
+            !recorder.unpublished_reservation(90),
+            "a published page is double-written again"
+        );
+        recorder.retire_deferred_page(72).expect("durable");
+        assert_eq!(
+            coordinator.fsync_count(),
+            begun + 2,
+            "a retirement of a published generation was not awaited"
+        );
+
+        let records: Vec<_> = WalReader::open(&wal_path)
+            .expect("read WAL")
+            .iter()
+            .map(|item| item.expect("WAL record").1)
+            .collect();
+        let retire = |page_id| WalRecord::PageOwnership {
+            record: PageOwnershipRecord::Retire { epoch: 7, page_id },
+        };
+        let reserve = |page_id| WalRecord::PageOwnership {
+            record: PageOwnershipRecord::Reserve { epoch: 7, page_id },
+        };
+        assert_eq!(
+            records,
+            vec![
+                WalRecord::PageOwnership {
+                    record: PageOwnershipRecord::Begin { epoch: 7 }
+                },
+                reserve(90),
+                reserve(91),
+                retire(70),
+                retire(71),
+                retire(72),
+            ]
+        );
+    }
+
     #[test]
     fn native_pager_records_page_ownership_in_durable_wal() {
         use reddb_file::page_ownership_journal::PageOwnershipRecord;
@@ -2897,6 +4010,100 @@ mod tests {
             coordinator.truncate().is_err(),
             "ownership WAL remains protected"
         );
+    }
+
+    #[test]
+    fn reservations_and_page_images_are_queued_and_durable_before_a_page_reaches_the_file() {
+        use reddb_file::page_ownership_journal::PageOwnershipRecord;
+
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let path = directory.path().join("data.rdb");
+            let wal_path = reddb_file::layout::unified_wal_path(&path);
+            let pager = crate::storage::engine::Pager::open(&path, Default::default())
+                .expect("open native pager");
+            let coordinator = Arc::new(
+                StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
+                    .expect("open WAL"),
+            );
+            // Pages of an earlier generation: overwriting one needs its image.
+            let published: Vec<_> = (0..8)
+                .map(|_| {
+                    pager
+                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
+                        .expect("allocate")
+                })
+                .collect();
+            pager.flush().expect("publish earlier pages");
+            let recorder = Arc::new(
+                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
+            );
+            pager
+                .install_ownership_recorder(recorder)
+                .expect("install recorder");
+            let syncs = coordinator.fsync_count();
+            for page in &published {
+                pager
+                    .write_page(page.page_id(), page.clone())
+                    .expect("overwrite");
+            }
+            let pages: Vec<u32> = (0..48)
+                .map(|_| {
+                    pager
+                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
+                        .expect("allocate")
+                        .page_id()
+                })
+                .collect();
+            assert!(
+                coordinator.deferred_ownership.lock().is_some(),
+                "{mode:?}: reservations were not queued"
+            );
+            if mode == DurabilityMode::Strict {
+                assert_eq!(
+                    coordinator.fsync_count(),
+                    syncs,
+                    "a reservation or a page image waited for its own sync"
+                );
+            }
+
+            // The first page to reach the file takes every reservation with it.
+            pager.flush().expect("flush");
+            assert!(
+                coordinator.deferred_ownership.lock().is_none(),
+                "{mode:?}: a page reached the file ahead of its reservation"
+            );
+            let mut images = Vec::new();
+            let reserved: Vec<u32> = WalReader::open(&wal_path)
+                .expect("read WAL")
+                .iter()
+                .filter_map(|item| match item.expect("WAL record").1 {
+                    WalRecord::PageOwnership {
+                        record: PageOwnershipRecord::Reserve { epoch: 7, page_id },
+                    } => Some(page_id),
+                    WalRecord::FullPageImage { page_id, .. } => {
+                        images.push(page_id);
+                        None
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reserved, pages, "{mode:?}");
+            assert_eq!(
+                images,
+                published
+                    .iter()
+                    .map(|page| page.page_id())
+                    .collect::<Vec<_>>(),
+                "{mode:?}"
+            );
+            if mode == DurabilityMode::Strict {
+                assert!(
+                    coordinator.fsync_count() - syncs < pages.len() as u64 / 4,
+                    "the reservations and images were not flushed together"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3039,23 +4246,42 @@ mod tests {
                         PageOwnershipRecord::Reserve { epoch: 2, page_id }
                     }
                 };
-                coordinator
-                    .append_durable_page_ownership_batch(&[
-                        PageOwnershipRecord::Begin { epoch: 2 },
-                        intent(first),
-                        intent(first + 1),
-                    ])
-                    .expect("reserve");
-                ids = [
+                // The pages the allocator hands out: the file's next two,
+                // unless publishing the epoch left a free page it reuses
+                // first. Intents naming pages past the end of the file are
+                // rejected by recovery, as they should be.
+                let allocate = || {
                     pager
                         .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
                         .expect("allocate")
-                        .page_id(),
-                    pager
-                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
-                        .page_id(),
-                ];
+                        .page_id()
+                };
+                if published {
+                    // A retirement is recorded for pages the epoch owns.
+                    ids = [allocate(), allocate()];
+                    coordinator
+                        .append_durable_page_ownership_batch(&[
+                            PageOwnershipRecord::Begin { epoch: 2 },
+                            intent(ids[0]),
+                            intent(ids[1]),
+                        ])
+                        .expect("retire");
+                } else {
+                    // A reservation is durable before its page is allocated.
+                    coordinator
+                        .append_durable_page_ownership_batch(&[
+                            PageOwnershipRecord::Begin { epoch: 2 },
+                            intent(first),
+                            intent(first + 1),
+                        ])
+                        .expect("reserve");
+                    ids = [allocate(), allocate()];
+                    assert_eq!(
+                        ids,
+                        [first, first + 1],
+                        "reserved pages were not the next ones"
+                    );
+                }
                 pager.sync().expect("persist abandoned pages");
             }
             for _ in 0..if exit_code == 189 { 1 } else { 2 } {
@@ -3159,6 +4385,7 @@ mod tests {
                 store.persist().expect("persist baseline");
             }
             let wal_path = reddb_file::layout::unified_wal_path(&path);
+            let record_end;
             {
                 let mut writer = WalWriter::open(&wal_path).expect("open WAL");
                 writer
@@ -3170,28 +4397,36 @@ mod tests {
                     })
                     .expect("append ownership intent");
                 writer.sync().expect("sync ownership intent");
+                record_end = writer.current_lsn();
             }
             if truncated {
                 let wal = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&wal_path)
                     .expect("WAL");
-                let length = wal.metadata().expect("length").len();
-                wal.set_len(length - 1).expect("truncate last byte");
+                wal.set_len(record_end - 1).expect("truncate last byte");
                 wal.sync_all().expect("sync truncation");
             }
             let before = std::fs::read(&path).expect("baseline data");
-            let error = match UnifiedStore::open(&path) {
-                Ok(_) => panic!("unresolved ownership must prevent opening"),
-                Err(error) => error,
-            };
-            let expected = if truncated {
-                "incomplete page ownership WAL record"
+            let opened = UnifiedStore::open(&path);
+            if truncated {
+                // The pager writes no page before its ownership is durable: a
+                // record the file ends inside was never acted on.
+                let store = opened.expect("a torn ownership record has no effect to recover");
+                assert!(store.get_collection("rows").is_some());
             } else {
-                "page ownership journal requires recovery"
-            };
-            assert!(error.to_string().contains(expected), "{error}");
-            assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+                let error = match opened {
+                    Ok(_) => panic!("unresolved ownership must prevent opening"),
+                    Err(error) => error,
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("page ownership journal requires recovery"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+            }
         }
     }
 
@@ -3266,7 +4501,18 @@ mod tests {
         let mut store =
             UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
         store.create_collection("keys").expect("collection");
-        store.set_aux_metadata(vec![42; background_bytes]);
+        // Use deterministic incompressible bytes so Zstd snapshot compression
+        // preserves the intended populated-store size (> 1 MiB WAL headroom).
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let aux: Vec<u8> = (0..background_bytes)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as u8
+            })
+            .collect();
+        store.set_aux_metadata(aux);
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
             &path,
             &store.to_binary_dump_bytes(),
@@ -3744,7 +4990,7 @@ mod tests {
             "repeated interrupted WAL-backed checkpoints must bound page growth: round4={fourth}, round12={last}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn interrupted_retired_reclamation_preserves_reuse() {
         const CHILD_PATH: &str = "REDDB_EXPERIMENTAL_RETIRED_PATH";
@@ -3891,7 +5137,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn experimental_retaining_released_root_is_not_recoverable() {
         let directory = tempfile::tempdir().unwrap();
@@ -3946,44 +5192,21 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains("experimental exit after retired free"));
 
-        let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
-        for id in 1..=200 {
-            assert_eq!(
-                reopened
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 2))]
-            );
-        }
-        let retired_roots: Vec<_> = reopened
-            .retired_btrees
-            .lock()
-            .iter()
-            .map(|entry| entry.tree.root_page_id())
-            .collect();
-        let pager = reopened.pager.as_ref().unwrap();
-        let root_types: Vec<_> = retired_roots
-            .iter()
-            .map(|id| pager.read_page(*id).unwrap().page_type().unwrap())
-            .collect();
+        let original = std::fs::read(&path).expect("read the fault-injected image");
+        let error = UnifiedStore::open_with_config(&path, config())
+            .err()
+            .expect("opening a released root requires its published generation proof");
+        let StoreError::StorageIntegrity(integrity) = error else {
+            panic!("expected a page integrity error, got {error}");
+        };
+        assert_eq!(integrity.zone, "page");
+        assert_eq!(integrity.detail, "missing published tree generation proof");
+        let retained = format!("experimental retained released root {}", integrity.id);
         assert!(
-            root_types.contains(&crate::storage::engine::page::PageType::FreelistTrunk),
-            "expected a retained root to have become a freelist trunk: {root_types:?}"
+            String::from_utf8_lossy(&output.stderr).lines().any(|line| line == retained),
+            "the rejected page must be one of the released roots retained by the fault: {integrity:?}"
         );
-        let error = reopened
-            .persist()
-            .expect_err("retained root was reused as allocator metadata");
-        assert!(
-            error
-                .to_string()
-                .contains("unexpected retired tree page type"),
-            "{error}"
-        );
-        eprintln!("retained_root_types={root_types:?} persist_error={error}");
+        assert!(std::fs::read(&path).expect("read the rejected image") == original);
     }
 
     #[cfg(target_os = "linux")]
@@ -4535,5 +5758,63 @@ mod tests {
         );
 
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
+    }
+
+    /// Regression test: sustained overlapping bursts where new writers arrive
+    /// during `wal.sync()` (`more_pending == true`) must reset batch formation
+    /// counters (`pending_statements`, `pending_wal_bytes`, `first_pending_at`)
+    /// at drain handoff so they never monotonically inflate across cycles.
+    #[test]
+    fn overlapping_group_commit_cycles_reset_pending_counters_and_coalesce() {
+        let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
+        std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
+
+        let path = temp_wal("overlapping_reset");
+        let coord = Arc::new(
+            StoreCommitCoordinator::open(
+                path.clone(),
+                DurabilityMode::WalDurableGrouped,
+                GroupCommitOptions::default(),
+            )
+            .expect("open commit coordinator"),
+        );
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 20;
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::with_capacity(WRITERS);
+        for w in 0..WRITERS {
+            let coord_c = Arc::clone(&coord);
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                for r in 0..ROUNDS {
+                    let action = StoreWalAction::CreateCollection {
+                        name: format!("ov_{w}_{r}"),
+                    };
+                    coord_c
+                        .append_actions(std::slice::from_ref(&action))
+                        .expect("append_actions");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+
+        let total_commits = (WRITERS * ROUNDS) as u64;
+        let fsyncs = coord.fsync_count();
+        assert!(
+            fsyncs < total_commits,
+            "expected sustained concurrent writes to coalesce fsyncs ({fsyncs} < {total_commits})"
+        );
+        let state = coord.state.0.lock();
+        assert_eq!(state.pending_statements, 0, "pending_statements must reset to 0");
+        assert_eq!(state.pending_wal_bytes, 0, "pending_wal_bytes must reset to 0");
+        assert!(state.first_pending_at.is_none(), "first_pending_at must reset to None");
+        drop(state);
+
+        drop(coord);
+        let _ = std::fs::remove_file(&path);
     }
 }

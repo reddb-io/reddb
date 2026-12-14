@@ -10,32 +10,45 @@ impl BFS {
             };
         }
 
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<Path> = VecDeque::new();
+        let mut previous: HashMap<String, Option<(String, String, f64)>> = HashMap::new();
+        let mut queue = VecDeque::from([source.to_string()]);
         let mut nodes_visited = 0;
+        previous.insert(source.to_string(), None);
 
-        queue.push_back(Path::start(source));
-        visited.insert(source.to_string());
-
-        while let Some(current_path) = queue.pop_front() {
-            let current = current_path.nodes.last().unwrap();
+        while let Some(current) = queue.pop_front() {
             nodes_visited += 1;
+            let current_weight = previous[&current]
+                .as_ref()
+                .map_or(0.0, |(_, _, weight)| *weight);
 
-            for (edge_type, neighbor, weight) in graph.outgoing_edges(current) {
-                if neighbor == target {
-                    return ShortestPathResult {
-                        path: Some(current_path.extend(&neighbor, edge_type, weight as f64)),
-                        nodes_visited,
-                    };
-                }
+            for (edge_type, neighbor, weight) in graph.outgoing_edges(&current) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = previous.entry(neighbor) {
+                    let is_target = slot.key() == target;
+                    if !is_target {
+                        queue.push_back(slot.key().clone());
+                    }
+                    let total_weight = current_weight + f64::from(weight);
+                    slot.insert(Some((current.clone(), edge_type, total_weight)));
 
-                if !visited.contains(&neighbor) {
-                    visited.insert(neighbor.clone());
-                    queue.push_back(current_path.extend(&neighbor, edge_type, weight as f64));
+                    if is_target {
+                        let mut path = Path::start(target);
+                        path.total_weight = total_weight;
+                        let mut vertex = target;
+                        while let Some((parent, edge_type, _)) = &previous[vertex] {
+                            path.nodes.push(parent.clone());
+                            path.edge_types.push(edge_type.clone());
+                            vertex = parent;
+                        }
+                        path.nodes.reverse();
+                        path.edge_types.reverse();
+                        return ShortestPathResult {
+                            path: Some(path),
+                            nodes_visited,
+                        };
+                    }
                 }
             }
         }
-
         ShortestPathResult {
             path: None,
             nodes_visited,

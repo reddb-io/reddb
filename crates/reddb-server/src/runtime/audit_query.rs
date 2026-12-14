@@ -82,6 +82,9 @@ impl AuditQuery {
 /// Returns the matching events in chronological order, capped at
 /// `query.limit`.
 pub fn run_query(active_path: &Path, query: &AuditQuery) -> Vec<AuditEvent> {
+    if active_path.as_os_str().is_empty() {
+        return Vec::new();
+    }
     let mut events: Vec<AuditEvent> = Vec::new();
     let parent = active_path.parent().unwrap_or_else(|| Path::new("."));
 

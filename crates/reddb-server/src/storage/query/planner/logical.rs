@@ -5,6 +5,7 @@ mod logical_helpers;
 
 use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::RedDB;
+use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
 use reddb_rql::ast::{
     FieldRef, Filter, FusionStrategy, JoinQuery, JoinType, OrderByClause, Projection, QueryExpr,
     TableQuery, VectorSource,
@@ -79,8 +80,13 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             let mut details = BTreeMap::new();
             let estimate = estimate_cardinality(expr);
             let effective_projections = effective_join_projections(query);
+            let grouped = !query.group_by.is_empty();
+            let aggregate = grouped
+                || query.having.is_some()
+                || has_aggregate_projections(&effective_projections);
             let effective_filter = effective_join_filter(query);
             let join_strategy = join_strategy_hint(query);
+            let (left_field, right_field) = canonical_join_fields(query);
             details.insert(
                 "join_type".to_string(),
                 match query.join_type {
@@ -94,11 +100,11 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             );
             details.insert(
                 "left_field".to_string(),
-                field_ref_canonical_string(&query.on.left_field),
+                field_ref_canonical_string(left_field),
             );
             details.insert(
                 "right_field".to_string(),
-                field_ref_canonical_string(&query.on.right_field),
+                field_ref_canonical_string(right_field),
             );
             details.insert(
                 "left_expr_kind".to_string(),
@@ -154,7 +160,29 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                     node,
                 );
             }
-            if !query.order_by.is_empty() || requires_implicit_entity_sort_join(query) {
+            if aggregate {
+                node = wrap_unary_plan(
+                    "join_aggregate",
+                    btree_details([
+                        ("columns", projection_summary(&effective_projections)),
+                        (
+                            "group_by",
+                            query
+                                .group_by
+                                .iter()
+                                .map(field_ref_canonical_string)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        ("order_by", order_by_summary(&query.order_by)),
+                        ("having", query.having.is_some().to_string()),
+                    ]),
+                    (!grouped).then(|| CardinalityEstimate::new(1.0, 1.0)),
+                    node,
+                );
+            }
+            if !grouped && (!query.order_by.is_empty() || requires_implicit_entity_sort_join(query))
+            {
                 node = wrap_unary_plan(
                     if uses_document_path_join_sort(query) {
                         "document_sort"
@@ -215,7 +243,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                     node,
                 );
             }
-            if has_explicit_projection(&effective_projections) {
+            if !aggregate && has_explicit_projection(&effective_projections) {
                 node = wrap_unary_plan(
                     "projection",
                     btree_details([("columns", projection_summary(&effective_projections))]),
@@ -593,5 +621,64 @@ impl reddb_engine::query::planning::TablePlanningHost for NativeTablePlanningHos
     }
     fn is_document_projection(&self, query: &TableQuery) -> bool {
         is_document_projection(self.0, query)
+    }
+}
+
+/// The canonical table operators for a read whose rows are a known set of
+/// index candidates (#3074). Execution follows only the operators, which are
+/// the ones [`NativeTablePlanningHost`] yields for the same query; the
+/// catalog-wide access path and statistics, which walk every resident entity,
+/// are not consulted.
+pub(super) fn table_plan_node_over_candidates(
+    db: &RedDB,
+    query: &TableQuery,
+    candidates: usize,
+) -> CanonicalLogicalNode {
+    reddb_engine::query::planning::build_table_plan_with_host(
+        &CandidateTablePlanningHost {
+            db,
+            rows: candidates as f64,
+        },
+        query,
+    )
+}
+
+struct CandidateTablePlanningHost<'a> {
+    db: &'a RedDB,
+    rows: f64,
+}
+impl CandidateTablePlanningHost<'_> {
+    fn estimate(&self) -> CardinalityEstimate {
+        CardinalityEstimate {
+            rows: self.rows,
+            selectivity: 1.0,
+            confidence: 1.0,
+        }
+    }
+}
+impl reddb_engine::query::planning::TablePlanningHost for CandidateTablePlanningHost<'_> {
+    fn access_path(&self, _query: &TableQuery) -> AccessPathDecision {
+        AccessPathDecision {
+            path: "index_seek",
+            index_hint: None,
+            reason: "index candidates name the rows".to_string(),
+            warning: None,
+        }
+    }
+    fn scan_cardinality(
+        &self,
+        _query: &TableQuery,
+        _access: &AccessPathDecision,
+    ) -> CardinalityEstimate {
+        self.estimate()
+    }
+    fn uses_document_path_filter(&self, query: &TableQuery) -> bool {
+        uses_document_path_filter(self.db, query)
+    }
+    fn filter_cardinality(&self, _query: &TableQuery, _document_path: bool) -> CardinalityEstimate {
+        self.estimate()
+    }
+    fn is_document_projection(&self, query: &TableQuery) -> bool {
+        is_document_projection(self.db, query)
     }
 }

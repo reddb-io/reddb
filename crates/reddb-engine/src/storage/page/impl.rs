@@ -3,9 +3,7 @@ use super::*;
 impl Page {
     /// Create a new empty page
     pub fn new(page_type: PageType, page_id: u32) -> Self {
-        let mut page = Self {
-            data: [0u8; PAGE_SIZE],
-        };
+        let mut page = Self::from_bytes([0u8; PAGE_SIZE]);
 
         let header = PageHeader::new(page_type, page_id);
         page.set_header(&header);
@@ -14,6 +12,8 @@ impl Page {
 
     /// Create a page from raw bytes
     pub fn from_bytes(data: [u8; PAGE_SIZE]) -> Self {
+        #[cfg(target_os = "espidf")]
+        let data = Box::new(data);
         Self { data }
     }
 
@@ -24,7 +24,7 @@ impl Page {
         }
         let mut data = [0u8; PAGE_SIZE];
         data.copy_from_slice(slice);
-        Ok(Self { data })
+        Ok(Self::from_bytes(data))
     }
 
     /// Get raw page data
@@ -155,7 +155,7 @@ impl Page {
         // Zero out checksum field before calculating
         reddb_file::clear_paged_page_checksum(&mut self.data);
         // Calculate CRC32 of entire page
-        let checksum = crc32(&self.data);
+        let checksum = crc32(self.as_bytes());
         // Store checksum
         reddb_file::set_paged_page_checksum(&mut self.data, checksum);
     }
@@ -165,7 +165,7 @@ impl Page {
         let stored = reddb_file::paged_page_checksum(&self.data);
 
         // Calculate checksum with stored value zeroed
-        let mut temp = self.data;
+        let mut temp = *self.as_bytes();
         reddb_file::clear_paged_page_checksum(&mut temp);
         let calculated = crc32(&temp);
 
@@ -304,7 +304,7 @@ impl Page {
     pub fn new_header_page(page_count: u32) -> Self {
         let mut page = Self::new(PageType::Header, 0);
 
-        reddb_file::init_database_header_page(&mut page.data, page_count)
+        reddb_file::init_database_header_page(page.as_bytes_mut(), page_count)
             .expect("fixed-size page can hold database header");
 
         page.update_checksum();
@@ -313,36 +313,37 @@ impl Page {
 
     /// Read page count from header page
     pub fn read_page_count(&self) -> u32 {
-        reddb_file::database_header_page_count(&self.data).expect("fixed-size page has page count")
+        reddb_file::database_header_page_count(self.as_bytes())
+            .expect("fixed-size page has page count")
     }
 
     /// Write page count to header page
     pub fn write_page_count(&mut self, count: u32) {
-        reddb_file::set_database_header_page_count(&mut self.data, count)
+        reddb_file::set_database_header_page_count(self.as_bytes_mut(), count)
             .expect("fixed-size page has page count");
     }
 
     /// Read freelist head from header page
     pub fn read_freelist_head(&self) -> u32 {
-        reddb_file::database_header_freelist_head(&self.data)
+        reddb_file::database_header_freelist_head(self.as_bytes())
             .expect("fixed-size page has freelist head")
     }
 
     /// Write freelist head to header page
     pub fn write_freelist_head(&mut self, page_id: u32) {
-        reddb_file::set_database_header_freelist_head(&mut self.data, page_id)
+        reddb_file::set_database_header_freelist_head(self.as_bytes_mut(), page_id)
             .expect("fixed-size page has freelist head");
     }
 
     /// Verify this is a valid header page
     pub fn verify_header_page(&self) -> Result<(), PageError> {
         // Check magic bytes
-        if !reddb_file::database_header_magic_matches(&self.data) {
+        if !reddb_file::database_header_magic_matches(self.as_bytes()) {
             return Err(PageError::InvalidPageType(self.data[0]));
         }
 
         // Check page size
-        let stored_page_size = reddb_file::database_header_page_size(&self.data)
+        let stored_page_size = reddb_file::database_header_page_size(self.as_bytes())
             .map_err(|_| PageError::InvalidSize(self.data.len()))?
             as usize;
 

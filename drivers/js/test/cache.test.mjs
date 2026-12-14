@@ -105,33 +105,11 @@ test('cache.flushNamespace dispatches cache.flush_namespace', async () => {
   })
 })
 
-test('cache methods throw UNSUPPORTED_TRANSPORT on embedded transport', async () => {
+test('embedded cache methods use the same native RPC contract', async () => {
   const calls = []
-  const fakeClient = {
-    call(method, params) {
-      calls.push({ method, params })
-      return Promise.resolve(null)
-    },
-  }
-  const cache = new CacheClient(fakeClient, 'embedded')
-  const methods = [
-    () => cache.get('ns', 'k'),
-    () => cache.put('ns', 'k', 'v'),
-    () => cache.exists('ns', 'k'),
-    () => cache.invalidate('ns', 'k'),
-    () => cache.invalidatePrefix('ns', 'p'),
-    () => cache.invalidateTags('ns', ['t']),
-    () => cache.flushNamespace('ns'),
-  ]
-  for (const fn of methods) {
-    await assert.rejects(fn(), (err) => {
-      assert.equal(err.name, 'RedDBError')
-      assert.equal(err.code, 'UNSUPPORTED_TRANSPORT')
-      assert.match(err.message, /embedded/)
-      return true
-    })
-  }
-  assert.equal(calls.length, 0, 'no RPC calls should be issued')
+  const db = new RedDB({ call(method, params) { calls.push([method, params]) } }, { transport: 'embedded' })
+  await db.cache('fares').invalidate('GIG-LHR')
+  assert.deepEqual(calls, [['cache.invalidate', { namespace: 'fares', key: 'GIG-LHR' }]])
 })
 
 test('db.cache is a CacheClient instance', () => {
