@@ -1,5 +1,11 @@
 # @reddb-io/browser
 
+## 1.59.1
+
+### Patch Changes
+
+- [#3384](https://github.com/reddb-io/reddb/pull/3384) [`66bfef8`](https://github.com/reddb-io/reddb/commit/66bfef83985c5a77d5b05cf1226b8ecbd5f81859) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep the native HTTP and gRPC connection wrapper out of WebAssembly builds so RedDB Browser compiles without Tokio TCP sockets.
+
 ## 1.59.0
 
 ### Patch Changes
