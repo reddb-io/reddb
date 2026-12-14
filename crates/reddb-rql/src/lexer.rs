@@ -575,6 +575,45 @@ impl Spanned {
     }
 }
 
+/// A token that can point directly into the SQL input. Escaped text and
+/// tokens already materialized by `peek_token` use the owned variant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenRef<'a> {
+    Ident(&'a str),
+    QuotedIdent(&'a str),
+    String(&'a str),
+    JsonLiteral(&'a str),
+    Owned(Token),
+}
+
+impl TokenRef<'_> {
+    #[inline]
+    pub fn into_owned(self) -> Token {
+        match self {
+            Self::Ident(s) => Token::Ident(s.to_owned()),
+            Self::QuotedIdent(s) => Token::QuotedIdent(s.to_owned()),
+            Self::String(s) => Token::String(s.to_owned()),
+            Self::JsonLiteral(s) => Token::JsonLiteral(s.to_owned()),
+            Self::Owned(token) => token,
+        }
+    }
+}
+
+/// A borrowed token with the same source positions as `Spanned`.
+#[derive(Debug, Clone)]
+pub struct SpannedRef<'a> {
+    pub token: TokenRef<'a>,
+    pub start: Position,
+    pub end: Position,
+}
+
+impl SpannedRef<'_> {
+    #[inline]
+    pub fn into_owned(self) -> Spanned {
+        Spanned::new(self.token.into_owned(), self.start, self.end)
+    }
+}
+
 /// Lexer error
 #[derive(Debug, Clone)]
 pub struct LexerError {
@@ -780,48 +819,62 @@ impl<'a> Lexer<'a> {
     /// Peek at the next token without consuming it
     pub fn peek_token(&mut self) -> Result<&Spanned, LexerError> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.next_token_internal()?);
+            self.peeked = Some(self.next_token_internal()?.into_owned());
         }
         Ok(self.peeked.as_ref().unwrap())
     }
 
     /// Get the next token
+    #[inline]
     pub fn next_token(&mut self) -> Result<Spanned, LexerError> {
         if let Some(tok) = self.peeked.take() {
             return Ok(tok);
+        }
+        Ok(self.next_token_internal()?.into_owned())
+    }
+
+    /// Borrow unescaped text for the lifetime of the input, independent
+    /// of the lexer cursor. Can be mixed with `next_token` and `peek_token`.
+    #[inline]
+    pub fn next_token_ref(&mut self) -> Result<SpannedRef<'a>, LexerError> {
+        if let Some(Spanned { token, start, end }) = self.peeked.take() {
+            return Ok(SpannedRef {
+                token: TokenRef::Owned(token),
+                start,
+                end,
+            });
         }
         self.next_token_internal()
     }
 
     /// Internal implementation of next_token
-    fn next_token_internal(&mut self) -> Result<Spanned, LexerError> {
+    fn next_token_internal(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         self.skip_whitespace_simple();
 
         let start = self.position();
-
-        let ch = match self.peek() {
-            Some(c) => c,
-            None => {
-                return Ok(Spanned::new(Token::Eof, start, start));
+        let token = match self.peek() {
+            None => TokenRef::Owned(Token::Eof),
+            Some('\'' | '"') => self.scan_string()?,
+            Some('a'..='z' | 'A'..='Z' | '_') => self.scan_identifier()?,
+            // JSON objects start with a quoted key or are empty. Other
+            // braces (such as Cypher property bags) remain separate tokens.
+            Some('{') if self.looks_like_json_object_start() => {
+                TokenRef::JsonLiteral(self.scan_json_literal(start)?)
             }
+            Some(ch) => TokenRef::Owned(self.scan_symbol_or_number(ch, start)?),
         };
+        Ok(SpannedRef {
+            token,
+            start,
+            end: self.position(),
+        })
+    }
 
-        // Dispatch based on first character
+    #[inline(always)]
+    fn scan_symbol_or_number(&mut self, ch: char, start: Position) -> Result<Token, LexerError> {
         let token = match ch {
-            // String literals
-            '\'' => self.scan_string()?,
-            '"' => {
-                let Token::String(name) = self.scan_string()? else {
-                    unreachable!("string scanner returns a string token");
-                };
-                Token::QuotedIdent(name)
-            }
-
             // Numbers
             '0'..='9' => self.scan_number()?,
-
-            // Identifiers and keywords
-            'a'..='z' | 'A'..='Z' | '_' => self.scan_identifier()?,
 
             // Operators and delimiters
             '=' => {
@@ -900,15 +953,6 @@ impl<'a> Lexer<'a> {
                 Token::RBracket
             }
             '{' => {
-                // JSON sub-mode trigger: if the next non-whitespace char
-                // after `{` is `"`, scan a balanced raw `{...}` and emit
-                // `Token::JsonLiteral`. Otherwise fall through to the
-                // legacy `LBrace` token (Cypher property bag, etc.).
-                // The empty-object case `{}` also takes the JSON path so
-                // bare `VALUES ({})` matches `VALUES ('{}')`.
-                if self.looks_like_json_object_start() {
-                    return self.scan_json_literal(start);
-                }
                 self.advance();
                 Token::LBrace
             }
@@ -959,8 +1003,7 @@ impl<'a> Lexer<'a> {
             }
         };
 
-        let end = self.position();
-        Ok(Spanned::new(token, start, end))
+        Ok(token)
     }
 
     /// Use the lexer's comment rules when inspecting a statement before parsing.
@@ -1005,7 +1048,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scan a string literal
-    fn scan_string(&mut self) -> Result<Token, LexerError> {
+    fn scan_string(&mut self) -> Result<TokenRef<'a>, LexerError> {
         let quote = self.advance().unwrap(); // ' or "
         let start = self.position();
         let mut segment = start.offset as usize;
@@ -1020,14 +1063,22 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Copy plain strings once. Only escapes need a decoding buffer.
+            // Only escapes need a decoding buffer.
             let text = &self.input[segment..end];
             if ch == quote && self.peek() != Some(quote) {
                 if value.is_empty() {
-                    return Ok(Token::String(text.to_owned()));
+                    return Ok(if quote == '"' {
+                        TokenRef::QuotedIdent(text)
+                    } else {
+                        TokenRef::String(text)
+                    });
                 }
                 value.push_str(text);
-                return Ok(Token::String(value));
+                return Ok(TokenRef::Owned(if quote == '"' {
+                    Token::QuotedIdent(value)
+                } else {
+                    Token::String(value)
+                }));
             }
 
             value.push_str(text);
@@ -1104,7 +1155,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scan an identifier or keyword
-    fn scan_identifier(&mut self) -> Result<Token, LexerError> {
+    fn scan_identifier(&mut self) -> Result<TokenRef<'a>, LexerError> {
         let start_pos = self.position();
         let max = self.max_identifier_chars;
         let mut char_count = 0usize;
@@ -1134,7 +1185,7 @@ impl<'a> Lexer<'a> {
         let word = &self.input[start_pos.offset as usize..self.offset as usize];
         let mut upper_buf = [0u8; 32];
         if word.len() > upper_buf.len() || !word.is_ascii() {
-            return Ok(Token::Ident(word.to_owned()));
+            return Ok(TokenRef::Ident(word));
         }
         let upper = &mut upper_buf[..word.len()];
         upper.copy_from_slice(word.as_bytes());
@@ -1258,10 +1309,10 @@ impl<'a> Lexer<'a> {
             "ACK" => Token::Ack,
             "NACK" => Token::Nack,
             "PRIORITY" => Token::Priority,
-            "LPUSH" => Token::Ident("LPUSH".to_string()),
-            "RPUSH" => Token::Ident("RPUSH".to_string()),
-            "LPOP" => Token::Ident("LPOP".to_string()),
-            "RPOP" => Token::Ident("RPOP".to_string()),
+            "LPUSH" => return Ok(TokenRef::Ident("LPUSH")),
+            "RPUSH" => return Ok(TokenRef::Ident("RPUSH")),
+            "LPOP" => return Ok(TokenRef::Ident("LPOP")),
+            "RPOP" => return Ok(TokenRef::Ident("RPOP")),
             "NEIGHBORHOOD" => Token::Neighborhood,
             "SHORTEST_PATH" | "SHORTESTPATH" => Token::ShortestPath,
             "CENTRALITY" => Token::Centrality,
@@ -1327,10 +1378,10 @@ impl<'a> Lexer<'a> {
             "FOLLOWING" => Token::Following,
             "UNBOUNDED" => Token::Unbounded,
             "CURRENT" => Token::Current,
-            _ => Token::Ident(word.to_owned()),
+            _ => return Ok(TokenRef::Ident(word)),
         };
 
-        Ok(token)
+        Ok(TokenRef::Owned(token))
     }
 
     /// Scan less-than variants: <, <=, <>, <-
@@ -1396,7 +1447,7 @@ impl<'a> Lexer<'a> {
                     Ok(Token::Eof)
                 } else {
                     let next = self.next_token_internal()?;
-                    Ok(next.token)
+                    Ok(next.token.into_owned())
                 }
             }
             _ => Ok(Token::Dash),
@@ -1435,7 +1486,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// JSON sub-mode: scan a balanced `{...}` from the current `{`,
-    /// returning a `Spanned(Token::JsonLiteral(raw_text), …)`.
+    /// returning the raw slice including both braces.
     ///
     /// Tracks string boundaries so `{` and `}` inside `"..."` don't
     /// affect the brace counter. Honours `\\`, `\"`, `\\` etc. so an
@@ -1450,7 +1501,7 @@ impl<'a> Lexer<'a> {
     ///   `InString`. Multi-byte UTF-8 sequences after `\u` are handled by
     ///   ordinary char iteration; we don't validate the JSON here, just
     ///   the brace balance.
-    fn scan_json_literal(&mut self, start: Position) -> Result<Spanned, LexerError> {
+    fn scan_json_literal(&mut self, start: Position) -> Result<&'a str, LexerError> {
         let start_offset = self.offset as usize;
         // Consume the opening `{`.
         self.advance();
@@ -1505,7 +1556,6 @@ impl<'a> Lexer<'a> {
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        let end = self.position();
                         let end_offset = self.offset as usize;
                         // Final size check including the trailing `}`.
                         if end_offset - start_offset > JSON_LITERAL_MAX_BYTES {
@@ -1517,8 +1567,7 @@ impl<'a> Lexer<'a> {
                                 start,
                             ));
                         }
-                        let raw = self.input[start_offset..end_offset].to_string();
-                        return Ok(Spanned::new(Token::JsonLiteral(raw), start, end));
+                        return Ok(&self.input[start_offset..end_offset]);
                     }
                 }
                 _ => {}
@@ -1557,6 +1606,68 @@ mod tests {
             .into_iter()
             .map(|s| s.token)
             .collect()
+    }
+
+    #[test]
+    fn borrowed_tokens_keep_source_slices_across_cursor_moves() {
+        let sql = "nome \"preço\" 'São Paulo' {\"id\":1}";
+        let mut lexer = Lexer::new(sql);
+        let name = lexer.next_token_ref().unwrap();
+        let quoted = lexer.next_token_ref().unwrap();
+        let string = lexer.next_token_ref().unwrap();
+        let json = lexer.next_token_ref().unwrap();
+        assert_eq!(lexer.next_token().unwrap().token, Token::Eof);
+        assert_eq!(name.token, TokenRef::Ident("nome"));
+        assert_eq!(quoted.token, TokenRef::QuotedIdent("preço"));
+        assert_eq!(string.token, TokenRef::String("São Paulo"));
+        assert_eq!(json.token, TokenRef::JsonLiteral("{\"id\":1}"));
+        for span in [name, quoted, string, json] {
+            let (text, skip) = match span.token {
+                TokenRef::Ident(s) | TokenRef::JsonLiteral(s) => (s, 0),
+                TokenRef::String(s) | TokenRef::QuotedIdent(s) => (s, 1),
+                TokenRef::Owned(_) => panic!("expected borrowed text"),
+            };
+            let slice = &sql[span.start.offset as usize + skip..span.end.offset as usize - skip];
+            assert!(std::ptr::eq(text, slice));
+        }
+    }
+
+    #[test]
+    fn borrowed_tokens_preserve_escapes_lookahead_and_errors() {
+        for sql in [
+            "/* 🍓 */ SELECT \"a\"\"b\", 'it''s', 'a\\nb', '', 'ab\\q' FROM t",
+            "lpush RpUsH Lpop rpop -- x\n 1..2 + 2e3",
+            "{ \"a\": {\"b\":\"}\"} } {name: 'Ada'}",
+            "α",
+            "naïve 'unterminated",
+            "x {\"a\":",
+            "9223372036854775808",
+        ] {
+            let mut owned = Lexer::new(sql);
+            let mut borrowed = Lexer::new(sql);
+            let mut mixed = Lexer::new(sql);
+            for i in 0.. {
+                let expected = owned.next_token();
+                let actual = borrowed.next_token_ref().map(SpannedRef::into_owned);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+                if i % 3 == 0 {
+                    let peeked = mixed.peek_token().cloned();
+                    assert_eq!(format!("{peeked:?}"), format!("{expected:?}"));
+                    if peeked.is_err() {
+                        break;
+                    }
+                }
+                let next = if i % 3 == 1 {
+                    mixed.next_token()
+                } else {
+                    mixed.next_token_ref().map(SpannedRef::into_owned)
+                };
+                assert_eq!(format!("{next:?}"), format!("{expected:?}"));
+                if expected.is_err() || matches!(expected.unwrap().token, Token::Eof) {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

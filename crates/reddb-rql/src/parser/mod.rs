@@ -139,7 +139,7 @@ pub struct Parser<'a> {
     /// Counter for `?` positional placeholders, numbered 1-based
     /// in source. Unused when mode is `Dollar` or `None`.
     pub(crate) question_count: usize,
-    /// Number of tokens consumed through `advance`.
+    /// Number of tokens consumed, including borrowed INSERT literals.
     pub(crate) tokens_consumed: usize,
     /// Maximum token budget for this parse.
     pub(crate) max_tokens: usize,
@@ -223,8 +223,7 @@ impl<'a> Parser<'a> {
         self.current.start
     }
 
-    /// Advance to next token
-    pub fn advance(&mut self) -> Result<Token, ParseError> {
+    fn count_token(&mut self) -> Result<(), ParseError> {
         self.tokens_consumed += 1;
         if self.tokens_consumed > self.max_tokens {
             return Err(ParseError::token_limit(
@@ -233,6 +232,12 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
+        Ok(())
+    }
+
+    /// Advance to next token
+    pub fn advance(&mut self) -> Result<Token, ParseError> {
+        self.count_token()?;
         let old = std::mem::replace(&mut self.current, self.lexer.next_token()?);
         Ok(old.token)
     }
@@ -259,8 +264,13 @@ impl<'a> Parser<'a> {
 
     /// Consume a specific token or error
     pub fn expect(&mut self, expected: Token) -> Result<Token, ParseError> {
-        if self.check(&expected) {
-            self.advance()
+        self.require(&expected)?;
+        self.advance()
+    }
+
+    fn require(&self, expected: &Token) -> Result<(), ParseError> {
+        if self.check(expected) {
+            Ok(())
         } else {
             Err(ParseError::expected(
                 vec![&expected.to_string()],
