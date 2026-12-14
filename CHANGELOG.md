@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.60.2
+
+### Patch Changes
+
+- [#3390](https://github.com/reddb-io/reddb/pull/3390) [`4afe501`](https://github.com/reddb-io/reddb/commit/4afe5015be298408157471a1c60d28de07e0633c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Let a recovering cluster mirror wait for its snapshot or missing log entries within the existing write timeout. Recheck the range authority before acknowledging a waiting write so a snapshot from a different epoch cannot confirm it.
+
 ## 1.60.1
 
 ### Patch Changes
