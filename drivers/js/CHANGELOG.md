@@ -1,5 +1,7 @@
 # @reddb-io/sdk
 
+## 1.59.1
+
 ## 1.59.0
 
 ### Patch Changes
