@@ -8,16 +8,13 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { alert, type AlertFeedbackRole } from "./alert.variants";
-  import { warnDeprecated } from "./deprecation";
+  import { alert } from "./alert.variants";
   import { feedbackTone, feedbackAnnouncement } from "./core/feedback";
   import type { Tone } from "./tone";
 
   interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "class" | "role" | "title"> {
     /** What the message means: the shared tone vocabulary (ADR 0026). Defaults to `neutral`. */
     tone?: Tone;
-    /** @deprecated Renamed `tone` (ADR 0026); removed next release. */
-    feedback?: AlertFeedbackRole;
     /** Optional visible heading; this is message content, not the native title tooltip. */
     title?: string;
     /** Extra classes, merged over the canonical tone appearance. */
@@ -29,13 +26,9 @@
     children?: Snippet;
   }
 
-  const { tone, feedback, title, class: className, children, ...rest }: Props = $props();
-  const resolvedTone = $derived<Tone>(feedbackTone(tone, feedback));
+  const { tone, title, class: className, children, ...rest }: Props = $props();
+  const resolvedTone = $derived<Tone>(feedbackTone(tone));
   const announcementRole = $derived(feedbackAnnouncement(resolvedTone));
-
-  $effect(() => {
-    if (feedback !== undefined) warnDeprecated("Alert", `feedback="${feedback}"`, `tone="${feedback}"`);
-  });
 </script>
 
 <div

@@ -10,6 +10,19 @@
 use super::*;
 
 impl RedDBRuntime {
+    /// The filesystem holding a local database, excluding caches of remote backends.
+    pub(crate) fn local_volume_bytes(&self) -> Option<(u64, u64)> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let db = self.db();
+            let path = db.path().filter(|_| db.options().remote_backend.is_none())?;
+            let stats = fs2::statvfs(path).ok()?;
+            Some((stats.total_space(), stats.available_space()))
+        }
+        #[cfg(target_family = "wasm")]
+        None
+    }
+
     pub(crate) fn query_budget_scope(&self) -> crate::RedDBResult<super::query_budget::Scope<'_>> {
         super::query_budget::Scope::enter(self.resource_limits(), &self.inner.query_budget_slots)
     }
@@ -35,9 +48,14 @@ impl RedDBRuntime {
     /// the store directly and never calls this method, so legitimate
     /// replica catch-up still works.
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
+        self.check_transaction_write()?;
+        // Refresh lag-based flow control before admission (single atomic load
+        // fast-path when disabled) so a stalled sync replica that stops ACKing
+        // still engages back-pressure without waiting for a /metrics scrape.
+        self.refresh_replication_flow_control();
         self.inner.write_gate.check(kind)?;
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .ensure_pager_writeback_available()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
@@ -135,6 +153,12 @@ impl RedDBRuntime {
         self.inner.node_load_telemetry.snapshot()
     }
 
+    pub(crate) fn node_load_telemetry(
+        &self,
+    ) -> &std::sync::Arc<super::node_load_telemetry::NodeLoadTelemetry> {
+        &self.inner.node_load_telemetry
+    }
+
     /// Issue #742 — consumer presence registry. Heartbeats land here
     /// from `QUEUE READ` (and, in a follow-up slice, an explicit
     /// `QUEUE HEARTBEAT` command); Red UI and `red.queue_consumers`
@@ -221,7 +245,7 @@ impl RedDBRuntime {
     /// Walks `red.queue.meta` live so the gauge cannot drift from
     /// the source of truth.
     pub fn queue_pending_counts(&self) -> Vec<((String, String), u64)> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         crate::runtime::impl_queue::pending_counts_by_group(store.as_ref())
             .into_iter()
             .collect()
@@ -276,7 +300,8 @@ impl RedDBRuntime {
         if limit == 0 {
             return Ok(());
         }
-        let Some(path) = self.inner.db.path() else {
+        let db = self.db();
+        let Some(path) = db.path() else {
             return Ok(());
         };
         let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -335,6 +360,7 @@ impl RedDBRuntime {
         // Periodic maintenance can checkpoint too. Drain it before the final
         // flush so no worker can append a fresh ownership epoch after this
         // method has reported a closed, checkpointed source to its caller.
+        self.stop_replica_loop();
         if let Some(background_tasks) = &self.background_tasks {
             background_tasks.shutdown();
         }
@@ -344,7 +370,10 @@ impl RedDBRuntime {
         // disk before exit so a future restore has the latest tail.
         // The remote upload is gated separately so a lost-lease writer
         // doesn't clobber the new holder's state on its way out.
-        let flush_res = self.inner.db.flush_local_only();
+        if let Some(repl) = self.primary_replication() {
+            repl.flush_dirty_slots();
+        }
+        let flush_res = self.db().flush_local_only();
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();
         if let Err(err) = &flush_res {
@@ -361,19 +390,48 @@ impl RedDBRuntime {
                 error = %lease_err,
                 "graceful_shutdown: remote upload skipped — lease not held"
             );
-        } else if let Err(err) = self.publish_remote_snapshot() {
-            tracing::error!(
-                target: "reddb::lifecycle",
-                error = %err,
-                "graceful_shutdown: remote upload failed"
-            );
+        } else {
+            // Generation mode: archive every committed frame and verify it
+            // landed before anything else, so sleep/move loses nothing even
+            // if the final generation upload below fails.
+            let mut publish = true;
+            if let Some(archive) = self.serverless_wal_archive() {
+                let flush = archive.flush_for_shutdown(self);
+                match (&flush.archived_lsn, &flush.error) {
+                    (Some(archived_lsn), _) => tracing::info!(
+                        target: "reddb::serverless::archive",
+                        archived_lsn,
+                        "graceful_shutdown: WAL archive flushed and verified"
+                    ),
+                    (None, error) => tracing::error!(
+                        target: "reddb::serverless::archive",
+                        error = error.as_deref().unwrap_or("unknown"),
+                        "graceful_shutdown: WAL archive flush failed"
+                    ),
+                }
+                // The verified WAL already makes the sleep lossless; skip
+                // the full-store upload unless the head needs a generation.
+                publish = flush.generation_needed;
+            }
+            if !publish {
+                tracing::info!(
+                    target: "reddb::serverless::archive",
+                    "graceful_shutdown: final generation skipped; archived WAL covers every commit"
+                );
+            } else if let Err(err) = self.publish_remote_snapshot() {
+                tracing::error!(
+                    target: "reddb::lifecycle",
+                    error = %err,
+                    "graceful_shutdown: remote upload failed"
+                );
+            }
         }
 
         // Optional final backup. Skipped silently when no remote
         // backend is configured — `trigger_backup()` returns Err
         // anyway in that case, but logging it as a shutdown failure
         // would be misleading on a standalone (no-backend) runtime.
-        if backup_on_shutdown && self.inner.db.remote_backend.is_some() {
+        if backup_on_shutdown && self.inner.db.snapshot().remote_backend.is_some() {
             // The trigger_backup gate now reads `WriteKind::Backup`,
             // which a replica/read_only instance refuses. That's
             // intentional — replicas don't drive backups; only the

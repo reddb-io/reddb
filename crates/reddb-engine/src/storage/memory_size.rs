@@ -37,8 +37,12 @@ pub fn canonical_heap_bytes(key: &reddb_types::CanonicalKey) -> usize {
     match key {
         CanonicalKey::Text(_, value) => value.len(),
         CanonicalKey::Bytes(_, value) => value.len(),
-        CanonicalKey::PairTextU64(_, value, _) => value.len(),
-        CanonicalKey::PairTextText(_, first, second) => first.len().saturating_add(second.len()),
+        CanonicalKey::PairTextU64(_, pair) => {
+            std::mem::size_of::<(String, u64)>().saturating_add(pair.0.len())
+        }
+        CanonicalKey::PairTextText(_, pair) => std::mem::size_of::<(String, String)>()
+            .saturating_add(pair.0.len())
+            .saturating_add(pair.1.len()),
         _ => 0,
     }
 }
@@ -110,19 +114,23 @@ fn scalar_heap_bytes(value: &Value) -> usize {
         Value::Text(value) => value.len(),
         Value::Blob(value) | Value::Json(value) | Value::Secret(value) => value.len(),
         Value::Vector(value) => std::mem::size_of_val(value.as_slice()),
+        Value::VectorRef(value, _) | Value::RowRef(value, _) | Value::DocRef(value, _) => {
+            value.len().saturating_add(2 * std::mem::size_of::<usize>())
+        }
         Value::NodeRef(value)
         | Value::EdgeRef(value)
-        | Value::VectorRef(value, _)
-        | Value::RowRef(value, _)
-        | Value::DocRef(value, _)
         | Value::TableRef(value)
         | Value::Email(value)
         | Value::Url(value)
         | Value::Password(value)
         | Value::DecimalText(value)
         | Value::AssetCode(value) => value.len(),
-        Value::KeyRef(collection, key) => collection.len().saturating_add(key.len()),
-        Value::Money { asset_code, .. } => asset_code.len(),
+        Value::KeyRef(pair) => std::mem::size_of::<(String, String)>()
+            .saturating_add(pair.0.len())
+            .saturating_add(pair.1.len()),
+        Value::Money(money) => {
+            std::mem::size_of::<reddb_types::MoneyValue>().saturating_add(money.asset_code.len())
+        }
         _ => 0,
     }
 }
@@ -144,7 +152,7 @@ pub fn entity_bytes(entity: &UnifiedEntity) -> usize {
                     .saturating_add(64)
                     .saturating_add(value_heap_bytes(value))
             });
-            columns.saturating_add(row.named.as_ref().map_or(0, named_fields_bytes))
+            columns.saturating_add(row.named.as_deref().map_or(0, named_fields_bytes))
         }
         EntityData::Node(node) => {
             named_fields_bytes(&node.properties).saturating_add(match &entity.kind {

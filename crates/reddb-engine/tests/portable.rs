@@ -563,13 +563,15 @@ fn result_cache_format_fences_both_paged_storage_profiles() {
             .expect("fence both copies");
         let bytes = pager
             .with_file(|file| file.durable.borrow().clone())
-            .unwrap();
+            .expect("read the fenced superblock copies");
         for copy in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
             let start = copy * PAGED_SUPERBLOCK_SLOT_SIZE;
             let slot = &bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
             assert!(reddb_file::paged_superblock_slot_generation(slot, copy).is_some());
             assert_eq!(
-                reddb_file::decode_database_header(slot).unwrap().version,
+                reddb_file::decode_database_header(slot)
+                    .expect("decode fenced header")
+                    .version,
                 version
             );
         }
@@ -622,6 +624,78 @@ fn capability_fence_preserves_result_cache_storage_profile() {
             disk_residency
         );
         assert_eq!(header.requires_disk_residency(), disk_residency);
+    }
+}
+
+#[test]
+fn partial_writeback_persists_only_the_budget_and_fences_failures() {
+    use reddb_engine::storage::{
+        page::{PageType, PAGE_SIZE},
+        pager::{Pager, PagerConfig, WalBarrier},
+    };
+    use std::cell::Cell;
+
+    struct Barrier(Cell<u64>);
+    impl WalBarrier for Barrier {
+        fn flush_until(&self, lsn: u64) -> std::io::Result<()> {
+            self.0.set(lsn);
+            Ok(())
+        }
+        fn unpublished_reservation(&self, _: u32) -> bool {
+            true
+        }
+    }
+    let open = || {
+        let pager = Pager::open_owned(
+            pager::MemoryFile::default(),
+            "partial.rdb".into(),
+            PagerConfig::default(),
+            Barrier(Cell::new(0)),
+            true,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let mut page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            page.set_lsn(42);
+            pager.write_page(page.page_id(), page).unwrap();
+        }
+        pager
+            .with_file(|f| f.operations.borrow_mut().clear())
+            .unwrap();
+        pager
+    };
+    let pager = open();
+    assert_eq!(pager.flush_some_dirty(0).unwrap(), 0);
+    assert_eq!(pager.flush_some_dirty(2).unwrap(), 2);
+    assert_eq!(pager.wal_barrier().0.get(), 42);
+    assert_eq!(pager.dirty_page_count(), 1);
+    pager
+        .with_file(|f| {
+            let ops = f.operations.borrow();
+            assert_eq!(ops.last(), Some(&pager::Operation::Sync));
+            for op in &*ops {
+                if let pager::Operation::Write(offset, _) = op {
+                    assert!(
+                        *offset
+                            >= u64::from(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE)
+                                * PAGE_SIZE as u64
+                    );
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(pager.flush_some_dirty(2).unwrap(), 1);
+    assert_eq!(pager.flush_some_dirty(2).unwrap(), 0);
+    pager.sync().unwrap();
+
+    for fault in [1, 2] {
+        let pager = open();
+        pager.with_file(|f| f.fail_at = Some(fault)).unwrap();
+        assert!(pager.flush_some_dirty(1).is_err());
+        assert!(
+            pager.sync().is_err(),
+            "failed write or sync must fence publication"
+        );
     }
 }
 
@@ -1247,6 +1321,77 @@ fn portable_storage_conformance() {
         eprintln!("{name}");
         run();
     }
+}
+
+#[test]
+fn checkpoint_combines_only_adjacent_unpublished_pages() {
+    use reddb_engine::storage::{
+        page::{PageType, PAGE_SIZE},
+        pager::{Pager, PagerConfig, WalBarrier},
+    };
+    struct Reserved;
+    impl WalBarrier for Reserved {
+        fn flush_until(&self, _: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn unpublished_reservation(&self, _: u32) -> bool {
+            true
+        }
+    }
+    let pager = Pager::open_owned(
+        pager::MemoryFile::default(),
+        "runs.rdb".into(),
+        PagerConfig::default(),
+        Reserved,
+        true,
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+        ids.push(page.page_id());
+        pager.write_page(page.page_id(), page).unwrap();
+    }
+    pager.sync().unwrap();
+    let gap = ids[2] as usize * PAGE_SIZE;
+    let original = pager
+        .with_file(|f| {
+            f.operations.borrow_mut().clear();
+            f.bytes.borrow()[gap..gap + PAGE_SIZE].to_vec()
+        })
+        .unwrap();
+    for i in [4, 0, 3, 1] {
+        let mut page = pager.read_page(ids[i]).unwrap();
+        page.set_lsn(10 + i as u64);
+        pager.write_page(ids[i], page).unwrap();
+    }
+    pager.sync().unwrap();
+    pager
+        .with_file(|f| {
+            let ops = f.operations.borrow();
+            for i in [0, 3] {
+                let offset = u64::from(ids[i]) * PAGE_SIZE as u64;
+                assert!(
+                    ops.contains(&pager::Operation::Write(offset, 2 * PAGE_SIZE)),
+                    "{ops:?}"
+                );
+            }
+            assert_eq!(ops.last(), Some(&pager::Operation::Sync));
+            assert_eq!(f.bytes.borrow()[gap..gap + PAGE_SIZE], original);
+            let start = u64::from(ids[0]) * PAGE_SIZE as u64;
+            f.fail_write_range = Some(start..start + 1);
+        })
+        .unwrap();
+
+    // A short write in a combined run must fence all later writes until recovery.
+    for &id in &ids[..3] {
+        let mut page = pager.read_page(id).unwrap();
+        page.set_lsn(20);
+        pager.write_page(id, page).unwrap();
+    }
+    assert!(pager.sync().is_err());
+    assert!(pager.check_writeback_available().is_err());
+    assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
 }
 
 #[test]

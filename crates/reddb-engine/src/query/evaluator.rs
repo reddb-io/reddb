@@ -178,6 +178,8 @@ pub enum EvalError {
         reason: String,
     },
     InvalidRegularExpression,
+    InvalidTextFunctionArgument(&'static str),
+    InvalidArrayFunctionArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
@@ -196,6 +198,7 @@ impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EvalError::UnknownColumn(field) => write!(f, "unknown column: {field:?}"),
+            EvalError::InvalidArrayFunctionArgument(reason) => f.write_str(reason),
             EvalError::UnboundParameter(idx) => {
                 write!(f, "unbound query parameter: ${idx}")
             }
@@ -227,6 +230,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
             EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
+            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
             EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
@@ -352,6 +356,22 @@ fn eval_binary(
     // and short-circuit on Null *after* type-checking; arithmetic /
     // comparison / concat short-circuit before dispatch.
     let l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
+    if op == BinOp::Eq {
+        if let Some(array) = rhs.any_array_operand() {
+            let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
+            if !matches!(array, Value::Null | Value::Array(_)) {
+                return Err(EvalError::OperatorMismatch {
+                    op,
+                    lhs: l.data_type(),
+                    rhs: array.data_type(),
+                });
+            }
+            let result = super::runtime::values::equal_any(&l, &array, |left, right| {
+                Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
+            })?;
+            return Ok(result.map_or(Value::Null, Value::Boolean));
+        }
+    }
     let r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
 
     match op {
@@ -745,6 +765,20 @@ fn eval_cast(
     if src == target {
         return Ok(v);
     }
+    if let (Value::Text(text), DataType::Json) = (&v, target) {
+        return reddb_types::coerce::cast_text_to_sql_json(text).map_err(|reason| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason,
+            }
+        });
+    }
+    if target == DataType::Text {
+        if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
+            return Ok(Value::text(text));
+        }
+    }
     coerce_via_catalog(&v, src, target, None).map_err(|reason| EvalError::CastFailed {
         from: src,
         to: target,
@@ -796,6 +830,52 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    let sql_name = name.to_ascii_uppercase();
+    if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+        return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
+    if reddb_rql::sql_lowering::is_sql_temporal_function(&sql_name) {
+        return super::runtime::temporal::sql_temporal_function(&sql_name, &arg_values).ok_or_else(
+            || EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            },
+        );
+    }
+    if sql_name == "ILIKE" {
+        return super::runtime::filter::evaluate_ilike(&arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
+    if sql_name == "__COLLATE_C" {
+        return match arg_values.as_slice() {
+            [value @ (Value::Text(_) | Value::Null)] => Ok(value.clone()),
+            _ => Err(EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }),
+        };
+    }
+    if reddb_types::sql_array::is_array_function(name) {
+        return reddb_types::sql_array::evaluate_array_function(name, &arg_values)
+            .map_err(EvalError::InvalidArrayFunctionArgument);
+    }
+    if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
+        return function
+            .evaluate(&arg_values)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.to_owned(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            });
+    }
     if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         return match arg_values.as_slice() {
             [Value::Text(text), Value::Text(pattern)] => row
@@ -898,6 +978,19 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 args: vec![other.data_type()],
             }),
         },
+        "STARTS_WITH" | "STRPOS" => super::runtime::text::postgres_text_search(name, args)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.into(),
+                args: args.iter().map(Value::data_type).collect(),
+            }),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::runtime::text::postgres_text_function(name, args)
+                .map_err(EvalError::InvalidTextFunctionArgument)?
+                .ok_or_else(|| EvalError::UnknownFunction {
+                    name: name.into(),
+                    args: args.iter().map(Value::data_type).collect(),
+                })
+        }
         "OCTET_LENGTH" => match &args[0] {
             Value::Text(s) => Ok(Value::Integer(s.len() as i64)),
             Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),

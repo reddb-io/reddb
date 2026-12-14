@@ -254,7 +254,7 @@ impl BootedNode {
             // Every listener is accounted for now, so the HTTP surfaces built
             // below snapshot a complete `/health` transport view.
             context.readiness = readiness;
-            let shared_grpc = build_shared_grpc_server(&context, &transports);
+            let shared_grpc = build_shared_grpc_server(&context, &transports)?;
             context.grpc_server = shared_grpc;
             let mut primary: Option<TransportFuture> = None;
             for bound in transports {
@@ -418,6 +418,9 @@ pub fn bootstrap_server(config: ServerCommandConfig) -> Result<BootedNode, Strin
 
 /// The only process-level server run path.
 pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
+    if config.role == "witness" {
+        return run_witness_server(config);
+    }
     let Some(shape) = ServerShape::detect(&config) else {
         return Err("at least one server bind address must be configured".to_string());
     };
@@ -701,8 +704,8 @@ fn bind_degrading_listener(
 fn build_shared_grpc_server(
     context: &ServeContext,
     transports: &[BoundTransport],
-) -> Option<RedDBGrpcServer> {
-    let bind_addr = transports
+) -> Result<Option<RedDBGrpcServer>, String> {
+    let Some(bind_addr) = transports
         .iter()
         .find(|bound| bound.descriptor.kind == TransportKind::Grpc)
         .or_else(|| {
@@ -710,15 +713,221 @@ fn build_shared_grpc_server(
                 .iter()
                 .find(|bound| bound.descriptor.kind == TransportKind::GrpcTls)
         })
-        .map(|bound| bound.descriptor.bind_addr.clone())?;
-    Some(RedDBGrpcServer::with_options(
+        .map(|bound| bound.descriptor.bind_addr.clone())
+    else {
+        return Ok(None);
+    };
+    let grpc = RedDBGrpcServer::with_options(
         context.runtime.clone(),
         GrpcServerOptions {
-            bind_addr,
+            bind_addr: bind_addr.clone(),
             tls: None,
         },
         context.auth_store.clone(),
-    ))
+    );
+    let http_addr = transports
+        .iter()
+        .find(|bound| bound.descriptor.kind == TransportKind::Http)
+        .map(|bound| format!("http://{}", bound.descriptor.bind_addr))
+        .unwrap_or_default();
+    let wire_addr = transports
+        .iter()
+        .find(|bound| bound.descriptor.kind == TransportKind::Wire)
+        .map(|bound| bound.descriptor.bind_addr.clone())
+        .unwrap_or_default();
+    attach_env_supervisor(
+        grpc,
+        &context.runtime,
+        &bind_addr,
+        &http_addr,
+        &wire_addr,
+    ).map(Some)
+}
+
+fn attach_env_supervisor(
+    grpc: RedDBGrpcServer,
+    runtime: &RedDBRuntime,
+    bind_addr: &str,
+    http_addr: &str,
+    redwire_addr: &str,
+) -> Result<RedDBGrpcServer, String> {
+    let default_node_id = runtime.node_id();
+    let managed = std::env::var_os("REDDB_CLUSTER_VOTERS").is_some();
+    let default_advertise = format!("http://{bind_addr}");
+    let profile = runtime.db().options().replication.failover_profile;
+
+    // Phase C: Sharded multi-writer cluster mode (`REDDB_TOPOLOGY=cluster` or
+    // `REDDB_CLUSTER_PEERS` configured).
+    match crate::cluster::ClusterConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        http_addr,
+        redwire_addr,
+    ) {
+        Ok(Some(cluster_cfg)) => {
+            let sup_peers: Vec<_> = cluster_cfg
+                .peers
+                .iter()
+                .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
+                .collect();
+            let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                cluster_cfg.node_id.clone(),
+                cluster_cfg.grpc_advertise_addr.clone(),
+                sup_peers,
+                profile,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let env_sup = crate::replication::supervisor::SupervisorConfig::from_env(
+                &cluster_cfg.node_id,
+                &cluster_cfg.grpc_advertise_addr,
+                profile,
+                true,
+            );
+            if let Some(env_sup) = if managed { env_sup? } else { env_sup.ok().flatten() } {
+                sup_cfg.heartbeat_interval_ms = env_sup.heartbeat_interval_ms;
+                sup_cfg.election_timeout_base_ms = env_sup.election_timeout_base_ms;
+                sup_cfg.election_timeout_jitter_ms = env_sup.election_timeout_jitter_ms;
+                sup_cfg.lease_window_ms = env_sup.lease_window_ms;
+                sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
+                sup_cfg.shared_secret = env_sup.shared_secret;
+            }
+            let inventory = if managed {
+                Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
+            } else {
+                None
+            };
+            let supervisor = crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
+                runtime.clone(), sup_cfg, inventory,
+            );
+            let coordinator = crate::cluster::LiveClusterCoordinator::new(
+                cluster_cfg,
+                Arc::clone(&supervisor),
+            );
+            coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
+            tracing::info!(
+                target: "reddb::cluster",
+                node_id = %coordinator.node_id(),
+                cluster_id = %coordinator.cluster_id(),
+                peers = coordinator.config().peers.len(),
+                managed,
+                rf = coordinator.config().replication_factor,
+                "sharded multi-writer cluster coordinator attached"
+            );
+            return Ok(grpc.with_supervisor(supervisor));
+        }
+        Ok(None) if managed => return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into()),
+        Err(err) if managed => return Err(err),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::error!(
+                target: "reddb::cluster",
+                error = %err,
+                "invalid cluster environment configuration; cluster coordinator disabled"
+            );
+        }
+    }
+
+    Ok(match crate::replication::supervisor::SupervisorConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        profile,
+        false,
+    ) {
+        Ok(Some(sup_cfg)) => {
+            let supervisor =
+                crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
+            grpc.with_supervisor(supervisor)
+        }
+        Ok(None) => grpc,
+        Err(err) => {
+            tracing::error!(
+                target: "reddb::replication::supervisor",
+                error = %err,
+                "invalid supervisor environment configuration; supervisor disabled"
+            );
+            grpc
+        }
+    })
+}
+
+/// Boot a vote-only Witness node (`--role witness`, ADR 0030).
+///
+/// Structurally never constructs [`RedDBRuntime`], never opens a `.rdb` file,
+/// and mounts ONLY `reddb.supervisor.v1.RedDbSupervisor` on the gRPC listener.
+fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
+    let bind_addr = config
+        .grpc_bind_addr
+        .clone()
+        .or_else(|| config.grpc_tls_bind_addr.clone())
+        .or_else(|| config.router_bind_addr.clone())
+        .unwrap_or_else(|| ServerTransport::Grpc.default_bind_addr().to_string());
+    let state_dir = config
+        .path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("reddb-witness-state"));
+    let tls = match (&config.grpc_tls_cert, &config.grpc_tls_key) {
+        (Some(cert), Some(key)) => {
+            let cert_pem = std::fs::read(cert)
+                .map_err(|err| format!("read witness TLS cert {}: {err}", cert.display()))?;
+            let key_pem = std::fs::read(key)
+                .map_err(|err| format!("read witness TLS key {}: {err}", key.display()))?;
+            let client_ca_pem = config
+                .grpc_tls_client_ca
+                .as_ref()
+                .map(|ca| {
+                    std::fs::read(ca)
+                        .map_err(|err| format!("read witness client CA {}: {err}", ca.display()))
+                })
+                .transpose()?;
+            Some(crate::GrpcTlsOptions {
+                cert_pem,
+                key_pem,
+                client_ca_pem,
+            })
+        }
+        _ => None,
+    };
+
+    let default_node_id = format!("witness-{}", std::process::id());
+    let default_advertise = format!(
+        "{}://{bind_addr}",
+        if tls.is_some() { "https" } else { "http" }
+    );
+    let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        crate::replication::FailoverProfile::BALANCED,
+        true,
+    )?
+    .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
+    let supervisor =
+        crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|err| format!("bind witness gRPC listener {bind_addr}: {err}"))?;
+    let witness_server = crate::grpc::WitnessGrpcServer::new(
+        supervisor,
+        GrpcServerOptions {
+            bind_addr: bind_addr.clone(),
+            tls,
+        },
+    );
+
+    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(config.workers.unwrap_or(2).clamp(1, 4))
+        .build()
+        .map_err(|err| format!("witness tokio runtime: {err}"))?;
+
+    tracing::info!(
+        target: "reddb::replication::witness",
+        bind = %bind_addr,
+        state_dir = %state_dir.display(),
+        node_id = %witness_server.supervisor().node_id(),
+        "witness supervisor online (no data plane)"
+    );
+    tokio_runtime
+        .block_on(witness_server.serve_on(listener))
+        .map_err(|err| format!("witness gRPC server: {err}"))
 }
 
 /// Build the future that serves one bound transport for the node's lifetime.
@@ -742,15 +951,22 @@ fn serve_transport(
             let http_server =
                 build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let http_server = apply_http_limits(http_server, config, runtime);
+            let http_server = apply_websocket_allowed_origins(http_server, config);
             let http_server = apply_ui_bundle(http_server, config)?;
-            let grpc_server = RedDBGrpcServer::with_options(
-                runtime.clone(),
-                GrpcServerOptions {
-                    bind_addr: bind_addr.clone(),
-                    tls: None,
-                },
-                auth_store.clone(),
-            );
+            let grpc_server = attach_env_supervisor(
+                RedDBGrpcServer::with_options(
+                    runtime.clone(),
+                    GrpcServerOptions {
+                        bind_addr: bind_addr.clone(),
+                        tls: None,
+                    },
+                    auth_store.clone(),
+                ),
+                runtime,
+                &bind_addr,
+                &format!("http://{bind_addr}"),
+                &bind_addr,
+            )?;
             let wire_runtime = Arc::new(runtime.clone());
             let cpus = rt_config.available_cpus;
             let workers = *worker_threads;
@@ -780,6 +996,7 @@ fn serve_transport(
                 readiness.clone(),
             );
             let server = apply_http_limits(server, config, runtime);
+            let server = apply_websocket_allowed_origins(server, config);
             let server = apply_ui_bundle(server, config)?;
             Ok(Box::pin(async move {
                 tracing::info!(transport = "http", bind = %bind_addr, "listener online");
@@ -796,6 +1013,7 @@ fn serve_transport(
         ) => {
             let server = build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let server = apply_http_limits(server, config, runtime);
+            let server = apply_websocket_allowed_origins(server, config);
             Ok(Box::pin(async move {
                 tracing::info!(
                     transport = "https",
@@ -883,7 +1101,15 @@ fn serve_transport(
             let pg_runtime = Arc::new(runtime.clone());
             Ok(Box::pin(async move {
                 let listener = into_tokio_listener(listener)?;
+                let scram_auth = match std::env::var("REDDB_PG_AUTH_METHOD").as_deref() {
+                    Ok("password") | Err(std::env::VarError::NotPresent) => false,
+                    Ok("scram-sha-256") => true,
+                    _ => {
+                        return Err("REDDB_PG_AUTH_METHOD must be password or scram-sha-256".into())
+                    }
+                };
                 let pg_config = crate::wire::PgWireConfig {
+                    scram_auth,
                     bind_addr,
                     tls,
                     ..Default::default()

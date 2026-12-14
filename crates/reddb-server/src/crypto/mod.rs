@@ -1,8 +1,7 @@
 pub mod aes_gcm;
 pub mod const_time;
 pub mod hmac;
-#[path = "os-random.rs"]
-pub mod os_random;
+pub use reddb_crypto::os_random;
 pub mod page_encryption;
 pub mod sha256;
 pub mod uuid;

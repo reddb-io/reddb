@@ -97,4 +97,4 @@ single unmasked match.
 | `max_input_bytes`      | 1 MiB      |
 | `max_identifier_chars` | 256        |
 
-See `docs/security/parser-limits.md` for rationale.
+See `docs/legacy/security/parser-limits.md` for rationale.

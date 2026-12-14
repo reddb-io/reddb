@@ -33,13 +33,16 @@ impl RedDBRuntime {
         query: &CreateTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         if query.collection_model != CollectionModel::Table {
-            if query
-                .columns
-                .iter()
-                .any(|column| column.generated.is_some() || column.check.is_some())
-            {
+            if query.columns.iter().any(|column| {
+                column.generated.is_some() || column.check.is_some() || column.identity.is_some()
+            }) {
                 return Err(RedDBError::Query(
                     "schema expressions currently require TABLE collections".to_string(),
+                ));
+            }
+            if !query.foreign_keys.is_empty() {
+                return Err(RedDBError::Query(
+                    "foreign keys require a declared SQL table".into(),
                 ));
             }
             return self.execute_create_keyed_collection(raw_query, query);
@@ -48,7 +51,7 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         analyze_create_table(query).map_err(|err| RedDBError::Query(err.to_string()))?;
         // Reject an AI policy that wires a provider/model to a modality it
         // cannot serve — fail at DDL time, before the collection exists,
@@ -57,10 +60,15 @@ impl RedDBRuntime {
             validate_ai_policy_modalities(policy)?;
         }
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
-            query.columns.iter().map(|column| column.name.as_str()),
+            query
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .filter(|name| !crate::reserved_fields::is_sql_timestamp_column(name)),
             &format!("table '{}'", query.name),
         )?;
         // Check if the collection already exists.
+        let publication = store.vault_publication_lock.lock();
         let exists = store.get_collection(&query.name).is_some();
         if exists {
             if query.if_not_exists {
@@ -78,35 +86,90 @@ impl RedDBRuntime {
 
         // Build and validate the contract before mutating storage so invalid
         // SQL types / duplicate columns do not leave partial side effects.
-        let contract = collection_contract_from_create_table(query)?;
+        let mut contract = collection_contract_from_create_table(query)?;
+        if let Some(table) = &mut contract.table_def {
+            for column in &mut table.columns {
+                if column.metadata.contains_key("identity_generation") {
+                    column.metadata.insert(
+                        "identity_sequence".into(),
+                        crate::crypto::uuid::Uuid::new_v4().to_string(),
+                    );
+                }
+            }
+        }
+        self.validate_foreign_key_definition(&contract, query.tenant_by.as_deref())?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
-        // Create the collection.
-        store
-            .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !query.foreign_keys.is_empty() {
+            self.db()
+                .fence_contract_capabilities(reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        let replicated_tenant_column = query
+            .tenant_by
+            .as_ref()
+            .filter(|_| self.primary_replication().is_some());
+        let partition = query.partition_by.as_ref().map(|spec| {
+            let kind = match spec.kind {
+                reddb_rql::ast::PartitionKind::Range => "range",
+                reddb_rql::ast::PartitionKind::List => "list",
+                reddb_rql::ast::PartitionKind::Hash => "hash",
+            };
+            (kind, &spec.column)
+        });
+        if replicated_tenant_column.is_none() {
+            // Make tenancy durable and visible before publishing the collection.
+            if let Some(column) = &query.tenant_by {
+                store.try_set_config_tree(
+                    &format!("tenant_tables.{}.column", query.name),
+                    &crate::serde_json::Value::String(column.clone()),
+                )?;
+                self.install_tenant_policy(&query.name, column);
+            }
+            store
+                .create_collection(&query.name)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         for subscription in &contract.subscriptions {
             ensure_event_target_queue(self, &subscription.target_queue)?;
         }
-        if let Some(default_ttl_ms) = query.default_ttl_ms {
+        let pk_columns = contract
+            .table_def
+            .as_ref()
+            .map(|table| table.primary_key.clone())
+            .unwrap_or_default();
+        let owner = crate::runtime::impl_core::current_tenant();
+        if let Some(column) = replicated_tenant_column {
+            self.create_replicated_tenant_table(
+                contract,
+                crate::replication::logical::CatalogCreateOptions {
+                    owner,
+                    tenant_column: Some(column.clone()),
+                    partition: partition.map(|(kind, column)| (kind.into(), column.clone())),
+                },
+            )?;
+        } else {
+            if let Some(default_ttl_ms) = query.default_ttl_ms {
+                self.inner
+                    .db.snapshot()
+                    .set_collection_default_ttl_ms(&query.name, default_ttl_ms);
+            }
             self.inner
-                .db
-                .set_collection_default_ttl_ms(&query.name, default_ttl_ms);
+                .db.snapshot()
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if let Some(tenant_id) = owner {
+                store.set_config_tree(
+                    &format!("collection_tenants.{}", query.name),
+                    &crate::serde_json::Value::String(tenant_id),
+                );
+            }
+            self.inner
+                .db.snapshot()
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        self.inner
-            .db
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
-        self.inner
-            .db
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        drop(publication);
         self.refresh_table_planner_stats(&query.name);
         self.invalidate_result_cache();
         // Issue #120 — feed the create into the schema-vocabulary
@@ -127,38 +190,23 @@ impl RedDBRuntime {
         // clause, stamp the partition config into `red.config` under
         // `partition.{table}.{by,column}`. Children are registered separately
         // via `ALTER TABLE parent ATTACH PARTITION child ...`.
-        if let Some(spec) = &query.partition_by {
-            let kind_str = match spec.kind {
-                reddb_rql::ast::PartitionKind::Range => "range",
-                reddb_rql::ast::PartitionKind::List => "list",
-                reddb_rql::ast::PartitionKind::Hash => "hash",
-            };
+        if let Some((kind, column)) = partition.filter(|_| replicated_tenant_column.is_none()) {
             store.set_config_tree(
                 &format!("partition.{}.by", query.name),
-                &crate::serde_json::Value::String(kind_str.to_string()),
+                &crate::serde_json::Value::String(kind.to_string()),
             );
             store.set_config_tree(
                 &format!("partition.{}.column", query.name),
-                &crate::serde_json::Value::String(spec.column.clone()),
+                &crate::serde_json::Value::String(column.clone()),
             );
         }
 
-        // Table-scoped multi-tenancy (Phase 2.5.4).
-        //
-        // `CREATE TABLE t (...) TENANT BY (col)` declaration:
-        //   1. Persists the `tenant_tables.{table}.column` marker so
-        //      INSERTs can auto-fill and future opens re-hydrate.
-        //   2. Registers the table in the in-memory `tenant_tables`
-        //      HashMap used by the DML auto-fill path.
-        //   3. Installs an implicit RLS policy equivalent to
-        //      `USING (col = CURRENT_TENANT())` across all actions.
-        //   4. Flips `rls_enabled_tables` on so the policy applies.
-        if let Some(col) = &query.tenant_by {
-            store.set_config_tree(
-                &format!("tenant_tables.{}.column", query.name),
-                &crate::serde_json::Value::String(col.clone()),
-            );
-            self.register_tenant_table(&query.name, col);
+        if !pk_columns.is_empty() {
+            self.ensure_primary_key_index(&query.name, &pk_columns);
+        }
+
+        if let Some(column) = &query.tenant_by {
+            self.ensure_tenant_index(&query.name, column);
         }
 
         let ttl_suffix = query
@@ -191,7 +239,10 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
+        let replicate_kv =
+            query.collection_model == CollectionModel::Kv && self.primary_replication().is_some();
+        let _publication = replicate_kv.then(|| store.vault_publication_lock.lock());
         let label = polymorphic_resolver::model_name(query.collection_model);
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
@@ -211,9 +262,11 @@ impl RedDBRuntime {
             self.reject_vault_transaction()?;
             self.provision_vault_key_material(&query.name, query.vault_own_master_key)?;
         }
-        store
-            .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !replicate_kv {
+            store
+                .create_collection(&query.name)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         if query.collection_model == CollectionModel::Vault {
             let key_scope = if query.vault_own_master_key {
                 "own"
@@ -253,7 +306,7 @@ impl RedDBRuntime {
             }
             if let Some(raw_retention_ms) = query.default_ttl_ms {
                 self.inner
-                    .db
+                    .db.snapshot()
                     .set_collection_default_ttl_ms(&query.name, raw_retention_ms);
                 store.set_config_tree(
                     &format!("metrics.{}.raw_retention_ms", query.name),
@@ -296,20 +349,25 @@ impl RedDBRuntime {
             )
         };
         contract.description = query.description.clone();
-        self.inner
-            .db
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
+        if replicate_kv {
+            self.create_replicated_kv(contract, crate::runtime::impl_core::current_tenant())?;
+        } else {
+            self.inner
+                .db.snapshot()
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
+                store.set_config_tree(
+                    &format!("collection_tenants.{}", query.name),
+                    &crate::serde_json::Value::String(tenant_id),
+                );
+            }
+            self.inner
+                .db.snapshot()
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        self.inner
-            .db
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        drop(_publication);
         self.invalidate_result_cache();
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
@@ -341,7 +399,7 @@ impl RedDBRuntime {
         name: &str,
         outputs: &[crate::catalog::AnalyticsOutput],
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_some() {
             return Ok(());
         }
@@ -364,13 +422,15 @@ impl RedDBRuntime {
             analytics_config,
         );
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner
-            .db
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !self.inner.db.snapshot().contract_save_publishes_immediately() {
+            self.inner
+                .db.snapshot()
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         self.invalidate_result_cache_process_only();
         Ok(())
     }
@@ -400,10 +460,10 @@ impl RedDBRuntime {
                 };
                 let result = self.execute_create_vector(raw_query, &create)?;
                 if let Some(description) = &query.description {
-                    if let Some(mut contract) = self.inner.db.collection_contract(&query.name) {
+                    if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
                         contract.description = Some(description.clone());
                         self.inner
-                            .db
+                            .db.snapshot()
                             .save_collection_contract(contract)
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
                         self.schema_vocabulary_sync_descriptions(&query.name);
@@ -415,17 +475,17 @@ impl RedDBRuntime {
                 // TurboExtent) is lazily materialised by
                 // `RedDB::turbo_state` on first INSERT/SEARCH so the
                 // marker is the only thing that needs to survive.
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
                 self.inner
-                    .db
+                    .db.snapshot()
                     .persist_metadata()
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 // Eagerly construct the state so the TurboExtent (if
                 // any) is reserved at creation time rather than on
                 // first INSERT. Errors are swallowed: the lazy path in
                 // `turbo_state` will retry on the next access.
-                let _ = self.inner.db.turbo_state(&query.name);
+                let _ = self.inner.db.snapshot().turbo_state(&query.name);
                 return Ok(result);
             }
             // KIND blockchain — issue #523 foundation: stored on top of a
@@ -445,6 +505,7 @@ impl RedDBRuntime {
             description: query.description.clone(),
             columns: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists: query.if_not_exists,
             default_ttl_ms: None,
             metrics_rollup_policies: Vec::new(),
@@ -471,7 +532,7 @@ impl RedDBRuntime {
             let actor = crate::runtime::impl_core::current_user_projected()
                 .unwrap_or_else(|| "@system/create-collection".to_string());
             crate::runtime::signed_writes_kind::try_install(
-                &self.inner.db.store(),
+                &self.inner.db.snapshot().store(),
                 &query.name,
                 &query.allowed_signers,
                 &actor,
@@ -488,7 +549,7 @@ impl RedDBRuntime {
         use crate::storage::unified::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
         use std::sync::Arc;
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         blockchain_kind::try_mark_as_chain(&store, name)?;
 
         let existing_tip = blockchain_kind::try_chain_tip(&store, name)?;
@@ -507,7 +568,7 @@ impl RedDBRuntime {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );
@@ -534,7 +595,7 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -553,7 +614,7 @@ impl RedDBRuntime {
             .create_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(vector_collection_contract(query))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
@@ -572,14 +633,14 @@ impl RedDBRuntime {
         // backfill in this slice.
         crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Eagerly materialise the per-collection turbo state so the
         // TurboExtent (when the store is paged) is reserved at CREATE
         // time rather than on the first INSERT. Failures are swallowed
         // — the lazy path in `turbo_state` retries on next access.
-        let _ = self.inner.db.turbo_state(&query.name);
+        let _ = self.inner.db.snapshot().turbo_state(&query.name);
         self.invalidate_result_cache();
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
@@ -638,13 +699,16 @@ impl RedDBRuntime {
         query: &DropTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
-        let _publication = store.vault_publication_lock.lock();
-        self.vcs_reject_destructive_ddl(&query.name)?;
-
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        // Canonical lock order across DDL and DML: topology_lock -> vault_publication_lock.
+        let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
+        let _topology_guard = topology_lock.write();
+        let store = self.inner.db.snapshot().store();
+        let _publication = store.vault_publication_lock.lock();
+        self.vcs_reject_destructive_ddl(&query.name)?;
+        self.refuse_referenced_table_ddl(&query.name)?;
 
         let exists = store.get_collection(&query.name).is_some();
         if !exists {
@@ -661,7 +725,7 @@ impl RedDBRuntime {
             )));
         }
         let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.catalog_model_snapshot())?;
+            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
         polymorphic_resolver::ensure_model_match(CollectionModel::Table, actual)?;
 
         // Emit 1 collection_dropped event before storage is wiped.
@@ -676,8 +740,6 @@ impl RedDBRuntime {
             final_count,
         )?;
 
-        let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
-        let _topology_guard = topology_lock.write();
         let orphaned_indices: Vec<String> = self
             .inner
             .index_store
@@ -689,13 +751,15 @@ impl RedDBRuntime {
             self.inner.index_store.drop_index(name, &query.name);
         }
 
+        self.clear_dropped_rls_definitions(&query.name)?;
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner.db.invalidate_vector_index(&query.name);
-        self.inner.db.clear_collection_default_ttl_ms(&query.name);
+        self.forget_dropped_table_rls(&query.name)?;
+        self.inner.db.snapshot().invalidate_vector_index(&query.name);
+        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db
+            .db.snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.clear_table_planner_stats(&query.name);
@@ -793,9 +857,10 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
+        self.refuse_referenced_table_ddl(&query.name)?;
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -811,7 +876,7 @@ impl RedDBRuntime {
         }
 
         let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.catalog_model_snapshot())?;
+            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -929,7 +994,7 @@ impl RedDBRuntime {
     fn require_graph_for_analytics(&self, name: &str) -> RedDBResult<()> {
         let is_graph = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(name)
             .map(|c| c.declared_model == crate::catalog::CollectionModel::Graph)
             .unwrap_or(false);
@@ -943,15 +1008,39 @@ impl RedDBRuntime {
 
     /// Execute ALTER TABLE
     ///
-    /// In RedDB's schema-on-read model, ALTER TABLE operations are advisory.
-    /// ADD COLUMN records the schema intent, DROP COLUMN removes it, and
-    /// RENAME COLUMN is a metadata rename.  Existing data is not rewritten.
+    /// ADD COLUMN with a default backfills the new field. ALTER operations
+    /// without a backfill update the table's metadata.
     pub fn execute_alter_table(
         &self,
         raw_query: &str,
         query: &AlterTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let ddl_store = self.db().store();
+        let _publication = ddl_store.vault_publication_lock.lock();
+        if self.participates_in_foreign_key(&query.name) {
+            for op in &query.operations {
+                match op {
+                    AlterOperation::DropColumn(col)
+                    | AlterOperation::RenameColumn { from: col, .. }
+                        if self.column_in_foreign_key(&query.name, col) =>
+                    {
+                        return Err(RedDBError::Query(format!(
+                            "column '{col}' is used by a foreign key"
+                        )))
+                    }
+                    AlterOperation::SetRetention { .. } => {
+                        self.refuse_referenced_table_ddl(&query.name)?;
+                    }
+                    AlterOperation::SetVersioned(true) => {
+                        return Err(RedDBError::Query(
+                            "versioned branches cannot enforce a cross-table foreign key".into(),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
         let expression_contract =
             self.db()
                 .collection_contract(&query.name)
@@ -971,29 +1060,147 @@ impl RedDBRuntime {
         }) {
             return Err(RedDBError::Query("ALTER of expression schemas requires validated backfill; create a new collection and import explicitly".to_string()));
         }
+        if query.operations.iter().any(|operation| {
+            matches!(operation, AlterOperation::AddColumn(column) if column.identity.is_some())
+        }) {
+            return Err(RedDBError::Query(
+                "adding an identity column to an existing table is unsupported".into(),
+            ));
+        }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
 
         // Verify the table exists.
-        if store.get_collection(&query.name).is_none() {
-            return Err(RedDBError::NotFound(format!(
-                "table '{}' not found",
-                query.name
-            )));
+        let manager = store
+            .get_collection(&query.name)
+            .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.name)))?;
+        // This ALTER path changes only metadata. Existing rows keep their field
+        // layout, so adding a shadowing column would expose envelope values and
+        // dropping one would continue exposing the old application values.
+        if manager.count() != 0
+            && query.operations.iter().any(|operation| {
+                use crate::reserved_fields::is_sql_timestamp_column;
+                match operation {
+                    AlterOperation::AddColumn(column) => is_sql_timestamp_column(&column.name),
+                    AlterOperation::DropColumn(name) => is_sql_timestamp_column(name),
+                    AlterOperation::RenameColumn { from, to } => {
+                        is_sql_timestamp_column(from) || is_sql_timestamp_column(to)
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return Err(RedDBError::Query(
+                "changing declared timestamp columns on populated tables requires a row migration"
+                    .into(),
+            ));
         }
 
         let mut messages = Vec::new();
-        let existing_contract = self.inner.db.collection_contract(&query.name);
-        for operation in &query.operations {
-            if let AlterOperation::SetDescription {
-                column: Some(name), ..
-            } = operation
+        let existing_contract = self.inner.db.snapshot().collection_contract(&query.name);
+        let mut proposed_contract = existing_contract
+            .clone()
+            .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
+        apply_alter_operations_to_contract(&mut proposed_contract, &query.operations);
+        let added_defaults = query
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                AlterOperation::AddColumn(column)
+                    if column.default.is_some()
+                        && !existing_contract.as_ref().is_some_and(|contract| {
+                            contract
+                                .declared_columns
+                                .iter()
+                                .any(|old| old.name == column.name)
+                        }) =>
+                {
+                    Some(column.name.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let row_backfill = if !added_defaults.is_empty() && manager.count() != 0 {
+            if query.operations.iter().any(|operation| {
+                !matches!(operation, AlterOperation::AddColumn(column) if !column.unique && !column.primary_key)
+            })
+                || proposed_contract.declared_model != CollectionModel::Table
+                || proposed_contract.append_only
+                || proposed_contract.context_index_enabled
+                || self.vcs_is_versioned(&query.name)?
+                || self.inner.db.snapshot().hypertables().get(&query.name).is_some()
             {
+                return Err(RedDBError::Query(
+                    "backfilling column defaults requires an ordinary table and ADD COLUMN operations without new unique keys".into(),
+                ));
+            }
+            if !self.config_bool("concurrency.locking.enabled", true) {
+                return Err(RedDBError::Query(
+                    "backfilling column defaults requires collection locking".into(),
+                ));
+            }
+            let defaults = reddb_engine::catalog::enforcement::sql_added_column_defaults(
+                &proposed_contract,
+                &added_defaults,
+                super::sql_transaction_timestamp_ms(),
+            )?;
+            Some(self.sql_added_column_backfill(&query.name, &manager, &defaults)?)
+        } else {
+            None
+        };
+        if let Some(column) = proposed_contract.retention_column.as_ref() {
+            if proposed_contract.declared_model != crate::catalog::CollectionModel::Table
+                || self.inner.db.snapshot().hypertables().get(&query.name).is_some()
+            {
+                return Err(RedDBError::Query(
+                    "SET RETENTION ... ON applies to tables with declared temporal columns"
+                        .to_string(),
+                ));
+            }
+            let valid = proposed_contract.declared_columns.iter().any(|declared| {
+                declared.name == *column
+                    && declared.not_null
+                    && matches!(
+                        reddb_types::DataType::from_sql_name(&declared.data_type),
+                        Some(
+                            reddb_types::DataType::Timestamp
+                                | reddb_types::DataType::TimestampMs
+                                | reddb_types::DataType::Date
+                        )
+                    )
+            });
+            if !valid {
+                return Err(RedDBError::Query(format!(
+                    "retention column '{column}' in '{}' must be a declared temporal NOT NULL column",
+                    query.name
+                )));
+            }
+            if query.operations.iter().any(|operation| match operation {
+                AlterOperation::DropColumn(name) => name == column,
+                AlterOperation::RenameColumn { from, to } => from == column || to == column,
+                _ => false,
+            }) {
+                return Err(RedDBError::Query(format!(
+                    "unset retention before dropping or renaming its column '{column}'"
+                )));
+            }
+        }
+        for operation in &query.operations {
+            let checked_column = match operation {
+                AlterOperation::SetDescription {
+                    column: Some(name), ..
+                }
+                | AlterOperation::SetColumnNotNull { column: name, .. }
+                | AlterOperation::SetColumnDefault { column: name, .. }
+                | AlterOperation::DropColumnDefault { column: name } => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = checked_column {
                 if !existing_contract.as_ref().is_some_and(|contract| {
                     contract
                         .declared_columns
                         .iter()
-                        .any(|declared| declared.name == *name)
+                        .any(|declared| declared.name == name)
                 }) {
                     return Err(RedDBError::NotFound(format!(
                         "column '{}' not found in collection '{}'",
@@ -1045,6 +1252,19 @@ impl RedDBRuntime {
                         None => "collection description set".to_string(),
                     });
                 }
+                AlterOperation::SetColumnNotNull { column, not_null } => {
+                    messages.push(if *not_null {
+                        format!("column '{}' set NOT NULL", column)
+                    } else {
+                        format!("column '{}' dropped NOT NULL", column)
+                    });
+                }
+                AlterOperation::SetColumnDefault { column, .. } => {
+                    messages.push(format!("column '{}' default set", column));
+                }
+                AlterOperation::DropColumnDefault { column } => {
+                    messages.push(format!("column '{}' default dropped", column));
+                }
                 AlterOperation::AttachPartition { child, bound } => {
                     // Persist child → parent binding in red.config so the
                     // future planner-side pruner can enumerate children and
@@ -1069,49 +1289,66 @@ impl RedDBRuntime {
                     ));
                 }
                 AlterOperation::EnableRowLevelSecurity => {
+                    self.require_application_rls_policy(&query.name)?;
+                    store.try_set_config_tree(
+                        &format!("rls.enabled.{}", query.name),
+                        &crate::serde_json::Value::Bool(true),
+                    )?;
                     self.inner
                         .rls_enabled_tables
                         .write()
                         .insert(query.name.clone());
-                    // Persist flag so RLS survives restart via red.config.
-                    store.set_config_tree(
-                        &format!("rls.enabled.{}", query.name),
-                        &crate::serde_json::Value::Bool(true),
-                    );
                     self.invalidate_plan_cache();
                     messages.push(format!("row level security enabled on '{}'", query.name));
                     self.invalidate_result_cache();
                 }
                 AlterOperation::DisableRowLevelSecurity => {
-                    self.inner.rls_enabled_tables.write().remove(&query.name);
-                    store.set_config_tree(
+                    if self.tenant_column(&query.name).is_some() {
+                        return Err(RedDBError::Query(
+                            "disable tenancy before disabling row level security".into(),
+                        ));
+                    }
+                    store.try_set_config_tree(
                         &format!("rls.enabled.{}", query.name),
                         &crate::serde_json::Value::Null,
-                    );
+                    )?;
+                    self.inner.rls_enabled_tables.write().remove(&query.name);
                     self.invalidate_plan_cache();
                     messages.push(format!("row level security disabled on '{}'", query.name));
                     self.invalidate_result_cache();
                 }
                 // Phase 2.5.4: retrofit tenancy onto an existing table.
                 AlterOperation::EnableTenancy { column } => {
-                    store.set_config_tree(
+                    store.try_set_config_tree(
                         &format!("tenant_tables.{}.column", query.name),
                         &crate::serde_json::Value::String(column.clone()),
-                    );
+                    )?;
                     self.register_tenant_table(&query.name, column);
                     self.invalidate_plan_cache();
+                    self.invalidate_result_cache();
                     messages.push(format!(
                         "tenancy enabled on '{}' by column '{column}'",
                         query.name
                     ));
                 }
                 AlterOperation::DisableTenancy => {
-                    store.set_config_tree(
+                    if self.is_rls_enabled(&query.name)
+                        && self.inner.rls_requires_policy.read().contains(&query.name)
+                    {
+                        // Removing the tenant marker must not remove the application's
+                        // independent RLS gate on the next open.
+                        store.try_set_config_tree(
+                            &format!("rls.enabled.{}", query.name),
+                            &crate::serde_json::Value::Bool(true),
+                        )?;
+                    }
+                    store.try_set_config_tree(
                         &format!("tenant_tables.{}.column", query.name),
                         &crate::serde_json::Value::Null,
-                    );
+                    )?;
                     self.unregister_tenant_table(&query.name);
                     self.invalidate_plan_cache();
+                    self.invalidate_result_cache();
                     messages.push(format!("tenancy disabled on '{}'", query.name));
                 }
                 AlterOperation::SetAppendOnly(on) => {
@@ -1226,18 +1463,24 @@ impl RedDBRuntime {
                         query.name
                     ));
                 }
-                AlterOperation::SetRetention { duration_ms } => {
+                AlterOperation::SetRetention {
+                    duration_ms,
+                    column,
+                } => {
                     // Issue #580 — validate that the collection has a
                     // timestamp column the lazy-on-scan filter can key
                     // off. Without one there is no anchor for "older
                     // than now - duration"; reject at ALTER time so the
                     // policy can never silently hide all rows.
-                    let existing = self.inner.db.collection_contract(&query.name);
+                    let existing = self.inner.db.snapshot().collection_contract(&query.name);
                     let has_ts_column = existing
                         .as_ref()
                         .map(retention_timestamp_column_exists)
                         .unwrap_or(false);
-                    if !has_ts_column {
+                    if column.is_none()
+                        && proposed_contract.retention_column.is_none()
+                        && !has_ts_column
+                    {
                         return Err(RedDBError::Query(format!(
                             "ALTER COLLECTION SET RETENTION: '{}' has no timestamp \
                              column — declare a TIMESTAMP/TIMESTAMPMS/DATETIME column \
@@ -1246,8 +1489,11 @@ impl RedDBRuntime {
                             query.name
                         )));
                     }
+                    let anchor = column
+                        .as_ref()
+                        .map_or_else(String::new, |name| format!(" using '{name}'"));
                     messages.push(format!(
-                        "retention set to {duration_ms} ms on '{}'",
+                        "retention set to {duration_ms} ms on '{}'{anchor}",
                         query.name
                     ));
                 }
@@ -1260,7 +1506,7 @@ impl RedDBRuntime {
                     // loudly instead of silently writing analytics_config onto a
                     // model whose reader never resolves `<name>.<output>`.
                     self.require_graph_for_analytics(&query.name)?;
-                    let existing = self.inner.db.collection_contract(&query.name);
+                    let existing = self.inner.db.snapshot().collection_contract(&query.name);
                     let enabled: std::collections::BTreeSet<crate::catalog::AnalyticsOutput> =
                         existing
                             .as_ref()
@@ -1288,7 +1534,7 @@ impl RedDBRuntime {
                     self.require_graph_for_analytics(&query.name)?;
                     let enabled = self
                         .inner
-                        .db
+                        .db.snapshot()
                         .collection_contract(&query.name)
                         .map(|c| c.analytics_config.iter().any(|v| v.output == *output))
                         .unwrap_or(false);
@@ -1312,23 +1558,30 @@ impl RedDBRuntime {
 
         let mut contract = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(&query.name)
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
         apply_alter_operations_to_contract(&mut contract, &query.operations);
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = current_unix_ms();
-        self.inner
-            .db
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
+            self.inner
+                .db.snapshot()
+                .save_sql_alter_with_row_backfill(contract, rows)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        } else {
+            self.inner
+                .db.snapshot()
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         // Issue #301 — emit OperatorEvent when column schema changes on a
         // collection that has active event subscriptions, so operators know
         // downstream consumers may see a different payload shape.
         if !fields_added.is_empty() || !fields_removed.is_empty() {
             let sub_names: Vec<String> = self
                 .inner
-                .db
+                .db.snapshot()
                 .collection_contract(&query.name)
                 .map(|c| {
                     c.subscriptions
@@ -1358,7 +1611,7 @@ impl RedDBRuntime {
         // before an ALTER ... DROP COLUMN).
         let post_alter_columns: Vec<String> = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(&query.name)
             .map(|contract| {
                 contract
@@ -1375,7 +1628,7 @@ impl RedDBRuntime {
                 type_tags: Vec::new(),
                 description: self
                     .inner
-                    .db
+                    .db.snapshot()
                     .collection_contract(&query.name)
                     .and_then(|contract| contract.description),
             },
@@ -1393,6 +1646,75 @@ impl RedDBRuntime {
             &message,
             "alter",
         ))
+    }
+
+    fn sql_added_column_backfill(
+        &self,
+        table: &str,
+        manager: &crate::storage::unified::SegmentManager,
+        defaults: &[(String, Value)],
+    ) -> RedDBResult<crate::storage::unified::store::RowPublication> {
+        use crate::storage::unified::store::RowPublication;
+        use crate::storage::unified::EntityData;
+
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            return Err(RedDBError::InvalidOperation(
+                "cannot backfill a SQL column inside an active store publication".into(),
+            ));
+        }
+        let snapshots = self.snapshot_manager();
+        let mut entities = Vec::new();
+        let mut failure = None;
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            if snapshots.is_aborted(entity.xmin) {
+                return true;
+            }
+            if snapshots.is_active(entity.xmin) || snapshots.is_active(entity.xmax) {
+                failure = Some(RedDBError::Query(format!(
+                    "serialization conflict: table '{table}' has uncommitted rows; retry the schema change"
+                )));
+                return false;
+            }
+            if let Err(error) = materialization_limit::guard(
+                &self.inner.db.snapshot(),
+                "ALTER TABLE column default backfill",
+                entities.len().saturating_add(1),
+            ) {
+                failure = Some(error);
+                return false;
+            }
+            entities.push(entity.clone());
+            true
+        })?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        manager.restore_owned_row_schemas(entities.iter_mut());
+
+        let store = self.db().store();
+        let mut rows = RowPublication::default();
+        for mut entity in entities {
+            let EntityData::Row(row) = &mut entity.data else {
+                return Err(RedDBError::Query(format!(
+                    "'{table}' contains non-table rows"
+                )));
+            };
+            let mut fields: HashMap<String, Value> = row
+                .iter_fields()
+                .map(|(name, value)| (name.to_owned(), value.clone()))
+                .collect();
+            for (name, value) in defaults {
+                fields.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            row.columns.clear();
+            row.schema = None;
+            row.named = Some(Box::new(fields));
+            entity.field_bloom =
+                reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
+            let metadata = store.try_get_metadata(table, entity.id, usize::MAX)?;
+            rows.replacements.push((table.to_owned(), entity, metadata));
+        }
+        Ok(rows)
     }
 
     pub fn execute_create_vcs_ref(
@@ -1528,10 +1850,24 @@ impl RedDBRuntime {
         let analyzed = analyze_create_table(&query.target)
             .map_err(|err| RedDBError::Query(err.to_string()))?;
 
-        let current_contract = self.inner.db.collection_contract(&query.target.name);
+        let current_contract = self.inner.db.snapshot().collection_contract(&query.target.name);
 
         // The column-diff planner cannot emit ADD/DROP CONSTRAINT. Do not
         // silently report a complete migration when table-level UNIQUE changes.
+        let current_keys: Vec<_> = current_contract
+            .iter()
+            .flat_map(|c| &c.table_def)
+            .flat_map(|t| &t.constraints)
+            .filter(|c| c.constraint_type.is_foreign_key())
+            .collect();
+        if !current_keys
+            .into_iter()
+            .eq(query.target.foreign_keys.iter())
+        {
+            return Err(RedDBError::Query(
+                "EXPLAIN ALTER cannot plan changes to foreign keys".into(),
+            ));
+        }
         let current_unique = current_contract
             .as_ref()
             .map(|contract| {
@@ -1610,12 +1946,15 @@ impl RedDBRuntime {
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if query.concurrently {
+            return self.create_concurrent_btree(raw_query, query);
+        }
         let topology_lock = self
             .inner
             .index_store
             .collection_topology_lock(&query.table);
         let _topology_guard = topology_lock.write();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
 
         // Verify the table exists
         let manager = store
@@ -1680,60 +2019,184 @@ impl RedDBRuntime {
         // branch returned an empty field list, so `CREATE INDEX` built
         // a zero-entity index over HTTP-inserted data even though the
         // data was queryable via `SELECT`.
-        let index_fields = |e: &crate::storage::UnifiedEntity| -> Vec<(String, Value)> {
+        // Project only the columns referenced by the index while streaming
+        // through the segment arena — avoids cloning all full `UnifiedEntity`
+        // rows and all non-indexed columns (including full document `body`
+        // blobs) into transient peak allocations. Resolve through
+        // `index_field_value_from` so single-source Document fields inside
+        // `body` (both bare like `score` and dotted like `body.score` /
+        // `service.tier`) and nested JSON columns are projected faithfully.
+        let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
+        let project_index_fields = |e: &crate::storage::UnifiedEntity| -> Vec<(String, Value)> {
+            let mut out = Vec::with_capacity(query.columns.len());
+            let mut push_field = |name: &str, value: &Value| {
+                let mut value = value.clone();
+                if let Some(uuid) =
+                    super::index_store::legacy_index_uuid(&uuid_columns, name, &value)
+                {
+                    value = uuid;
+                }
+                out.push((name.to_string(), value));
+            };
             match &e.data {
                 crate::storage::EntityData::Row(row) => {
-                    if let Some(ref named) = row.named {
-                        named.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                    } else if let Some(ref schema) = row.schema {
-                        // Columnar layout — pair each column
-                        // with its positional name from the
-                        // shared schema Arc.
-                        schema
-                            .iter()
-                            .zip(row.columns.iter())
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect()
-                    } else {
-                        Vec::new()
+                    for col in &query.columns {
+                        if let Some(value) =
+                            super::index_store::index_field_value_from(col, |name| {
+                                row.get_field(name)
+                            })
+                        {
+                            push_field(col, value.as_ref());
+                        }
                     }
                 }
-                crate::storage::EntityData::Node(node) => node
-                    .properties
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                crate::storage::EntityData::TimeSeries(ts) => ts
-                    .fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                _ => Vec::new(),
+                crate::storage::EntityData::Node(node) => {
+                    for col in &query.columns {
+                        if let Some(value) =
+                            super::index_store::index_field_value_from(col, |name| {
+                                node.properties.get(name)
+                            })
+                        {
+                            push_field(col, value.as_ref());
+                        }
+                    }
+                }
+                crate::storage::EntityData::TimeSeries(ts) => {
+                    for col in &query.columns {
+                        if let Some(value) =
+                            super::index_store::index_field_value_from(col, |name| {
+                                ts.fields.get(name)
+                            })
+                        {
+                            push_field(col, value.as_ref());
+                        }
+                    }
+                }
+                _ => {}
             }
+            out
         };
-        let entities = manager.query_all(|_| true);
-        let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
-            entities.iter().map(|e| (e.id, index_fields(e))).collect();
 
-        if query.unique
+        let filter_unique_live = query.unique
             && matches!(
                 method_kind,
                 super::index_store::IndexMethodKind::Hash
                     | super::index_store::IndexMethodKind::BTree
-            )
-        {
+            );
+        let can_stream = !query.unique
+            && !query.columns.is_empty()
+            && query.columns.len() <= 2
+            && query.columns.iter().all(|c| !c.contains('.'))
+            && ((method_kind == super::index_store::IndexMethodKind::BTree)
+                || (method_kind == super::index_store::IndexMethodKind::Hash
+                    && query.columns.len() == 1));
+
+        if can_stream {
+            fn resolve_entity_col<'a>(
+                e: &'a crate::storage::UnifiedEntity,
+                col: &str,
+                uuid_columns: &[String],
+            ) -> Option<std::borrow::Cow<'a, Value>> {
+                let raw = match &e.data {
+                    crate::storage::EntityData::Row(row) => {
+                        super::index_store::index_field_value_from(col, |name| row.get_field(name))
+                    }
+                    crate::storage::EntityData::Node(node) => {
+                        super::index_store::index_field_value_from(col, |name| {
+                            node.properties.get(name)
+                        })
+                    }
+                    crate::storage::EntityData::TimeSeries(ts) => {
+                        super::index_store::index_field_value_from(col, |name| ts.fields.get(name))
+                    }
+                    _ => None,
+                }?;
+                if let Some(uuid) =
+                    super::index_store::legacy_index_uuid(uuid_columns, col, raw.as_ref())
+                {
+                    Some(std::borrow::Cow::Owned(uuid))
+                } else {
+                    Some(raw)
+                }
+            }
+            let col0 = query.columns[0].as_str();
+            let col1 = query.columns.get(1).map(String::as_str);
+            let mut total_count = 0usize;
+            let mut growth_bytes = 0u64;
+            manager.for_each_entity(|e| {
+                total_count += 1;
+                let v0 = resolve_entity_col(e, col0, &uuid_columns);
+                let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns));
+                let vals = [v0.as_deref(), v1.as_deref()];
+                growth_bytes = growth_bytes.saturating_add(
+                    crate::runtime::memory_admission::estimate_index_entry_growth_values(
+                        vals.into_iter().flatten(),
+                    ),
+                );
+                true
+            });
+            let _reservation = self.admit_non_evictable_growth(
+                crate::storage::memory_pools::MemoryPool::IndexMemory,
+                &format!("create index {}", query.name),
+                growth_bytes,
+            )?;
+            let indexed_count = self
+                .inner
+                .index_store
+                .create_index_streaming(
+                    &query.name,
+                    &query.table,
+                    &query.columns,
+                    method_kind,
+                    total_count,
+                    |visit| {
+                        manager.for_each_entity(|e| {
+                            let v0 = resolve_entity_col(e, col0, &uuid_columns);
+                            let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns));
+                            visit(e.id, v0.as_deref(), v1.as_deref());
+                            true
+                        });
+                    },
+                )
+                .map_err(RedDBError::Internal)?;
+            if let Some(analyzed) =
+                crate::storage::query::planner::stats_catalog::analyze_collection(
+                    &store,
+                    &query.table,
+                )
+            {
+                crate::storage::query::planner::stats_catalog::persist_table_stats(
+                    &store, &analyzed,
+                );
+            }
+            return self.finish_create_index(
+                raw_query,
+                query,
+                method_kind,
+                indexed_count,
+                total_count,
+            );
+        }
+
+        let snapshots = self.snapshot_manager();
+        let own_xids = self.own_transaction_xids();
+        let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
+            Vec::new();
+        manager.for_each_entity(|e| {
+            if filter_unique_live && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids) {
+                return true;
+            }
+            entity_fields.push((e.id, project_index_fields(e)));
+            true
+        });
+
+        if filter_unique_live {
             // Only live rows reserve a key: the dead versions of an updated or
             // deleted row share its key but are not duplicates. This is DDL
             // only — reopening must still rebuild an index over data that an
             // older release let duplicate.
-            let snapshots = self.snapshot_manager();
-            let own_xids = self.own_transaction_xids();
-            let mut live = entities.iter().map(|entity| {
-                snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids)
-            });
-            entity_fields.retain(|_| live.next().unwrap_or(false));
             let duplicate = if manager.has_backing() {
-                // `entities` holds the rows in memory; a row that was
+                // `entity_fields` holds the rows in memory; a row that was
                 // checkpointed is on disk. A table whose duplicates had been
                 // checkpointed got its unique index, over the duplicates.
                 // One digest a row stays in memory for the scan.
@@ -1746,7 +2209,7 @@ impl RedDBRuntime {
                         }
                         let Some(key) = super::index_store::unique_index_key(
                             &query.columns,
-                            &index_fields(entity),
+                            &project_index_fields(entity),
                         ) else {
                             return true;
                         };
@@ -1775,15 +2238,11 @@ impl RedDBRuntime {
             }
         }
 
-        let index_growth_rows = entity_fields
-            .iter()
-            .map(|(_, fields)| fields.clone())
-            .collect::<Vec<_>>();
         let _reservation = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::IndexMemory,
             &format!("create index {}", query.name),
-            crate::runtime::memory_admission::estimate_index_growth(
-                &index_growth_rows,
+            crate::runtime::memory_admission::estimate_index_growth_for_entities(
+                &entity_fields,
                 &query.columns,
             ),
         )?;
@@ -1801,19 +2260,15 @@ impl RedDBRuntime {
                 &entity_fields,
             )
             .map_err(RedDBError::Internal)?;
+        let total_count = entity_fields.len();
+        drop(entity_fields);
 
-        let analyzed = crate::storage::query::planner::stats_catalog::analyze_entity_fields(
-            &query.table,
-            &entity_fields,
-        );
-        crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
-        self.finish_create_index(
-            raw_query,
-            query,
-            method_kind,
-            indexed_count,
-            entity_fields.len(),
-        )
+        if let Some(analyzed) =
+            crate::storage::query::planner::stats_catalog::analyze_collection(&store, &query.table)
+        {
+            crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
+        }
+        self.finish_create_index(raw_query, query, method_kind, indexed_count, total_count)
     }
 
     fn finish_create_index(
@@ -1833,6 +2288,9 @@ impl RedDBRuntime {
             method: method_kind,
             unique: query.unique,
         };
+        self.inner
+            .index_store
+            .bind_uuid_columns(&query.table, &self.db());
         self.inner.index_store.register(descriptor.clone());
         if let Err(error) = self.persist_runtime_index_descriptor(descriptor) {
             if method_kind == super::index_store::IndexMethodKind::Cron {
@@ -1894,7 +2352,7 @@ impl RedDBRuntime {
             .index_store
             .collection_topology_lock(&query.table);
         let _topology_guard = topology_lock.write();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
 
         // Verify the table exists
         if store.get_collection(&query.table).is_none() {
@@ -1940,9 +2398,10 @@ impl RedDBRuntime {
         if is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
+        self.refuse_referenced_table_ddl(name)?;
         if store.get_collection(name).is_none() {
             if if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -1956,14 +2415,17 @@ impl RedDBRuntime {
 
         let actual = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(name)
             .map(|contract| contract.declared_model)
             .map(Ok)
             .unwrap_or_else(|| {
-                polymorphic_resolver::resolve(name, &self.inner.db.catalog_model_snapshot())
+                polymorphic_resolver::resolve(name, &self.inner.db.snapshot().catalog_model_snapshot())
             })?;
         polymorphic_resolver::ensure_model_match(expected_model, actual)?;
+        if expected_model == CollectionModel::Metrics {
+            self.clear_sealed_timeseries(name)?;
+        }
         self.drop_collection_storage(raw_query, name, label)
     }
 
@@ -1981,7 +2443,7 @@ impl RedDBRuntime {
             .model
             .map(polymorphic_resolver::model_name)
             .unwrap_or("collection");
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -1997,7 +2459,7 @@ impl RedDBRuntime {
         }
 
         let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.catalog_model_snapshot())?;
+            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -2015,7 +2477,7 @@ impl RedDBRuntime {
         let affected = self.truncate_collection_entities(&query.name)?;
         // Emit 1 truncate event (not N delete events) for event-enabled collections.
         crate::runtime::mutation::emit_truncate_event_for_collection(self, &query.name, affected)?;
-        self.inner.db.invalidate_vector_index(&query.name);
+        self.inner.db.snapshot().invalidate_vector_index(&query.name);
         self.clear_table_planner_stats(&query.name);
         self.invalidate_result_cache();
 
@@ -2030,11 +2492,12 @@ impl RedDBRuntime {
     }
 
     fn truncate_collection_entities(&self, name: &str) -> RedDBResult<u64> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
+        self.refuse_referenced_table_ddl(name)?;
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(name);
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(name) else {
             return Ok(0);
         };
@@ -2067,9 +2530,10 @@ impl RedDBRuntime {
         name: &str,
         label: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
+        self.refuse_referenced_table_ddl(name)?;
 
         // Emit 1 collection_dropped event before storage is wiped.
         // Queue is preserved; subscription is removed with the contract below.
@@ -2096,13 +2560,15 @@ impl RedDBRuntime {
             self.inner.index_store.drop_index(index_name, name);
         }
 
+        self.clear_dropped_rls_definitions(name)?;
         store
             .drop_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner.db.invalidate_vector_index(name);
-        self.inner.db.clear_collection_default_ttl_ms(name);
+        self.forget_dropped_table_rls(name)?;
+        self.inner.db.snapshot().invalidate_vector_index(name);
+        self.inner.db.snapshot().clear_collection_default_ttl_ms(name);
         self.inner
-            .db
+            .db.snapshot()
             .remove_collection_contract(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.clear_table_planner_stats(name);
@@ -2128,8 +2594,15 @@ impl RedDBRuntime {
 }
 
 pub(crate) fn is_system_schema_name(name: &str) -> bool {
-    let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
-    name == "red" || name.starts_with("red.") || name.starts_with("__red_schema_")
+    let lower = name.trim().to_ascii_lowercase();
+    let name = reddb_engine::storage::system_collection_names::canonical_or_self(&lower);
+    name == "red"
+        || name.starts_with("red.")
+        || name.starts_with("__red_schema_")
+        // Retired spelling of `red.config`: every API refuses it, so a user
+        // collection with this name would be unreachable and would trip the
+        // retired-collection alarm.
+        || crate::runtime::impl_kv::is_retired_config_alias(name)
 }
 
 fn entity_index_fields(data: &EntityData) -> Vec<(String, Value)> {
@@ -2215,6 +2688,7 @@ fn default_collection_contract_for_existing_table(
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -2224,6 +2698,7 @@ fn default_collection_contract_for_existing_table(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2256,6 +2731,7 @@ fn keyed_collection_contract(
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -2265,6 +2741,7 @@ fn keyed_collection_contract(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2293,6 +2770,7 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: query.default_ttl_ms,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: query.metrics_rollup_policies.clone(),
         metrics_tenant_identity: Some(
             query
@@ -2307,6 +2785,7 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2335,6 +2814,7 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -2344,6 +2824,7 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2375,6 +2856,95 @@ fn apply_alter_operations_to_contract(
                 } else {
                     contract.description = Some(description.clone());
                     contract.description_generated = false;
+                }
+            }
+            AlterOperation::SetColumnNotNull { column, not_null } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.not_null = *not_null;
+                }
+                if let Some(table_def) = contract.table_def.as_mut() {
+                    if let Some(col_def) = table_def
+                        .columns
+                        .iter_mut()
+                        .find(|col_def| col_def.name == *column)
+                    {
+                        col_def.nullable = !*not_null;
+                    }
+                    if *not_null {
+                        let already_present = table_def.constraints.iter().any(|c| {
+                            c.constraint_type == reddb_types::ConstraintType::NotNull
+                                && c.columns.len() == 1
+                                && c.columns[0] == *column
+                        });
+                        if !already_present {
+                            table_def.constraints.push(
+                                reddb_types::Constraint::new(
+                                    format!("not_null_{column}"),
+                                    reddb_types::ConstraintType::NotNull,
+                                )
+                                .on_columns(vec![column.clone()]),
+                            );
+                        }
+                    } else {
+                        table_def.constraints.retain(|c| {
+                            !(c.constraint_type == reddb_types::ConstraintType::NotNull
+                                && c.columns.len() == 1
+                                && c.columns[0] == *column)
+                        });
+                    }
+                }
+            }
+            AlterOperation::SetColumnDefault {
+                column,
+                default,
+                default_current_timestamp,
+            } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.default = Some(default.clone());
+                }
+                if let Some(table_def) = contract.table_def.as_mut() {
+                    if let Some(col_def) = table_def
+                        .columns
+                        .iter_mut()
+                        .find(|col_def| col_def.name == *column)
+                    {
+                        col_def.default = Some(default.as_bytes().to_vec());
+                        if *default_current_timestamp {
+                            col_def.metadata.insert(
+                                "default_expression".to_string(),
+                                "CURRENT_TIMESTAMP".to_string(),
+                            );
+                        } else {
+                            col_def.metadata.remove("default_expression");
+                        }
+                    }
+                }
+            }
+            AlterOperation::DropColumnDefault { column } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.default = None;
+                }
+                if let Some(table_def) = contract.table_def.as_mut() {
+                    if let Some(col_def) = table_def
+                        .columns
+                        .iter_mut()
+                        .find(|col_def| col_def.name == *column)
+                    {
+                        col_def.default = None;
+                        col_def.metadata.remove("default_expression");
+                    }
                 }
             }
             AlterOperation::AddColumn(column) => {
@@ -2546,11 +3116,18 @@ fn apply_alter_operations_to_contract(
             // `signed_writes_kind::{add,revoke}_signer`. Nothing to fold
             // into the column-shaped contract.
             AlterOperation::AddSigner { .. } | AlterOperation::RevokeSigner { .. } => {}
-            AlterOperation::SetRetention { duration_ms } => {
+            AlterOperation::SetRetention {
+                duration_ms,
+                column,
+            } => {
                 contract.retention_duration_ms = Some(*duration_ms);
+                if let Some(column) = column {
+                    contract.retention_column = Some(column.clone());
+                }
             }
             AlterOperation::UnsetRetention => {
                 contract.retention_duration_ms = None;
+                contract.retention_column = None;
             }
             // Issue #801 — fold analytics lifecycle into the WAL-backed
             // `analytics_config` so the change is durable and the
@@ -2628,7 +3205,7 @@ fn validate_event_subscriptions(
         validate_subscription_auth(runtime, source, subscription)?;
         if subscription.target_queue == source
             || subscription_would_create_cycle(
-                &runtime.inner.db,
+                &runtime.inner.db.snapshot(),
                 source,
                 &subscription.target_queue,
             )
@@ -2882,7 +3459,7 @@ pub(crate) fn ensure_event_target_queue_pub(
 }
 
 fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult<()> {
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
     if store.get_collection(queue).is_some() {
         return Ok(());
     }
@@ -2892,7 +3469,7 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner
-        .db
+        .db.snapshot()
         .save_collection_contract(event_queue_collection_contract(queue))
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
     store.set_config_tree(
@@ -2924,6 +3501,7 @@ fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionCo
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -2933,6 +3511,7 @@ fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionCo
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,

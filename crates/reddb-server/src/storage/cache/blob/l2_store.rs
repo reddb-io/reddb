@@ -134,6 +134,7 @@ impl StoreBlobCacheL2 {
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
         self.store
             .publish_rows(RowPublication {
+                versioned_update: None,
                 replacements: Vec::new(),
                 inserts: vec![
                     (
@@ -165,6 +166,7 @@ impl StoreBlobCacheL2 {
             .is_owned_by_current_thread());
         self.store
             .publish_rows(RowPublication {
+                versioned_update: None,
                 replacements: Vec::new(),
                 inserts: vec![(
                     COLLECTION.to_string(),
@@ -189,6 +191,7 @@ impl StoreBlobCacheL2 {
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
         self.store
             .publish_rows(RowPublication {
+                versioned_update: None,
                 replacements: Vec::new(),
                 inserts: vec![(
                     COLLECTION.to_string(),
@@ -347,6 +350,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         let previous = find_value(&self.store, &key).map(|(id, _)| (COLLECTION.to_string(), id));
         self.store
             .publish_rows(RowPublication {
+                versioned_update: None,
                 replacements: Vec::new(),
                 inserts: vec![(
                     COLLECTION.to_string(),
@@ -399,6 +403,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         }
         self.store
             .publish_rows(RowPublication {
+                versioned_update: None,
                 replacements: Vec::new(),
                 inserts,
                 deletes,
@@ -406,6 +411,9 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             .map_err(store_error)?;
         if reclaimed > 0 {
             self.bytes_in_use.store(new_bytes, Ordering::Relaxed);
+        }
+        if !more {
+            self.synopsis.write().remove(namespace);
         }
         drop(operation);
         // The durable generation fences all remaining records. Reclaim any
@@ -579,10 +587,20 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
     }
 
     fn delete_namespace(&self, namespace: &str) -> usize {
-        self.delete_where(|record| record.namespace == namespace)
+        let removed = self.delete_where(|record| record.namespace == namespace);
+        self.synopsis.write().remove(namespace);
+        removed
     }
 
     fn has_namespace(&self, namespace: &str) -> bool {
+        if self.synopsis_complete.load(Ordering::Acquire) {
+            if self.bytes_in_use.load(Ordering::Relaxed) == 0 {
+                return false;
+            }
+            if !self.synopsis.read().contains_key(namespace) {
+                return false;
+            }
+        }
         let _operation = self.operation.lock();
         let mut found = false;
         self.visit_records(|_, record| {

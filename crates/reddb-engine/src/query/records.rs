@@ -50,7 +50,7 @@ pub fn decode_stored_tag_value(stored: &str) -> crate::json::Value {
 }
 
 /// Per-thread cache of composite schemas `[<user columns…>, rid, collection,
-/// kind, tenant, created_at, updated_at]`, keyed on the `Arc<Vec<String>>`
+/// kind, tenant, optional envelope timestamps]`, keyed on the `Arc<Vec<String>>`
 /// identity of the underlying row schema. A 4.5k-row scan hits this
 /// cache on every row after the first, so the Arc<Vec<Arc<str>>>
 /// result is refcount-cloned instead of rebuilt.
@@ -58,30 +58,49 @@ fn sys_schema_with_row_columns(
     schema: &std::sync::Arc<Vec<String>>,
 ) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
     use std::cell::RefCell;
+    use std::sync::Arc;
+    type Layout = (Arc<Vec<String>>, Arc<Vec<Arc<str>>>);
     thread_local! {
-        static CACHE: RefCell<Option<(usize, std::sync::Arc<Vec<std::sync::Arc<str>>>)>> =
-            const { RefCell::new(None) };
+        static CACHE: RefCell<Option<Layout>> = const { RefCell::new(None) };
     }
-    let key = std::sync::Arc::as_ptr(schema) as usize;
     CACHE.with(|c| {
         let mut slot = c.borrow_mut();
-        if let Some((k, v)) = slot.as_ref() {
-            if *k == key {
-                return std::sync::Arc::clone(v);
+        if let Some((cached_schema, layout)) = slot.as_ref() {
+            if Arc::ptr_eq(cached_schema, schema) {
+                return Arc::clone(layout);
             }
         }
-        let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(6 + schema.len());
+        let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(11 + schema.len());
         for name in schema.iter() {
             out.push(std::sync::Arc::from(name.as_str()));
         }
+        // Canonical r* system envelope (reserved everywhere, never collides).
         out.push(sys_key_rid());
-        out.push(sys_key_collection());
-        out.push(sys_key_kind());
-        out.push(sys_key_tenant());
-        out.push(sys_key_created_at());
-        out.push(sys_key_updated_at());
+        out.push(sys_key_rcollection());
+        out.push(sys_key_rkind());
+        out.push(sys_key_rtenant());
+        out.push(sys_key_rcreated_at());
+        out.push(sys_key_rupdated_at());
+        // Legacy unprefixed envelope aliases only when NOT declared by the user
+        // table (declared columns `collection`, `kind`, `tenant`, `created_at`,
+        // `updated_at` always take precedence!).
+        if !schema.iter().any(|name| name == "collection") {
+            out.push(sys_key_collection());
+        }
+        if !schema.iter().any(|name| name == "kind") {
+            out.push(sys_key_kind());
+        }
+        if !schema.iter().any(|name| name == "tenant") {
+            out.push(sys_key_tenant());
+        }
+        if !schema.iter().any(|name| name == "created_at") {
+            out.push(sys_key_created_at());
+        }
+        if !schema.iter().any(|name| name == "updated_at") {
+            out.push(sys_key_updated_at());
+        }
         let arc = std::sync::Arc::new(out);
-        *slot = Some((key, std::sync::Arc::clone(&arc)));
+        *slot = Some((Arc::clone(schema), Arc::clone(&arc)));
         arc
     })
 }
@@ -95,54 +114,60 @@ fn runtime_row_tenant_value(row: &crate::storage::entity::RowData) -> Value {
     Value::Null
 }
 
+fn apply_public_row_envelope_parts(
+    record: &mut UnifiedRecord,
+    logical_id: u64,
+    collection: Value,
+    kind: Value,
+    tenant: Value,
+    created_at: u64,
+    updated_at: u64,
+) {
+    // Canonical r* system envelope (always present, reserved namespace).
+    record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
+    record.set_arc(sys_key_rcollection(), collection.clone());
+    record.set_arc(sys_key_rkind(), kind.clone());
+    record.set_arc(sys_key_rtenant(), tenant.clone());
+    record.set_arc(sys_key_rcreated_at(), Value::UnsignedInteger(created_at));
+    record.set_arc(sys_key_rupdated_at(), Value::UnsignedInteger(updated_at));
+    // Legacy unprefixed aliases: only filled when the user's table/document did
+    // NOT declare a column/field with that name.
+    record.set_arc_if_absent(sys_key_collection(), collection);
+    record.set_arc_if_absent(sys_key_kind(), kind);
+    record.set_arc_if_absent(sys_key_tenant(), tenant);
+    record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(created_at));
+    record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(updated_at));
+}
+
 fn set_public_row_envelope(
     record: &mut UnifiedRecord,
     entity: &UnifiedEntity,
     row: &crate::storage::entity::RowData,
 ) {
-    record.set_arc(
-        sys_key_rid(),
-        Value::UnsignedInteger(entity.logical_id().raw()),
-    );
-    record.set_arc(
-        sys_key_collection(),
-        Value::text(entity.kind.collection().to_string()),
-    );
-    record.set_arc(
-        sys_key_kind(),
-        Value::text(public_row_kind(row).to_string()),
-    );
-    record.set_arc(sys_key_tenant(), runtime_row_tenant_value(row));
-    // Managed `created_at` / `updated_at` row columns (WITH timestamps =
-    // true) take precedence over the second-precision envelope values.
-    record.set_arc_if_absent(
-        sys_key_created_at(),
-        Value::UnsignedInteger(entity.created_at),
-    );
-    record.set_arc_if_absent(
-        sys_key_updated_at(),
-        Value::UnsignedInteger(entity.updated_at),
+    let collection = match &entity.kind {
+        EntityKind::TableRow { table, .. } => Value::text(table.clone()),
+        kind => Value::text(kind.collection()),
+    };
+    apply_public_row_envelope_parts(
+        record,
+        entity.logical_id().raw(),
+        collection,
+        Value::text(public_row_kind(row)),
+        runtime_row_tenant_value(row),
+        entity.created_at,
+        entity.updated_at,
     );
 }
 
 fn set_public_graph_envelope(record: &mut UnifiedRecord, entity: &UnifiedEntity, kind: &str) {
-    record.set_arc(
-        sys_key_rid(),
-        Value::UnsignedInteger(entity.logical_id().raw()),
-    );
-    record.set_arc(
-        sys_key_collection(),
+    apply_public_row_envelope_parts(
+        record,
+        entity.logical_id().raw(),
         Value::text(entity.kind.collection().to_string()),
-    );
-    record.set_arc(sys_key_kind(), Value::text(kind.to_string()));
-    record.set_arc(sys_key_tenant(), Value::Null);
-    record.set_arc(
-        sys_key_created_at(),
-        Value::UnsignedInteger(entity.created_at),
-    );
-    record.set_arc(
-        sys_key_updated_at(),
-        Value::UnsignedInteger(entity.updated_at),
+        Value::text(kind.to_string()),
+        Value::Null,
+        entity.created_at,
+        entity.updated_at,
     );
 }
 
@@ -202,12 +227,24 @@ pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRe
         let sys_schema = sys_schema_with_row_columns(schema);
         let mut values: Vec<Value> = Vec::with_capacity(sys_schema.len());
         values.extend(row.columns.iter().cloned());
+        let col_val = Value::text(entity.kind.collection());
+        let kind_val = Value::text(public_row_kind(row));
+        let tenant_val = runtime_row_tenant_value(row);
         values.push(Value::UnsignedInteger(entity.logical_id().raw()));
-        values.push(Value::text(entity.kind.collection().to_string()));
-        values.push(Value::text(public_row_kind(row).to_string()));
-        values.push(runtime_row_tenant_value(row));
+        values.push(col_val.clone());
+        values.push(kind_val.clone());
+        values.push(tenant_val.clone());
         values.push(Value::UnsignedInteger(created_at));
         values.push(Value::UnsignedInteger(updated_at));
+        for legacy in &sys_schema[schema.len() + 6..] {
+            values.push(match legacy.as_ref() {
+                "collection" => col_val.clone(),
+                "kind" => kind_val.clone(),
+                "tenant" => tenant_val.clone(),
+                "created_at" => Value::UnsignedInteger(created_at),
+                _ => Value::UnsignedInteger(updated_at),
+            });
+        }
         let mut record = UnifiedRecord::from_columnar(sys_schema, values);
         fill_document_body_fields(&mut record, None, document_row_body_bytes(row).as_deref());
         Some(record)
@@ -244,42 +281,51 @@ pub fn runtime_table_record_lean(entity: UnifiedEntity) -> Option<UnifiedRecord>
         // `set_owned` consumes the already-heap-allocated String key
         // instead of `&str → String` clone. For SELECT * on a wide
         // result set this saves ~15k allocations per query.
-        for (key, value) in named {
+        for (key, value) in *named {
             record.set_owned(key, value);
         }
-        record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-        record.set_arc(sys_key_collection(), Value::text(collection));
-        record.set_arc(sys_key_kind(), Value::text(kind));
-        record.set_arc(sys_key_tenant(), tenant);
-        record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(created_at));
-        record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(updated_at));
+        apply_public_row_envelope_parts(
+            &mut record,
+            logical_id,
+            Value::text(collection),
+            Value::text(kind),
+            tenant,
+            created_at,
+            updated_at,
+        );
         // Lean SELECT * over a single-source document — expand body fields.
         fill_document_body_fields(&mut record, None, doc_body.as_deref());
         Some(record)
     } else if let Some(ref schema) = row.schema {
-        let mut record = UnifiedRecord::with_capacity(6 + schema.len());
+        let mut record = UnifiedRecord::with_capacity(11 + schema.len());
         for (name, value) in schema.iter().zip(row.columns) {
             record.set(name, value);
         }
-        record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-        record.set_arc(sys_key_collection(), Value::text(collection));
-        record.set_arc(sys_key_kind(), Value::text(kind));
-        record.set_arc(sys_key_tenant(), tenant);
-        record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(created_at));
-        record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(updated_at));
+        apply_public_row_envelope_parts(
+            &mut record,
+            logical_id,
+            Value::text(collection),
+            Value::text(kind),
+            tenant,
+            created_at,
+            updated_at,
+        );
         fill_document_body_fields(&mut record, None, doc_body.as_deref());
         Some(record)
     } else {
-        let mut record = UnifiedRecord::with_capacity(6 + row.columns.len());
+        let mut record = UnifiedRecord::with_capacity(11 + row.columns.len());
         for (i, value) in row.columns.into_iter().enumerate() {
             record.set(&format!("c{i}"), value);
         }
-        record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-        record.set_arc(sys_key_collection(), Value::text(collection));
-        record.set_arc(sys_key_kind(), Value::text(kind));
-        record.set_arc(sys_key_tenant(), tenant);
-        record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(created_at));
-        record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(updated_at));
+        apply_public_row_envelope_parts(
+            &mut record,
+            logical_id,
+            Value::text(collection),
+            Value::text(kind),
+            tenant,
+            created_at,
+            updated_at,
+        );
         Some(record)
     }
 }
@@ -288,10 +334,18 @@ pub fn runtime_table_record_lean_in_collection(
     entity: UnifiedEntity,
     collection: &str,
 ) -> Option<UnifiedRecord> {
-    let is_graph = matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
+    let (is_graph, has_user_collection) = match &entity.data {
+        EntityData::Node(node) => (true, node.properties.contains_key("collection")),
+        EntityData::Edge(edge) => (true, edge.properties.contains_key("collection")),
+        _ => (false, false),
+    };
     let mut record = runtime_table_record_lean(entity)?;
     if is_graph {
-        record.set_arc(sys_key_collection(), Value::text(collection.to_string()));
+        let col_val = Value::text(collection.to_string());
+        record.set_arc(sys_key_rcollection(), col_val.clone());
+        if !has_user_collection {
+            record.set_arc(sys_key_collection(), col_val);
+        }
     }
     Some(record)
 }
@@ -368,7 +422,7 @@ pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<Unified
             let kind = public_row_kind(&row).to_string();
 
             if let Some(named) = row.named {
-                for (key, value) in named {
+                for (key, value) in *named {
                     record.set(&key, value);
                 }
             } else if let Some(ref schema) = row.schema {
@@ -381,17 +435,14 @@ pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<Unified
                     record.set(&format!("c{index}"), value);
                 }
             }
-            record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-            record.set_arc(sys_key_collection(), Value::text(collection));
-            record.set_arc(sys_key_kind(), Value::text(kind));
-            record.set_arc(sys_key_tenant(), tenant);
-            record.set_arc_if_absent(
-                sys_key_created_at(),
-                Value::UnsignedInteger(entity.created_at),
-            );
-            record.set_arc_if_absent(
-                sys_key_updated_at(),
-                Value::UnsignedInteger(entity.updated_at),
+            apply_public_row_envelope_parts(
+                &mut record,
+                logical_id,
+                Value::text(collection),
+                Value::text(kind),
+                tenant,
+                entity.created_at,
+                entity.updated_at,
             );
 
             // SELECT * over a single-source document: expand fields from the body.
@@ -462,7 +513,7 @@ pub fn runtime_table_record_from_entity_ref_with_schema(
             let mut record = UnifiedRecord::with_capacity(6 + user_field_count);
 
             if let Some(named) = &row.named {
-                for (key, value) in named {
+                for (key, value) in named.iter() {
                     record.set(key, value.clone());
                 }
             } else if let Some(schema) = row.schema.as_ref().or(fallback_schema) {
@@ -577,17 +628,14 @@ pub fn runtime_table_record_from_entity_projected(
                     }
                 }
             }
-            record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-            record.set_arc(sys_key_collection(), Value::text(collection));
-            record.set_arc(sys_key_kind(), Value::text(kind));
-            record.set_arc(sys_key_tenant(), tenant);
-            record.set_arc_if_absent(
-                sys_key_created_at(),
-                Value::UnsignedInteger(entity.created_at),
-            );
-            record.set_arc_if_absent(
-                sys_key_updated_at(),
-                Value::UnsignedInteger(entity.updated_at),
+            apply_public_row_envelope_parts(
+                &mut record,
+                logical_id,
+                Value::text(collection),
+                Value::text(kind),
+                tenant,
+                entity.created_at,
+                entity.updated_at,
             );
 
             // Single-source document: offset-read just the projected fields
@@ -772,7 +820,7 @@ pub fn runtime_any_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRe
             let mut record = UnifiedRecord::new();
             record.set_arc(sys_key_row_id(), Value::UnsignedInteger(row_id));
             if let Some(named) = row.named {
-                for (key, value) in named {
+                for (key, value) in *named {
                     record.set(&key, value);
                 }
             } else {
@@ -905,7 +953,7 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
             let mut record = UnifiedRecord::new();
             record.set_arc(sys_key_row_id(), Value::UnsignedInteger(*row_id));
             if let Some(named) = row.named.as_ref() {
-                for (key, value) in named {
+                for (key, value) in named.iter() {
                     record.set(key, value.clone());
                 }
             } else if let Some(schema) = row.schema.as_ref() {
@@ -1162,7 +1210,7 @@ pub fn apply_runtime_identity_hints(record: &mut UnifiedRecord, entity: &Unified
     for cross_ref in entity.cross_refs() {
         let value = match cross_ref.ref_type {
             RefType::VectorToRow | RefType::NodeToRow => Some(Value::RowRef(
-                cross_ref.target_collection.clone(),
+                cross_ref.target_collection.as_str().into(),
                 cross_ref.target.raw(),
             )),
             RefType::VectorToNode | RefType::RowToNode => Some(Value::NodeRef(format!(

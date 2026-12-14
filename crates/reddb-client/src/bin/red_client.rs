@@ -32,7 +32,9 @@ use std::process::ExitCode;
 
 use reddb_client::connector::http::{query_one_shot as http_query_one_shot, Auth as HttpAuth};
 use reddb_client::redwire::{Auth as RedWireAuth, ConnectOptions, RedWireClient};
-use reddb_client::{format_query_result, repl::run_repl, QueryResult, RedDBClient, RowFormat};
+use reddb_client::{
+    format_query_result, repl::run_repl_with_verbosity, QueryResult, RedDBClient, RowFormat,
+};
 use reddb_wire::{is_embedded_connection_uri, parse, ConnectionTarget, ParseErrorKind};
 
 const EXIT_USAGE: u8 = 1;
@@ -96,12 +98,13 @@ async fn run_http(base_url: String, parsed: ParsedArgs) -> ExitCode {
     };
     match parsed.command {
         Some(Command::OneShot(sql)) => {
+            let query = sql.clone();
             let result =
-                tokio::task::spawn_blocking(move || http_query_one_shot(&base_url, &sql, &auth))
+                tokio::task::spawn_blocking(move || http_query_one_shot(&base_url, &query, &auth))
                     .await;
             match result {
                 Ok(Ok(body)) => {
-                    print_one_shot_result(&body, parsed.format);
+                    print_one_shot_result(&sql, &body, parsed.format, parsed.verbose);
                     ExitCode::SUCCESS
                 }
                 Ok(Err(e)) => {
@@ -132,7 +135,7 @@ async fn run_grpc(endpoint: String, parsed: ParsedArgs) -> ExitCode {
     match parsed.command {
         Some(Command::OneShot(sql)) => match client.query(&sql).await {
             Ok(out) => {
-                print_one_shot_result(&out, parsed.format);
+                print_one_shot_result(&sql, &out, parsed.format, parsed.verbose);
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -141,7 +144,7 @@ async fn run_grpc(endpoint: String, parsed: ParsedArgs) -> ExitCode {
             }
         },
         Some(Command::Repl) | None => {
-            run_repl(&mut client).await;
+            run_repl_with_verbosity(&mut client, parsed.verbose).await;
             ExitCode::SUCCESS
         }
     }
@@ -171,7 +174,7 @@ async fn run_redwire(host: String, port: u16, tls: bool, parsed: ParsedArgs) -> 
     match parsed.command {
         Some(Command::OneShot(sql)) => match client.query(&sql).await {
             Ok(out) => {
-                print_typed_result(&out, parsed.format);
+                print_typed_result(&sql, &out, parsed.format, parsed.verbose);
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -192,7 +195,8 @@ async fn run_redwire(host: String, port: u16, tls: bool, parsed: ParsedArgs) -> 
 struct ParsedArgs {
     uri: String,
     token: Option<String>,
-    format: RowFormat,
+    format: Option<RowFormat>,
+    verbose: bool,
     command: Option<Command>,
 }
 
@@ -205,7 +209,8 @@ enum Command {
 fn parse_argv(args: &[String]) -> Result<ParsedArgs, String> {
     let mut uri: Option<String> = None;
     let mut token: Option<String> = None;
-    let mut format = RowFormat::Table;
+    let mut format = None;
+    let mut verbose = false;
     let mut command: Option<Command> = None;
     let mut i = 0;
     while i < args.len() {
@@ -222,26 +227,30 @@ fn parse_argv(args: &[String]) -> Result<ParsedArgs, String> {
                 token = Some(v.clone());
                 i += 2;
             }
+            "--verbose" | "-v" => {
+                verbose = true;
+                i += 1;
+            }
             "--format" => {
                 let v = args
                     .get(i + 1)
                     .ok_or_else(|| format!("red_client: {a} requires a value"))?;
-                format = RowFormat::parse(v).ok_or_else(|| {
+                format = Some(RowFormat::parse(v).ok_or_else(|| {
                     format!(
                         "red_client: unknown --format {v}; expected {}",
                         RowFormat::vocabulary()
                     )
-                })?;
+                })?);
                 i += 2;
             }
             other if other.starts_with("--format=") => {
                 let v = other.trim_start_matches("--format=");
-                format = RowFormat::parse(v).ok_or_else(|| {
+                format = Some(RowFormat::parse(v).ok_or_else(|| {
                     format!(
                         "red_client: unknown --format {v}; expected {}",
                         RowFormat::vocabulary()
                     )
-                })?;
+                })?);
                 i += 1;
             }
             "-c" | "--command" => {
@@ -272,21 +281,28 @@ fn parse_argv(args: &[String]) -> Result<ParsedArgs, String> {
         uri,
         token,
         format,
+        verbose,
         command,
     })
 }
 
-fn print_one_shot_result(body: &str, format: RowFormat) {
+fn print_one_shot_result(sql: &str, body: &str, format: Option<RowFormat>, verbose: bool) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         println!("{body}");
         return;
     };
     let result = QueryResult::from_envelope(value);
-    print_typed_result(&result, format);
+    print_typed_result(sql, &result, format, verbose);
 }
 
-fn print_typed_result(result: &QueryResult, format: RowFormat) {
-    let bytes = format_query_result(result, format);
+fn print_typed_result(sql: &str, result: &QueryResult, format: Option<RowFormat>, verbose: bool) {
+    if format.is_none() {
+        if let Some(answer) = reddb_client::row_format::format_ask_answer(sql, result, verbose) {
+            println!("{answer}");
+            return;
+        }
+    }
+    let bytes = format_query_result(result, format.unwrap_or(RowFormat::Table));
     use std::io::Write;
     std::io::stdout().write_all(&bytes).expect("write stdout");
 }
@@ -351,7 +367,7 @@ const USAGE: &str = "\
 red_client — thin RedDB client (remote-only)
 
 USAGE:
-    red_client <URI> [--token TOKEN] [--format FORMAT] [--command SQL] [--repl]
+    red_client <URI> [--token TOKEN] [--format FORMAT] [--verbose] [--command SQL] [--repl]
 
 EXAMPLES:
     red_client red://reddb.example.com:5050 --token sk-abc

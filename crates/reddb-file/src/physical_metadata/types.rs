@@ -197,6 +197,7 @@ pub struct PhysicalMetadataDocumentEnvelope {
     pub graph_projections_json: Vec<String>,
     pub analytics_jobs_json: Vec<String>,
     pub tree_definitions_json: Vec<String>,
+    pub pg_publication_names: Vec<String>,
     pub collection_ttl_defaults_ms: BTreeMap<String, u64>,
     pub collection_contracts_json: Vec<String>,
     pub hypertables_json: Vec<String>,
@@ -364,6 +365,7 @@ pub struct PhysicalCollectionContract {
     pub timestamps_enabled: bool,
     pub context_index_enabled: bool,
     pub metrics_raw_retention_ms: Option<u64>,
+    pub pg_publications: Vec<String>,
     pub metrics_rollup_policies: Vec<String>,
     pub metrics_tenant_identity: Option<String>,
     pub metrics_namespace: Option<String>,
@@ -373,6 +375,8 @@ pub struct PhysicalCollectionContract {
     pub session_key: Option<String>,
     pub session_gap_ms: Option<u64>,
     pub retention_duration_ms: Option<u64>,
+    /// Explicit anchor for new policies. Absent on legacy policies that infer the column.
+    pub retention_column: Option<String>,
     pub analytical_storage: Option<PhysicalAnalyticalStorageConfig>,
     /// Per-collection AI policy (issue #1271). `None` on sidecars written
     /// before the feature — decode defaults to `None` for migration

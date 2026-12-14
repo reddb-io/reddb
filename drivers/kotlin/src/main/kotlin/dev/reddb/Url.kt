@@ -91,6 +91,10 @@ public class Url private constructor(
             }
 
             val scheme = schemeOf(uri)
+            require(scheme != "content") {
+                "For Android content:// URIs, use ContentResolver to copy the .rdb to a local file, " +
+                    "then open its file:// URI."
+            }
             val kind = kindFromScheme(scheme)
                 ?: throw IllegalArgumentException(
                     "unsupported URI scheme: '$scheme' in '$uri'." +

@@ -1,0 +1,20 @@
+{
+  "baseline": {
+    "acknowledged_rows": 2048,
+    "wal_bytes_after_cut": 45045248,
+    "observed_marker": "held_ms=1932 validate_ms=197 data_ms=344 postings_ms=1390 posting_changes=40960 posting_inserts=22272 posting_removes=20480 posting_insert_us=226823 posting_remove_us=1155938 batch_removals=false",
+    "checkpoint_held_writers_end_event_seen": false,
+    "postings_removed": 20480,
+    "batched": false,
+    "verified": "all rows, sampled RID, k1 equality/range, k2/k4 equality after replay and checkpoint/reopen"
+  },
+  "candidate": {
+    "acknowledged_rows": 2048,
+    "wal_bytes_after_cut": 27927924,
+    "observed_marker": "held_ms=959 validate_ms=204 data_ms=333 postings_ms=421 posting_changes=40960 posting_inserts=22272 posting_removes=20480 posting_insert_us=215188 posting_remove_us=199958 batch_removals=true",
+    "checkpoint_held_writers_end_event_seen": false,
+    "postings_removed": 20480,
+    "batched": true,
+    "verified": "all rows, sampled RID, k1 equality/range, k2/k4 equality after replay and checkpoint/reopen"
+  }
+}

@@ -1,4 +1,5 @@
-import { finite, unique, type VisualizationItem, type VisualizationSeries } from "./visualization";
+import { automaticChartColors } from "./core/chart-color";
+import { finite, unique, type VisualizationItem } from "./visualization";
 export interface RadarAxis { id: string; label: string; min?: number; max?: number; higherIsBetter?: boolean }
 export interface RadarSeries extends VisualizationItem { values: Readonly<Record<string, number | null>> }
 export function radarData(axes: readonly RadarAxis[], data: readonly RadarSeries[]) {
@@ -10,7 +11,7 @@ export function radarData(axes: readonly RadarAxis[], data: readonly RadarSeries
     if(low>=high) throw new Error("Radar axis bounds must increase");
     for(const s of data) { const v=s.values[axis.id]; if(v!=null && (finite(v,axis.id)<low || v>high)) throw new Error(`Radar value outside ${axis.id} domain`); }
   }
-  return data.map((item,index)=>({...item,series:item.series??((index%6+1) as VisualizationSeries)}));
+  return automaticChartColors(data);
 }
 export function radarPoint(index:number, count:number, fraction:number, cx:number, cy:number, radius:number) {
   const angle=index/count*Math.PI*2-Math.PI/2;

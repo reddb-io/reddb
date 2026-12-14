@@ -11,7 +11,7 @@ import { chromium, firefox } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = resolve(root, 'dist')
-const browserVersion = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8')).dependencies['@reddb-io/browser']
+const browserVersion = JSON.parse(await readFile(resolve(root, '../../package.json'), 'utf8')).version
 const prefix = '/reddb/browser/'
 let temporary
 let server
@@ -141,7 +141,7 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       assert.match(await execute(page, 'SELECT id, body FROM notes', true), /ROLLBACK/)
       await transaction(page, 'ROLLBACK')
       assert.deepEqual((await preset(page, 'Ler')).rows, [[1, 'Confirmada offline']])
-      assert.match(await execute(page, 'SELECT COUNT(*) FROM notes', true), /QUERY_UNSUPPORTED/)
+      assert.match(await execute(page, 'SELECT FROM WHERE', true), /QUERY_PARSE_ERROR/)
       await preset(page, 'Ler')
 
       const second = await context.newPage()

@@ -3,6 +3,10 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      nano_only:
+        description: Run only the Nano ESP32 firmware and MCU recovery checks
+        type: boolean
+        default: false
       full_ci:
         description: Run expensive cross-platform and release-adjacent jobs
         type: boolean
@@ -104,7 +108,7 @@ jobs:
     name: gate
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    if: ${{ !inputs.preview_platforms && needs.platforms.outputs.any == 'true' }}
+    if: ${{ !inputs.nano_only && !inputs.preview_platforms && needs.platforms.outputs.any == 'true' }}
     outputs:
       run_heavy: ${{ steps.classify.outputs.run_heavy }}
     steps:
@@ -114,6 +118,16 @@ jobs:
 
     needs:
       - platforms
+  browser:
+    needs: gate
+    if: inputs.full_ci && needs.gate.outputs.run_heavy == 'true'
+    uses: ./.github/workflows/browser-release.yml
+
+  nano:
+    needs: platforms
+    if: ${{ !inputs.preview_platforms && (inputs.nano_only || inputs.full_ci) && needs.platforms.outputs.linux_x64 == 'true' }}
+    uses: ./.github/workflows/nano-release.yml
+
   serialization-lint:
     # Issue #180 / ADR 0010 — grep-based preflight that flags new
     # untyped serialization across the four boundaries hardened by
@@ -200,7 +214,7 @@ jobs:
     # (and, on the release workflow, blocks the release) when any cell
     # marked `supported`/`partial` lacks an existing backing test. The
     # release-blocking policy is owned by @filipeforattini (see
-    # .github/CODEOWNERS for docs/conformance/ and scripts/verify-contract-matrix.mjs).
+    # .github/CODEOWNERS for docs/legacy/conformance/ and scripts/verify-contract-matrix.mjs).
     name: Contract Matrix Gate
     needs:
       - gate
@@ -287,7 +301,7 @@ jobs:
         run: cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
 
   docs-matrix:
-    # Issue #568 — public docs (README, docs/query/*.md, driver READMEs) are
+    # Issue #568 — public docs (README, docs/legacy/query/*.md, driver READMEs) are
     # checked against the contract matrix. The matrix is the source of truth;
     # scripts/gen-docs-from-matrix.mjs projects it into a marker-delimited
     # support block in every public doc, and `--check` fails the build when a
@@ -381,27 +395,6 @@ jobs:
           shared-key: ubuntu-rust-1.91.0
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: '0.14.1'
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version: '1.25'
-          cache-dependency-path: drivers/go/go.sum
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
-        with:
-          dotnet-version: '8.0.x'
-      - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
-        with:
-          sdk: stable
-      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
-        with:
-          php-version: '8.3'
-          extensions: curl, ffi, hash, json, openssl
       - name: Build workflow contracts
         run: node --test scripts/build_workflow_contract.test.mjs
       - run: cargo fmt --all -- --check
@@ -410,71 +403,9 @@ jobs:
         run: |
           cargo test --locked -p reddb-io-ffi
           cargo build --locked -p reddb-io-ffi
-      - name: Go embedded single-file journey
-        working-directory: drivers/go
-        env:
-          REDDB_EMBEDDED_SMOKE: '1'
-          REDDB_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-        run: go test -run TestEmbeddedNativeABI -v .
-      - name: .NET embedded single-file journey
-        env:
-          REDDB_EMBEDDED_SMOKE: '1'
-          REDDB_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-        run: dotnet test drivers/dotnet/tests/Reddb.Tests/Reddb.Tests.csproj --filter FullyQualifiedName~EmbeddedTests
-      - name: Java embedded single-file journey
-        working-directory: drivers/java
-        env:
-          REDDB_EMBEDDED_SMOKE: '1'
-          REDDB_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-        run: ./gradlew test --tests dev.reddb.EmbeddedTest
-      - name: Kotlin embedded single-file journey
-        working-directory: drivers/kotlin
-        env:
-          REDDB_EMBEDDED_SMOKE: '1'
-          REDDB_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-        run: ./gradlew test --tests dev.reddb.EmbeddedTest
-      - name: Dart embedded single-file journey
-        working-directory: drivers/dart
-        env:
-          REDDB_EMBEDDED_SMOKE: '1'
-          REDDB_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-        run: |
-          dart pub get
-          dart test test/embedded_test.dart
-      - name: PHP embedded single-file journey
-        working-directory: drivers/php
-        env:
-          REDDB_EMBEDDED_SMOKE: '1'
-          REDDB_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-        run: |
-          composer install --no-interaction --no-progress
-          php -d ffi.enable=true vendor/bin/phpunit --filter EmbeddedTest
-      - name: C++ embedded single-file journey
-        run: |
-          ffi_library="$(find "$GITHUB_WORKSPACE/target/debug" -name 'libreddb_ffi.so' -print -quit)"
-          test -n "$ffi_library"
-          cmake -S drivers/cpp -B /tmp/reddb-cpp-embedded \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DREDDB_FFI_LIBRARY="$ffi_library"
-          cmake --build /tmp/reddb-cpp-embedded --target embedded_test -j2
-          LD_LIBRARY_PATH="$(dirname "$ffi_library")" \
-            ctest --test-dir /tmp/reddb-cpp-embedded -R '^embedded_test$' --output-on-failure
-      - name: Zig connection routing contract
-        working-directory: drivers/zig
-        run: |
-          zig build test --summary all
-          zig build connect-contract --summary all
-      - name: Zig embedded single-file journey
-        working-directory: drivers/zig
-        run: |
-          ffi_library="$(find "$GITHUB_WORKSPACE/target/debug" -name 'libreddb_ffi.so' -print -quit)"
-          test -n "$ffi_library"
-          ffi_root=/tmp/reddb-zig-ffi
-          mkdir -p "$ffi_root/include" "$ffi_root/lib"
-          cp "$GITHUB_WORKSPACE/crates/reddb-ffi/include/reddb.h" "$ffi_root/include/reddb.h"
-          cp "$ffi_library" "$ffi_root/lib/libreddb_ffi.so"
-          LD_LIBRARY_PATH="$ffi_root/lib" \
-            zig build embedded-test -Dreddb-ffi-dir="$ffi_root" --summary all
+      - uses: ./.github/actions/test-native-drivers
+        with:
+          ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
       - name: Scoped S3 credential rotation contracts
         run: |
           cargo check --locked --all --features backend-s3
@@ -482,6 +413,7 @@ jobs:
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_backup_restore
           cargo test --locked -p reddb-io-server --features backend-s3 --test s3_rotating_credentials_live --no-run
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_offline_r2_live --no-run
+          cargo test --locked -p reddb-io-server --features backend-s3 --test serverless_archive_r2_live --no-run
       - run: cargo clippy --locked --all -- -D warnings
       - name: Generate command coverage matrix
         run: cargo run --locked -p reddb-io-server --bin command-coverage > command-coverage.md
@@ -493,6 +425,35 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+
+  serverless-wal-archive:
+    name: Serverless WAL archive drills (RPO, restore, fencing)
+    needs:
+      - gate
+      - platforms
+    if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-rust-1.91.0
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Real `red` binary against an R2-semantics S3 server
+        run: cargo test --locked -p reddb-io --features backend-s3 --test serverless_wal_archive
+      - name: Takeover after a stale restore
+        run: cargo test --locked -p reddb-io-server --features backend-s3 --test serverless_wal_archive_takeover
 
   rql-conformance:
     # PRD #1098 / ADR 0053 — the `reddb-io-rql` crate owns the

@@ -235,6 +235,7 @@ mod tests {
             timestamps_enabled: false,
             context_index_enabled: false,
             metrics_raw_retention_ms: None,
+            pg_publications: Vec::new(),
             metrics_rollup_policies: Vec::new(),
             metrics_tenant_identity: None,
             metrics_namespace: None,
@@ -244,6 +245,7 @@ mod tests {
             session_key: Some("user_id".to_string()),
             session_gap_ms: Some(30_000),
             retention_duration_ms: None,
+            retention_column: None,
             analytical_storage: None,
 
             ai_policy: None,

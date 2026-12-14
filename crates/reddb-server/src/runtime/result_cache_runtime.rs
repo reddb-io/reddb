@@ -298,9 +298,111 @@ fn decode_result_cache_payload(
 }
 
 impl RedDBRuntime {
+    pub(super) fn result_cache_range(
+        &self,
+        expr: &reddb_rql::ast::QueryExpr,
+    ) -> Option<crate::storage::unified::store::ResultCacheRange> {
+        use reddb_rql::ast::{
+            CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableSource,
+        };
+        use reddb_types::{DataType, Value};
+
+        let QueryExpr::Table(query) = expr else {
+            return None;
+        };
+        // Bound the evidence to a direct table read with a single integer
+        // predicate. Expressions that could read other rows or resources use
+        // the ordinary collection proof.
+        if query.as_of.is_some()
+            || query.expand.is_some()
+            || query.sessionize.is_some()
+            || query.having.is_some()
+            || query.having_expr.is_some()
+            || !query.group_by.is_empty()
+            || !query.group_by_exprs.is_empty()
+            || matches!(query.source, Some(TableSource::Subquery(_)))
+            || query.order_by.iter().any(|order| {
+                order
+                    .expr
+                    .as_ref()
+                    .is_some_and(|expr| !matches!(expr, Expr::Column { .. }))
+            })
+            || query.select_items.is_empty()
+            || !query.select_items.iter().all(|item| match item {
+                SelectItem::Wildcard
+                | SelectItem::Expr {
+                    expr: Expr::Column { .. },
+                    ..
+                } => true,
+                SelectItem::Expr {
+                    expr: Expr::FunctionCall { name, args, .. },
+                    ..
+                } => {
+                    name.eq_ignore_ascii_case("count")
+                        && args
+                            .iter()
+                            .all(|arg| matches!(arg, Expr::Column { .. } | Expr::Literal { .. }))
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let Filter::Compare {
+            field: FieldRef::TableColumn { table, column },
+            op,
+            value,
+        } = reddb_rql::sql_lowering::effective_table_filter(query)?
+        else {
+            return None;
+        };
+        if !(table.is_empty() || table == query.table || query.alias.as_deref() == Some(&table))
+            || !self
+                .index_store_ref()
+                .indexed_columns_set(&query.table)
+                .contains(&column)
+        {
+            return None;
+        }
+        let contract = self.db().collection_contract_arc(&query.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || !contract.table_def.as_ref().is_some_and(|table| {
+                table
+                    .columns
+                    .iter()
+                    .any(|field| field.name == column && field.data_type == DataType::Integer)
+            })
+            || super::rls_injection::rls_is_enabled(self, &query.table)
+            || self.inner.views.read().contains_key(&query.table)
+        {
+            return None;
+        }
+        let value = match value {
+            Value::Integer(value) => value,
+            Value::UnsignedInteger(value) => i64::try_from(value).ok()?,
+            _ => return None,
+        };
+        let (start, end) = match op {
+            CompareOp::Eq => (value, value),
+            CompareOp::Lt => (i64::MIN, value.checked_sub(1)?),
+            CompareOp::Le => (i64::MIN, value),
+            CompareOp::Gt => (value.checked_add(1)?, i64::MAX),
+            CompareOp::Ge => (value, i64::MAX),
+            CompareOp::Ne => return None,
+        };
+        let range = crate::storage::unified::store::ResultCacheRange {
+            table: query.table.clone(),
+            column,
+            start,
+            end,
+        };
+        self.inner.db.snapshot().store().enable_result_cache_ranges();
+        Some(range)
+    }
+
     fn invalidate_result_cache_during_wal_capture(&self) {
         DEFERRED_CACHE_INVALIDATION.with(|pending| pending.set(true));
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         let mut entries = self.inner.result_blob_entries.write();
@@ -340,7 +442,7 @@ impl RedDBRuntime {
     }
 
     fn ensure_result_cache_format(&self) -> Option<u64> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if crate::storage::UnifiedStore::deferred_store_wal_capture_active() {
             return None;
         }
@@ -349,7 +451,7 @@ impl RedDBRuntime {
         if store.result_cache_format_fenced() {
             return store.result_cache_read_epoch();
         }
-        if self.inner.db.path().is_some() && store.is_read_only() {
+        if self.inner.db.snapshot().path().is_some() && store.is_read_only() {
             return None;
         }
         {
@@ -364,7 +466,7 @@ impl RedDBRuntime {
             }
         }
         store.ensure_result_cache_epoch().ok()?;
-        if self.inner.db.path().is_some() {
+        if self.inner.db.snapshot().path().is_some() {
             if let Some(pager) = store.pager() {
                 let required_version = if store.config().resident_memory_bytes_max.is_some() {
                     reddb_file::file_format::PAGE_RESULT_CACHE_DISK_FILE_VERSION
@@ -374,7 +476,14 @@ impl RedDBRuntime {
                 let version = pager.header().ok()?.version.max(required_version);
                 pager.fence_file_format_version(version).ok()?;
             } else {
-                self.checkpoint_local().ok()?;
+                // Sealing the epoch appends WAL and rotates the alternate root onto
+                // the selected snapshot. An embedded snapshot validated on open
+                // already fences older readers when both roots reference it.
+                if store.config().embedded_wal_path.is_none()
+                    || !store.result_cache_snapshot_format_current()
+                {
+                    self.checkpoint_local().ok()?;
+                }
                 #[cfg(test)]
                 self.index_store_ref().mutation_test_hook(
                     "",
@@ -388,7 +497,7 @@ impl RedDBRuntime {
 
     pub(super) fn result_cache_snapshot(&self) -> (Option<u64>, u64) {
         let epoch = if self.result_cache_enabled() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             if store.result_cache_format_fenced() {
                 store.result_cache_read_epoch()
             } else {
@@ -453,11 +562,18 @@ impl RedDBRuntime {
     }
 
     fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
         ) && !entry.scopes.is_empty();
+        if entry
+            .scopes
+            .iter()
+            .any(|scope| self.inner.db.snapshot().collection_has_timed_visibility(scope))
+        {
+            return false;
+        }
         if runtime_table_entry
             && entry
                 .scopes
@@ -474,7 +590,11 @@ impl RedDBRuntime {
         {
             return store.result_cache_epoch() == Some(entry.data_epoch);
         }
-        store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+        if let Some(range) = entry.range.as_ref() {
+            store.result_cache_range_unchanged_since(entry.data_epoch, &entry.scopes, Some(range))
+        } else {
+            store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+        }
     }
 
     fn get_blob_result_cache_entry(&self, key: &str, epoch: u64) -> Option<RuntimeQueryResult> {
@@ -517,13 +637,14 @@ impl RedDBRuntime {
         }
 
         let (result, scopes, data_epoch) = decode_result_cache_payload(hit.value())?;
-        if data_epoch != epoch || self.inner.db.store().result_cache_epoch() != Some(epoch) {
+        if data_epoch != epoch || self.inner.db.snapshot().store().result_cache_epoch() != Some(epoch) {
             return None;
         }
         let new_entry = RuntimeResultCacheEntry {
             result: result.clone(),
             cached_at: std::time::Instant::now(),
             scopes,
+            range: None,
             data_epoch,
         };
         // The lifecycle gate may close while the durable cache read is in
@@ -562,7 +683,7 @@ impl RedDBRuntime {
     // promotion runs at a time, and it does not hold the result-map lock
     // during L2 I/O. Invalidation and foreground puts take the same gate.
     pub(super) fn promote_volatile_result_cache_entry(&self) {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return;
         };
@@ -650,17 +771,21 @@ impl RedDBRuntime {
         entry: RuntimeResultCacheEntry,
         revision: u64,
     ) {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         // Caching a result is optional. Every cacheable statement comes here:
         // one that finds a publication or a long index read in progress goes
         // without its cache entry instead of queueing behind it.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return;
         };
-        let _promotion = self.inner.result_blob_promotion.lock();
+        // Non-blocking: foreground reads must never stall behind an in-progress
+        // background L2 promotion fsync.
+        let Some(_promotion) = self.inner.result_blob_promotion.try_lock() else {
+            return;
+        };
         let mut cache = self.inner.result_blob_entries.write();
         if cache.3 != revision
-            || self.inner.db.store().result_cache_epoch() != Some(entry.data_epoch)
+            || self.inner.db.snapshot().store().result_cache_epoch() != Some(entry.data_epoch)
         {
             return;
         }
@@ -722,7 +847,7 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         let mut blob_entries = self.inner.result_blob_entries.write();
@@ -730,20 +855,36 @@ impl RedDBRuntime {
         blob_entries.1.clear();
         blob_entries.4.clear();
         blob_entries.5 = None;
-        if let Some(epoch) = self.inner.db.store().result_cache_epoch() {
+        if let Some(epoch) = self.inner.db.snapshot().store().result_cache_epoch() {
             blob_entries.6 = epoch;
         }
         blob_entries.2 = self.invalidate_blob_result_namespace();
         blob_entries.3 = blob_entries.3.wrapping_add(1);
-        let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-        ask_entries.0.clear();
-        ask_entries.1.clear();
-        self.inner
+        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+            ask_entries.0.clear();
+            ask_entries.1.clear();
+        }
+        if self
+            .inner
             .result_blob_cache
-            .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_blob_cache
+                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
     }
 
     pub(crate) fn invalidate_result_cache_for_table(&self, table: &str) {
+        self.invalidate_result_cache_after_table_write(table, false);
+    }
+
+    pub(super) fn invalidate_result_cache_after_table_write(
+        &self,
+        table: &str,
+        native_row_update: bool,
+    ) {
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             table,
@@ -753,13 +894,29 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         {
             let mut blob_entries = self.inner.result_blob_entries.write();
             let previous_epoch = blob_entries.6;
-            if let Some(epoch) = self.inner.db.store().result_cache_epoch() {
+            let mut retained_ranges = std::collections::HashSet::new();
+            if let Some(epoch) = store.result_cache_epoch() {
+                if native_row_update {
+                    for (key, entry) in blob_entries.0.iter_mut() {
+                        if entry.range.as_ref().is_some_and(|range| {
+                            range.table == table
+                                && store.result_cache_range_unchanged_since(
+                                    entry.data_epoch,
+                                    &entry.scopes,
+                                    Some(range),
+                                )
+                        }) {
+                            entry.data_epoch = epoch;
+                            retained_ranges.insert(key.clone());
+                        }
+                    }
+                }
                 if previous_epoch.checked_add(1) == Some(epoch) {
                     for entry in blob_entries.0.values_mut() {
                         if entry.data_epoch == previous_epoch && !entry.scopes.contains(table) {
@@ -776,40 +933,54 @@ impl RedDBRuntime {
             }
             // A query that started before any write must not publish after it.
             blob_entries.3 = blob_entries.3.wrapping_add(1);
+            let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
+                entry.scopes.contains(table) && !retained_ranges.contains(key)
+            };
             let has_match = blob_entries
                 .0
-                .values()
-                .any(|entry| entry.scopes.contains(table));
+                .iter()
+                .any(|(key, entry)| invalidated(key, entry));
             let has_durable_match = blob_entries
                 .0
                 .iter()
-                .any(|(key, entry)| entry.scopes.contains(table) && !blob_entries.4.contains(key));
-            if blob_entries.2 || has_durable_match {
-                blob_entries.0.clear();
-                blob_entries.1.clear();
-                blob_entries.4.clear();
-                blob_entries.2 = self.invalidate_blob_result_namespace();
-                blob_entries.3 = blob_entries.3.wrapping_add(1);
-            } else if has_match {
+                .any(|(key, entry)| !blob_entries.4.contains(key) && invalidated(key, entry));
+            let invalidate_namespace = blob_entries.2 || has_durable_match;
+            if invalidate_namespace {
                 blob_entries
                     .0
-                    .retain(|_, entry| !entry.scopes.contains(table));
-                let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
-                    *blob_entries;
+                    .retain(|key, _| retained_ranges.contains(key));
+                blob_entries.2 = self.invalidate_blob_result_namespace();
+            } else if has_match {
+                blob_entries.0.retain(|key, entry| !invalidated(key, entry));
+            }
+            let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
+                *blob_entries;
+            if invalidate_namespace || has_match {
                 order.retain(|key| map.contains_key(key));
                 volatile_keys.retain(|key| map.contains_key(key));
                 *revision = revision.wrapping_add(1);
             }
-            if has_match {
+            if has_match || !retained_ranges.is_empty() {
+                // The disk dependency remains collection-scoped. Publish the
+                // proved entries from memory until the normal L2 promotion.
+                volatile_keys.extend(retained_ranges);
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
         }
-        let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-        ask_entries.0.clear();
-        ask_entries.1.clear();
-        self.inner
+        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+            ask_entries.0.clear();
+            ask_entries.1.clear();
+        }
+        if self
+            .inner
             .result_blob_cache
-            .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_blob_cache
+                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
     }
 }
 
@@ -1468,9 +1639,9 @@ mod crash_tests {
             let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                reddb_file::decode_native_store_header(&snapshot).unwrap(),
-                reddb_file::STORE_VERSION_CURRENT
+            assert!(
+                reddb_file::decode_native_store_header(&snapshot).unwrap()
+                    >= reddb_file::STORE_VERSION_V13
             );
         }
     }

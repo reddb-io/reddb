@@ -70,7 +70,8 @@ fn user_column(name: &str) -> Result<()> {
 
 pub(super) fn admit_create(query: &CreateTableQuery) -> Result<()> {
     public_name(&query.name)?;
-    if query.collection_model != CollectionModel::Table
+    if !query.foreign_keys.is_empty()
+        || query.collection_model != CollectionModel::Table
         || query.default_ttl_ms.is_some()
         || query.ai_policy.is_some()
         || !query.subscriptions.is_empty()
@@ -134,6 +135,7 @@ pub(super) fn plan(
         }
         QueryExpr::Update(query) => {
             if query.target != UpdateTarget::Rows
+                || query.source.is_some()
                 || query.returning.is_some()
                 || query.ttl_ms.is_some()
                 || query.expires_at_ms.is_some()
@@ -159,7 +161,8 @@ pub(super) fn plan(
             )
         }
         QueryExpr::Delete(query) => {
-            if query.returning.is_some()
+            if query.source.is_some()
+                || query.returning.is_some()
                 || query.suppress_events
                 || (query.filter.is_some() && query.where_expr.is_none())
             {

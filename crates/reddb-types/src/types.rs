@@ -127,7 +127,13 @@ fn parse_sql_type_name(input: &str) -> Option<SqlTypeName> {
     let close = input.rfind(')');
     match (open, close) {
         (Some(open), Some(close)) if close > open => {
-            let name = input[..open].trim();
+            let prefix = input[..open].trim();
+            let suffix = input[close + 1..].trim();
+            let name = if suffix.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix} {suffix}")
+            };
             let inner = &input[open + 1..close];
             let modifiers = split_type_modifiers(inner)
                 .into_iter()
@@ -553,20 +559,25 @@ impl DataType {
         let n = sql_type.base_name();
         Some(match n.as_str() {
             "BOOL" | "BOOLEAN" => DataType::Boolean,
-            "INT" | "INTEGER" | "INT4" | "SERIAL" => DataType::Integer,
-            "INT2" | "SMALLINT" => DataType::Integer,
-            "INT8" | "BIGINT" | "BIGINT_SIGNED" | "BIGSERIAL" => DataType::BigInt,
+            "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => DataType::Integer,
+            "INT2" | "SMALLINT" | "SMALLSERIAL" | "SERIAL2" => DataType::Integer,
+            "INT8" | "BIGINT" | "BIGINT_SIGNED" | "BIGSERIAL" | "SERIAL8" => DataType::BigInt,
             "UINT" | "UNSIGNED" | "UNSIGNED_INTEGER" | "UNSIGNED INTEGER" => {
                 DataType::UnsignedInteger
             }
-            "FLOAT" | "DOUBLE" | "REAL" | "FLOAT8" => DataType::Float,
-            "TEXT" | "STRING" | "VARCHAR" | "CHAR" => DataType::Text,
+            "FLOAT" | "FLOAT4" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT8" => {
+                DataType::Float
+            }
+            "TEXT" | "STRING" | "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING"
+            | "BPCHAR" => DataType::Text,
             "BLOB" | "BYTES" | "BYTEA" => DataType::Blob,
-            "TIMESTAMP" => DataType::Timestamp,
-            "TIMESTAMPTZ" | "TIMESTAMPMS" | "TIMESTAMP_MS" => DataType::TimestampMs,
+            "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => DataType::Timestamp,
+            "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPMS" | "TIMESTAMP_MS" => {
+                DataType::TimestampMs
+            }
             "DURATION" | "INTERVAL" => DataType::Duration,
             "DATE" => DataType::Date,
-            "TIME" => DataType::Time,
+            "TIME" | "TIME WITHOUT TIME ZONE" | "TIME WITH TIME ZONE" | "TIMETZ" => DataType::Time,
             "DECIMAL" | "NUMERIC" => DataType::Decimal,
             "JSON" | "JSONB" => DataType::Json,
             "UUID" => DataType::Uuid,
@@ -814,6 +825,15 @@ impl fmt::Display for DataType {
     }
 }
 
+/// Boxed payload for [`Value::Money`] so rare monetary values do not inflate
+/// every [`Value`] cell in rows and query results.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MoneyValue {
+    pub asset_code: String,
+    pub minor_units: i64,
+    pub scale: u8,
+}
+
 /// A typed value that can be stored in RedDB
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -850,9 +870,9 @@ pub enum Value {
     /// Graph edge reference (edge ID string)
     EdgeRef(String),
     /// Vector store reference (collection, vector ID)
-    VectorRef(String, u64),
+    VectorRef(std::sync::Arc<str>, u64),
     /// Table row reference (table name, row ID)
-    RowRef(String, u64),
+    RowRef(std::sync::Arc<str>, u64),
     /// RGB color
     Color([u8; 3]),
     /// Email (stored lowercase, validated)
@@ -908,19 +928,15 @@ pub enum Value {
     /// Exact measured temperature retaining its input unit and decimal scale.
     Temperature(crate::Temperature),
     /// Monetary amount stored as integer minor units plus explicit scale and asset code
-    Money {
-        asset_code: String,
-        minor_units: i64,
-        scale: u8,
-    },
+    Money(Box<MoneyValue>),
     /// RGBA color with alpha
     ColorAlpha([u8; 4]),
     /// Big integer (same as Integer but with distinct type for schema clarity)
     BigInt(i64),
     /// Reference to a KV pair (collection, key)
-    KeyRef(String, String),
+    KeyRef(Box<(String, String)>),
     /// Reference to a document (collection, entity_id)
-    DocRef(String, u64),
+    DocRef(std::sync::Arc<str>, u64),
     /// Reference to a table/collection by name
     TableRef(String),
     /// Reference to a physical storage page (page_id)
@@ -1019,20 +1035,16 @@ impl std::hash::Hash for Value {
             Value::Lang5(v) => v.hash(state),
             Value::Currency(v) => v.hash(state),
             Value::AssetCode(v) => v.hash(state),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => {
-                asset_code.hash(state);
-                minor_units.hash(state);
-                scale.hash(state);
+            Value::Money(money) => {
+                money.asset_code.hash(state);
+                money.minor_units.hash(state);
+                money.scale.hash(state);
             }
             Value::ColorAlpha(v) => v.hash(state),
             Value::BigInt(v) => v.hash(state),
-            Value::KeyRef(c, k) => {
-                c.hash(state);
-                k.hash(state);
+            Value::KeyRef(pair) => {
+                pair.0.hash(state);
+                pair.1.hash(state);
             }
             Value::DocRef(c, id) => {
                 c.hash(state);
@@ -1046,14 +1058,88 @@ impl std::hash::Hash for Value {
     }
 }
 
+/// Four entries per bucket let colliding short values coexist without
+/// increasing the 128-slot thread-local cache or probing unboundedly.
+const SHORT_TEXT_INTERN_MAX_LEN: usize = 16;
+const SHORT_TEXT_BUCKETS: usize = 32;
+const SHORT_TEXT_WAYS: usize = 4;
+type ShortTextBucket = [Option<std::sync::Arc<str>>; SHORT_TEXT_WAYS];
+
+thread_local! {
+    static SHORT_TEXT_CACHE: std::cell::RefCell<[ShortTextBucket; SHORT_TEXT_BUCKETS]> =
+        const { std::cell::RefCell::new([const { [const { None }; SHORT_TEXT_WAYS] }; SHORT_TEXT_BUCKETS]) };
+}
+
+#[inline]
+fn short_text_slot(bytes: &[u8]) -> usize {
+    let mut h: u32 = 2166136261;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    (h as usize) & (SHORT_TEXT_BUCKETS - 1)
+}
+
+#[inline]
+fn intern_short_text(text: impl AsRef<str> + Into<std::sync::Arc<str>>) -> std::sync::Arc<str> {
+    let slot = short_text_slot(text.as_ref().as_bytes());
+    SHORT_TEXT_CACHE.with(|cache| {
+        let mut table = cache.borrow_mut();
+        let bucket = &mut table[slot];
+        for existing in bucket.iter().flatten() {
+            if existing.as_ref() == text.as_ref() {
+                return std::sync::Arc::clone(existing);
+            }
+        }
+        // FIFO within this bucket. Hits never move or reallocate entries.
+        let shared = text.into();
+        bucket.rotate_right(1);
+        bucket[0] = Some(std::sync::Arc::clone(&shared));
+        shared
+    })
+}
+
 impl Value {
     /// Construct a `Value::Text` from anything that can produce an
     /// `Arc<str>` — `String`, `&str`, or an existing `Arc<str>`.
-    /// The drop-in migration helper for the old
-    /// `Value::Text(String)` constructor style.
+    /// Short strings (`<= 16` bytes) are deduplicated through a fixed-size
+    /// 128-slot thread-local cache so repeated status/plan/region values share
+    /// a single `Arc<str>` allocation across rows.
     #[inline]
     pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
-        Value::Text(s.into())
+        let arc: std::sync::Arc<str> = s.into();
+        if arc.len() <= SHORT_TEXT_INTERN_MAX_LEN {
+            Value::Text(intern_short_text(arc))
+        } else {
+            Value::Text(arc)
+        }
+    }
+
+    /// Zero-allocation-on-hit variant of [`Self::text`] for borrowed `&str`
+    /// decode paths (binary codec, PGWire `COPY`).
+    #[inline]
+    pub fn text_str(s: &str) -> Self {
+        if s.len() <= SHORT_TEXT_INTERN_MAX_LEN {
+            Value::Text(intern_short_text(s))
+        } else {
+            Value::Text(std::sync::Arc::from(s))
+        }
+    }
+
+    /// Construct a boxed [`Value::Money`] payload.
+    #[inline]
+    pub fn money(asset_code: impl Into<String>, minor_units: i64, scale: u8) -> Self {
+        Value::Money(Box::new(MoneyValue {
+            asset_code: asset_code.into(),
+            minor_units,
+            scale,
+        }))
+    }
+
+    /// Construct a boxed [`Value::KeyRef`] payload.
+    #[inline]
+    pub fn key_ref(collection: impl Into<String>, key: impl Into<String>) -> Self {
+        Value::KeyRef(Box::new((collection.into(), key.into())))
     }
 
     /// Get the data type of this value
@@ -1103,12 +1189,12 @@ impl Value {
             Value::Lang5(_) => DataType::Lang5,
             Value::Currency(_) => DataType::Currency,
             Value::AssetCode(_) => DataType::AssetCode,
-            Value::Money { .. } => DataType::Money,
+            Value::Money(_) => DataType::Money,
             Value::Temperature(_) => DataType::Temperature,
             Value::Cron(_) => DataType::Cron,
             Value::ColorAlpha(_) => DataType::ColorAlpha,
             Value::BigInt(_) => DataType::BigInt,
-            Value::KeyRef(..) => DataType::KeyRef,
+            Value::KeyRef(_) => DataType::KeyRef,
             Value::DocRef(..) => DataType::DocRef,
             Value::TableRef(..) => DataType::TableRef,
             Value::PageRef(..) => DataType::PageRef,
@@ -1163,7 +1249,7 @@ impl Value {
     /// Try to convert to i64
     pub fn as_integer(&self) -> Option<i64> {
         match self {
-            Value::Integer(v) => Some(*v),
+            Value::Integer(v) | Value::BigInt(v) => Some(*v),
             Value::UnsignedInteger(v) => {
                 if *v <= i64::MAX as u64 {
                     Some(*v as i64)
@@ -1181,7 +1267,7 @@ impl Value {
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(v) => Some(*v),
-            Value::Integer(v) => Some(*v as f64),
+            Value::Integer(v) | Value::BigInt(v) => Some(*v as f64),
             Value::UnsignedInteger(v) => Some(*v as f64),
             _ => None,
         }
@@ -1322,14 +1408,14 @@ impl Value {
             Value::Lang5(c) => String::from_utf8_lossy(c).to_string(),
             Value::Currency(c) => String::from_utf8_lossy(c).to_string(),
             Value::AssetCode(code) => code.clone(),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => format!("{} {}", asset_code, format_scaled_i64(*minor_units, *scale)),
+            Value::Money(money) => format!(
+                "{} {}",
+                money.asset_code,
+                format_scaled_i64(money.minor_units, money.scale)
+            ),
             Value::ColorAlpha([r, g, b, a]) => format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a),
             Value::BigInt(v) => v.to_string(),
-            Value::KeyRef(c, k) => format!("{}:{}", c, k),
+            Value::KeyRef(pair) => format!("{}:{}", pair.0, pair.1),
             Value::DocRef(c, id) => format!("{}#{}", c, id),
             Value::TableRef(t) => t.clone(),
             Value::PageRef(p) => format!("page:{}", p),
@@ -1540,19 +1626,15 @@ impl fmt::Display for Value {
             Value::Lang5(c) => write!(f, "{}", String::from_utf8_lossy(c)),
             Value::Currency(c) => write!(f, "{}", String::from_utf8_lossy(c)),
             Value::AssetCode(code) => write!(f, "{}", code),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => write!(
+            Value::Money(money) => write!(
                 f,
                 "{} {}",
-                asset_code,
-                format_scaled_i64(*minor_units, *scale)
+                money.asset_code,
+                format_scaled_i64(money.minor_units, money.scale)
             ),
             Value::ColorAlpha([r, g, b, a]) => write!(f, "#{:02X}{:02X}{:02X}{:02X}", r, g, b, a),
             Value::BigInt(v) => write!(f, "{}", v),
-            Value::KeyRef(c, k) => write!(f, "key_ref:{}:{}", c, k),
+            Value::KeyRef(pair) => write!(f, "key_ref:{}:{}", pair.0, pair.1),
             Value::DocRef(c, id) => write!(f, "doc_ref:{}#{}", c, id),
             Value::TableRef(t) => write!(f, "table_ref:{}", t),
             Value::PageRef(p) => write!(f, "page_ref:{}", p),
@@ -1661,7 +1743,17 @@ pub(super) fn read_varint(data: &[u8]) -> Result<(u64, usize), ValueError> {
 
 /// Convert days since Unix epoch back to YYYY-MM-DD (Howard Hinnant's civil_from_days)
 fn format_civil_date(days: i32) -> String {
-    let z = days as i64 + 719468;
+    let (year, month, day) = civil_date_from_days(i64::from(days));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Gregorian date in UTC for a signed Unix timestamp in seconds.
+pub fn unix_seconds_to_civil_date(seconds: i64) -> (i64, u32, u32) {
+    civil_date_from_days(seconds.div_euclid(86_400))
+}
+
+fn civil_date_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = (z - era * 146097) as u32;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -1671,7 +1763,7 @@ fn format_civil_date(days: i32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}", y, m, d)
+    (y, m, d)
 }
 
 /// A row of values (tuple)
@@ -1855,6 +1947,29 @@ mod tests {
     }
 
     #[test]
+    fn short_text_collisions_share_storage_until_eviction() {
+        use std::sync::Arc;
+
+        // All five keys collide even with the original seven-bit hash index.
+        let keys = ["tag81", "tag146", "tag252", "tag533", "tag829"];
+        let shared = keys[..4]
+            .iter()
+            .map(|s| intern_short_text(*s))
+            .collect::<Vec<_>>();
+        for (key, original) in keys.iter().zip(&shared) {
+            let Value::Text(hit) = Value::text(*key) else {
+                panic!("expected text");
+            };
+            assert_eq!(hit.as_ref(), *key);
+            assert!(Arc::ptr_eq(&hit, original));
+        }
+        assert_eq!(Value::text_str(keys[4]).as_text(), Some(keys[4]));
+        assert!(Arc::ptr_eq(&intern_short_text(keys[1]), &shared[1]));
+        assert!(!Arc::ptr_eq(&intern_short_text(keys[0]), &shared[0]));
+        assert_eq!(shared[0].as_ref(), keys[0]);
+    }
+
+    #[test]
     fn plain_text_does_not_sql_quote_text() {
         assert_eq!(Value::text("alice").plain_text(), "alice");
         assert_eq!(
@@ -1887,8 +2002,8 @@ mod tests {
             short_text().prop_map(Value::NodeRef),
             short_text().prop_map(Value::EdgeRef),
             (short_text(), any::<u64>())
-                .prop_map(|(collection, id)| Value::VectorRef(collection, id)),
-            (short_text(), any::<u64>()).prop_map(|(table, id)| Value::RowRef(table, id)),
+                .prop_map(|(collection, id)| Value::VectorRef(collection.into(), id)),
+            (short_text(), any::<u64>()).prop_map(|(table, id)| Value::RowRef(table.into(), id)),
             any::<[u8; 3]>().prop_map(Value::Color),
             short_text().prop_map(Value::Email),
             short_text().prop_map(Value::Url),
@@ -1914,17 +2029,14 @@ mod tests {
             any::<[u8; 3]>().prop_map(Value::Currency),
             short_text().prop_map(Value::AssetCode),
             (short_text(), any::<i64>(), 0u8..=9).prop_map(|(asset_code, minor_units, scale)| {
-                Value::Money {
-                    asset_code,
-                    minor_units,
-                    scale,
-                }
+                Value::money(asset_code, minor_units, scale)
             }),
             any::<[u8; 4]>().prop_map(Value::ColorAlpha),
             any::<i64>().prop_map(Value::BigInt),
             (short_text(), short_text())
-                .prop_map(|(collection, key)| Value::KeyRef(collection, key)),
-            (short_text(), any::<u64>()).prop_map(|(collection, id)| Value::DocRef(collection, id)),
+                .prop_map(|(collection, key)| Value::key_ref(collection, key)),
+            (short_text(), any::<u64>())
+                .prop_map(|(collection, id)| Value::DocRef(collection.into(), id)),
             short_text().prop_map(Value::TableRef),
             any::<u32>().prop_map(Value::PageRef),
             proptest::collection::vec(any::<u8>(), 0..8).prop_map(Value::Secret),
@@ -3052,8 +3164,8 @@ mod tests {
             Value::Uuid([7; 16]),
             Value::NodeRef("node".to_string()),
             Value::EdgeRef("edge".to_string()),
-            Value::VectorRef("vectors".to_string(), 8),
-            Value::RowRef("rows".to_string(), 9),
+            Value::VectorRef("vectors".into(), 8),
+            Value::RowRef("rows".into(), 9),
             Value::Color([0xAA, 0xBB, 0xCC]),
             Value::Email("a@example.com".to_string()),
             Value::Url("https://example.com".to_string()),
@@ -3080,15 +3192,11 @@ mod tests {
             Value::Lang5(*b"pt-BR"),
             Value::Currency(*b"USD"),
             Value::AssetCode("BTC".to_string()),
-            Value::Money {
-                asset_code: "USD".to_string(),
-                minor_units: -1234,
-                scale: 2,
-            },
+            Value::money("USD", -1234, 2),
             Value::ColorAlpha([1, 2, 3, 4]),
             Value::BigInt(-10),
-            Value::KeyRef("kv".to_string(), "key".to_string()),
-            Value::DocRef("docs".to_string(), 42),
+            Value::key_ref("kv", "key"),
+            Value::DocRef("docs".into(), 42),
             Value::TableRef("users".to_string()),
             Value::PageRef(99),
             Value::Secret(vec![9, 8, 7]),

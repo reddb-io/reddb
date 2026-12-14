@@ -5,7 +5,7 @@ must run. The shape of the scenarios traces directly to the
 acceptance criteria in issue #149 plus one addition
 (**mixed-blob admission**) that exists to drive the SIEVE vs
 W-TinyLFU decision criterion documented in
-[`docs/perf/blob-cache-bench-2026-05-06.md`](../../docs/perf/blob-cache-bench-2026-05-06.md).
+[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](../../docs/legacy/perf/blob-cache-bench-2026-05-06.md).
 
 ## Common knobs
 

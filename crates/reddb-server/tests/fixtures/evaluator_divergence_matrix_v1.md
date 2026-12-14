@@ -34,8 +34,8 @@ The table covers the known LIKE case/byte, NULL equality and 3VL, overflow, divi
 | arithmetic errors / i64::MAX + 1 | `error:overflow` | `i64:9223372036854775807` | `error:overflow` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
 | arithmetic errors / 1 / 0 | `error:division-by-zero` | `none` | `error:division-by-zero` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
 | numeric coercion / Integer(5) = Text(5) | `error:operator Eq not defined for (Integer, Text)` | `true` | `true` | `false` | `false` | `false` | `true` | `false` |
-| decimal / Decimal(1.0000) = DecimalText(1) | `error:operator Eq not defined for (Decimal, DecimalText)` | `false` | `false` | `false` | `false` | `true` | `false` | `unsupported` |
-| decimal / DecimalText(2) < DecimalText(10) | `error:operator Lt not defined for (DecimalText, DecimalText)` | `false` | `false` | `true` | `true` | `true` | `false` | `unsupported` |
+| decimal / Decimal(1.0000) = DecimalText(1) | `true` | `true` | `true` | `false` | `false` | `true` | `true` | `unsupported` |
+| decimal / DecimalText(2) < DecimalText(10) | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `unsupported` |
 | unicode text / combining e-acute = precomposed | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
 | LIKE case / byte / AbC LIKE a% | `unsupported` | `unsupported` | `false` | `true` | `true` | `unsupported` | `unsupported` | `unsupported` |
 | LIKE case / byte / café LIKE caf_ | `unsupported` | `unsupported` | `false` | `true` | `true` | `unsupported` | `unsupported` | `unsupported` |

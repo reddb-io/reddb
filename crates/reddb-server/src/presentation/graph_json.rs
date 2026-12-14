@@ -66,7 +66,10 @@ pub(crate) fn graph_traversal_json(result: &RuntimeGraphTraversalResult) -> Json
     JsonValue::Object(object)
 }
 
-pub(crate) fn graph_path_result_json(result: &RuntimeGraphPathResult) -> JsonValue {
+pub(crate) fn graph_path_result_json(
+    result: &RuntimeGraphPathResult,
+    bidirectional: bool,
+) -> JsonValue {
     let mut object = Map::new();
     object.insert(
         "source".to_string(),
@@ -80,9 +83,14 @@ pub(crate) fn graph_path_result_json(result: &RuntimeGraphPathResult) -> JsonVal
         "direction".to_string(),
         JsonValue::String(graph_direction_to_str(result.direction).to_string()),
     );
+    let algorithm = if bidirectional {
+        "bidirectional_bfs"
+    } else {
+        graph_path_algorithm_to_str(result.algorithm)
+    };
     object.insert(
         "algorithm".to_string(),
-        JsonValue::String(graph_path_algorithm_to_str(result.algorithm).to_string()),
+        JsonValue::String(algorithm.to_string()),
     );
     object.insert(
         "nodes_visited".to_string(),

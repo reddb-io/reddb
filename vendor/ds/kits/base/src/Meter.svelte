@@ -1,11 +1,6 @@
 <script lang="ts">
   import type { HTMLAttributes } from "svelte/elements";
-  import { warnDeprecated } from "./deprecation";
-  import {
-    meter,
-    type DeprecatedMeterTone,
-    type MeterTone,
-  } from "./meter.variants";
+  import { meter, type MeterTone } from "./meter.variants";
   import { formatPercent, normalizeRange } from "./progress.behavior";
 
   import { segmentGeometry } from "./core/segments";
@@ -32,9 +27,9 @@
     formatValue?: (value: number) => string;
     /**
      * What the fill means: the shared tone vocabulary (ADR 0026), ink when
-     * `neutral` (the default). `primary` is deprecated for one release.
+     * `neutral` (the default).
      */
-    tone?: MeterTone | DeprecatedMeterTone;
+    tone?: MeterTone;
     /** Arrange the track beside the reading (`inline`) or below its summary (`stacked`, the default). */
     layout?: "stacked" | "inline";
     /** Hide the visible label when a table column or surrounding heading supplies it. The meter retains its accessible name. */
@@ -67,16 +62,6 @@
     formatValue?.(range.value) ?? formatPercent(range),
   );
   const slots = $derived(meter({ tone, layout, labelHidden }));
-
-  $effect(() => {
-    if (tone === "primary") {
-      warnDeprecated(
-        "Meter",
-        'tone="primary"',
-        'tone="neutral" (ink) or the Feedback Role the reading means',
-      );
-    }
-  });
   const discrete = $derived(
     segments === undefined
       ? undefined

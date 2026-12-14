@@ -29,7 +29,7 @@ db.close().await?;
 ### Rich helpers
 
 The Rust client is the **reference implementation** of the
-[SDK Helper Spec v1.0](../../docs/spec/sdk-helpers.md). The exact spec version
+[SDK Helper Spec v1.0](../../docs/legacy/spec/sdk-helpers.md). The exact spec version
 this driver tracks is exported as a constant (spec §14):
 
 ```rust
@@ -286,14 +286,14 @@ every PR to catch accidental engine re-linkage.
 - [Workspace migration guide](../../docs/migration/workspace-split.md)
 
 [adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
-[conn-strings]: ../../docs/clients/connection-strings.md
+[conn-strings]: ../../docs/legacy/clients/connection-strings.md
 [rw]: ../reddb-wire
-[sdk]: ../../docs/clients/sdk-compatibility.md
+[sdk]: ../../docs/legacy/clients/sdk-compatibility.md
 
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/conformance/public-surface-contract-matrix.json`](/docs/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > Driver-helper (SDK Helper Spec v1.0) support for every public promise. A helper not marked supported here is not promised by this driver.
 

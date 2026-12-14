@@ -1,4 +1,4 @@
 input = "DROP GRAPH identity"
 expected_kind = "DropGraph"
-source = "docs/query/ddl.md:156"
+source = "docs/legacy/query/ddl.md:156"
 kind = "positive"

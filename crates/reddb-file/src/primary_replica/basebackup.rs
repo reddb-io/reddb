@@ -404,7 +404,7 @@ impl PrimaryReplicaFilePlan {
         let staging_dir = self.basebackup_dir().join(format!(
             "{}.redbase.parts.tmp-{}-{}",
             basebackup_artifact_name(&backup),
-            std::process::id(),
+            crate::host::instance_id(),
             now_unix_nanos()
         ));
         fs::create_dir_all(&staging_dir)?;

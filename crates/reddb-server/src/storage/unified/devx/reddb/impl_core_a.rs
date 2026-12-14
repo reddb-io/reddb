@@ -78,6 +78,50 @@ fn store_config_from_options(
     Ok(config.with_group_commit(group_commit))
 }
 
+/// Materialise the support directories the tiered layout demands
+/// (logs/wal/snapshots/etc). Failure degrades the layout, never the open.
+fn ensure_tier_support_dirs(options: &RedDBOptions) {
+    if options.read_only || embedded_single_file_selected(options) {
+        return;
+    }
+    if let Some((_, paths)) = options.resolve_tiered_layout() {
+        if let Err(err) = paths.ensure_dirs() {
+            tracing::warn!(
+                target: "reddb::tier_wiring",
+                error = %err,
+                support_dir = %paths.support_dir.display(),
+                "failed to ensure tier support directories; continuing with degraded layout"
+            );
+        }
+    }
+}
+
+/// The outermost ancestor of `path` that does not exist yet, if any.
+fn first_missing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut missing = None;
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing = Some(dir.to_path_buf());
+        current = dir.parent();
+    }
+    missing
+}
+
+/// Remove the empty directories between `path` and `top` (inclusive),
+/// innermost first, stopping at the first one that is not empty.
+fn remove_empty_dirs_up_to(path: &Path, top: &Path) {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if std::fs::remove_dir(dir).is_err() || dir == top {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
 fn embedded_single_file_selected(options: &RedDBOptions) -> bool {
     options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
         && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile
@@ -186,33 +230,82 @@ fn operational_store_from_embedded_artifact(
     path: &Path,
     config: UnifiedStoreConfig,
 ) -> Result<Option<UnifiedStore>, Box<dyn std::error::Error>> {
-    let artifact = match crate::storage::EmbeddedRdbArtifact::try_open(path) {
-        Ok(artifact) => artifact,
-        Err(_) => return Ok(None),
-    };
-    let Some(snapshot) = crate::storage::EmbeddedRdbArtifact::read_snapshot(&artifact)? else {
+    use crate::storage::EmbeddedRdbArtifact;
+    if EmbeddedRdbArtifact::try_open(path).is_err() {
         return Ok(None);
+    }
+    let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
+    let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
+    let source = match snapshot {
+        Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
+        None => UnifiedStore::with_config(config.clone()),
     };
-    let source = UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?;
+    for payload in EmbeddedRdbArtifact::read_wal_payloads(&artifact)? {
+        source.apply_encoded_store_wal_action(&payload)?;
+    }
     source.normalize_red_config_keys()?;
 
-    std::fs::remove_file(path)?;
-    let store = UnifiedStore::open_with_config(path, config)?;
+    // Keep the embedded file intact until its paged catalog and rows are durable.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::tempdir_in(parent)?;
+    let image = staging.path().join("converted.rdb");
+    let store = UnifiedStore::open_with_config(&image, config.clone())?;
     for collection in source.list_collections() {
         store.create_collection(collection.clone())?;
         let Some(manager) = source.get_collection(&collection) else {
             continue;
         };
+        if let Some(schema) = manager.column_schema() {
+            if let Some(target) = store.get_collection(&collection) {
+                target.set_column_schema_if_empty(schema.to_vec());
+            }
+        }
         for entity in manager.query_all(|_| true) {
             store.insert_auto(&collection, entity)?;
         }
     }
     let aux = source.aux_metadata();
-    if !aux.is_empty() {
-        store.set_aux_metadata(aux);
-    }
     store.persist()?;
-    Ok(Some(store))
+    if !aux.is_empty() {
+        // Embedded files keep the full declaration in the snapshot/WAL. Paged
+        // recovery reads it from the internal physical metadata record instead.
+        let contracts = crate::physical::deserialize_collection_contracts(&aux)?;
+        let staged = RedDB::finish_open(
+            &RedDBOptions::persistent(path),
+            store,
+            Some(image.clone()),
+            true,
+            None,
+            None,
+        )?;
+        let mut metadata = staged.load_or_bootstrap_physical_metadata(false)?;
+        metadata.collection_contracts = contracts;
+        crate::reserved_fields::validate_physical_metadata_contracts(&metadata)?;
+        for contract in &metadata.collection_contracts {
+            staged.store.fence_required_capabilities(
+                reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(
+                    contract,
+                ),
+            )?;
+        }
+        staged.persist_physical_metadata_record(&metadata)?;
+        staged.store.persist()?;
+    } else {
+        drop(store);
+    }
+    std::fs::set_permissions(&image, std::fs::metadata(path)?.permissions())?;
+    File::options()
+        .read(true)
+        .write(true)
+        .open(&image)?
+        .sync_all()?;
+    std::fs::rename(&image, path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(Some(UnifiedStore::open_with_config(path, config)?))
 }
 
 fn should_cleanup_ephemeral_data_path(options: &RedDBOptions, path: &Path) -> bool {
@@ -273,6 +366,17 @@ impl RedDB {
         Ok(options.remote_key.clone())
     }
 
+    #[cfg(target_family = "wasm")]
+    fn bootstrap_replica_snapshot(
+        _primary_addr: &str,
+        _local_path: &Path,
+        _replica_id: &str,
+        _request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+        Err("replica bootstrap requires a server transport".into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn bootstrap_replica_snapshot(
         primary_addr: &str,
         local_path: &Path,
@@ -295,7 +399,7 @@ impl RedDB {
         );
         let payload = runtime.block_on(async move {
             use crate::grpc::proto::red_db_client::RedDbClient;
-            let max_message_bytes = crate::grpc::RedDBGrpcServer::max_message_bytes();
+            let max_message_bytes = crate::transport::grpc_max_message_bytes();
             let mut client = RedDbClient::connect(endpoint)
                 .await?
                 .max_decoding_message_size(max_message_bytes)
@@ -320,7 +424,15 @@ impl RedDB {
         if let Some(parent) = local_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(local_path, bytes)?;
+        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
+        let mut image = tempfile::NamedTempFile::new_in(
+            local_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        std::io::Write::write_all(image.as_file_mut(), &bytes)?;
+        image.as_file().sync_all()?;
 
         let metadata_binary_path =
             crate::physical::PhysicalMetadataFile::metadata_binary_path_for(local_path);
@@ -329,6 +441,7 @@ impl RedDB {
         let metadata_json_path =
             crate::physical::PhysicalMetadataFile::metadata_path_for(local_path);
         write_optional_snapshot_sidecar(&json, "metadata_json_hex", &metadata_json_path)?;
+        image.persist_noclobber(local_path)?;
         Ok(Some(snapshot_lsn))
     }
 
@@ -382,7 +495,7 @@ impl RedDB {
         // for writable opens: native writers hold the data lock for their lifetime.
         let _read_only_open_lock = if options.read_only {
             let file = File::open(options.resolved_path(reddb_file::default_database_path()))?;
-            fs2::FileExt::try_lock_shared(&file)?;
+            file.try_lock_shared().map_err(std::io::Error::from)?;
             Some(file)
         } else {
             None
@@ -393,20 +506,19 @@ impl RedDB {
         // Must run before any physical-layer call site reads the
         // toggles, so it sits at the top of open_with_options.
         options.apply_tier_defaults();
-        if !options.read_only && !embedded_single_file_selected(options) {
-            if let Some((_, paths)) = options.resolve_tiered_layout() {
-                if let Err(err) = paths.ensure_dirs() {
-                    tracing::warn!(
-                        target: "reddb::tier_wiring",
-                        error = %err,
-                        support_dir = %paths.support_dir.display(),
-                        "failed to ensure tier support directories; continuing with degraded layout"
-                    );
-                }
-            }
+        // `create_if_missing = false` means the data must already exist: no
+        // support directory is materialised until the data file is proven to
+        // hold a store (after any replica/remote hydration below), so a
+        // refused boot leaves nothing behind.
+        let require_existing = !options.create_if_missing;
+        if !require_existing {
+            ensure_tier_support_dirs(options);
         }
 
         let local_path = options.resolved_path(reddb_file::default_database_path());
+        let created_ancestor = require_existing
+            .then(|| first_missing_ancestor(&local_path))
+            .flatten();
         if promote_ready_replica_rebootstrap(&local_path, options.read_only)? {
             tracing::info!(
                 target: "reddb::replication::rebootstrap",
@@ -419,7 +531,11 @@ impl RedDB {
         if let ReplicationRole::Replica { primary_addr } = &options.replication.role {
             let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
             let local_path = options.resolved_path(reddb_file::default_database_path());
-            if !local_path.exists() {
+            let is_ephemeral = options
+                .metadata
+                .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+                .is_some_and(|v| v == "true");
+            if options.replica_loop_enabled && !local_path.exists() {
                 let replica_id = request_auth
                     .principal()
                     .map(str::to_string)
@@ -435,7 +551,12 @@ impl RedDB {
                         .map_err(|_| "authenticated replica snapshot bootstrap failed")?
                         .ok_or("authenticated replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
-                } else if let Ok(Some(snapshot_lsn)) = snapshot {
+                } else if is_ephemeral {
+                    if let Ok(Some(snapshot_lsn)) = snapshot {
+                        replica_bootstrap = Some((snapshot_lsn, replica_id));
+                    }
+                } else {
+                    let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
                 }
             }
@@ -573,6 +694,23 @@ impl RedDB {
         }
 
         let path_buf = options.resolved_path(reddb_file::default_database_path());
+        if require_existing {
+            // Hydration (staged replica rebootstrap, replica snapshot, remote
+            // restore) has had its chance; from here on every open path would
+            // initialise a fresh store, so this is the one gate.
+            if let Err(message) = crate::storage::existing_store::require_existing_store(&path_buf)
+            {
+                drop(bootstrap_writer_lock);
+                if let Some(ancestor) = &created_ancestor {
+                    // Directories that did not exist when this open began
+                    // (staged for a remote download) are removed while empty;
+                    // anything holding bytes is left for the operator.
+                    remove_empty_dirs_up_to(&path_buf, ancestor);
+                }
+                return Err(message.into());
+            }
+            ensure_tier_support_dirs(options);
+        }
         let store_config = store_config_from_options(options)?;
         // Bootstrapping runtime catalogs may update the resident view. A
         // read-only open must never attach a writer to the source artifact.
@@ -630,10 +768,14 @@ impl RedDB {
                 let validation_started = std::time::Instant::now();
                 match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
                     Ok((artifact, snapshot)) => {
-                        crate::storage::unified::store::trace_startup_phase(
-                            &path_buf,
-                            "embedded_snapshot_validation_and_read",
-                            validation_started,
+                        tracing::debug!(
+                            target: "reddb::storage::startup",
+                            path = %path_buf.display(),
+                            phase = "embedded_snapshot_validation_and_read",
+                            elapsed = ?validation_started.elapsed(),
+                            snapshot_bytes = artifact.manifest.snapshot_bytes,
+                            wal_live_bytes = artifact.manifest.wal_live_bytes,
+                            "database startup phase completed"
                         );
                         let snapshot_decode_started = std::time::Instant::now();
                         let store = match snapshot {
@@ -787,13 +929,14 @@ impl RedDB {
         // loading the snapshot; publish that recovered value before boot writes.
         store.load_result_cache_epoch()?;
         if let Some((snapshot_lsn, replica_id)) = &replica_bootstrap {
-            store.set_config_tree(
+            store.try_set_config_tree(
                 "replication",
                 &crate::json!({
                     "last_applied_lsn": snapshot_lsn,
+                    "replayed_wal": "",
                     "replica_id": replica_id,
                 }),
-            );
+            )?;
         }
         // Initialize primary replication state if configured as primary.
         let replication = match &options.replication.role {
@@ -883,7 +1026,7 @@ impl RedDB {
             return Ok(());
         }
         let _publication = self.store.vault_publication_lock.lock();
-        self.flush_local_data(false, None)?;
+        self.flush_local_data(false, None, Default::default(), None)?;
         self.finish_local_flush()
     }
 
@@ -892,6 +1035,8 @@ impl RedDB {
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -899,7 +1044,7 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared)?;
+        self.flush_local_data(true, prepared, deferral, repack_collection)?;
         finish_cut();
         self.finish_local_flush()
     }
@@ -908,6 +1053,8 @@ impl RedDB {
         &self,
         runtime_snapshots_durable: bool,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -929,20 +1076,110 @@ impl RedDB {
                     &qualification_started,
                     "metadata-publication",
                 );
-                if runtime_snapshots_durable {
-                    self.store.persist_after_runtime_snapshots(prepared)?;
-                } else {
-                    self.store.persist()?;
-                }
+                let row_blocks = self.append_only_block_policies()?;
+                self.store.persist_checkpoint(
+                    runtime_snapshots_durable,
+                    prepared,
+                    deferral,
+                    repack_collection,
+                    &row_blocks,
+                )?;
             } else if embedded_single_file_selected(&self.options) {
-                let snapshot = self.store.to_binary_dump_bytes();
-                crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
+                self.write_embedded_snapshot(path, "flush")?;
             } else {
                 self.store.save_to_file(path)?;
             }
             #[cfg(test)]
             flush_local_only_qualification_phase(&qualification_started, "store-persist");
         }
+        Ok(())
+    }
+
+    fn append_only_block_policies(
+        &self,
+    ) -> crate::RedDBResult<
+        HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    > {
+        use reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy;
+        use std::num::NonZeroU64;
+
+        let mut policies = HashMap::new();
+        for contract in self.contract_cache_map().values() {
+            if !contract.append_only
+                || contract.declared_model != crate::catalog::CollectionModel::Table
+                || crate::runtime::is_system_schema_name(&contract.name)
+            {
+                continue;
+            }
+            // The caller holds the checkpoint publication fence. Use the
+            // durable tenant catalog even during replica/catalog transitions.
+            let tenant_column = match self
+                .store
+                .try_get_config(&format!("tenant_tables.{}.column", contract.name))?
+            {
+                Some(reddb_types::Value::Text(column)) if !column.is_empty() => {
+                    Some(column.to_string())
+                }
+                None | Some(reddb_types::Value::Null) => None,
+                _ => continue,
+            };
+            let time_partition = match self.hypertables().get(&contract.name) {
+                Some(spec) => {
+                    let Some(width) = NonZeroU64::new(spec.chunk_interval_ns) else {
+                        continue;
+                    };
+                    Some((spec.time_column, width))
+                }
+                None => None,
+            };
+            policies.insert(
+                contract.name.clone(),
+                AppendOnlyBlockPolicy {
+                    tenant_column,
+                    time_partition,
+                },
+            );
+        }
+        Ok(policies)
+    }
+
+    pub(crate) fn compact_embedded_snapshot(&self) -> crate::RedDBResult<bool> {
+        if self.paged_mode
+            || self.options.read_only
+            || !embedded_single_file_selected(&self.options)
+        {
+            return Ok(false);
+        }
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let _publication = self.store.vault_publication_lock.lock();
+        let _ = self.ec_consolidate_all();
+        let snapshot = self.store.to_binary_dump_bytes();
+        let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
+        Ok(true)
+    }
+
+    pub(super) fn write_embedded_snapshot(
+        &self,
+        path: &Path,
+        reason: &'static str,
+    ) -> crate::RedDBResult<()> {
+        let started = std::time::Instant::now();
+        let snapshot = self.store.to_binary_dump_bytes();
+        let serialized = std::time::Instant::now();
+        let published = crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
+        tracing::debug!(
+            target: "reddb::embedded_checkpoint",
+            path = %path.display(),
+            reason,
+            snapshot_bytes = snapshot.len(),
+            snapshot_offset = published.manifest.snapshot_offset,
+            generation = published.selected_superblock.generation,
+            serialize_elapsed = ?serialized.duration_since(started),
+            publish_elapsed = ?serialized.elapsed(),
+            "embedded snapshot checkpoint completed"
+        );
         Ok(())
     }
 
@@ -995,9 +1232,13 @@ impl RedDB {
         let Some(map) = self.turbo_collections.get() else {
             return;
         };
-        let states: Vec<_> = map.lock().values().cloned().collect();
-        for state in states {
-            state.dump_snapshot_async(lsn);
+        let entries: Vec<_> = map
+            .lock()
+            .iter()
+            .map(|(collection, state)| (collection.clone(), Arc::clone(state)))
+            .collect();
+        for (collection, state) in entries {
+            state.dump_snapshot_async(&self.store, &collection, lsn);
         }
     }
 

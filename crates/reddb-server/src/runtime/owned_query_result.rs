@@ -77,17 +77,20 @@ impl RedDBRuntime {
                 .saturating_add(value.bookmark.as_ref().map_or(0, String::capacity))
                 .saturating_add(value.notice.as_ref().map_or(0, String::capacity))
                 .saturating_add(owner_bytes);
-            Some(self.try_reserve_query_buffer(bytes).ok_or_else(|| {
-                self.memory_accounting().record_admission_denied();
-                RedDBError::MaterializationLimitExceeded {
-                    executor: SHARED_RESULT_EXECUTOR,
-                    limit: usize::try_from(self.memory_budget().resolved_bytes)
-                        .unwrap_or(usize::MAX),
-                    current: usize::try_from(self.memory_accounting().total_used_bytes())
-                        .unwrap_or(usize::MAX)
-                        .saturating_add(bytes),
-                }
-            })?)
+            Some(
+                self.try_reserve_query_buffer_for_result(bytes)
+                    .ok_or_else(|| {
+                        self.memory_accounting().record_admission_denied();
+                        RedDBError::MaterializationLimitExceeded {
+                            executor: SHARED_RESULT_EXECUTOR,
+                            limit: usize::try_from(self.memory_budget().resolved_bytes)
+                                .unwrap_or(usize::MAX),
+                            current: usize::try_from(self.memory_accounting().total_used_bytes())
+                                .unwrap_or(usize::MAX)
+                                .saturating_add(bytes),
+                        }
+                    })?,
+            )
         } else {
             None
         };

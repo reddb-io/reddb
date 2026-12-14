@@ -24,7 +24,8 @@
 use crate::auth::{Role, UserId};
 use crate::runtime::execution_context::{
     clear_current_auth_identity, clear_current_tenant, current_auth_identity,
-    current_auth_principal, current_tenant, set_current_auth_principal, set_current_tenant,
+    current_auth_principal, current_tenant, set_anonymous_request, set_current_auth_principal,
+    set_current_tenant,
 };
 
 /// RAII guard that scopes the thread-local execution identity to one HTTP
@@ -34,12 +35,27 @@ pub(crate) struct RequestIdentityGuard {
     previous_identity: Option<(String, Role)>,
     previous_principal: Option<UserId>,
     previous_tenant: Option<String>,
+    previous_anonymous: bool,
 }
 
 impl RequestIdentityGuard {
+    /// Install the identity of one transport request. A request without
+    /// credentials on a server whose auth store is enabled is marked
+    /// anonymous: it runs without identity but is never trusted like an
+    /// embedded call (see `current_caller_is_privileged`).
+    pub(crate) fn install_request(caller: Option<(UserId, Role)>, auth_enabled: bool) -> Self {
+        let anonymous = caller.is_none() && auth_enabled;
+        let guard = Self::install(caller);
+        set_anonymous_request(anonymous);
+        guard
+    }
+
     /// Install `caller` as the current-thread identity. `None` clears both
-    /// identity and tenant (anonymous request).
+    /// identity and tenant and runs as the embedded identity (internal work
+    /// such as the REST meter); a transport request uses
+    /// [`Self::install_request`].
     pub(crate) fn install(caller: Option<(UserId, Role)>) -> Self {
+        let previous_anonymous = set_anonymous_request(false);
         let previous_identity = current_auth_identity();
         let previous_principal = current_auth_principal();
         let previous_tenant = current_tenant();
@@ -60,12 +76,14 @@ impl RequestIdentityGuard {
             previous_identity,
             previous_principal,
             previous_tenant,
+            previous_anonymous,
         }
     }
 }
 
 impl Drop for RequestIdentityGuard {
     fn drop(&mut self) {
+        set_anonymous_request(self.previous_anonymous);
         match (
             self.previous_principal.take(),
             self.previous_identity.take(),

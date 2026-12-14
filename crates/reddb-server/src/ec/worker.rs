@@ -8,30 +8,31 @@ use crate::storage::unified::store::UnifiedStore;
 
 pub struct EcWorker {
     running: Arc<AtomicBool>,
+    handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl EcWorker {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            handle: parking_lot::Mutex::new(None),
         }
     }
 
     pub fn start(&self, registry: Arc<EcRegistry>, store: Arc<UnifiedStore>) {
-        if self.running.load(Ordering::SeqCst) {
+        if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.running.store(true, Ordering::SeqCst);
 
         let running = Arc::clone(&self.running);
 
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("reddb-ec-worker".into())
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
                     let configs = registry.async_configs();
                     if configs.is_empty() {
-                        std::thread::sleep(Duration::from_secs(10));
+                        std::thread::park_timeout(Duration::from_secs(10));
                         continue;
                     }
 
@@ -41,7 +42,7 @@ impl EcWorker {
                         .min()
                         .unwrap_or(60);
 
-                    std::thread::sleep(Duration::from_secs(min_interval));
+                    std::thread::park_timeout(Duration::from_secs(min_interval));
 
                     if !running.load(Ordering::SeqCst) {
                         break;
@@ -53,10 +54,19 @@ impl EcWorker {
                 }
             })
             .ok();
+        if let Some(handle) = spawned {
+            *self.handle.lock() = Some(handle);
+        } else {
+            self.running.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.handle.lock().take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
     }
 
     pub fn is_running(&self) -> bool {

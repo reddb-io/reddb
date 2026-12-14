@@ -371,6 +371,21 @@ mod tests {
     }
 
     #[test]
+    fn bfs_retains_the_first_minimum_hop_path_and_its_edges() {
+        let graph = create_simple_graph();
+        add_edge_or_panic(&graph, "A", "B", "alternate", 5.0);
+        add_edge_or_panic(&graph, "B", "A", "back", 7.0);
+
+        let (first_label, first_neighbor, first_weight) = graph.outgoing_edges("A").remove(0);
+        let result = BFS::shortest_path(&graph, "A", "E");
+        let path = result.path.expect("both neighbors reach E in one hop");
+        assert_eq!(result.nodes_visited, 2);
+        assert_eq!(path.nodes, ["A", first_neighbor.as_str(), "E"]);
+        assert_eq!(path.edge_types, [first_label.as_str(), "connects_to"]);
+        assert_eq!(path.total_weight, f64::from(first_weight) + 1.0);
+    }
+
+    #[test]
     fn test_bfs_same_source_target() {
         let graph = create_simple_graph();
         let result = BFS::shortest_path(&graph, "A", "A");

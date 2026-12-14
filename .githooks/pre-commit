@@ -1,4 +1,28 @@
 #!/bin/sh
-# Pre-commit hook intentionally left lightweight so rapid local commits
-# are not blocked by formatting checks. Formatting is enforced in pre-push.
-exit 0
+set -eu
+
+# Check the catalog before the unrelated metrics filter can exit.
+if ! git diff --cached --quiet -- crates/reddb-types/src/function_catalog.rs crates/reddb-types/src/coercion_spine.rs
+then
+    cargo test --locked -p reddb-io-types --lib -- function_catalog:: coercion_spine::
+fi
+
+# Keep unrelated commits independent of the Rust build.
+if git diff --cached --quiet -- \
+    .githooks/pre-commit \
+    'crates/reddb-engine/src/storage/metadata_codec*' \
+    'crates/reddb-engine/src/storage/entity_codec*' \
+    crates/reddb-file/src/btree_value_layout.rs \
+    crates/reddb-file/src/vector_value_codec.rs \
+    crates/reddb-server/src/cluster/live_coordinator.rs \
+    crates/reddb-server/src/server/handlers_metrics.rs \
+    crates/reddb-server/src/storage/unified/store/impl_pages.rs \
+    tests/grouped/analytics_metrics.rs \
+    tests/support/prometheus.rs \
+    tests/grouped/timeseries_metrics/e2e_metrics_prometheus_query_range.rs
+then
+    exit 0
+fi
+
+exec cargo test --locked --test grouped_analytics_metrics -- --nocapture --test-threads=1 \
+    metrics_scrape e2e_metrics_cardinality_budget prometheus_query_range_returns_step_aligned_matrix

@@ -9,6 +9,11 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+mod reference_frame;
+pub use reference_frame::encode_native_record_with_names;
+mod snapshot_names;
+pub use snapshot_names::{SnapshotNamesReader, SnapshotNamesWriter};
+
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::physical_metadata::{ManifestEvent, ManifestEventKind};
 
@@ -40,6 +45,10 @@ pub const STORE_VERSION_V13: u32 = 13;
 /// Optional entity branch provenance and independent branch deletion stamps.
 pub const STORE_VERSION_V14: u32 = 14;
 pub const STORE_VERSION_CURRENT: u32 = STORE_VERSION_V14;
+/// A resident checkpoint with compact values. Its logical entity schema is V14.
+pub const COMPACT_SNAPSHOT_VERSION: u32 = 15;
+/// Same record framing as the compact snapshot, with mandatory referential integrity.
+pub const FOREIGN_KEY_SNAPSHOT_VERSION: u32 = 16;
 
 pub const METADATA_MAGIC: &[u8; 4] = b"RDM2";
 pub const METADATA_HEADER_BYTES: usize = 12;
@@ -59,6 +68,7 @@ pub const METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeEntityRecordFrame<'a> {
+    pub reference_names: &'a [u8],
     pub entity: &'a [u8],
     pub metadata: &'a [u8],
 }
@@ -318,24 +328,35 @@ pub fn write_native_store_bytes_atomically(path: &Path, bytes: &[u8]) -> RdbFile
 }
 
 pub fn encode_native_entity_record_frame(entity: &[u8], metadata: Option<&[u8]>) -> Vec<u8> {
-    let metadata = metadata.unwrap_or(&[]);
-    let mut out = Vec::with_capacity(12 + entity.len() + metadata.len());
-    out.extend_from_slice(ENTITY_RECORD_MAGIC);
-    out.extend_from_slice(&(entity.len() as u32).to_le_bytes());
-    out.extend_from_slice(entity);
-    out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-    out.extend_from_slice(metadata);
-    out
+    encode_native_record_with_names(entity, metadata, &[])
 }
 
 pub fn decode_native_entity_record_frame(
     data: &[u8],
 ) -> RdbFileResult<Option<NativeEntityRecordFrame<'_>>> {
-    if data.len() < 8 || &data[..4] != ENTITY_RECORD_MAGIC {
-        return Ok(None);
-    }
-
     let mut pos = 4usize;
+    let reference_names = match data.get(..4) {
+        Some(b"RER2") => {
+            let len =
+                read_native_varu32(data, &mut pos, "truncated reference vocabulary")? as usize;
+            if len == 0 || len > u16::MAX as usize {
+                return Err(RdbFileError::InvalidOperation(
+                    "invalid reference vocabulary size".into(),
+                ));
+            }
+            read_native_bytes(data, &mut pos, len, "truncated reference vocabulary")?
+        }
+        Some(b"RER1") if data.len() >= 8 => &[][..],
+        _ => return Ok(None),
+    };
+    decode_record_body(data, pos, reference_names).map(Some)
+}
+
+fn decode_record_body<'a>(
+    data: &'a [u8],
+    mut pos: usize,
+    reference_names: &'a [u8],
+) -> RdbFileResult<NativeEntityRecordFrame<'a>> {
     let entity_len =
         read_native_u32(data, &mut pos, "truncated entity record entity length")? as usize;
     let entity = read_native_bytes(
@@ -353,7 +374,11 @@ pub fn decode_native_entity_record_frame(
         "truncated entity record metadata",
     )?;
 
-    Ok(Some(NativeEntityRecordFrame { entity, metadata }))
+    Ok(NativeEntityRecordFrame {
+        reference_names,
+        entity,
+        metadata,
+    })
 }
 
 pub fn encode_native_metadata_overflow_header(
@@ -677,7 +702,12 @@ pub fn decode_native_store_header(bytes: &[u8]) -> RdbFileResult<u32> {
         ));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if !is_supported_store_version(version) {
+    if !is_supported_store_version(version)
+        && !matches!(
+            version,
+            COMPACT_SNAPSHOT_VERSION | FOREIGN_KEY_SNAPSHOT_VERSION
+        )
+    {
         return Err(RdbFileError::InvalidOperation(format!(
             "Unsupported version: {version}"
         )));
@@ -720,6 +750,91 @@ pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> 
         ));
     }
     Ok(&bytes[..footer_at])
+}
+
+/// Sentinel marking a ZSTD-compressed body inside a `COMPACT_SNAPSHOT_VERSION`
+/// (15) or `FOREIGN_KEY_SNAPSHOT_VERSION` (16) snapshot. Its leading `u32::MAX`
+/// cannot collide with a valid uncompressed `collection_count` (which would
+/// require >8 GiB of collection headers), preserving exact header versions and
+/// CRC32 footer framing for `EmbeddedRdbArtifact`, `salvage`, and legacy tests.
+const SNAPSHOT_ZSTD_SENTINEL: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, b'R', b'D', b'Z', b'1'];
+const SNAPSHOT_ZSTD_MIN_BODY_BYTES: usize = 64 * 1024;
+const SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES: usize = 512 * 1024 * 1024;
+
+/// Compress a compact snapshot's body (bytes after the 8-byte `RDST` + version
+/// header, before the CRC32 footer) with ZSTD level 3 when the snapshot is
+/// >= 64 KiB and compression meaningfully reduces size.
+pub fn compress_native_store_snapshot_if_smaller(raw: Vec<u8>, version: u32) -> Vec<u8> {
+    if version < COMPACT_SNAPSHOT_VERSION || raw.len() < 8 + SNAPSHOT_ZSTD_MIN_BODY_BYTES {
+        return raw;
+    }
+    let body = &raw[8..];
+    let Ok(orig_len) = u32::try_from(body.len()) else {
+        return raw;
+    };
+    let Ok(compressed) = zstd::bulk::compress(body, 3) else {
+        return raw;
+    };
+    let framed_len = 8 + SNAPSHOT_ZSTD_SENTINEL.len() + 4 + compressed.len();
+    if framed_len >= raw.len() {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(framed_len + 4);
+    out.extend_from_slice(&raw[..8]);
+    out.extend_from_slice(&SNAPSHOT_ZSTD_SENTINEL);
+    out.extend_from_slice(&orig_len.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+/// Verify the snapshot CRC32 footer and transparently decompress a ZSTD-framed
+/// compact snapshot body if present; borrows uncompressed snapshots zero-copy.
+pub fn native_store_payload_decoded(
+    bytes: &[u8],
+    version: u32,
+) -> RdbFileResult<std::borrow::Cow<'_, [u8]>> {
+    let payload = native_store_payload(bytes, version)?;
+    if version >= COMPACT_SNAPSHOT_VERSION
+        && payload.get(8..16) == Some(SNAPSHOT_ZSTD_SENTINEL.as_slice())
+    {
+        let len_bytes: [u8; 4] = payload
+            .get(16..20)
+            .ok_or_else(|| {
+                RdbFileError::InvalidOperation("truncated compressed snapshot length".into())
+            })?
+            .try_into()
+            .map_err(|_| {
+                RdbFileError::InvalidOperation("truncated compressed snapshot length".into())
+            })?;
+        let orig_len = u32::from_le_bytes(len_bytes) as usize;
+        if orig_len > SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES {
+            return Err(RdbFileError::InvalidOperation(format!(
+                "compressed snapshot claims {orig_len} bytes above safety cap"
+            )));
+        }
+        let zstd_body = &payload[20..];
+        let frame_size = zstd::zstd_safe::get_frame_content_size(zstd_body).map_err(|_| {
+            RdbFileError::InvalidOperation("invalid zstd snapshot frame header".into())
+        })?;
+        if frame_size != Some(orig_len as u64) {
+            return Err(RdbFileError::InvalidOperation(
+                "compressed snapshot frame size does not match declared length".into(),
+            ));
+        }
+        let decompressed = zstd::bulk::decompress(zstd_body, orig_len).map_err(|err| {
+            RdbFileError::InvalidOperation(format!("failed to decompress snapshot: {err}"))
+        })?;
+        if decompressed.len() != orig_len {
+            return Err(RdbFileError::InvalidOperation(
+                "decompressed snapshot length mismatch".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(8 + orig_len);
+        out.extend_from_slice(&payload[..8]);
+        out.extend_from_slice(&decompressed);
+        return Ok(std::borrow::Cow::Owned(out));
+    }
+    Ok(std::borrow::Cow::Borrowed(payload))
 }
 
 fn native_store_dump_crc32(bytes: &[u8]) -> u32 {
@@ -789,6 +904,11 @@ pub(crate) fn read_native_varu32(
     let mut shift = 0u32;
     for _ in 0..5 {
         let byte = read_native_u8(data, pos, err)?;
+        if shift == 28 && byte > 15 {
+            return Err(RdbFileError::InvalidOperation(
+                "native varu32 overflow".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -809,6 +929,11 @@ pub(crate) fn read_native_varu64(
     let mut shift = 0u32;
     for _ in 0..10 {
         let byte = read_native_u8(data, pos, err)?;
+        if shift == 63 && byte > 1 {
+            return Err(RdbFileError::InvalidOperation(
+                "native varu64 overflow".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);

@@ -172,6 +172,7 @@ mod patch_support;
 mod request_body;
 mod request_context;
 mod request_identity;
+mod rest;
 pub(crate) mod route_catalog;
 mod routes;
 pub(crate) use routes::discovered_route_catalog;
@@ -301,6 +302,8 @@ pub struct RedDBServer {
     /// `HttpConnectionLimiter` shares an `Arc` so every serve loop on
     /// the same `RedDBServer` shares one cap.
     http_limiter: HttpConnectionLimiter,
+    rest_publications: Arc<rest::Publications>,
+    rest_meter: Arc<std::sync::Mutex<Option<RedDBRuntime>>>,
     /// CPU-scaled execution slots for synchronous engine calls. The outer
     /// `http_limiter` bounds admitted requests; this gate keeps only a CPU-sized
     /// subset active and parks the remainder on a bounded async FIFO queue.
@@ -488,6 +491,8 @@ impl RedDBServer {
             replication: None,
             http_limiter: HttpConnectionLimiter::new(http_limits.max_handlers),
             execution_admission,
+            rest_meter: Arc::default(),
+            rest_publications: Arc::default(),
             health_limiter: HttpConnectionLimiter::new(HEALTH_HANDLER_CAP),
             handler_timeout: DEFAULT_HANDLER_TIMEOUT,
             handler_clock: Arc::new(SystemMonotonicClock::new()),
@@ -749,6 +754,10 @@ impl RedDBServer {
 
     pub fn options(&self) -> &ServerOptions {
         &self.options
+    }
+
+    pub(crate) fn auth_store(&self) -> Option<&Arc<AuthStore>> {
+        self.auth_store.as_ref()
     }
 
     fn admin_use_cases(&self) -> AdminUseCases<'_, RedDBRuntime> {

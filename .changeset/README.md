@@ -22,10 +22,10 @@ If your PR is internal-only (CI, refactor, docs), skip it. The Release PR will s
 
 ## What the CI does
 
-Pushes to `main` trigger `.github/workflows/changesets.yml`:
+Run `.github/workflows/changesets.yml` manually on `main` from Actions or with `gh workflow run changesets.yml --ref main`. Run it again after merging the version PR to tag and dispatch the release.
 
 - **If there are pending changesets**, the action runs `pnpm release:version` to generate the synchronized versions and changelogs in a single "Version Packages" PR.
-- **When that PR is merged**, the action tags and pushes `v<version>`, then explicitly dispatches `.github/workflows/release.yml` on that tag. Checkout uses the workflow token, whose tag pushes do not trigger another workflow. An existing tag without a release run is recovered; an existing run for its commit is not submitted again.
+- **On the next manual run after that PR is merged**, the action tags and pushes `v<version>`, then explicitly dispatches `.github/workflows/release.yml` on that tag. Checkout uses the workflow token, whose tag pushes do not trigger another workflow. An existing tag without a release run is recovered; an existing run for its commit is not submitted again.
 - The release workflow builds all platform binaries, creates the GitHub Release with the assets, and only **after** that succeeds publishes to npm, crates.io, PyPI, and GHCR. The four `publish-*` jobs in `release.yml` have `needs: [plan, publish-github]` — so npm never has a version that lacks a GitHub Release.
 
 ## What changed vs the old flow

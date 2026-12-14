@@ -1,0 +1,414 @@
+{
+  "embedded-ARRAY-small": {
+    "files": {
+      "before": {
+        "data.rdb": 769120
+      },
+      "after": {
+        "data.rdb": 769120
+      }
+    },
+    "diagnostics": {
+      "before": {
+        "bytes": 769120,
+        "first_scan_us": 200389,
+        "joins_us": [],
+        "open_us": 258627,
+        "storage": "storage_ready_ms=23 items_has_backing=false",
+        "phases": [
+          "\"embedded_snapshot_validation_and_read\" elapsed=166.3µs",
+          "\"embedded_snapshot_decode\" elapsed=14.613ms",
+          "\"embedded_wal_replay\" elapsed=5.1µs"
+        ]
+      },
+      "after": {
+        "bytes": 769120,
+        "first_scan_us": 93615,
+        "joins_us": [],
+        "open_us": 58549,
+        "storage": "storage_ready_ms=30 items_has_backing=false",
+        "phases": [
+          "\"embedded_snapshot_validation_and_read\" elapsed=282.7µs",
+          "\"embedded_snapshot_decode\" elapsed=20.8218ms",
+          "\"embedded_wal_replay\" elapsed=7.5µs"
+        ]
+      }
+    },
+    "rounds": [
+      {
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 85036,
+          "joins_us": [],
+          "open_us": 55973
+        },
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 101294,
+          "joins_us": [],
+          "open_us": 79550
+        }
+      },
+      {
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 98317,
+          "joins_us": [],
+          "open_us": 72052
+        },
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 1451726,
+          "joins_us": [],
+          "open_us": 82565
+        }
+      },
+      {
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 159927,
+          "joins_us": [],
+          "open_us": 72251
+        },
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 128847,
+          "joins_us": [],
+          "open_us": 46866
+        }
+      },
+      {
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 79956,
+          "joins_us": [],
+          "open_us": 52555
+        },
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 94792,
+          "joins_us": [],
+          "open_us": 47706
+        }
+      },
+      {
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 95539,
+          "joins_us": [],
+          "open_us": 45122
+        },
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 92405,
+          "joins_us": [],
+          "open_us": 59051
+        }
+      },
+      {
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 116804,
+          "joins_us": [],
+          "open_us": 44376
+        },
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 97745,
+          "joins_us": [],
+          "open_us": 49472
+        }
+      },
+      {
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 71359,
+          "joins_us": [],
+          "open_us": 45897
+        },
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 66580,
+          "joins_us": [],
+          "open_us": 42625
+        }
+      },
+      {
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 96663,
+          "joins_us": [],
+          "open_us": 56096
+        },
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 82140,
+          "joins_us": [],
+          "open_us": 50089
+        }
+      },
+      {
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 69395,
+          "joins_us": [],
+          "open_us": 63588
+        },
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 72292,
+          "joins_us": [],
+          "open_us": 45916
+        }
+      },
+      {
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 87373,
+          "joins_us": [],
+          "open_us": 47337
+        },
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 91343,
+          "joins_us": [],
+          "open_us": 52853
+        }
+      },
+      {
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 91347,
+          "joins_us": [],
+          "open_us": 60930
+        },
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 89988,
+          "joins_us": [],
+          "open_us": 52470
+        }
+      },
+      {
+        "after": {
+          "bytes": 769120,
+          "first_scan_us": 125425,
+          "joins_us": [],
+          "open_us": 57119
+        },
+        "before": {
+          "bytes": 769120,
+          "first_scan_us": 120006,
+          "joins_us": [],
+          "open_us": 48546
+        }
+      }
+    ]
+  },
+  "embedded-ARRAY-large": {
+    "files": {
+      "before": {
+        "data.rdb": 842848
+      },
+      "after": {
+        "data.rdb": 842848
+      }
+    },
+    "diagnostics": {
+      "before": {
+        "bytes": 842848,
+        "first_scan_us": 87866,
+        "joins_us": [],
+        "open_us": 48199,
+        "storage": "storage_ready_ms=30 items_has_backing=false",
+        "phases": [
+          "\"embedded_snapshot_validation_and_read\" elapsed=288.7µs",
+          "\"embedded_snapshot_decode\" elapsed=20.7446ms",
+          "\"embedded_wal_replay\" elapsed=6.9µs"
+        ]
+      },
+      "after": {
+        "bytes": 842848,
+        "first_scan_us": 85325,
+        "joins_us": [],
+        "open_us": 39296,
+        "storage": "storage_ready_ms=23 items_has_backing=false",
+        "phases": [
+          "\"embedded_snapshot_validation_and_read\" elapsed=228.4µs",
+          "\"embedded_snapshot_decode\" elapsed=15.3422ms",
+          "\"embedded_wal_replay\" elapsed=5.8µs"
+        ]
+      }
+    },
+    "rounds": [
+      {
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 106680,
+          "joins_us": [],
+          "open_us": 60242
+        },
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 83044,
+          "joins_us": [],
+          "open_us": 55551
+        }
+      },
+      {
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 87843,
+          "joins_us": [],
+          "open_us": 51064
+        },
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 84708,
+          "joins_us": [],
+          "open_us": 62497
+        }
+      },
+      {
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 169715,
+          "joins_us": [],
+          "open_us": 77778
+        },
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 289149,
+          "joins_us": [],
+          "open_us": 63741
+        }
+      },
+      {
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 75900,
+          "joins_us": [],
+          "open_us": 55872
+        },
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 70584,
+          "joins_us": [],
+          "open_us": 59125
+        }
+      },
+      {
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 90953,
+          "joins_us": [],
+          "open_us": 176435
+        },
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 95017,
+          "joins_us": [],
+          "open_us": 38311
+        }
+      },
+      {
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 78796,
+          "joins_us": [],
+          "open_us": 61971
+        },
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 91846,
+          "joins_us": [],
+          "open_us": 54261
+        }
+      },
+      {
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 169191,
+          "joins_us": [],
+          "open_us": 68207
+        },
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 85108,
+          "joins_us": [],
+          "open_us": 53513
+        }
+      },
+      {
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 86489,
+          "joins_us": [],
+          "open_us": 38023
+        },
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 75242,
+          "joins_us": [],
+          "open_us": 50037
+        }
+      },
+      {
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 90790,
+          "joins_us": [],
+          "open_us": 63893
+        },
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 91637,
+          "joins_us": [],
+          "open_us": 52107
+        }
+      },
+      {
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 100317,
+          "joins_us": [],
+          "open_us": 73263
+        },
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 101406,
+          "joins_us": [],
+          "open_us": 50465
+        }
+      },
+      {
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 89938,
+          "joins_us": [],
+          "open_us": 55470
+        },
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 90934,
+          "joins_us": [],
+          "open_us": 47934
+        }
+      },
+      {
+        "after": {
+          "bytes": 842848,
+          "first_scan_us": 76496,
+          "joins_us": [],
+          "open_us": 54260
+        },
+        "before": {
+          "bytes": 842848,
+          "first_scan_us": 370398,
+          "joins_us": [],
+          "open_us": 108722
+        }
+      }
+    ]
+  }
+}

@@ -1,5 +1,121 @@
 # @reddb-io/sdk
 
+## 1.59.1
+
+## 1.59.0
+
+### Patch Changes
+
+- [#3368](https://github.com/reddb-io/reddb/pull/3368) [`ac5d38d`](https://github.com/reddb-io/reddb/commit/ac5d38dc2aab05d1ef0ed54eadd0dcf497b8f093) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Assemble fragmented RedWire responses directly into the client's owned payload.
+  The legacy SDK reader also avoids repeatedly joining incomplete frames and
+  rejects truncated reads when the connection closes. Wire bytes are unchanged.
+
+## 1.58.0
+
+## 1.57.1
+
+## 1.57.0
+
+## 1.56.1
+
+## 1.56.0
+
+## 1.55.0
+
+## 1.54.0
+
+## 1.53.1
+
+## 1.53.0
+
+## 1.52.0
+
+## 1.51.5
+
+## 1.51.4
+
+## 1.51.3
+
+## 1.51.2
+
+## 1.51.1
+
+## 1.51.0
+
+## 1.50.2
+
+## 1.50.1
+
+## 1.50.0
+
+## 1.49.4
+
+## 1.49.3
+
+## 1.49.2
+
+## 1.49.1
+
+## 1.49.0
+
+### Minor Changes
+
+- [#3173](https://github.com/reddb-io/reddb/pull/3173) [`64b044e`](https://github.com/reddb-io/reddb/commit/64b044eaeafa98ba8518672a460272b6fd1af631) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Require Node.js 22 or newer for the RedDB npm packages.
+
+### Patch Changes
+
+- [#3177](https://github.com/reddb-io/reddb/pull/3177) [`27cf969`](https://github.com/reddb-io/reddb/commit/27cf9697e0a1428104edef8afed8bb0922340aac) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Explain how to open a local database copy when the Kotlin driver receives an Android document URI.
+
+## 1.48.10
+
+### Patch Changes
+
+- [#3168](https://github.com/reddb-io/reddb/pull/3168) [`c7ddf82`](https://github.com/reddb-io/reddb/commit/c7ddf82a48ac64ad58a6ca8382f9522db5150bcf) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Restore the in-process Node addon in supported platform packages by updating its Cargo lockfile.
+
+## 1.48.9
+
+## 1.48.8
+
+## 1.48.7
+
+## 1.48.6
+
+## 1.48.5
+
+## 1.48.4
+
+## 1.48.3
+
+## 1.48.2
+
+## 1.48.1
+
+## 1.48.0
+
+## 1.47.0
+
+## 1.46.4
+
+## 1.46.3
+
+## 1.46.2
+
+## 1.46.1
+
+## 1.46.0
+
+### Minor Changes
+
+- [#3099](https://github.com/reddb-io/reddb/pull/3099) [`bd491f6`](https://github.com/reddb-io/reddb/commit/bd491f673005102f59eb0be10651da8a64f9adb7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Expose atomic KV increments with optional expiry in the JavaScript and TypeScript embedded SDK and remote client.
+
+## 1.45.0
+
+## 1.44.0
+
+### Minor Changes
+
+- [#3085](https://github.com/reddb-io/reddb/pull/3085) [`7fd10b7`](https://github.com/reddb-io/reddb/commit/7fd10b77b40d52364f2134407a076bae137bad8b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Run `memory://` databases entirely in RAM and use `tmp://` for the previous temporary-file behavior. Temporary databases are removed when their runtime closes. The `file://` scheme continues to provide durable storage.
+
 ## 1.43.21
 
 ## 1.43.20

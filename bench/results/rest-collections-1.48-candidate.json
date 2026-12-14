@@ -1,0 +1,321 @@
+{
+  "candidate": "1.48.0",
+  "release_base_tag": "v1.47.0",
+  "release_base_commit": "f5b33ca382af3af50c5b572de5afa86f41995570",
+  "release_binary_sha256": "688f1e888914f4063ca1b3108ffc225f3383288871a26963acb36b8c318a6ede",
+  "integrated_code_commit": "08566fe08c5dc6dc42e2d859e66f70f9fc375c34",
+  "candidate_binary_sha256": "598e8b24f79eae2a826aa42d72d37b12fb05310ebdd5f389a2d5755af9ab8c9f",
+  "toolchain": "rustc 1.100.0, Windows MSVC, cargo --release --locked",
+  "qualification": {
+    "upgrade": "Opened the official v1.47.0 vault and data file with the candidate. The existing row survived. The route returned 404 by default and after enabling REST until explicit publication. Anonymous reads returned 401 before and after another restart.",
+    "native_http_checks": 197,
+    "additional_http_suites": [
+      "visitor receipts, derived tenancy, revocation, warm includes, query gate",
+      "shared KV rate limit across two listeners",
+      "CLI publication, concurrent edits and policy verification",
+      "policy recovery and revocation after cold restart"
+    ],
+    "credential_tests": 12,
+    "cargo_check": "passed"
+  },
+  "benchmark_scope": "Two short rounds on loopback, eight tenants and eight clients on a shared host with other compilation in progress. These are candidate smoke measurements.",
+  "get_include_form_tags": {
+    "binary_sha256": "598e8b24f79eae2a826aa42d72d37b12fb05310ebdd5f389a2d5755af9ab8c9f",
+    "platform": "Windows-10-10.0.22621-SP0",
+    "python": "3.10.9",
+    "path": "/rest/v1/leads/L42?include=form,tags",
+    "tenants": 8,
+    "leads_per_tenant": 64,
+    "seconds_per_run": 5,
+    "rounds": 2,
+    "concurrency": [
+      8
+    ],
+    "runs": [
+      {
+        "round": 1,
+        "clients": 8,
+        "enabled": false,
+        "started_unix_s": 1796312323.108,
+        "ok": 307,
+        "elapsed_s": 5.066,
+        "ok_rps": 60.61,
+        "p95_ms": 160.503,
+        "client_cpu_cores": 0.04,
+        "errors": {},
+        "cache": {
+          "bypass": 307
+        },
+        "per_tenant": {
+          "0": 39,
+          "4": 38,
+          "1": 40,
+          "5": 37,
+          "2": 38,
+          "6": 39,
+          "3": 38,
+          "7": 38
+        }
+      },
+      {
+        "round": 1,
+        "clients": 8,
+        "enabled": true,
+        "started_unix_s": 1796312330.31,
+        "ok": 8379,
+        "elapsed_s": 5.013,
+        "ok_rps": 1671.49,
+        "p95_ms": 25.573,
+        "client_cpu_cores": 0.602,
+        "errors": {},
+        "cache": {
+          "hit": 8378,
+          "partial": 1
+        },
+        "per_tenant": {
+          "0": 1032,
+          "4": 1084,
+          "1": 1035,
+          "5": 1179,
+          "2": 994,
+          "6": 1021,
+          "3": 1133,
+          "7": 901
+        }
+      },
+      {
+        "round": 2,
+        "clients": 8,
+        "enabled": true,
+        "started_unix_s": 1796312336.947,
+        "ok": 9992,
+        "elapsed_s": 5.02,
+        "ok_rps": 1990.28,
+        "p95_ms": 19.943,
+        "client_cpu_cores": 0.619,
+        "errors": {},
+        "cache": {
+          "hit": 9992
+        },
+        "per_tenant": {
+          "0": 1262,
+          "4": 1308,
+          "1": 1333,
+          "5": 1196,
+          "2": 1322,
+          "6": 1192,
+          "3": 1274,
+          "7": 1105
+        }
+      },
+      {
+        "round": 2,
+        "clients": 8,
+        "enabled": false,
+        "started_unix_s": 1796312343.763,
+        "ok": 307,
+        "elapsed_s": 5.091,
+        "ok_rps": 60.3,
+        "p95_ms": 150.753,
+        "client_cpu_cores": 0.034,
+        "errors": {},
+        "cache": {
+          "bypass": 307
+        },
+        "per_tenant": {
+          "0": 38,
+          "4": 38,
+          "1": 39,
+          "5": 38,
+          "2": 39,
+          "6": 39,
+          "3": 38,
+          "7": 38
+        }
+      }
+    ],
+    "aggregate": [
+      {
+        "clients": 8,
+        "enabled": false,
+        "ok": 614,
+        "elapsed_s": 10.157,
+        "ok_rps": 60.45,
+        "p95_ms": 153.792,
+        "client_cpu_cores": 0.037,
+        "errors": {},
+        "cache": {
+          "bypass": 614
+        },
+        "per_tenant": {
+          "0": 77,
+          "4": 76,
+          "1": 79,
+          "5": 75,
+          "2": 77,
+          "6": 78,
+          "3": 76,
+          "7": 76
+        }
+      },
+      {
+        "clients": 8,
+        "enabled": true,
+        "ok": 18371,
+        "elapsed_s": 10.033,
+        "ok_rps": 1831.0,
+        "p95_ms": 22.541,
+        "client_cpu_cores": 0.61,
+        "errors": {},
+        "cache": {
+          "hit": 18370,
+          "partial": 1
+        },
+        "per_tenant": {
+          "0": 2294,
+          "4": 2392,
+          "1": 2368,
+          "5": 2375,
+          "2": 2316,
+          "6": 2213,
+          "3": 2407,
+          "7": 2006
+        }
+      }
+    ],
+    "admission_limits": {
+      "http_handler_cap{transport=\"http\"}": 24,
+      "reddb_execution_active_limit": 12,
+      "reddb_execution_queue_limit": 12
+    }
+  },
+  "public_insert": {
+    "started_utc": "2026-12-03T15:39:11.069491+00:00",
+    "version": "reddb 1.47.0",
+    "binary_sha256": "598e8b24f79eae2a826aa42d72d37b12fb05310ebdd5f389a2d5755af9ab8c9f",
+    "platform": "Windows-10-10.0.22621-SP0",
+    "tenants": 8,
+    "path": "/rest/v1/leads",
+    "requests_per_run": 128,
+    "visitor_quota_per_ip_and_publication": 1000000,
+    "rounds": 2,
+    "insert_events": true,
+    "runs": [
+      {
+        "round": 1,
+        "clients": 8,
+        "mode": "new",
+        "persisted_additions": 128,
+        "accepted_per_tenant": {
+          "0": 16,
+          "1": 16,
+          "2": 16,
+          "3": 16,
+          "4": 16,
+          "5": 16,
+          "6": 16,
+          "7": 16
+        },
+        "accepted": 128,
+        "seconds": 2.1234,
+        "accepted_rps": 60.28,
+        "p95_ms": 174.177,
+        "errors": {},
+        "client_cpu_cores": 0.0
+      },
+      {
+        "round": 1,
+        "clients": 8,
+        "mode": "duplicate",
+        "persisted_additions": 0,
+        "accepted_per_tenant": {
+          "0": 16,
+          "1": 16,
+          "2": 16,
+          "3": 16,
+          "4": 16,
+          "5": 16,
+          "6": 16,
+          "7": 16
+        },
+        "accepted": 128,
+        "seconds": 1.4029,
+        "accepted_rps": 91.24,
+        "p95_ms": 317.391,
+        "errors": {},
+        "client_cpu_cores": 0.07
+      },
+      {
+        "round": 2,
+        "clients": 8,
+        "mode": "duplicate",
+        "persisted_additions": 0,
+        "accepted_per_tenant": {
+          "0": 16,
+          "1": 16,
+          "2": 16,
+          "3": 16,
+          "4": 16,
+          "5": 16,
+          "6": 16,
+          "7": 16
+        },
+        "accepted": 128,
+        "seconds": 1.7487,
+        "accepted_rps": 73.2,
+        "p95_ms": 169.12,
+        "errors": {},
+        "client_cpu_cores": 0.02
+      },
+      {
+        "round": 2,
+        "clients": 8,
+        "mode": "new",
+        "persisted_additions": 128,
+        "accepted_per_tenant": {
+          "0": 16,
+          "1": 16,
+          "2": 16,
+          "3": 16,
+          "4": 16,
+          "5": 16,
+          "6": 16,
+          "7": 16
+        },
+        "accepted": 128,
+        "seconds": 2.2894,
+        "accepted_rps": 55.91,
+        "p95_ms": 239.929,
+        "errors": {},
+        "client_cpu_cores": 0.02
+      }
+    ],
+    "aggregate": [
+      {
+        "clients": 8,
+        "mode": "new",
+        "accepted": 256,
+        "seconds": 4.4128,
+        "accepted_rps": 58.01,
+        "p95_ms": 217.061,
+        "errors": {},
+        "client_cpu_cores": 0.01
+      },
+      {
+        "clients": 8,
+        "mode": "duplicate",
+        "accepted": 256,
+        "seconds": 3.1517,
+        "accepted_rps": 81.23,
+        "p95_ms": 171.192,
+        "errors": {},
+        "client_cpu_cores": 0.04
+      }
+    ],
+    "admission_limits": {
+      "http_handler_cap{transport=\"http\"}": 24,
+      "reddb_execution_active_limit": 12,
+      "reddb_execution_queue_limit": 12
+    }
+  }
+}

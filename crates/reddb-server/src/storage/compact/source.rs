@@ -55,7 +55,7 @@ impl Source {
         // lock on an O_RDONLY descriptor with EBADF. A shared lock is the exact
         // contract needed here: any number of immutable readers are harmless,
         // while the server's lifetime exclusive lock remains excluded.
-        fs2::FileExt::try_lock_shared(&file)?;
+        file.try_lock_shared().map_err(std::io::Error::from)?;
         let bytes = file.metadata()?.len();
         let mut zero = [0; PAGE_SIZE];
         file.read_exact(&mut zero)?;
@@ -101,13 +101,19 @@ impl Source {
             match std::fs::symlink_metadata(&wal) {
                 Ok(stat) => {
                     ensure(stat.is_file(), "WAL must be a regular file")?;
+                    let mut wal_file = File::open(&wal)?;
+                    let mut data = [0; f::WAL_FILE_HEADER_BYTES];
+                    wal_file.read_exact(&mut data)?;
+                    let decoded = f::decode_wal_file_header(&data)?;
+                    let has_pending = super::wal_file_has_pending_records_after_header(
+                        &mut wal_file,
+                        stat.len(),
+                        decoded.version,
+                    )?;
                     ensure(
-                        stat.len() == f::WAL_FILE_HEADER_BYTES as u64 || pending_supported,
+                        !has_pending || pending_supported,
                         "source WAL is not checkpointed; close/checkpoint a preserved copy first",
                     )?;
-                    let mut data = [0; f::WAL_FILE_HEADER_BYTES];
-                    File::open(wal)?.read_exact(&mut data)?;
-                    f::decode_wal_file_header(&data)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -335,7 +341,7 @@ impl Source {
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(self.file.get_mut());
+        let _ = self.file.get_mut().unlock();
     }
 }
 impl PageStore for Source {
@@ -385,12 +391,12 @@ mod tests {
             .open(&path)
             .expect("writer descriptor");
         assert!(
-            fs2::FileExt::try_lock_exclusive(&writer).is_err(),
+            writer.try_lock().is_err(),
             "shared compaction lock must exclude a writer"
         );
 
         drop(source);
-        fs2::FileExt::try_lock_exclusive(&writer).expect("writer after compactor drop");
-        fs2::FileExt::unlock(&writer).expect("unlock writer");
+        writer.try_lock().expect("writer after compactor drop");
+        writer.unlock().expect("unlock writer");
     }
 }
