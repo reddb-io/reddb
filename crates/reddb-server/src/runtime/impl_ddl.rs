@@ -32,6 +32,11 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if query.temporary {
+            return Err(RedDBError::Query(
+                "temporary tables require a PostgreSQL session".to_string(),
+            ));
+        }
         if query.collection_model != CollectionModel::Table {
             if query.columns.iter().any(|column| {
                 column.generated.is_some() || column.check.is_some() || column.identity.is_some()
@@ -500,6 +505,8 @@ impl RedDBRuntime {
             }
         };
         let create = CreateTableQuery {
+            temporary: false,
+            as_select: None,
             collection_model: model,
             name: query.name.clone(),
             description: query.description.clone(),
@@ -699,6 +706,7 @@ impl RedDBRuntime {
         query: &DropTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -854,6 +862,7 @@ impl RedDBRuntime {
         query: &DropCollectionQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -1016,6 +1025,7 @@ impl RedDBRuntime {
         query: &AlterTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         let ddl_store = self.db().store();
         let _publication = ddl_store.vault_publication_lock.lock();
         if self.participates_in_foreign_key(&query.name) {
@@ -1946,6 +1956,7 @@ impl RedDBRuntime {
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.table)?;
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }
@@ -2347,6 +2358,7 @@ impl RedDBRuntime {
         query: &DropIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.table)?;
         let topology_lock = self
             .inner
             .index_store
@@ -2435,6 +2447,7 @@ impl RedDBRuntime {
         query: &TruncateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }

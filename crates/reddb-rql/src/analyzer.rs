@@ -214,6 +214,8 @@ mod tests {
 
     fn create_table(columns: Vec<CreateColumnDef>) -> CreateTableQuery {
         CreateTableQuery {
+            temporary: false,
+            as_select: None,
             collection_model: CollectionModel::Table,
             name: "orders".to_string(),
             description: None,

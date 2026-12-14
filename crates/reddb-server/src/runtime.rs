@@ -1226,6 +1226,7 @@ impl ScrubRuntimeState {
 }
 
 struct RuntimeInner {
+    legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
     db: crate::replication::swap_db::SwapDb<RedDB>,
     layout: PhysicalLayout,
@@ -1515,6 +1516,7 @@ struct RuntimeInner {
     /// loop on `Gap` / `Divergence` / `Apply` errors so /metrics
     /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
     replica_apply_metrics: Arc<crate::replication::logical::ReplicaApplyMetrics>,
+    replica_relay_materialization: parking_lot::ReentrantMutex<()>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
     #[cfg(not(target_family = "wasm"))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
@@ -1962,6 +1964,7 @@ mod impl_sql_joined_dml;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 mod store_forks;
+pub(crate) mod temporary_tables;
 mod transactional_replication;
 pub(crate) use impl_queue::RedwireWaitOutcome;
 pub(crate) mod claim_telemetry;
@@ -2008,6 +2011,7 @@ pub(crate) mod kv_write;
 pub mod lease_lifecycle;
 pub mod lease_loop;
 pub mod lease_timer_wheel;
+mod legacy_uuid_unique;
 pub mod lifecycle;
 pub mod lock_manager;
 pub mod locking;

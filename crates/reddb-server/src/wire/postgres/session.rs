@@ -47,6 +47,7 @@ pub(super) struct Session {
     pub pid: u32,
     initial_application_name: String,
     application_name: Mutex<String>,
+    pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
     pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
 }
 
@@ -99,6 +100,7 @@ impl Session {
             connection_id: NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed),
             initial_application_name: application_name.to_owned(),
             application_name: Mutex::new(application_name.to_owned()),
+            temporary: Default::default(),
             cursors: Mutex::default(),
         })
     }

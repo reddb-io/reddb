@@ -243,6 +243,19 @@ mod tests {
         parser.parse_sql_command()
     }
 
+    #[test]
+    fn temporary_table_as_select_keeps_a_typed_source() {
+        let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS copied AS SELECT $1::INT AS value";
+        let QueryExpr::CreateTable(table) = expr(sql) else {
+            panic!("expected a CREATE TABLE statement");
+        };
+        assert!(table.temporary && table.if_not_exists);
+        assert!(table.columns.is_empty());
+        let source = table.as_select.expect("expected a CTAS source");
+        assert_eq!(source.sql, "SELECT $1::INT AS value");
+        assert!(matches!(*source.query, QueryExpr::Table(_)));
+    }
+
     fn assert_text(value: &Value, expected: &str) {
         match value {
             Value::Text(text) => assert_eq!(text.as_ref(), expected),
@@ -3028,6 +3041,16 @@ impl<'a> Parser<'a> {
     fn parse_create_command(&mut self) -> Result<SqlCommand, ParseError> {
         let pos = self.position();
         self.advance()?;
+
+        if self.consume_ident_ci("TEMP")? || self.consume_ident_ci("TEMPORARY")? {
+            self.expect(Token::Table)?;
+            let QueryExpr::CreateTable(table) =
+                self.parse_create_table_body_with_persistence(true)?
+            else {
+                unreachable!("CREATE TABLE body must produce a table");
+            };
+            return Ok(SqlCommand::CreateTable(table));
+        }
 
         // CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] name AS <select>
         // Detect the VIEW path early so OR REPLACE / MATERIALIZED modifiers

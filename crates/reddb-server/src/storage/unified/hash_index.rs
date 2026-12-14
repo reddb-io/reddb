@@ -8,11 +8,18 @@
 //! Unique constraint is enforced at insert time when `unique = true`.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 
 use super::entity::EntityId;
+
+pub(crate) fn bounded_integer_range_size(keys: &RangeInclusive<i64>) -> Option<usize> {
+    const HASH_RANGE_KEYS_MAX: usize = 128;
+    let width = usize::try_from(keys.end().checked_sub(*keys.start())?).ok()?;
+    (width < HASH_RANGE_KEYS_MAX).then(|| width + 1)
+}
 
 /// An owned candidate allocation. A governed provider keeps its memory reservation
 /// attached until the IDs (or their consuming iterator) have been destroyed.
@@ -127,6 +134,14 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         &self,
         _keys: &[JoinHashKey],
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        Ok(None)
+    }
+    /// Answer a bounded integer range using point postings, or decline the
+    /// whole range when it would require visiting the source collection.
+    fn lookup_integer_range(
+        &self,
+        _keys: RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
         Ok(None)
     }
     fn memory_bytes(&self) -> usize;
@@ -989,6 +1004,24 @@ impl HashIndexManager {
             .get(collection)
             .and_then(|indexes| indexes.get(name))
             .is_some_and(|index| index.paged.is_some())
+    }
+
+    pub(crate) fn lookup_paged_integer_range(
+        &self,
+        collection: &str,
+        name: &str,
+        keys: RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
+        let provider = self
+            .indices
+            .read()
+            .get(collection)
+            .and_then(|indexes| indexes.get(name))
+            .and_then(|index| index.paged.clone());
+        match provider {
+            Some(provider) => provider.lookup_integer_range(keys),
+            None => Ok(None),
+        }
     }
 
     /// Atomically select the resident-only path. A separate `is_paged` probe
