@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.60.3
+
+### Patch Changes
+
+- [#3097](https://github.com/reddb-io/reddb/pull/3097) [`c15542e`](https://github.com/reddb-io/reddb/commit/c15542e01fd097b62061365588f61ee9bb2a436b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow concurrent internal Blob Cache L2 reads, avoid redundant payload copies, and prevent in-flight reads from promoting an invalidated or replaced value.
+
+- [#3025](https://github.com/reddb-io/reddb/pull/3025) [`5466de3`](https://github.com/reddb-io/reddb/commit/5466de3ce5e277bb69202885d8379a95af200940) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Large GROUP BY queries merge spilled aggregate states one hash partition at a time, reducing peak memory during consolidation.
+
 ## 1.60.2
 
 ### Patch Changes
