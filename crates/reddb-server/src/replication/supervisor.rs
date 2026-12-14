@@ -393,6 +393,12 @@ pub struct SupervisorNode {
     loop_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+// Only a failed connection is proof that this request was never dispatched.
+pub(crate) enum ForwardQueryError {
+    Connect(String),
+    Dispatched(String),
+}
+
 impl SupervisorNode {
     /// Construct a supervisor attached to a live data-bearing [`RedDBRuntime`].
     ///
@@ -2393,18 +2399,36 @@ impl SupervisorNode {
         req: ClusterForwardRequest,
         timeout: Duration,
     ) -> Result<ClusterForwardReply, String> {
-        let channel = self.peer_channel(addr, timeout).await?;
+        self.forward_query_with_stage(addr, req, timeout)
+            .await
+            .map_err(|err| match err {
+                ForwardQueryError::Connect(msg) | ForwardQueryError::Dispatched(msg) => msg,
+            })
+    }
+
+    pub(crate) async fn forward_query_with_stage(
+        &self,
+        addr: &str,
+        req: ClusterForwardRequest,
+        timeout: Duration,
+    ) -> Result<ClusterForwardReply, ForwardQueryError> {
+        let channel = self
+            .peer_channel(addr, timeout)
+            .await
+            .map_err(ForwardQueryError::Connect)?;
         let mut client = RedDbSupervisorClient::new(channel);
         match tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await
         {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
                 self.evict_peer_channel(addr);
-                Err(err.to_string())
+                Err(ForwardQueryError::Dispatched(err.to_string()))
             }
             Err(_) => {
                 self.evict_peer_channel(addr);
-                Err("forward_query timeout".to_string())
+                Err(ForwardQueryError::Dispatched(
+                    "forward_query timeout".into(),
+                ))
             }
         }
     }
@@ -3091,6 +3115,10 @@ mod tests {
             );
             let shorter = Duration::from_millis(10);
             assert_eq!(node.peer_connect_timeout(shorter), shorter);
+            let failure = node
+                .forward_query_with_stage("http://[", Default::default(), shorter)
+                .await;
+            assert!(matches!(failure, Err(ForwardQueryError::Connect(_))));
             assert!(!node.has_valid_cluster_lease());
             assert!(!node.is_control_leader());
             assert!(node.verify_inbound_auth(&Default::default()).is_err());

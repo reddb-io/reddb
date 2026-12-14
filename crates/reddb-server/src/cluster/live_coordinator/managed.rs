@@ -115,11 +115,13 @@ impl LiveClusterCoordinator {
                 && self.peers.read().contains_key(&self.config.node_id))
     }
 
-    pub(super) fn check_admission(&self) -> RedDBResult<()> {
-        if !self.ready_to_route() {
-            return Err(RedDBError::ReadOnly(
-                "waiting for cluster admission and a valid lease".into(),
-            ));
+    pub(super) fn wait_for_admission(&self, deadline: Option<Instant>) -> RedDBResult<()> {
+        while !self.ready_to_route() {
+            if self.supervisor.is_stopped() || !deadline.is_some_and(|t| Instant::now() < t) {
+                return Err(RedDBError::ReadOnly(CLUSTER_NOT_READY.into()));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            self.sync_from_supervisor_log();
         }
         Ok(())
     }

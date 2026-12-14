@@ -115,8 +115,23 @@ impl RedDBServer {
                     object.insert("validation".to_string(), validation.clone());
                     return json_response(422, crate::json::Value::Object(object));
                 }
-                if matches!(&err, RedDBError::CommitUncertain { .. }) {
-                    return json_error(504, err.to_string());
+                use crate::cluster::live_coordinator::{
+                    CLUSTER_NOT_READY, FORWARD_UNCERTAIN, OWNER_UNAVAILABLE,
+                };
+                match &err {
+                    RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
+                        return json_error_code(503, "cluster_unavailable", msg);
+                    }
+                    RedDBError::Query(msg) if msg == OWNER_UNAVAILABLE => {
+                        return json_error_code(503, "cluster_unavailable", msg);
+                    }
+                    RedDBError::Query(msg) if msg == FORWARD_UNCERTAIN => {
+                        return json_error_code(504, "forward_uncertain", msg);
+                    }
+                    RedDBError::CommitUncertain { .. } => {
+                        return json_error_code(504, "commit_uncertain", err.to_string());
+                    }
+                    _ => {}
                 }
                 if let RedDBError::MovedRedirect(moved) = &err {
                     let encoded_bytes = reddb_wire::encode_moved_redirect(moved);

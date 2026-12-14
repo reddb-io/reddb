@@ -93,7 +93,7 @@ use crate::cluster::slot::{hash_shard_key_to_slot, HashSlot, PRODUCTION_HASH_SLO
 use crate::replication::logical::{
     ApplyMode, LogicalApplyError, LogicalChangeApplier, RANGE_METRICS_FORMAT, RANGE_METRICS_KIND,
 };
-use crate::replication::supervisor::{SupervisorNode, SupervisorPeer};
+use crate::replication::supervisor::{ForwardQueryError, SupervisorNode, SupervisorPeer};
 use crate::replication::CommitPolicy;
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
@@ -106,6 +106,9 @@ use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
+pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
+pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
 
 thread_local! {
@@ -4989,9 +4992,6 @@ impl LiveClusterCoordinator {
             return Ok(None);
         }
         self.sync_from_supervisor_log();
-        if !local_only {
-            self.check_admission()?;
-        }
         let runtime = self.runtime_ref()?;
         let connection_id = crate::runtime::execution_context::current_connection_id();
         let in_transaction = runtime.current_xid().is_some();
@@ -5003,6 +5003,18 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+
+        // Only a top-level point operation can wait for a new owner. Keep
+        // forwarded calls, transactions and administrative paths fail-fast.
+        let deadline = (!local_only
+            && incoming_hops == 0
+            && !in_transaction
+            && self.supervisor.inventory_id().is_some()
+            && matches!(classified, ClusterStatement::SingleKeyOp { .. }))
+        .then(|| Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS));
+        if !local_only {
+            self.wait_for_admission(deadline)?;
+        }
 
         match classified {
             ClusterStatement::LocalOnly => Ok(None),
@@ -5116,15 +5128,18 @@ impl LiveClusterCoordinator {
                 } else {
                     self.routing_policy()
                 };
-                let can_retry_transition =
-                    !in_transaction && !local_only && incoming_hops == 0 && policy.forwarding_enabled();
-                let max_attempts = if can_retry_transition { 8usize } else { 1usize };
-
-                for attempt in 0..max_attempts {
+                let can_retry_transition = !in_transaction
+                    && !local_only
+                    && incoming_hops == 0
+                    && policy.forwarding_enabled();
+                let mut attempt = 0;
+                loop {
                     if attempt > 0 {
                         std::thread::sleep(Duration::from_millis(50));
                         self.sync_from_supervisor_log();
+                        self.wait_for_admission(deadline)?;
                     }
+                    attempt += 1;
                     let decision = {
                         let catalog = self.catalog.read();
                         catalog.plan_route(&self.local_identity, &routed, &policy)
@@ -5144,7 +5159,7 @@ impl LiveClusterCoordinator {
                                 requested_commit_policy,
                             )
                             .map(Some),
-                        RouteDecision::Forward { ref hint } => self
+                        RouteDecision::Forward { ref hint } => match self
                             .forward_single_key_to_owner(
                                 &decision,
                                 &routed,
@@ -5154,18 +5169,32 @@ impl LiveClusterCoordinator {
                                 params,
                                 requested_commit_policy,
                                 incoming_hops,
-                            )
-                            .map(Some),
+                            ) {
+                            // No RPC was dispatched. Re-plan against the new catalog,
+                            // including a possible promotion to local owner.
+                            Ok(None)
+                                if can_retry_transition
+                                    && deadline.is_some_and(|t| Instant::now() < t) =>
+                            {
+                                continue
+                            }
+                            Ok(None) => return Err(RedDBError::Query(OWNER_UNAVAILABLE.into())),
+                            result => result,
+                        },
                         RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
                             self.build_moved_redirect(&hint, &shard_key, reason),
                         )),
+                        RouteDecision::Unroutable { .. } if attempt > 1 => {
+                            Err(RedDBError::Query(OWNER_UNAVAILABLE.into()))
+                        }
                         RouteDecision::Unroutable { .. } => Ok(None),
                     };
 
                     match step {
                         Ok(res) => return Ok(res),
                         Err(err)
-                            if attempt + 1 < max_attempts
+                            if can_retry_transition
+                                && attempt < 8
                                 && is_transient_epoch_transition_error(&err) =>
                         {
                             continue;
@@ -5173,7 +5202,6 @@ impl LiveClusterCoordinator {
                         Err(err) => return Err(err),
                     }
                 }
-                unreachable!("retry loop always returns on final attempt")
             }
             ClusterStatement::MultiRowInsert {
                 collection,
@@ -5270,7 +5298,8 @@ impl LiveClusterCoordinator {
                                 params,
                                 requested_commit_policy,
                                 incoming_hops,
-                            )?,
+                            )?
+                            .ok_or_else(|| RedDBError::Query(OWNER_UNAVAILABLE.into()))?,
                         )),
                         RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
                             self.build_moved_redirect(&hint, &shard_keys[0], reason),
@@ -5710,7 +5739,7 @@ impl LiveClusterCoordinator {
         params: &[Value],
         requested_commit_policy: Option<CommitPolicy>,
         incoming_hops: u8,
-    ) -> RedDBResult<RuntimeQueryResult> {
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
         let params_json = encode_values_json(params);
         let commit_policy_str = requested_commit_policy
             .map(CommitPolicy::detail_label)
@@ -5737,7 +5766,7 @@ impl LiveClusterCoordinator {
                     principal: String::new(),
                     tenant: String::new(),
                 };
-                self.block_on_cluster(self.supervisor.send_forward_query_rpc(
+                self.block_on_cluster(self.supervisor.forward_query_with_stage(
                     &owner_peer.grpc_addr,
                     req,
                     Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
@@ -5746,9 +5775,22 @@ impl LiveClusterCoordinator {
         );
 
         let reply = match forward_result {
-            Ok(outcome) => outcome
-                .into_response()?
-                .map_err(|err| RedDBError::Internal(format!("forward RPC to {owner_id}: {err}")))?,
+            Ok(outcome) => match outcome.into_response()? {
+                Ok(reply) => reply,
+                Err(ForwardQueryError::Connect(_)) if self.supervisor.inventory_id().is_some() => {
+                    return Ok(None);
+                }
+                Err(ForwardQueryError::Dispatched(_))
+                    if self.supervisor.inventory_id().is_some() =>
+                {
+                    return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+                }
+                Err(ForwardQueryError::Connect(err) | ForwardQueryError::Dispatched(err)) => {
+                    return Err(RedDBError::Internal(format!(
+                        "forward RPC to {owner_id}: {err}"
+                    )));
+                }
+            },
             Err(crate::cluster::routing::ForwardError::HopLimitExceeded { .. }) => {
                 return Err(RedDBError::MovedRedirect(self.build_moved_redirect(
                     hint,
@@ -5768,7 +5810,7 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Query(reply.error));
         }
 
-        decode_forward_reply_to_runtime_result(sql, reply)
+        decode_forward_reply_to_runtime_result(sql, reply).map(Some)
     }
 
     /// Execute a bounded scatter-gather read (`ReadFanout`) across every distinct
@@ -6881,7 +6923,7 @@ impl LiveClusterCoordinator {
             return Ok(0);
         }
         self.sync_from_supervisor_log();
-        self.check_admission()?;
+        self.wait_for_admission(None)?;
         let runtime = self.runtime_ref()?;
         let coll_id = CollectionId::new(&collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
