@@ -38,10 +38,34 @@ pub fn has_with_prefix(input: &str) -> bool {
     split_command_word(input).0.eq_ignore_ascii_case("with")
 }
 
+// Only command words need normalizing. As in the lexer, all keywords fit
+// in 16 ASCII bytes. An oversized word must never match a truncated prefix.
+fn lowercase_keyword<'a>(word: &str, buf: &'a mut [u8; 16]) -> &'a str {
+    let len = if word.is_ascii() {
+        let Some(bytes) = buf.get_mut(..word.len()) else {
+            return "";
+        };
+        bytes.copy_from_slice(word.as_bytes());
+        bytes.make_ascii_lowercase();
+        bytes.len()
+    } else {
+        // Preserve Unicode lowercase mappings to ASCII (e.g. K -> k).
+        let mut len = 0;
+        for ch in word.chars().flat_map(char::to_lowercase) {
+            if !ch.is_ascii() || len == buf.len() {
+                return "";
+            }
+            buf[len] = ch as u8;
+            len += 1;
+        }
+        len
+    };
+    std::str::from_utf8(&buf[..len]).expect("keyword contains only ASCII")
+}
+
 /// Detect the query mode from input string
 pub fn detect_mode(input: &str) -> QueryMode {
     let trimmed = Lexer::after_trivia(input).trim_end();
-    let lower = trimmed.to_lowercase();
 
     // Check for quoted natural language (starts with quote)
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
@@ -49,19 +73,21 @@ pub fn detect_mode(input: &str) -> QueryMode {
     }
 
     // Gremlin: starts with g. or __.
-    if lower.starts_with("g.") || lower.starts_with("__.") {
+    if trimmed.starts_with("g.") || trimmed.starts_with("G.") || trimmed.starts_with("__.") {
         return QueryMode::Gremlin;
     }
 
     // Split only the command words. The SQL parser still receives the original
     // source, including comments, literals and offsets.
-    let (head, rest) = split_command_word(&lower);
+    let (head, rest) = split_command_word(trimmed);
+    let mut head_buf = [0; 16];
+    let head = lowercase_keyword(head, &mut head_buf);
     if matches!(head, "path" | "paths") && !rest.is_empty() {
         return QueryMode::Path;
     }
 
     // SPARQL: has ?variable pattern or PREFIX keyword
-    if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(&lower) {
+    if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(trimmed) {
         return QueryMode::Sparql;
     }
 
@@ -141,6 +167,8 @@ pub fn detect_mode(input: &str) -> QueryMode {
 
     // Some command verbs also start natural-language queries (e.g. "show me").
     let (second, tail) = split_command_word(rest);
+    let mut second_buf = [0; 16];
+    let second = lowercase_keyword(second, &mut second_buf);
     let sql = match head {
         "show" => matches!(
             second,
@@ -177,7 +205,9 @@ pub fn detect_mode(input: &str) -> QueryMode {
         "put" | "get" | "incr" | "decr" | "add" => second == "config",
         "invalidate" => matches!(second, "config" | "tags"),
         "rank" => matches!(second, "of" | "range"),
-        "approx" | "approximate" => second == "rank" && split_command_word(tail).0 == "of",
+        "approx" | "approximate" => {
+            second == "rank" && split_command_word(tail).0.eq_ignore_ascii_case("of")
+        }
         _ => false,
     };
     if sql {
@@ -185,33 +215,43 @@ pub fn detect_mode(input: &str) -> QueryMode {
     }
 
     // Natural language detection: common question words and patterns
-    if is_natural_language(&lower) {
+    if is_natural_language(trimmed, head, rest) {
         return QueryMode::Natural;
     }
 
     QueryMode::Unknown
 }
 
+fn contains_ignore_ascii_case(input: &str, pattern: &str) -> bool {
+    input
+        .as_bytes()
+        .windows(pattern.len())
+        .any(|window| window.eq_ignore_ascii_case(pattern.as_bytes()))
+}
+
 /// Check for SPARQL-specific patterns
-fn has_sparql_pattern(lower: &str) -> bool {
-    if !lower.contains(['?', '{', ':']) {
+fn has_sparql_pattern(input: &str) -> bool {
+    if !input
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'?' | b'{' | b':'))
+    {
         return false;
     }
     let mut has_question_mark = false;
     let mut has_prefixed_name = false;
-    for chunk in unquoted_chunks(lower) {
-        if has_sparql_variable(chunk)
-            || chunk.contains(" where {")
-            || chunk.contains(" where{")
+    for chunk in unquoted_chunks(input) {
+        if chunk.split('?').skip(1).any(is_sparql_variable_start)
+            || (chunk.contains('{')
+                && (contains_ignore_ascii_case(chunk, " where {")
+                    || contains_ignore_ascii_case(chunk, " where{")))
             || chunk.contains(":<")
             || chunk.contains("> :")
         {
             return true;
         }
         has_question_mark |= chunk.contains('?');
-        has_prefixed_name |= chunk.as_bytes().windows(3).any(|bytes| {
-            bytes[0] == b' ' && bytes[1] == b':' && is_sparql_variable_start(bytes[2])
-        });
+        has_prefixed_name |= chunk.split(" :").skip(1).any(is_sparql_variable_start);
     }
     has_question_mark && has_prefixed_name
 }
@@ -254,24 +294,23 @@ fn unquoted_chunks(mut query: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn has_sparql_variable(input: &str) -> bool {
-    let bytes = input.as_bytes();
-    bytes
-        .windows(2)
-        .any(|pair| pair[0] == b'?' && is_sparql_variable_start(pair[1]))
-}
-
-fn is_sparql_variable_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
+fn is_sparql_variable_start(input: &str) -> bool {
+    input
+        .chars()
+        .next()
+        .and_then(|ch| ch.to_lowercase().next())
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
 }
 
 /// Detect natural language patterns
-fn is_natural_language(lower: &str) -> bool {
-    // Question words
+fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
     let question_starters = [
-        "find ", "show ", "list ", "what ", "which ", "where ", "how ", "who ", "get ", "give ",
-        "tell ", "display ", "search ", "look ",
+        "find", "show", "list", "what", "which", "where", "how", "who", "get", "give", "tell",
+        "display", "search", "look",
     ];
+    if rest.starts_with(' ') && question_starters.contains(&head) {
+        return true;
+    }
 
     // Common natural language verbs/phrases
     let nl_patterns = [
@@ -302,22 +341,40 @@ fn is_natural_language(lower: &str) -> bool {
         "critical",
     ];
 
-    // Check starters
-    for starter in question_starters.iter() {
-        if lower.starts_with(starter) {
-            return true;
-        }
-    }
-
-    // Check for multiple natural language patterns (at least 2)
-    let pattern_count = nl_patterns.iter().filter(|p| lower.contains(*p)).count();
-
-    pattern_count >= 2
+    // Count distinct patterns, even when a word occurs more than once.
+    nl_patterns
+        .iter()
+        .filter(|pattern| contains_ignore_ascii_case(input, pattern))
+        .nth(1)
+        .is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_case_detection_preserves_word_boundaries_and_precedence() {
+        for (input, expected) in [
+            ("aPpRoXiMaTe/* rank */RaNk\tOf x", QueryMode::Sql),
+            ("sHoW -- types\nCoLlEcTiOnS", QueryMode::Sql),
+            ("SELECT ' WhErE {' /* ?s */ FROM t", QueryMode::Sql),
+            ("SeLeCt * wHeRe { :x :y :z }", QueryMode::Sparql),
+            ("SeLeCt * WhErE{ :x :y :z }", QueryMode::Sparql),
+            ("SeLeCt ? FROM t WHERE id = ?1", QueryMode::Sql),
+            ("SELECT ?É FROM t", QueryMode::Sql),
+            ("SELECT ?İ FROM t", QueryMode::Sparql),
+            ("SELECT ? :K", QueryMode::Sparql),
+            ("KV GET t", QueryMode::Sql),
+            ("LOOK For abc", QueryMode::Natural),
+            ("abc UsEr HoSt", QueryMode::Natural),
+            ("abc UsEr UsEr", QueryMode::Unknown),
+            ("selectÁ x", QueryMode::Unknown),
+            ("approximate_long_identifier rank of x", QueryMode::Unknown),
+        ] {
+            assert_eq!(detect_mode(input), expected, "{input}");
+        }
+    }
 
     #[test]
     fn test_sql_detection() {

@@ -4,6 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use reddb_rql::modes::{detect_mode, QueryMode};
 use serde_json::json;
 
 struct CountingAllocator;
@@ -53,9 +54,31 @@ fn measure(sql: &str, run: fn(&str)) -> [usize; 3] {
 }
 
 fn main() {
+    // Exercise the non-SQL routes too, without adding them to the SQL timings.
+    for (input, expected) in [
+        ("/* ?s */ ShOw/* note */CoLLeCtIoNs", QueryMode::Sql),
+        ("G.V().out('São Paulo')", QueryMode::Gremlin),
+        ("MaTcH(n:City) RETURN n", QueryMode::Cypher),
+        ("SELECT * WhErE{ :x :y :z }", QueryMode::Sparql),
+        ("PATHS FROM a TO b", QueryMode::Path),
+        ("Usuários WITH ACCESS TO reports", QueryMode::Natural),
+        (
+            "SELECT_identifier_that_is_not_a_keyword",
+            QueryMode::Unknown,
+        ),
+    ] {
+        assert_eq!(detect_mode(input), expected, "{input}");
+        let counts = measure(input, |s| {
+            black_box(detect_mode(s));
+        });
+        assert_eq!(counts, [0; 3], "detect_mode allocated for {input}");
+    }
     common::for_each(|case, sql, stage, run| {
         run(sql);
         let counts = measure(sql, run);
+        if stage == "detect_mode" {
+            assert_eq!(counts, [0; 3], "detect_mode allocated for {case}");
+        }
         for _ in 0..4 {
             assert_eq!(
                 counts,

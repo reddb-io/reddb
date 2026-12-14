@@ -35,7 +35,9 @@ front end from JS argument conversion, planning, storage and query execution.
   for per-call means. `p25_ns`, `median_ns` and `p75_ns` summarize those means.
   Compare repeated runs on an idle host. No speed threshold gates tests.
 * A separate binary counts Rust allocator requests per call, checking five
-  consecutive calls after warmup. `allocs` includes zeroed allocations.
+  consecutive calls after warmup. It also asserts zero heap requests for
+  `detect_mode` on the SQL corpus and examples of all seven query modes.
+  `allocs` includes zeroed allocations.
   `requested_bytes` sums allocated sizes and the full new size of each
   `realloc`. It does not measure peak memory, RSS or the browser's JS heap.
   Byte counts can differ between 32-bit WASM and 64-bit native builds.
