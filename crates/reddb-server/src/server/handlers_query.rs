@@ -117,14 +117,16 @@ impl RedDBServer {
                 }
                 use crate::cluster::live_coordinator::{
                     CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE,
-                    OWNER_UNAVAILABLE,
+                    OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
                 };
                 match &err {
                     RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
                         return json_error_code(503, "cluster_unavailable", msg);
                     }
                     RedDBError::Query(msg)
-                        if msg == OWNER_UNAVAILABLE || msg == MIRROR_QUORUM_UNAVAILABLE =>
+                        if msg == OWNER_UNAVAILABLE
+                            || msg == MIRROR_QUORUM_UNAVAILABLE
+                            || msg == SCATTER_UNAVAILABLE =>
                     {
                         return json_error_code(503, "cluster_unavailable", msg);
                     }

@@ -108,6 +108,7 @@ use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
+pub(crate) const SCATTER_UNAVAILABLE: &str = "range ownership changed during distributed read";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
 pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
 pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
@@ -5915,8 +5916,7 @@ impl LiveClusterCoordinator {
         }
 
         let params_json = encode_values_json(params);
-        let mut final_local_result: Option<RuntimeQueryResult> = None;
-        let mut final_remote_replies: Vec<ClusterForwardReply> = Vec::new();
+        let mut completed = None;
 
         for scatter_round in 0..8usize {
             if scatter_round > 0 {
@@ -5968,7 +5968,7 @@ impl LiveClusterCoordinator {
                     ids.sort_unstable();
                     ids
                 };
-                if local_after != local_expected && scatter_round + 1 < 8 {
+                if local_after != local_expected || local_expected.is_empty() {
                     continue;
                 }
                 if let Some(ref spec) = agg_spec {
@@ -6006,7 +6006,6 @@ impl LiveClusterCoordinator {
                         let peer = coord.peer_info(&owner_id).ok_or_else(|| {
                             RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
                         })?;
-                        let mut last_reply: Option<ClusterForwardReply> = None;
                         for attempt in 0..4usize {
                             let reply = coord
                                 .supervisor
@@ -6033,36 +6032,33 @@ impl LiveClusterCoordinator {
                                     ))
                                 })?;
                             if !reply.ok {
+                                if reply.error == SCATTER_UNAVAILABLE {
+                                    break;
+                                }
                                 return Err(RedDBError::Query(reply.error));
                             }
-                            let mut served_sorted = reply.served_ranges.clone();
-                            served_sorted.sort_unstable();
-                            if served_sorted == expected_ranges || attempt + 1 == 4 {
-                                last_reply = Some(reply);
-                                break;
+                            let mut served = reply.served_ranges.clone();
+                            served.sort_unstable();
+                            if served == expected_ranges {
+                                return Ok::<_, RedDBError>(Some(reply));
                             }
-                            // If the remote peer holds a strict superset or
-                            // unseen range ID, the coordinator's catalog is
-                            // stale — break immediately to refresh outer round.
-                            if served_sorted
-                                .iter()
-                                .any(|rid| !expected_ranges.contains(rid))
+                            // An unexpected range needs a fresh coordinator snapshot.
+                            if attempt == 3
+                                || served.iter().any(|rid| !expected_ranges.contains(rid))
                             {
-                                last_reply = Some(reply);
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(40)).await;
                         }
-                        Ok::<ClusterForwardReply, RedDBError>(
-                            last_reply.expect("scatter loop executed at least once"),
-                        )
+                        Ok(None)
                     });
                 }
                 let local_res = execute_local_leg()?;
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
-                    let reply = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
-                    replies.push(reply);
+                    if let Some(reply) = joined.map_err(|e| RedDBError::Internal(e.to_string()))?? {
+                        replies.push(reply);
+                    }
                 }
                 Ok::<(RuntimeQueryResult, Vec<ClusterForwardReply>), RedDBError>((
                     local_res, replies,
@@ -6080,7 +6076,7 @@ impl LiveClusterCoordinator {
                 ids.sort_unstable();
                 ids
             };
-            if local_after != local_expected && scatter_round + 1 < 8 {
+            if local_after != local_expected {
                 continue;
             }
 
@@ -6096,14 +6092,14 @@ impl LiveClusterCoordinator {
                 &remote_served_refs,
                 &expected_all,
             );
-            if exact || scatter_round + 1 == 8 {
-                final_local_result = Some(local_result);
-                final_remote_replies = remote_replies;
+            if exact {
+                completed = Some((local_result, remote_replies));
                 break;
             }
         }
-        let local_result = final_local_result.expect("scatter round executed at least once");
-        let remote_replies = final_remote_replies;
+        // Exhausting retries cannot make a missing or overlapping range safe.
+        let (local_result, remote_replies) =
+            completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
 
         if is_count_star {
             let mut total = extract_count_star(&local_result).unwrap_or(0);
@@ -7613,8 +7609,8 @@ impl LiveClusterCoordinator {
         };
 
         let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
-        let mut local_served_ranges = owned_ranges_now(&req.collection);
-        let mut exec = match self.intercept_query(
+        let local_served_ranges = owned_ranges_now(&req.collection);
+        let exec = match self.intercept_query(
             &req.sql,
             &params,
             commit_policy,
@@ -7631,30 +7627,15 @@ impl LiveClusterCoordinator {
             },
             Err(err) => Err(err),
         };
-        if req.local_only && !req.collection.is_empty() {
-            let after_ranges = owned_ranges_now(&req.collection);
-            if after_ranges != local_served_ranges {
-                // Local ownership changed mid-scan; re-run once so
-                // `served_ranges` matches the scanned rows atomically.
-                local_served_ranges = after_ranges;
-                exec = match self.intercept_query(
-                    &req.sql,
-                    &params,
-                    commit_policy,
-                    hop_u8,
-                    req.local_only,
-                ) {
-                    Ok(Some(res)) => Ok(res),
-                    Ok(None) => match self.runtime_ref() {
-                        Ok(rt) => {
-                            let _guard = LocalExecGuard::enter();
-                            rt.execute_query_with_params(&req.sql, &params)
-                        }
-                        Err(err) => Err(err),
-                    },
-                    Err(err) => Err(err),
-                };
-            }
+        // Let the coordinator retry the entire read against one fresh placement.
+        if exec.is_ok()
+            && req.local_only
+            && owned_ranges_now(&req.collection) != local_served_ranges
+        {
+            return ClusterForwardReply {
+                error: SCATTER_UNAVAILABLE.into(),
+                ..Default::default()
+            };
         }
 
         match exec {
@@ -10953,6 +10934,88 @@ mod tests {
         assert!(!is_transient_epoch_transition_error(&RedDBError::Query(
             "syntax error near FROM".to_string()
         )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scatter_never_returns_a_mismatched_partition_after_retries() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::SupervisorConfig;
+        use crate::replication::FailoverProfile;
+
+        // Two stable but incompatible catalogs. The peer reports range 2
+        // while ingress needs range 1, even on the very last RPC.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let url = format!("http://{addr}");
+        let coll = CollectionId::new("orders").unwrap();
+        let node = |name: &str, id: u64| {
+            let rt = RedDBRuntime::in_memory().unwrap();
+            rt.execute_query("CREATE TABLE orders (id BIGINT PRIMARY KEY)")
+                .unwrap();
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    name,
+                    &url,
+                    vec![],
+                    FailoverProfile::AGGRESSIVE,
+                ),
+            );
+            let peers = vec![ClusterPeerInfo::data("b", &url, "", "")];
+            let config = ClusterConfig::new("cluster", name, &url, "", "", peers);
+            let coord = LiveClusterCoordinator::new(config, sup);
+            coord.attach_runtime(rt, tokio::runtime::Handle::current());
+            coord
+                .catalog
+                .write()
+                .apply_update(RangeOwnership::establish(
+                    coll.clone(),
+                    RangeId::new(id),
+                    ShardKeyMode::Hash,
+                    RangeBounds::full(),
+                    node_identity_for_id("b"),
+                    [],
+                    PlacementMetadata::with_replication_factor(1),
+                ))
+                .unwrap();
+            coord
+        };
+        let ingress = node("a", 1);
+        let peer = node("b", 2);
+        let server = RedDBGrpcServer::with_options(
+            peer.runtime_ref().unwrap().clone(),
+            GrpcServerOptions {
+                bind_addr: addr,
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        )
+        .with_supervisor(Arc::clone(peer.supervisor()));
+        let task = tokio::spawn(async move { server.serve_on(listener).await.unwrap() });
+        let count = || {
+            ingress.execute_scatter_read(
+                &coll,
+                "SELECT COUNT(*) FROM orders",
+                &[],
+                None,
+                true,
+                false,
+                None,
+                false,
+            )
+        };
+        let result = count();
+        assert!(
+            matches!(result, Err(RedDBError::Query(ref msg)) if msg == SCATTER_UNAVAILABLE),
+            "expected a retryable read failure, got {result:?}"
+        );
+        *peer.catalog.write() = ingress.catalog_snapshot();
+        assert_eq!(extract_count_star(&count().unwrap()), Some(0));
+        task.abort();
     }
 
     #[test]
