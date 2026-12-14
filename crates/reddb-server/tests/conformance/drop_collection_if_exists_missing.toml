@@ -1,4 +1,4 @@
 input = "DROP COLLECTION IF EXISTS missing"
 expected_kind = "DropCollection"
-source = "docs/query/ddl.md:163"
+source = "docs/legacy/query/ddl.md:163"
 kind = "positive"

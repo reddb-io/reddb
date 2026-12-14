@@ -7,7 +7,7 @@ use super::btree::{BTree, BTreeCursor, BTreeError};
 use super::entity::{EntityId, UnifiedEntity};
 use super::error::{StorageIntegrityError, StoreError};
 use super::metadata::Metadata;
-use super::metadata_codec::deserialize_entity_record;
+use super::metadata_codec::{deserialize_entity_record, SealedBlockCache};
 use super::page_store::PageStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,14 +25,24 @@ impl EncodedRecord {
         version: u32,
         limit_bytes: usize,
     ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+        self.decode_with_sealed_cache(version, limit_bytes, None)
+    }
+
+    pub(super) fn decode_with_sealed_cache(
+        &self,
+        version: u32,
+        limit_bytes: usize,
+        cache: Option<&mut SealedBlockCache>,
+    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
         let mut budget = reddb_file::native_value::DecodeBudget::new(limit_bytes);
         budget
             .charge(self.bytes.len())
             .map_err(super::metadata_codec::decode_error)?;
-        let record = super::metadata_codec::deserialize_entity_record_with_budget(
+        let record = super::metadata_codec::deserialize_entity_record_with_sealed_cache(
             &self.bytes,
             version,
             &mut budget,
+            cache,
         )?;
         self.validate_identity(record)
     }

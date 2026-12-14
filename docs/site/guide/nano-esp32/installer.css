@@ -1,0 +1,18 @@
+.nano-steps { padding-inline-start: 1.4rem; }
+.nano-steps li { padding-inline-start: .3rem; margin-bottom: .65rem; }
+.nano-steps li::marker { color: var(--accent); font-weight: 600; }
+#nano { border: 1px solid var(--line); border-radius: .75rem; overflow: hidden; font-size: .92rem; }
+.nano-board { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; background: var(--reddb-color-neutral-900); color: white; padding: 1.2rem; }
+.nano-board small { display: block; color: var(--reddb-color-neutral-200); }
+.nano-controls { display: grid; gap: .65rem; padding: 1.1rem; }
+#nano-version { min-width: 0; width: 100%; font: inherit; color: inherit; background: white; border: 1px solid var(--line); border-radius: .4rem; padding: .55rem; }
+.nano-confirm { display: flex; align-items: start; gap: .6rem; margin: .25rem 0; }
+#nano-erase { width: 1.1rem; height: 1.1rem; flex-shrink: 0; margin: .18rem 0 0; accent-color: var(--accent); }
+#nano-install { background: var(--accent); color: white; padding: .72rem; border-radius: .45rem; font-weight: 600; }
+#nano-install:hover:enabled { background: var(--reddb-color-red-800); }
+#nano-install:disabled { cursor: not-allowed; background: var(--reddb-color-neutral-600); }
+#nano progress { width: 100%; accent-color: var(--accent); }
+#nano-status, #nano-release { font-size: .86rem; }
+#nano-status { color: var(--muted); }
+#nano-status[data-error] { color: var(--accent); }
+#nano-release { justify-self: start; }

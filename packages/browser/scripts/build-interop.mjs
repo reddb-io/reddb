@@ -11,6 +11,6 @@ execFileSync(process.env.DART || 'dart', [
   'compile', 'js', 'drivers/dart/test/browser_runtime_probe.dart', '-o', resolve(output, 'dart/main.js'),
 ], { cwd: root, stdio: 'inherit' })
 execFileSync(process.env.DOTNET || 'dotnet', [
-  'build', 'drivers/dotnet/tests/BrowserHarness/BrowserHarness.csproj',
+  'publish', 'BrowserHarness.csproj', '--configuration', 'Release', '--output', resolve(output, 'blazor'),
   '--artifacts-path', resolve(output, 'dotnet'), '-p:UseSharedCompilation=false',
-], { cwd: root, stdio: 'inherit' })
+], { cwd: resolve(root, 'drivers/dotnet/tests/BrowserHarness'), stdio: 'inherit' })

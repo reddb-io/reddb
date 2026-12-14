@@ -36,7 +36,6 @@
 use super::page::PageType;
 use super::page::{Page, PAGE_SIZE};
 use crate::storage::wal::writer::WalWriter;
-use fs2::FileExt;
 pub use reddb_engine::storage::pager::{DatabaseHeader, ExtentId, PagerError, PhysicalFileHeader};
 use reddb_engine::storage::pager::{
     Pager as SharedPager, PagerConfig as SharedPagerConfig, WalBarrier,
@@ -176,7 +175,7 @@ impl Drop for NativePagerFile {
         // descriptor is not a pager owner. Release our fence at the end of the
         // actual owner's lifetime, rather than waiting for every inherited FD.
         // File close remains the fallback if the explicit unlock fails.
-        let _ = fs2::FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -481,8 +480,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_pager_drop_releases_lock_with_inherited_descriptor() {
-        use fs2::FileExt;
-        let directory = tempfile::tempdir().expect("lock fixture");
+                let directory = tempfile::tempdir().expect("lock fixture");
         let path = directory.path().join("owner.rdb");
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -490,7 +488,7 @@ mod tests {
             .create_new(true)
             .open(&path)
             .expect("owner file");
-        file.try_lock_exclusive().expect("owner lock");
+        file.try_lock().expect("owner lock");
         let owner = NativePagerFile(file);
         // dup and fork retain the same open file description. A concurrent
         // spawn may hold this non-owner descriptor until the child execs,
@@ -502,12 +500,12 @@ mod tests {
             .open(&path)
             .expect("independent contender");
         assert!(
-            contender.try_lock_exclusive().is_err(),
+            contender.try_lock().is_err(),
             "live owner must exclude a second writer"
         );
         drop(owner);
         contender
-            .try_lock_exclusive()
+            .try_lock()
             .expect("closed owner must permit immediate reopen, before the child execs");
         // Releasing the inherited descriptor must not unlock the new owner.
         drop(inherited);
@@ -517,7 +515,7 @@ mod tests {
             .open(&path)
             .expect("third handle");
         assert!(
-            third.try_lock_exclusive().is_err(),
+            third.try_lock().is_err(),
             "replacement writer retains its independent fence"
         );
     }

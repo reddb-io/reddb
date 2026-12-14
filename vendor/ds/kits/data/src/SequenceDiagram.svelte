@@ -27,15 +27,15 @@
       {#each sequence.participants as p,i}
         {@const x=(i+.5)*band}
         <rect x={x-band*.4} y={8} width={band*.8} height={34} rx={4} fill={surface} stroke={edge}/>
-        <text {x} y={30} text-anchor="middle" fill={ink} class="text-xs font-medium">{short(p.label,Math.floor(band/8))}</text>
+        <text {x} y={30} text-anchor="middle" fill={ink} class="text-caption font-medium">{short(p.label,Math.floor(band/8))}</text>
         <line x1={x} x2={x} y1={42} y2={h-8} stroke={edge} stroke-dasharray="4 4"/>
       {/each}
       {#each sequence.messages as m,i (m.id)}
         {@const sx=(sequence.participants.findIndex(p=>p.id===m.source)+.5)*band} {@const tx=(sequence.participants.findIndex(p=>p.id===m.target)+.5)*band} {@const y=76+i*step} {@const sign=tx>=sx?1:-1}
         <Mark id={m.id} label={`${m.label}: ${m.source} → ${m.target}`} {selected} onselect={interactive?select:undefined}>
-          {#if sx===tx}<path d={`M${sx},${y} h32 v16 h-32`} fill="none" stroke={seriesColor(m.series)}/>{:else}<line x1={sx} x2={tx} y1={y} y2={y} stroke={seriesColor(m.series)} stroke-width={selected===m.id?2.5:1.5} stroke-dasharray={m.kind==="return"?"5 4":undefined}/>{/if}
-          <path d={`M${tx-sign*7},${y-4} L${tx},${y} L${tx-sign*7},${y+4}`} fill={m.kind==="async"?"none":seriesColor(m.series)} stroke={seriesColor(m.series)}/>
-          <text x={(sx+tx)/2+(sx===tx?38:0)} y={y-9} text-anchor={sx===tx?"start":"middle"} fill={selected===m.id?ink:mutedInk} class="text-xs">{short(m.label,Math.max(12,Math.floor(Math.abs(tx-sx)/7)))}</text>
+          {#if sx===tx}<path d={`M${sx},${y} h32 v16 h-32`} fill="none" stroke={seriesColor(m.series, m.color)}/>{:else}<line x1={sx} x2={tx} y1={y} y2={y} stroke={seriesColor(m.series, m.color)} stroke-width={selected===m.id?2.5:1.5} stroke-dasharray={m.kind==="return"?"5 4":undefined}/>{/if}
+          <path d={`M${tx-sign*7},${y-4} L${tx},${y} L${tx-sign*7},${y+4}`} fill={m.kind==="async"?"none":seriesColor(m.series, m.color)} stroke={seriesColor(m.series, m.color)}/>
+          <text x={(sx+tx)/2+(sx===tx?38:0)} y={y-9} text-anchor={sx===tx?"start":"middle"} fill={selected===m.id?ink:mutedInk} class="text-caption">{short(m.label,Math.max(12,Math.floor(Math.abs(tx-sx)/7)))}</text>
         </Mark>
       {/each}
     </svg>

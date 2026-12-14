@@ -3,7 +3,10 @@
 </script>
 
 <script lang="ts">
-  import type { BreadcrumbItem } from "./core/breadcrumbs";
+  import { untrack } from "svelte";
+  import { breadcrumbMenuItems, collapseBreadcrumbs, type BreadcrumbItem } from "./core/breadcrumbs";
+  import { observeRowCollapse, rowEntries, type CollapsibleRowOverflow, type RowCollapseObserver } from "./core/overflow";
+  import DropdownMenu from "./DropdownMenu.svelte";
   import Link from "./Link.svelte";
   import { breadcrumbs } from "./breadcrumbs.variants";
   import { breadcrumbList, jsonLdScript } from "./structured-data";
@@ -23,12 +26,28 @@
      * trail elsewhere never emits it twice.
      */
     structuredData?: boolean | { origin: string };
+    /**
+     * What the trail does when it does not fit (ADR 0053): `wrap` adds lines, or `collapse` keeps
+     * one line, measures it and moves the middle crumbs into a labelled "More" menu, always keeping
+     * the first crumb and the current one. A collapsing trail takes the full width its container
+     * gives it. Defaults to `collapse` (ADR 0053).
+     */
+    overflow?: CollapsibleRowOverflow;
+    /** Accessible name and visible text of the "More" menu trigger when crumbs collapse. Defaults to `More`. */
+    moreLabel?: string;
     /** Extra classes merged onto the `nav` root. */
     class?: string;
   }
 
-  let { items, label = "Breadcrumbs", structuredData = false, class: className }: Props = $props();
-  const styles = breadcrumbs();
+  let {
+    items,
+    label = "Breadcrumbs",
+    structuredData = false,
+    overflow = "collapse",
+    moreLabel = "More",
+    class: className,
+  }: Props = $props();
+  const styles = $derived(breadcrumbs({ overflow }));
   const jsonLd = $derived(
     structuredData === false
       ? undefined
@@ -36,21 +55,66 @@
           breadcrumbList(items, structuredData === true ? {} : { origin: structuredData.origin }),
         ),
   );
+  let list = $state<HTMLOListElement>();
+  let hidden = $state<readonly string[]>([]);
+  let observer: RowCollapseObserver | undefined;
+  const entries = $derived(rowEntries(items, overflow === "collapse" ? hidden : []));
+
+  // The adapter owns the element and its lifecycle; the measuring and the fit
+  // live in the portable overflow core (ADR 0053).
+  $effect(() => {
+    if (overflow !== "collapse" || list === undefined) return;
+    const element = list;
+    const active = untrack(() =>
+      observeRowCollapse(element, {
+        ids: () => items.map((item) => item.id),
+        plan: (measure) => collapseBreadcrumbs(items, measure),
+        onchange: (next) => (hidden = next),
+      }),
+    );
+    observer = active;
+    return () => {
+      active.disconnect();
+      observer = undefined;
+      hidden = [];
+    };
+  });
+
+  // Measure again after every render of a new trail or hidden set.
+  $effect(() => {
+    void items;
+    void hidden;
+    untrack(() => observer?.update());
+  });
 </script>
 
 <nav aria-label={label} data-breadcrumbs class={styles.root({ class: className })}>
-  <ol class={styles.list()}>
-    {#each items as item, index (item.id)}
-      <li class={styles.item()}>
-        {#if item.current}
-          <span aria-current="page" class={styles.current()}>{item.label}</span>
-        {:else if item.href !== undefined}
-          <Link href={item.href} class={styles.link()}>{item.label}</Link>
-        {:else}
-          <span>{item.label}</span>
-        {/if}
-        {#if index < items.length - 1}<span aria-hidden="true" class={styles.separator()}>/</span>{/if}
-      </li>
+  <ol bind:this={list} data-overflow={overflow} class={styles.list()}>
+    {#each entries as entry, index (entry.kind === "item" ? entry.item.id : "\u0000more")}
+      {#if entry.kind === "more"}
+        <li data-overflow-more class={styles.item()}>
+          <DropdownMenu
+            triggerLabel={moreLabel}
+            contentLabel={`${label}: ${moreLabel}`}
+            items={breadcrumbMenuItems(entry.items)}
+            variant="ghost"
+            size="sm"
+          />
+          <span aria-hidden="true" class={styles.separator()}>/</span>
+        </li>
+      {:else}
+        {@const item = entry.item}
+        <li class={styles.item()} data-overflow-item={overflow === "collapse" ? item.id : undefined}>
+          {#if item.current}
+            <span aria-current="page" class={styles.current()}>{item.label}</span>
+          {:else if item.href !== undefined}
+            <Link href={item.href} class={styles.link()}>{item.label}</Link>
+          {:else}
+            <span>{item.label}</span>
+          {/if}
+          {#if index < entries.length - 1}<span aria-hidden="true" class={styles.separator()}>/</span>{/if}
+        </li>
+      {/if}
     {/each}
   </ol>
   {#if jsonLd}{@html jsonLd}{/if}

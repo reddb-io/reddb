@@ -65,8 +65,12 @@ impl RedDBRuntime {
                 order_by,
             } => {
                 let dir = parse_direction(direction)?;
-                let alg = parse_path_algorithm(algorithm)?;
-                let res = self.graph_shortest_path(source, target, dir, alg, None, None)?;
+                let res = if algorithm.eq_ignore_ascii_case("bidirectional_bfs") {
+                    self.graph_bidirectional_shortest_path(source, target, dir, None, None)?
+                } else {
+                    let algorithm = parse_path_algorithm(algorithm)?;
+                    self.graph_shortest_path(source, target, dir, algorithm, None, None)?
+                };
                 let mut result = UnifiedResult::with_columns(vec![
                     "source".into(),
                     "target".into(),
@@ -519,7 +523,7 @@ impl RedDBRuntime {
                     // §5); an explicit `USING` overrides it for this query.
                     use crate::application::ports::RuntimeEntityPort;
                     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
-                        match self.get_kv("red.config", key)? {
+                        match self.red_config_entry(key)? {
                             Some((Value::Text(s), _)) => Ok(Some(s.to_string())),
                             _ => Ok(None),
                         }
@@ -887,7 +891,7 @@ impl RedDBRuntime {
                     *center_lon,
                     *radius_km,
                 );
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
@@ -957,7 +961,7 @@ impl RedDBRuntime {
                 let h3_candidates = self.h3_bbox_candidate_ids(
                     collection, column, *min_lat, *min_lon, *max_lat, *max_lon,
                 );
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
@@ -1013,7 +1017,7 @@ impl RedDBRuntime {
                     ));
                 }
                 let h3_candidates = self.h3_polygon_candidate_ids(collection, column, vertices);
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
@@ -1068,7 +1072,7 @@ impl RedDBRuntime {
                 // results stay byte-identical (PRD #1574 slice 3).
                 let h3_candidates =
                     self.h3_nearest_candidate_ids(collection, column, *lat, *lon, *k);
-                let store = self.inner.db.store();
+                let store = self.inner.db.snapshot().store();
                 let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
@@ -1266,7 +1270,7 @@ fn parse_path_algorithm(s: &str) -> RedDBResult<RuntimeGraphPathAlgorithm> {
         "astar" | "a*" => Ok(RuntimeGraphPathAlgorithm::AStar),
         "bellman_ford" | "bellmanford" => Ok(RuntimeGraphPathAlgorithm::BellmanFord),
         _ => Err(RedDBError::Query(format!(
-            "unknown path algorithm: '{s}', expected bfs|dijkstra|astar|bellman_ford"
+            "unknown path algorithm: '{s}', expected bfs|bidirectional_bfs|dijkstra|astar|bellman_ford"
         ))),
     }
 }
@@ -1440,7 +1444,7 @@ impl RedDBRuntime {
 
         let is_document_collection =
             self.inner
-                .db
+                .db.snapshot()
                 .collection_contract(collection)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Document
@@ -1467,7 +1471,7 @@ impl RedDBRuntime {
             return None;
         }
         let (entity_count, geo_count) = if scanned_entities.is_empty() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             let entities = scan_collection_with_candidates(&store, collection, &None);
             let geo_count = entities
                 .iter()
@@ -1618,7 +1622,7 @@ impl RedDBRuntime {
         // Bound the expansion so an index holding fewer than K points cannot
         // loop forever; past the cap the exact full scan takes over.
         const MAX_RING: u32 = 64;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         for r in 0..=MAX_RING {
             let cells = crate::geo::h3::grid_disk(center, r);
             let Some(ids) = self.h3_cell_candidate_ids(collection, column, &cells) else {

@@ -5,19 +5,36 @@ pub(crate) fn extract_query(body: &[u8]) -> Result<String, HttpResponse> {
 }
 
 pub(crate) fn is_trivial_scalar_query(body: &[u8]) -> bool {
+    // Fast rejection: any trivial `SELECT 1 [AS alias]` body is short and must
+    // contain `1` and `select` (case-insensitive) without `from`/`where`.
+    if body.len() > 256 || !body.contains(&b'1') {
+        return false;
+    }
+    if !body.windows(6).any(|w| w.eq_ignore_ascii_case(b"select")) {
+        return false;
+    }
+    if body.windows(4).any(|w| w.eq_ignore_ascii_case(b"from")) {
+        return false;
+    }
     extract_query_request(body).is_ok_and(|request| is_trivial_scalar_sql(&request.query))
 }
 
 pub(crate) fn is_trivial_scalar_sql(sql: &str) -> bool {
     let normalized = sql.trim().trim_end_matches(';').trim();
-    let tokens: Vec<_> = normalized.split_ascii_whitespace().collect();
-    matches!(tokens.as_slice(), [select, one]
-        if select.eq_ignore_ascii_case("select") && *one == "1")
-        || matches!(tokens.as_slice(), [select, one, as_token, alias]
-            if select.eq_ignore_ascii_case("select")
-                && *one == "1"
-                && as_token.eq_ignore_ascii_case("as")
-                && !alias.is_empty())
+    let mut tokens = normalized.split_ascii_whitespace();
+    let (Some(select), Some(one)) = (tokens.next(), tokens.next()) else {
+        return false;
+    };
+    if !select.eq_ignore_ascii_case("select") || one != "1" {
+        return false;
+    }
+    match (tokens.next(), tokens.next(), tokens.next()) {
+        (None, None, None) => true,
+        (Some(as_token), Some(alias), None) => {
+            as_token.eq_ignore_ascii_case("as") && !alias.is_empty()
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn extract_query_request(body: &[u8]) -> Result<ParsedQueryRequest, HttpResponse> {

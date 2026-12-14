@@ -36,8 +36,8 @@ const TONE = {
 // A control owns a minimum rhythm, not a fixed text box: long labels and
 // enlarged text may add lines without clipping or widening their container.
 const SIZE = {
-  sm: "min-h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-sm",
-  md: "min-h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-sm",
+  sm: "min-h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-label",
+  md: "min-h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-label",
   lg: "min-h-[var(--reddb-spatial-control-height-lg)] px-[var(--reddb-spatial-inset-lg)] text-base",
 } as const;
 
@@ -50,9 +50,21 @@ const BLOCK = {
 
 export const button = tv({
   base: [
-    "inline-flex items-center justify-center gap-[var(--reddb-spatial-gap-md)]",
+    // A glyph beside the label follows the label role (ADR 0054): an
+    // `Icon size="text"` inside takes the pairing's size, and the gap is its gap.
+    "inline-flex items-center justify-center gap-[var(--reddb-glyph-gap)] [--reddb-glyph-size:var(--reddb-type-label-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-label-glyph-gap)]",
     "rounded-md border border-transparent",
-    "h-auto min-w-0 max-w-full font-medium leading-tight whitespace-normal [overflow-wrap:anywhere]",
+    // A label wraps between words, and inside a word only when that word alone
+    // is wider than the space the Button can have (PR 655's 200% text). Unlike
+    // `overflow-wrap: anywhere`, `break-word` leaves the Button's min-content at
+    // its longest word, so a row that cannot fit wraps or overflows instead of
+    // squeezing every label to a letter. A caller that truncates a label adds
+    // `min-w-0` to let the Button shrink (ADR 0052, wave 1).
+    "h-auto max-w-full font-medium leading-tight whitespace-normal wrap-break-word",
+    // Never narrower than the target floor (ADR 0022): a glyph-only or one-digit
+    // Button is as tall as its control height, which a coarse pointer raises to
+    // 44px, and its padding alone left it 38px wide.
+    "min-w-[var(--reddb-spatial-target-min)]",
     // No colour transition (quiet-control.variants.ts): states and a Color
     // Scheme switch land at full contrast at once.
     // One ink focus ring for every variant and tone (ADR 0023): 2px, offset
@@ -153,8 +165,9 @@ export const button = tv({
 
 /**
  * The loading indicator, inheriting the Button variant's current colour. It
- * takes the Icon size role of the Button's size, so it matches a leading Icon
- * at every Density stop and the label does not shift when loading starts.
+ * sits beside the label, so it takes the label's glyph size (ADR 0054), the
+ * size a leading `Icon size="text"` takes: the two match at every Density
+ * stop and type scale.
  */
 export const buttonSpinner = tv({
   slots: {
@@ -164,9 +177,9 @@ export const buttonSpinner = tv({
   },
   variants: {
     size: {
-      sm: { root: "size-[var(--reddb-spatial-icon-size-sm)]" },
-      md: { root: "size-[var(--reddb-spatial-icon-size-md)]" },
-      lg: { root: "size-[var(--reddb-spatial-icon-size-lg)]" },
+      sm: { root: "size-[var(--reddb-glyph-size)]" },
+      md: { root: "size-[var(--reddb-glyph-size)]" },
+      lg: { root: "size-[var(--reddb-glyph-size)]" },
     },
   },
   defaultVariants: { size: "md" },
@@ -175,14 +188,10 @@ export const buttonSpinner = tv({
 export type ButtonVariants = VariantProps<typeof button>;
 export type ButtonVariant = NonNullable<ButtonVariants["variant"]>;
 export type ButtonTone = NonNullable<ButtonVariants["tone"]>;
-/** @deprecated Button's meaning is `tone` (ADR 0026); use `ButtonTone`. Removed next release. */
-export type ButtonIntent = ButtonTone;
 export type ButtonSize = NonNullable<ButtonVariants["size"]>;
 
 // Enumerated from the maps so documentation and local extensions can inspect
 // the same closed vocabulary the component accepts without restating it.
 export const BUTTON_VARIANTS = Object.keys(VARIANT) as readonly ButtonVariant[];
 export const BUTTON_TONES = Object.keys(TONE) as readonly ButtonTone[];
-/** @deprecated Button's meaning is `tone` (ADR 0026); use `BUTTON_TONES`. Removed next release. */
-export const BUTTON_INTENTS = BUTTON_TONES;
 export const BUTTON_SIZES = Object.keys(SIZE) as readonly ButtonSize[];

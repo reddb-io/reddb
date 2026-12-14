@@ -26,14 +26,22 @@ export async function openFrameReader(core) {
   return { socket, reader: client.reader }
 }
 
-// Count accumulator writes, separately from timings and the decoder's payload slice.
+// Include the decoder's owned payload copy. Instrument only the synchronous receive path.
 export function countFrameCopies(run) {
-  const original = Uint8Array.prototype.set
+  const { set, slice } = Uint8Array.prototype
   let copiedBytes = 0
   Uint8Array.prototype.set = function (source, offset) {
     copiedBytes += source.byteLength
-    return original.call(this, source, offset)
+    return set.call(this, source, offset)
   }
-  try { run() } finally { Uint8Array.prototype.set = original }
+  Uint8Array.prototype.slice = function (start, end) {
+    const result = slice.call(this, start, end)
+    copiedBytes += result.byteLength
+    return result
+  }
+  try { run() } finally {
+    Uint8Array.prototype.set = set
+    Uint8Array.prototype.slice = slice
+  }
   return copiedBytes
 }

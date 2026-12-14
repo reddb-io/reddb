@@ -1,9 +1,10 @@
 pub(crate) use reddb_engine::catalog::enforcement::contract_enforces_model;
 use reddb_engine::catalog::enforcement::{
     build_row_update_contract_plan_for_contract, collection_model_allows, collection_model_name,
-    find_row_uniqueness_conflict_for_contract, normalize_row_fields_for_contract_at,
+    find_row_uniqueness_conflict_for_contract, normalize_row_fields_for_contract_with_default_time,
     resolved_uniqueness_rules, row_uniqueness_error, uniqueness_columns_match, value_signature,
-    CollectionContractEnforcer, ContractRow, DefaultTtlPlan, NormalizeMode, UniquenessConflict,
+    CollectionContractEnforcer, ContractRow, DefaultTtlPlan, InsertNormalizer, NormalizeMode,
+    UniquenessConflict,
 };
 pub(crate) use reddb_engine::catalog::schema::has_contract_expressions;
 
@@ -23,7 +24,7 @@ pub(crate) fn ensure_collection_model_read(
     collection: &str,
     requested_model: crate::catalog::CollectionModel,
 ) -> RedDBResult<()> {
-    let Some(contract) = db.collection_contract(collection) else {
+    let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(());
     };
     if !contract_enforces_model(&contract)
@@ -44,7 +45,7 @@ fn ensure_collection_model_contract(
     collection: &str,
     requested_model: crate::catalog::CollectionModel,
 ) -> RedDBResult<()> {
-    if let Some(contract) = db.collection_contract(collection) {
+    if let Some(contract) = db.collection_contract_arc(collection) {
         return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
     }
 
@@ -70,6 +71,7 @@ fn ensure_collection_model_contract(
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -81,6 +83,7 @@ fn ensure_collection_model_contract(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -101,7 +104,7 @@ fn ensure_vector_dimension_contract(
     collection: &str,
     actual_dimension: usize,
 ) -> RedDBResult<()> {
-    let Some(contract) = db.collection_contract(collection) else {
+    let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(());
     };
     Ok(CollectionContractEnforcer::new(&contract).ensure_vector_dimension(actual_dimension)?)
@@ -202,19 +205,19 @@ mod write_adapter {
             let Some(previous) = previous else {
                 return self.enforce_row_uniqueness(fields, exclude_id);
             };
-            let Some(contract) = self.db.collection_contract(self.collection) else {
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
                 return Ok(());
             };
-            let value = |row: &[(String, Value)], column: &str| {
+            fn field_value<'r>(row: &'r [(String, Value)], column: &str) -> Option<&'r Value> {
                 row.iter()
                     .find(|(name, _)| name == column)
-                    .map(|(_, value)| value.clone())
-            };
+                    .map(|(_, value)| value)
+            }
             for rule in resolved_uniqueness_rules(&contract) {
                 if rule
                     .columns
                     .iter()
-                    .all(|column| value(fields, column) == value(previous, column))
+                    .all(|column| field_value(fields, column) == field_value(previous, column))
                 {
                     continue;
                 }
@@ -230,6 +233,18 @@ mod write_adapter {
                 }
             }
             Ok(())
+        }
+
+        pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
+            self.runtime.has_unique_target(self.collection, target)
+                || self
+                    .db
+                    .collection_contract_arc(self.collection)
+                    .is_some_and(|contract| {
+                        resolved_uniqueness_rules(&contract)
+                            .iter()
+                            .any(|rule| uniqueness_columns_match(&rule.columns, target))
+                    })
         }
 
         pub(crate) fn row_uniqueness_conflict_id(
@@ -266,7 +281,7 @@ mod write_adapter {
             ) {
                 return Ok(true);
             }
-            let Some(contract) = self.db.collection_contract(self.collection) else {
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
                 return Ok(false);
             };
             if target.is_some_and(|target| {
@@ -304,9 +319,612 @@ mod write_adapter {
             enforce_row_batch_uniqueness(self.db, self.collection, rows)
         }
 
+        /// Hoisted per-batch INSERT normalization, default TTL application,
+        /// existing-row uniqueness checks, and within-batch uniqueness checks.
+        ///
+        /// Resolves `CollectionContract`, schema columns, uniqueness rules,
+        /// timestamps, and MVCC snapshot state ONCE per batch instead of per row,
+        /// eliminating per-row contract clones, `BTreeMap` allocations, and
+        /// duplicate `uniqueness_rows` copies.
+        pub(crate) fn normalize_and_check_insert_batch(
+            &self,
+            rows: &mut [crate::runtime::mutation::MutationRow],
+        ) -> RedDBResult<()> {
+            let default_ttl = self.default_ttl_plan();
+            for row in rows.iter_mut() {
+                default_ttl.apply(&mut row.metadata);
+            }
+
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(());
+            };
+
+            let now_ms = current_unix_ms_u64();
+            let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
+            if let Some(normalizer) =
+                InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
+            {
+                for row in rows.iter_mut() {
+                    let fields = std::mem::take(&mut row.fields);
+                    row.fields = normalizer.normalize(fields)?;
+                }
+            }
+
+            if !matches!(
+                contract.declared_model,
+                crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
+            ) {
+                return Ok(());
+            }
+            let rules = resolved_uniqueness_rules(&contract);
+            if rules.is_empty() {
+                return Ok(());
+            }
+
+            // VCS-versioned tables take the full snapshot-based conflict check.
+            if self.runtime.vcs_is_versioned(self.collection)? {
+                for row in rows.iter() {
+                    enforce_row_uniqueness(
+                        self.runtime,
+                        self.db,
+                        self.collection,
+                        &row.fields,
+                        None,
+                    )?;
+                }
+                let borrowed: Vec<Vec<(String, Value)>> =
+                    rows.iter().map(|r| r.fields.clone()).collect();
+                return Ok(
+                    reddb_engine::catalog::enforcement::enforce_row_batch_uniqueness_for_contract(
+                        &contract,
+                        self.collection,
+                        &borrowed,
+                    )?,
+                );
+            }
+
+            let manager = self.db.store().get_collection(self.collection);
+            let columns: Vec<Vec<String>> = rules.iter().map(|r| r.columns.clone()).collect();
+            let snapshot_manager = self.runtime.snapshot_manager();
+            let own_xids = self.runtime.own_transaction_xids();
+            let reserves_key = |entity: &crate::storage::UnifiedEntity| {
+                snapshot_manager.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids)
+            };
+            let has_backing = manager.as_ref().is_some_and(|m| m.has_backing());
+            let has_existing_rows = manager
+                .as_ref()
+                .is_some_and(|m| m.count() > 0 || m.has_backing());
+            let has_unique_target: Vec<bool> = rules
+                .iter()
+                .map(|r| self.runtime.has_unique_target(self.collection, &r.columns))
+                .collect();
+            let cold_rules: Vec<bool> = has_unique_target
+                .iter()
+                .map(|&covered| has_backing && !covered)
+                .collect();
+
+            let check_intra_batch = rows.len() > 1;
+            let mut batch_seen: Vec<std::collections::HashMap<String, usize>> = if check_intra_batch
+            {
+                rules
+                    .iter()
+                    .map(|_| std::collections::HashMap::with_capacity(rows.len()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut signatures: Vec<String> = Vec::with_capacity(rules.len().max(1));
+            let mut batch_sig_buf = String::new();
+
+            for (row_index, row) in rows.iter().enumerate() {
+                for (key_index, rule) in rules.iter().enumerate() {
+                    signatures.clear();
+                    if check_intra_batch {
+                        batch_sig_buf.clear();
+                    }
+                    let need_signatures = check_intra_batch || !has_unique_target[key_index];
+                    let mut skip_rule = false;
+                    for (ci, column) in rule.columns.iter().enumerate() {
+                        match row
+                            .fields
+                            .iter()
+                            .rev()
+                            .find(|(name, _)| name == column)
+                            .map(|(_, value)| value)
+                        {
+                            Some(Value::Null) | None if rule.primary_key => {
+                                return Err(crate::RedDBError::Query(format!(
+                                    "primary key '{}' in collection '{}' requires non-null column '{}'",
+                                    rule.name, self.collection, column
+                                )));
+                            }
+                            Some(Value::Null) | None => {
+                                skip_rule = true;
+                                break;
+                            }
+                            Some(value) => {
+                                if need_signatures {
+                                    let sig = value_signature(value);
+                                    if check_intra_batch {
+                                        if ci > 0 {
+                                            batch_sig_buf.push('|');
+                                        }
+                                        batch_sig_buf.push_str(column);
+                                        batch_sig_buf.push('=');
+                                        batch_sig_buf.push_str(&sig);
+                                    }
+                                    signatures.push(sig);
+                                }
+                            }
+                        }
+                    }
+                    if skip_rule {
+                        continue;
+                    }
+                    if has_existing_rows {
+                        if has_unique_target[key_index] {
+                            if self
+                                .runtime
+                                .unique_conflict_id_excluding(
+                                    self.collection,
+                                    &row.fields,
+                                    Some(&rule.columns),
+                                    None,
+                                )?
+                                .is_some()
+                            {
+                                return Err(row_uniqueness_error(rule, self.collection).into());
+                            }
+                        } else if let Some(ref mgr) = manager {
+                            if mgr
+                                .find_unique_key_conflict(
+                                    &columns,
+                                    key_index,
+                                    &signatures,
+                                    None,
+                                    &reserves_key,
+                                )
+                                .is_some()
+                            {
+                                return Err(row_uniqueness_error(rule, self.collection).into());
+                            }
+                        }
+                    }
+                    if cold_rules[key_index]
+                        && self
+                            .runtime
+                            .cold_constraint_conflict(
+                                self.collection,
+                                &rule.columns,
+                                &row.fields,
+                                &signatures,
+                                None,
+                            )?
+                            .is_some()
+                    {
+                        return Err(row_uniqueness_error(rule, self.collection).into());
+                    }
+                    if check_intra_batch {
+                        if let Some(previous_index) =
+                            batch_seen[key_index].insert(batch_sig_buf.clone(), row_index)
+                        {
+                            return Err(crate::RedDBError::Query(format!(
+                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                rule.name,
+                                self.collection,
+                                previous_index + 1,
+                                row_index + 1
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Direct columnar normalization & uniqueness admission for uniform
+        /// table batches (e.g. PGWire `COPY ... FROM STDIN`). Returns
+        /// `Ok(true)` when handled completely in place, or `Ok(false)` when
+        /// features such as default TTL, VCS, managed timestamps, generated
+        /// columns, or `CHECK` expressions require the named-row fallback.
+        pub(crate) fn normalize_and_check_columnar_batch(
+            &self,
+            schema: &[String],
+            rows: &mut [Vec<Value>],
+        ) -> RedDBResult<bool> {
+            if self.default_ttl_plan().ttl_ms.is_some() {
+                return Ok(false);
+            }
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(true);
+            };
+            let now_ms = current_unix_ms_u64();
+            let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
+            if let Some(normalizer) =
+                InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
+            {
+                if !normalizer.normalize_columnar_batch(schema, rows)? {
+                    return Ok(false);
+                }
+            }
+            if !matches!(
+                contract.declared_model,
+                crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
+            ) {
+                return Ok(true);
+            }
+            let rules = resolved_uniqueness_rules(&contract);
+            if rules.is_empty() {
+                return Ok(true);
+            }
+            if self.runtime.vcs_is_versioned(self.collection)? {
+                return Ok(false);
+            }
+
+            let manager = self.db.store().get_collection(self.collection);
+            let has_backing = manager.as_ref().is_some_and(|m| m.has_backing());
+            let has_existing_rows = manager
+                .as_ref()
+                .is_some_and(|m| m.count() > 0 || m.has_backing());
+            // When the table already has rows, fall back only for cold-backed
+            // rules that lack a unique index; existing resident rows use the
+            // exact same `find_unique_key_conflict` check below.
+            let rule_slots: Vec<Vec<Option<usize>>> = rules
+                .iter()
+                .map(|r| {
+                    r.columns
+                        .iter()
+                        .map(|col| schema.iter().rposition(|s| s == col))
+                        .collect()
+                })
+                .collect();
+            let columns: Vec<Vec<String>> = if has_existing_rows {
+                rules.iter().map(|r| r.columns.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            let has_unique_target: Vec<bool> = rules
+                .iter()
+                .map(|r| self.runtime.has_unique_target(self.collection, &r.columns))
+                .collect();
+            let cold_rules: Vec<bool> = has_unique_target
+                .iter()
+                .map(|&covered| has_backing && !covered)
+                .collect();
+            if cold_rules.iter().any(|&c| c) {
+                return Ok(false);
+            }
+
+            let snapshot_manager = has_existing_rows.then(|| self.runtime.snapshot_manager());
+            let own_xids = has_existing_rows.then(|| self.runtime.own_transaction_xids());
+            let check_intra_batch = rows.len() > 1;
+
+            for (key_index, rule) in rules.iter().enumerate() {
+                let slots = &rule_slots[key_index];
+                let single_slot = if slots.len() == 1 { slots[0] } else { None };
+                // Hoist the existing-row check for single-column unique-indexed rules
+                // out of the per-row loop (1 read lock instead of N x 6 locks).
+                if let Some(slot) = single_slot {
+                    if has_existing_rows && has_unique_target[key_index] {
+                        if self
+                            .runtime
+                            .unique_conflict_for_columnar_column(
+                                self.collection,
+                                &rule.columns[0],
+                                slot,
+                                rows,
+                            )?
+                            .is_some()
+                        {
+                            return Err(row_uniqueness_error(rule, self.collection).into());
+                        }
+                    }
+                }
+                // Monotonic i64 fast path: zero allocation & zero SipHash while
+                // integer/bigint keys strictly increase; lazily materializes
+                // HashMap<i64, usize> (or byte map) only on out-of-order / non-int rows.
+                enum SingleIntraBatch {
+                    Disabled,
+                    MonotonicI64(Option<(i64, usize)>),
+                    MapI64(std::collections::HashMap<i64, usize>),
+                    MapBytes(std::collections::HashMap<Vec<u8>, usize>),
+                }
+                let mut single_intra = if check_intra_batch && single_slot.is_some() {
+                    SingleIntraBatch::MonotonicI64(None)
+                } else {
+                    SingleIntraBatch::Disabled
+                };
+                let mut seen_bytes: std::collections::HashMap<Vec<u8>, usize> =
+                    if check_intra_batch && single_slot.is_none() {
+                        std::collections::HashMap::with_capacity(rows.len())
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                let mut signatures: Vec<String> = Vec::with_capacity(slots.len());
+                let mut key_buf: Vec<u8> = Vec::new();
+                let mut stack = [0u8; 16];
+
+                for (row_index, row) in rows.iter().enumerate() {
+                    if let Some(slot) = single_slot {
+                        let value = row.get(slot);
+                        match value {
+                            Some(Value::Null) | None if rule.primary_key => {
+                                return Err(crate::RedDBError::Query(format!(
+                                    "primary key '{}' in collection '{}' requires non-null column '{}'",
+                                    rule.name, self.collection, rule.columns[0]
+                                )));
+                            }
+                            Some(Value::Null) | None => continue,
+                            Some(val) => {
+                                if has_existing_rows && !has_unique_target[key_index] {
+                                    signatures.clear();
+                                    signatures.push(value_signature(val));
+                                    if let (Some(ref mgr), Some(ref snaps), Some(ref own)) =
+                                        (&manager, &snapshot_manager, &own_xids)
+                                    {
+                                        if mgr
+                                            .find_unique_key_conflict(
+                                                &columns,
+                                                key_index,
+                                                &signatures,
+                                                None,
+                                                &|entity| {
+                                                    snaps.row_reserves_unique_key(
+                                                        entity.xmin,
+                                                        entity.xmax,
+                                                        own,
+                                                    )
+                                                },
+                                            )
+                                            .is_some()
+                                        {
+                                            return Err(row_uniqueness_error(
+                                                rule,
+                                                self.collection,
+                                            )
+                                            .into());
+                                        }
+                                    }
+                                }
+                                match &mut single_intra {
+                                    SingleIntraBatch::Disabled => {}
+                                    SingleIntraBatch::MonotonicI64(max_seen) => match *val {
+                                        Value::BigInt(n) | Value::Integer(n) => {
+                                            if let Some((prev_n, prev_idx)) = *max_seen {
+                                                if n > prev_n {
+                                                    *max_seen = Some((n, row_index));
+                                                } else if n == prev_n {
+                                                    return Err(crate::RedDBError::Query(format!(
+                                                        "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                        rule.name,
+                                                        self.collection,
+                                                        prev_idx + 1,
+                                                        row_index + 1
+                                                    )));
+                                                } else {
+                                                    let mut map =
+                                                        std::collections::HashMap::with_capacity(
+                                                            rows.len(),
+                                                        );
+                                                    for (p_idx, prior) in
+                                                        rows[..row_index].iter().enumerate()
+                                                    {
+                                                        if let Some(
+                                                            Value::BigInt(p) | Value::Integer(p),
+                                                        ) = prior.get(slot)
+                                                        {
+                                                            map.insert(*p, p_idx);
+                                                        }
+                                                    }
+                                                    if let Some(prev) = map.insert(n, row_index) {
+                                                        return Err(crate::RedDBError::Query(
+                                                            format!(
+                                                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                                rule.name,
+                                                                self.collection,
+                                                                prev + 1,
+                                                                row_index + 1
+                                                            ),
+                                                        ));
+                                                    }
+                                                    single_intra = SingleIntraBatch::MapI64(map);
+                                                }
+                                            } else {
+                                                *max_seen = Some((n, row_index));
+                                            }
+                                        }
+                                        _ => {
+                                            let mut map = std::collections::HashMap::with_capacity(
+                                                rows.len(),
+                                            );
+                                            for (p_idx, prior) in
+                                                rows[..row_index].iter().enumerate()
+                                            {
+                                                if let Some(p) = prior.get(slot) {
+                                                    if !matches!(p, Value::Null) {
+                                                        let mut b = Vec::with_capacity(17);
+                                                        b.push(value_type_tag(p));
+                                                        let enc =
+                                                            crate::runtime::value_to_bytes_cow(
+                                                                p, &mut stack,
+                                                            );
+                                                        b.extend_from_slice(&enc);
+                                                        map.insert(b, p_idx);
+                                                    }
+                                                }
+                                            }
+                                            key_buf.clear();
+                                            key_buf.push(value_type_tag(val));
+                                            let enc =
+                                                crate::runtime::value_to_bytes_cow(val, &mut stack);
+                                            key_buf.extend_from_slice(&enc);
+                                            if let Some(prev) =
+                                                map.insert(key_buf.clone(), row_index)
+                                            {
+                                                return Err(crate::RedDBError::Query(format!(
+                                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                    rule.name,
+                                                    self.collection,
+                                                    prev + 1,
+                                                    row_index + 1
+                                                )));
+                                            }
+                                            single_intra = SingleIntraBatch::MapBytes(map);
+                                        }
+                                    },
+                                    SingleIntraBatch::MapI64(map_i64) => match *val {
+                                        Value::BigInt(n) | Value::Integer(n) => {
+                                            if let Some(prev) = map_i64.insert(n, row_index) {
+                                                return Err(crate::RedDBError::Query(format!(
+                                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                    rule.name,
+                                                    self.collection,
+                                                    prev + 1,
+                                                    row_index + 1
+                                                )));
+                                            }
+                                        }
+                                        _ => {
+                                            let mut map = std::collections::HashMap::with_capacity(
+                                                map_i64.len() + rows.len() - row_index,
+                                            );
+                                            for (&k, &idx) in map_i64.iter() {
+                                                let mut b = Vec::with_capacity(9);
+                                                b.push(1);
+                                                b.extend_from_slice(&k.to_le_bytes());
+                                                map.insert(b, idx);
+                                            }
+                                            key_buf.clear();
+                                            key_buf.push(value_type_tag(val));
+                                            let enc =
+                                                crate::runtime::value_to_bytes_cow(val, &mut stack);
+                                            key_buf.extend_from_slice(&enc);
+                                            if let Some(prev) =
+                                                map.insert(key_buf.clone(), row_index)
+                                            {
+                                                return Err(crate::RedDBError::Query(format!(
+                                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                    rule.name,
+                                                    self.collection,
+                                                    prev + 1,
+                                                    row_index + 1
+                                                )));
+                                            }
+                                            single_intra = SingleIntraBatch::MapBytes(map);
+                                        }
+                                    },
+                                    SingleIntraBatch::MapBytes(map_bytes) => {
+                                        key_buf.clear();
+                                        key_buf.push(value_type_tag(val));
+                                        let enc =
+                                            crate::runtime::value_to_bytes_cow(val, &mut stack);
+                                        key_buf.extend_from_slice(&enc);
+                                        if let Some(prev) =
+                                            map_bytes.insert(key_buf.clone(), row_index)
+                                        {
+                                            return Err(crate::RedDBError::Query(format!(
+                                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                                rule.name,
+                                                self.collection,
+                                                prev + 1,
+                                                row_index + 1
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Composite uniqueness rule.
+                    signatures.clear();
+                    key_buf.clear();
+                    let mut skip_rule = false;
+                    for (ci, slot_opt) in slots.iter().enumerate() {
+                        let val = slot_opt.and_then(|s| row.get(s));
+                        match val {
+                            Some(Value::Null) | None if rule.primary_key => {
+                                return Err(crate::RedDBError::Query(format!(
+                                    "primary key '{}' in collection '{}' requires non-null column '{}'",
+                                    rule.name, self.collection, rule.columns[ci]
+                                )));
+                            }
+                            Some(Value::Null) | None => {
+                                skip_rule = true;
+                                break;
+                            }
+                            Some(v) => {
+                                if has_existing_rows {
+                                    signatures.push(value_signature(v));
+                                }
+                                if check_intra_batch {
+                                    key_buf.push(value_type_tag(v));
+                                    let encoded = crate::runtime::value_to_bytes_cow(v, &mut stack);
+                                    key_buf
+                                        .extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                                    key_buf.extend_from_slice(&encoded);
+                                }
+                            }
+                        }
+                    }
+                    if skip_rule {
+                        continue;
+                    }
+                    if has_existing_rows {
+                        if let (Some(ref mgr), Some(ref snaps), Some(ref own)) =
+                            (&manager, &snapshot_manager, &own_xids)
+                        {
+                            if mgr
+                                .find_unique_key_conflict(
+                                    &columns,
+                                    key_index,
+                                    &signatures,
+                                    None,
+                                    &|entity| {
+                                        snaps.row_reserves_unique_key(entity.xmin, entity.xmax, own)
+                                    },
+                                )
+                                .is_some()
+                            {
+                                return Err(row_uniqueness_error(rule, self.collection).into());
+                            }
+                        }
+                    }
+                    if check_intra_batch {
+                        if let Some(prev) = seen_bytes.insert(key_buf.clone(), row_index) {
+                            return Err(crate::RedDBError::Query(format!(
+                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                rule.name,
+                                self.collection,
+                                prev + 1,
+                                row_index + 1
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
+
         pub(crate) fn requires_uniqueness_check(&self, modified_columns: &[String]) -> bool {
             row_update_requires_uniqueness_check(self.db, self.collection, modified_columns)
         }
+    }
+}
+
+fn value_type_tag(value: &Value) -> u8 {
+    match value {
+        Value::Null => 0,
+        Value::Boolean(_) => 1,
+        Value::Integer(_) | Value::BigInt(_) => 2,
+        Value::UnsignedInteger(_) => 3,
+        Value::Float(_) => 4,
+        Value::Text(_) => 5,
+        Value::Uuid(_) => 6,
+        Value::Timestamp(_) => 7,
+        Value::Json(_) => 8,
+        _ => 9,
     }
 }
 
@@ -321,12 +939,13 @@ fn normalize_row_fields_for_contract_with_mode(
     let Some(contract) = db.collection_contract(collection) else {
         return Ok(fields);
     };
-    Ok(normalize_row_fields_for_contract_at(
+    Ok(normalize_row_fields_for_contract_with_default_time(
         &contract,
         collection,
         fields,
         mode,
         current_unix_ms_u64(),
+        crate::runtime::sql_transaction_timestamp_ms(),
     )?)
 }
 
@@ -418,7 +1037,7 @@ fn find_row_uniqueness_conflict(
     target: Option<&[String]>,
     exclude_id: Option<crate::storage::EntityId>,
 ) -> RedDBResult<Option<UniquenessConflict>> {
-    let Some(contract) = db.collection_contract(collection) else {
+    let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(None);
     };
     if !matches!(
@@ -500,6 +1119,17 @@ fn find_row_uniqueness_conflict(
         if skip_rule {
             continue;
         }
+        if runtime.has_unique_target(collection, &rule.columns) {
+            if let Some(entity_id) = runtime.unique_conflict_id_excluding(
+                collection,
+                fields,
+                Some(&rule.columns),
+                exclude_id,
+            )? {
+                return Ok(Some(UniquenessConflict { rule, entity_id }));
+            }
+            continue;
+        }
         if let Some(entity_id) = manager.find_unique_key_conflict(
             &columns,
             key_index,
@@ -511,7 +1141,7 @@ fn find_row_uniqueness_conflict(
         }
         // The probe above only sees rows still in memory. A unique index over
         // these columns admits rows on disk itself; without one, look there.
-        if manager.has_backing() && !runtime.has_unique_target(collection, &rule.columns) {
+        if manager.has_backing() {
             if let Some(entity_id) = runtime.cold_constraint_conflict(
                 collection,
                 &rule.columns,
@@ -531,7 +1161,7 @@ fn enforce_row_batch_uniqueness(
     collection: &str,
     rows: &[Vec<(String, Value)>],
 ) -> RedDBResult<()> {
-    let Some(contract) = db.collection_contract(collection) else {
+    let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(());
     };
     Ok(
@@ -577,7 +1207,7 @@ pub(crate) fn build_row_update_contract_plan(
     db: &crate::storage::unified::devx::RedDB,
     collection: &str,
 ) -> RedDBResult<Option<RowUpdateContractPlan>> {
-    let Some(contract) = db.collection_contract(collection) else {
+    let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(None);
     };
 
@@ -654,6 +1284,7 @@ mod tests {
             timestamps_enabled: false,
             context_index_enabled: false,
             metrics_raw_retention_ms: None,
+            pg_publications: Vec::new(),
             metrics_rollup_policies: Vec::new(),
             metrics_tenant_identity: None,
             metrics_namespace: None,
@@ -663,6 +1294,7 @@ mod tests {
             session_key: None,
             session_gap_ms: None,
             retention_duration_ms: None,
+            retention_column: None,
             analytical_storage: None,
             ai_policy: None,
         }

@@ -486,11 +486,11 @@ pub fn text_search_bm25_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
 
     runtime
         .inner
-        .db
+        .db.snapshot()
         .store()
         .context_index()
         .search_bm25(question, top_k, Some(&allowed))
@@ -580,21 +580,9 @@ fn extract_tokens_routed(
     ner.timeout_ms = timeout_ms;
 
     let auth = ScopeAuthAdapter(scope);
-    let llm_result = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            // Use `block_on` from a thread that's not driving the
-            // current runtime — the typical caller is an Axum HTTP
-            // handler running on the multi-thread runtime, so we hop
-            // off via `block_in_place`.
-            tokio::task::block_in_place(|| handle.block_on(ner.extract(question, scope, &auth)))
-        }
-        Err(_) => {
-            warn!(
-                target: "ask_pipeline",
-                "ai.ner.backend=llm configured but no Tokio runtime reachable from extract_tokens; using heuristic fallback"
-            );
-            return Ok(extract_tokens(question));
-        }
+    let Some(llm_result) = super::ai::block_on_provider(ner.extract(question, scope, &auth)) else {
+        warn!(target: "ask_pipeline", "no multithreaded provider runtime; using heuristic fallback");
+        return Ok(extract_tokens(question));
     };
 
     match llm_result {
@@ -786,7 +774,7 @@ pub fn match_schema(
             // default for AI commands.
             runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .list_collections()
                 .into_iter()
@@ -883,7 +871,7 @@ pub fn vector_search_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
     for collection in &candidates.collections {
         match super::authorized_search::AuthorizedSearch::execute_similar(
             runtime,
@@ -1022,7 +1010,7 @@ pub fn graph_search_scoped(
 /// `None` as "Stage 3 yielded zero hits" and continues.
 fn embed_question(runtime: &RedDBRuntime, question: &str) -> Option<Vec<f32>> {
     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
-        match runtime.inner.db.get_kv("red.config", key) {
+        match runtime.inner.db.snapshot().get_kv("red.config", key) {
             Some((Value::Text(value), _)) => Ok(Some(value.to_string())),
             Some(_) => Ok(None),
             None => Ok(None),
@@ -1070,7 +1058,7 @@ pub fn filter_values(
         return Vec::new();
     }
     let visible = scope.visible_collections();
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
     let mut out: Vec<FilteredRow> = Vec::new();
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
@@ -1355,6 +1343,39 @@ mod tests {
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
     }
 
+    #[test]
+    fn ask_tool_scope_installs_and_restores_the_full_caller_identity() {
+        use crate::auth::UserId;
+
+        let rt = fresh_runtime();
+        let initial = rt.ai_scope();
+        let worker = EffectiveScope {
+            tenant: Some("other".into()),
+            identity: Some(("alice".into(), Role::Admin)),
+            auth_principal: Some(UserId::scoped("other", "alice")),
+            ..make_scope(&rt, HashSet::new())
+        };
+        let caller = EffectiveScope {
+            auth_principal: Some(UserId::scoped("acme", "alice")),
+            ..make_scope(&rt, HashSet::new())
+        };
+        let assert_identity = |expected: &EffectiveScope| {
+            let actual = rt.ai_scope();
+            assert_eq!(actual.auth_principal, expected.auth_principal);
+            assert_eq!(actual.identity, expected.identity);
+            assert_eq!(actual.tenant, expected.tenant);
+        };
+        {
+            let _worker = AskScopeGuard::install(&rt, &worker);
+            {
+                let _tool = AskScopeGuard::install(&rt, &caller);
+                assert_identity(&caller);
+            }
+            assert_identity(&worker);
+        }
+        assert_identity(&initial);
+    }
+
     fn test_row(collection: &str, id: u64) -> FilteredRow {
         FilteredRow {
             collection: collection.to_string(),
@@ -1366,11 +1387,11 @@ mod tests {
                 },
                 EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(
+                    named: Some(Box::new(
                         [("body".to_string(), Value::text("ticket FDD-1".to_string()))]
                             .into_iter()
                             .collect(),
-                    ),
+                    )),
                     schema: None,
                 }),
             ),
@@ -1544,7 +1565,7 @@ mod tests {
         assert_eq!(hits.len(), 1, "RLS should hide the globex hit: {hits:?}");
         let entity = rt
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get(
                 "docs",
@@ -1882,7 +1903,7 @@ mod tests {
     // the global `tracing` subscriber).
 
     fn write_config(rt: &RedDBRuntime, key: &str, value: &str) {
-        let store = rt.inner.db.store();
+        let store = rt.inner.db.snapshot().store();
         store.set_config_tree(key, &crate::serde_json::Value::String(value.to_string()));
     }
 

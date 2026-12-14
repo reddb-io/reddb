@@ -174,7 +174,7 @@ fn execute_kv_query(
             named.insert("key".to_string(), key_val);
             named.insert("value".to_string(), value);
             let mut row_data = RowData::new(columns);
-            row_data.named = Some(named);
+            row_data.named = Some(Box::new(named));
 
             let entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
             let inserted_id = store

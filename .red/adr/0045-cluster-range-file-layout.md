@@ -1,6 +1,6 @@
 # Cluster Range File Layout
 
-Status: proposed
+Status: accepted (partially implemented)
 
 RedDB multi-writer clusters organize local physical storage by shard/range, not by
 whole collection, so ownership, repair, movement, and recovery share the same
@@ -60,3 +60,23 @@ or segments by checksum when the manifest/checksum machinery is mature enough.
   metadata rather than assuming one physical collection file.
 - Repair tooling needs a quarantine path for broken local range directories and a
   rebootstrap path from a healthy owner.
+
+## Implementation Status
+
+- **Shipped:**
+  - Single shared physical WAL per cluster data node with range-tagged
+    `ChangeRecord`s (`range_id`, `term`, `ownership_epoch`).
+  - Range-directory on-disk layout for cold-tier Reed-Solomon `k+m` erasure
+    archive shards (`<node_data_dir>/archive_shards/<collection>/range_<id>/<archive_id>/shard_<idx>.rds`,
+    `RDES` v1 envelope with per-shard and payload CRC32) in
+    `crates/reddb-server/src/cluster/erasure.rs` and `live_coordinator.rs`.
+  - Self-contained physical single-range `RDAR` v1 backup/restore
+    (`POST /cluster/range/backup`, `POST /cluster/range/restore`), local range
+    quarantine (`quarantine_local_range_rows`), isolated single-range repair,
+    and fenced binary snapshot `BackfillRange` + logical catch-up.
+  - Automatic asynchronous eviction of unowned range rows when a node leaves a
+    range replica set (`evict_range_if_unowned`).
+- **Remaining:** splitting the hot-tier mutable `.rdb` store itself into
+  separate per-range `.rdb` data/index files (today hot-tier ranges share the
+  node's `.rdb` while cold archive shards and physical range backups are
+  strictly per-range files/directories).

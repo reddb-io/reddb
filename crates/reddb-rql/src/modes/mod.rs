@@ -47,15 +47,15 @@ pub fn parse_multi(input: &str) -> Result<QueryExpr, MultiParseError> {
                 .map_err(|e| MultiParseError::Parse(e.to_string()))
         }
         QueryMode::Gremlin => {
-            let traversal = GremlinParser::parse(input)?;
+            let traversal = GremlinParser::parse(crate::Lexer::after_trivia(input))?;
             Ok(traversal.to_query_expr())
         }
         QueryMode::Sparql => {
-            let sparql = SparqlParser::parse(input)?;
+            let sparql = SparqlParser::parse(crate::Lexer::after_trivia(input))?;
             Ok(sparql.to_query_expr())
         }
         QueryMode::Natural => {
-            let natural = NaturalParser::parse(input)?;
+            let natural = NaturalParser::parse(crate::Lexer::after_trivia(input))?;
             Ok(natural.to_query_expr())
         }
         QueryMode::Unknown => Err(MultiParseError::UnknownMode(input.to_string())),
@@ -168,6 +168,74 @@ mod tests {
             detect_mode("\"what vulnerabilities affect host 10.0.0.1?\""),
             QueryMode::Natural
         );
+    }
+
+    #[test]
+    fn sql_comments_do_not_change_the_statement_kind() {
+        for sql in [
+            "-- report\r\nSELECT id FROM users",
+            " /* relatório */ -- note\n/* ?graph */SELECT id FROM users",
+            "SELECT/* ?s WHERE { */id FROM users",
+            "SELECT id -- ?s WHERE {\nFROM users",
+            "SELECT '/* not a comment */' AS label FROM users",
+        ] {
+            assert_eq!(detect_mode(sql), QueryMode::Sql, "{sql}");
+            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))), "{sql}");
+        }
+        for empty in [
+            "-- report",
+            "/* ?s WHERE { */",
+            "/* incomplete SELECT id FROM users",
+        ] {
+            assert_eq!(detect_mode(empty), QueryMode::Unknown, "{empty}");
+        }
+    }
+
+    #[test]
+    fn sql_keyword_separators_follow_the_lexer() {
+        for sep in ["\t", "\n", "\r\n", "/* note */", " -- note\n"] {
+            let sql = format!("INSERT{sep}INTO users (id) VALUES (1)");
+            assert!(
+                matches!(parse_multi(&sql), Ok(QueryExpr::Insert(_))),
+                "{sql}"
+            );
+            assert_eq!(detect_mode(&format!("SHOW{sep}TABLES")), QueryMode::Sql);
+            assert_eq!(
+                detect_mode(&format!("UPDATE{sep}users SET id = 1")),
+                QueryMode::Sql
+            );
+        }
+        assert_eq!(detect_mode("INSERTION INTO t"), QueryMode::Unknown);
+        assert_eq!(
+            detect_mode("/* note */ WITH t AS (SELECT 1) SELECT * FROM t"),
+            QueryMode::Sql
+        );
+        assert_eq!(
+            detect_mode("SELECT ?s WHERE { ?s :name '/* test */' }"),
+            QueryMode::Sparql
+        );
+    }
+
+    #[test]
+    fn leading_comments_preserve_non_sql_modes() {
+        for (sql, expected) in [
+            ("g.V().hasLabel('Host').limit(2)", QueryMode::Gremlin),
+            ("SELECT ?s WHERE { ?s :name 'alice' }", QueryMode::Sparql),
+            ("find all hosts with ssh", QueryMode::Natural),
+            ("MATCH (n) RETURN n", QueryMode::Cypher),
+        ] {
+            let commented = format!("/* ?s */ -- report\n{sql}");
+            assert_eq!(detect_mode(&commented), expected);
+            assert!(
+                matches!(parse_multi(&commented), Ok(QueryExpr::Graph(_))),
+                "{sql}"
+            );
+        }
+        assert_eq!(detect_mode("PATH\tFROM a TO b"), QueryMode::Path);
+        assert!(!detect::has_with_prefix("/* tag */ WITHIN 1s SELECT 1"));
+        assert!(detect::has_with_prefix(
+            "-- tag\nWiTh/* tag */t AS (SELECT 1) SELECT * FROM t"
+        ));
     }
 
     #[test]

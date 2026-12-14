@@ -260,9 +260,9 @@ impl Transport for GrpcAdapter {
         &self,
         sql: &str,
         params: &[Value],
-        _options: Option<QueryOptions>,
+        options: Option<QueryOptions>,
     ) -> Result<serde_json::Value> {
-        self.0.query_json(sql, params).await
+        self.0.query_json_with_options(sql, params, options).await
     }
     async fn topology(&self, protocol: &str) -> Result<Option<crate::topology::ClusterMembership>> {
         self.0.topology_for_transport(protocol).await

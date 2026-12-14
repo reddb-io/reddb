@@ -49,6 +49,10 @@ fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
     .expect("DDL");
     rt.execute_query("CREATE TABLE other_rows (id INTEGER)")
         .expect("unaffected table");
+    // Install the legacy schema before injecting physical records. Current DDL
+    // validates existing UUIDs and already rejects the colliding spellings.
+    rt.execute_query("CREATE UNIQUE INDEX assets_token ON assets (token) USING HASH")
+        .expect("legacy postings");
     for (offset, token) in tokens.iter().enumerate() {
         let id = 1001 + offset as u64;
         let mut entity = UnifiedEntity::table_row(
@@ -86,8 +90,6 @@ fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
             .set_metadata(TABLE, EntityId::new(id), metadata)
             .expect("legacy metadata");
     }
-    rt.execute_query("CREATE UNIQUE INDEX assets_token ON assets (token) USING HASH")
-        .expect("legacy postings");
     rt.execute_query("CREATE INDEX sorted_token ON assets (token) USING BTREE")
         .expect("range index");
     rt.checkpoint().expect("checkpoint old rows and index");

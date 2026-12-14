@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 mod ai_policy_codec;
 mod cleanup;
 pub use cleanup::remove_imported_physical_metadata_sidecars;
+mod hypertable_codec;
 mod json_helpers;
 mod types;
 
 use ai_policy_codec::*;
+use hypertable_codec::*;
 use json_helpers::*;
 pub use types::*;
 
@@ -87,6 +89,12 @@ pub fn encode_physical_metadata_document_root_json(
             &document.tree_definitions_json,
         )?,
     );
+    if !document.pg_publication_names.is_empty() {
+        root.insert(
+            "pg_publication_names".into(),
+            string_array_json(&document.pg_publication_names),
+        );
+    }
     root.insert(
         "collection_ttl_defaults_ms".to_string(),
         serde_json::Value::Object(
@@ -154,6 +162,12 @@ pub fn decode_physical_metadata_document_root_json(
         graph_projections_json: optional_json_fragment_array(root, "graph_projections")?,
         analytics_jobs_json: optional_json_fragment_array(root, "analytics_jobs")?,
         tree_definitions_json: optional_json_fragment_array(root, "tree_definitions")?,
+        pg_publication_names: match root.get("pg_publication_names") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+                RdbFileError::InvalidOperation(format!("invalid publication catalog: {err}"))
+            })?,
+            None => Vec::new(),
+        },
         collection_ttl_defaults_ms: optional_u64_map(root, "collection_ttl_defaults_ms")?,
         collection_contracts_json: optional_json_fragment_array(root, "collection_contracts")?,
         hypertables_json: optional_json_fragment_array(root, "hypertables")?,
@@ -1221,6 +1235,12 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         "metrics_raw_retention_ms".to_string(),
         optional_u64_json(contract.metrics_raw_retention_ms),
     );
+    if !contract.pg_publications.is_empty() {
+        object.insert(
+            "pg_publications".to_string(),
+            string_array_json(&contract.pg_publications),
+        );
+    }
     object.insert(
         "metrics_rollup_policies".to_string(),
         string_array_json(&contract.metrics_rollup_policies),
@@ -1265,10 +1285,22 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         "session_gap_ms".to_string(),
         optional_u64_json(contract.session_gap_ms),
     );
-    object.insert(
-        "retention_duration_ms".to_string(),
-        optional_u64_json(contract.retention_duration_ms),
-    );
+    if let (Some(column), Some(duration_ms)) = (
+        contract.retention_column.as_ref(),
+        contract.retention_duration_ms,
+    ) {
+        // Older readers ignore this policy. An inferred fallback could delete
+        // rows based on a different column.
+        object.insert(
+            "retention_on".to_string(),
+            serde_json::json!({ "column": column, "duration_ms": duration_ms }),
+        );
+    } else {
+        object.insert(
+            "retention_duration_ms".to_string(),
+            optional_u64_json(contract.retention_duration_ms),
+        );
+    }
     object.insert(
         "analytical_storage".to_string(),
         contract
@@ -1301,6 +1333,16 @@ fn collection_contract_from_json_value(
     value: &serde_json::Value,
 ) -> RdbFileResult<PhysicalCollectionContract> {
     let object = expect_object(value, "physical collection contract")?;
+    let (retention_duration_ms, retention_column) = match object.get("retention_on") {
+        Some(value) => {
+            let policy = expect_object(value, "explicit retention policy")?;
+            (
+                Some(json_u64_required(policy, "duration_ms")?),
+                Some(json_string_required(policy, "column")?),
+            )
+        }
+        None => (optional_u64_field(object, "retention_duration_ms")?, None),
+    };
     Ok(PhysicalCollectionContract {
         name: json_string_required(object, "name")?,
         description: optional_string_field(object, "description")?,
@@ -1333,6 +1375,12 @@ fn collection_contract_from_json_value(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
         metrics_raw_retention_ms: optional_u64_field(object, "metrics_raw_retention_ms")?,
+        pg_publications: match object.get("pg_publications") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+                RdbFileError::InvalidOperation(format!("invalid publication membership: {err}"))
+            })?,
+            None => Vec::new(),
+        },
         metrics_rollup_policies: string_array_from_json(object.get("metrics_rollup_policies"))
             .unwrap_or_default(),
         metrics_tenant_identity: optional_string_field(object, "metrics_tenant_identity")?,
@@ -1351,7 +1399,8 @@ fn collection_contract_from_json_value(
         )?,
         session_key: optional_string_field(object, "session_key")?,
         session_gap_ms: optional_u64_field(object, "session_gap_ms")?,
-        retention_duration_ms: optional_u64_field(object, "retention_duration_ms")?,
+        retention_duration_ms,
+        retention_column,
         analytical_storage: match object.get("analytical_storage") {
             Some(serde_json::Value::Null) | None => None,
             Some(value) => Some(analytical_storage_from_json_value(value)?),
@@ -1880,129 +1929,6 @@ fn index_state_from_json_value(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown")
             .to_string(),
-    })
-}
-
-fn hypertable_chunk_json_value(chunk: &PersistedPhysicalHypertableChunk) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
-    object.insert("start_ns".to_string(), json_u64(chunk.start_ns));
-    object.insert(
-        "end_ns_exclusive".to_string(),
-        json_u64(chunk.end_ns_exclusive),
-    );
-    object.insert("row_count".to_string(), json_u64(chunk.row_count));
-    object.insert("min_ts_ns".to_string(), json_u64(chunk.min_ts_ns));
-    object.insert("max_ts_ns".to_string(), json_u64(chunk.max_ts_ns));
-    object.insert("sealed".to_string(), serde_json::Value::Bool(chunk.sealed));
-    object.insert(
-        "ttl_override_ns".to_string(),
-        chunk
-            .ttl_override_ns
-            .map(json_u64)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    object.insert(
-        "columnar_page".to_string(),
-        chunk
-            .columnar_page
-            .map(page_location_json_value)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    object.insert(
-        "columnar_derived".to_string(),
-        serde_json::Value::Bool(chunk.columnar_derived),
-    );
-    serde_json::Value::Object(object)
-}
-
-fn hypertable_chunk_from_json_value(
-    value: &serde_json::Value,
-) -> RdbFileResult<PersistedPhysicalHypertableChunk> {
-    let object = expect_object(value, "hypertable chunk")?;
-    let columnar_page = match object.get("columnar_page") {
-        Some(serde_json::Value::Null) | None => None,
-        Some(value) => Some(page_location_from_json_value(value)?),
-    };
-    let columnar_derived = object
-        .get("columnar_derived")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(columnar_page.is_some());
-    Ok(PersistedPhysicalHypertableChunk {
-        start_ns: json_u64_required(object, "start_ns")?,
-        end_ns_exclusive: json_u64_required(object, "end_ns_exclusive")?,
-        row_count: json_u64_required(object, "row_count")?,
-        min_ts_ns: json_u64_required(object, "min_ts_ns")?,
-        max_ts_ns: json_u64_required(object, "max_ts_ns")?,
-        sealed: object
-            .get("sealed")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        ttl_override_ns: match object.get("ttl_override_ns") {
-            Some(serde_json::Value::Null) | None => None,
-            Some(value) => Some(json_u64_value(value)?),
-        },
-        columnar_page,
-        columnar_derived,
-    })
-}
-
-fn hypertable_json_value(hypertable: &PersistedPhysicalHypertable) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
-    object.insert(
-        "name".to_string(),
-        serde_json::Value::String(hypertable.name.clone()),
-    );
-    object.insert(
-        "time_column".to_string(),
-        serde_json::Value::String(hypertable.time_column.clone()),
-    );
-    object.insert(
-        "chunk_interval_ns".to_string(),
-        json_u64(hypertable.chunk_interval_ns),
-    );
-    object.insert(
-        "default_ttl_ns".to_string(),
-        hypertable
-            .default_ttl_ns
-            .map(json_u64)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    object.insert(
-        "chunks".to_string(),
-        serde_json::Value::Array(
-            hypertable
-                .chunks
-                .iter()
-                .map(hypertable_chunk_json_value)
-                .collect(),
-        ),
-    );
-    serde_json::Value::Object(object)
-}
-
-fn hypertable_from_json_value(
-    value: &serde_json::Value,
-) -> RdbFileResult<PersistedPhysicalHypertable> {
-    let object = expect_object(value, "hypertable")?;
-    Ok(PersistedPhysicalHypertable {
-        name: json_string_required(object, "name")?,
-        time_column: json_string_required(object, "time_column")?,
-        chunk_interval_ns: json_u64_required(object, "chunk_interval_ns")?,
-        default_ttl_ns: match object.get("default_ttl_ns") {
-            Some(serde_json::Value::Null) | None => None,
-            Some(value) => Some(json_u64_value(value)?),
-        },
-        chunks: object
-            .get("chunks")
-            .and_then(serde_json::Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(hypertable_chunk_from_json_value)
-                    .collect::<RdbFileResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default(),
     })
 }
 

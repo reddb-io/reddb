@@ -39,12 +39,12 @@ export interface QueryResult {
 }
 
 export type QueryParam =
+  | bigint
   | null
   | boolean
   | number
   | string
   | Uint8Array
-  | Buffer
   | Date
   | Float32Array
   | Float64Array
@@ -226,11 +226,8 @@ export interface CacheInvalidateResult {
 }
 
 /**
- * Cache client. Requires an HTTP or gRPC / RedWire transport — the
- * underlying `cache.*` RPC methods are not served by the embedded
- * (stdio JSON-RPC) handler. Calls on an unsupported transport throw
- * `RedDBError` with code `UNSUPPORTED_TRANSPORT` before issuing any
- * RPC.
+ * Access the native Blob Cache over an embedded session or the HTTP transport.
+ * Namespaces used by a local database owner are separate from HTTP namespaces.
  */
 export class CacheClient {
   scope(namespace: string): ScopedCacheClient
@@ -240,7 +237,7 @@ export class CacheClient {
   put(
     namespace: string,
     key: string,
-    value: Uint8Array | Buffer | string,
+    value: Uint8Array | string,
     opts?: CachePutOptions,
   ): Promise<void>
   /** Check whether a key exists. */
@@ -258,7 +255,7 @@ export class CacheClient {
 export class ScopedCacheClient {
   readonly namespace: string
   get(key: string): Promise<Uint8Array | null>
-  put(key: string, value: Uint8Array | Buffer | string, opts?: CachePutOptions): Promise<void>
+  put(key: string, value: Uint8Array | string, opts?: CachePutOptions): Promise<void>
   exists(key: string): Promise<CacheExistsStatus>
   invalidate(key: string): Promise<void>
   invalidatePrefix(prefix: string): Promise<number>

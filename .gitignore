@@ -73,6 +73,7 @@ crates/reddb-server/leases/
 
 # Built browser playground assets are published by the docs workflow.
 /docs/browser/
+/dist/docs/
 /drivers/js-client/bench/wasm/
 
 # Compiled Dart/Blazor browser conformance applications.

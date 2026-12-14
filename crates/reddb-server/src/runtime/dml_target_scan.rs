@@ -13,9 +13,11 @@ use super::{query_exec, RedDBRuntime};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::entity::EntityKind;
+use crate::storage::unified::hash_index::{bounded_integer_range_size, HashCandidates};
 use crate::storage::{EntityData, EntityId};
-use reddb_rql::ast::{Filter, UpdateTarget};
-use reddb_types::Value;
+use reddb_rql::ast::{CompareOp, FieldRef, Filter, UpdateTarget};
+use reddb_types::{DataType, Value};
+use std::ops::RangeInclusive;
 
 pub(super) struct DmlTargetScan<'a> {
     runtime: &'a RedDBRuntime,
@@ -23,6 +25,7 @@ pub(super) struct DmlTargetScan<'a> {
     filter: Option<&'a Filter>,
     limit: Option<usize>,
     target: Option<UpdateTarget>,
+    delete_exists: Option<&'a super::having_exists::RowExists<'a>>,
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
@@ -57,6 +60,57 @@ fn dml_filter_can_retry(filter: &Filter) -> bool {
     }
 }
 
+fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeInclusive<i64>)> {
+    fn bound(filter: &Filter) -> Option<(&FieldRef, CompareOp, i64)> {
+        let Filter::Compare {
+            field,
+            op,
+            value: Value::Integer(value),
+        } = filter
+        else {
+            return None;
+        };
+        Some((field, *op, *value))
+    }
+
+    let (field, lower, upper) = match filter {
+        Filter::Between {
+            field,
+            low: Value::Integer(lower),
+            high: Value::Integer(upper),
+        } => (field, *lower, *upper),
+        Filter::And(left, right) => {
+            let mut lower = bound(left)?;
+            let mut upper = bound(right)?;
+            if matches!(lower.1, CompareOp::Lt | CompareOp::Le) {
+                std::mem::swap(&mut lower, &mut upper);
+            }
+            if lower.0 != upper.0 {
+                return None;
+            }
+            let start = match lower.1 {
+                CompareOp::Gt => lower.2.checked_add(1)?,
+                CompareOp::Ge => lower.2,
+                _ => return None,
+            };
+            let end = match upper.1 {
+                CompareOp::Lt => upper.2.checked_sub(1)?,
+                CompareOp::Le => upper.2,
+                _ => return None,
+            };
+            (lower.0, start, end)
+        }
+        _ => return None,
+    };
+    match field {
+        FieldRef::TableColumn {
+            table: qualifier,
+            column,
+        } if qualifier.is_empty() || qualifier == table => Some((column, lower..=upper)),
+        _ => None,
+    }
+}
+
 impl<'a> DmlTargetScan<'a> {
     pub(super) fn new(
         runtime: &'a RedDBRuntime,
@@ -70,6 +124,7 @@ impl<'a> DmlTargetScan<'a> {
             filter,
             limit,
             target: None,
+            delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: false,
@@ -89,6 +144,7 @@ impl<'a> DmlTargetScan<'a> {
             filter,
             limit,
             target: Some(target),
+            delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: runtime
@@ -98,6 +154,14 @@ impl<'a> DmlTargetScan<'a> {
                     contract.declared_model == crate::catalog::CollectionModel::Table
                 }),
         }
+    }
+
+    pub(super) fn with_delete_exists(
+        mut self,
+        plan: Option<&'a super::having_exists::RowExists<'a>>,
+    ) -> Self {
+        self.delete_exists = plan;
+        self
     }
 
     pub(super) fn with_live_table_rows(mut self) -> Self {
@@ -203,6 +267,16 @@ impl<'a> DmlTargetScan<'a> {
                 // A table on disk keeps its BTREE indexes paged: a target by
                 // such a column is found there before the resident sorted index.
                 let candidates = self.lookup_index(filter)?;
+                let candidates = match candidates {
+                    None if manager.has_backing()
+                        && snapshot
+                            .as_ref()
+                            .is_none_or(|context| context.branch.is_none()) =>
+                    {
+                        self.try_integer_primary_key_range(filter, manager.count())?
+                    }
+                    candidates => candidates,
+                };
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                     if !index_store.indexed_mutation_active_for(self.table)
@@ -347,6 +421,60 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(Some(ids));
         }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
+    }
+
+    fn try_integer_primary_key_range(
+        &self,
+        filter: &Filter,
+        row_count: usize,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        if !matches!(self.target, Some(UpdateTarget::Rows))
+            || !self.declared_table
+            || self.limit.is_some()
+            || self.runtime.current_xid().is_some()
+        {
+            return Ok(None);
+        }
+        let Some((column, keys)) = integer_range(filter, self.table) else {
+            return Ok(None);
+        };
+        // Prefer the sequential walk for small tables and broad ranges.
+        let Some(key_count) =
+            bounded_integer_range_size(&keys).filter(|count| *count <= row_count / 32)
+        else {
+            return Ok(None);
+        };
+        let db = self.runtime.db();
+        let Some(contract) = db.collection_contract_arc(self.table) else {
+            return Ok(None);
+        };
+        // Declared columns are normalized to their types on writes. ALTER can
+        // change the catalog without rewriting old rows.
+        if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
+            || contract.version != 1
+            || !contract.table_def.as_ref().is_some_and(|table| {
+                table.primary_key == [column]
+                    && table
+                        .columns
+                        .iter()
+                        .any(|field| field.name == column && field.data_type == DataType::Integer)
+            })
+        {
+            return Ok(None);
+        }
+        let index_store = self.runtime.index_store_ref();
+        let Some(index) = index_store.find_hash_index_for_column(self.table, column) else {
+            return Ok(None);
+        };
+        let index_name = index.hash_lookup_name();
+        if !index_store.hash.is_paged(self.table, &index_name) {
+            return Ok(None);
+        }
+        super::query_budget::charge(key_count as u64)?;
+        index_store
+            .hash
+            .lookup_paged_integer_range(self.table, &index_name, keys)
+            .map_err(|error| RedDBError::Internal(error.to_string()))
     }
 
     pub(super) fn row_snapshots(
@@ -532,6 +660,13 @@ impl<'a> DmlTargetScan<'a> {
         entity: &crate::storage::UnifiedEntity,
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<bool> {
+        if let (Some(filter), Some(plan)) = (self.filter, self.delete_exists) {
+            return super::having_exists::DeletePredicate {
+                filter,
+                exists: Some(plan),
+            }
+            .matches(self.runtime, self.table, entity);
+        }
         match (self.filter, compiled_filter) {
             (_, Some(compiled)) => compiled
                 .try_evaluate(entity)?

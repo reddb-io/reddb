@@ -5,13 +5,17 @@ use std::collections::HashSet;
 type Source = Arc<dyn CollectionRead + Send + Sync>;
 
 struct Input {
-    base: Option<Source>,
+    /// The base the copy was made from. Holding it keeps a delta of the
+    /// collection from having the base to itself, as a reader would; a copy
+    /// that turns out stale lets go of it (`PreparedPrimary::release_base`).
+    base: parking_lot::Mutex<Option<Source>>,
     overlay: Arc<FrozenOverlay>,
 }
 
 impl Input {
     fn capture(
         store: &UnifiedStore,
+        collection: &str,
         manager: &SegmentManager,
         excluded: &HashSet<u64>,
         pending: &HashSet<EntityId>,
@@ -24,6 +28,7 @@ impl Input {
         let mut used = removed.len() * ENTRY;
         let mut rows: FrozenOverlay = removed.into_iter().map(|id| (id, None)).collect();
         let mut complete = true;
+        let dense_rows = store.dense_checkpoint_rows(collection);
         manager.for_each_entity_with_metadata(|entity, metadata| {
             if !matches!(&entity.kind, EntityKind::TableRow { .. })
                 || entity.branch_version().is_some()
@@ -37,10 +42,18 @@ impl Input {
                 complete = false;
                 return false;
             }
-            let bytes = UnifiedStore::serialize_entity_record(
+            // Capture runs twice under the publication lock. Use the fast
+            // mode both times so a change in writer activity alone cannot
+            // invalidate an otherwise identical prepared tree.
+            let compression = dense_rows
+                .as_ref()
+                .and_then(|select| select(entity))
+                .map(|_| reddb_file::native_value::ReplicaCompression::Fast);
+            let bytes = serialize_paged_entity_record_with_compression(
                 entity,
                 metadata.as_ref(),
                 store.format_version(),
+                compression,
             );
             used = used.saturating_add(ENTRY).saturating_add(bytes.len());
             if used > limit {
@@ -51,7 +64,7 @@ impl Input {
             true
         });
         complete.then(|| Self {
-            base,
+            base: parking_lot::Mutex::new(base),
             overlay: Arc::new(rows),
         })
     }
@@ -64,6 +77,7 @@ pub(crate) struct PreparedPrimary {
     input: Input,
     version: u32,
     limit: usize,
+    released: std::sync::atomic::AtomicBool,
 }
 
 impl PreparedPrimary {
@@ -78,15 +92,30 @@ impl PreparedPrimary {
         {
             return false;
         }
-        let Some(now) = Input::capture(store, manager, excluded, pending, self.limit) else {
+        let Some(now) = Input::capture(
+            store,
+            &self.collection,
+            manager,
+            excluded,
+            pending,
+            self.limit,
+        ) else {
             return false;
         };
-        let same_base = match (&self.input.base, &now.base) {
+        let same_base = match (&*self.input.base.lock(), &*now.base.lock()) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            (None, None) => true,
+            (None, None) => !self.released.load(std::sync::atomic::Ordering::Acquire),
             _ => false,
         };
         same_base && self.input.overlay == now.overlay
+    }
+
+    /// Let go of the base the copy was made from, once the checkpoint knows
+    /// it will not publish the copy.
+    pub(super) fn release_base(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.input.base.lock().take();
     }
 }
 
@@ -152,7 +181,8 @@ impl UnifiedStore {
                         Some(reason) => reason,
                     },
                 };
-                let Some(input) = Input::capture(self, &manager, &excluded, &pending, limit) else {
+                let Some(input) = Input::capture(self, &name, &manager, &excluded, &pending, limit)
+                else {
                     continue;
                 };
                 if input.overlay.len() <= CHECKPOINT_BATCH_ROWS {
@@ -175,6 +205,7 @@ impl UnifiedStore {
                     input,
                     version: self.format_version(),
                     limit,
+                    released: std::sync::atomic::AtomicBool::new(false),
                 });
                 break;
             }
@@ -200,7 +231,8 @@ impl UnifiedStore {
             records.push((id.raw().to_be_bytes().to_vec(), value.to_vec()));
             Ok(())
         };
-        if let Some(base) = &prepared.input.base {
+        let base = prepared.input.base.lock().clone();
+        if let Some(base) = &base {
             let view = MergedCollection::new(base.as_ref(), Arc::clone(&prepared.input.overlay));
             let mut cursor = view.cursor()?;
             loop {

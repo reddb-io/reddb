@@ -5,13 +5,61 @@ use crate::runtime::impl_core::current_connection_id;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RedDBRuntime {
+    // Embedded WASM has local CDC but no PostgreSQL publication transport.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn published_old_key(
+        &self,
+        _collection: &str,
+        _fields: &[(String, reddb_types::Value)],
+    ) -> RedDBResult<Option<Vec<(String, String)>>> {
+        Ok(None)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn published_old_key(
+        &self,
+        collection: &str,
+        fields: &[(String, reddb_types::Value)],
+    ) -> RedDBResult<Option<Vec<(String, String)>>> {
+        if self.primary_replication().is_none() {
+            return Ok(None);
+        }
+        let Some(contract) = self.db().collection_contract_arc(collection) else {
+            return Ok(None);
+        };
+        if contract.pg_publications.is_empty() {
+            return Ok(None);
+        }
+        let table = contract.table_def.as_ref().ok_or_else(|| {
+            RedDBError::InvalidOperation(format!(
+                "published relation {collection} has no table definition"
+            ))
+        })?;
+        let mut key = Vec::with_capacity(table.primary_key.len());
+        for name in &table.primary_key {
+            let value = fields
+                .iter()
+                .find(|(column, _)| column == name)
+                .and_then(|(_, value)| crate::wire::postgres::value_to_pg_wire_bytes(value))
+                .ok_or_else(|| {
+                    RedDBError::InvalidOperation(format!("missing replica identity column {name}"))
+                })?;
+            key.push((
+                name.clone(),
+                String::from_utf8(value)
+                    .map_err(|error| RedDBError::InvalidOperation(error.to_string()))?,
+            ));
+        }
+        Ok(Some(key))
+    }
+
     fn latest_metadata_for(
         &self,
         collection: &str,
         entity_id: u64,
     ) -> Option<reddb_wire::replication::ChangeRecordJsonValue> {
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .get_metadata(collection, EntityId::new(entity_id))
             .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata)))
@@ -35,8 +83,8 @@ impl RedDBRuntime {
             .emit(operation, collection, entity_id, entity_kind);
 
         // Append to logical WAL replication buffer (if primary mode)
-        if self.inner.db.replication.is_some() {
-            let store = self.inner.db.store();
+        if self.primary_replication().is_some() {
+            let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
                 None
             } else {
@@ -57,6 +105,8 @@ impl RedDBRuntime {
                     .as_ref()
                     .map(|e| UnifiedStore::serialize_entity(e, store.format_version())),
                 metadata: self.latest_metadata_for(collection, entity_id),
+                publication: None,
+                old_key: None,
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,
@@ -72,34 +122,76 @@ impl RedDBRuntime {
         ids: &[EntityId],
         entity_kind: &str,
     ) -> RedDBResult<Vec<u64>> {
+        self.cdc_emit_batch_no_cache_invalidate(
+            crate::replication::cdc::ChangeOperation::Insert,
+            collection,
+            ids,
+            entity_kind,
+        )
+    }
+
+    pub(crate) fn cdc_emit_batch_no_cache_invalidate(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        ids: &[EntityId],
+        entity_kind: &str,
+    ) -> RedDBResult<Vec<u64>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Without logical replication, CDC only needs the in-memory event
-        // ring. Reserve all LSNs and push the batch under one mutex instead
-        // of taking the ring lock once per inserted row.
-        if self.inner.db.replication.is_none() {
-            return Ok(self.inner.cdc.emit_batch_same_collection(
-                crate::replication::cdc::ChangeOperation::Insert,
-                collection,
-                entity_kind,
-                ids.iter().map(|id| id.raw()),
-            ));
+        // Reserve all CDC LSNs under one lock regardless of replication mode.
+        let lsns = self.inner.cdc.emit_batch_same_collection(
+            operation,
+            collection,
+            entity_kind,
+            ids.iter().map(|id| id.raw()),
+        );
+        if self.primary_replication().is_none() {
+            return Ok(lsns);
         }
 
-        // Replication needs one logical-WAL record per entity with the
-        // serialized entity bytes, so keep the existing per-row path.
-        ids.iter()
-            .map(|id| {
-                self.cdc_emit_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    collection,
-                    id.raw(),
-                    entity_kind,
-                )
-            })
-            .collect()
+        // Batch all logical WAL records for this statement into a single
+        // outbox + `.redwal` + `LogicalWalSpool` commit instead of paying
+        // per-row fsyncs across multi-row INSERT / DELETE / COPY statements.
+        let store = self.inner.db.snapshot().store();
+        let format_version = store.format_version();
+        let term = self.current_replication_term();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let is_delete = operation == crate::replication::cdc::ChangeOperation::Delete;
+        let mut records = Vec::with_capacity(ids.len());
+        for (&id, &lsn) in ids.iter().zip(lsns.iter()) {
+            let entity_id = id.raw();
+            let entity = if is_delete {
+                None
+            } else {
+                store.get(collection, id)
+            };
+            records.push(ChangeRecord {
+                term,
+                lsn,
+                timestamp,
+                operation,
+                collection: collection.to_string(),
+                entity_id,
+                entity_kind: entity_kind.to_string(),
+                entity_bytes: entity
+                    .as_ref()
+                    .map(|e| UnifiedStore::serialize_entity(e, format_version)),
+                metadata: self.latest_metadata_for(collection, entity_id),
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            });
+        }
+        self.stage_or_publish_logical_records(records)?;
+        Ok(lsns)
     }
 
     pub fn cdc_emit(
@@ -112,13 +204,32 @@ impl RedDBRuntime {
         self.cdc_emit_with_replaced_id(operation, collection, entity_id, entity_kind, None)
     }
 
-    pub(super) fn cdc_emit_with_replaced_id(
+    pub(crate) fn cdc_emit_with_replaced_id(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
         collection: &str,
         entity_id: u64,
         entity_kind: &str,
         replaced_id: Option<EntityId>,
+    ) -> RedDBResult<u64> {
+        self.cdc_emit_with_identity(
+            operation,
+            collection,
+            entity_id,
+            entity_kind,
+            replaced_id,
+            None,
+        )
+    }
+
+    pub(super) fn cdc_emit_with_identity(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        entity_id: u64,
+        entity_kind: &str,
+        replaced_id: Option<EntityId>,
+        old_key: Option<Vec<(String, String)>>,
     ) -> RedDBResult<u64> {
         let lsn = self
             .inner
@@ -132,8 +243,8 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
 
         // Append to logical WAL replication buffer (if primary mode)
-        if self.inner.db.replication.is_some() {
-            let store = self.inner.db.store();
+        if self.primary_replication().is_some() {
+            let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
                 None
             } else {
@@ -154,6 +265,8 @@ impl RedDBRuntime {
                     .as_ref()
                     .map(|entity| UnifiedStore::serialize_entity(entity, store.format_version())),
                 metadata: self.latest_metadata_for(collection, entity_id),
+                publication: None,
+                old_key,
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,
@@ -170,6 +283,8 @@ impl RedDBRuntime {
                     entity_kind: entity_kind.to_owned(),
                     entity_bytes: None,
                     metadata: None,
+                    publication: None,
+                    old_key: None,
                     refresh_records: None,
                     range_id: record.range_id,
                     ownership_epoch: record.ownership_epoch,
@@ -180,7 +295,7 @@ impl RedDBRuntime {
             } else {
                 record
             };
-            self.stage_or_publish_logical_record(record)?;
+            self.stage_keyed_logical_record(record)?;
         }
         Ok(lsn)
     }
@@ -253,6 +368,7 @@ impl RedDBRuntime {
             metadata,
             invalidate_cache,
             None,
+            &[],
         )
     }
 
@@ -271,6 +387,7 @@ impl RedDBRuntime {
         metadata: Option<&crate::storage::Metadata>,
         invalidate_cache: bool,
         changed_columns: Option<Vec<String>>,
+        previous_fields: &[(String, reddb_types::Value)],
     ) -> RedDBResult<u64> {
         if invalidate_cache {
             self.invalidate_result_cache();
@@ -285,8 +402,8 @@ impl RedDBRuntime {
             changed_columns,
         );
 
-        if self.inner.db.replication.is_some() {
-            let store = self.inner.db.store();
+        if self.primary_replication().is_some() {
+            let store = self.inner.db.snapshot().store();
             let record = ChangeRecord {
                 term: self.current_replication_term(),
                 lsn,
@@ -306,6 +423,12 @@ impl RedDBRuntime {
                     .map(metadata_to_json)
                     .map(server_json_to_wire_json)
                     .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+                publication: None,
+                old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
+                    self.published_old_key(collection, previous_fields)?
+                } else {
+                    None
+                },
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,
@@ -314,10 +437,6 @@ impl RedDBRuntime {
         }
 
         Ok(lsn)
-    }
-
-    pub(crate) fn current_replication_term(&self) -> u64 {
-        self.inner.db.options().replication.term
     }
 
     pub(crate) fn cdc_emit_prebuilt_batch<'a, I>(
@@ -346,9 +465,58 @@ impl RedDBRuntime {
             self.invalidate_result_cache();
         }
 
-        for (collection, entity, metadata) in items {
-            self.cdc_emit_prebuilt(operation, collection, entity, entity_kind, metadata, false)?;
+        if self.primary_replication().is_none() {
+            for (collection, entity, metadata) in items {
+                self.cdc_emit_prebuilt(
+                    operation,
+                    collection,
+                    entity,
+                    entity_kind,
+                    metadata,
+                    false,
+                )?;
+            }
+            return Ok(());
         }
+
+        let store = self.inner.db.snapshot().store();
+        let format_version = store.format_version();
+        let term = self.current_replication_term();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut records = Vec::with_capacity(items.len());
+        for (collection, entity, metadata) in items {
+            let public_id = entity.logical_id().raw();
+            let lsn = self.inner.cdc.emit_with_columns(
+                operation,
+                collection,
+                public_id,
+                entity_kind,
+                None,
+            );
+            records.push(ChangeRecord {
+                term,
+                lsn,
+                timestamp,
+                operation,
+                collection: collection.to_string(),
+                entity_id: entity.id.raw(),
+                entity_kind: entity_kind.to_string(),
+                entity_bytes: Some(UnifiedStore::serialize_entity(entity, format_version)),
+                metadata: metadata
+                    .map(metadata_to_json)
+                    .map(server_json_to_wire_json)
+                    .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            });
+        }
+        self.stage_or_publish_logical_records(records)?;
         Ok(())
     }
 
@@ -367,10 +535,16 @@ impl RedDBRuntime {
         self.inner.cdc.current_lsn()
     }
 
+    /// Configured maximum number of change events retained in the in-memory CDC
+    /// ring buffer.
+    pub fn cdc_buffer_capacity(&self) -> usize {
+        self.inner.cdc.max_size()
+    }
+
     /// Published logical commit frontier; standalone instances retain their
     /// local event cursor. Request-specific receipts are handled separately.
     pub fn replication_commit_lsn(&self) -> u64 {
-        if self.inner.db.replication.is_some() {
+        if self.primary_replication().is_some() {
             self.primary_logical_head_lsn()
         } else {
             self.cdc_current_lsn()
@@ -399,7 +573,7 @@ impl RedDBRuntime {
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
             .into_iter()
-            .filter_map(|event| event.kv)
+            .filter_map(|event| event.kv.map(|kv| *kv))
             .filter(|event| event.collection == collection && event.key == key)
             .filter(|event| crate::runtime::rls_injection::kv_watch_event_passes_rls(self, event))
             .collect();
@@ -428,7 +602,7 @@ impl RedDBRuntime {
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
             .into_iter()
-            .filter_map(|event| event.kv)
+            .filter_map(|event| event.kv.map(|kv| *kv))
             .filter(|event| event.collection == collection && event.key.starts_with(prefix))
             .filter(|event| crate::runtime::rls_injection::kv_watch_event_passes_rls(self, event))
             .collect();

@@ -5,10 +5,14 @@
 //! errors so providers can migrate off ad hoc blocking calls incrementally.
 
 use std::fmt;
+#[cfg(not(target_os = "wasi"))]
 use std::io;
 use std::time::{Duration, Instant};
 
 use crate::runtime::RedDBRuntime;
+
+#[cfg(target_os = "wasi")]
+mod browser;
 
 pub const CONFIG_POOL_SIZE: &str = "runtime.ai.transport_pool_size";
 pub const CONFIG_TIMEOUT_MS: &str = "runtime.ai.transport_timeout_ms";
@@ -178,6 +182,7 @@ impl std::error::Error for AiTransportError {}
 
 #[derive(Clone)]
 pub struct AiTransport {
+    #[cfg(not(target_os = "wasi"))]
     agent: ureq::Agent,
     config: AiTransportConfig,
 }
@@ -185,6 +190,7 @@ pub struct AiTransport {
 impl AiTransport {
     pub fn new(config: AiTransportConfig) -> Self {
         let config = config.normalized();
+        #[cfg(not(target_os = "wasi"))]
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .max_idle_connections(config.pool_size)
             .max_idle_connections_per_host(config.pool_size)
@@ -192,7 +198,11 @@ impl AiTransport {
             .http_status_as_error(false)
             .build()
             .into();
-        Self { agent, config }
+        Self {
+            #[cfg(not(target_os = "wasi"))]
+            agent,
+            config,
+        }
     }
 
     pub fn from_runtime(runtime: &RedDBRuntime) -> Self {
@@ -319,10 +329,22 @@ impl AiTransport {
 
             let delay = backoff_delay(&self.config.retry, attempt);
             total_wait += delay;
+            #[cfg(target_os = "wasi")]
+            browser::wait(delay);
+            #[cfg(not(target_os = "wasi"))]
             tokio::time::sleep(delay).await;
         }
     }
 
+    #[cfg(target_os = "wasi")]
+    async fn try_request_once(
+        &self,
+        request: AiHttpRequest,
+    ) -> Result<AiHttpResponse, TransportAttemptError> {
+        browser::send(request, self.config.timeout)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     async fn try_request_once(
         &self,
         request: AiHttpRequest,
@@ -343,6 +365,7 @@ struct TransportAttemptError {
     message: String,
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn send_blocking(
     agent: ureq::Agent,
     request: AiHttpRequest,
@@ -424,6 +447,7 @@ fn http_status_label(status: u16) -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn is_retryable_ureq_error(err: &ureq::Error) -> bool {
     match err {
         ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => true,
@@ -432,6 +456,7 @@ fn is_retryable_ureq_error(err: &ureq::Error) -> bool {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn is_retryable_io_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),

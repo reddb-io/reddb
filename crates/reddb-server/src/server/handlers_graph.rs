@@ -54,16 +54,20 @@ impl RedDBServer {
             Ok(projection) => projection,
             Err(response) => return response,
         };
-        let input = match crate::application::graph_payload::parse_graph_shortest_path_input(
-            &payload, projection,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
+        let (input, bidirectional) =
+            match crate::application::graph_payload::parse_graph_shortest_path_input(
+                &payload, projection,
+            ) {
+                Ok(input) => input,
+                Err(err) => return json_error(400, err.to_string()),
+            };
 
         crate::server::transport::run_use_case(
-            || self.graph_use_cases().shortest_path(input),
-            crate::presentation::graph_json::graph_path_result_json,
+            || {
+                self.graph_use_cases()
+                    .shortest_path_for_transport(input, bidirectional)
+            },
+            |result| crate::presentation::graph_json::graph_path_result_json(result, bidirectional),
         )
     }
 

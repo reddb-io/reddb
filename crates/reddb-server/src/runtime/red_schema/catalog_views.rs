@@ -308,10 +308,56 @@ fn render_show_create_table_ddl(
     let mut elements = contract
         .declared_columns
         .iter()
-        .map(render_show_create_column)
+        .map(|column| {
+            let expr = contract
+                .table_def
+                .as_ref()
+                .and_then(|table| table.get_column(&column.name))
+                .and_then(|col| col.metadata.get("default_expression"))
+                .is_some_and(|v| v == "CURRENT_TIMESTAMP");
+            render_show_create_column(column, expr)
+        })
         .collect::<Vec<_>>();
     if let Some(table) = &contract.table_def {
         for constraint in &table.constraints {
+            let columns = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|name| render_sql_identifier(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if constraint.constraint_type.is_foreign_key() {
+                if let (Some(parent), Some(remote)) =
+                    (&constraint.ref_table, &constraint.ref_columns)
+                {
+                    elements.push(format!(
+                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
+                        render_sql_identifier(&constraint.name),
+                        columns(&constraint.columns),
+                        render_sql_identifier(parent),
+                        columns(remote),
+                        if constraint.constraint_type
+                            == reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
+                        {
+                            " ON DELETE CASCADE"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                continue;
+            }
+            if constraint.constraint_type == reddb_types::ConstraintType::PrimaryKey
+                && !contract.declared_columns.iter().any(|c| c.primary_key)
+            {
+                elements.push(format!(
+                    "CONSTRAINT {} PRIMARY KEY ({})",
+                    render_sql_identifier(&constraint.name),
+                    columns(&constraint.columns)
+                ));
+                continue;
+            }
             if constraint.constraint_type != reddb_types::ConstraintType::Unique {
                 continue;
             }
@@ -369,7 +415,10 @@ fn render_show_create_table_ddl(
     format!("{};", statements.join(";\n"))
 }
 
-fn render_show_create_column(column: &crate::physical::DeclaredColumnContract) -> String {
+fn render_show_create_column(
+    column: &crate::physical::DeclaredColumnContract,
+    default_current_timestamp: bool,
+) -> String {
     let mut parts = vec![
         render_sql_identifier(&column.name),
         column
@@ -385,7 +434,11 @@ fn render_show_create_column(column: &crate::physical::DeclaredColumnContract) -
     if let Some(default) = column.default.as_deref() {
         parts.push(format!(
             "DEFAULT = {}",
-            render_show_create_default(column, default)
+            if default_current_timestamp {
+                "CURRENT_TIMESTAMP".into()
+            } else {
+                render_show_create_default(column, default)
+            }
         ));
     }
     if let Some(compress) = column.compress {

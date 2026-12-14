@@ -85,14 +85,14 @@ fn row(id: u64) -> UnifiedEntity {
     entity.data = reddb_server::storage::EntityData::Row(RowData {
         columns: vec![],
         schema: None,
-        named: Some(
+        named: Some(Box::new(
             [
                 ("id".to_string(), Value::Integer(id as i64)),
                 ("payload".to_string(), Value::text("history".repeat(256))),
             ]
             .into_iter()
             .collect(),
-        ),
+        )),
     });
     entity
 }
@@ -261,7 +261,10 @@ fn cold_sparse_append_recovers_after_interrupted_root_split() {
         }
         // Existing failpoint syncs the changed native pages and exits before
         // catalog publication; recovery must undo that split and replay the WAL.
-        std::env::set_var("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE", "1");
+        std::env::set_var(
+            "REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE",
+            "audit_events",
+        );
         store.persist().unwrap();
         panic!("sparse root-split failpoint was not reached");
     }

@@ -5,7 +5,7 @@ use std::{hint::black_box, time::Instant};
 
 fn main() {
     let rows: Vec<_> = (0..4096)
-        .map(|i| Value::RowRef(format!("collection_{:016x}", i % 32), u64::MAX - i))
+        .map(|i| Value::RowRef(format!("collection_{:016x}", i % 32).into(), u64::MAX - i))
         .collect();
     for round in 0..12 {
         for native in [round % 2 == 0, round % 2 != 0] {

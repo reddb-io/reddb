@@ -383,7 +383,7 @@ impl<V: Vfs> OperationalManifest<V> {
                     .as_nanos();
                 format!(
                     "{nanos}-{}-{}",
-                    std::process::id(),
+                    crate::host::instance_id(),
                     SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 )
             }

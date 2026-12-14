@@ -5,9 +5,9 @@
 
 use crate::vector_value_codec;
 
-/// Encoded values up to one quarter of a native page share its leaf.
+/// Three eighths leaves room for two maximum keys, flags, headers and slots.
 /// The threshold affects new writes, not the persisted cell grammar.
-pub const BTREE_VALUE_OVERFLOW_THRESHOLD: usize = crate::PAGED_PAGE_SIZE / 4;
+pub const BTREE_VALUE_OVERFLOW_THRESHOLD: usize = crate::PAGED_PAGE_SIZE * 3 / 8;
 
 /// Keep the established compression trigger independent of leaf packing.
 pub const BTREE_VALUE_COMPRESSION_THRESHOLD: usize = 1024;
@@ -222,9 +222,9 @@ mod tests {
         assert_eq!(btree_projected_cell_len(2048, 100), 101);
         assert_eq!(btree_projected_cell_len(2048, 2048), 2049);
         assert_eq!(btree_projected_cell_len(2048, 2300), 2049);
-        assert_eq!(btree_projected_cell_len(4096, 4096), 4097);
+        assert_eq!(btree_projected_cell_len(8192, 6144), 6145);
         assert_eq!(
-            btree_projected_cell_len(4097, 4097),
+            btree_projected_cell_len(8192, 6145),
             BTREE_VALUE_POINTER_CELL_LEN
         );
     }
@@ -233,6 +233,31 @@ mod tests {
 /// Leaf-local reference vocabulary cell. Its two-byte offset addresses an
 /// immutable entry in the same checksummed leaf image. It never owns a page.
 pub const BTREE_REFERENCE_VOCABULARY: u8 = 4;
+pub const SEALED_SERIES_MAGIC: &[u8; 4] = b"RDSB";
+// Fit the entire self-contained record below the B-tree compression trigger.
+pub const SEALED_SERIES_VOCABULARY_MAX: usize = 768;
+
+/// Read the length prefix and vocabulary without following any page pointers.
+pub fn leaf_vocabulary(bytes: &[u8]) -> Option<&[u8]> {
+    let first = *bytes.first()?;
+    let (len, prefix) = if first < 128 {
+        (usize::from(first), 1)
+    } else {
+        let high = *bytes.get(1)?;
+        if !(1..=(SEALED_SERIES_VOCABULARY_MAX >> 7) as u8).contains(&high) {
+            return None;
+        }
+        (usize::from(first & 127) | (usize::from(high) << 7), 2)
+    };
+    let names = bytes.get(prefix..prefix + len)?;
+    if len != 0
+        && (prefix == 1
+            || (len <= SEALED_SERIES_VOCABULARY_MAX && names.starts_with(SEALED_SERIES_MAGIC)))
+    {
+        return bytes.get(..prefix + len);
+    }
+    None
+}
 
 /// Split a raw portable RER2 into its shareable length-prefixed vocabulary
 /// and its opaque remainder. A new dictionary entry plus a cell costs exactly
@@ -241,13 +266,18 @@ pub fn btree_reference_parts(stored: &[u8]) -> Option<(&[u8], &[u8])> {
     if !stored.starts_with(b"\0RER2") {
         return None;
     }
-    let len = usize::from(*stored.get(5)?);
-    if !(1..128).contains(&len) {
-        return None;
-    }
-    let names = stored.get(5..6 + len)?;
-    let body = &stored[6 + len..];
-    if names.len() + 2 > body.len() {
+    let names = leaf_vocabulary(stored.get(5..)?)?;
+    let body = &stored[5 + names.len()..];
+    let prefix = if names[0] < 128 { 1 } else { 2 };
+    // The special record contains one sample index and no per-row metadata.
+    let sealed = names[prefix..].starts_with(SEALED_SERIES_MAGIC)
+        && matches!(body, [1, 0, 0, 0, _, 0, 0, 0, 0]);
+    // Since `prefix == 1` caps `names.len() <= 128` (entry cost v <= 130 B),
+    // requiring `v <= 2 * body.len()` bounds split-spanning duplication below
+    // 130 / 278 (~46.8%) of leaf bytes (< 1889 B), guaranteeing every leaf
+    // split always fits in two pages even under worst-case interleaved schemas
+    // while allowing compact integer-heavy rows to share table/column names.
+    if !sealed && (prefix != 1 || names.len() + 2 > body.len().saturating_mul(2)) {
         return None;
     }
     Some((names, body))

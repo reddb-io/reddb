@@ -35,6 +35,7 @@ pub(super) fn create_returning_id(
     input: CreateKvInput,
     previous: Option<EntityId>,
 ) -> RedDBResult<EntityId> {
+    super::impl_kv::reject_red_config_kv(&input.collection)?;
     let db = runtime.db();
     let contract = CollectionContractWriteEnforcer::new(runtime, &db, &input.collection);
     let vault = db
