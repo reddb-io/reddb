@@ -109,6 +109,7 @@ use mirror_rebalance::RangeWriteState;
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
+pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
 pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
 
@@ -5535,7 +5536,7 @@ impl LiveClusterCoordinator {
                 }
                 _ => PRODUCTION_HASH_SLOT_COUNT,
             };
-            let (addrs, needed) = write_state.targets(self, range, effective_policy);
+            let (addrs, needed) = write_state.targets(self, range, effective_policy)?;
             (addrs, needed, slot_start, slot_end)
         };
 
@@ -7194,7 +7195,7 @@ impl LiveClusterCoordinator {
                     _ => PRODUCTION_HASH_SLOT_COUNT,
                 };
                 let (replica_addrs, needed_remote_acks) =
-                    state.targets(self, range, effective_policy);
+                    state.targets(self, range, effective_policy)?;
                 admitted.push(AdmittedRange {
                     range_id,
                     epoch,
@@ -7510,7 +7511,7 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             },
             Err(err) => ClusterBulkForwardReply {
-                error: err.to_string(),
+                error: forward_error(&err),
                 invalid_request: matches!(err, RedDBError::Query(_)),
                 ..Default::default()
             },
@@ -7653,7 +7654,7 @@ impl LiveClusterCoordinator {
                 affected: 0,
                 rows_json: Vec::new(),
                 bookmark: String::new(),
-                error: err.to_string(),
+                error: forward_error(&err),
                 moved_json: Vec::new(),
                 served_ranges: Vec::new(),
             },
@@ -9267,6 +9268,15 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
         serde_json::Value::Object(map) => {
             Value::Json(serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_default())
         }
+    }
+}
+
+// The ingress wraps a forwarded error in Query. Preserve the exact availability
+// signal used by the HTTP handler without changing the wire format.
+fn forward_error(err: &RedDBError) -> String {
+    match err {
+        RedDBError::Query(msg) if msg == MIRROR_QUORUM_UNAVAILABLE => msg.clone(),
+        _ => err.to_string(),
     }
 }
 
