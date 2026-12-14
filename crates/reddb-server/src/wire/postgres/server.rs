@@ -844,6 +844,8 @@ where
             FrontendMessage::Bind(msg) => {
                 discard_until_sync = !handle_bind(
                     &mut stream,
+                    &runtime,
+                    auth_context.as_ref(),
                     &prepared_registry,
                     &prepared,
                     &mut portals,
@@ -1104,6 +1106,8 @@ fn missing_prepared_statement(name: &str) -> String {
 
 async fn handle_bind<S>(
     stream: &mut S,
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
@@ -1150,6 +1154,17 @@ where
     }
 
     let mut result_columns = stmt.result_columns.clone();
+    // Ordinary SELECTs normally discover their columns from the first result.
+    // Binary formats need the declared OIDs before Describe, even for no rows.
+    if result_columns.is_none() && msg.result_format_codes.iter().any(|code| *code != 0) {
+        if let Some(id) = stmt.prepared_id {
+            execute_with_pg_auth_context(auth_context, || {
+                prepared_registry.with_shape(id, |shape| {
+                    result_columns = super::returning::describe_table_fields(runtime, shape);
+                })
+            });
+        }
+    }
     if let Some(columns) = &mut result_columns {
         if let Err((code, message)) =
             super::returning::bind_formats(columns, &msg.result_format_codes)
@@ -3122,6 +3137,7 @@ where
         remaining_rows.min(max_rows as usize)
     };
     if let Some(columns) = result_columns {
+        let mut frame = Vec::new();
         for row in result
             .result
             .records
@@ -3131,9 +3147,10 @@ where
         {
             let fields = columns
                 .iter()
-                .map(|col| super::returning::encode(col, record_get(row, &col.name)))
-                .collect::<Result<Vec<_>, _>>()?;
-            write_frame(stream, &BackendMessage::DataRow(fields))
+                .map(|col| (Some(col), record_get(row, &col.name)));
+            super::returning::encode_row(&mut frame, fields)?;
+            stream
+                .write_all(&frame)
                 .await
                 .map_err(|err| err.to_string())?;
         }
@@ -3322,22 +3339,25 @@ pub(super) async fn emit_result_data_rows_range<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let columns: Vec<String> = if !result.columns.is_empty() {
-        result.columns.clone()
-    } else if let Some(first) = result.records.first() {
-        record_field_names(first)
+    let inferred;
+    let columns = if result.columns.is_empty() {
+        inferred = result
+            .records
+            .first()
+            .map(record_field_names)
+            .unwrap_or_default();
+        &inferred
     } else {
-        Vec::new()
+        &result.columns
     };
+    let mut frame = Vec::new();
     for record in result.records.iter().skip(row_offset).take(row_count) {
-        let fields: Vec<Option<Vec<u8>>> = columns
+        let fields = columns
             .iter()
             .enumerate()
-            .map(|(index, col)| {
-                result_column_value(record, index, col).and_then(value_to_pg_wire_bytes)
-            })
-            .collect();
-        write_frame(stream, &BackendMessage::DataRow(fields)).await?;
+            .map(|(index, col)| (None, result_column_value(record, index, col)));
+        super::returning::encode_row(&mut frame, fields).map_err(PgWireError::Protocol)?;
+        stream.write_all(&frame).await?;
     }
 
     Ok(())
@@ -4597,6 +4617,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extended_table_projection_honors_binary_bind_even_for_empty_results() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime
+            .execute_query("CREATE TABLE pg_binary (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO pg_binary (id) VALUES (42)")
+            .unwrap();
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handle_connection(
+                server_io,
+                runtime,
+                Default::default(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        });
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+        let sql = "SELECT id FROM pg_binary WHERE id = $1";
+        let oid = PgOid::Int4.as_u32();
+        write_frontend_frame(&mut client, b'P', parse_body("s", sql, &[oid])).await;
+        for id in [b"42", b"43"] {
+            let bind = bind_body("", "s", &[], &[Some(id.as_slice())], &[1]);
+            write_frontend_frame(&mut client, b'B', bind).await;
+            write_frontend_frame(&mut client, b'D', describe_body(b'P', "")).await;
+            write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+            write_frontend_frame(&mut client, b'S', Vec::new()).await;
+            let frames = read_until_ready(&mut client).await;
+            let tags = frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>();
+            let description = if id == b"42" {
+                assert_eq!(tags, b"12TDCZ");
+                assert_eq!(
+                    decode_data_row(&frames[3].1),
+                    [Some(42i32.to_be_bytes().to_vec())]
+                );
+                &frames[2].1
+            } else {
+                assert_eq!(tags, b"2TCZ");
+                &frames[1].1
+            };
+            assert_eq!(
+                decode_row_description(description),
+                [("id".to_owned(), oid)]
+            );
+            assert!(description.ends_with(&1i16.to_be_bytes()));
+        }
+        write_frontend_frame(&mut client, b'X', Vec::new()).await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn extended_repeated_execute_parses_prepared_shape_once() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         runtime
@@ -4629,6 +4704,8 @@ mod tests {
 
         handle_bind(
             &mut server_io,
+            &runtime,
+            None,
             &prepared_registry,
             &prepared,
             &mut portals,

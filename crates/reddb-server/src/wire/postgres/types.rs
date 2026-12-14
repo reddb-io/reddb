@@ -351,68 +351,64 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-/// Encode a `Value` as the UTF-8 text representation PG's text-mode
-/// protocol expects. Binary format is opt-in via a flag in the client's
-/// `Bind` message — we don't advertise binary support yet, so simple
-/// text encoding is sufficient for every supported client.
+/// Encode a `Value` as the UTF-8 text representation PG's text mode expects.
 ///
 /// Returns `None` for `Value::Null` (the caller emits a `-1` length).
 pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    append_text(&mut out, value)?;
+    Some(out)
+}
+
+/// Append directly to a DataRow. A NULL leaves the output unchanged.
+pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
+    use std::io::Write;
     match value {
-        Value::Null => None,
-        Value::Boolean(b) => Some((if *b { "t" } else { "f" }).as_bytes().to_vec()),
-        Value::Integer(n) => Some(n.to_string().into_bytes()),
-        Value::UnsignedInteger(n) => Some(n.to_string().into_bytes()),
-        Value::BigInt(n) => Some(n.to_string().into_bytes()),
-        Value::Float(f) => {
-            let text = if f.is_nan() {
-                "NaN".to_string()
-            } else if f.is_infinite() {
-                if f.is_sign_positive() {
-                    "Infinity"
-                } else {
-                    "-Infinity"
-                }
-                .to_string()
-            } else {
-                f.to_string()
-            };
-            Some(text.into_bytes())
+        Value::Null => return None,
+        Value::Boolean(b) => out.push(if *b { b't' } else { b'f' }),
+        Value::Integer(n) | Value::BigInt(n) => {
+            out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes())
         }
-        Value::Text(s) => Some(s.as_bytes().to_vec()),
+        Value::UnsignedInteger(n) => {
+            out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes())
+        }
+        Value::Float(f) if f.is_infinite() => {
+            if f.is_sign_negative() {
+                out.push(b'-');
+            }
+            out.extend_from_slice(b"Infinity");
+        }
+        Value::Float(f) => write!(out, "{f}").expect("write to Vec"),
+        Value::Text(s) => out.extend_from_slice(s.as_bytes()),
         Value::Array(values) => match super::arrays::encode_typed_array(values) {
-            Some(encoded) => Some(encoded),
-            None => Some(value.to_string().into_bytes()),
+            Some(encoded) => out.extend_from_slice(&encoded),
+            None => write!(out, "{value}").expect("write to Vec"),
         },
         Value::Vector(floats) => {
-            use std::fmt::Write as _;
-            let mut out = String::with_capacity(2 + floats.len() * 8);
-            out.push('[');
+            out.push(b'[');
             for (i, f) in floats.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
-                let _ = write!(out, "{f}");
+                write!(out, "{f}").expect("write to Vec");
             }
-            out.push(']');
-            Some(out.into_bytes())
+            out.push(b']');
         }
         Value::Blob(b) => {
             // PG bytea text format: `\xHEX...`. Two chars per byte.
-            let mut out = Vec::with_capacity(2 + b.len() * 2);
             out.extend_from_slice(b"\\x");
-            for byte in b {
-                out.extend_from_slice(format!("{byte:02x}").as_bytes());
-            }
-            Some(out)
+            let start = out.len();
+            out.resize(start + 2 * b.len(), 0);
+            hex::encode_to_slice(b, &mut out[start..]).expect("two hex digits per byte");
         }
-        Value::Json(bytes) => Some(bytes.clone()),
+        Value::Json(bytes) => out.extend_from_slice(bytes),
         Value::Timestamp(_) | Value::TimestampMs(_) => {
-            reddb_types::coerce::sql_timestamp_text(value).map(String::into_bytes)
+            out.extend_from_slice(reddb_types::coerce::sql_timestamp_text(value)?.as_bytes())
         }
         // Other values use their RedDB display representation.
-        other => Some(other.to_string().into_bytes()),
+        other => write!(out, "{other}").expect("write to Vec"),
     }
+    Some(())
 }
 
 #[cfg(test)]

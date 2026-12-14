@@ -20,6 +20,26 @@ cargo build --locked --bin red
 bash tests/pgwire_clients/run.sh
 ```
 
+## Local round-trip benchmark
+
+Run against one or two **disposable** local RedDB PG listeners with TLS
+disabled. Each connection uses the `reddb` database and user. The script
+creates, seeds and drops `pg_latency_items` on each server.
+
+```sh
+python -m pip install "psycopg[binary]"
+python tests/pgwire_clients/latency.py 15432 --out current.json
+python tests/pgwire_clients/latency.py 15432 15433 --text-only --out pair.json
+python tests/pgwire_clients/latency.py 15432 15433 --text-only --reverse --out reverse.json
+```
+
+The default run checks simple, extended, prepared text and prepared binary
+results over warm libpq connections. Use `--text-only` for a baseline that
+does not honor binary Bind requests. The script verifies values and formats
+outside the timed loop, alternates servers, discards two warmup groups and
+writes nanoseconds per operation for each group in port order. Compare the
+medians on an idle machine. Timing is informational and has no pass threshold.
+
 ## Array parameters and NetBird networks
 
 The real-client checks cover prepared `= ANY(...)` queries with Go `pgx`,
