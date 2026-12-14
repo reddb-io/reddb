@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -102,7 +103,7 @@ test('every indexed result resolves to a published documentation section', async
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
     const expected = ['reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
-      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
+      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'nano-esp32', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
@@ -318,6 +319,104 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await page.getByLabel('search', { exact: true }).getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
     await page.keyboard.press('Escape')
     await input.waitFor({ state: 'hidden' })
+  } finally { await page.close() }
+})
+
+test('Nano installer keeps USB disabled without a release or Web Serial', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  try {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'serial', { value: undefined }))
+    let images = []
+    await page.route('**/nano-esp32/firmware.json', route => route.fulfill({ json: images }))
+    await page.goto(url + 'guide/nano-esp32/')
+    await page.getByText(/No verified Nano/).waitFor()
+    assert.ok(await page.locator('#nano-install').isDisabled())
+    images = [{ version: '1.2.3', sha256: 'a'.repeat(64), md5: 'b'.repeat(32) }]
+    await page.reload()
+    await page.getByText(/Use Chrome or Edge/).waitFor()
+    assert.ok(await page.locator('#nano-erase').isDisabled())
+    assert.equal(await page.locator('#nano-release').getAttribute('href'), 'https://github.com/reddb-io/reddb/releases/tag/v1.2.3')
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  } finally { await page.close() }
+})
+
+test('Nano installer verifies firmware, target and readback before reporting success', async () => {
+  const page = await browser.newPage()
+  const bin = Buffer.alloc(16 * 1024 * 1024, 0xff)
+  bin[0x10100] = 0x42
+  const sha256 = createHash('sha256').update(bin).digest('hex')
+  const md5 = createHash('md5').update(bin).digest('hex')
+  try {
+    await page.route('**/nano-esp32/firmware.json', route => route.fulfill({ json: [
+      { version: '1.2.4', sha256: '0'.repeat(64), md5 }, { version: '1.2.3', sha256, md5 },
+    ] }))
+    await page.addInitScript(() => {
+      window.events = []
+      // Keep the repeated 16 MiB downloads out of the Playwright control connection.
+      const fetch = window.fetch
+      window.fetch = (path, options) => {
+        if (!/^\.\/1\.2\.[34]\.bin$/.test(path)) return fetch(path, options)
+        const bin = new Uint8Array(16 * 1024 * 1024).fill(0xff)
+        bin[0x10100] = 0x42
+        return Promise.resolve(new Response(bin))
+      }
+      Object.defineProperty(navigator, 'serial', { value: {
+        async requestPort() {
+          if (window.scenario === 'cancel') throw new DOMException('Cancelled', 'NotFoundError')
+          return { getInfo: () => ({}), close: async () => window.events.push('close') }
+        },
+      } })
+    })
+    await page.goto(url + 'guide/nano-esp32/')
+    await page.locator('#nano-erase:enabled').waitFor()
+    // Exercise the distributed esptool bundle, including compression and progress.
+    // Replace only the operations that need the physical board.
+    await page.evaluate(async md5 => {
+      const { ESPLoader } = await import('./esptool.js')
+      Object.assign(ESPLoader.prototype, {
+        async main() {
+          this.IS_STUB = true
+          this.FLASH_WRITE_SIZE = 16384
+          this.chip = { CHIP_NAME: window.scenario === 'chip' ? 'ESP32' : 'ESP32-S3', BOOTLOADER_FLASH_OFFSET: 0 }
+        },
+        async detectFlashSize() { return window.scenario === 'size' ? '4MB' : '16MB' },
+        async getSecurityInfo() { return { parsedFlags: {}, flashCryptCnt: window.scenario === 'protected' ? 1 : 0 } },
+        async eraseFlash() { window.events.push('erase') },
+        async flashDeflBegin(size, compressed, offset) {
+          window.events.push(['write', offset, size])
+          return Math.ceil(compressed / this.FLASH_WRITE_SIZE)
+        },
+        async flashDeflBlock() {},
+        async flashDeflFinish() {},
+        async flashMd5sum(offset, size) {
+          window.events.push(['verify', offset, size])
+          return window.scenario === 'readback' ? 'bad' : md5
+        },
+        async after() { window.events.push('reset') },
+      })
+    }, md5)
+    const consent = page.locator('#nano-erase')
+    const install = page.locator('#nano-install')
+    async function run(scenario, expected) {
+      await page.evaluate(value => { window.scenario = value; window.events = [] }, scenario)
+      assert.ok(await install.isDisabled())
+      await consent.check()
+      await install.click()
+      await page.locator('#nano-erase:enabled:not(:checked)').waitFor()
+      assert.match(await page.locator('#nano-status').innerText(), expected)
+      return page.evaluate(() => window.events)
+    }
+    assert.deepEqual(await run('cancel', /No port selected/), [])
+    assert.deepEqual(await run('hash', /SHA-256/), [])
+    await consent.check()
+    await page.locator('#nano-version').selectOption('1.2.3')
+    for (const failure of ['chip', 'size', 'protected']) {
+      assert.deepEqual(await run(failure, /Nothing was written/), ['close'])
+    }
+    const operations = ['erase', ['write', 0, 0x11000], ['verify', 0, bin.length]]
+    assert.deepEqual(await run('readback', /verification failed/), [...operations, 'close'])
+    assert.deepEqual(await run('ok', /1.2.3 installed and verified/), [...operations, 'reset', 'close'])
+    assert.equal(await page.locator('#nano progress').getAttribute('value'), '100')
   } finally { await page.close() }
 })
 
@@ -1340,7 +1439,7 @@ test('previous Guide bookmarks retain their query and heading under the section 
   try {
     for (const [oldPath, newPath] of [
       ['guide/', 'guide/getting-started/'], ['getting-started/', 'guide/getting-started/'],
-      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless']
+      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'nano-esp32', 'server', 'cluster', 'serverless']
         .map(slug => ['getting-started/' + slug + '/', 'guide/' + slug + '/']),
     ]) {
       await page.goto(url + oldPath + '?source=bookmark#content')

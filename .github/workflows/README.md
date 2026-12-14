@@ -108,8 +108,9 @@ Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
 
 Full CI and stable releases also call `nano-release.yml`. To exercise just
 the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with
-`nano_only=true`. The stable release requires the versioned firmware archive
-before creating the GitHub release. Its checksum is included in `SHA256SUMS`.
+`nano_only=true`. The stable release builds firmware in parallel. The optional
+`publish-nano` job attaches the archive and its own `.sha256` file after the
+GitHub release exists. No registry publication depends on this job.
 
 ## Platform switches
 

@@ -2,6 +2,9 @@ name: Build and verify Nano ESP32 firmware
 
 on:
   workflow_call:
+    outputs:
+      artifact:
+        value: ${{ jobs.firmware.outputs.artifact }}
     inputs:
       version:
         type: string
@@ -13,6 +16,10 @@ permissions:
 jobs:
   firmware:
     runs-on: ubuntu-24.04
+    # Only stable releases supply a version. Standalone CI must still fail loudly.
+    continue-on-error: ${{ inputs.version != '' }}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -55,7 +62,8 @@ jobs:
           grep -aFq "REDB_MCU_VERSION $VERSION" "build/$name.bin"
           tar -czf "$RUNNER_TEMP/nano-dist/reddb-nano-esp32-$VERSION.tar.gz" \
             "build/$name.bin" "build/$name.elf" partitions.csv README.md
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nano-esp32-firmware
           path: ${{ runner.temp }}/nano-dist/reddb-nano-esp32-*.tar.gz

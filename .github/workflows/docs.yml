@@ -23,7 +23,8 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: inputs.release_tag == ''
+        with:
+          persist-credentials: false
       - name: Select the latest stable release and verify its site
         env:
           GH_TOKEN: ${{ github.token }}
@@ -47,6 +48,13 @@ jobs:
           DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
           DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
           DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+
+      - name: Stage verified Nano images for same-origin Web Serial downloads
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/stage_nano.py
 
       - name: Upload artifact
         if: github.ref == 'refs/heads/main'
