@@ -3,7 +3,7 @@ use std::hint::black_box;
 use reddb_rql::{
     ast::QueryExpr,
     modes::{detect_mode, parse_multi, QueryMode},
-    parse, parse_frontend, FrontendStatement, Lexer, Token,
+    parse, parse_frontend, FrontendStatement, InsertRowBuffers, Lexer, Token,
 };
 
 pub fn lex(sql: &str) {
@@ -17,7 +17,7 @@ pub fn lex(sql: &str) {
     }
 }
 
-type Measure = fn(&str, &str, &str, fn(&str));
+type Measure = fn(&str, &str, &str, &mut dyn FnMut(&str));
 
 pub fn for_each(measure: Measure) {
     // The Windows main stack is too small for the debug INSERT parser.
@@ -83,14 +83,14 @@ fn run_cases(measure: Measure) {
             assert!(valid, "unexpected query shape for {name}");
         }
 
-        measure(name, sql, "detect_mode", |s| {
+        measure(name, sql, "detect_mode", &mut |s| {
             black_box(detect_mode(s));
         });
-        measure(name, sql, "lexer", lex);
-        measure(name, sql, "parse", |s| {
+        measure(name, sql, "lexer", &mut lex);
+        measure(name, sql, "parse", &mut |s| {
             black_box(parse(s).expect("parse"));
         });
-        measure(name, sql, "parse_multi", |s| {
+        measure(name, sql, "parse_multi", &mut |s| {
             black_box(parse_multi(s).expect("parse_multi"));
         });
         // WITH is handled by parse. parse_frontend has no CTE prelude.
@@ -99,8 +99,18 @@ fn run_cases(measure: Measure) {
                 matches!(parse_frontend(sql), Ok(FrontendStatement::Sql(_))),
                 "{name}"
             );
-            measure(name, sql, "parse_frontend", |s| {
+            measure(name, sql, "parse_frontend", &mut |s| {
                 black_box(parse_frontend(s).expect("parse_frontend"));
+            });
+        }
+        if name == "insert100" {
+            let mut buffers = InsertRowBuffers::default();
+            measure(name, sql, "parse_reuse", &mut |s| {
+                let parsed = black_box(buffers.parse(s).expect("parse_reuse"));
+                let QueryExpr::Insert(insert) = parsed.query else {
+                    panic!("expected an INSERT");
+                };
+                buffers.recycle(insert);
             });
         }
     }

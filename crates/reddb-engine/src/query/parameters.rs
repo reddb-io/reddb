@@ -405,6 +405,16 @@ pub fn bind(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamEr
     bind_validated_parameters(expr, params, !indices.is_empty())
 }
 
+/// The local executor owns the parsed AST. Validate even with no supplied
+/// parameters, then keep its rows instead of cloning the entire statement.
+pub(super) fn bind_owned(expr: QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamError> {
+    if !params.is_empty() {
+        return bind(&expr, params);
+    }
+    validate(&collect_indices(&expr), 0)?;
+    Ok(expr)
+}
+
 /// A stored-function statement may use only a subset of its function's arguments.
 /// The function signature owns arity; individual references still need bounds checks.
 #[doc(hidden)]

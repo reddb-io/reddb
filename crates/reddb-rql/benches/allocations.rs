@@ -41,7 +41,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-fn measure(sql: &str, run: fn(&str)) -> [usize; 3] {
+fn measure(sql: &str, run: &mut dyn FnMut(&str)) -> [usize; 3] {
     ALLOCS.store(0, Relaxed);
     REALLOCS.store(0, Relaxed);
     REQUESTED.store(0, Relaxed);
@@ -56,14 +56,14 @@ fn measure(sql: &str, run: fn(&str)) -> [usize; 3] {
 fn main() {
     // Scan through EOF, including range dots and parameters, without building a token Vec.
     let numbers = "SELECT 0, 9223372036854775807, 12.5, 1e+2, 3.25E-5, $1, 1..5";
-    assert_eq!(measure(numbers, common::lex), [0; 3], "numeric tokens");
+    assert_eq!(measure(numbers, &mut common::lex), [0; 3], "numeric tokens");
     for input in [
         "'São Paulo e região'",
         "\"nome da coleção\"",
         "identifier_longer_than_the_keyword_stack_buffer_123456789",
         "identificador_com_acentuação",
     ] {
-        let [allocs, reallocs, bytes] = measure(input, common::lex);
+        let [allocs, reallocs, bytes] = measure(input, &mut common::lex);
         assert!(
             allocs <= 1 && reallocs == 0 && bytes <= input.len(),
             "{input}"
@@ -84,7 +84,7 @@ fn main() {
         ),
     ] {
         assert_eq!(detect_mode(input), expected, "{input}");
-        let counts = measure(input, |s| {
+        let counts = measure(input, &mut |s| {
             black_box(detect_mode(s));
         });
         assert_eq!(counts, [0; 3], "detect_mode allocated for {input}");
@@ -103,6 +103,21 @@ fn main() {
             );
         }
         let [allocs, reallocs, requested_bytes] = counts;
+        if stage == "parse_reuse" {
+            // Lexer strings, column list and at most one shared text per row.
+            assert!(allocs <= 104 + 1 + 100 && reallocs == 0, "{counts:?}");
+            // No text cache hits needed to prove all 200 row buffers are reused.
+            let numbers = format!(
+                "INSERT INTO products VALUES (1, 2, 3){}",
+                ",(1, 2, 3)".repeat(99)
+            );
+            run(&numbers);
+            let [allocs, reallocs, _] = measure(&numbers, run);
+            assert!(
+                allocs <= 1 && reallocs == 0,
+                "only the table name may allocate"
+            );
+        }
         if case == "insert100" && matches!(stage, "parse" | "parse_multi" | "parse_frontend") {
             // 104 lexer strings, 3 outer Vecs and, per row, 2 Vecs and at
             // most one Arc<str>. Allow every short-text cache lookup to miss.
