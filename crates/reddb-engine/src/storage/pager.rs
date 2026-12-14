@@ -2443,19 +2443,20 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 // that was not published. A store with 173 tables paid one
                 // frame for every 63 of those, most of a second on its disk.
                 // The catalog root, the page the manifest will name, keeps
-                // its frame. The frames borrow their pages: a flush must not
-                // hold a second copy of its batch.
+                // its frame. Group adjacent unguarded homes in bounded runs.
                 let mut guarded: Vec<(u32, &Page)> = Vec::new();
+                let mut direct = Vec::new();
                 for (id, page) in pages {
                     if page.page_type().ok() != Some(PageType::Header)
                         && (self.wal.unpublished_reservation(*id)
                             || self.wal.unpublished_overwrite(*id))
                     {
-                        pager_io::write_page(&mut *file, *id, page)?;
+                        direct.push((*id, page));
                     } else {
                         guarded.push((*id, page));
                     }
                 }
+                pager_io::write_unpublished_pages(&mut *file, &direct)?;
                 Ok(pager_io::write_pages(&mut *file, &guarded, true)?)
             } else {
                 Ok(pager_io::write_pages(&mut *file, pages, false)?)

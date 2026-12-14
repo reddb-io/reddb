@@ -3105,6 +3105,23 @@ impl RedDb for GrpcRuntime {
         }))
     }
 
+    async fn exchange_replica_volumes(
+        &self,
+        request: Request<crate::grpc::proto::ReplicaVolume>,
+    ) -> Result<Response<crate::grpc::proto::ReplicaVolumes>, Status> {
+        if self.auth_store.is_enabled()
+            && authorized_principal(&request)?.to_string() != request.get_ref().node_id
+        {
+            return Err(Status::permission_denied("replica identity mismatch"));
+        }
+        let runtime = self.runtime.clone();
+        let report = request.into_inner();
+        tokio::task::spawn_blocking(move || runtime.exchange_volumes(report))
+            .await
+            .map_err(|_| Status::internal("volume observation unavailable"))?
+            .map(Response::new)
+    }
+
     async fn topology(
         &self,
         request: Request<TopologyRequest>,

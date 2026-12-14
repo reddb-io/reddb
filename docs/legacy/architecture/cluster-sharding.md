@@ -329,6 +329,148 @@ Interrupted moves fail safe: the target is promoted only if its persisted
 catch-up position covers the range commit watermark. Otherwise the catalog stays
 unchanged and the old owner remains authoritative.
 
+### Placing hot mirrors on separate hosts
+
+When several members share a physical host, configure the same member-to-host
+map on every member before startup. Include future members before joining them.
+For example, six members share three hosts here.
+
+```sh
+export REDDB_CLUSTER_FAILURE_DOMAINS=node-1=pi01,node-2=pi01,node-3=pi02,node-4=pi02,node-5=pi03,node-6=pi03
+```
+
+At RF 3, initial hash placement prefers one copy per host. Repair prefers a
+missing host. A full `POST /cluster/rebalance` with an empty JSON object can
+replace colocated hot mirrors on existing ranges, even when member loads are
+balanced. Inspect `owner_id` and `hot_mirror_replicas` in `GET /cluster/topology`
+after the move. A targeted owner transfer can temporarily leave copies together.
+
+Without a voter list the map is local startup configuration. RedDB does not discover Kubernetes host
+assignments or enforce agreement between members. Unmapped members share one
+unknown domain. With too few domains, RedDB keeps the requested number of
+copies on distinct members when possible. A missing map preserves node-based
+placement. An invalid map logs a warning and falls back to node-based placement.
+This policy does not change quorum or cold archive placement.
+
+### Automatic admission with a fixed voting set
+
+Use this opt-in mode for a new sharded cluster with stable, predeclared
+addresses. Set the same inventory on every member, including future workers.
+Set `REDDB_NODE_ID` separately on each member and supply the same nonempty
+`REDDB_SUPERVISOR_SHARED_SECRET` from a secret store. Protect the transport
+and the administrative endpoints. The inventory hash detects configuration
+differences and does not authenticate an individual machine.
+
+```sh
+export REDDB_TOPOLOGY=cluster REDDB_CLUSTER_ID=lab
+export REDDB_CLUSTER_PEERS='a=grpc=http://a:55055;http=http://a:5000;redwire=a:5050,b=grpc=http://b:55055;http=http://b:5000;redwire=b:5050,c=grpc=http://c:55055;http=http://c:5000;redwire=c:5050,d=grpc=http://d:55055;http=http://d:5000;redwire=d:5050'
+export REDDB_CLUSTER_VOTERS=a,b,c
+export REDDB_CLUSTER_FAILURE_DOMAINS=a=h1/d1,b=h2/d2,c=h3/d3,d=h4/d4
+export REDDB_CLUSTER_REPLICATION_FACTOR=3 REDDB_CLUSTER_COMMIT_POLICY=quorum
+export REDDB_SUPERVISOR_HEARTBEAT_MS=120 REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS=800
+export REDDB_SUPERVISOR_LEASE_WINDOW_MS=1100 REDDB_CLUSTER_FAILOVER_MS=2000
+export REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS=1600 REDDB_SUPERVISOR_ELECTION_JITTER_MS=300
+```
+
+Voters also store data. Use an odd number of at least three, on different
+hosts, sufficient for the initial RF. A worker contributes to range replication
+according to placement and never changes the voting majority. Disk IDs are
+optional and globally scoped. Multiple pods on one host still share a failure
+domain even with independent disks. Do not reuse a disk ID across hosts.
+
+Start the voters, then start `d`. The leader probes pending addresses in
+rotation and commits matching members through the control log. It repairs
+copies before balancing stable members. A returning member with the same ID
+should keep the same endpoint. Keep voter storage durable. Changing the voter
+set, replacing a voter with an empty disk, and rolling between different
+inventories are outside this protocol. Omitting `REDDB_CLUSTER_VOTERS` keeps
+the existing manual admission mode.
+
+The timing example is for a local network. Configure heartbeat < safety margin
+< lease window < unreachable threshold and election timeout >= lease window.
+Allow for storage stalls and network jitter. The threshold starts recovery and
+does not bound its completion time.
+
+### Operator topology across deployments
+
+Request `GET /cluster/status?members=1` with operator read access. The optional
+`topology` object has `version: 1`, `kind`, `group_id`, `node_id` (the observer)
+and `nodes`. Keep older routing consumers on their existing endpoints.
+
+| Kind | Group identifier | Node roles |
+| --- | --- | --- |
+| `standalone` | Local node ID | `standalone` |
+| `replicated` | Current primary ID, unknown until first exchange on replicas | `primary`, `replica` |
+| `sharded` | Cluster ID | `member`, `witness` |
+
+A primary change can change the replicated group ID. Refresh trust when this
+happens. Each node has `node_id` and `role`. Optional fields include `http_addr`,
+`ready`, `age_ms`, `volume_total_bytes` and `volume_available_bytes`. Missing or
+null measurements mean unknown. Zero available bytes means full. A shared volume
+may appear on multiple machines. Never add these numbers to infer usable space.
+
+Registered replicas exchange local samples with the primary about every two
+seconds using the replication stream permission. The primary returns the group
+view, including sibling replicas. Remote volume observations expire after eight
+seconds. Managed shard probes expire after five seconds. These samples neither
+acknowledge WAL nor authorize writes. Continue checking the replication link
+and the target's own readiness before use.
+
+For manual promotion in a Primary/Replica deployment, leave
+`REDDB_SUPERVISOR_PEERS` unset on all members. Configuring that variable
+activates the existing HA supervisor, which can elect a new primary. A lost
+connection alone cannot establish that the former primary stopped accepting
+writes. Fence the former primary and verify the intended replica's committed
+position before issuing a manual promotion. Topology polling and changing a
+client's entry point never issue a promotion.
+
+In red-ui, **Cluster → Live topology → Entry failover** accepts trusted external
+HTTP origins for the current session, including Docker port mappings. An
+explicitly trusted origin may receive the current bearer token. Anonymous
+sharded sessions can discover advertised entries with the same scheme and host.
+The client verifies the group, reciprocal membership, role and readiness before
+switching. A replica remains read-only. The client never automatically resends
+SQL after losing contact. Use the range catalog for sharded placement.
+
+### Client discovery and failover contract
+
+- Use stable seeds to request `GET /cluster/topology`. Check `cluster_id`
+  before updating a cache. Peer DNS must work during startup. Use
+  `/health/live` to monitor the process and `/health/ready` for client traffic.
+  In managed mode readiness requires local admission and a valid lease.
+  A ready router can own zero ranges.
+- Managed HTTP responses add `pending_members` (IDs), `admitted` and
+  `lease_valid` (both local to the responding node). Peer objects add
+  `control_voter`, `host_id` and optional `disk_id`. Absent fields on older
+  servers mean unknown. The peer list describes membership, not reachability.
+  The topology protobuf and RedWire redirect encoding are unchanged.
+- For hash routing use the collection, slot interval `[slot_start, slot_end)`,
+  `range_id`, `owner_id`, owner endpoint for the transport, and
+  `ownership_epoch`. Refresh on redirects, endpoint failure and periodically.
+  The root `catalog_version` is not a unique revision of the response.
+  Adding a peer or moving one range may leave it unchanged. Compare the
+  member list and individual range epochs and versions even on a tie.
+  Do not regress an epoch or combine ranges from different snapshots.
+  Hot mirrors are replication targets. The supervisor leader coordinates
+  placement. Neither role establishes which member accepts a range write.
+- On HTTP 421 with `code=MOVED`, consume the `moved` hint, refresh topology
+  and bound redirects. On transport loss refresh from another ready seed.
+  Only replay a safe read or a request known to have been rejected before
+  execution. A disconnected write or HTTP 504 `commit_uncertain` needs
+  reconciliation. Never replay a transaction or arbitrary write automatically.
+- Primary/Replica keeps its own discovery and promotion protocol. A sharded
+  supervisor election does not promote a database-wide Primary. Clients
+  must select the appropriate routing mode explicitly.
+
+Client regression case from a six-to-seven member expansion, with hash slots
+9557 through 10921 for `clientes/8`. A cache keyed solely on the root version
+would keep sending writes to node-6 after the transfer.
+
+| Peers | Root catalog version | Range version | Ownership epoch | Owner |
+| --- | --- | --- | --- | --- |
+| 6 | 4 | 2 | 2 | node-6 |
+| 7 | 4 | 4 | 3 | node-7 |
+
 ## Properties
 
 The cluster sharding model is designed around these properties:

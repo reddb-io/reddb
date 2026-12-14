@@ -67,6 +67,63 @@ async fn wait_until_count(runtime: &RedDBRuntime, sql: &str, expected: usize, ti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    let (port, task) = spawn_grpc(primary);
+    wait_for_port(port).await;
+
+    // Drop live sockets after startup, keeping the same idle primary and slot.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", proxy.local_addr().unwrap());
+    let cut = Arc::new(tokio::sync::Notify::new());
+    let trigger = Arc::clone(&cut);
+    let relay = tokio::spawn(async move {
+        let mut sockets = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = cut.notified() => sockets.abort_all(),
+                accepted = proxy.accept() => {
+                    let (mut down, _) = accepted.unwrap();
+                    sockets.spawn(async move {
+                        let mut up = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                            .await
+                            .unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                    });
+                }
+            }
+        }
+    });
+    let replica = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_replication(ReplicationConfig::replica(endpoint)),
+        )
+        .expect("replica")
+    })
+    .await
+    .unwrap();
+    let wait_healthy = async |expected: u64| {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while replica.replication_reconnects_count() != expected
+                || replica.replica_apply_health().as_deref() != Some("healthy")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("idle replica must confirm the link before the 30s WAL wait");
+    };
+    wait_healthy(0).await;
+    trigger.notify_one();
+    wait_healthy(1).await;
+    relay.abort();
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path_a = dir.path().join("node_a.rdb");

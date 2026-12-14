@@ -66,12 +66,14 @@ fn replacement(
 }
 
 /// Count primaries and mirrors across the whole catalog even for a filtered
-/// request. Each move must strictly decrease the sum of squared copy counts.
+/// request. Improve physical spread first. At equal spread each move must
+/// strictly decrease the sum of squared copy counts.
 fn next_mirror_move(
     catalog: &ShardOwnershipCatalog,
     peers: &[String],
     filter: Option<&str>,
     attempted: &BTreeMap<String, BTreeSet<u64>>,
+    domains: &FailureDomains,
 ) -> Option<(ClusterBackfillRangeRequest, RangeOwnership)> {
     let mut copies: BTreeMap<_, usize> = peers
         .iter()
@@ -83,7 +85,7 @@ fn next_mirror_move(
             *copies.get_mut(id)? += 1;
         }
     }
-    let mut best_gap = 1;
+    let mut best_score = (false, 1);
     let mut best = None;
     for range in catalog.entries() {
         let name = range.collection().as_str();
@@ -93,26 +95,26 @@ fn next_mirror_move(
         {
             continue;
         }
-        let Some(from) = range
-            .hot_mirror_replicas()
-            .iter()
-            .max_by_key(|id| copies[*id])
-        else {
-            continue;
-        };
-        let Some((to, load)) = copies
-            .iter()
-            .filter(|(id, _)| range.role_of(id) == RangeRole::NoCopy)
-            .min_by_key(|(_, load)| **load)
-        else {
-            continue;
-        };
-        let gap = copies[from].saturating_sub(*load);
-        if gap > best_gap {
+        for from in range.hot_mirror_replicas().iter().rev() {
+            let candidate = copies
+                .iter()
+                .filter(|(id, _)| range.role_of(id) == RangeRole::NoCopy)
+                .filter_map(|(to, load)| {
+                    let improves = domains.move_score(range, from, to)?;
+                    Some((to, improves, *load))
+                })
+                .min_by_key(|(_, improves, load)| (!improves, *load));
+            let Some((to, improves, load)) = candidate else {
+                continue;
+            };
+            let score = (improves, copies[from].saturating_sub(load));
+            if score <= best_score {
+                continue;
+            }
             let Some(updated) = replacement(range, from, to) else {
                 continue;
             };
-            best_gap = gap;
+            best_score = score;
             best = Some((
                 ClusterBackfillRangeRequest {
                     collection: name.to_string(),
@@ -150,9 +152,13 @@ impl LiveClusterCoordinator {
                     break;
                 }
             }
-            let Some((req, expected)) =
-                next_mirror_move(&self.catalog.read(), peers, filter, &attempted)
-            else {
+            let Some((req, expected)) = next_mirror_move(
+                &self.catalog.read(),
+                peers,
+                filter,
+                &attempted,
+                &self.failure_domains,
+            ) else {
                 break;
             };
             attempted
@@ -315,6 +321,36 @@ mod tests {
     }
 
     #[test]
+    fn rebalance_repairs_shared_hosts_even_when_copy_counts_differ_by_only_one() {
+        let peers = ["a", "b", "c", "d"].map(str::to_owned);
+        let domains = FailureDomains::parse("a=1,b=1,c=2,d=3").unwrap();
+        let mut catalog = ShardOwnershipCatalog::new();
+        let range = RangeOwnership::establish(
+            CollectionId::new("orders").unwrap(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Min, RangeBound::Max).unwrap(),
+            node_identity_for_id("a"),
+            ["b", "c"].map(node_identity_for_id),
+            PlacementMetadata::with_replication_factor(3),
+        );
+        catalog.apply_update(range).unwrap();
+        let moves = BTreeMap::new();
+        let (req, updated) = next_mirror_move(&catalog, &peers, None, &moves, &domains).unwrap();
+        assert_eq!(req.replace_mirror_id, "b");
+        assert_eq!(req.target_node_id, "d");
+        assert!(domains
+            .move_score(
+                &updated,
+                &node_identity_for_id("c"),
+                &node_identity_for_id("b")
+            )
+            .is_none());
+        catalog.apply_update(updated).unwrap();
+        assert!(next_mirror_move(&catalog, &peers, None, &moves, &domains).is_none());
+    }
+
+    #[test]
     fn balance_counts_all_collections_but_only_moves_eligible_filtered_mirrors() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
         let mut catalog = ShardOwnershipCatalog::new();
@@ -331,9 +367,11 @@ mod tests {
             catalog.apply_update(range).expect("place");
         }
         let mut attempted = BTreeMap::new();
-        assert!(next_mirror_move(&catalog, &peers[..3], None, &attempted).is_none());
-        let (req, updated) = next_mirror_move(&catalog, &peers, Some("orders"), &attempted)
-            .expect("filtered mirror move");
+        let domains = FailureDomains::default();
+        assert!(next_mirror_move(&catalog, &peers[..3], None, &attempted, &domains).is_none());
+        let (req, updated) =
+            next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains)
+                .expect("filtered mirror move");
         assert_eq!(req.collection, "orders");
         assert_eq!(req.target_node_id, "d");
         let old = catalog
@@ -351,8 +389,8 @@ mod tests {
         let degraded = old.update_replicas([from.clone()]);
         assert!(replacement(&degraded, &from, &node_identity_for_id("d")).is_none());
         attempted.insert(req.collection, BTreeSet::from([req.range_id]));
-        assert!(next_mirror_move(&catalog, &peers, Some("orders"), &attempted).is_none());
+        assert!(next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains).is_none());
         catalog.apply_update(updated).expect("swap");
-        assert!(next_mirror_move(&catalog, &peers, None, &attempted).is_some());
+        assert!(next_mirror_move(&catalog, &peers, None, &attempted, &domains).is_some());
     }
 }

@@ -386,11 +386,14 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
             assert_eq!(status, 204, "ingress {index}: {body}");
+            // Each POST drops its own HTTP runtime. A cached forwarding
+            // channel must still reach the owner on the next request.
             let mut invalid = request;
             invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &invalid, &headers);
-            assert_eq!(status, 400, "{body}");
+            assert_eq!(status, 400, "ingress {index}: {body}");
+            assert!(body.contains("timestamp must be non-negative"), "{body}");
             let (status, body) = prometheus::post_remote_write(rt, "telemetry", &invalid);
             assert_eq!(status, 400, "{body}");
         })
@@ -437,6 +440,67 @@ fn read_count_star(runtime: &RedDBRuntime, table: &str) -> i64 {
         }
     }
     panic!("no integer count column in result: {:?}", res.result.records);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn former_owner_resumes_mirroring_after_each_range_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 1).await;
+    let execute = |rt: RedDBRuntime, sql: String| {
+        tokio::task::spawn_blocking(move || exec_sql(&rt, &sql).unwrap())
+    };
+    execute(
+        nodes[0].runtime.clone(),
+        "CREATE TABLE handoff (id BIGINT PRIMARY KEY, v TEXT) PARTITION BY HASH (id)".into(),
+    )
+    .await
+    .unwrap();
+    let coll = CollectionId::new("handoff").unwrap();
+    let leader = nodes
+        .iter()
+        .find(|n| n.supervisor.is_control_leader())
+        .unwrap();
+    for (round, owner) in [0, 1, 2, 0].into_iter().enumerate() {
+        let target = &nodes[owner];
+        if round > 0 {
+            leader
+                .coordinator
+                .rebalance_range_online("handoff", 1, &target.node_id)
+                .await
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !nodes.iter().all(|n| {
+            n.coordinator
+                .catalog_snapshot()
+                .route_shard_key(&coll, b"1")
+                .is_some_and(|r| r.owner().as_str() == format!("CN={}", target.node_id))
+        }) {
+            assert!(Instant::now() < deadline, "ownership did not converge");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        execute(
+            target.runtime.clone(),
+            format!("INSERT INTO handoff (id, v) VALUES ({round}, 'value')"),
+        )
+        .await
+        .unwrap();
+        // Quorum alone can hide one former owner waiting on its own earlier writes.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for n in &nodes {
+            while n.coordinator.local_range_applied_lsn("handoff", 1) < round as u64 + 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} stalled in round {round}",
+                    n.node_id
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    for n in nodes {
+        n.kill();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

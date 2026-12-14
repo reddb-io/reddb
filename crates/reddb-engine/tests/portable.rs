@@ -1324,6 +1324,77 @@ fn portable_storage_conformance() {
 }
 
 #[test]
+fn checkpoint_combines_only_adjacent_unpublished_pages() {
+    use reddb_engine::storage::{
+        page::{PageType, PAGE_SIZE},
+        pager::{Pager, PagerConfig, WalBarrier},
+    };
+    struct Reserved;
+    impl WalBarrier for Reserved {
+        fn flush_until(&self, _: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn unpublished_reservation(&self, _: u32) -> bool {
+            true
+        }
+    }
+    let pager = Pager::open_owned(
+        pager::MemoryFile::default(),
+        "runs.rdb".into(),
+        PagerConfig::default(),
+        Reserved,
+        true,
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+        ids.push(page.page_id());
+        pager.write_page(page.page_id(), page).unwrap();
+    }
+    pager.sync().unwrap();
+    let gap = ids[2] as usize * PAGE_SIZE;
+    let original = pager
+        .with_file(|f| {
+            f.operations.borrow_mut().clear();
+            f.bytes.borrow()[gap..gap + PAGE_SIZE].to_vec()
+        })
+        .unwrap();
+    for i in [4, 0, 3, 1] {
+        let mut page = pager.read_page(ids[i]).unwrap();
+        page.set_lsn(10 + i as u64);
+        pager.write_page(ids[i], page).unwrap();
+    }
+    pager.sync().unwrap();
+    pager
+        .with_file(|f| {
+            let ops = f.operations.borrow();
+            for i in [0, 3] {
+                let offset = u64::from(ids[i]) * PAGE_SIZE as u64;
+                assert!(
+                    ops.contains(&pager::Operation::Write(offset, 2 * PAGE_SIZE)),
+                    "{ops:?}"
+                );
+            }
+            assert_eq!(ops.last(), Some(&pager::Operation::Sync));
+            assert_eq!(f.bytes.borrow()[gap..gap + PAGE_SIZE], original);
+            let start = u64::from(ids[0]) * PAGE_SIZE as u64;
+            f.fail_write_range = Some(start..start + 1);
+        })
+        .unwrap();
+
+    // A short write in a combined run must fence all later writes until recovery.
+    for &id in &ids[..3] {
+        let mut page = pager.read_page(id).unwrap();
+        page.set_lsn(20);
+        pager.write_page(id, page).unwrap();
+    }
+    assert!(pager.sync().is_err());
+    assert!(pager.check_writeback_available().is_err());
+    assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
+}
+
+#[test]
 fn portable_pager_io_conformance() {
     for (name, run) in pager::CASES {
         eprintln!("{name}");
