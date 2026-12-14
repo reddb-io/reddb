@@ -2,7 +2,7 @@
 //!
 //! Every concrete failure path from the Grimms-showcase feedback files
 //! (`feedbacks.md` and `feedbacks-new.md`) is enumerated in
-//! `docs/conformance/public-surface-contract-matrix.md` under the
+//! `docs/legacy/conformance/public-surface-contract-matrix.md` under the
 //! "Feedback Scenario Coverage" section as `FB-OLD-NN` and `FB-NEW-NN`.
 //! This module owns one named regression test per FB-ID so that the
 //! suite carries permanent coverage of every reported user pain point.
@@ -30,7 +30,8 @@ use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
 
-const MATRIX: &str = include_str!("../../../docs/conformance/public-surface-contract-matrix.md");
+const MATRIX: &str =
+    include_str!("../../../docs/legacy/conformance/public-surface-contract-matrix.md");
 
 // ---------- shared helpers ----------
 

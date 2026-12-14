@@ -72,6 +72,9 @@ public class Url private constructor(
             if (uri in EMBEDDED_MEMORY_ALIASES) {
                 return Url(uri, Kind.EMBEDDED_MEMORY)
             }
+            if (uri == "tmp:" || uri == "tmp://") {
+                return Url(uri, Kind.EMBEDDED_FILE, path = "tmp://")
+            }
             if (uri.startsWith("red:///")) {
                 val path = uri.substring("red://".length) // keeps leading '/'
                 return Url(uri, Kind.EMBEDDED_FILE, path = path)
@@ -88,6 +91,10 @@ public class Url private constructor(
             }
 
             val scheme = schemeOf(uri)
+            require(scheme != "content") {
+                "For Android content:// URIs, use ContentResolver to copy the .rdb to a local file, " +
+                    "then open its file:// URI."
+            }
             val kind = kindFromScheme(scheme)
                 ?: throw IllegalArgumentException(
                     "unsupported URI scheme: '$scheme' in '$uri'." +

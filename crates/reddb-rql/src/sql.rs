@@ -243,19 +243,6 @@ mod tests {
         parser.parse_sql_command()
     }
 
-    #[test]
-    fn temporary_table_as_select_keeps_a_typed_source() {
-        let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS copied AS SELECT $1::INT AS value";
-        let QueryExpr::CreateTable(table) = expr(sql) else {
-            panic!("expected a CREATE TABLE statement");
-        };
-        assert!(table.temporary && table.if_not_exists);
-        assert!(table.columns.is_empty());
-        let source = table.as_select.expect("expected a CTAS source");
-        assert_eq!(source.sql, "SELECT $1::INT AS value");
-        assert!(matches!(*source.query, QueryExpr::Table(_)));
-    }
-
     fn assert_text(value: &Value, expected: &str) {
         match value {
             Value::Text(text) => assert_eq!(text.as_ref(), expected),
@@ -1306,6 +1293,22 @@ mod tests {
         assert!(sql_command_result("BEGIN ISOLATION LEVEL READ").is_err());
         assert!(sql_command_result("BEGIN ISOLATION LEVEL REPEATABLE").is_err());
         assert!(sql_command_result("BEGIN ISOLATION LEVEL CHAOS").is_err());
+        for input in [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            "START TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ",
+        ] {
+            assert!(matches!(
+                sql_command(input),
+                SqlCommand::TransactionControl(TxnControl::BeginReadOnly(Some(
+                    IsolationLevel::SnapshotIsolation
+                )))
+            ));
+        }
+        assert!(matches!(
+            sql_command("BEGIN READ ONLY READ WRITE"),
+            SqlCommand::TransactionControl(TxnControl::Begin(None))
+        ));
+        assert!(sql_command_result("BEGIN READ ONLY,").is_err());
     }
 
     #[test]
@@ -1735,7 +1738,10 @@ impl FrontendStatement {
 }
 
 pub fn parse_frontend(input: &str) -> Result<FrontendStatement, ParseError> {
-    let mut parser = Parser::new(input)?;
+    finish_frontend(Parser::new(input)?)
+}
+
+pub(crate) fn finish_frontend(mut parser: Parser<'_>) -> Result<FrontendStatement, ParseError> {
     let statement = parser.parse_frontend_statement()?;
     if !parser.check(&Token::Eof) {
         return Err(ParseError::new(
@@ -1996,6 +2002,43 @@ impl SqlCommand {
 }
 
 impl<'a> Parser<'a> {
+    fn parse_begin_isolation_level(&mut self) -> Result<IsolationLevel, ParseError> {
+        if self.consume_ident_ci("READ")? {
+            if self.consume_ident_ci("UNCOMMITTED")? {
+                return Ok(IsolationLevel::ReadUncommitted);
+            }
+            if self.consume_ident_ci("COMMITTED")? {
+                return Ok(IsolationLevel::ReadCommitted);
+            }
+            return Err(ParseError::expected(
+                vec!["UNCOMMITTED", "COMMITTED"],
+                self.peek(),
+                self.position(),
+            ));
+        }
+        if self.consume_ident_ci("REPEATABLE")? {
+            if !self.consume_ident_ci("READ")? {
+                return Err(ParseError::expected(
+                    vec!["READ"],
+                    self.peek(),
+                    self.position(),
+                ));
+            }
+            return Ok(IsolationLevel::SnapshotIsolation);
+        }
+        if self.consume_ident_ci("SNAPSHOT")? {
+            return Ok(IsolationLevel::SnapshotIsolation);
+        }
+        if self.consume_ident_ci("SERIALIZABLE")? {
+            return Ok(IsolationLevel::Serializable);
+        }
+        Err(ParseError::expected(
+            vec!["READ", "REPEATABLE", "SNAPSHOT", "SERIALIZABLE"],
+            self.peek(),
+            self.position(),
+        ))
+    }
+
     fn parse_events_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect_ident()?; // EVENTS
         if self.consume_ident_ci("STATUS")? {
@@ -2986,16 +3029,6 @@ impl<'a> Parser<'a> {
         let pos = self.position();
         self.advance()?;
 
-        if self.consume_ident_ci("TEMP")? || self.consume_ident_ci("TEMPORARY")? {
-            self.expect(Token::Table)?;
-            let QueryExpr::CreateTable(table) =
-                self.parse_create_table_body_with_persistence(true)?
-            else {
-                unreachable!("CREATE TABLE body must produce a table");
-            };
-            return Ok(SqlCommand::CreateTable(table));
-        }
-
         // CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] name AS <select>
         // Detect the VIEW path early so OR REPLACE / MATERIALIZED modifiers
         // don't collide with other CREATE variants (TABLE, INDEX, etc.).
@@ -3347,9 +3380,11 @@ impl<'a> Parser<'a> {
             self.expect(Token::Using)?;
             self.expect(Token::LParen)?;
             let filter = self.parse_filter()?;
+            let source_sql = Some(self.source_through_current_token().into());
             self.expect(Token::RParen)?;
 
             Ok(SqlCommand::CreatePolicy(CreatePolicyQuery {
+                source_sql,
                 name,
                 table,
                 action,
@@ -3561,6 +3596,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sql_command_inner(&mut self) -> Result<SqlCommand, ParseError> {
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("MERGE"))
+            && matches!(self.peek_next()?, Token::Into)
+        {
+            return self.parse_merge_into().map(SqlCommand::Update);
+        }
         match self.peek() {
             Token::Ident(name) if name.eq_ignore_ascii_case("FORK") => {
                 self.parse_fork_store_command()
@@ -4512,60 +4552,45 @@ impl<'a> Parser<'a> {
                     ))
                 }
             }
-            // Transaction control statements (Phase 1.1 PG parity).
-            // BEGIN [WORK | TRANSACTION] [ISOLATION LEVEL <mode>]
-            // START TRANSACTION [ISOLATION LEVEL <mode>]
-            //
-            // SNAPSHOT ISOLATION is the default. READ UNCOMMITTED /
-            // READ COMMITTED / REPEATABLE READ are accepted for
-            // PG-compatible syntax; SERIALIZABLE requests the SSI path.
+            // Transaction modes are accepted in either order, with or without commas.
             Token::Begin | Token::Start => {
                 self.advance()?;
                 let _ = self.consume(&Token::Work)? || self.consume(&Token::Transaction)?;
-                // Optional ISOLATION LEVEL clause.
-                if self.consume_ident_ci("ISOLATION")? {
-                    self.expect(Token::Level)?;
-                    // The level identifier can span multiple words
-                    // (READ UNCOMMITTED / READ COMMITTED / REPEATABLE
-                    // READ). Collect them case-insensitively.
-                    let isolation = if self.consume_ident_ci("READ")? {
-                        if self.consume_ident_ci("UNCOMMITTED")? {
-                            IsolationLevel::ReadUncommitted
-                        } else if self.consume_ident_ci("COMMITTED")? {
-                            IsolationLevel::ReadCommitted
+                let mut isolation = None;
+                let mut read_only = false;
+                let mut needs_mode = false;
+                loop {
+                    if self.consume_ident_ci("ISOLATION")? {
+                        self.expect(Token::Level)?;
+                        isolation = Some(self.parse_begin_isolation_level()?);
+                    } else if self.consume_ident_ci("READ")? {
+                        if self.consume_ident_ci("ONLY")? {
+                            read_only = true;
+                        } else if self.consume_ident_ci("WRITE")? {
+                            read_only = false;
                         } else {
                             return Err(ParseError::expected(
-                                vec!["UNCOMMITTED", "COMMITTED"],
+                                vec!["ONLY", "WRITE"],
                                 self.peek(),
                                 self.position(),
                             ));
                         }
-                    } else if self.consume_ident_ci("REPEATABLE")? {
-                        if !self.consume_ident_ci("READ")? {
-                            return Err(ParseError::expected(
-                                vec!["READ"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
-                        IsolationLevel::SnapshotIsolation
-                    } else if self.consume_ident_ci("SNAPSHOT")? {
-                        IsolationLevel::SnapshotIsolation
-                    } else if self.consume_ident_ci("SERIALIZABLE")? {
-                        IsolationLevel::Serializable
-                    } else {
+                    } else if needs_mode {
                         return Err(ParseError::expected(
-                            vec!["READ", "REPEATABLE", "SNAPSHOT", "SERIALIZABLE"],
+                            vec!["ISOLATION LEVEL", "READ ONLY", "READ WRITE"],
                             self.peek(),
                             self.position(),
                         ));
-                    };
-                    Ok(SqlCommand::TransactionControl(TxnControl::Begin(Some(
-                        isolation,
-                    ))))
-                } else {
-                    Ok(SqlCommand::TransactionControl(TxnControl::Begin(None)))
+                    } else {
+                        break;
+                    }
+                    needs_mode = self.consume(&Token::Comma)?;
                 }
+                Ok(SqlCommand::TransactionControl(if read_only {
+                    TxnControl::BeginReadOnly(isolation)
+                } else {
+                    TxnControl::Begin(isolation)
+                }))
             }
             // COMMIT [WORK | TRANSACTION]
             Token::Commit => {

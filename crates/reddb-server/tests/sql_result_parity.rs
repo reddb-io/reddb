@@ -15,17 +15,122 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
-fn native_temporary_ddl_does_not_create_a_persistent_relation() {
+fn correlated_scalar_respects_row_policies_on_both_tables_and_refreshes_inner_writes() {
     let runtime = runtime_with_rows();
-    let error = runtime
-        .execute_query("CREATE TEMP TABLE transient_rows (id INT)")
-        .expect_err("session-less temporary DDL")
-        .to_string();
-    assert!(error.contains("temporary tables require a PostgreSQL session"));
-    assert!(runtime
-        .db()
-        .collection_contract_arc("transient_rows")
-        .is_none());
+    for sql in [
+        "SET CONFIG runtime.result_cache.enabled = true",
+        "CREATE POLICY outer_visible ON compat_l FOR SELECT USING (row_no <= 2)",
+        "ALTER TABLE compat_l ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY inner_visible ON compat_r FOR SELECT USING (r_no = 10)",
+        "ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let query = "SELECT l.row_no, (SELECT COUNT(*) FROM compat_r AS r
+                                  WHERE r.join_code = l.join_code) AS visible_count
+                 FROM compat_l AS l ORDER BY l.row_no";
+    let counts = || {
+        runtime
+            .execute_query(query)
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                (
+                    row.get("row_no").cloned(),
+                    row.get("visible_count").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        counts(),
+        [(1, 1), (2, 0)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+    runtime
+        .execute_query("INSERT INTO compat_r (r_no, join_code) VALUES (10,8)")
+        .unwrap();
+    assert_eq!(
+        counts(),
+        [(1, 1), (2, 1)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+    runtime
+        .execute_query("DROP POLICY inner_visible ON compat_r")
+        .unwrap();
+    assert_eq!(
+        counts(),
+        [(1, 0), (2, 0)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+}
+
+#[test]
+fn sql_identity_and_added_defaults_survive_reopen() {
+    let directory = tempfile::tempdir().expect("database directory");
+    let path = directory.path().join("schema_defaults.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let matching_ids = |runtime: &RedDBRuntime| {
+        let mut ids: Vec<_> = runtime
+            .execute_query("SELECT id FROM schema_defaults WHERE score = 7")
+            .expect("read rows filtered on the added default")
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(Value::Integer(id)) => *id,
+                other => panic!("expected integer id, found {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE schema_defaults (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label TEXT)",
+        "INSERT INTO schema_defaults (label) VALUES ('first')",
+        "BEGIN",
+        "INSERT INTO schema_defaults (label) VALUES ('discarded')",
+        "ROLLBACK",
+        "ALTER TABLE schema_defaults ADD COLUMN score INT DEFAULT 7",
+        "INSERT INTO schema_defaults (label, score) VALUES ('null', NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert_eq!(matching_ids(&runtime), vec![1]);
+    runtime
+        .execute_query("CREATE INDEX schema_defaults_score_idx ON schema_defaults (score)")
+        .expect("create index on the backfilled column");
+    assert_eq!(matching_ids(&runtime), vec![1]);
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+
+    let runtime = open();
+    let inserted = runtime
+        .execute_query("INSERT INTO schema_defaults (label) VALUES ('later') RETURNING id")
+        .expect("allocation after reopen");
+    assert_eq!(
+        inserted.result.records[0].get("id"),
+        Some(&Value::Integer(4))
+    );
+    assert_eq!(matching_ids(&runtime), vec![1, 4]);
+    let rows = runtime
+        .execute_query("SELECT id, score FROM schema_defaults ORDER BY id")
+        .expect("read persisted rows")
+        .result
+        .records;
+    assert_eq!(rows.len(), 3);
+    let expected = [
+        (1, Value::Integer(7)),
+        (3, Value::Null),
+        (4, Value::Integer(7)),
+    ];
+    for (row, (id, score)) in rows.iter().zip(expected) {
+        assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+        assert_eq!(row.get("score"), Some(&score));
+    }
 }
 
 #[test]
@@ -264,9 +369,10 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
 #[test]
 fn having_exists_rejects_inner_aggregates_and_ungrouped_columns() {
     let runtime = runtime_with_rows();
-    assert!(runtime
+    let rows = runtime
         .execute_query("SELECT row_no FROM compat_l WHERE EXISTS (SELECT 1 FROM compat_r)")
-        .is_err());
+        .expect("an uncorrelated WHERE EXISTS admits each outer row");
+    assert_eq!(rows.result.records.len(), 4);
     for (predicate, message) in [
         (
             "SUM(DISTINCT l.row_no + r.r_no) = r.r_no",
@@ -411,6 +517,52 @@ fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
         result.result.records[0].get("total"),
         Some(&Value::Integer(3))
     );
+}
+
+#[test]
+fn array_agg_applies_order_and_distinct_per_projection() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE agg_entries (id INT PRIMARY KEY, entry TEXT, sort_rank INT)",
+        "INSERT INTO agg_entries (id, entry, sort_rank) VALUES (1,'z',NULL),(2,'a',2),(3,'z',2),(4,NULL,1),(5,NULL,3)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query(
+            "SELECT array_agg(entry ORDER BY sort_rank DESC NULLS LAST, id DESC) AS ordered,
+                array_agg(DISTINCT entry ORDER BY entry ASC NULLS FIRST) AS distinct_entries,
+                cardinality(array_agg(DISTINCT entry)) AS entry_count,
+                'missing' = ANY(array_agg(DISTINCT entry)) AS missing
+         FROM agg_entries",
+        )
+        .expect("evaluate each aggregate independently");
+    let row = &result.result.records[0];
+    assert_eq!(
+        row.get("ordered"),
+        Some(&Value::Array(vec![
+            Value::Null,
+            Value::text("z"),
+            Value::text("a"),
+            Value::Null,
+            Value::text("z")
+        ]))
+    );
+    assert_eq!(
+        row.get("distinct_entries"),
+        Some(&Value::Array(vec![
+            Value::Null,
+            Value::text("a"),
+            Value::text("z")
+        ]))
+    );
+    assert_eq!(row.get("entry_count"), Some(&Value::Integer(3)));
+    assert_eq!(row.get("missing"), Some(&Value::Null));
+
+    let empty = runtime.execute_query(
+        "SELECT cardinality(array_agg(DISTINCT entry)) AS entries FROM agg_entries WHERE id < 0"
+    ).expect("compute a scalar on the empty aggregate group");
+    assert_eq!(empty.result.records[0].get("entries"), Some(&Value::Null));
 }
 
 #[test]
@@ -970,4 +1122,30 @@ fn unknown_sql_projection_function_fails_even_without_input_rows() {
         .execute_query("SELECT ROW_NUMBER() OVER (ORDER BY row_no) AS result FROM compat_l")
         .expect("window projections use their own evaluator");
     assert_eq!(result.result.records.len(), 4);
+}
+
+#[test]
+fn correlated_delete_checks_inner_read_and_outer_delete_policies() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "CREATE POLICY read_r ON compat_r FOR SELECT USING (r_no = 30)",
+        "ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY delete_l ON compat_l FOR DELETE USING (row_no = 1)",
+        "CREATE POLICY read_l ON compat_l FOR SELECT USING (row_no > 0)",
+        "ALTER TABLE compat_l ENABLE ROW LEVEL SECURITY",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime.execute_query("DELETE FROM compat_l WHERE NOT EXISTS (SELECT 1 FROM compat_r WHERE compat_r.join_code = compat_l.join_code)").expect("delete permitted orphan");
+    assert_eq!(result.affected_rows, 1);
+    let survivors = runtime
+        .execute_query("SELECT row_no FROM compat_l ORDER BY row_no")
+        .expect("read survivors");
+    let ids: Vec<_> = survivors
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("row_no").cloned())
+        .collect();
+    assert_eq!(ids, [2, 3, 4].map(|id| Some(Value::Integer(id))));
 }

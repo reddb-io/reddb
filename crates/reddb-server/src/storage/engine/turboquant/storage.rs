@@ -151,6 +151,16 @@ impl BlockedCodeStorage {
         self.scales[block_idx][lane]
     }
 
+    /// Exact heap bytes owned by this quantized code storage (aligned code blocks
+    /// plus metadata vectors).
+    pub fn heap_bytes(&self) -> usize {
+        let block_bytes: usize = self.blocks.iter().map(|b| b.layout.size()).sum();
+        block_bytes
+            + self.blocks.capacity() * std::mem::size_of::<AlignedBlock>()
+            + self.lanes_filled.capacity() * std::mem::size_of::<u8>()
+            + self.scales.capacity() * std::mem::size_of::<[f32; BLOCK_LANES]>()
+    }
+
     /// Append a vector's per-vector packed bytes (`lo | hi << 4` per
     /// byte group, in dim-major order) to the open partial block,
     /// opening a new block if the trailing block is full.

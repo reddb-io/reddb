@@ -1,0 +1,241 @@
+import { createHash } from 'node:crypto'
+import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { renderDocsHero } from '../browser-example/scripts/render-docs-hero.mjs'
+import { readerColumns } from './reader-columns.mjs'
+import { Marked } from 'marked'
+import { decodeHTML } from 'entities'
+import { highlightSql } from '../browser-example/src/sql-grammar.ts'
+import { writeSearchIndex } from './search.mjs'
+import { sections, families, examples, exampleFor, graphActions } from './catalog.mjs'
+
+const repo = fileURLToPath(new URL('../../', import.meta.url))
+const docs = resolve(repo, 'docs')
+const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
+const { version: browserVersion } = JSON.parse(await readFile(resolve(repo, 'packages/browser/package.json'), 'utf8'))
+// A manual docs rebuild can run ahead of the published server.
+const serverVersion = process.env.REDDB_SERVER_VERSION || browserVersion
+if (!/^\d+\.\d+\.\d+$/.test(serverVersion)) throw new Error('Invalid RedDB server version')
+const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/'
+const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
+const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
+const signup = 'https://app.reddb.io/register?source=docs'
+const pages = [
+  { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
+  { path: 'reference', file: 'reference', section: 'queries', title: 'Queries', summary: 'Look up RedDB contracts, types and algorithms.' },
+  { path: 'reference/transactions', file: 'transactions', section: 'queries', title: 'Transactions', summary: 'Open a table transaction, read pending writes and finish with COMMIT or ROLLBACK.' },
+  { path: 'reference/directed-path-edges', file: 'directed-path-edges', section: 'queries', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
+  { path: 'lab', file: 'lab', section: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
+  { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
+  { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
+  { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
+  { path: 'guide/drivers', file: 'drivers', section: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
+  { path: 'guide/postgresql', file: 'postgresql', section: 'drivers', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
+  { path: 'guide/embedded', file: 'deploy-embedded', section: 'deployment', title: 'Embedded', summary: 'Open RedDB in memory or in a persistent file inside your application.' },
+  { path: 'guide/nano-esp32', file: 'nano-esp32', section: 'deployment', title: 'Arduino Nano ESP32', summary: 'Install the experimental RedDB recovery firmware over USB with Web Serial.' },
+  { path: 'guide/server', file: 'deploy-server', section: 'deployment', title: 'Server and read replicas', summary: 'Start a container, mount a volume and configure a primary and read replica.' },
+  { path: 'guide/cluster', file: 'deploy-cluster', section: 'deployment', title: 'Cluster', summary: 'Configure cluster members and understand range ownership.' },
+  { path: 'guide/serverless', file: 'deploy-serverless', section: 'deployment', title: 'Serverless', summary: 'Understand cold start, remote storage and writer leases.' },
+  { path: 'engine', file: 'engine', section: 'engine', title: 'Engine', summary: 'Follow path selection, vector lookup and storage recovery.' },
+  { path: 'deployment', file: 'deployment', section: 'deployment', title: 'Deployment', summary: 'Choose where to run RedDB and how it persists your data.' },
+  { path: 'types', file: 'types', section: 'types', title: 'Column types', summary: 'Look up column types, their accepted values and their SQL declarations.' },
+  { path: 'types/flight-fares', file: 'flight-fares', section: 'lab', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
+  { path: 'algorithms', file: 'algorithms', section: 'engine', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
+]
+const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+const icon = path => `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`
+const referencePaths = new Map()
+for (const [family, slugs] of Object.entries(families)) {
+  for (const slug of slugs) {
+    const source = await readFile(resolve(docs, 'legacy', family, slug + '.md'), 'utf8')
+    const [, title, body] = /^# ([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source)
+    const path = (family === 'types' ? 'types/' : 'algorithms/' + family + '/') + slug
+    referencePaths.set('/' + family + '/' + slug + '.md', path)
+    pages.push({ path, section: family === 'types' ? 'types' : 'engine', title, summary: title + ' reference for RedDB.', family, slug, body })
+  }
+}
+
+const routeById = new Map(pages.map(page => [page.file ?? page.path, page.path]))
+function pagePath(id) {
+  if (!routeById.has(id)) throw new Error('Unknown documentation page: ' + id)
+  return routeById.get(id)
+}
+
+function example(id) {
+  const [name, sql, trips] = examples[id]
+  const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
+  const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
+  const buttons = trips ? trips.map(([label, from, to]) =>
+    `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
+    : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div>${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+    + (native ? `<div data-native-values="${id}"></div>` : '')
+}
+
+const footerNotices = `<button type="button" data-cookie-settings hidden>Cookie settings</button>
+  <small class="recaptcha-disclosure">This site is protected by reCAPTCHA and the Google
+    <a href="https://policies.google.com/privacy">Privacy Policy</a> and
+    <a href="https://policies.google.com/terms">Terms of Service</a> apply.</small>`
+const searchPages = []
+const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
+if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
+const searchConfig = docsearch.every(Boolean)
+  ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
+
+for (const page of pages) {
+  const sectionPath = page.path.split('/')[0]
+  const section = sections.find(item => item.id === page.section)
+  const root = page.path ? '../'.repeat(page.path.split('/').length) : './'
+  const href = path => root + (path ? path + '/' : '')
+  const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.title)}</a>`
+  const list = family => pages.filter(item => item.family === family).map(link).join('')
+  const peers = pages.filter(item => item.file && item.section === page.section && item.path)
+  let nav = section ? '<div class="nav-group"><h3>' + section.label + '</h3>' + peers.map(link).join('') + '</div>' : ''
+  for (const family of Object.keys(families)) {
+    if (page.section === (family === 'types' ? 'types' : 'engine')) {
+      nav += '<div class="nav-group"><h3>' + ({ types: 'Column types', graph: 'Graph', vectors: 'Vectors' })[family] + '</h3>' + list(family) + '</div>'
+    }
+  }
+  let article
+  if (page.file) {
+    article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replaceAll('{{browserVersion}}', escape(browserVersion))
+      .replaceAll('{{serverVersion}}', serverVersion)
+      .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
+      .replace('{{footerNotices}}', footerNotices)
+      .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
+      .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
+      .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.id === path).icon))
+    if (page.file === 'home') {
+      const hero = await renderDocsHero({ getStarted: href(pagePath('getting-started')), signup })
+      article = article.replace('{{hero}}', () => hero.html)
+      await mkdir(output, { recursive: true })
+      await writeFile(resolve(output, 'hero.css'), hero.css)
+    }
+    if (page.file === 'drivers') {
+      const { drivers } = JSON.parse(await readFile(resolve(docs, 'legacy/conformance/deployment-mode-matrix.json'), 'utf8'))
+      const rows = drivers.map(({ language, facade, package_roots, modes }) => {
+        const cells = ['embedded', 'server_replica', 'cluster', 'serverless'].map(mode => {
+          const { status } = modes[mode]
+          return '<td>' + escape(status[0].toUpperCase() + status.slice(1)) + '</td>'
+        })
+        return '<tr><th scope="row">' + escape(language) + '</th><td><a href="https://github.com/reddb-io/reddb/tree/main/'
+          + escape(package_roots[0]) + '"><code>' + escape(facade) + '</code></a></td>' + cells.join('') + '</tr>'
+      })
+      article = article.replace('{{driverRows}}', rows.join(''))
+    }
+  } else {
+    const slugs = new Set()
+    const md = new Marked({ renderer: {
+      heading({ tokens, depth, text }) {
+        const base = text.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim().replace(/\s+/g, '-')
+        let id = base
+        for (let i = 1; slugs.has(id); i++) id = base + '-' + i
+        slugs.add(id)
+        return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>`
+      },
+    }, walkTokens(token) {
+      if (token.type !== 'link' || !token.href.startsWith('/')) return
+      const [source, anchor] = token.href.split('#')
+      const path = referencePaths.get(source)
+      token.href = (path ? href(path) : archive + source.slice(1)) + (anchor ? '#' + anchor : '')
+    } })
+    // Place the executable companion after the introduction, before the API reference.
+    const start = page.body.search(/^## /m)
+    const introduction = start < 0 ? '' : page.body.slice(0, start)
+    const reference = start < 0 ? page.body : page.body.slice(start)
+    const id = exampleFor(page.family, page.slug)
+    const note = id === 'topology' ? 'Sort the first six outbound flight legs. This directed subgraph admits a topological order. The full flight network contains return flights and cycles.'
+      : Object.hasOwn(graphActions, id) ? 'The query reads directed edges from the local flight_network graph. The explorer computes this visualization from those edges.'
+      : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
+      : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
+      : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
+      : id === 'locale' ? 'Compare the COUNTRY2, COUNTRY3 and CURRENCY columns for four airports. <a href="../#airport-country-codes">Try the typed insert</a> to see how RedDB stores lowercase input.'
+      : id === 'coordinates' ? 'Load the airport map and select a marker to read its native GEOPOINT in the drawer. The first coordinate is latitude and the second is longitude.'
+      : id === 'temperature' ? 'Cast 20 °C to a TEMPERATURE and read its value in Fahrenheit. The query returns 68.'
+      : 'Try this SQL alongside the type reference.'
+    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'
+      + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
+  }
+  article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
+    (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
+  const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
+  const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
+    '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
+  const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
+    + anchors.join('') + '</nav></details>' : ''
+  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, toc, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const values = { signup, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
+    content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
+    pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
+    density: page.path ? 'comfortable' : 'spacious', searchConfig,
+    pageStyles: page.path ? '' : '<link rel="stylesheet" href="./hero.css"><link rel="stylesheet" href="./landing.css">',
+    legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
+  if (page.file === 'nano-esp32') {
+    values.pageStyles = '<link rel="stylesheet" href="./installer.css"><script type="module" src="./installer.js"></script>'
+  }
+  const dest = resolve(output, page.path, 'index.html')
+  await mkdir(dirname(dest), { recursive: true })
+  const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
+  await writeFile(dest, html)
+  if (['types', 'algorithms', 'guide', 'reference'].includes(sectionPath) || ['engine', 'deployment'].includes(page.file)) searchPages.push({ path: page.path, title: escape(page.title), article })
+}
+
+// GitHub Pages serves a static entry for each previous route. Bookmarks retain
+// their query and heading, and crawlers index only the destination page.
+for (const page of pages.filter(page => page.path.startsWith('guide/'))) {
+  const oldPath = page.file === 'getting-started' ? 'getting-started' : page.path.replace('guide/', 'getting-started/')
+  const aliases = page.file === 'getting-started' ? [oldPath, 'guide'] : [oldPath]
+  for (const alias of aliases) {
+    const to = relative(resolve(output, alias), resolve(output, page.path)).split(sep).join('/') + '/'
+    const directory = resolve(output, alias)
+    await mkdir(directory, { recursive: true })
+    await writeFile(resolve(directory, 'index.html'), `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>${escape(page.title)} · RedDB Docs</title>
+<meta name="robots" content="noindex"><link rel="canonical" href="https://docs.reddb.io/${page.path}/">
+<script>location.replace(${JSON.stringify(to)} + location.search + location.hash)</script>
+<noscript><meta http-equiv="refresh" content="0; url=${to}"></noscript></head>
+<body><a href="${to}">${escape(page.title)}</a></body></html>`)
+  }
+}
+
+await writeSearchIndex(searchPages, output)
+await cp(resolve(docs, 'site'), output, { recursive: true })
+const nano = resolve(output, 'guide/nano-esp32')
+await cp(fileURLToPath(import.meta.resolve('esptool-js/bundle.js')), resolve(nano, 'esptool.js'))
+await cp(fileURLToPath(import.meta.resolve('esptool-js/LICENSE')), resolve(nano, 'esptool-LICENSE.txt'))
+await writeFile(resolve(nano, 'firmware.json'), '[]\n')
+await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
+// Use this build's assets, even if output still contains files from an older build.
+const lab = 'types/flight-fares/'
+const worker = 'fare-api-worker.js'
+const template = await readFile(resolve(output, lab, worker), 'utf8')
+const assets = ['docs.css', 'workspace.js', 'search.js', 'webmcp.js',
+  'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
+for (const [source, prefix] of [
+  [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
+  [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
+]) {
+  for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
+    // The Pages artifact excludes hidden files and directories.
+    if (parts.every(part => !part.startsWith('.'))) assets.push(prefix + parts.join('/'))
+  }
+}
+const sharedRevision = createHash('sha256').update(template)
+for (const file of assets.sort()) sharedRevision.update(file).update(await readFile(resolve(output, file)))
+for (const scope of [lab, 'algorithms/']) {
+  const root = relative(resolve(output, scope), output).split(sep).join('/') + '/'
+  const entry = scope + 'fare-db-worker.js'
+  if (scope !== lab) await writeFile(resolve(output, entry), `import '${root}browser/fare-db-worker.js'\n`)
+  const revision = sharedRevision.copy()
+  const pageFiles = [scope + 'index.html', entry]
+  for (const file of pageFiles) revision.update(file).update(await readFile(resolve(output, file)))
+  await writeFile(resolve(output, scope, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+    .replace('__FARE_ASSETS__', JSON.stringify([...pageFiles, ...assets].map(file => root + file)))
+    .replace('__SERVE_FARES__', JSON.stringify(scope === lab)))
+}
+await cp(resolve(docs, 'legacy/llms.txt'), resolve(output, 'llms.txt'))
+console.log(`Built ${pages.length} documentation pages in ${output}`)

@@ -6,9 +6,12 @@ pub mod commit_resolution;
 pub mod control_plane;
 pub mod cross_range;
 pub mod drain;
+pub mod erasure;
 pub mod hot_mirror_failover;
 pub mod identity;
 pub mod join;
+#[cfg(not(target_family = "wasm"))]
+pub mod live_coordinator;
 pub mod membership;
 pub mod move_range;
 pub mod ownership;
@@ -27,8 +30,10 @@ pub use archive_recovery::{
     RestoredArchiveReplica, SkippedDataEvidence,
 };
 pub use bootstrap_authority::{
-    authorize as authorize_cluster_bootstrap, authorize_vault_bootstrap, is_cluster_shaped,
-    plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, VaultBootstrapPlan,
+    authorize as authorize_cluster_bootstrap, authorize_vault_bootstrap,
+    authorize_vault_bootstrap_with_owner_proof, authorize_with_owner_proof, is_cluster_shaped,
+    plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, SystemRangeOwnerProof,
+    VaultBootstrapPlan,
 };
 pub use commit_resolution::{
     is_local_ack, resolve_commit_policy, resolve_request_commit_policy, CollectionDataModel,
@@ -52,6 +57,9 @@ pub use drain::{
     ForceRemoveAudit, ForceRemoveOrder, ForceRemoveOrderError, ForceRemovePlan, ForceRemoveResult,
     ForcedBlock, ForcedPromotion, OwnedHandoff, RemovalRejection, ReplicaEvacuation,
 };
+pub use erasure::{
+    decode_erasure_shards, encode_erasure_shards, ErasureDecodeOutcome, ErasureError, ErasureShard,
+};
 pub use hot_mirror_failover::{
     execute_hot_mirror_failover, plan_hot_mirror_failover, HotMirrorEpochEvidence,
     HotMirrorFailoverCandidate, HotMirrorFailoverError, HotMirrorFailoverEvidence,
@@ -61,6 +69,12 @@ pub use identity::{
     ClusterVoterIdentity, NodeIdentity, NodeIdentityError, ReplicationPeerIdentity,
 };
 pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, SeedAuthority};
+#[cfg(not(target_family = "wasm"))]
+pub use live_coordinator::{
+    parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
+    LiveClusterCoordinator, RangeFileBackupOutcome, RangeRestoreOutcome, WireRangeArchiveManifest,
+    WireRangeOwnership, WireTieringPolicy,
+};
 pub use membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
     MemberState, MembershipCatalog, RESILIENT_DATA_MEMBER_BASELINE,

@@ -356,7 +356,7 @@ fn claim_obeys_both_read_and_update_policy() {
     );
     exec(
         &rt,
-        "CREATE POLICY rls_update ON claim_rls FOR UPDATE USING (status = 'ready')",
+        "CREATE POLICY rls_update ON claim_rls FOR UPDATE USING (status IN ('ready', 'claimed'))",
     );
     exec(&rt, "ALTER TABLE claim_rls ENABLE ROW LEVEL SECURITY");
 

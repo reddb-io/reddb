@@ -15,7 +15,7 @@ import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const matrixPath = path.resolve(
-  process.argv[2] ?? "docs/conformance/public-surface-contract-matrix.json",
+  process.argv[2] ?? "docs/legacy/conformance/public-surface-contract-matrix.json",
 );
 
 const ENFORCED = new Set(["supported", "partial"]);
@@ -115,7 +115,7 @@ if (violations.length > 0) {
   for (const v of violations) console.error(`  - ${v}`);
   console.error(
     "\nFix: back the cell with an existing test, downgrade it to `unsupported`,\n" +
-      "or remove the promise per docs/conformance/public-surface-contract-matrix.md.",
+      "or remove the promise per docs/legacy/conformance/public-surface-contract-matrix.md.",
   );
   process.exit(1);
 }

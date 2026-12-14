@@ -50,14 +50,14 @@ fn insert_raw_metric(rt: &RedDBRuntime, collection: &str, timestamp_ms: i64, val
             series: collection.to_string(),
             metric: "http_requests_total".to_string(),
         })),
-        EntityData::TimeSeries(TimeSeriesData {
+        EntityData::TimeSeries(Box::new(TimeSeriesData {
             metric: "http_requests_total".to_string(),
             timestamp_ns: (timestamp_ms as u64).saturating_mul(1_000_000),
             value,
             tags,
             series_id: None,
             fields: HashMap::new(),
-        }),
+        })),
     );
     rt.db()
         .store()

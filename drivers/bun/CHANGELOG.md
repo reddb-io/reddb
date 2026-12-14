@@ -1,5 +1,341 @@
 # @reddb-io/client-bun
 
+## 1.59.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.59.1
+
+## 1.59.0
+
+### Patch Changes
+
+- Updated dependencies [[`ac5d38d`](https://github.com/reddb-io/reddb/commit/ac5d38dc2aab05d1ef0ed54eadd0dcf497b8f093)]:
+  - @reddb-io/client@1.59.0
+
+## 1.58.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.58.0
+
+## 1.57.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.57.1
+
+## 1.57.0
+
+### Patch Changes
+
+- Updated dependencies [[`0e83840`](https://github.com/reddb-io/reddb/commit/0e83840ea055f79da7f7e5843989e76f012e0dc6)]:
+  - @reddb-io/client@1.57.0
+
+## 1.56.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.56.1
+
+## 1.56.0
+
+### Minor Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.56.0
+
+## 1.55.0
+
+### Minor Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.55.0
+
+## 1.54.0
+
+### Minor Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.54.0
+
+## 1.53.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.53.1
+
+## 1.53.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.53.0
+
+## 1.52.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.52.0
+
+## 1.51.5
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.51.5
+
+## 1.51.4
+
+### Patch Changes
+
+- Updated dependencies [[`defaaa8`](https://github.com/reddb-io/reddb/commit/defaaa80a38692945e04409f2f0a2f04e2a0189e)]:
+  - @reddb-io/client@1.51.4
+
+## 1.51.3
+
+### Patch Changes
+
+- Updated dependencies [[`f066e61`](https://github.com/reddb-io/reddb/commit/f066e61079589d46477a06ac78a25f259396df48)]:
+  - @reddb-io/client@1.51.3
+
+## 1.51.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.51.2
+
+## 1.51.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.51.1
+
+## 1.51.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.51.0
+
+## 1.50.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.50.2
+
+## 1.50.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.50.1
+
+## 1.50.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.50.0
+
+## 1.49.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.49.4
+
+## 1.49.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.49.3
+
+## 1.49.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.49.2
+
+## 1.49.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.49.1
+
+## 1.49.0
+
+### Patch Changes
+
+- Updated dependencies [[`64b044e`](https://github.com/reddb-io/reddb/commit/64b044eaeafa98ba8518672a460272b6fd1af631)]:
+  - @reddb-io/client@1.49.0
+
+## 1.48.10
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.10
+
+## 1.48.9
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.9
+
+## 1.48.8
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.8
+
+## 1.48.7
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.7
+
+## 1.48.6
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.6
+
+## 1.48.5
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.5
+
+## 1.48.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.4
+
+## 1.48.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.3
+
+## 1.48.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.2
+
+## 1.48.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.1
+
+## 1.48.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.0
+
+## 1.47.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.47.0
+
+## 1.46.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.4
+
+## 1.46.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.3
+
+## 1.46.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.2
+
+## 1.46.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.1
+
+## 1.46.0
+
+### Patch Changes
+
+- Updated dependencies [[`bd491f6`](https://github.com/reddb-io/reddb/commit/bd491f673005102f59eb0be10651da8a64f9adb7)]:
+  - @reddb-io/client@1.46.0
+
+## 1.45.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.45.0
+
+## 1.44.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.44.0
+
+## 1.43.21
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.21
+
+## 1.43.20
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.20
+
+## 1.43.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.19
+
 ## 1.43.18
 
 ### Patch Changes

@@ -317,7 +317,7 @@ python -m pytest drivers/python/tests/test_smoke.py drivers/python/tests/test_he
 
 ### SDK Helper Spec conformance
 
-This driver is conformant with [`docs/spec/sdk-helpers.md`](../../docs/spec/sdk-helpers.md)
+This driver is conformant with [`docs/legacy/spec/sdk-helpers.md`](../../docs/legacy/spec/sdk-helpers.md)
 v1.0 on the embedded transports (`memory://`, `file://`). The full §12 case
 list is ported in [`tests/test_conformance.py`](tests/test_conformance.py).
 `db.helper_spec_version` (and the module attribute `reddb.helper_spec_version`)
@@ -437,23 +437,23 @@ When you're ready to point this driver at a production RedDB cluster:
 
 - **Run RedDB with the encrypted vault** so auth state and
   `red.secret.*` values are protected at rest. See
-  [`docs/security/vault.md`](../../docs/security/vault.md).
+  [`docs/legacy/security/vault.md`](../../docs/legacy/security/vault.md).
 - **Use Docker secrets or your cloud secret manager** to inject the
   certificate — never bake it into an image. See
-  [`docs/getting-started/docker.md`](../../docs/getting-started/docker.md).
+  [`docs/legacy/getting-started/docker.md`](../../docs/legacy/getting-started/docker.md).
 - **Track every secret** the driver consumes (bearer tokens, mTLS
   cert + key, OAuth JWTs) in
-  [`docs/operations/secrets.md`](../../docs/operations/secrets.md).
+  [`docs/legacy/operations/secrets.md`](../../docs/legacy/operations/secrets.md).
 - **Use `reds://` (TLS)** or `red://...?tls=true` for any traffic
   crossing the network — never plain `red://` outside localhost.
 - **TLS posture, mTLS, OAuth/JWT and reverse-proxy patterns** are
-  covered in [`docs/security/transport-tls.md`](../../docs/security/transport-tls.md).
-- See [Policies](../../docs/security/policies.md) for IAM-style authorization.
+  covered in [`docs/legacy/security/transport-tls.md`](../../docs/legacy/security/transport-tls.md).
+- See [Policies](../../docs/legacy/security/policies.md) for IAM-style authorization.
 
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/conformance/public-surface-contract-matrix.json`](/docs/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > Driver-helper (SDK Helper Spec v1.0) support for every public promise. A helper not marked supported here is not promised by this driver.
 
@@ -482,7 +482,7 @@ _Status legend: ✅ supported · ⚠️ partial (known gaps) · ❌ unsupported.
 SQL double quotes delimit identifiers; single quotes delimit text. For example,
 `SELECT "title" FROM articles WHERE author = 'alice'` reads the `title` column.
 Bind application values as parameters. JSON object/array strings keep double
-quotes. See the [SQL quotation migration guide](../../docs/query/sql-quoting.md)
+quotes. See the [SQL quotation migration guide](../../docs/legacy/query/sql-quoting.md)
 before upgrading applications that used double-quoted SQL text literals.
 
 ## Topology and replica reads
@@ -491,4 +491,4 @@ Remote `connect` discovers advertised primary/replica endpoints on the driver's 
 
 Use `db.query_with_options(sql, "local")` for explicit replica reads. Strong and bounded-staleness options are also available. Ambiguous writes are never replayed automatically.
 
-See [the routing contract and transport matrix](../../docs/clients/topology-routing.md) for configuration, consistency and failover behavior.
+See [the routing contract and transport matrix](../../docs/legacy/clients/topology-routing.md) for configuration, consistency and failover behavior.

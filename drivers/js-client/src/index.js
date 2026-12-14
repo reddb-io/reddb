@@ -38,6 +38,10 @@ import {
   deriveLoginUrl,
   login,
   mergeAuthFromUri,
+  CREDENTIALS,
+  CredentialPool,
+  bindCredentials,
+  withSessionToken,
 } from './core/index.js'
 import { HttpRpcClient } from './http.js'
 import { GrpcRpcClient } from './grpc.js'
@@ -95,79 +99,60 @@ async function connectDirect(uri, options = {}, discovery = false) {
     throw new EmbeddedNotSupported(uri)
   }
 
-  const merged = mergeAuthFromUri(parsed, options.auth)
+  // `connect()` hands every transport of a connection the same credential
+  // pool, so a password is exchanged for a session token once and reused.
+  const credentials = options[CREDENTIALS] ?? new CredentialPool(mergeAuthFromUri(parsed, options.auth))
 
   if (parsed.kind === 'redws' || parsed.kind === 'redwss') {
     const scheme = parsed.kind === 'redws' ? 'ws' : 'wss'
-    let token = merged.token
-    if (!token && merged.username && merged.password) {
-      const loginUrl = merged.loginUrl ?? `${scheme === 'ws' ? 'http' : 'https'}://${parsed.host}:${parsed.port}/auth/login`
-      token = (await login(loginUrl, { username: merged.username, password: merged.password })).token
-    }
-    const client = await connectRedwireWs({
-      url: `${scheme}://${parsed.host}:${parsed.port}${parsed.path ?? REDWIRE_WS_PATH}`,
-      auth: token ? { kind: 'bearer', token } : { kind: 'anonymous' },
-      WebSocketImpl: options.WebSocketImpl,
-      signal: options.signal,
+    const session = credentials.session(() => `${scheme === 'ws' ? 'http' : 'https'}://${parsed.host}:${parsed.port}/auth/login`)
+    return withSessionToken(session, async (token) => {
+      const client = await connectRedwireWs({
+        url: `${scheme}://${parsed.host}:${parsed.port}${parsed.path ?? REDWIRE_WS_PATH}`,
+        auth: token ? { kind: 'bearer', token } : { kind: 'anonymous' },
+        WebSocketImpl: options.WebSocketImpl,
+        signal: options.signal,
+      })
+      return new RedDB(bindCredentials(client, session))
     })
-    return new RedDB(client)
   }
 
   if (parsed.kind === 'http' || parsed.kind === 'https') {
     const baseUrl = `${parsed.kind}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`
-    let token = merged.token
-    if (!token && merged.username && merged.password) {
-      const loginUrl = merged.loginUrl ?? `${baseUrl}/auth/login`
-      const session = await login(loginUrl, {
-        username: merged.username,
-        password: merged.password,
-      })
-      token = session.token
-    }
-    const client = new HttpRpcClient({ baseUrl, token })
-    if (!discovery) await client.call('query', { sql: 'SELECT 1', signal: options.signal })
-    return new RedDB(client)
+    const session = credentials.session(() => `${baseUrl}/auth/login`)
+    return withSessionToken(session, async (token) => {
+      const client = bindCredentials(new HttpRpcClient({ baseUrl, token }), session)
+      if (!discovery) await client.call('query', { sql: 'SELECT 1', signal: options.signal })
+      return new RedDB(client)
+    })
   }
 
   if (parsed.kind === 'grpc' || parsed.kind === 'grpcs') {
-    let token = merged.token
-    if (!token && merged.username && merged.password) {
-      const loginUrl = merged.loginUrl ?? deriveLoginUrl(parsed)
-      const session = await login(loginUrl, {
-        username: merged.username,
-        password: merged.password,
-      })
-      token = session.token
-    }
+    const session = credentials.session(() => deriveLoginUrl(parsed))
     const scheme = parsed.kind === 'grpcs' ? 'https' : 'http'
-    const client = await GrpcRpcClient.connect({
-      baseUrl: `${scheme}://${parsed.host}:${parsed.port}`,
-      token,
-      tls: buildTlsOpts(parsed, options.tls),
+    return withSessionToken(session, async (token) => {
+      const client = await GrpcRpcClient.connect({
+        baseUrl: `${scheme}://${parsed.host}:${parsed.port}`,
+        token,
+        tls: buildTlsOpts(parsed, options.tls),
+      })
+      return new RedDB(bindCredentials(client, session))
     })
-    return new RedDB(client)
   }
 
   if (parsed.kind === 'red' || parsed.kind === 'reds') {
-    let token = merged.token
-    if (!token && merged.username && merged.password) {
-      const loginUrl = merged.loginUrl ?? deriveLoginUrl(parsed)
-      const session = await login(loginUrl, {
-        username: merged.username,
-        password: merged.password,
-      })
-      token = session.token
-    }
-    const auth = token ? { kind: 'bearer', token } : { kind: 'anonymous' }
+    const session = credentials.session(() => deriveLoginUrl(parsed))
     const tls = buildTlsOpts(parsed, options.tls)
-    const client = await connectRedwire({
-      host: parsed.host,
-      port: parsed.port,
-      auth,
-      signal: options.signal,
-      ...(tls ? { tls } : {}),
+    return withSessionToken(session, async (token) => {
+      const client = await connectRedwire({
+        host: parsed.host,
+        port: parsed.port,
+        auth: token ? { kind: 'bearer', token } : { kind: 'anonymous' },
+        signal: options.signal,
+        ...(tls ? { tls } : {}),
+      })
+      return new RedDB(bindCredentials(client, session))
     })
-    return new RedDB(client)
   }
 
   if (parsed.kind === 'pg') {

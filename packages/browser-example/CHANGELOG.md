@@ -1,0 +1,43 @@
+# @reddb-io/browser-example
+
+## 0.0.6
+
+### Patch Changes
+
+- Updated dependencies [[`66bfef8`](https://github.com/reddb-io/reddb/commit/66bfef83985c5a77d5b05cf1226b8ecbd5f81859)]:
+  - @reddb-io/browser@1.59.1
+
+## 0.0.5
+
+### Patch Changes
+
+- Updated dependencies [[`fc73aa8`](https://github.com/reddb-io/reddb/commit/fc73aa8314fd3637fc9a2266e2a2d9227799a64d), [`cb6259e`](https://github.com/reddb-io/reddb/commit/cb6259e34ce0c1c0d2cabac7881490a5d5360261), [`6be91ac`](https://github.com/reddb-io/reddb/commit/6be91aca2ee4360fdbeb38aac640e78fc8f00de4)]:
+  - @reddb-io/browser@1.59.0
+
+## 0.0.4
+
+### Patch Changes
+
+- Updated dependencies [[`919fefc`](https://github.com/reddb-io/reddb/commit/919fefc33b9df42f5c71cbc21f4b1db749454a22), [`98d23ac`](https://github.com/reddb-io/reddb/commit/98d23aca31b01ebd7a3107bc7ff83098679d97e2), [`7f5e60b`](https://github.com/reddb-io/reddb/commit/7f5e60b6f60a26ad9394f1147575444563dd1331), [`8525761`](https://github.com/reddb-io/reddb/commit/8525761cc95b9cb5e70ec04972e1f5b1a8035cc4), [`3854ec4`](https://github.com/reddb-io/reddb/commit/3854ec4210af758639d459ad1cce7481f4da7bc0)]:
+  - @reddb-io/browser@1.58.0
+
+## 0.0.3
+
+### Patch Changes
+
+- Updated dependencies [[`c5de10b`](https://github.com/reddb-io/reddb/commit/c5de10ba27983bfe51bec504d29749ad6e9ebaa7)]:
+  - @reddb-io/browser@1.57.1
+
+## 0.0.2
+
+### Patch Changes
+
+- Updated dependencies [[`831e9e8`](https://github.com/reddb-io/reddb/commit/831e9e80357cc55ad6bf8201bbd1e233ff2f1fc6), [`7d2ec4f`](https://github.com/reddb-io/reddb/commit/7d2ec4f005597c941f8ba59e74169a16930bf6ba), [`0e83840`](https://github.com/reddb-io/reddb/commit/0e83840ea055f79da7f7e5843989e76f012e0dc6)]:
+  - @reddb-io/browser@1.57.0
+
+## 0.0.1
+
+### Patch Changes
+
+- Updated dependencies [[`b6b541e`](https://github.com/reddb-io/reddb/commit/b6b541e3f2a877a37712f0d0db43a7a8d05b5d09)]:
+  - @reddb-io/browser@1.56.1

@@ -859,14 +859,14 @@ fn insert_config_value(runtime: &RedDBRuntime, key: &str, value: Value) -> Resul
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(
+            named: Some(Box::new(
                 [
                     ("key".to_string(), Value::text(key.to_string())),
                     ("value".to_string(), value),
                 ]
                 .into_iter()
                 .collect::<HashMap<_, _>>(),
-            ),
+            )),
             schema: None,
         }),
     );

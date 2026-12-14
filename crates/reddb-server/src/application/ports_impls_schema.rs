@@ -21,6 +21,8 @@ fn to_create_column_def(
         sql_type,
         not_null: column.not_null,
         default: column.default,
+        default_current_timestamp: false,
+        identity: None,
         generated: None,
         check: None,
         compress: column.compress,
@@ -62,13 +64,12 @@ impl RuntimeSchemaPort for RedDBRuntime {
         } = input;
         let raw_query = api_query("create_table", &name);
         let query = CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: crate::catalog::CollectionModel::Table,
             name,
             description: None,
             columns: columns.into_iter().map(to_create_column_def).collect(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms,
             metrics_rollup_policies: Vec::new(),

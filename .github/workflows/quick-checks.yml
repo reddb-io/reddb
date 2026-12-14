@@ -34,6 +34,10 @@ jobs:
           node-version: '22'
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
+      - name: Check PostgreSQL field fixtures against the RedWire JS encoder
+        run: node --test tests/pgwire_clients/params.test.mjs
+      - name: Check engine, Browser and driver versions
+        run: bash scripts/check-versions.sh
       - name: Validate workflows, manifests and cost policy
         run: |
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
@@ -43,3 +47,9 @@ jobs:
         run: |
           python -m unittest discover -s .github/scripts -p test_dead_code_ratchet.py -v
           python .github/scripts/dead-code-ratchet.py
+      - name: Verify performance gate contract
+        run: python -m unittest discover -s scripts -p test_perf_gate.py -v
+      - name: Verify normalized line counting on fixture trees
+        run: |
+          python -m pip install --disable-pip-version-check tree-sitter==0.26.1 tree-sitter-rust==0.24.2
+          python -m unittest discover -s scripts -p test_production_rust.py -v

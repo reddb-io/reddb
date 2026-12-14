@@ -1,0 +1,22 @@
+[
+  {"oid": 23, "text": null, "pg_hex": null, "redwire_hex": "00"},
+  {"oid": 16, "text": "t", "pg_hex": "01", "redwire_hex": "0101"},
+  {"oid": 16, "text": "f", "pg_hex": "00", "redwire_hex": "0100"},
+  {"oid": 21, "text": "-32768", "pg_hex": "8000", "redwire_hex": "020080ffffffffffff"},
+  {"oid": 21, "text": "32767", "pg_hex": "7fff", "redwire_hex": "02ff7f000000000000"},
+  {"oid": 23, "text": "133", "pg_hex": "00000085", "redwire_hex": "028500000000000000"},
+  {"oid": 23, "text": "-133", "pg_hex": "ffffff7b", "redwire_hex": "027bffffffffffffff"},
+  {"oid": 23, "text": "2147483647", "pg_hex": "7fffffff", "redwire_hex": "02ffffff7f00000000"},
+  {"oid": 23, "text": "-2147483648", "pg_hex": "80000000", "redwire_hex": "0200000080ffffffff"},
+  {"oid": 26, "text": "4294967295", "pg_hex": "ffffffff", "redwire_hex": "02ffffffff00000000"},
+  {"oid": 20, "text": "9007199254740993", "pg_hex": "0020000000000001", "redwire_hex": "020100000000002000"},
+  {"oid": 20, "text": "-9223372036854775808", "pg_hex": "8000000000000000", "redwire_hex": "020000000000000080"},
+  {"oid": 20, "text": "9223372036854775807", "pg_hex": "7fffffffffffffff", "redwire_hex": "02ffffffffffffff7f"},
+  {"oid": 700, "text": "0.1", "pg_hex": "3dcccccd", "redwire_hex": "03000000a09999b93f"},
+  {"oid": 701, "text": "-1.5", "pg_hex": "bff8000000000000", "redwire_hex": "03000000000000f8bf"},
+  {"oid": 25, "text": "", "pg_hex": "", "redwire_hex": "0400000000"},
+  {"oid": 25, "text": "ação", "pg_hex": "61c3a7c3a36f", "redwire_hex": "040600000061c3a7c3a36f"},
+  {"oid": 17, "text": "\\x", "pg_hex": "", "redwire_hex": "0500000000"},
+  {"oid": 17, "text": "\\x0085ff", "pg_hex": "0085ff", "redwire_hex": "05030000000085ff"},
+  {"oid": 2950, "text": "00112233-4455-6677-8899-aabbccddeeff", "pg_hex": "00112233445566778899aabbccddeeff", "redwire_hex": "0900112233445566778899aabbccddeeff"}
+]

@@ -37,6 +37,7 @@ pub mod cast_catalog;
 pub mod catalog;
 pub mod coerce;
 pub mod coercion_spine;
+pub mod conditional;
 mod conversions;
 pub mod distance;
 pub mod document_body_codec;
@@ -53,6 +54,7 @@ pub mod parametric;
 pub mod polymorphic;
 pub mod queue_mode;
 pub mod serde_json;
+pub mod sql_array;
 pub mod table;
 pub mod types;
 pub mod utils;
@@ -66,7 +68,9 @@ pub use operator::BinOp;
 pub use table::{
     ColumnDef, Constraint, ConstraintType, IndexDef, IndexType, TableDef, TableDefError,
 };
-pub use types::{DataType, Row, SqlTypeName, TypeCategory, TypeModifier, Value, ValueError};
+pub use types::{
+    DataType, MoneyValue, Row, SqlTypeName, TypeCategory, TypeModifier, Value, ValueError,
+};
 
 pub mod temperature;
 pub use temperature::{Temperature, TemperatureUnit};

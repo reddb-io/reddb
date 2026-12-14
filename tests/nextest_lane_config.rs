@@ -5,7 +5,7 @@
 const NEXTEST_CONFIG: &str = include_str!("../.config/nextest.toml");
 const SHARD_SCRIPT: &str = include_str!("../scripts/nextest-e2e-shard.sh");
 const MAKEFILE: &str = include_str!("../Makefile");
-const LANES_DOC: &str = include_str!("../docs/testing/nextest-lanes.md");
+const LANES_DOC: &str = include_str!("../docs/legacy/testing/nextest-lanes.md");
 
 fn assert_contains(haystack: &str, needle: &str) {
     assert!(haystack.contains(needle), "expected to contain: {needle}");

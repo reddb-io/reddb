@@ -5,20 +5,20 @@
     clippy::cast_possible_truncation
 )]
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use std::time::Instant;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) struct Instant(f64);
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
     fn performance_now() -> f64;
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl Instant {
     pub(crate) fn now() -> Self {
         Self(performance_now())
@@ -30,7 +30,7 @@ impl Instant {
 }
 
 /// Wall-clock seconds for entity, embedding and cross-reference timestamps.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -38,7 +38,7 @@ pub(crate) fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = Date, js_name = now)]
@@ -46,14 +46,14 @@ extern "C" {
 }
 
 /// JS uses milliseconds; persisted native entity timestamps use whole seconds.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[allow(clippy::cast_possible_truncation)] // Deliberately discard subsecond precision.
 pub(crate) fn current_unix_secs() -> u64 {
     (date_now() / 1000.0) as u64
 }
 
 /// Native query clock: retain the server's pre-epoch/error fallback to zero.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[allow(clippy::cast_possible_truncation)] // Preserve the native millisecond representation.
 pub fn current_unix_ms() -> i64 {
     std::time::SystemTime::now()
@@ -63,7 +63,7 @@ pub fn current_unix_ms() -> i64 {
 }
 
 /// Browser wall clock uses the same millisecond unit as native query scalars.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[allow(clippy::cast_possible_truncation)] // Date.now supplies integral Unix milliseconds.
 pub fn current_unix_ms() -> i64 {
     date_now().max(0.0) as i64

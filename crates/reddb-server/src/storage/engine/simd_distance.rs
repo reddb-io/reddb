@@ -129,8 +129,8 @@ unsafe fn horizontal_sum_sse(v: std::arch::x86_64::__m128) -> f32 {
     use std::arch::x86_64::*;
 
     // v = [a, b, c, d]
-    // Add pairs: [a+c, b+d, a+c, b+d]
-    let shuf = _mm_movehdup_ps(v); // [b, b, d, d]
+    // Duplicate odd lanes using SSE. MOVSHDUP would require SSE3.
+    let shuf = _mm_shuffle_ps::<0b11_11_01_01>(v, v); // [b, b, d, d]
     let sums = _mm_add_ps(v, shuf); // [a+b, b+b, c+d, d+d]
     let shuf2 = _mm_movehl_ps(sums, sums); // [c+d, d+d, c+d, d+d]
     let sums2 = _mm_add_ss(sums, shuf2); // [a+b+c+d, ...]
@@ -338,15 +338,159 @@ pub fn l2_norm_simd(v: &[f32]) -> f32 {
 #[inline]
 pub fn cosine_distance_simd(a: &[f32], b: &[f32]) -> f32 {
     let dot = dot_product_simd(a, b);
-    let norm_a = l2_norm_simd(a);
-    let norm_b = l2_norm_simd(b);
+    cosine_from_parts(dot, l2_norm_simd(a), l2_norm_simd(b))
+}
 
+#[inline]
+fn cosine_from_parts(dot: f32, norm_a: f32, norm_b: f32) -> f32 {
     if norm_a == 0.0 || norm_b == 0.0 {
         return 1.0;
     }
 
     let similarity = (dot / (norm_a * norm_b)).clamp(-1.0, 1.0);
     1.0 - similarity
+}
+
+/// A single query reused across a scan or all layers of an HNSW traversal.
+pub(super) struct PreparedQuery<'a> {
+    vector: &'a [f32],
+    metric: DistanceMetric,
+    norm: f32,
+}
+
+impl<'a> PreparedQuery<'a> {
+    pub(super) fn new(vector: &'a [f32], metric: DistanceMetric) -> Self {
+        let norm = match metric {
+            DistanceMetric::Cosine => l2_norm_simd(vector),
+            _ => 0.0,
+        };
+        Self {
+            vector,
+            metric,
+            norm,
+        }
+    }
+
+    #[inline]
+    pub(super) fn distance(&self, target: &[f32]) -> f32 {
+        match self.metric {
+            DistanceMetric::L2 => l2_squared_simd(self.vector, target),
+            DistanceMetric::InnerProduct => inner_product_distance_simd(self.vector, target),
+            DistanceMetric::Cosine => {
+                assert_eq!(
+                    self.vector.len(),
+                    target.len(),
+                    "Vector dimensions must match"
+                );
+                let (dot, squared) = dot_and_squared_norm(self.vector, target);
+                cosine_from_parts(dot, self.norm, squared.sqrt())
+            }
+        }
+    }
+
+    pub(super) fn score_candidates<'b, Id: Copy>(
+        &self,
+        targets: impl Iterator<Item = (Id, &'b [f32])>,
+    ) -> Vec<(Id, f32)> {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if self.metric == DistanceMetric::Cosine {
+            let mut scores = Vec::with_capacity(targets.size_hint().0);
+            let mut targets = targets.fuse();
+            loop {
+                let group = std::array::from_fn(|_| targets.next());
+                let [Some(a), Some(b), Some(c), Some(d)] = group else {
+                    scores.extend(
+                        group
+                            .into_iter()
+                            .flatten()
+                            .map(|(id, v)| (id, self.distance(v))),
+                    );
+                    return scores;
+                };
+                let distances = self.cosine_four([a.1, b.1, c.1, d.1]);
+                scores.extend([a.0, b.0, c.0, d.0].into_iter().zip(distances));
+            }
+        }
+        targets.map(|(id, v)| (id, self.distance(v))).collect()
+    }
+
+    // Each lane owns one candidate. Splitting a single dot product across lanes
+    // would reorder the additions and can change the ranking of near ties.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn cosine_four(&self, targets: [&[f32]; 4]) -> [f32; 4] {
+        use std::arch::wasm32::*;
+
+        for target in targets {
+            assert_eq!(
+                self.vector.len(),
+                target.len(),
+                "Vector dimensions must match"
+            );
+        }
+        let [a, b, c, d] = targets;
+        let mut dot = f32x4_splat(0.0);
+        let mut squared = f32x4_splat(0.0);
+        for (i, &q) in self.vector.iter().enumerate() {
+            let values = f32x4(a[i], b[i], c[i], d[i]);
+            dot = f32x4_add(dot, f32x4_mul(f32x4_splat(q), values));
+            squared = f32x4_add(squared, f32x4_mul(values, values));
+        }
+        let lanes = |v| {
+            [
+                f32x4_extract_lane::<0>(v),
+                f32x4_extract_lane::<1>(v),
+                f32x4_extract_lane::<2>(v),
+                f32x4_extract_lane::<3>(v),
+            ]
+        };
+        let dots = lanes(dot);
+        let norms = lanes(f32x4_sqrt(squared));
+        std::array::from_fn(|i| cosine_from_parts(dots[i], self.norm, norms[i]))
+    }
+}
+
+#[inline]
+fn dot_and_squared_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    match simd_level() {
+        // SAFETY: the runtime dispatch checks both AVX and FMA.
+        SimdLevel::AvxFma => return unsafe { dot_and_squared_norm_avx_fma(a, b) },
+        // Preserve the existing reduction order on older CPUs.
+        SimdLevel::Sse | SimdLevel::Avx => return (dot_product_simd(a, b), dot_product_simd(b, b)),
+        SimdLevel::Scalar => {}
+    }
+
+    let (mut dot, mut squared) = (0.0, 0.0);
+    for (&x, &y) in a.iter().zip(b) {
+        dot += x * y;
+        squared += y * y;
+    }
+    (dot, squared)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn dot_and_squared_norm_avx_fma(a: &[f32], b: &[f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    // Keep the lane order, FMA and scalar tail of each original dot product.
+    let (a_blocks, a_tail) = a.as_chunks::<8>();
+    let (b_blocks, b_tail) = b.as_chunks::<8>();
+    let mut ab = _mm256_setzero_ps();
+    let mut bb = _mm256_setzero_ps();
+    for (x, y) in a_blocks.iter().zip(b_blocks) {
+        // SAFETY: each block contains exactly eight f32 values. Loads are unaligned.
+        let x = _mm256_loadu_ps(x.as_ptr());
+        let y = _mm256_loadu_ps(y.as_ptr());
+        ab = _mm256_fmadd_ps(x, y, ab);
+        bb = _mm256_fmadd_ps(y, y, bb);
+    }
+    let (mut dot, mut squared) = (horizontal_sum_avx(ab), horizontal_sum_avx(bb));
+    for (&x, &y) in a_tail.iter().zip(b_tail) {
+        dot += x * y;
+        squared += y * y;
+    }
+    (dot, squared)
 }
 
 /// Compute inner product distance using SIMD
@@ -381,11 +525,8 @@ pub fn batch_distances(
     metric: DistanceMetric,
     top_k: usize,
 ) -> Vec<(usize, f32)> {
-    let mut results: Vec<(usize, f32)> = targets
-        .iter()
-        .enumerate()
-        .map(|(i, target)| (i, distance_simd(query, target, metric)))
-        .collect();
+    let query = PreparedQuery::new(query, metric);
+    let mut results = query.score_candidates(targets.iter().map(Vec::as_slice).enumerate());
 
     // Partial sort for top-k (more efficient than full sort)
     if top_k < results.len() {
@@ -496,6 +637,49 @@ mod tests {
         let a = vec![1.0, 0.0, 0.0, 0.0];
         let b = vec![0.0, 1.0, 0.0, 0.0];
         assert!((cosine_distance_simd(&a, &b) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prepared_cosine_preserves_distance_bits_and_near_tie_order() {
+        for dim in [0, 1, 3, 7, 8, 9, 15, 16, 17, 63, 384, 767, 768, 769, 1536] {
+            let query: Vec<_> = (0..dim).map(|i| (i % 19) as f32 / 9.0 - 1.0).collect();
+            let mut targets = vec![vec![0.0; dim], query.clone(), query.clone()];
+            for offset in 0..8 {
+                targets.push(
+                    query
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| x + ((i + offset) % 13) as f32 * 0.00005)
+                        .collect(),
+                );
+            }
+            for count in 0..=targets.len() {
+                let mut expected: Vec<_> = targets[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i, cosine_distance_simd(&query, v)))
+                    .collect();
+                expected.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+                for k in [0, 3, count] {
+                    let actual =
+                        batch_distances(&query, &targets[..count], DistanceMetric::Cosine, k);
+                    assert_eq!(actual.len(), count.min(k));
+                    for ((id, distance), &(want_id, want_distance)) in
+                        actual.into_iter().zip(&expected)
+                    {
+                        assert_eq!((id, distance.to_bits()), (want_id, want_distance.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Vector dimensions must match")]
+    fn prepared_cosine_rejects_a_mismatched_candidate() {
+        let mut targets = vec![vec![1.0; 8]; 4];
+        targets[2].pop();
+        batch_distances(&[1.0; 8], &targets, DistanceMetric::Cosine, 1);
     }
 
     #[test]

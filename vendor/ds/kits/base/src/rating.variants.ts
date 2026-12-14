@@ -2,6 +2,7 @@
 // hidden, so the marks carry their state: focus, disabled, and the danger
 // foreground while the group has an error.
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 export const rating = tv({
   slots: {
@@ -15,8 +16,8 @@ export const rating = tv({
       "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
       "peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
     ].join(" "),
-    output: "text-sm tabular-nums text-ink-muted",
+    output: "text-label font-regular tabular-nums text-ink-muted",
   },
-});
+}, typeRoleMerge);
 
 export type RatingVariants = VariantProps<typeof rating>;

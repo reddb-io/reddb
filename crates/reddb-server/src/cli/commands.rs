@@ -81,6 +81,12 @@ pub fn all_commands() -> Vec<CommandDef> {
       flags: service_flags(),
     },
     CommandDef {
+      name: "rest",
+      summary: "Publish a table and inspect or revoke visitor access",
+      usage: "red rest <publish|describe|allow-visitor|revoke-visitor> <collection> [--url URL]",
+      flags: rest_flags(),
+    },
+    CommandDef {
       name: "query",
       summary: "Execute a query against the database",
       usage: "red query \"SELECT * FROM users WHERE age > $1\" -p 21",
@@ -135,17 +141,16 @@ pub fn all_commands() -> Vec<CommandDef> {
       flags: vec![
         FlagSchema::new("source").with_description("Closed, checkpointed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
-        FlagSchema::boolean("retain-canonical-system-config").with_description("Migrate a populated red_config tree into an empty red.config identity and retire the obsolete name"),
       ],
     },
     CommandDef {
       name: "recover-paged-wal",
       summary: "Replay a supported pending WAL against an isolated copy",
-      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--json]",
+      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--reconcile-legacy-runtime-catalogs] [--json]",
       flags: vec![
         FlagSchema::new("source").with_description("Closed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
-        FlagSchema::boolean("retain-canonical-system-config").with_description("On the isolated copy, retain red.config and reject WAL actions for red_config"),
+        FlagSchema::boolean("reconcile-legacy-runtime-catalogs").with_description("On the isolated copy, reconcile duplicate legacy/canonical runtime catalogs (planner stats, index descriptors, queue groups, materialized-view definitions); also runs without pending WAL"),
       ],
     },
     CommandDef {
@@ -271,7 +276,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "vcs",
       summary: "Version-control operations (Git for Data)",
-      usage: "red vcs <commit|branch|branches|tag|tags|checkout|merge|log|status|lca|resolve> [args] [flags]",
+      usage: "red vcs <commit|branch|branches|tag|tags|checkout|merge|log|status|lca|resolve|impact> [args] [flags]",
       flags: vcs_flags(),
     },
     CommandDef {
@@ -437,6 +442,12 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("http-tls-key").with_description("Path to HTTPS server private key PEM"),
         FlagSchema::new("http-tls-client-ca")
             .with_description("Path to PEM CA bundle for client cert verification (mTLS)"),
+        FlagSchema::new("ws-allowed-origins").with_description(
+            "Comma-separated Origin allowlist for RedWire-over-WSS (/redwire); env REDDB_WS_ALLOWED_ORIGINS (default-deny when unset)",
+        ),
+        FlagSchema::new("ws-allowed-origin").with_description(
+            "Alias for --ws-allowed-origins (single or comma-separated Origin allowlist for /redwire)",
+        ),
         FlagSchema::new("wire-bind")
             .with_description("Explicit wire bind address (host:port or unix:///path/to/socket)"),
         FlagSchema::new("wire-tls-bind")
@@ -451,7 +462,13 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("role")
             .with_short('r')
             .with_description("Replication role")
-            .with_choices(&["standalone", "primary", "replica"])
+            .with_choices(&[
+                "standalone",
+                "primary",
+                "replica",
+                "witness",
+                "cluster-member",
+            ])
             .with_default("standalone"),
         storage_profile_flag(),
         storage_packaging_flag(),
@@ -468,7 +485,9 @@ fn server_flags() -> Vec<FlagSchema> {
             "Opt into bounded disk residency for standalone single-file databases; upgrades the writer format",
         ),
         FlagSchema::boolean("no-create-if-missing")
-            .with_description("Fail instead of creating the database file"),
+            .with_description(
+                "Refuse to start unless --path already holds a store (env REDDB_NO_CREATE_IF_MISSING)",
+            ),
         FlagSchema::boolean("auth").with_description("Enable authentication for this boot"),
         FlagSchema::boolean("require-auth")
             .with_description("Reject anonymous requests; implies --auth"),
@@ -924,6 +943,29 @@ fn acp_flags() -> Vec<FlagSchema> {
         .with_default("")]
 }
 
+fn rest_flags() -> Vec<FlagSchema> {
+    vec![
+        FlagSchema::new("url")
+            .with_description("HTTP origin (default REDDB_HTTP_URL or local port 5000)"),
+        FlagSchema::new("fields").with_description("Published fields, comma-separated"),
+        FlagSchema::new("key").with_description("Unique public item key"),
+        FlagSchema::boolean("generate-key").with_description("Generate a UUID for new items"),
+        FlagSchema::new("insert").with_description("Required insert fields, comma-separated"),
+        FlagSchema::new("update").with_description("Writable update fields, comma-separated"),
+        FlagSchema::boolean("delete").with_description("Publish DELETE for individual items"),
+        FlagSchema::new("to-one").with_description("alias:local:target:foreign (comma-separated)"),
+        FlagSchema::new("to-many").with_description("alias:local:target:foreign (comma-separated)"),
+        FlagSchema::new("visitor-from")
+            .with_description("Take the visitor tenant from this to-one relation"),
+        FlagSchema::new("open-field")
+            .with_description("Boolean field that opens the parent for visitor intake"),
+        FlagSchema::new("deduplicate-by")
+            .with_description("Deduplicate this input field within each form and tenant"),
+        FlagSchema::new("tenant")
+            .with_description("Evaluate the visitor IAM rules for this tenant"),
+    ]
+}
+
 fn connect_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("token")
@@ -989,9 +1031,11 @@ fn rpc_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::boolean("stdio")
             .with_description("Speak JSON-RPC 2.0 line-delimited over stdin/stdout"),
+        FlagSchema::boolean("memory").with_description("Open a database in RAM"),
+        FlagSchema::boolean("temporary").with_description("Open a temporary database file"),
         FlagSchema::new("path")
             .with_short('d')
-            .with_description("Persistent database file path (omit for in-memory)"),
+            .with_description("Persistent database file path"),
         FlagSchema::new("connect")
             .with_short('c')
             .with_description("Proxy to a remote gRPC server"),
@@ -1054,6 +1098,7 @@ pub fn completion_domains() -> Vec<(String, Vec<String>)> {
         ("service".to_string(), vec![]),
         ("replica".to_string(), vec![]),
         ("tick".to_string(), vec![]),
+        ("rest".to_string(), vec![]),
         ("query".to_string(), vec!["q".to_string()]),
         ("insert".to_string(), vec!["i".to_string()]),
         ("get".to_string(), vec![]),

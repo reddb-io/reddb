@@ -494,7 +494,12 @@ fn sparse_root_crash_worker() {
             .expect("acknowledged update");
         std::fs::write(path.with_extension("expected"), revision.to_string())
             .expect("acknowledged value");
+        // Earlier checkpoints can split other trees or publish this tree's first root.
+        // Interrupt only this table's checkpoint after recording the acknowledged update.
+        const CRASH: &str = "REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE";
+        std::env::set_var(CRASH, "checkpoint_payload");
         runtime.checkpoint().expect("checkpoint before root split");
+        std::env::remove_var(CRASH);
     }
     panic!("sparse projection did not reach the root-change crash point");
 }
@@ -507,7 +512,6 @@ fn interrupted_sparse_root_publication_preserves_all_acknowledged_rows() {
     let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", "sparse_root_crash_worker", "--nocapture"])
         .env("REDDB_SPARSE_ROOT_CRASH_PATH", &path)
-        .env("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE", "1")
         .status()
         .expect("crash worker");
     assert_eq!(

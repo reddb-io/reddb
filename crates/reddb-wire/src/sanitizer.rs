@@ -383,6 +383,7 @@ impl ParsedConnString {
     pub fn target(&self) -> TaintedTarget<'_> {
         match &self.target {
             ConnectionTarget::Memory => TaintedTarget::Memory,
+            ConnectionTarget::Temporary => TaintedTarget::Temporary,
             ConnectionTarget::File { path } => TaintedTarget::File { path },
             ConnectionTarget::Grpc { endpoint } => TaintedTarget::Grpc {
                 endpoint: TaintedRef(endpoint),
@@ -447,6 +448,7 @@ impl<'a> TaintedRef<'a> {
 #[derive(Debug)]
 pub enum TaintedTarget<'a> {
     Memory,
+    Temporary,
     File {
         path: &'a std::path::Path,
     },

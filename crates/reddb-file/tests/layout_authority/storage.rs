@@ -929,7 +929,7 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     let native_compact: String = impl_file.split_whitespace().collect();
     assert!(
         impl_file.contains("reddb_engine::storage::resident_store::ResidentStore::from_snapshot")
-            && native_compact.contains("self.resident.snapshot_bytes("),
+            && native_compact.contains("self.resident.snapshot_bytes_with_compression("),
         "native store must use the shared resident snapshot reader and writer"
     );
 
@@ -980,7 +980,7 @@ fn server_does_not_redeclare_native_store_file_contracts() {
 
     let impl_pages = read(root.join("crates/reddb-server/src/storage/unified/store/impl_pages.rs"));
     for required in [
-        "reddb_engine::storage::metadata_codec::serialize_entity_record",
+        "reddb_engine::storage::metadata_codec::serialize_paged_entity_record",
         "reddb_engine::storage::metadata_codec::deserialize_entity_record",
         "reddb_file::encode_native_metadata_overflow_header",
         "reddb_file::decode_native_metadata_overflow_header",

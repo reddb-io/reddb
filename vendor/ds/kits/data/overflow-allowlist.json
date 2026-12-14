@@ -1,0 +1,17 @@
+{
+  "$comment": "kit-lint rule 9 (ADR 0053): files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
+  "allow": [
+    {
+      "file": "src/developer-panel.variants.ts",
+      "reason": "Request cells hold URLs, header values and payload fragments, opaque tokens that would otherwise widen the table."
+    },
+    {
+      "file": "src/internal/IntervalPlot.svelte",
+      "reason": "Span attribute values are identifiers and hashes shown in a narrow readout."
+    },
+    {
+      "file": "react/src/IntervalPlot.tsx",
+      "reason": "React adapter of the IntervalPlot readout: span attribute values are identifiers and hashes."
+    }
+  ]
+}

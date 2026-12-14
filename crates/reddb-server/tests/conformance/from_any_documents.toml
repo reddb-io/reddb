@@ -1,4 +1,4 @@
 input = "FROM ANY WHERE kind = 'document' AND collection = 'events' LIMIT 20"
 expected_kind = "Table"
-source = "docs/data-models/documents.md:196"
+source = "docs/legacy/data-models/documents.md:196"
 kind = "positive"

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -22,25 +23,42 @@ func main() {
 		panic(err)
 	}
 	defer conn.Close(ctx)
+	if err := conn.Ping(ctx); err != nil {
+		panic(err)
+	}
 
 	if _, err := conn.Exec(ctx, "CREATE TABLE pgx_items (id INT, name TEXT)"); err != nil {
 		panic(err)
 	}
 	if _, err := conn.Exec(ctx,
-		"INSERT INTO pgx_items (id, name) VALUES ($1::int, $2::text)",
+		"INSERT INTO pgx_items (id, name) VALUES ($1, $2)",
 		int32(1), "alice",
 	); err != nil {
 		panic(err)
 	}
 	var name string
 	if err := conn.QueryRow(ctx,
-		"SELECT name FROM pgx_items WHERE id = $1::int",
+		"SELECT name FROM pgx_items WHERE id = $1",
 		int32(1),
 	).Scan(&name); err != nil {
 		panic(err)
 	}
 	if name != "alice" {
 		panic("unexpected select row")
+	}
+	if _, err := conn.Exec(ctx, "CREATE TABLE pgx_times (recorded TIMESTAMPTZ)"); err != nil {
+		panic(err)
+	}
+	want := time.Date(2025, 3, 1, 12, 34, 56, 123000000, time.UTC)
+	if _, err := conn.Exec(ctx, "INSERT INTO pgx_times (recorded) VALUES ($1)", want); err != nil {
+		panic(err)
+	}
+	var got time.Time
+	if err := conn.QueryRow(ctx, "SELECT recorded FROM pgx_times").Scan(&got); err != nil {
+		panic(err)
+	}
+	if !got.Equal(want) {
+		panic(fmt.Sprintf("timestamp round trip: got %v, want %v", got, want))
 	}
 	if _, err := conn.Exec(ctx, "INSERT INTO pgx_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway')"); err != nil {
 		panic(err)

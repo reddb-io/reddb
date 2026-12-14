@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-file"
-version = "1.43.18"
+version = "1.59.1"
 edition.workspace = true
 authors.workspace = true
 description = "RedDB file artifact layer: single-file .rdb layout, WAL, snapshots, checkpoints, locks, and recovery."
@@ -34,6 +34,12 @@ zstd = { version = "0.14.3", default-features = false }
 toml = "1.1"
 tempfile = "3"
 
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1"
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+getrandom = "0.4"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -45,3 +51,6 @@ fs2 = { version = "0.4", optional = true }
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Memory"] }

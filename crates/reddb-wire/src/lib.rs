@@ -29,6 +29,7 @@ pub mod replication;
 pub mod routing;
 pub mod sanitizer;
 pub mod sql_routing;
+pub mod sync;
 pub mod topology;
 
 pub use conn_string::{
