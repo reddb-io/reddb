@@ -391,6 +391,39 @@ The timing example is for a local network. Configure heartbeat < safety margin
 Allow for storage stalls and network jitter. The threshold starts recovery and
 does not bound its completion time.
 
+### Operator topology across deployments
+
+Request `GET /cluster/status?members=1` with operator read access. The optional
+`topology` object has `version: 1`, `kind`, `group_id`, `node_id` (the observer)
+and `nodes`. Keep older routing consumers on their existing endpoints.
+
+| Kind | Group identifier | Node roles |
+| --- | --- | --- |
+| `standalone` | Local node ID | `standalone` |
+| `replicated` | Current primary ID, unknown until first exchange on replicas | `primary`, `replica` |
+| `sharded` | Cluster ID | `member`, `witness` |
+
+A primary change can change the replicated group ID. Refresh trust when this
+happens. Each node has `node_id` and `role`. Optional fields include `http_addr`,
+`ready`, `age_ms`, `volume_total_bytes` and `volume_available_bytes`. Missing or
+null measurements mean unknown. Zero available bytes means full. A shared volume
+may appear on multiple machines. Never add these numbers to infer usable space.
+
+Registered replicas exchange local samples with the primary about every two
+seconds using the replication stream permission. The primary returns the group
+view, including sibling replicas. Remote volume observations expire after eight
+seconds. Managed shard probes expire after five seconds. These samples neither
+acknowledge WAL nor authorize writes. Continue checking the replication link
+and the target's own readiness before use.
+
+In red-ui, **Cluster → Live topology → Entry failover** accepts trusted external
+HTTP origins for the current session, including Docker port mappings. An
+explicitly trusted origin may receive the current bearer token. Anonymous
+sharded sessions can discover advertised entries with the same scheme and host.
+The client verifies the group, reciprocal membership, role and readiness before
+switching. A replica remains read-only. The client never automatically resends
+SQL after losing contact. Use the range catalog for sharded placement.
+
 ### Client discovery and failover contract
 
 - Use stable seeds to request `GET /cluster/topology`. Check `cluster_id`
