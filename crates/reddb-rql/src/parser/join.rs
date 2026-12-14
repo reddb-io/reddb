@@ -22,9 +22,15 @@ impl<'a> Parser<'a> {
         // `__subq_<alias>` so code that still reads `table.as_str()`
         // errors loudly instead of silently mis-resolving.
         let mut table_query = if self.check(&Token::LParen) {
-            self.advance()?; // consume `(`
-                             // Only SELECT is allowed in a FROM subquery — reject
-                             // `FROM (MATCH … RETURN)` and other non-SELECT shapes.
+            self.advance()?;
+            if self.check(&Token::Vector) {
+                let QueryExpr::Vector(mut vector) = self.parse_vector_query()? else {
+                    unreachable!("VECTOR SEARCH parser returns a vector query");
+                };
+                self.expect(Token::RParen)?;
+                vector.alias = self.parse_join_rhs_alias()?;
+                return self.parse_join_query(QueryExpr::Vector(vector));
+            }
             if !self.check(&Token::Select) {
                 return Err(ParseError::new(
                     "subquery in FROM must start with SELECT".to_string(),
@@ -183,9 +189,29 @@ impl<'a> Parser<'a> {
             order_by,
             (limit, limit_param),
             (offset, offset_param),
-            return_items,
-            return_,
+            mut return_items,
+            mut return_,
         ) = self.parse_join_post_clauses()?;
+        if let QueryExpr::Vector(vector) = &left {
+            let source_alias = vector.alias.as_deref().unwrap_or("vector");
+            for projection in &mut return_ {
+                let Projection::Field(field, _) = projection else {
+                    continue;
+                };
+                if let FieldRef::NodeProperty { alias, property } = field {
+                    if alias == source_alias {
+                        *field = FieldRef::TableColumn {
+                            table: std::mem::take(alias),
+                            column: std::mem::take(property),
+                        };
+                    }
+                }
+            }
+            return_items = return_
+                .iter()
+                .filter_map(projection_to_select_item)
+                .collect();
+        }
         let graph_query = GraphQuery {
             alias,
             pattern,

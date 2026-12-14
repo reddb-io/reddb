@@ -561,7 +561,9 @@ pub(crate) fn index_lifecycle_warning(
 pub(crate) fn join_strategy_hint(query: &JoinQuery) -> &'static str {
     match (&*query.left, &*query.right) {
         (QueryExpr::Table(_), QueryExpr::Table(_)) => "indexed_nested_loop",
-        (QueryExpr::Table(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => "graph_lookup_join",
+        (QueryExpr::Table(_) | QueryExpr::Vector(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => {
+            "graph_lookup_join"
+        }
         _ => "nested_loop",
     }
 }
@@ -571,7 +573,7 @@ pub(crate) fn join_strategy_reason(query: &JoinQuery) -> &'static str {
         (QueryExpr::Table(_), QueryExpr::Table(_)) => {
             "both sides are structured sources, so the planner prefers the indexed nested-loop family"
         }
-        (QueryExpr::Table(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => {
+        (QueryExpr::Table(_) | QueryExpr::Vector(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => {
             "the right side expands graph/path state, so the planner keeps a graph lookup join shape"
         }
         _ => {

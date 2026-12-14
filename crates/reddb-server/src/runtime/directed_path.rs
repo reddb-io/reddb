@@ -121,6 +121,7 @@ impl RedDBRuntime {
         let mut ids = HashMap::new();
         let mut node_rls = HashMap::new();
         visit_graph_materialization_entities(
+            &store,
             &manager,
             snapshot.as_ref(),
             GraphEntityKind::Node,
@@ -140,6 +141,7 @@ impl RedDBRuntime {
         let mut adjacency = vec![Vec::new(); names.len()];
         let mut edge_rls = HashMap::new();
         visit_graph_materialization_entities(
+            &store,
             &manager,
             snapshot.as_ref(),
             GraphEntityKind::Edge,
