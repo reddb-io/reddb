@@ -240,7 +240,7 @@ impl RedDBRuntime {
             ..CsvConfig::default()
         });
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         // The shared CsvImporter writes straight through `store.insert`,
         // which does not auto-create the collection — provision it up
         // front the same way the runtime's INSERT path does on first

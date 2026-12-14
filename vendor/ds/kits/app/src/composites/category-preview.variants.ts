@@ -1,4 +1,4 @@
-import { card } from "@reddb-io/design-system/base/recipes";
+import { card, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "tailwind-variants";
 
 const ROOT = card({ variant: "plain", padding: "none" }).root({
@@ -14,8 +14,8 @@ export const categoryPreview = tv({
     // The destination's name reads in the Theme's `heading` role, through the
     // Base Heading (ADR 0025).
     name: "",
-    description: "text-sm text-ink-muted",
+    description: "text-body text-ink-muted",
   },
-});
+}, typeRoleMerge);
 
 export type CategoryPreviewVariants = VariantProps<typeof categoryPreview>;

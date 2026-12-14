@@ -94,7 +94,7 @@ fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/reddb-rql/tests/corpus")
 }
 
-fn slt_files(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn slt_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read corpus dir {}: {e}", dir.display()))
         .filter_map(|entry| entry.ok().map(|e| e.path()))

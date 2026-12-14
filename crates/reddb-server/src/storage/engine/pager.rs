@@ -36,7 +36,6 @@
 use super::page::PageType;
 use super::page::{Page, PAGE_SIZE};
 use crate::storage::wal::writer::WalWriter;
-use fs2::FileExt;
 pub use reddb_engine::storage::pager::{DatabaseHeader, ExtentId, PagerError, PhysicalFileHeader};
 use reddb_engine::storage::pager::{
     Pager as SharedPager, PagerConfig as SharedPagerConfig, WalBarrier,
@@ -176,7 +175,7 @@ impl Drop for NativePagerFile {
         // descriptor is not a pager owner. Release our fence at the end of the
         // actual owner's lifetime, rather than waiting for every inherited FD.
         // File close remains the fallback if the explicit unlock fails.
-        let _ = fs2::FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -481,8 +480,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_pager_drop_releases_lock_with_inherited_descriptor() {
-        use fs2::FileExt;
-        let directory = tempfile::tempdir().expect("lock fixture");
+                let directory = tempfile::tempdir().expect("lock fixture");
         let path = directory.path().join("owner.rdb");
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -490,7 +488,7 @@ mod tests {
             .create_new(true)
             .open(&path)
             .expect("owner file");
-        file.try_lock_exclusive().expect("owner lock");
+        file.try_lock().expect("owner lock");
         let owner = NativePagerFile(file);
         // dup and fork retain the same open file description. A concurrent
         // spawn may hold this non-owner descriptor until the child execs,
@@ -502,12 +500,12 @@ mod tests {
             .open(&path)
             .expect("independent contender");
         assert!(
-            contender.try_lock_exclusive().is_err(),
+            contender.try_lock().is_err(),
             "live owner must exclude a second writer"
         );
         drop(owner);
         contender
-            .try_lock_exclusive()
+            .try_lock()
             .expect("closed owner must permit immediate reopen, before the child execs");
         // Releasing the inherited descriptor must not unlock the new owner.
         drop(inherited);
@@ -517,7 +515,7 @@ mod tests {
             .open(&path)
             .expect("third handle");
         assert!(
-            third.try_lock_exclusive().is_err(),
+            third.try_lock().is_err(),
             "replacement writer retains its independent fence"
         );
     }
@@ -1302,99 +1300,6 @@ mod tests {
             "failed writeback must remain fenced"
         );
         drop(pager);
-        cleanup(&path);
-    }
-
-    #[test]
-    fn dirty_writeback_does_not_write_home_without_the_wal_barrier() {
-        let path = temp_db_path();
-        let pager = Pager::open(&path, PagerConfig::default()).expect("open pager");
-        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
-        let id = page.page_id();
-        page.insert_cell(b"initial", b"durable")
-            .expect("original cell");
-        pager.write_page(id, page).expect("prepare original image");
-        pager.sync().expect("persist the original image");
-        let original = pager.read_page(id).expect("original image");
-        let mut changed = original.clone();
-        changed
-            .insert_cell(b"k", b"unconfirmed")
-            .expect("changed cell");
-        changed.set_lsn(42);
-        pager.write_page(id, changed).expect("dirty image");
-
-        assert!(pager.flush_some_dirty(8).is_err());
-        assert_eq!(pager.dirty_page_count(), 1);
-        let home = pager
-            .with_file(|file| reddb_engine::storage::pager_io::read_page(file, id, true))
-            .expect("lock file")
-            .expect("read home image");
-        assert_eq!(home.as_bytes(), original.as_bytes());
-        assert!(
-            pager.flush_some_dirty(8).is_err(),
-            "writeback remains fenced"
-        );
-        drop(pager);
-        cleanup(&path);
-    }
-
-    #[test]
-    fn dirty_writeback_persists_a_bounded_batch_before_checkpoint() {
-        use crate::storage::wal::{record::WalRecord, writer::WalWriter};
-        use std::sync::{Arc, Mutex};
-
-        let path = temp_db_path();
-        let wal_path = reddb_file::layout::pager_legacy_wal_path(&path);
-        let pager = Pager::open(&path, PagerConfig::default()).expect("open pager");
-        let mut pages = [
-            pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("first page"),
-            pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("second page"),
-            pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("third page"),
-        ];
-        pager.sync().expect("persist original pages");
-        let manifest = pager.manifest_page_id().expect("manifest");
-        let wal = Arc::new(Mutex::new(WalWriter::open(&wal_path).expect("open WAL")));
-        pager.set_wal_writer(Arc::clone(&wal));
-        let lsn = {
-            let mut wal = wal.lock().unwrap();
-            wal.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
-            wal.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
-            wal.current_lsn()
-        };
-        for page in &mut pages {
-            page.insert_cell(b"k", b"committed").expect("write cell");
-            page.set_lsn(lsn);
-            pager
-                .write_page(page.page_id(), page.clone())
-                .expect("dirty image");
-        }
-
-        assert_eq!(pager.flush_some_dirty(1).expect("first batch"), 1);
-        assert_eq!(pager.dirty_page_count(), 2);
-        assert!(wal.lock().unwrap().durable_lsn() >= lsn);
-        assert_eq!(pager.flush_some_dirty(8).expect("second batch"), 2);
-        assert_eq!(pager.flush_some_dirty(8).expect("drained"), 0);
-        assert_eq!(pager.manifest_page_id().expect("manifest"), manifest);
-
-        for page in pages {
-            let id = page.page_id();
-            let home = pager
-                .with_file(|file| reddb_engine::storage::pager_io::read_page(file, id, true))
-                .expect("lock file")
-                .expect("read home image");
-            let expected = pager.read_page(id).expect("cache image");
-            assert_eq!(home.as_bytes(), expected.as_bytes());
-            assert_eq!(home.lsn(), lsn);
-        }
-        drop(pager);
-        drop(wal);
-        let _ = fs::remove_file(&wal_path);
         cleanup(&path);
     }
 

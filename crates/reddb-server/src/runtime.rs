@@ -124,7 +124,10 @@ impl SystemInfo {
 
     pub fn collect() -> Self {
         Self {
+            #[cfg(not(target_os = "wasi"))]
             pid: std::process::id(),
+            #[cfg(target_os = "wasi")]
+            pid: 0, // WASI preview 1 has no process ID.
             cpu_cores: std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1),
@@ -330,6 +333,11 @@ pub(crate) struct KvTagIndex {
 }
 
 impl KvTagIndex {
+    pub(crate) fn clear(&self) {
+        self.tag_to_entries.write().clear();
+        self.key_to_tags.write().clear();
+    }
+
     pub(crate) fn replace(&self, collection: &str, key: &str, id: EntityId, tags: &[String]) {
         let entry_key = (collection.to_string(), key.to_string());
         let new_tags: BTreeSet<String> = tags
@@ -839,7 +847,7 @@ pub struct RuntimeGraphPropertiesResult {
 // Context Search types
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextSearchResult {
     pub query: String,
     pub tables: Vec<ContextEntity>,
@@ -879,7 +887,7 @@ pub enum DiscoveryMethod {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextGraphResult {
     pub nodes: Vec<ContextEntity>,
     pub edges: Vec<ContextEntity>,
@@ -900,7 +908,7 @@ pub enum ContextConnectionType {
     VectorSimilarity(f32),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextSummary {
     pub total_entities: usize,
     pub direct_matches: usize,
@@ -938,6 +946,7 @@ struct RuntimeResultCacheEntry {
     result: RuntimeQueryResult,
     cached_at: std::time::Instant,
     scopes: HashSet<String>,
+    range: Option<crate::storage::unified::store::ResultCacheRange>,
     data_epoch: u64,
 }
 
@@ -951,37 +960,73 @@ pub const METRIC_RESULT_CACHE_EVICT_TOTAL: &str = "result_cache_evict_total";
 pub(crate) const ASK_ANSWER_CACHE_NAMESPACE: &str = "runtime.ask_answer_cache";
 const RMW_LOCK_SHARDS: usize = 64;
 
-type RmwLockShard = parking_lot::Mutex<HashMap<String, std::sync::Weak<RmwRowLock>>>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RmwKey {
+    Row { collection: Arc<str>, id: u64 },
+    Named { collection: Arc<str>, key: String },
+}
+
+type RmwLockShard = parking_lot::Mutex<HashMap<RmwKey, std::sync::Weak<RmwRowLock>>>;
 
 struct RmwLockTable {
     shards: Vec<Arc<RmwLockShard>>,
+    /// Per-collection shared/exclusive lock: row-level locks acquire
+    /// `read_recursive` (never blocking each other), while uncaptured bulk
+    /// table deletes (`> 256` rows) acquire `write` in O(1) without allocating
+    /// tens of thousands of per-row lock entries.
+    table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
 }
 
 struct RmwRowLock {
+    table_lock: Arc<parking_lot::RwLock<()>>,
     mutex: Arc<parking_lot::Mutex<()>>,
+    counter_waiters: std::sync::OnceLock<Box<kv_counter_queue::Waiters>>,
     shard: std::sync::Weak<RmwLockShard>,
-    key: String,
+    key: RmwKey,
+}
+
+struct RmwRowLockGuard<'a> {
+    // Drop row mutex before releasing the shared table read guard.
+    _guard: parking_lot::MutexGuard<'a, ()>,
+    _table_guard: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
 struct OwnedRmwRowLockGuard {
-    // Unlock before dropping the identity owner and removing its weak entry.
+    // Unlock row mutex before releasing the table read guard and weak shard entry.
     _guard: parking_lot::ArcMutexGuard<parking_lot::RawMutex, ()>,
+    _table_guard: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
     _owner: Arc<RmwRowLock>,
 }
 
+pub(super) struct OwnedRmwTableWriteGuard {
+    _guard: parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>,
+}
+
 impl RmwRowLock {
-    fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.mutex.lock()
+    fn lock(&self) -> RmwRowLockGuard<'_> {
+        let table_guard = self.table_lock.read_recursive();
+        let guard = self.mutex.lock();
+        RmwRowLockGuard {
+            _guard: guard,
+            _table_guard: table_guard,
+        }
     }
 
-    fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        self.mutex.try_lock()
+    fn try_lock(&self) -> Option<RmwRowLockGuard<'_>> {
+        let table_guard = self.table_lock.try_read_recursive()?;
+        let guard = self.mutex.try_lock()?;
+        Some(RmwRowLockGuard {
+            _guard: guard,
+            _table_guard: table_guard,
+        })
     }
 
     fn lock_owned(self: Arc<Self>) -> OwnedRmwRowLockGuard {
+        let table_guard = self.table_lock.read_arc_recursive();
         let guard = self.mutex.lock_arc();
         OwnedRmwRowLockGuard {
             _guard: guard,
+            _table_guard: table_guard,
             _owner: self,
         }
     }
@@ -1013,27 +1058,82 @@ impl RmwLockTable {
         let shards = (0..RMW_LOCK_SHARDS)
             .map(|_| Arc::new(parking_lot::Mutex::new(HashMap::new())))
             .collect();
-        Self { shards }
+        Self {
+            shards,
+            table_locks: parking_lot::RwLock::new(HashMap::new()),
+        }
     }
 
-    fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
+    fn table_entry(&self, collection: &str) -> (Arc<str>, Arc<parking_lot::RwLock<()>>) {
+        if let Some((col, lock)) = self.table_locks.read().get_key_value(collection) {
+            return (Arc::clone(col), Arc::clone(lock));
+        }
+        let mut tables = self.table_locks.write();
+        if let Some((col, lock)) = tables.get_key_value(collection) {
+            return (Arc::clone(col), Arc::clone(lock));
+        }
+        let col: Arc<str> = Arc::from(collection);
+        let lock = Arc::new(parking_lot::RwLock::new(()));
+        tables.insert(Arc::clone(&col), Arc::clone(&lock));
+        (col, lock)
+    }
+
+    fn lock_table_exclusive(&self, collection: &str) -> OwnedRmwTableWriteGuard {
+        let (_, lock) = self.table_entry(collection);
+        OwnedRmwTableWriteGuard {
+            _guard: lock.write_arc(),
+        }
+    }
+
+    fn lock_with_key(
+        &self,
+        map_key: RmwKey,
+        table_lock: Arc<parking_lot::RwLock<()>>,
+    ) -> Arc<RmwRowLock> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        collection.hash(&mut hasher);
-        key.hash(&mut hasher);
+        map_key.hash(&mut hasher);
         let shard_idx = (hasher.finish() as usize) % self.shards.len();
-        let map_key = format!("{collection}\u{1f}{key}");
         let mut shard = self.shards[shard_idx].lock();
         if let Some(lock) = shard.get(&map_key).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
         let lock = Arc::new(RmwRowLock {
+            table_lock,
             mutex: Arc::new(parking_lot::Mutex::new(())),
+            counter_waiters: Default::default(),
             shard: Arc::downgrade(&self.shards[shard_idx]),
             key: map_key.clone(),
         });
         shard.insert(map_key, Arc::downgrade(&lock));
         lock
+    }
+
+    fn lock_row(&self, collection: &str, logical_id: crate::storage::EntityId) -> Arc<RmwRowLock> {
+        let (col, table_lock) = self.table_entry(collection);
+        self.lock_with_key(
+            RmwKey::Row {
+                collection: col,
+                id: logical_id.raw(),
+            },
+            table_lock,
+        )
+    }
+
+    fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
+        if let Some(rest) = key.strip_prefix("row:") {
+            if let Ok(id) = rest.parse::<u64>() {
+                return self.lock_row(collection, crate::storage::EntityId::new(id));
+            }
+        }
+        let (col, table_lock) = self.table_entry(collection);
+        self.lock_with_key(
+            RmwKey::Named {
+                collection: col,
+                key: key.to_string(),
+            },
+            table_lock,
+        )
     }
 }
 
@@ -1127,7 +1227,7 @@ impl ScrubRuntimeState {
 
 struct RuntimeInner {
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
-    db: Arc<RedDB>,
+    db: crate::replication::swap_db::SwapDb<RedDB>,
     layout: PhysicalLayout,
     embedded_single_file: bool,
     /// The one memory budget this process runs under (ADR 0073 §1),
@@ -1137,6 +1237,8 @@ struct RuntimeInner {
     /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
+    last_accounting_fingerprint: AtomicU64,
+    accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
     indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
@@ -1160,10 +1262,14 @@ struct RuntimeInner {
     pub(crate) checkpoint_projection_stats: CheckpointProjectionStats,
     pub(crate) scrub_state: parking_lot::Mutex<ScrubRuntimeState>,
     pub(crate) checkpoint_columnar_emission_budget_chunks: usize,
-    checkpoint_preflush: bool,
     pub(crate) columnar_projection_size_floor_rows: usize,
+    sealed_series: parking_lot::RwLock<HashMap<String, sealed_timeseries::CachedSealedSeries>>,
     backup_scheduler: crate::replication::scheduler::BackupScheduler,
     query_cache: parking_lot::RwLock<crate::storage::query::planner::cache::PlanCache>,
+    fast_point_lookup_cache:
+        parking_lot::RwLock<HashMap<String, impl_fast_path::FastPointLookupCacheEntry>>,
+    fast_range_limit_cache:
+        parking_lot::RwLock<HashMap<String, impl_fast_path::FastRangeLimitCacheEntry>>,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
     // Serializes L2 promotion with result publication and invalidation,
@@ -1182,6 +1288,7 @@ struct RuntimeInner {
         // Last data epoch whose table invalidation has been processed.
         u64,
     )>,
+    ask_threads: ask_threads::AskThreads,
     ask_answer_cache_entries:
         parking_lot::RwLock<(HashSet<String>, std::collections::VecDeque<String>)>,
     /// Result-cache observability counters (issue #802). Process-cumulative
@@ -1198,6 +1305,7 @@ struct RuntimeInner {
     /// `(collection, key)` and each entry has its own mutex, so unrelated keys
     /// in the same collection do not serialize behind one global lock.
     rmw_locks: RmwLockTable,
+    row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
     ec_registry: Arc<crate::ec::config::EcRegistry>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
@@ -1220,6 +1328,7 @@ struct RuntimeInner {
     /// access JWT it mints, and the `/auth/browser/*` HTTP endpoints
     /// issue/rotate the access+refresh pair. `None` leaves the browser
     /// flow inert — default-deny, matching the WS endpoint itself.
+    #[cfg(not(target_family = "wasm"))]
     browser_token_authority:
         parking_lot::RwLock<Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>>,
     /// View registry (Phase 2.1 PG parity).
@@ -1265,6 +1374,8 @@ struct RuntimeInner {
     rls_policies:
         parking_lot::RwLock<HashMap<(String, String), Arc<reddb_rql::ast::CreatePolicyQuery>>>,
     rls_enabled_tables: parking_lot::RwLock<HashSet<String>>,
+    // A dropped or not-yet-restored application policy must not grant tenant-wide access.
+    rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
     /// Foreign Data Wrapper registry (Phase 3.2 PG parity).
     ///
     /// Maps server names → wrapper instances and foreign-table names →
@@ -1383,6 +1494,7 @@ struct RuntimeInner {
     /// `control_event_config`.
     control_event_ledger:
         parking_lot::RwLock<Arc<dyn crate::runtime::control_events::ControlEventLedger>>,
+    runtime_ledger: Arc<crate::runtime::control_events::RuntimeLedger>,
     control_event_config: crate::runtime::control_events::ControlEventConfig,
     /// Data-plane query audit stream. Kept separate from the Control
     /// Event Ledger so scoped query metadata cannot be confused with
@@ -1395,16 +1507,30 @@ struct RuntimeInner {
     /// records lease/* audit entries — keeping those two side-effects
     /// from drifting.
     lease_lifecycle: std::sync::OnceLock<Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>>,
+    /// Serverless generation + WAL archive. Set only for lease-fenced paged
+    /// stores that publish physical generations.
+    serverless_wal_archive:
+        std::sync::OnceLock<Arc<crate::runtime::serverless_wal_archive::ServerlessWalArchive>>,
     /// PLAN.md Phase 11.5 — counters bumped by the replica apply
     /// loop on `Gap` / `Divergence` / `Apply` errors so /metrics
     /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
     replica_apply_metrics: Arc<crate::replication::logical::ReplicaApplyMetrics>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
+    #[cfg(not(target_family = "wasm"))]
+    volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
     /// Issue #1243 (PRD #1237 Phase B) — primary↔replica reconnect counter
     /// bumped by the replica loop's health-persist chokepoint when the link
     /// drops and restores. Surfaced as `reddb_replication_reconnects_total`
     /// and in the red-ui replica status read model.
     replica_link_metrics: Arc<crate::replication::reconnect::ReplicaLinkMetrics>,
+    /// Event-driven causal replay watermark signal: updated and notified right
+    /// after every durable replica cursor commit so `wait_for_causal_replay`
+    /// wakes in microseconds without 5ms polling or `vault_publication_lock`.
+    replica_watermark_signal: Arc<(
+        parking_lot::Mutex<Option<impl_replica_loop::ReplicaReplayWatermark>>,
+        parking_lot::Condvar,
+    )>,
+    replication_state: impl_failover::RuntimeReplicationState,
     /// PLAN.md Phase 4.4 — per-caller QPS quotas. Disabled (no-op)
     /// when `RED_MAX_QPS_PER_CALLER` is unset.
     quota_bucket: crate::runtime::quota_bucket::QuotaBucket,
@@ -1502,6 +1628,16 @@ struct RuntimeInner {
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
+    /// Fast-path atomic gate (`false` in standalone / primary-replica) so
+    /// non-clustered queries skip the cluster-coordinator read lock entirely.
+    #[cfg(not(target_family = "wasm"))]
+    has_cluster_coordinator: std::sync::atomic::AtomicBool,
+    /// Optional live multi-writer sharded cluster coordinator (Phase C).
+    #[cfg(not(target_family = "wasm"))]
+    cluster_coordinator:
+        parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
+    /// Exclusive claim on `RedDBOptions::scratch_dir`; released last.
+    _scratch_dir: Option<reddb_file::host::ScratchDir>,
 }
 
 #[derive(Clone)]
@@ -1526,6 +1662,22 @@ impl WeakRuntime {
 }
 
 impl RedDBRuntime {
+    /// Stop the periodic workers, for a test outside this module that takes
+    /// its checkpoints itself.
+    #[cfg(test)]
+    pub(crate) fn stop_background_tasks_for_test(&mut self) {
+        drop(self.background_tasks.take());
+    }
+
+    /// Checkpoints this runtime completed, for a test outside this module.
+    #[cfg(test)]
+    pub(crate) fn checkpoints_completed_for_test(&self) -> u64 {
+        self.inner
+            .checkpoint_projection_stats
+            .snapshot(0)
+            .checkpoints_completed
+    }
+
     pub(crate) fn execution_admission(
         &self,
     ) -> crate::transport::execution_admission::ExecutionAdmission {
@@ -1562,6 +1714,57 @@ impl RedDBRuntime {
                 .load(AtomicOrdering::Acquire),
         )
     }
+
+    /// Attach a live sharded cluster coordinator to this runtime (Phase C).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn attach_cluster_coordinator(
+        &self,
+        coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
+    ) {
+        // Resolve the current coordinator after any detach/reattach. The store
+        // must not keep the runtime alive through its checkpoint hook.
+        let weak = Arc::downgrade(&self.inner);
+        let _ = self
+            .db()
+            .store()
+            .checkpoint_compression
+            .set(Box::new(move |name| {
+                let coordinator = weak.upgrade()?.cluster_coordinator.read().clone()?;
+                coordinator.third_replica_rows(name)
+            }));
+        *self.inner.cluster_coordinator.write() = Some(coordinator);
+        self.inner
+            .has_cluster_coordinator
+            .store(true, AtomicOrdering::Release);
+    }
+
+    /// Detach the live sharded cluster coordinator on shutdown, breaking the
+    /// `RedDBRuntime <-> LiveClusterCoordinator` reference cycle so file locks
+    /// and storage handles release cleanly.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn detach_cluster_coordinator(&self) {
+        self.inner
+            .has_cluster_coordinator
+            .store(false, AtomicOrdering::Release);
+        *self.inner.cluster_coordinator.write() = None;
+    }
+
+    /// Return the attached live sharded cluster coordinator, if running in
+    /// multi-writer cluster mode.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    pub fn cluster_coordinator(
+        &self,
+    ) -> Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>> {
+        if !self
+            .inner
+            .has_cluster_coordinator
+            .load(AtomicOrdering::Acquire)
+        {
+            return None;
+        }
+        self.inner.cluster_coordinator.read().clone()
+    }
 }
 
 pub struct RuntimeConnection {
@@ -1590,8 +1793,9 @@ impl CausalSession {
     }
 
     pub fn execute_query(&mut self, query: &str) -> RedDBResult<RuntimeQueryResult> {
-        if is_select_query_text(query) {
-            if let Some(bookmark) = self.bookmark {
+        if let Some(bookmark) = self.bookmark {
+            if let Some(read) = causal_select_text(query)? {
+                self.runtime.require_fresh_causal_snapshot(read)?;
                 self.runtime
                     .wait_for_bookmark(&bookmark, self.wait_timeout)?;
             }
@@ -1604,11 +1808,66 @@ impl CausalSession {
     }
 }
 
-fn is_select_query_text(query: &str) -> bool {
-    query
-        .trim_start()
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("select"))
+impl RedDBRuntime {
+    pub(crate) fn require_fresh_causal_snapshot(&self, read: &str) -> RedDBResult<()> {
+        let connection = execution_context::current_connection_id();
+        if self
+            .inner
+            .transaction_state
+            .context(connection)
+            .is_some_and(|context| {
+                context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
+            })
+            || has_causal_historical_source(read)
+        {
+            return Err(RedDBError::InvalidOperation(
+                "causal reads require a fresh snapshot".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn has_causal_historical_source(query: &str) -> bool {
+    use reddb_rql::lexer::{Lexer, Spanned, Token};
+
+    // Skip tokenizing simple SELECTs twice. Check the tokens for nested AS OF
+    // clauses and for clauses split with whitespace or SQL comments.
+    if !query
+        .as_bytes()
+        .windows(2)
+        .any(|word| word.eq_ignore_ascii_case(b"as"))
+    {
+        return false;
+    }
+    let mut lexer = Lexer::new(query);
+    let mut previous_as = false;
+    while let Ok(Spanned { token, .. }) = lexer.next_token() {
+        match token {
+            Token::Of if previous_as => return true,
+            Token::Eof => break,
+            _ => previous_as = token == Token::As,
+        }
+    }
+    false
+}
+
+pub(crate) fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
+    use reddb_rql::lexer::{Lexer, Spanned, Token};
+
+    while let Some((_, inner)) =
+        within_clause::try_strip_within_prefix(query).map_err(RedDBError::Query)?
+    {
+        query = inner;
+    }
+    let read = matches!(
+        Lexer::new(query).next_token(),
+        Ok(Spanned {
+            token: Token::Select | Token::With,
+            ..
+        })
+    );
+    Ok(read.then_some(query))
 }
 
 pub(crate) mod agent_tools;
@@ -1617,6 +1876,7 @@ mod allocator_pressure;
 pub mod analytics_schema_registry;
 pub(crate) mod analytics_source_catalog;
 pub mod ask_pipeline;
+mod ask_threads;
 pub mod audit_log;
 pub mod audit_query;
 pub mod authorized_search;
@@ -1626,6 +1886,7 @@ pub mod batch_insert;
 pub mod blockchain_kind;
 mod collection_contract;
 mod collection_description_enrichment;
+mod concurrent_index;
 pub mod config_matrix;
 pub mod config_overlay;
 pub mod config_watcher;
@@ -1633,14 +1894,17 @@ pub mod continuous_materialized_view;
 mod control_event_index;
 pub mod control_events;
 pub(crate) mod control_events_retention;
+mod correlated_scalar;
 pub(crate) mod ddl;
 mod delete_publication;
+mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
 pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
+pub(crate) mod fast_hash;
 mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
@@ -1655,6 +1919,10 @@ pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
 mod impl_ddl;
+pub(crate) mod impl_login_protection;
+mod impl_sql_set_operations;
+mod row_reservation;
+pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -1669,6 +1937,8 @@ mod impl_dml_update_target;
 mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
+mod impl_failover;
+pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 mod impl_graph;
 mod impl_graph_commands;
@@ -1685,7 +1955,10 @@ mod impl_ranking;
 mod impl_replica_loop;
 mod impl_replication_commit;
 mod impl_routing_topology;
+#[cfg(not(target_family = "wasm"))]
+mod impl_volume_topology;
 mod impl_runtime_index_registry;
+mod impl_sql_joined_dml;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 mod store_forks;
@@ -1698,6 +1971,8 @@ mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
 mod function_validation;
+pub(crate) use function_validation::validate_statement as validate_statement_effect;
+mod foreign_key;
 mod graph_contract;
 mod hybrid_search;
 mod impl_index_integrity;
@@ -1709,9 +1984,11 @@ mod impl_timeseries;
 mod impl_tree;
 mod impl_vcs;
 mod index_store;
+pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
+mod sealed_timeseries;
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]
@@ -1724,6 +2001,7 @@ mod index_intersection_memory;
 pub mod integrity_tombstone;
 mod join_filter;
 mod keyed_spine;
+mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
@@ -1755,6 +2033,7 @@ mod page_integrity_faults;
 #[cfg(test)]
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
+pub mod serverless_wal_archive;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
@@ -1771,10 +2050,13 @@ pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
+pub(crate) use red_schema::render_filter_for_catalog;
 pub mod resource_limits;
+pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
 pub(crate) mod retention_filter;
 pub(crate) mod retention_sweeper;
+mod rls_catalog;
 pub(crate) mod rls_injection;
 pub mod schema_diff;
 pub mod schema_vocabulary;
@@ -1786,6 +2068,7 @@ pub mod signed_writes_kind;
 pub(crate) mod slo_descriptor_catalog;
 pub mod snapshot_reuse;
 mod statement_frame;
+pub(crate) use statement_frame::sql_transaction_timestamp_ms;
 mod table_row_mvcc_resolver;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;

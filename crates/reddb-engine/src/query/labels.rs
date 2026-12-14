@@ -14,6 +14,11 @@ pub fn projection_name(projection: &Projection) -> String {
         Projection::Function(name, args) => {
             if let Some((_, alias)) = name.split_once(':') {
                 alias.to_string()
+            } else if let Some((expression, _)) = (name == "ARRAY_AGG")
+                .then(|| reddb_rql::sql_lowering::projection_to_expr(projection))
+                .flatten()
+            {
+                reddb_rql::sql_lowering::render_expr_label(&expression)
             } else {
                 // #1370 — an unaliased function / operator projection is labeled
                 // with its source-text form (`UPPER(name)`, `id * 2`,
@@ -44,7 +49,9 @@ fn projection_operator_symbol(name: &str) -> Option<&'static str> {
 /// Render one argument of an unaliased function/operator projection back to
 /// its source-text label.
 fn projection_arg_label(projection: &Projection) -> String {
-    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection)
+        .or_else(|| reddb_rql::sql_lowering::postgres_text_argument(projection))
+    {
         return reddb_rql::sql_lowering::render_expr_label(input);
     }
     match projection {

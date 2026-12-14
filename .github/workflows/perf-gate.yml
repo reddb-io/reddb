@@ -1,0 +1,102 @@
+name: Performance & Space Truth Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      compare_base:
+        description: "Optional Git ref for six additional paired release measurements on this runner"
+        required: false
+        type: string
+      strict_timing:
+        description: "Fail on timing warnings (25% vs historical baseline, any paired slowdown). Use a quiet runner."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  perf-gate:
+    name: Anti-gaming truth suite & hot-path gate
+    if: github.actor != 'dependabot[bot]'
+    # Structural invariants (RAM ceilings, real .rdb bytes/row, DWB fsyncs, O(k) scan counts,
+    # radix GROUP BY/JOIN parity, VACUUM FULL shrink) are deterministic on standard GitHub runners.
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.compare_base && 100 || 40 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-perf-gate-rust-1.91.0
+          cache-on-failure: "true"
+      - name: Check out comparison base
+        if: inputs.compare_base != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.compare_base }}
+          path: target/perf-base
+          persist-credentials: false
+      - name: Compare the same benchmark against the base
+        if: inputs.compare_base != ''
+        env:
+          STRICT: ${{ inputs.strict_timing }}
+        run: |
+          set -euo pipefail
+          base="$PWD/target/perf-base"
+          echo "Base $(git -C "$base" rev-parse HEAD) · Candidate $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          # Record the resources behind the absolute EntityCache scaling check.
+          {
+            echo "Available logical CPUs $(nproc)"
+            LC_ALL=C lscpu | sed -n -E '/Model name|per core|per socket/p'
+            if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+              echo "CPU quota and period $(cat /sys/fs/cgroup/cpu.max)"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Only replace the benchmark in the ephemeral base checkout.
+          bench=crates/reddb-server/benches/audit_hotpaths_bench.rs
+          cp "$bench" "$base/$bench"
+          build() {
+            cargo bench --locked --no-run -p reddb-io-server --bench audit_hotpaths_bench \
+              --message-format=json-render-diagnostics | jq -esr '
+                map(select(.target.name=="audit_hotpaths_bench" and .executable != null))
+                | if length == 1 then .[0].executable else error("expected one benchmark") end'
+          }
+          before=$(cd "$base" && build)
+          after=$(build)
+          args=()
+          if [[ "$STRICT" == true ]]; then args+=(--strict-timing); fi
+          python3 scripts/compare_hotpaths.py "$before" "$after" --output target/pairs.json \
+            --write-controls target/writes.json "${args[@]}"
+      - name: Save paired samples
+        if: always() && inputs.compare_base != '' && hashFiles('target/pairs.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: paired-hotpaths
+          path: |
+            target/pairs.json
+            target/writes.json
+      - name: Run Performance & Space Truth Gate
+        if: success() || (failure() && inputs.compare_base != '' && hashFiles('target/pairs.json') != '')
+        run: |
+          args=()
+          if [ "${{ inputs.strict_timing }}" = "true" ]; then
+            args+=(--strict-timing)
+          fi
+          python3 scripts/perf_gate.py "${args[@]}"
+      - name: Run the base truth gate on the same runner
+        if: "!cancelled() && inputs.compare_base != '' && hashFiles('target/pairs.json') != ''"
+        working-directory: target/perf-base
+        run: |
+          echo "## Base truth gate" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/perf_gate.py ${{ inputs.strict_timing && '--strict-timing' || '' }}

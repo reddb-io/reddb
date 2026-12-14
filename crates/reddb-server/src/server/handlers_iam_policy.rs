@@ -39,7 +39,7 @@ impl RedDBServer {
             .record(action, "operator", target, outcome, JsonValue::Null);
     }
 
-    fn authorize_policy_mutation(
+    pub(super) fn authorize_policy_mutation(
         &self,
         headers: &BTreeMap<String, String>,
         action: &str,

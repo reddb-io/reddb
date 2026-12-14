@@ -97,6 +97,12 @@ public sealed class RedUrl
                 apiKey: null,
                 queryParams: EmptyParams);
         }
+        if (uri == "tmp:" || uri == "tmp://")
+        {
+            return new RedUrl(
+                uri, Kind.EmbeddedFile, host: null, port: DefaultPort, path: "tmp://",
+                username: null, password: null, token: null, apiKey: null, queryParams: EmptyParams);
+        }
         if (uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
         {
             Uri file;

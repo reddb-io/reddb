@@ -518,7 +518,7 @@ impl SpillManager {
         sanitize_spill_name(name)?;
 
         // Generate spill file path
-        let filename = reddb_file::spill_file_name(name, std::process::id());
+        let filename = reddb_file::spill_file_name(name, reddb_file::host::instance_id());
         let path = self.config.spill_dir.join(&filename);
 
         // Paranoia check: path must stay within spill dir

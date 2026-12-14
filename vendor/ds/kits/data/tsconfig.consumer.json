@@ -19,5 +19,5 @@
       "@reddb-io/design-system/data/*": ["./src/*.svelte"]
     }
   },
-  "include": ["src", "test/fixtures/one-component.ts"]
+  "include": ["src", "test/fixtures/one-component.ts", "test/fixtures/DataConsumer.svelte"]
 }

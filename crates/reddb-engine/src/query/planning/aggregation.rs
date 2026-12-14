@@ -1,7 +1,8 @@
 //! Canonical native aggregate reference planning over an admitted query AST.
 //! This plans output references; it does not admit reads or execute expressions.
 use crate::query::runtime::aggregation::{
-    aggregate_argument_key, aggregate_output_name, base_function_name, is_aggregate_function,
+    aggregate_argument_key, aggregate_output_name, base_function_name,
+    computed_aggregate_projection, is_aggregate_function,
 };
 use crate::query::runtime::projection::{field_ref_name, projection_name};
 use reddb_rql::ast::{
@@ -10,7 +11,7 @@ use reddb_rql::ast::{
 };
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
-    function_args_to_projections, projection_to_expr, sum_distinct_input,
+    function_args_to_projections, postgres_text_argument, projection_to_expr, sum_distinct_input,
 };
 use reddb_types::Value;
 
@@ -19,6 +20,7 @@ pub struct AggregateRuntimePlan {
     pub group_bindings: Vec<AggregateGroupBinding>,
     pub aggregate_projections: Vec<Projection>,
     pub hidden_aggregates: Vec<Projection>,
+    pub computed_outputs: Vec<(String, Expr)>,
     pub having: Option<Filter>,
     pub order_by: Vec<OrderByClause>,
 }
@@ -85,7 +87,10 @@ pub fn prepare_aggregate_runtime_plan(
         .iter()
         .filter_map(visible_aggregate_output_name_unchecked)
         .collect::<std::collections::HashMap<_, _>>();
-    let mut reserved_outputs = std::collections::HashSet::new();
+    let mut reserved_outputs = visible_outputs
+        .values()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
     for projection in &effective_projections {
         reserved_outputs.insert(projection_name(projection));
         match projection {
@@ -108,6 +113,14 @@ pub fn prepare_aggregate_runtime_plan(
         reserved_outputs,
         ..Default::default()
     };
+
+    let mut computed_outputs = Vec::new();
+    for projection in &effective_projections {
+        if let Some((expr, label)) = computed_aggregate_projection(projection) {
+            let expression = rewrite_aggregate_expr_refs(&expr, &visible_outputs, &mut hidden);
+            computed_outputs.push((label, expression));
+        }
+    }
 
     let having = effective_having
         .as_ref()
@@ -140,6 +153,7 @@ pub fn prepare_aggregate_runtime_plan(
         group_bindings,
         aggregate_projections,
         hidden_aggregates: hidden.projections,
+        computed_outputs,
         having,
         order_by,
     })
@@ -375,7 +389,9 @@ fn aggregate_expr_signature(func_name: &str, args: &[Expr]) -> Option<String> {
 }
 
 fn render_projection_signature_unchecked(projection: &Projection) -> String {
-    if let Some(input) = sum_distinct_input(projection) {
+    if let Some(input) =
+        sum_distinct_input(projection).or_else(|| postgres_text_argument(projection))
+    {
         return render_expr_signature_unchecked(input).unwrap_or_else(|| format!("{input:?}"));
     }
     match projection {
@@ -697,10 +713,20 @@ enum Node<'a> {
 }
 
 fn validate_nodes<'a>(roots: impl IntoIterator<Item = Node<'a>>) -> Result<(), &'static str> {
+    inspect_nodes(roots, |_| Ok(true))
+}
+
+fn inspect_nodes<'a>(
+    roots: impl IntoIterator<Item = Node<'a>>,
+    mut inspect: impl FnMut(&Node<'a>) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
     let mut pending: Vec<_> = roots.into_iter().map(|root| (root, 0)).collect();
     while let Some((node, depth)) = pending.pop() {
         if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
             return Err(DEPTH_ERROR);
+        }
+        if !inspect(&node)? {
+            continue;
         }
         let mut push = |node| pending.push((node, depth + 1));
         match node {
@@ -869,6 +895,30 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
             Projection::Function(name, _)
                 if is_aggregate_function(base_function_name(name))
         ) {
+            continue;
+        }
+
+        if let Some((expr, label)) = computed_aggregate_projection(projection) {
+            inspect_nodes([Node::Expr(&expr)], |node| match node {
+                Node::Expr(Expr::Column { field, .. })
+                    if !bindings
+                        .iter()
+                        .filter_map(|binding| binding.key.as_deref())
+                        .any(|key| key.eq_ignore_ascii_case(&field_ref_name(field))) =>
+                {
+                    Err("references a column outside GROUP BY")
+                }
+                Node::Expr(Expr::FunctionCall { name, .. })
+                    if name.eq_ignore_ascii_case("ARRAY_AGG") =>
+                {
+                    Ok(false)
+                }
+                Node::Expr(Expr::Subquery { .. } | Expr::WindowFunctionCall { .. }) => {
+                    Err("contains a subquery or window function")
+                }
+                _ => Ok(true),
+            })
+            .map_err(|error| host.query_error(format!("projection `{label}` {error}")))?;
             continue;
         }
 

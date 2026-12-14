@@ -14,11 +14,26 @@ fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolSt
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn checkpoint_phase(started: std::time::Instant, phase: &'static str) {
+    tracing::debug!(
+        target: "reddb::checkpoint",
+        phase,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "checkpoint progress"
+    );
+}
+
 /// How long a checkpoint waits for scans before it holds writers, when the
 /// store sets no limit on how long a read may run. A scan that outlasts the
 /// wait is waited for three more seconds with the writers held, and then its
-/// table is published again.
+/// table is published again. A checkpoint that may defer a table a scan
+/// holds waits at most `DEFERRING_READER_PATIENCE` (see
+/// `checkpoint_deferring_read_collections`).
 const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a checkpoint that may defer waits for scans, before it holds writers,
+/// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
+/// handler gets by default.
+const DEFERRING_READER_PATIENCE_DUE: std::time::Duration = std::time::Duration::from_secs(20);
 /// The wait never exceeds this, whatever the read limit is.
 const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -72,11 +87,39 @@ impl RedDBRuntime {
     }
 
     pub fn checkpoint(&self) -> RedDBResult<()> {
+        self.checkpoint_and_publish(None)
+    }
+
+    /// Rewrite a paged append-only SQL collection as native compressed blocks.
+    /// A hypertable additionally groups rows by its declared event-time chunk.
+    pub fn compact_append_only_history(&self, collection: &str) -> RedDBResult<()> {
+        self.check_write(super::write_gate::WriteKind::Maintenance)?;
+        let contract = self
+            .inner
+            .db.snapshot()
+            .collection_contract_arc(collection)
+            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
+        if !contract.append_only
+            || contract.declared_model != crate::catalog::CollectionModel::Table
+            || crate::runtime::is_system_schema_name(&contract.name)
+            || self.db().store().pager().is_none()
+        {
+            return Err(RedDBError::InvalidOperation(
+                "row compaction requires a paged append-only SQL collection".into(),
+            ));
+        }
+        self.checkpoint_and_publish(Some(&contract.name))
+    }
+
+    pub(super) fn checkpoint_and_publish(
+        &self,
+        repack_collection: Option<&str>,
+    ) -> RedDBResult<()> {
         // Local fsync always allowed — losing the lease shouldn't
         // prevent us from durably persisting what's already in memory.
         // The remote upload is the side-effect that risks clobbering a
         // peer's state, so it's behind the lease gate.
-        self.checkpoint_local()?;
+        self.checkpoint_local_with(Default::default(), repack_collection)?;
         if let Err(err) = self.assert_remote_write_allowed("checkpoint") {
             tracing::warn!(
                 target: "reddb::serverless::lease",
@@ -88,12 +131,57 @@ impl RedDBRuntime {
         self.publish_remote_snapshot()
     }
 
+    /// A periodic maintenance checkpoint, as a scheduler asks for one
+    /// (`POST /checkpoint` with `{"defer_read_collections": true}`). Unlike
+    /// `checkpoint`, it may leave a large table a scan is reading where the
+    /// previous checkpoint published it, instead of copying the whole table
+    /// with every writer waiting: the table's changes stay in the WAL, which
+    /// it then does not cut, and a later checkpoint writes them as a delta
+    /// (bounds in `checkpoint_delta`). Returns the collections it deferred.
+    ///
+    /// Only a store nothing copies the data file of right after a checkpoint
+    /// may do that: with a remote backend, a serverless WAL archive or a
+    /// writer lease, the checkpoint is followed by a snapshot of that file,
+    /// and this is the ordinary `checkpoint`: the answer is then `None`.
+    pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Option<Vec<String>>> {
+        if !self.reader_deferral_available() {
+            self.checkpoint()?;
+            return Ok(None);
+        }
+        self.checkpoint_local_with(
+            crate::storage::unified::store::ReaderDeferral::Allowed,
+            None,
+        )?;
+        Ok(Some(
+            self.inner.db.snapshot().store().checkpoint_deferred_collections(),
+        ))
+    }
+
+    /// Whether this store's checkpoints may ever defer a collection a reader
+    /// holds: not when a snapshot of the data file follows them.
+    pub(super) fn reader_deferral_available(&self) -> bool {
+        self.inner.db.snapshot().remote_backend.is_none()
+            && self.inner.db.snapshot().remote_backend_atomic.is_none()
+            && self.serverless_wal_archive().is_none()
+            && self.lease_lifecycle().is_none()
+    }
+
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
+        self.checkpoint_local_with(Default::default(), None)
+    }
+
+    /// `deferral`: see `checkpoint_deferring_read_collections`.
+    pub(super) fn checkpoint_local_with(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
+    ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
+        checkpoint_phase(started, "seal_hypertable_chunks");
         self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
         )?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let staging_budget =
             (self.memory_accounting().budget().resolved_bytes / 16).min(32 * 1024 * 1024) as usize;
         // A copy is staged in durable batches so that other statements commit
@@ -103,11 +191,14 @@ impl RedDBRuntime {
         // writer of the store for minutes, at about nine fsyncs per 512 rows,
         // and began again after each restart. The checkpoint's own copy is
         // the same wait and many times shorter.
-        let staged = if store.vault_publication_lock.is_owned_by_current_thread() {
+        let staged = if repack_collection.is_some()
+            || store.vault_publication_lock.is_owned_by_current_thread()
+        {
             None
         } else {
             self.try_reserve_query_buffer(staging_budget)
         };
+        checkpoint_phase(started, "prepare_primary");
         let (prepared, _reservation) = match staged {
             Some(guard) => match store.prepare_paced_primary(staging_budget)? {
                 Some(prepared) => (Some(prepared), Some(guard)),
@@ -121,7 +212,7 @@ impl RedDBRuntime {
         if !store.vault_publication_lock.is_owned_by_current_thread() {
             // A read is stopped at the store's limit on its duration: a wait
             // a little longer than that outlasts every scan there is.
-            let patience = self
+            let mut patience = self
                 .resource_limits()
                 .max_query_duration
                 .filter(|limit| !limit.is_zero())
@@ -129,33 +220,56 @@ impl RedDBRuntime {
                     (limit + std::time::Duration::from_secs(2))
                         .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
                 });
+            // A checkpoint that can leave a scanned table for later waits for
+            // a short scan, which costs nothing, and defers a long one, until
+            // the WAL has stayed uncut for long enough.
+            if store.checkpoint_may_defer_without_waiting(deferral) {
+                patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
+            } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+                // Asked for over HTTP, whose handlers are cut at 30 s by
+                // default: past that the request answers 503 and the store
+                // reports itself not ready until the checkpoint ends.
+                patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
+            }
+            checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
-            self.preflush_checkpoint_pages()?;
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
+        checkpoint_phase(started, "wait_for_admission");
         let _admission = self.index_store_ref().admit_checkpoint();
+        checkpoint_phase(started, "wait_for_publication");
         let publication = store.vault_publication_lock.lock();
+        checkpoint_phase(started, "snapshot_indexes");
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         // Collections created since startup need the compact visibility
         // inventory before their first resident-to-disk publication too.
+        checkpoint_phase(started, "prepare_paged_counts");
         self.prepare_paged_counts()?;
+        checkpoint_phase(started, "persist_probabilistic_snapshots");
         self.persist_probabilistic_snapshots()?;
         let checkpoint_lsn = self.replication_commit_lsn();
+        checkpoint_phase(started, "persist_data");
         self.inner
-            .db
-            .flush_local_after_runtime_snapshots(prepared.as_ref(), || {
-                // Rows the checkpoint deferred keep their resident index
-                // entries: their postings were not published.
-                let deferred = self.inner.db.store().checkpoint_deferred_rows();
-                let retired_btrees = btree_checkpoint.publish(&deferred);
-                self.index_store_ref().hash.clear_paged_retired(&deferred);
-                self.inner.probabilistic.replayed_names.lock().clear();
-                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
-                drop(retired_btrees);
-                #[cfg(test)]
-                checkpoint_cut_test::after_data_cut();
-            })
+            .db.snapshot()
+            .flush_local_after_runtime_snapshots(
+                prepared.as_ref(),
+                deferral,
+                repack_collection,
+                || {
+                    // Rows the checkpoint deferred keep their resident index
+                    // entries: their postings were not published.
+                    let deferred = self.inner.db.snapshot().store().checkpoint_deferred_rows();
+                    let retired_btrees = btree_checkpoint.publish(&deferred);
+                    self.index_store_ref().hash.clear_paged_retired(&deferred);
+                    self.inner.probabilistic.replayed_names.lock().clear();
+                    parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                    drop(retired_btrees);
+                    checkpoint_phase(started, "publish_catalog");
+                    #[cfg(test)]
+                    checkpoint_cut_test::after_data_cut();
+                },
+            )
             .map_err(|err| {
                 // Issue #205 — local flush failure is a CheckpointFailed
                 // operator-grade event. The local-flush path also covers
@@ -177,47 +291,7 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
-        Ok(())
-    }
-
-    pub(super) fn preflush_checkpoint_pages(&self) -> RedDBResult<()> {
-        if !self.inner.checkpoint_preflush || self.inner.db.remote_backend.is_some() {
-            return Ok(());
-        }
-        let store = self.inner.db.store();
-        if self.inner.db.options().read_only || store.config().resident_memory_bytes_max.is_none() {
-            return Ok(());
-        }
-        let Some(pager) = store.pager() else {
-            return Ok(());
-        };
-        let max_pages = reddb_engine::storage::pager_io::DWB_MAX_PAGES_PER_FRAME;
-        let Some(_scratch) =
-            self.try_reserve_query_buffer(2 * max_pages * crate::storage::engine::PAGE_SIZE)
-        else {
-            return Ok(());
-        };
-        let started = std::time::Instant::now();
-        let mut pages = 0;
-        let mut batches = 0;
-        // Each call releases pager ownership before the next batch.
-        for _ in 0..4 {
-            let count = pager
-                .flush_some_dirty(max_pages)
-                .map_err(|error| RedDBError::Engine(error.to_string()))?;
-            pages += count;
-            batches += usize::from(count != 0);
-            if count < max_pages {
-                break;
-            }
-        }
-        tracing::info!(
-            target: "reddb::checkpoint",
-            pages,
-            batches,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "checkpoint preflush"
-        );
+        checkpoint_phase(started, "complete");
         Ok(())
     }
 
@@ -226,7 +300,7 @@ impl RedDBRuntime {
     /// require a `NotRequired` or `Held` lease state. Local checkpoints can
     /// still finish when this guard returns `RedDBError::ReadOnly`.
     pub(crate) fn assert_remote_write_allowed(&self, action: &str) -> RedDBResult<()> {
-        if self.inner.db.remote_backend.is_none() {
+        if self.inner.db.snapshot().remote_backend.is_none() {
             return Ok(());
         }
         if matches!(
@@ -256,8 +330,11 @@ impl RedDBRuntime {
 
     pub(super) fn publish_remote_snapshot(&self) -> RedDBResult<()> {
         self.assert_remote_write_allowed("snapshot publication")?;
+        if let Some(archive) = self.serverless_wal_archive() {
+            return archive.publish_generation(self);
+        }
         if let Some(lifecycle) = self.lease_lifecycle() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             // Other snapshot entrypoints already hold this reentrant lock.
             // Keep a consistent publication -> lease transition lock order.
             let _publication = store.vault_publication_lock.lock();
@@ -265,9 +342,9 @@ impl RedDBRuntime {
                 return Ok(());
             }
         }
-        if self.inner.db.is_paged()
-            && self.inner.db.remote_backend.is_some()
-            && self.inner.db.remote_key.is_some()
+        if self.inner.db.snapshot().is_paged()
+            && self.inner.db.snapshot().remote_backend.is_some()
+            && self.inner.db.snapshot().remote_key.is_some()
         {
             // Native writers hold a lifetime file lock. Copy through the
             // pager's own handle before handing the checkpoint to a backend.
@@ -275,12 +352,12 @@ impl RedDBRuntime {
             self.assert_remote_write_allowed("checkpoint upload")?;
             return self
                 .inner
-                .db
+                .db.snapshot()
                 .upload_checkpoint_to_remote_backend(snapshot.path())
                 .map_err(|err| RedDBError::Engine(err.to_string()));
         }
         self.inner
-            .db
+            .db.snapshot()
             .upload_to_remote_backend()
             .map_err(|err| RedDBError::Engine(err.to_string()))
     }
@@ -290,7 +367,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile> {
         use reddb_file::VfsFile;
         use std::io::Write;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.checkpoint_local()?;
         let snapshot = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-payload");
@@ -314,7 +391,8 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         } else {
-            let path = self.inner.db.path().ok_or_else(|| {
+            let db = self.db();
+            let path = db.path().ok_or_else(|| {
                 RedDBError::InvalidOperation(
                     "serverless snapshots require persistent local storage".into(),
                 )
@@ -327,7 +405,7 @@ impl RedDBRuntime {
 
     pub fn run_maintenance(&self) -> RedDBResult<()> {
         self.inner
-            .db
+            .db.snapshot()
             .run_maintenance()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -341,7 +419,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyAction;
 
         self.check_collection_privilege(PolicyAction::Select, collection)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
@@ -393,7 +471,7 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(None);
         };
@@ -444,7 +522,7 @@ impl RedDBRuntime {
             return Ok((context, retention));
         }
         let connection_id = super::impl_core::current_connection_id();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let uses_vcs = self.vcs_has_versioned_collections()?;
         let _publication = uses_vcs.then(|| store.vault_publication_lock.lock());
         let (snapshot, retention) = state.retained_current_snapshot(connection_id);
@@ -474,7 +552,7 @@ impl RedDBRuntime {
     }
 
     pub fn catalog(&self) -> CatalogModelSnapshot {
-        self.inner.db.catalog_model_snapshot()
+        self.inner.db.snapshot().catalog_model_snapshot()
     }
 
     /// Fallible catalog for disk-resident databases. The decode workspace shares
@@ -482,7 +560,7 @@ impl RedDBRuntime {
     pub fn try_catalog(&self) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
@@ -506,7 +584,7 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.try_catalog_model_snapshot(read_bytes)?)
+        Ok(self.inner.db.snapshot().try_catalog_model_snapshot(read_bytes)?)
     }
 
     /// Fallible catalog inventory, optionally scoped to known collection
@@ -520,13 +598,13 @@ impl RedDBRuntime {
     ) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
             .is_none()
         {
-            return Ok(self.inner.db.try_catalog_model_snapshot_for_collections(
+            return Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
                 collection_names,
                 observe_legacy_payloads,
                 usize::MAX,
@@ -548,7 +626,7 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.try_catalog_model_snapshot_for_collections(
+        Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
             collection_names,
             observe_legacy_payloads,
             read_bytes,
@@ -556,7 +634,7 @@ impl RedDBRuntime {
     }
 
     pub fn catalog_consistency_report(&self) -> crate::catalog::CatalogConsistencyReport {
-        self.inner.db.catalog_consistency_report()
+        self.inner.db.snapshot().catalog_consistency_report()
     }
 
     pub fn catalog_attention_summary(&self) -> CatalogAttentionSummary {
@@ -585,9 +663,9 @@ impl RedDBRuntime {
             active_connections: pool.active,
             idle_connections: pool.idle.len(),
             total_checkouts: pool.total_checkouts,
-            paged_mode: self.inner.db.is_paged(),
+            paged_mode: self.inner.db.snapshot().is_paged(),
             started_at_unix_ms: self.inner.started_at_unix_ms,
-            store: self.inner.db.stats(),
+            store: self.inner.db.snapshot().stats(),
             system: SystemInfo::collect(),
             result_blob_cache: self.inner.result_blob_cache.stats(),
             kv: self.inner.kv_stats.snapshot(),
@@ -654,6 +732,7 @@ mod security_boundary_tests {
             .expect("foreign row");
 
         let bundle = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -750,6 +829,7 @@ mod security_boundary_tests {
         }
 
         let bundle = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),
@@ -797,6 +877,93 @@ mod checkpoint_cut_test {
                 .with_durability_mode(DurabilityMode::Strict),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit() {
+        use crate::runtime::memory_admission::CLUSTER_DELTA_ROWS;
+        use crate::storage::unified::store::take_republished_collections;
+        const CHILD: &str = "REDDB_TEST_CLUSTER_DELTA_PATH";
+        let options = |path: &Path| {
+            RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap()
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            let db = RedDBRuntime::with_options(options(Path::new(&path))).unwrap();
+            assert!(db.db().is_paged());
+            db.execute_query("CREATE TABLE changes (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            db.execute_query("INSERT INTO changes (id) VALUES (0)")
+                .unwrap();
+            db.checkpoint().unwrap();
+            for start in (1..CLUSTER_DELTA_ROWS).step_by(512) {
+                let values = (start..(start + 512).min(CLUSTER_DELTA_ROWS))
+                    .map(|id| format!("({id})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
+                    .unwrap();
+            }
+            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            db.execute_query(&format!(
+                "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
+            ))
+            .unwrap();
+            let (ready, cut) = mpsc::channel();
+            let (resume, proceed) = mpsc::channel();
+            let worker = db.clone();
+            let handle = thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    CUT.set(Some((ready, proceed)));
+                    assert!(worker.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+                    let copies = take_republished_collections();
+                    assert!(
+                        !copies.iter().any(|s| s.starts_with("changes:")),
+                        "{copies:?}"
+                    );
+                })
+                .unwrap();
+            cut.recv_timeout(Duration::from_secs(60))
+                .expect("published delta");
+            db.execute_query("INSERT INTO changes (id) VALUES (-1)")
+                .unwrap();
+            resume.send(()).unwrap();
+            handle.join().unwrap();
+            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            std::process::exit(72);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cluster-delta.rdb");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime::impl_catalog_accessors::checkpoint_cut_test::cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit", "--nocapture"])
+            .env(CHILD, &path)
+            .output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(72),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let db = RedDBRuntime::with_options(options(&path)).unwrap();
+        let mut ids: Vec<_> = db
+            .execute_query("SELECT id FROM changes")
+            .unwrap()
+            .result
+            .records
+            .into_iter()
+            .map(|r| {
+                r.get("id")
+                    .unwrap()
+                    .display_string()
+                    .parse::<i64>()
+                    .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (-1..=CLUSTER_DELTA_ROWS as i64).collect::<Vec<_>>());
     }
 
     #[test]

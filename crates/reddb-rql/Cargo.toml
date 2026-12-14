@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-rql"
-version = "1.43.19"
+version = "1.59.1"
 edition.workspace = true
 authors.workspace = true
 description = "RedDB Query Language (RQL) front-end + conformance authority (ADR 0053). Owns the sqllogictest-format conformance suite whose truth comes from the public SQLite corpus; depends only on reddb-io-types."
@@ -15,6 +15,14 @@ categories = ["database-implementations", "parser-implementations"]
 name = "reddb_rql"
 path = "src/lib.rs"
 
+[[bench]]
+name = "parsing"
+harness = false
+
+[[bench]]
+name = "allocations"
+harness = false
+
 # The crate graph stays acyclic and shallow: the rql front-end depends only on
 # the neutral keystone type vocabulary (ADR 0052) and nothing else of the
 # workspace.
@@ -22,13 +30,19 @@ path = "src/lib.rs"
 reddb-types = { workspace = true }
 
 [dev-dependencies]
+# Embedded parser tests assert on parsed SECRET_REF JSON via the upstream
+# `serde_json` crate (the server carries the same dependency).
+serde_json = "1"
+
+[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 # Parser property round-trip tests (issue #87) moved in with the parser family
 # (#1103); the AST→SQL renderer moved with them, so the round-trip stays a
 # single in-crate type instance (no `reddb-server` round-trip).
 proptest = "1"
-# Embedded parser tests assert on parsed SECRET_REF JSON via the upstream
-# `serde_json` crate (the server carries the same dependency).
-serde_json = "1"
+
+[target.'cfg(target_os = "wasi")'.dev-dependencies]
+# Cargo also builds dev dependencies for benches. WASI cannot fork subprocesses.
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
 
 [lints]
 workspace = true

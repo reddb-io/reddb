@@ -17,9 +17,7 @@
     type CardPadding,
     type CardTone,
     type CardVariant,
-    type DeprecatedCardTone,
   } from "./card.variants";
-  import { warnDeprecated } from "./deprecation";
 
   interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "class" | "title"> {
     /** Edge treatment. Defaults to `outline`. */
@@ -35,9 +33,9 @@
     /**
      * What the Card means: the shared tone vocabulary (ADR 0026), each on its
      * Feedback Role's surface and paired readable foreground. Defaults to
-     * `neutral`. `brand` is deprecated for one release.
+     * `neutral`.
      */
-    tone?: CardTone | DeprecatedCardTone;
+    tone?: CardTone;
     /** Density-owned inset applied to every section. Defaults to `md`. */
     padding?: CardPadding;
     /** Main-axis alignment for footer actions. Defaults to `start`. */
@@ -110,16 +108,6 @@
   // The media region's ratio as a number, so an `image` reserves the same box.
   const hasMedia = $derived(Boolean(media ?? image));
   const hasHeader = $derived(Boolean(header ?? icon ?? title ?? description));
-
-  $effect(() => {
-    if (tone === "brand") {
-      warnDeprecated(
-        "Card",
-        'tone="brand"',
-        'a tone (neutral, info, success, warning, danger); the accent is an emphasis, not a tone',
-      );
-    }
-  });
 </script>
 
 {#snippet sections()}
@@ -130,7 +118,7 @@
       {:else}
         {#if icon}
           <div data-card-title-row class={slots.titleRow()}>
-            <Icon {icon} aria-hidden="true" class={slots.icon()} />
+            <Icon {icon} size="text" aria-hidden="true" class={slots.icon()} />
             {#if title}<p data-card-title class={slots.title()}>{title}</p>{/if}
           </div>
         {:else if title}

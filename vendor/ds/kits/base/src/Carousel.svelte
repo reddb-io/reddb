@@ -34,7 +34,6 @@
   import type { HTMLAttributes } from "svelte/elements";
   import Button from "./Button.svelte";
   import Image from "./Image.svelte";
-  import { warnDeprecated } from "./deprecation";
   import { carousel } from "./carousel.variants";
   import { useReducedMotion } from "./reduced-motion.svelte";
 
@@ -45,8 +44,6 @@
     viewport?: Snippet<[CarouselViewportContext]>;
     /** Called with the selected zero-based index after a user or timer selects a slide. */
     onvaluechange?: (index: number) => void;
-    /** @deprecated Renamed `onvaluechange` (ADR 0026); removed next release. */
-    onchange?: (index: number) => void;
     /** Extra classes merged onto the carousel region. */
     class?: string;
   }
@@ -59,7 +56,6 @@
     autoplay = false,
     interval = 5_000,
     onvaluechange,
-    onchange,
     priority = false,
     class: className,
     viewportClass,
@@ -80,12 +76,7 @@
     if (slides.length < 1) return;
     requestedIndex = (index + slides.length) % slides.length;
     onvaluechange?.(requestedIndex);
-    onchange?.(requestedIndex);
   }
-
-  $effect(() => {
-    if (onchange) warnDeprecated("Carousel", "onchange", "onvaluechange");
-  });
 
   function pauseForInteraction(event: FocusEvent | MouseEvent): void {
     if (!autoplay || !isPlaying) return;

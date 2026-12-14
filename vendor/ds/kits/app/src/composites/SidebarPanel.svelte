@@ -38,7 +38,7 @@
   {/if}
   <div class={styles.header()}>
     <div class="flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
-      <svelte:element this={`h${headingLevel}`} class="m-0 min-w-0 break-words text-heading">{title}</svelte:element>
+      <svelte:element this={`h${headingLevel}`} class="m-0 min-w-0 wrap-break-word text-heading">{title}</svelte:element>
       {#if badge !== undefined}<Badge tone={badgeTone} variant="filled" role="img" aria-label={badgeLabel ?? `${badge} notifications`}>{navigationBadge(badge)}</Badge>{/if}
       {#if status}<StatusIndicator label={status.label} tone={status.tone} showLabel={false} />{/if}
     </div>

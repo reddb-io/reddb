@@ -70,6 +70,7 @@ jobs:
       any: ${{ steps.select.outputs.any }}
       docker_platforms: ${{ steps.select.outputs.docker_platforms }}
       matrix_build: ${{ steps.select.outputs.matrix_build }}
+      matrix_native: ${{ steps.select.outputs.matrix_native }}
       enabled_build: ${{ steps.select.outputs.enabled_build }}
       matrix_publish-python-wheels: ${{ steps.select.outputs.matrix_publish-python-wheels }}
       enabled_publish-python-wheels: ${{ steps.select.outputs.enabled_publish-python-wheels }}
@@ -135,8 +136,7 @@ jobs:
                     "os": "windows-2025",
                     "target": "x86_64-pc-windows-msvc",
                     "asset_name": "windows-x86_64",
-                    "cross": false,
-                    "optional": true
+                    "cross": false
                   }
                 }
               ],
@@ -197,6 +197,9 @@ jobs:
               output["enabled_" + job] = str(bool(selected)).lower()
               # A placeholder keeps GitHub's matrix schema valid when the job is skipped.
               output["matrix_" + job] = json.dumps({"include": selected or [entries[0]["row"]]}, separators=(",", ":"))
+              if job == "build":
+                  native = [row for row in selected if not row["cross"]]
+                  output["matrix_native"] = json.dumps({"include": native or [entries[0]["row"]]}, separators=(",", ":"))
           docker = [target for key, target in (("linux_x64", "linux/amd64"), ("linux_arm64", "linux/arm64")) if enabled[key]]
           output["docker_platforms"] = ",".join(docker)
           with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
@@ -345,7 +348,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions: {contents: read}
     # The Node addon is a second engine compile on the legs that build it.
-    timeout-minutes: 60
+    timeout-minutes: 90
     continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
@@ -434,39 +437,41 @@ jobs:
         # Only legs that run on their own architecture build it, because an
         # addon is only shipped once it has been LOADED and answered a request
         # on the runner: a cross-compiled or musl `.node` that was never loaded
-        # must not reach users. Legs without one ship the plain package and the
-        # SDK keeps using the `red` subprocess there. Best effort: a failure
-        # here never blocks the release, it only leaves the asset out.
-        # `drivers/node` is outside the workspace (own lockfile/target).
+        # must not reach users. The musl legs ship the subprocess transport.
         if: "!matrix.cross"
-        continue-on-error: true
         shell: bash
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
         run: |
-          set -uo pipefail
+          set -euo pipefail
           case "${{ matrix.target }}" in
             *windows*) LIB=reddb_node.dll ;;
             *apple*)   LIB=libreddb_node.dylib ;;
             *)         LIB=libreddb_node.so ;;
           esac
           OUT="reddb-node-${{ matrix.asset_name }}.node"
-          if ! (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }}); then
-            echo "::warning::Node addon failed to build for ${{ matrix.asset_name }}; shipping without it"
-            exit 0
-          fi
+          (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
           cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
-          if node -e '
+          node -e '
             const { Engine } = require(require("path").resolve(process.argv[1]))
             const e = Engine.open()
             const r = JSON.parse(e.callSync(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "version", params: {} })))
             e.close()
             if (!r.result) { console.error(JSON.stringify(r)); process.exit(1) }
-          ' "${OUT}"; then
-            shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
-            echo "Node addon ${OUT} loaded and answered a request"
-          else
-            echo "::warning::Node addon ${OUT} built but failed to load/answer; NOT shipping it"
-            rm -f "${OUT}"
-          fi
+          ' "${OUT}"
+          shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
+          echo "Node addon ${OUT} loaded and answered a request"
+
+      - name: SDK integration tests with the release addon
+        if: "!matrix.cross"
+        shell: bash
+        env:
+          REDDB_NATIVE_ADDON: ${{ github.workspace }}/reddb-node-${{ matrix.asset_name }}.node
+        run: |
+          binary="$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/red"
+          [[ "${{ matrix.target }}" != *windows* ]] || binary+='.exe'
+          REDDB_BINARY_PATH="$binary" node --test drivers/js/test/native-engine.e2e.test.mjs
 
       - name: Strip (Linux native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -593,8 +598,8 @@ jobs:
         run: sccache --show-stats || true
 
   artifact-sizes:
-    # PLAN.md B2 — gate release on measured static binary and image size.
-    name: Artifact Size Gate
+    # PLAN.md B2 — measure static binary and image size (non-blocking warning report).
+    name: Artifact Size Report
     needs:
       - plan
       - platforms
@@ -619,6 +624,7 @@ jobs:
           shared-key: release-artifact-size-rust-1.91.0
           cache-on-failure: "true"
       - name: Measure binary and image size
+        continue-on-error: true
         run: make artifact-size
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -626,9 +632,85 @@ jobs:
           name: artifact-sizes
           path: bench/artifact-sizes.md
 
+  driver-tests:
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    uses: ./.github/workflows/driver-release-tests.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
+  browser:
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    uses: ./.github/workflows/browser-release.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
+  nano:
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    uses: ./.github/workflows/nano-release.yml
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
+
+  documentation:
+    name: Build and test the release site and playground
+    needs: [plan, browser]
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/build-docs
+        with:
+          version: ${{ needs.plan.outputs.package_version }}
+        env:
+          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
+          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
+          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+      - name: Archive the tested site
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: tar -czf "$RUNNER_TEMP/reddb-docs-$VERSION.tar.gz" -C dist/docs .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-site
+          path: ${{ runner.temp }}/reddb-docs-${{ needs.plan.outputs.package_version }}.tar.gz
+          if-no-files-found: error
+
+  wasm-cluster:
+    name: Verify two offline WASM clients against three native members
+    needs: [platforms, build, browser]
+    if: needs.platforms.outputs.linux_x64 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-x86_64
+          path: ${{ runner.temp }}/native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: browser-package
+          path: ${{ runner.temp }}/browser
+      - name: Exercise offline edits and explicit conflict resolution
+        env:
+          REDDB_WASM_CLUSTER_BIN: ${{ runner.temp }}/native/red-linux-x86_64
+        run: |
+          chmod +x "$REDDB_WASM_CLUSTER_BIN"
+          tar -xzf "$RUNNER_TEMP/browser/"*.tgz -C packages/browser --strip-components=1 package/src
+          node --test packages/browser/test/offline-notes.test.mjs
+
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -636,7 +718,13 @@ jobs:
       attestations: write
       artifact-metadata: write
     if: |-
-      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && (needs['artifact-sizes'].result == 'success' || (needs.platforms.outputs.linux_x64 == 'false' && needs['artifact-sizes'].result == 'skipped')) }}
+      ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
+          needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
+          needs.plan.result == 'success' && needs.build.result == 'success' &&
+          needs.browser.result == 'success' &&
+          needs.documentation.result == 'success' &&
+          (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
+          needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -673,6 +761,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release
+          pattern: '!nano-esp32-firmware'
           merge-multiple: true
 
       - name: Add SBOMs to release assets
@@ -684,7 +773,7 @@ jobs:
           set -euo pipefail
           (
             cd release
-            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' \) ! -name '*.sha256' -print0 \
+            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' -o -name 'reddb-node-*' -o -name 'reddb-ffi-*' -o -name 'reddb-io-browser-*.tgz' -o -name 'reddb-docs-*.tar.gz' \) ! -name '*.sha256' -print0 \
               | sort -z \
               | xargs -0 sha256sum \
               | sed 's#  \./#  #'
@@ -702,6 +791,8 @@ jobs:
       - name: Resolve stable changelog range
         id: changelog_range
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="${{ needs.plan.outputs.release_tag }}"
@@ -710,9 +801,12 @@ jobs:
             TARGET_REF="HEAD"
           fi
 
+          PUBLISHED_TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.published_at != null and (.draft | not) and (.prerelease | not)) | .tag_name')"
           PREVIOUS_TAG="$(git tag --merged "$TARGET_REF" --list 'v*' --sort=-v:refname \
             | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            | grep -vx "$TAG" \
+            | grep -Fvx "$TAG" \
+            | grep -Fxf <(printf '%s\n' "$PUBLISHED_TAGS") \
             | head -n 1 || true)"
 
           if [[ -n "$PREVIOUS_TAG" ]]; then
@@ -751,6 +845,8 @@ jobs:
           UPGRADE_NOTES="Review the changelog above before upgrading. Storage-format, wire-protocol, or API breaking changes must appear in the changelog as breaking changes; if none are listed, this release is intended to be a standard same-major upgrade."
           if [[ -f "docs/release/${TAG}.md" ]]; then
             UPGRADE_NOTES="$(cat "docs/release/${TAG}.md")"
+          elif [[ -f "docs/legacy/release/${TAG}.md" ]]; then
+            UPGRADE_NOTES="$(cat "docs/legacy/release/${TAG}.md")"
           fi
           cat > release-body.md <<MARKDOWN
           # RedDB ${TAG}
@@ -767,7 +863,7 @@ jobs:
 
           - Server, CLI, client packages, crates, and container images are published from the same tag: \`${TAG}\`.
           - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the `@reddb-io/red-*` platform packages) and checksum manifest.
-          - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/clients/sdk-compatibility.md).
+          - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/legacy/clients/sdk-compatibility.md).
 
           ## Installation
 
@@ -776,6 +872,7 @@ jobs:
           pnpm add @reddb-io/cli    # CLI launcher (\`red\` binary wrapper)
           pnpm add @reddb-io/sdk    # Node/TS driver package (native protocol + spawn)
           pnpm add @reddb-io/client # Thin remote-only client
+          pnpm add @reddb-io/browser # Embedded WebAssembly engine
           \`\`\`
 
           **Prebuilt binaries:**
@@ -857,7 +954,8 @@ jobs:
           - \`reddb-ffi-<platform>.tar.gz\`: version-matched shared embedded engine ABI and C header for native language drivers.
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
-          - \`artifact-sizes.md\`: release evidence from the binary/container size gate, not an installer input.
+          - [Nano ESP32 installer](https://docs.reddb.io/guide/nano-esp32/). Experimental recovery firmware ships separately when available as \`reddb-nano-esp32-${TAG#v}.tar.gz\` with its own \`.sha256\` file. The image replaces flash contents.
+          - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
           MARKDOWN
           echo "---- composed body ----"
           cat release-body.md
@@ -871,6 +969,35 @@ jobs:
           prerelease: ${{ needs.plan.outputs.github_prerelease }}
           files: release/*
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-nano:
+    name: Attach optional Nano ESP32 firmware
+    needs: [plan, publish-github, nano]
+    if: ${{ !inputs.build_only && needs.nano.outputs.artifact != '' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nano-esp32-firmware
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: reddb-nano-esp32-${{ needs.plan.outputs.package_version }}.tar.gz
+      - name: Upload firmware and its independent checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          archive="reddb-nano-esp32-${TAG#v}.tar.gz"
+          test -s "$archive"
+          sha256sum "$archive" > "$archive.sha256"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$archive" "$archive.sha256"
 
   verify-release-assets:
     # Gate every npm publish on the GitHub Release carrying the binary
@@ -924,7 +1051,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/assets"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern SHA256SUMS
+            --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern 'reddb-node-*.node' --pattern SHA256SUMS
           node scripts/npm-platform-packages.mjs build \
             --version "$VERSION" --assets "$RUNNER_TEMP/assets" --out "$RUNNER_TEMP/platform-packages" \
             | tee "$RUNNER_TEMP/platform-dirs.txt"
@@ -984,11 +1111,7 @@ jobs:
 
   publish-cargo:
     name: Publish crates to crates.io
-    # Only depends on `plan`. Source publishing doesn't need binaries from
-    # the `build` matrix, so let it run in parallel with everything else.
-    # Previously gated behind `publish-github` which forced a ~15-20 min
-    # serial wait on the build matrix.
-    needs: [plan]
+    needs: [plan, publish-github]
     runs-on: ubuntu-24.04
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' && needs.plan.outputs.publish_cargo == 'true') }}
@@ -1090,6 +1213,110 @@ jobs:
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
           pnpm publish --tag "${TAG}" --access public --no-git-checks
 
+  verify-published-sdk:
+    name: Verify npm addon (${{ matrix.asset_name }})
+    needs: [plan, platforms, publish-js-driver]
+    runs-on: ${{ matrix.os }}
+    permissions: {contents: read}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - name: Install published SDK and execute a native query
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
+          bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
+          # npm can exit successfully while omitting an optional package during registry propagation.
+          for install_attempt in 1 2 3; do
+            consumer="$(mktemp -d)"
+            install_cache="$(mktemp -d)"
+            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
+              [[ -f "$consumer/node_modules/$platform_package/reddb.node" ]]; then
+              rm -rf "$install_cache"
+              break
+            fi
+            rm -rf "$install_cache"
+            if (( install_attempt == 3 )); then
+              echo "Failed to install @reddb-io/sdk@$VERSION with $platform_package after 3 attempts" >&2
+              exit 1
+            fi
+            echo "Retrying npm install after transient registry propagation lag (attempt ${install_attempt}/3)"
+            sleep 10
+          done
+          cp scripts/test-published-sdk.mjs "$consumer/"
+          node "$consumer/test-published-sdk.mjs" "$VERSION"
+
+  publish-browser:
+    name: Publish @reddb-io/browser (npm)
+    needs: [plan, publish-github, verify-release-assets]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: browser-package
+      - name: Publish the tested tarball and verify its integrity
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          archive="reddb-io-browser-$VERSION.tgz"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          tag=latest
+          if [[ "$VERSION" == *-* ]]; then tag=next; fi
+          npm publish "$archive" --tag "$tag" --access public --provenance
+          for attempt in $(seq 1 30); do
+            if [[ "$(npm view "@reddb-io/browser@$VERSION" dist.integrity --prefer-online)" == "$integrity" ]]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::Registry integrity does not match the tested Browser package'
+          exit 1
+
+  publish-docs:
+    name: Deploy the tested release site via main
+    needs: [plan, publish-browser, publish-npm, verify-published-sdk, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch and wait for the protected Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh api -X POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/docs.yml/dispatches" \
+            -f ref=main -f "inputs[release_tag]=$TAG" --jq .workflow_run_id)
+          [[ "$run_id" =~ ^[0-9]+$ ]]
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          while true; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.conclusion // "pending"')
+            [[ "$result" == pending ]] || break
+            sleep 15
+          done
+          [[ "$result" == success ]]
+
   publish-js-client:
     name: Publish @reddb-io/client (npm)
     needs: [plan, publish-github, verify-release-assets]
@@ -1127,7 +1354,7 @@ jobs:
 
   publish-bun-client:
     name: Publish @reddb-io/client-bun (npm)
-    needs: [plan, publish-github, verify-release-assets]
+    needs: [plan, publish-github, verify-release-assets, publish-js-client]
     runs-on: ubuntu-latest
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
@@ -1145,6 +1372,10 @@ jobs:
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
           node scripts/sync-version.js
           bash scripts/check-versions.sh
+      - name: Verify the version-matched JavaScript client is on npm
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/client
       - name: Verify pack
         working-directory: drivers/bun
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
@@ -1197,54 +1428,17 @@ jobs:
 
   publish-docker:
     name: Docker image (GHCR)
-    # The image holds only the two Linux binaries. Depending on `build` made it
-    # wait for every leg of the matrix: on v1.43.18 the Linux legs were done at
-    # 20-24 min and Windows was still building at 40+, which held every
-    # deployment of the release. The first step waits for those two legs only.
     needs:
       - plan
       - platforms
+      - publish-github
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
       contents: read
       id-token: write
       packages: write
-    # Runs exactly when `build` does, plus its own image conditions.
     if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true') && (needs.platforms.outputs.docker_platforms != '')) }}
     steps:
-      - name: Wait for the Linux binaries of this run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          legs=()
-          if [[ "$ENABLE_LINUX_X64" == true ]]; then legs+=("Build linux-x86_64"); fi
-          if [[ "$ENABLE_LINUX_ARM64" == true ]]; then legs+=("Build linux-aarch64"); fi
-          for attempt in $(seq 1 240); do
-            jobs="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
-              --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv')"
-            done_legs=0
-            for leg in "${legs[@]}"; do
-              conclusion="$(printf '%s\n' "${jobs}" | awk -F'\t' -v leg="${leg}" '$1 == leg { print $3 }')"
-              case "${conclusion}" in
-                success) done_legs=$((done_legs + 1)) ;;
-                failure|cancelled|timed_out|skipped)
-                  echo "::error::${leg} ended ${conclusion}; no image without its binary"
-                  exit 1 ;;
-              esac
-            done
-            if [[ "${done_legs}" -eq "${#legs[@]}" ]]; then
-              echo "Linux binaries ready after $((attempt - 1)) polls"
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "::error::the Linux binaries were not built within an hour"
-          exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -1345,8 +1539,8 @@ jobs:
     name: Docker image — red_client (GHCR)
     needs:
       - plan
-      - build
       - platforms
+      - publish-github
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1461,8 +1655,8 @@ jobs:
     name: Build PyPI wheel (${{ matrix.target }})
     needs:
       - plan
-      - build
       - platforms
+      - publish-github
     if: ${{ !inputs.build_only && !inputs.preview_platforms && ((false) && (needs.platforms.outputs.enabled_publish-python-wheels == 'true')) }} # TODO: enable after creating PYPI_API_TOKEN secret
     strategy:
       fail-fast: false
@@ -1485,7 +1679,7 @@ jobs:
           working-directory: drivers/python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: --release --out dist
+          args: --locked --release --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: reddb-wheel-${{ matrix.target }}

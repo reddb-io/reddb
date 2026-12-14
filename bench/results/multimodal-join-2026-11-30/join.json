@@ -1,0 +1,534 @@
+{
+  "main": {
+    "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+    "binary_sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+    "platform": "Windows-10-10.0.22621-SP0",
+    "documents": 16000,
+    "body_bytes_per_document": 3072,
+    "owner_ids": [
+      0,
+      1000,
+      2000,
+      3000,
+      4000,
+      5000,
+      6000,
+      7000,
+      16000
+    ],
+    "queries": {
+      "join": "SELECT o.id AS owner, p.seq AS seq FROM join_documents p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq",
+      "projected": "SELECT o.id AS owner, p.seq AS seq FROM (SELECT owner, seq FROM join_documents) p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq",
+      "prefiltered": "SELECT o.id AS owner, p.seq AS seq FROM (SELECT owner, seq FROM join_documents WHERE owner IN (0,1000,2000,3000,4000,5000,6000,7000,16000)) p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq"
+    },
+    "complete": true,
+    "plans": {
+      "join": [
+        {
+          "depth": 0,
+          "estimated_cost": 12000,
+          "estimated_rows": 100000,
+          "op": "projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 80000,
+          "estimated_rows": 100000,
+          "op": "sort",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 110000.00000000001,
+          "estimated_rows": 100000,
+          "op": "join",
+          "source": null
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 5600,
+          "estimated_rows": 16000,
+          "op": "index_seek",
+          "source": "join_documents"
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 3.15,
+          "estimated_rows": 9,
+          "op": "index_seek",
+          "source": "join_owners"
+        }
+      ],
+      "projected": [
+        {
+          "depth": 0,
+          "estimated_cost": 12000,
+          "estimated_rows": 100000,
+          "op": "projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 80000,
+          "estimated_rows": 100000,
+          "op": "sort",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 110000.00000000001,
+          "estimated_rows": 100000,
+          "op": "join",
+          "source": null
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 1000,
+          "estimated_rows": 1000,
+          "op": "table_scan",
+          "source": "__subq_p"
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 3.15,
+          "estimated_rows": 9,
+          "op": "index_seek",
+          "source": "join_owners"
+        }
+      ],
+      "prefiltered": [
+        {
+          "depth": 0,
+          "estimated_cost": 12000,
+          "estimated_rows": 100000,
+          "op": "projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 80000,
+          "estimated_rows": 100000,
+          "op": "sort",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 110000.00000000001,
+          "estimated_rows": 100000,
+          "op": "join",
+          "source": null
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 1000,
+          "estimated_rows": 1000,
+          "op": "table_scan",
+          "source": "__subq_p"
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 3.15,
+          "estimated_rows": 9,
+          "op": "index_seek",
+          "source": "join_owners"
+        }
+      ],
+      "document_probe": [
+        {
+          "depth": 0,
+          "estimated_cost": 259.2,
+          "estimated_rows": 1440,
+          "op": "document_projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 360,
+          "estimated_rows": 1440,
+          "op": "filter",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 503.99999999999994,
+          "estimated_rows": 1440,
+          "op": "index_seek",
+          "source": "join_documents"
+        }
+      ]
+    },
+    "expected_rows": [
+      {
+        "owner": 0,
+        "seq": 0
+      },
+      {
+        "owner": 0,
+        "seq": 1
+      },
+      {
+        "owner": 1000,
+        "seq": 2000
+      },
+      {
+        "owner": 1000,
+        "seq": 2001
+      },
+      {
+        "owner": 2000,
+        "seq": 4000
+      },
+      {
+        "owner": 2000,
+        "seq": 4001
+      },
+      {
+        "owner": 3000,
+        "seq": 6000
+      },
+      {
+        "owner": 3000,
+        "seq": 6001
+      },
+      {
+        "owner": 4000,
+        "seq": 8000
+      },
+      {
+        "owner": 4000,
+        "seq": 8001
+      },
+      {
+        "owner": 5000,
+        "seq": 10000
+      },
+      {
+        "owner": 5000,
+        "seq": 10001
+      },
+      {
+        "owner": 6000,
+        "seq": 12000
+      },
+      {
+        "owner": 6000,
+        "seq": 12001
+      },
+      {
+        "owner": 7000,
+        "seq": 14000
+      },
+      {
+        "owner": 7000,
+        "seq": 14001
+      }
+    ],
+    "median_first": {
+      "join": {
+        "ms": 868.77525,
+        "process_read_bytes": 78766080.0,
+        "rss_bytes_before": 51384320.0,
+        "rss_bytes_peak": 211300352.0
+      },
+      "projected": {
+        "ms": 1123.5356000000002,
+        "process_read_bytes": 78905344.0,
+        "rss_bytes_before": 51443712.0,
+        "rss_bytes_peak": 233547776.0
+      },
+      "prefiltered": {
+        "ms": 315.06305,
+        "process_read_bytes": 78430208.0,
+        "rss_bytes_before": 51439616.0,
+        "rss_bytes_peak": 133601280.0
+      }
+    },
+    "samples": [
+      {"round":0,"case":"join","first":{"ms":943.2516,"process_read_bytes":78807040,"rss_bytes_before":51462144,"rss_bytes_peak":211279872,"verified_rows":16},"warm":[{"ms":685.2408,"process_read_bytes":327680,"rss_bytes_before":134598656,"rss_bytes_peak":212467712,"verified_rows":16},{"ms":731.0623,"process_read_bytes":163840,"rss_bytes_before":135950336,"rss_bytes_peak":212889600,"verified_rows":16},{"ms":988.1229,"process_read_bytes":0,"rss_bytes_before":136040448,"rss_bytes_peak":210726912,"verified_rows":16},{"ms":864.1621,"process_read_bytes":0,"rss_bytes_before":136224768,"rss_bytes_peak":213078016,"verified_rows":16},{"ms":780.0942,"process_read_bytes":32768,"rss_bytes_before":135774208,"rss_bytes_peak":212881408,"verified_rows":16},{"ms":661.5896,"process_read_bytes":81920,"rss_bytes_before":136433664,"rss_bytes_peak":210731008,"verified_rows":16},{"ms":706.1463,"process_read_bytes":0,"rss_bytes_before":136265728,"rss_bytes_peak":211095552,"verified_rows":16},{"ms":745.5323,"process_read_bytes":0,"rss_bytes_before":136675328,"rss_bytes_peak":212926464,"verified_rows":16}]},
+      {"round":0,"case":"projected","first":{"ms":1158.4065,"process_read_bytes":78905344,"rss_bytes_before":51449856,"rss_bytes_peak":232771584,"verified_rows":16},"warm":[{"ms":788.9491,"process_read_bytes":294912,"rss_bytes_before":134475776,"rss_bytes_peak":232734720,"verified_rows":16},{"ms":720.6997,"process_read_bytes":163840,"rss_bytes_before":135639040,"rss_bytes_peak":234278912,"verified_rows":16},{"ms":753.7172,"process_read_bytes":0,"rss_bytes_before":135553024,"rss_bytes_peak":236617728,"verified_rows":16},{"ms":738.4478,"process_read_bytes":0,"rss_bytes_before":135528448,"rss_bytes_peak":237088768,"verified_rows":16},{"ms":847.4203,"process_read_bytes":16384,"rss_bytes_before":135667712,"rss_bytes_peak":237297664,"verified_rows":16},{"ms":773.0634,"process_read_bytes":32768,"rss_bytes_before":136216576,"rss_bytes_peak":236093440,"verified_rows":16},{"ms":815.3455,"process_read_bytes":0,"rss_bytes_before":136036352,"rss_bytes_peak":236339200,"verified_rows":16},{"ms":736.4089,"process_read_bytes":0,"rss_bytes_before":136110080,"rss_bytes_peak":237682688,"verified_rows":16}]},
+      {"round":0,"case":"prefiltered","first":{"ms":259.0643,"process_read_bytes":78430208,"rss_bytes_before":51462144,"rss_bytes_peak":133767168,"verified_rows":16},"warm":[{"ms":188.1617,"process_read_bytes":229376,"rss_bytes_before":133767168,"rss_bytes_peak":134082560,"verified_rows":16},{"ms":199.4402,"process_read_bytes":212992,"rss_bytes_before":134082560,"rss_bytes_peak":134303744,"verified_rows":16},{"ms":183.0939,"process_read_bytes":81920,"rss_bytes_before":134303744,"rss_bytes_peak":134389760,"verified_rows":16},{"ms":199.7807,"process_read_bytes":81920,"rss_bytes_before":134279168,"rss_bytes_peak":134426624,"verified_rows":16},{"ms":185.0156,"process_read_bytes":81920,"rss_bytes_before":134426624,"rss_bytes_peak":134488064,"verified_rows":16},{"ms":185.3164,"process_read_bytes":81920,"rss_bytes_before":134488064,"rss_bytes_peak":134488064,"verified_rows":16},{"ms":184.4916,"process_read_bytes":0,"rss_bytes_before":134479872,"rss_bytes_peak":134479872,"verified_rows":16},{"ms":184.1789,"process_read_bytes":0,"rss_bytes_before":134455296,"rss_bytes_peak":134574080,"verified_rows":16}]},
+      {"round":1,"case":"projected","first":{"ms":808.0834,"process_read_bytes":78774272,"rss_bytes_before":51552256,"rss_bytes_peak":234926080,"verified_rows":16},"warm":[{"ms":734.6603,"process_read_bytes":376832,"rss_bytes_before":134234112,"rss_bytes_peak":236384256,"verified_rows":16},{"ms":761.4771,"process_read_bytes":163840,"rss_bytes_before":135806976,"rss_bytes_peak":236728320,"verified_rows":16},{"ms":755.0934,"process_read_bytes":0,"rss_bytes_before":135806976,"rss_bytes_peak":237121536,"verified_rows":16},{"ms":750.5547,"process_read_bytes":0,"rss_bytes_before":135712768,"rss_bytes_peak":237330432,"verified_rows":16},{"ms":811.3184,"process_read_bytes":0,"rss_bytes_before":135933952,"rss_bytes_peak":236597248,"verified_rows":16},{"ms":848.4028,"process_read_bytes":81920,"rss_bytes_before":136654848,"rss_bytes_peak":237002752,"verified_rows":16},{"ms":911.9753,"process_read_bytes":0,"rss_bytes_before":136163328,"rss_bytes_peak":235601920,"verified_rows":16},{"ms":854.7305,"process_read_bytes":0,"rss_bytes_before":136400896,"rss_bytes_peak":237776896,"verified_rows":16}]},
+      {"round":1,"case":"prefiltered","first":{"ms":353.2572,"process_read_bytes":78430208,"rss_bytes_before":51417088,"rss_bytes_peak":133292032,"verified_rows":16},"warm":[{"ms":219.589,"process_read_bytes":491520,"rss_bytes_before":133292032,"rss_bytes_peak":133865472,"verified_rows":16},{"ms":261.9448,"process_read_bytes":81920,"rss_bytes_before":133836800,"rss_bytes_peak":134270976,"verified_rows":16},{"ms":219.574,"process_read_bytes":163840,"rss_bytes_before":133976064,"rss_bytes_peak":134418432,"verified_rows":16},{"ms":250.6364,"process_read_bytes":81920,"rss_bytes_before":134418432,"rss_bytes_peak":134479872,"verified_rows":16},{"ms":243.6449,"process_read_bytes":0,"rss_bytes_before":134479872,"rss_bytes_peak":134479872,"verified_rows":16},{"ms":217.4264,"process_read_bytes":0,"rss_bytes_before":134463488,"rss_bytes_peak":134463488,"verified_rows":16},{"ms":226.1414,"process_read_bytes":0,"rss_bytes_before":134434816,"rss_bytes_peak":134483968,"verified_rows":16},{"ms":223.934,"process_read_bytes":81920,"rss_bytes_before":134483968,"rss_bytes_peak":134619136,"verified_rows":16}]},
+      {"round":1,"case":"join","first":{"ms":894.0249,"process_read_bytes":78807040,"rss_bytes_before":51339264,"rss_bytes_peak":212594688,"verified_rows":16},"warm":[{"ms":611.8847,"process_read_bytes":294912,"rss_bytes_before":134418432,"rss_bytes_peak":212017152,"verified_rows":16},{"ms":692.5433,"process_read_bytes":81920,"rss_bytes_before":135544832,"rss_bytes_peak":212348928,"verified_rows":16},{"ms":720.1663,"process_read_bytes":81920,"rss_bytes_before":135536640,"rss_bytes_peak":210358272,"verified_rows":16},{"ms":690.1343,"process_read_bytes":0,"rss_bytes_before":135651328,"rss_bytes_peak":212647936,"verified_rows":16},{"ms":850.2142,"process_read_bytes":0,"rss_bytes_before":135983104,"rss_bytes_peak":212635648,"verified_rows":16},{"ms":910.5119,"process_read_bytes":49152,"rss_bytes_before":135925760,"rss_bytes_peak":212762624,"verified_rows":16},{"ms":928.1054,"process_read_bytes":0,"rss_bytes_before":136040448,"rss_bytes_peak":211324928,"verified_rows":16},{"ms":745.4468,"process_read_bytes":0,"rss_bytes_before":136204288,"rss_bytes_peak":212787200,"verified_rows":16}]},
+      {"round":2,"case":"prefiltered","first":{"ms":297.2965,"process_read_bytes":78446592,"rss_bytes_before":51322880,"rss_bytes_peak":133464064,"verified_rows":16},"warm":[{"ms":356.1142,"process_read_bytes":393216,"rss_bytes_before":133464064,"rss_bytes_peak":133849088,"verified_rows":16},{"ms":205.1431,"process_read_bytes":81920,"rss_bytes_before":133849088,"rss_bytes_peak":133902336,"verified_rows":16},{"ms":206.7552,"process_read_bytes":81920,"rss_bytes_before":133902336,"rss_bytes_peak":134189056,"verified_rows":16},{"ms":222.89,"process_read_bytes":81920,"rss_bytes_before":134189056,"rss_bytes_peak":134590464,"verified_rows":16},{"ms":216.9128,"process_read_bytes":0,"rss_bytes_before":134590464,"rss_bytes_peak":134627328,"verified_rows":16},{"ms":227.3315,"process_read_bytes":0,"rss_bytes_before":134627328,"rss_bytes_peak":134627328,"verified_rows":16},{"ms":222.7139,"process_read_bytes":0,"rss_bytes_before":134578176,"rss_bytes_peak":134602752,"verified_rows":16},{"ms":236.6362,"process_read_bytes":81920,"rss_bytes_before":134602752,"rss_bytes_peak":134692864,"verified_rows":16}]},
+      {"round":2,"case":"join","first":{"ms":843.5256,"process_read_bytes":78725120,"rss_bytes_before":51515392,"rss_bytes_peak":211255296,"verified_rows":16},"warm":[{"ms":832.6526,"process_read_bytes":360448,"rss_bytes_before":134758400,"rss_bytes_peak":212307968,"verified_rows":16},{"ms":646.3928,"process_read_bytes":163840,"rss_bytes_before":135753728,"rss_bytes_peak":210444288,"verified_rows":16},{"ms":696.8875,"process_read_bytes":0,"rss_bytes_before":135700480,"rss_bytes_peak":212799488,"verified_rows":16},{"ms":803.6778,"process_read_bytes":0,"rss_bytes_before":135827456,"rss_bytes_peak":210661376,"verified_rows":16},{"ms":734.9281,"process_read_bytes":0,"rss_bytes_before":135827456,"rss_bytes_peak":210354176,"verified_rows":16},{"ms":721.6584,"process_read_bytes":98304,"rss_bytes_before":135962624,"rss_bytes_peak":212930560,"verified_rows":16},{"ms":654.1334,"process_read_bytes":32768,"rss_bytes_before":136343552,"rss_bytes_peak":212807680,"verified_rows":16},{"ms":877.699,"process_read_bytes":0,"rss_bytes_before":136105984,"rss_bytes_peak":212848640,"verified_rows":16}]},
+      {"round":2,"case":"projected","first":{"ms":811.204,"process_read_bytes":78741504,"rss_bytes_before":51507200,"rss_bytes_peak":232886272,"verified_rows":16},"warm":[{"ms":732.0928,"process_read_bytes":360448,"rss_bytes_before":134475776,"rss_bytes_peak":235212800,"verified_rows":16},{"ms":753.925,"process_read_bytes":163840,"rss_bytes_before":135593984,"rss_bytes_peak":230014976,"verified_rows":16},{"ms":730.1087,"process_read_bytes":0,"rss_bytes_before":135426048,"rss_bytes_peak":237121536,"verified_rows":16},{"ms":736.0756,"process_read_bytes":0,"rss_bytes_before":135725056,"rss_bytes_peak":231297024,"verified_rows":16},{"ms":782.2923,"process_read_bytes":0,"rss_bytes_before":136019968,"rss_bytes_peak":233992192,"verified_rows":16},{"ms":794.5388,"process_read_bytes":98304,"rss_bytes_before":135659520,"rss_bytes_peak":237219840,"verified_rows":16},{"ms":792.6739,"process_read_bytes":0,"rss_bytes_before":136441856,"rss_bytes_peak":234242048,"verified_rows":16},{"ms":771.1355,"process_read_bytes":0,"rss_bytes_before":136028160,"rss_bytes_peak":233897984,"verified_rows":16}]},
+      {"round":3,"case":"join","first":{"ms":681.3087,"process_read_bytes":78725120,"rss_bytes_before":51302400,"rss_bytes_peak":211320832,"verified_rows":16},"warm":[{"ms":603.4589,"process_read_bytes":327680,"rss_bytes_before":134443008,"rss_bytes_peak":210350080,"verified_rows":16},{"ms":649.5158,"process_read_bytes":0,"rss_bytes_before":135684096,"rss_bytes_peak":212549632,"verified_rows":16},{"ms":615.5957,"process_read_bytes":163840,"rss_bytes_before":135729152,"rss_bytes_peak":212758528,"verified_rows":16},{"ms":607.8547,"process_read_bytes":0,"rss_bytes_before":135999488,"rss_bytes_peak":210325504,"verified_rows":16},{"ms":713.4781,"process_read_bytes":0,"rss_bytes_before":135962624,"rss_bytes_peak":212570112,"verified_rows":16},{"ms":923.2558,"process_read_bytes":0,"rss_bytes_before":136765440,"rss_bytes_peak":213127168,"verified_rows":16},{"ms":850.3257,"process_read_bytes":49152,"rss_bytes_before":136638464,"rss_bytes_peak":212934656,"verified_rows":16},{"ms":737.5973,"process_read_bytes":0,"rss_bytes_before":136548352,"rss_bytes_peak":213110784,"verified_rows":16}]},
+      {"round":3,"case":"projected","first":{"ms":1372.3103,"process_read_bytes":78970880,"rss_bytes_before":51351552,"rss_bytes_peak":234209280,"verified_rows":16},"warm":[{"ms":1601.1849,"process_read_bytes":294912,"rss_bytes_before":134664192,"rss_bytes_peak":235294720,"verified_rows":16},{"ms":1555.7528,"process_read_bytes":0,"rss_bytes_before":135589888,"rss_bytes_peak":236986368,"verified_rows":16},{"ms":1285.3159,"process_read_bytes":65536,"rss_bytes_before":135561216,"rss_bytes_peak":236646400,"verified_rows":16},{"ms":1534.3579,"process_read_bytes":0,"rss_bytes_before":135757824,"rss_bytes_peak":237207552,"verified_rows":16},{"ms":1772.6329,"process_read_bytes":0,"rss_bytes_before":135843840,"rss_bytes_peak":237019136,"verified_rows":16},{"ms":1713.2909,"process_read_bytes":0,"rss_bytes_before":136032256,"rss_bytes_peak":237117440,"verified_rows":16},{"ms":1537.7708,"process_read_bytes":0,"rss_bytes_before":136007680,"rss_bytes_peak":237412352,"verified_rows":16},{"ms":1621.9863,"process_read_bytes":0,"rss_bytes_before":136257536,"rss_bytes_peak":237617152,"verified_rows":16}]},
+      {"round":3,"case":"prefiltered","first":{"ms":332.8296,"process_read_bytes":78446592,"rss_bytes_before":51486720,"rss_bytes_peak":133738496,"verified_rows":16},"warm":[{"ms":215.0103,"process_read_bytes":360448,"rss_bytes_before":133738496,"rss_bytes_peak":134381568,"verified_rows":16},{"ms":237.7225,"process_read_bytes":81920,"rss_bytes_before":134381568,"rss_bytes_peak":134471680,"verified_rows":16},{"ms":227.9624,"process_read_bytes":81920,"rss_bytes_before":134471680,"rss_bytes_peak":134664192,"verified_rows":16},{"ms":218.1875,"process_read_bytes":81920,"rss_bytes_before":134664192,"rss_bytes_peak":134844416,"verified_rows":16},{"ms":216.4628,"process_read_bytes":81920,"rss_bytes_before":134844416,"rss_bytes_peak":134918144,"verified_rows":16},{"ms":253.1895,"process_read_bytes":0,"rss_bytes_before":134918144,"rss_bytes_peak":134950912,"verified_rows":16},{"ms":311.6589,"process_read_bytes":0,"rss_bytes_before":134950912,"rss_bytes_peak":134950912,"verified_rows":16},{"ms":277.7816,"process_read_bytes":163840,"rss_bytes_before":134922240,"rss_bytes_peak":134922240,"verified_rows":16}]},
+      {"round":4,"case":"projected","first":{"ms":1199.0141,"process_read_bytes":78921728,"rss_bytes_before":51408896,"rss_bytes_peak":230612992,"verified_rows":16},"warm":[{"ms":914.1429,"process_read_bytes":229376,"rss_bytes_before":134733824,"rss_bytes_peak":232960000,"verified_rows":16},{"ms":970.3273,"process_read_bytes":81920,"rss_bytes_before":135725056,"rss_bytes_peak":234319872,"verified_rows":16},{"ms":958.9211,"process_read_bytes":0,"rss_bytes_before":136400896,"rss_bytes_peak":235663360,"verified_rows":16},{"ms":884.1743,"process_read_bytes":0,"rss_bytes_before":136323072,"rss_bytes_peak":233574400,"verified_rows":16},{"ms":945.2974,"process_read_bytes":114688,"rss_bytes_before":136450048,"rss_bytes_peak":235851776,"verified_rows":16},{"ms":991.9472,"process_read_bytes":0,"rss_bytes_before":136306688,"rss_bytes_peak":238145536,"verified_rows":16},{"ms":971.6587,"process_read_bytes":0,"rss_bytes_before":136605696,"rss_bytes_peak":237015040,"verified_rows":16},{"ms":1317.1869,"process_read_bytes":0,"rss_bytes_before":136634368,"rss_bytes_peak":238161920,"verified_rows":16}]},
+      {"round":4,"case":"prefiltered","first":{"ms":436.5609,"process_read_bytes":78430208,"rss_bytes_before":51572736,"rss_bytes_peak":133812224,"verified_rows":16},"warm":[{"ms":300.9727,"process_read_bytes":376832,"rss_bytes_before":133812224,"rss_bytes_peak":134406144,"verified_rows":16},{"ms":395.0937,"process_read_bytes":163840,"rss_bytes_before":134406144,"rss_bytes_peak":134627328,"verified_rows":16},{"ms":258.149,"process_read_bytes":81920,"rss_bytes_before":134627328,"rss_bytes_peak":134746112,"verified_rows":16},{"ms":313.393,"process_read_bytes":0,"rss_bytes_before":134746112,"rss_bytes_peak":134774784,"verified_rows":16},{"ms":357.0185,"process_read_bytes":0,"rss_bytes_before":134774784,"rss_bytes_peak":134848512,"verified_rows":16},{"ms":259.4559,"process_read_bytes":163840,"rss_bytes_before":134848512,"rss_bytes_peak":134987776,"verified_rows":16},{"ms":224.7336,"process_read_bytes":0,"rss_bytes_before":134987776,"rss_bytes_peak":135016448,"verified_rows":16},{"ms":333.3927,"process_read_bytes":0,"rss_bytes_before":135016448,"rss_bytes_peak":135102464,"verified_rows":16}]},
+      {"round":4,"case":"join","first":{"ms":1016.3318,"process_read_bytes":78807040,"rss_bytes_before":51347456,"rss_bytes_peak":213643264,"verified_rows":16},"warm":[{"ms":1059.608,"process_read_bytes":294912,"rss_bytes_before":133681152,"rss_bytes_peak":211697664,"verified_rows":16},{"ms":700.5328,"process_read_bytes":163840,"rss_bytes_before":134778880,"rss_bytes_peak":212398080,"verified_rows":16},{"ms":657.9792,"process_read_bytes":0,"rss_bytes_before":135606272,"rss_bytes_peak":212824064,"verified_rows":16},{"ms":657.6513,"process_read_bytes":0,"rss_bytes_before":135614464,"rss_bytes_peak":212783104,"verified_rows":16},{"ms":687.7743,"process_read_bytes":0,"rss_bytes_before":136105984,"rss_bytes_peak":216014848,"verified_rows":16},{"ms":645.2772,"process_read_bytes":114688,"rss_bytes_before":135884800,"rss_bytes_peak":213065728,"verified_rows":16},{"ms":670.4544,"process_read_bytes":0,"rss_bytes_before":136249344,"rss_bytes_peak":213114880,"verified_rows":16},{"ms":640.238,"process_read_bytes":0,"rss_bytes_before":136142848,"rss_bytes_peak":213135360,"verified_rows":16}]},
+      {"round":5,"case":"prefiltered","first":{"ms":263.7844,"process_read_bytes":78430208,"rss_bytes_before":51310592,"rss_bytes_peak":133365760,"verified_rows":16},"warm":[{"ms":187.3364,"process_read_bytes":327680,"rss_bytes_before":133365760,"rss_bytes_peak":133992448,"verified_rows":16},{"ms":196.265,"process_read_bytes":81920,"rss_bytes_before":133992448,"rss_bytes_peak":133992448,"verified_rows":16},{"ms":220.7772,"process_read_bytes":81920,"rss_bytes_before":133869568,"rss_bytes_peak":134107136,"verified_rows":16},{"ms":230.2431,"process_read_bytes":81920,"rss_bytes_before":134107136,"rss_bytes_peak":134238208,"verified_rows":16},{"ms":195.0128,"process_read_bytes":81920,"rss_bytes_before":134238208,"rss_bytes_peak":134574080,"verified_rows":16},{"ms":193.8338,"process_read_bytes":0,"rss_bytes_before":134574080,"rss_bytes_peak":134750208,"verified_rows":16},{"ms":186.8777,"process_read_bytes":0,"rss_bytes_before":134389760,"rss_bytes_peak":134578176,"verified_rows":16},{"ms":193.8889,"process_read_bytes":0,"rss_bytes_before":134578176,"rss_bytes_peak":134578176,"verified_rows":16}]},
+      {"round":5,"case":"join","first":{"ms":670.6658,"process_read_bytes":78725120,"rss_bytes_before":51421184,"rss_bytes_peak":211251200,"verified_rows":16},"warm":[{"ms":576.0873,"process_read_bytes":262144,"rss_bytes_before":134418432,"rss_bytes_peak":210247680,"verified_rows":16},{"ms":571.4353,"process_read_bytes":81920,"rss_bytes_before":135147520,"rss_bytes_peak":210436096,"verified_rows":16},{"ms":569.8849,"process_read_bytes":163840,"rss_bytes_before":135626752,"rss_bytes_peak":212684800,"verified_rows":16},{"ms":571.4033,"process_read_bytes":0,"rss_bytes_before":135983104,"rss_bytes_peak":213053440,"verified_rows":16},{"ms":606.1579,"process_read_bytes":0,"rss_bytes_before":136400896,"rss_bytes_peak":213147648,"verified_rows":16},{"ms":654.6233,"process_read_bytes":0,"rss_bytes_before":136343552,"rss_bytes_peak":213237760,"verified_rows":16},{"ms":828.7572,"process_read_bytes":65536,"rss_bytes_before":136400896,"rss_bytes_peak":213237760,"verified_rows":16},{"ms":685.9502,"process_read_bytes":65536,"rss_bytes_before":136560640,"rss_bytes_peak":213274624,"verified_rows":16}]},
+      {"round":5,"case":"projected","first":{"ms":1088.6647,"process_read_bytes":78905344,"rss_bytes_before":51437568,"rss_bytes_peak":235675648,"verified_rows":16},"warm":[{"ms":726.5322,"process_read_bytes":196608,"rss_bytes_before":135213056,"rss_bytes_peak":232087552,"verified_rows":16},{"ms":754.7509,"process_read_bytes":163840,"rss_bytes_before":135540736,"rss_bytes_peak":233881600,"verified_rows":16},{"ms":869.3582,"process_read_bytes":0,"rss_bytes_before":135708672,"rss_bytes_peak":237469696,"verified_rows":16},{"ms":795.104,"process_read_bytes":0,"rss_bytes_before":135868416,"rss_bytes_peak":235401216,"verified_rows":16},{"ms":719.6509,"process_read_bytes":0,"rss_bytes_before":136458240,"rss_bytes_peak":236822528,"verified_rows":16},{"ms":731.7091,"process_read_bytes":114688,"rss_bytes_before":136523776,"rss_bytes_peak":234344448,"verified_rows":16},{"ms":701.0397,"process_read_bytes":0,"rss_bytes_before":136486912,"rss_bytes_peak":231493632,"verified_rows":16},{"ms":752.7636,"process_read_bytes":0,"rss_bytes_before":136482816,"rss_bytes_peak":237551616,"verified_rows":16}]}
+    ]
+  },
+  "checkpoint_stack": {
+    "revision": "83fe2b26f7dfac5cc996574b2501883b136ae7da",
+    "binary_sha256": "57af07466c17cea384a1ef2e3ffdbb24bd23bb57a0353108733038ed78db2b3b",
+    "platform": "Windows-10-10.0.22621-SP0",
+    "documents": 16000,
+    "body_bytes_per_document": 3072,
+    "owner_ids": [
+      0,
+      1000,
+      2000,
+      3000,
+      4000,
+      5000,
+      6000,
+      7000,
+      16000
+    ],
+    "queries": {
+      "join": "SELECT o.id AS owner, p.seq AS seq FROM join_documents p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq",
+      "projected": "SELECT o.id AS owner, p.seq AS seq FROM (SELECT owner, seq FROM join_documents) p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq",
+      "indexed": "SELECT o.id AS owner, p.seq AS seq FROM (SELECT owner, seq FROM join_documents WHERE owner IN (0,1000,2000,3000,4000,5000,6000,7000,16000)) p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq"
+    },
+    "complete": true,
+    "plans": {
+      "join": [
+        {
+          "depth": 0,
+          "estimated_cost": 12000,
+          "estimated_rows": 100000,
+          "op": "projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 80000,
+          "estimated_rows": 100000,
+          "op": "sort",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 110000.00000000001,
+          "estimated_rows": 100000,
+          "op": "join",
+          "source": null
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 5600,
+          "estimated_rows": 16000,
+          "op": "index_seek",
+          "source": "join_documents"
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 3.15,
+          "estimated_rows": 9,
+          "op": "index_seek",
+          "source": "join_owners"
+        }
+      ],
+      "projected": [
+        {
+          "depth": 0,
+          "estimated_cost": 12000,
+          "estimated_rows": 100000,
+          "op": "projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 80000,
+          "estimated_rows": 100000,
+          "op": "sort",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 110000.00000000001,
+          "estimated_rows": 100000,
+          "op": "join",
+          "source": null
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 1000,
+          "estimated_rows": 1000,
+          "op": "table_scan",
+          "source": "__subq_p"
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 3.15,
+          "estimated_rows": 9,
+          "op": "index_seek",
+          "source": "join_owners"
+        }
+      ],
+      "indexed": [
+        {
+          "depth": 0,
+          "estimated_cost": 12000,
+          "estimated_rows": 100000,
+          "op": "projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 80000,
+          "estimated_rows": 100000,
+          "op": "sort",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 110000.00000000001,
+          "estimated_rows": 100000,
+          "op": "join",
+          "source": null
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 1000,
+          "estimated_rows": 1000,
+          "op": "table_scan",
+          "source": "__subq_p"
+        },
+        {
+          "depth": 3,
+          "estimated_cost": 3.15,
+          "estimated_rows": 9,
+          "op": "index_seek",
+          "source": "join_owners"
+        }
+      ],
+      "indexed_document_probe": [
+        {
+          "depth": 0,
+          "estimated_cost": 259.2,
+          "estimated_rows": 1440,
+          "op": "document_projection",
+          "source": null
+        },
+        {
+          "depth": 1,
+          "estimated_cost": 360,
+          "estimated_rows": 1440,
+          "op": "filter",
+          "source": null
+        },
+        {
+          "depth": 2,
+          "estimated_cost": 503.99999999999994,
+          "estimated_rows": 1440,
+          "op": "index_seek",
+          "source": "join_documents"
+        }
+      ]
+    },
+    "expected_rows": [
+      {
+        "owner": 0,
+        "seq": 0
+      },
+      {
+        "owner": 0,
+        "seq": 1
+      },
+      {
+        "owner": 1000,
+        "seq": 2000
+      },
+      {
+        "owner": 1000,
+        "seq": 2001
+      },
+      {
+        "owner": 2000,
+        "seq": 4000
+      },
+      {
+        "owner": 2000,
+        "seq": 4001
+      },
+      {
+        "owner": 3000,
+        "seq": 6000
+      },
+      {
+        "owner": 3000,
+        "seq": 6001
+      },
+      {
+        "owner": 4000,
+        "seq": 8000
+      },
+      {
+        "owner": 4000,
+        "seq": 8001
+      },
+      {
+        "owner": 5000,
+        "seq": 10000
+      },
+      {
+        "owner": 5000,
+        "seq": 10001
+      },
+      {
+        "owner": 6000,
+        "seq": 12000
+      },
+      {
+        "owner": 6000,
+        "seq": 12001
+      },
+      {
+        "owner": 7000,
+        "seq": 14000
+      },
+      {
+        "owner": 7000,
+        "seq": 14001
+      }
+    ],
+    "median_first": {
+      "join": {
+        "ms": 684.47975,
+        "process_read_bytes": 78725120.0,
+        "rss_bytes_before": 51286016.0,
+        "rss_bytes_peak": 209821696.0
+      },
+      "projected": {
+        "ms": 820.7385999999999,
+        "process_read_bytes": 78725120.0,
+        "rss_bytes_before": 51347456.0,
+        "rss_bytes_peak": 233064448.0
+      },
+      "indexed": {
+        "ms": 261.05454999999995,
+        "process_read_bytes": 78438400.0,
+        "rss_bytes_before": 51458048.0,
+        "rss_bytes_peak": 133591040.0
+      }
+    },
+    "samples": [
+      {"round":0,"case":"join","first":{"ms":701.9556,"process_read_bytes":78725120,"rss_bytes_before":51126272,"rss_bytes_peak":210628608,"verified_rows":16},"warm":[{"ms":684.7518,"process_read_bytes":393216,"rss_bytes_before":134189056,"rss_bytes_peak":210034688,"verified_rows":16},{"ms":582.4407,"process_read_bytes":0,"rss_bytes_before":134881280,"rss_bytes_peak":212107264,"verified_rows":16},{"ms":573.7733,"process_read_bytes":163840,"rss_bytes_before":135520256,"rss_bytes_peak":212430848,"verified_rows":16},{"ms":683.7328,"process_read_bytes":0,"rss_bytes_before":135729152,"rss_bytes_peak":212660224,"verified_rows":16},{"ms":622.3192,"process_read_bytes":0,"rss_bytes_before":136114176,"rss_bytes_peak":210653184,"verified_rows":16},{"ms":603.8832,"process_read_bytes":0,"rss_bytes_before":135905280,"rss_bytes_peak":212832256,"verified_rows":16},{"ms":585.1244,"process_read_bytes":16384,"rss_bytes_before":136101888,"rss_bytes_peak":212652032,"verified_rows":16},{"ms":574.3845,"process_read_bytes":81920,"rss_bytes_before":135905280,"rss_bytes_peak":212910080,"verified_rows":16}]},
+      {"round":0,"case":"projected","first":{"ms":796.8254,"process_read_bytes":78725120,"rss_bytes_before":51326976,"rss_bytes_peak":235503616,"verified_rows":16},"warm":[{"ms":751.5708,"process_read_bytes":327680,"rss_bytes_before":134713344,"rss_bytes_peak":235368448,"verified_rows":16},{"ms":857.6786,"process_read_bytes":163840,"rss_bytes_before":135618560,"rss_bytes_peak":233304064,"verified_rows":16},{"ms":849.3471,"process_read_bytes":0,"rss_bytes_before":135790592,"rss_bytes_peak":233201664,"verified_rows":16},{"ms":736.4001,"process_read_bytes":0,"rss_bytes_before":135843840,"rss_bytes_peak":232960000,"verified_rows":16},{"ms":842.6699,"process_read_bytes":0,"rss_bytes_before":136552448,"rss_bytes_peak":237826048,"verified_rows":16},{"ms":737.8887,"process_read_bytes":114688,"rss_bytes_before":136339456,"rss_bytes_peak":237293568,"verified_rows":16},{"ms":732.0057,"process_read_bytes":0,"rss_bytes_before":136278016,"rss_bytes_peak":234946560,"verified_rows":16},{"ms":751.4609,"process_read_bytes":0,"rss_bytes_before":136704000,"rss_bytes_peak":231481344,"verified_rows":16}]},
+      {"round":0,"case":"indexed","first":{"ms":256.136,"process_read_bytes":78446592,"rss_bytes_before":51359744,"rss_bytes_peak":133541888,"verified_rows":16},"warm":[{"ms":189.4764,"process_read_bytes":393216,"rss_bytes_before":133541888,"rss_bytes_peak":134168576,"verified_rows":16},{"ms":187.0864,"process_read_bytes":81920,"rss_bytes_before":134168576,"rss_bytes_peak":134344704,"verified_rows":16},{"ms":195.2443,"process_read_bytes":81920,"rss_bytes_before":134344704,"rss_bytes_peak":134463488,"verified_rows":16},{"ms":200.0101,"process_read_bytes":81920,"rss_bytes_before":134463488,"rss_bytes_peak":134602752,"verified_rows":16},{"ms":191.8844,"process_read_bytes":0,"rss_bytes_before":134602752,"rss_bytes_peak":134602752,"verified_rows":16},{"ms":191.336,"process_read_bytes":81920,"rss_bytes_before":134569984,"rss_bytes_peak":134684672,"verified_rows":16},{"ms":200.5447,"process_read_bytes":0,"rss_bytes_before":134684672,"rss_bytes_peak":134946816,"verified_rows":16},{"ms":189.9319,"process_read_bytes":0,"rss_bytes_before":134946816,"rss_bytes_peak":134946816,"verified_rows":16}]},
+      {"round":1,"case":"projected","first":{"ms":911.8046,"process_read_bytes":78807040,"rss_bytes_before":51302400,"rss_bytes_peak":235278336,"verified_rows":16},"warm":[{"ms":957.2004,"process_read_bytes":245760,"rss_bytes_before":134176768,"rss_bytes_peak":236085248,"verified_rows":16},{"ms":760.2681,"process_read_bytes":163840,"rss_bytes_before":135516160,"rss_bytes_peak":237031424,"verified_rows":16},{"ms":814.9623,"process_read_bytes":0,"rss_bytes_before":135716864,"rss_bytes_peak":233082880,"verified_rows":16},{"ms":891.4465,"process_read_bytes":0,"rss_bytes_before":135720960,"rss_bytes_peak":233291776,"verified_rows":16},{"ms":803.1486,"process_read_bytes":81920,"rss_bytes_before":136425472,"rss_bytes_peak":237510656,"verified_rows":16},{"ms":774.4032,"process_read_bytes":32768,"rss_bytes_before":135909376,"rss_bytes_peak":233963520,"verified_rows":16},{"ms":800.6174,"process_read_bytes":0,"rss_bytes_before":136179712,"rss_bytes_peak":237666304,"verified_rows":16},{"ms":797.4687,"process_read_bytes":0,"rss_bytes_before":136183808,"rss_bytes_peak":234139648,"verified_rows":16}]},
+      {"round":1,"case":"indexed","first":{"ms":264.876,"process_read_bytes":78446592,"rss_bytes_before":51527680,"rss_bytes_peak":133619712,"verified_rows":16},"warm":[{"ms":190.6669,"process_read_bytes":311296,"rss_bytes_before":133619712,"rss_bytes_peak":134238208,"verified_rows":16},{"ms":188.9488,"process_read_bytes":81920,"rss_bytes_before":134238208,"rss_bytes_peak":134238208,"verified_rows":16},{"ms":209.9294,"process_read_bytes":81920,"rss_bytes_before":134238208,"rss_bytes_peak":134512640,"verified_rows":16},{"ms":229.6663,"process_read_bytes":81920,"rss_bytes_before":134512640,"rss_bytes_peak":134537216,"verified_rows":16},{"ms":231.8533,"process_read_bytes":81920,"rss_bytes_before":134537216,"rss_bytes_peak":134828032,"verified_rows":16},{"ms":230.4686,"process_read_bytes":0,"rss_bytes_before":134828032,"rss_bytes_peak":134828032,"verified_rows":16},{"ms":215.1573,"process_read_bytes":0,"rss_bytes_before":134787072,"rss_bytes_peak":134787072,"verified_rows":16},{"ms":221.8466,"process_read_bytes":0,"rss_bytes_before":134754304,"rss_bytes_peak":134754304,"verified_rows":16}]},
+      {"round":1,"case":"join","first":{"ms":788.1207,"process_read_bytes":78725120,"rss_bytes_before":51273728,"rss_bytes_peak":208338944,"verified_rows":16},"warm":[{"ms":575.2844,"process_read_bytes":311296,"rss_bytes_before":134332416,"rss_bytes_peak":211730432,"verified_rows":16},{"ms":624.7239,"process_read_bytes":0,"rss_bytes_before":135000064,"rss_bytes_peak":212221952,"verified_rows":16},{"ms":613.1215,"process_read_bytes":163840,"rss_bytes_before":135376896,"rss_bytes_peak":210513920,"verified_rows":16},{"ms":572.5448,"process_read_bytes":0,"rss_bytes_before":135892992,"rss_bytes_peak":212287488,"verified_rows":16},{"ms":606.9817,"process_read_bytes":0,"rss_bytes_before":136249344,"rss_bytes_peak":212250624,"verified_rows":16},{"ms":659.1445,"process_read_bytes":0,"rss_bytes_before":136318976,"rss_bytes_peak":212418560,"verified_rows":16},{"ms":741.993,"process_read_bytes":65536,"rss_bytes_before":135856128,"rss_bytes_peak":212574208,"verified_rows":16},{"ms":715.01,"process_read_bytes":32768,"rss_bytes_before":136519680,"rss_bytes_peak":212451328,"verified_rows":16}]},
+      {"round":2,"case":"indexed","first":{"ms":280.4216,"process_read_bytes":78430208,"rss_bytes_before":51388416,"rss_bytes_peak":133636096,"verified_rows":16},"warm":[{"ms":201.2279,"process_read_bytes":245760,"rss_bytes_before":133636096,"rss_bytes_peak":134311936,"verified_rows":16},{"ms":194.2258,"process_read_bytes":81920,"rss_bytes_before":134311936,"rss_bytes_peak":134402048,"verified_rows":16},{"ms":185.3545,"process_read_bytes":81920,"rss_bytes_before":134402048,"rss_bytes_peak":134524928,"verified_rows":16},{"ms":187.5385,"process_read_bytes":0,"rss_bytes_before":134524928,"rss_bytes_peak":134574080,"verified_rows":16},{"ms":190.7915,"process_read_bytes":81920,"rss_bytes_before":134574080,"rss_bytes_peak":134574080,"verified_rows":16},{"ms":197.8513,"process_read_bytes":81920,"rss_bytes_before":134451200,"rss_bytes_peak":134631424,"verified_rows":16},{"ms":194.1568,"process_read_bytes":0,"rss_bytes_before":134492160,"rss_bytes_peak":134492160,"verified_rows":16},{"ms":196.8233,"process_read_bytes":0,"rss_bytes_before":134455296,"rss_bytes_peak":134758400,"verified_rows":16}]},
+      {"round":2,"case":"join","first":{"ms":722.1313,"process_read_bytes":78725120,"rss_bytes_before":51261440,"rss_bytes_peak":211255296,"verified_rows":16},"warm":[{"ms":598.4183,"process_read_bytes":311296,"rss_bytes_before":133976064,"rss_bytes_peak":209637376,"verified_rows":16},{"ms":690.0556,"process_read_bytes":0,"rss_bytes_before":134737920,"rss_bytes_peak":212426752,"verified_rows":16},{"ms":789.9832,"process_read_bytes":163840,"rss_bytes_before":135389184,"rss_bytes_peak":215764992,"verified_rows":16},{"ms":711.816,"process_read_bytes":0,"rss_bytes_before":135700480,"rss_bytes_peak":212635648,"verified_rows":16},{"ms":641.6611,"process_read_bytes":0,"rss_bytes_before":135667712,"rss_bytes_peak":212131840,"verified_rows":16},{"ms":611.8395,"process_read_bytes":0,"rss_bytes_before":135553024,"rss_bytes_peak":210821120,"verified_rows":16},{"ms":608.1891,"process_read_bytes":49152,"rss_bytes_before":135520256,"rss_bytes_peak":212951040,"verified_rows":16},{"ms":632.2539,"process_read_bytes":0,"rss_bytes_before":136077312,"rss_bytes_peak":212959232,"verified_rows":16}]},
+      {"round":2,"case":"projected","first":{"ms":817.0404,"process_read_bytes":78725120,"rss_bytes_before":51331072,"rss_bytes_peak":229765120,"verified_rows":16},"warm":[{"ms":841.509,"process_read_bytes":311296,"rss_bytes_before":134221824,"rss_bytes_peak":231833600,"verified_rows":16},{"ms":804.8252,"process_read_bytes":163840,"rss_bytes_before":135872512,"rss_bytes_peak":237027328,"verified_rows":16},{"ms":752.5663,"process_read_bytes":0,"rss_bytes_before":135716864,"rss_bytes_peak":237264896,"verified_rows":16},{"ms":835.3166,"process_read_bytes":0,"rss_bytes_before":135770112,"rss_bytes_peak":237260800,"verified_rows":16},{"ms":815.6249,"process_read_bytes":0,"rss_bytes_before":136237056,"rss_bytes_peak":233177088,"verified_rows":16},{"ms":730.2896,"process_read_bytes":65536,"rss_bytes_before":136003584,"rss_bytes_peak":233742336,"verified_rows":16},{"ms":723.9281,"process_read_bytes":0,"rss_bytes_before":136187904,"rss_bytes_peak":237502464,"verified_rows":16},{"ms":731.7052,"process_read_bytes":0,"rss_bytes_before":136335360,"rss_bytes_peak":232681472,"verified_rows":16}]},
+      {"round":3,"case":"join","first":{"ms":631.9549,"process_read_bytes":78741504,"rss_bytes_before":51298304,"rss_bytes_peak":209014784,"verified_rows":16},"warm":[{"ms":563.4155,"process_read_bytes":278528,"rss_bytes_before":134397952,"rss_bytes_peak":209420288,"verified_rows":16},{"ms":564.253,"process_read_bytes":81920,"rss_bytes_before":135000064,"rss_bytes_peak":212226048,"verified_rows":16},{"ms":559.5415,"process_read_bytes":163840,"rss_bytes_before":135299072,"rss_bytes_peak":212258816,"verified_rows":16},{"ms":562.6993,"process_read_bytes":0,"rss_bytes_before":136249344,"rss_bytes_peak":212537344,"verified_rows":16},{"ms":557.8835,"process_read_bytes":0,"rss_bytes_before":135606272,"rss_bytes_peak":212275200,"verified_rows":16},{"ms":571.7041,"process_read_bytes":0,"rss_bytes_before":135655424,"rss_bytes_peak":209993728,"verified_rows":16},{"ms":565.8732,"process_read_bytes":0,"rss_bytes_before":135909376,"rss_bytes_peak":212344832,"verified_rows":16},{"ms":584.8922,"process_read_bytes":32768,"rss_bytes_before":136253440,"rss_bytes_peak":210366464,"verified_rows":16}]},
+      {"round":3,"case":"projected","first":{"ms":833.6515,"process_read_bytes":78725120,"rss_bytes_before":51597312,"rss_bytes_peak":232329216,"verified_rows":16},"warm":[{"ms":762.275,"process_read_bytes":327680,"rss_bytes_before":134492160,"rss_bytes_peak":236433408,"verified_rows":16},{"ms":916.192,"process_read_bytes":163840,"rss_bytes_before":135802880,"rss_bytes_peak":233336832,"verified_rows":16},{"ms":779.5721,"process_read_bytes":0,"rss_bytes_before":136212480,"rss_bytes_peak":237068288,"verified_rows":16},{"ms":751.959,"process_read_bytes":0,"rss_bytes_before":136249344,"rss_bytes_peak":237195264,"verified_rows":16},{"ms":757.4093,"process_read_bytes":0,"rss_bytes_before":136355840,"rss_bytes_peak":236593152,"verified_rows":16},{"ms":749.3982,"process_read_bytes":114688,"rss_bytes_before":136667136,"rss_bytes_peak":234086400,"verified_rows":16},{"ms":735.7875,"process_read_bytes":0,"rss_bytes_before":136716288,"rss_bytes_peak":237645824,"verified_rows":16},{"ms":757.3424,"process_read_bytes":0,"rss_bytes_before":136691712,"rss_bytes_peak":236113920,"verified_rows":16}]},
+      {"round":3,"case":"indexed","first":{"ms":278.7267,"process_read_bytes":78168064,"rss_bytes_before":51568640,"rss_bytes_peak":133664768,"verified_rows":16},"warm":[{"ms":260.5066,"process_read_bytes":262144,"rss_bytes_before":133664768,"rss_bytes_peak":134074368,"verified_rows":16},{"ms":248.4189,"process_read_bytes":81920,"rss_bytes_before":133914624,"rss_bytes_peak":134426624,"verified_rows":16},{"ms":284.9679,"process_read_bytes":163840,"rss_bytes_before":133922816,"rss_bytes_peak":134582272,"verified_rows":16},{"ms":243.7003,"process_read_bytes":81920,"rss_bytes_before":134139904,"rss_bytes_peak":134717440,"verified_rows":16},{"ms":207.1882,"process_read_bytes":0,"rss_bytes_before":134242304,"rss_bytes_peak":134701056,"verified_rows":16},{"ms":218.8507,"process_read_bytes":0,"rss_bytes_before":134701056,"rss_bytes_peak":134799360,"verified_rows":16},{"ms":215.5512,"process_read_bytes":0,"rss_bytes_before":134799360,"rss_bytes_peak":134799360,"verified_rows":16},{"ms":210.2826,"process_read_bytes":81920,"rss_bytes_before":134778880,"rss_bytes_peak":134877184,"verified_rows":16}]},
+      {"round":4,"case":"projected","first":{"ms":824.4368,"process_read_bytes":78725120,"rss_bytes_before":51363840,"rss_bytes_peak":233799680,"verified_rows":16},"warm":[{"ms":808.2366,"process_read_bytes":327680,"rss_bytes_before":134852608,"rss_bytes_peak":233517056,"verified_rows":16},{"ms":782.0187,"process_read_bytes":163840,"rss_bytes_before":135442432,"rss_bytes_peak":233598976,"verified_rows":16},{"ms":834.849,"process_read_bytes":0,"rss_bytes_before":135639040,"rss_bytes_peak":236072960,"verified_rows":16},{"ms":808.6216,"process_read_bytes":0,"rss_bytes_before":136105984,"rss_bytes_peak":237113344,"verified_rows":16},{"ms":817.8342,"process_read_bytes":0,"rss_bytes_before":136511488,"rss_bytes_peak":236883968,"verified_rows":16},{"ms":761.3018,"process_read_bytes":114688,"rss_bytes_before":136646656,"rss_bytes_peak":232730624,"verified_rows":16},{"ms":748.6749,"process_read_bytes":0,"rss_bytes_before":136552448,"rss_bytes_peak":238026752,"verified_rows":16},{"ms":720.7377,"process_read_bytes":0,"rss_bytes_before":136728576,"rss_bytes_peak":233385984,"verified_rows":16}]},
+      {"round":4,"case":"indexed","first":{"ms":257.2331,"process_read_bytes":78168064,"rss_bytes_before":51548160,"rss_bytes_peak":133562368,"verified_rows":16},"warm":[{"ms":194.8686,"process_read_bytes":393216,"rss_bytes_before":133562368,"rss_bytes_peak":134377472,"verified_rows":16},{"ms":189.7038,"process_read_bytes":81920,"rss_bytes_before":134377472,"rss_bytes_peak":134492160,"verified_rows":16},{"ms":202.5627,"process_read_bytes":81920,"rss_bytes_before":134492160,"rss_bytes_peak":134610944,"verified_rows":16},{"ms":214.6984,"process_read_bytes":81920,"rss_bytes_before":134610944,"rss_bytes_peak":134610944,"verified_rows":16},{"ms":192.6795,"process_read_bytes":81920,"rss_bytes_before":134430720,"rss_bytes_peak":134533120,"verified_rows":16},{"ms":209.0816,"process_read_bytes":0,"rss_bytes_before":134533120,"rss_bytes_peak":134754304,"verified_rows":16},{"ms":187.4518,"process_read_bytes":0,"rss_bytes_before":134508544,"rss_bytes_peak":134557696,"verified_rows":16},{"ms":201.7449,"process_read_bytes":0,"rss_bytes_before":134557696,"rss_bytes_peak":134557696,"verified_rows":16}]},
+      {"round":4,"case":"join","first":{"ms":667.0039,"process_read_bytes":78643200,"rss_bytes_before":51298304,"rss_bytes_peak":208084992,"verified_rows":16},"warm":[{"ms":697.6904,"process_read_bytes":425984,"rss_bytes_before":134344704,"rss_bytes_peak":211980288,"verified_rows":16},{"ms":633.9413,"process_read_bytes":0,"rss_bytes_before":135229440,"rss_bytes_peak":209993728,"verified_rows":16},{"ms":634.4067,"process_read_bytes":163840,"rss_bytes_before":135892992,"rss_bytes_peak":212537344,"verified_rows":16},{"ms":639.8496,"process_read_bytes":0,"rss_bytes_before":135782400,"rss_bytes_peak":214081536,"verified_rows":16},{"ms":590.7779,"process_read_bytes":0,"rss_bytes_before":136101888,"rss_bytes_peak":212819968,"verified_rows":16},{"ms":630.9898,"process_read_bytes":0,"rss_bytes_before":135962624,"rss_bytes_peak":212832256,"verified_rows":16},{"ms":602.44,"process_read_bytes":0,"rss_bytes_before":136458240,"rss_bytes_peak":213028864,"verified_rows":16},{"ms":606.5388,"process_read_bytes":81920,"rss_bytes_before":136130560,"rss_bytes_peak":210755584,"verified_rows":16}]},
+      {"round":5,"case":"indexed","first":{"ms":255.2557,"process_read_bytes":78462976,"rss_bytes_before":51363840,"rss_bytes_peak":133353472,"verified_rows":16},"warm":[{"ms":200.3905,"process_read_bytes":294912,"rss_bytes_before":133353472,"rss_bytes_peak":134184960,"verified_rows":16},{"ms":204.6358,"process_read_bytes":81920,"rss_bytes_before":134184960,"rss_bytes_peak":134184960,"verified_rows":16},{"ms":206.5778,"process_read_bytes":81920,"rss_bytes_before":134160384,"rss_bytes_peak":134295552,"verified_rows":16},{"ms":232.3203,"process_read_bytes":81920,"rss_bytes_before":134295552,"rss_bytes_peak":134295552,"verified_rows":16},{"ms":191.0288,"process_read_bytes":81920,"rss_bytes_before":134266880,"rss_bytes_peak":134463488,"verified_rows":16},{"ms":192.9137,"process_read_bytes":0,"rss_bytes_before":134463488,"rss_bytes_peak":134508544,"verified_rows":16},{"ms":224.7756,"process_read_bytes":0,"rss_bytes_before":134508544,"rss_bytes_peak":134524928,"verified_rows":16},{"ms":236.4917,"process_read_bytes":0,"rss_bytes_before":134524928,"rss_bytes_peak":134529024,"verified_rows":16}]},
+      {"round":5,"case":"join","first":{"ms":637.3607,"process_read_bytes":78643200,"rss_bytes_before":51322880,"rss_bytes_peak":210833408,"verified_rows":16},"warm":[{"ms":608.3106,"process_read_bytes":327680,"rss_bytes_before":134180864,"rss_bytes_peak":211632128,"verified_rows":16},{"ms":605.9217,"process_read_bytes":81920,"rss_bytes_before":135131136,"rss_bytes_peak":211812352,"verified_rows":16},{"ms":605.8946,"process_read_bytes":163840,"rss_bytes_before":135294976,"rss_bytes_peak":212086784,"verified_rows":16},{"ms":596.6421,"process_read_bytes":0,"rss_bytes_before":135835648,"rss_bytes_peak":212250624,"verified_rows":16},{"ms":668.4218,"process_read_bytes":0,"rss_bytes_before":135835648,"rss_bytes_peak":212393984,"verified_rows":16},{"ms":574.4495,"process_read_bytes":0,"rss_bytes_before":135823360,"rss_bytes_peak":212725760,"verified_rows":16},{"ms":616.681,"process_read_bytes":0,"rss_bytes_before":135839744,"rss_bytes_peak":212541440,"verified_rows":16},{"ms":649.5312,"process_read_bytes":163840,"rss_bytes_before":135852032,"rss_bytes_peak":212697088,"verified_rows":16}]},
+      {"round":5,"case":"projected","first":{"ms":769.0209,"process_read_bytes":78725120,"rss_bytes_before":51392512,"rss_bytes_peak":229789696,"verified_rows":16},"warm":[{"ms":723.2949,"process_read_bytes":327680,"rss_bytes_before":135176192,"rss_bytes_peak":235757568,"verified_rows":16},{"ms":723.3579,"process_read_bytes":81920,"rss_bytes_before":135774208,"rss_bytes_peak":230608896,"verified_rows":16},{"ms":710.2855,"process_read_bytes":81920,"rss_bytes_before":136224768,"rss_bytes_peak":235577344,"verified_rows":16},{"ms":718.3109,"process_read_bytes":0,"rss_bytes_before":136425472,"rss_bytes_peak":237678592,"verified_rows":16},{"ms":750.7841,"process_read_bytes":0,"rss_bytes_before":136523776,"rss_bytes_peak":237072384,"verified_rows":16},{"ms":719.1437,"process_read_bytes":49152,"rss_bytes_before":136695808,"rss_bytes_peak":237948928,"verified_rows":16},{"ms":754.2703,"process_read_bytes":65536,"rss_bytes_before":136380416,"rss_bytes_peak":234450944,"verified_rows":16},{"ms":711.0113,"process_read_bytes":0,"rss_bytes_before":136421376,"rss_bytes_peak":233582592,"verified_rows":16}]}
+    ]
+  }
+}

@@ -50,10 +50,10 @@ fn load_bytes(state: &ProbabilisticStore, name: &str, kind: u8, bytes: Vec<u8>) 
 
 fn state_entity(name: &str, kind: u8, bytes: Vec<u8>) -> UnifiedEntity {
     let mut row = RowData::new(Vec::new());
-    row.named = Some(HashMap::from([
+    row.named = Some(Box::new(HashMap::from([
         ("state".into(), Value::Blob(bytes)),
         ("state_kind".into(), Value::UnsignedInteger(kind.into())),
-    ]));
+    ])));
     UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::TableRow {

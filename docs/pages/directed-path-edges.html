@@ -1,0 +1,28 @@
+<h1>Directed path queries</h1>
+<p class="lead"><code>directed_path_edges</code> returns one row per edge on one directed path from a set of source labels to a set of target labels. BFS minimizes the edge count. Dijkstra minimizes the sum of native edge weights.</p>
+<p>The <a href="{{page:route-selection}}">route lab</a> runs these queries locally with RedDB {{browserVersion}} compiled to WebAssembly.</p>
+<h2 id="signature">Signature and arguments</h2>
+<p><code>graph</code> names a graph collection. Pass <code>'bfs'</code> or <code>'dijkstra'</code> as the algorithm. Each remaining argument is a SQL string containing a JSON array of node labels. The optional fifth array restricts the entire path, including its endpoints, to the listed labels. Repeated input labels count once.</p>
+<pre><code class="language-sql">SELECT * FROM directed_path_edges(
+  graph, algorithm, sources_json, targets_json [, allowed_json]
+) ORDER BY step</code></pre>
+<pre><code class="language-sql">SELECT * FROM directed_path_edges(
+  flight_network, 'dijkstra', '["LIS"]', '["CIA","FCO"]'
+) ORDER BY step</code></pre>
+<p><a data-pagefind-meta="lab[href]" href="{{page:route-selection}}?algorithm=dijkstra&amp;source=LIS&amp;targets=CIA,FCO&amp;direct=16000#experiment">Run this query in the lab</a></p>
+<h2 id="edge-rows">Returned edge rows</h2>
+<div class="table-scroll"><table><thead><tr><th>Column</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>step</code></td><td>One-based traversal position. Adjacent rows join at the previous row’s destination.</td></tr>
+<tr><td><code>edge_rid</code></td><td>Unsigned record ID of the selected edge. Use it to distinguish parallel edges with the same endpoints. The browser driver tags unsigned integers outside JavaScript’s exact integer range.</td></tr>
+<tr><td><code>from_label</code>, <code>to_label</code></td><td>Labels of the traversed source and destination nodes, in edge direction.</td></tr>
+<tr><td><code>weight</code></td><td>Numeric native weight of that single edge. Sum the rows of a complete path for its total weight.</td></tr>
+</tbody></table></div>
+<h2 id="weight">Weight and path selection</h2>
+<p>A directed edge can be traversed from its source to its destination. A reverse trip needs its own directed path. BFS assigns one unit of search cost per edge and still returns the stored weight. Dijkstra uses the stored weight as cost. The engine rejects non-finite weights on eligible edges and rejects negative weights for Dijkstra. Zero is valid.</p>
+<p>With multiple endpoints the search selects one path with minimum cost across the eligible pairs. An application that needs a specific destination must pass only that destination. If two paths tie, either sequence of edges can satisfy the contract. Applications can rely on the minimum cost. The API exposes no tie-break argument or preference for a particular airport or edge ID.</p>
+<h2 id="empty-result">Does an empty result guarantee there is no path?</h2>
+<p>Zero rows means the returned result contains no edges. With no path from an eligible source to a target, the result is empty. A source that also qualifies as a target can yield a zero-hop path with exactly the same five columns and zero rows. Empty or unmatched source and target sets can also leave the result empty.</p>
+<p>Before reporting a destination as unreachable, check the endpoint labels, their membership in the graph and any allowed-label restriction. Check what slice the caller requested, too. For example, <code>LIMIT 1 OFFSET 1</code> on a one-edge route skips its only row. <a href="#execution">See how slicing works</a>.</p>
+<h2 id="execution">Execution order, LIMIT and OFFSET</h2>
+<p>The native runtime reads eligible nodes and edges from the named graph, builds outgoing adjacency, and searches from the matching sources. It records the predecessor edge when a cheaper path reaches a node and follows those edges back to reconstruct the selected path.</p>
+<p>This build accepts <code>SELECT *</code> with optional ascending <code>ORDER BY step</code>, <code>LIMIT</code> and <code>OFFSET</code>. Slicing is applied after route selection and preserves the original step numbers. A partial result is insufficient to calculate the full route cost. A projection such as <code>SELECT weight</code> or a <code>WHERE</code> clause on the function result raises a query error.</p>

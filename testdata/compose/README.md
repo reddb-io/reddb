@@ -30,3 +30,8 @@ make test-env PROFILE=replica
 make test-env PROFILE=remote
 make test-env-rust PROFILE=replica
 ```
+
+## Redis dashboard scrape
+
+The [Redis scrape contract](redis-scrape.md) has a standalone local topology and
+the Prometheus queries for validating dashboards against upstream Redis.

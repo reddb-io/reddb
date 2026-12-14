@@ -4,7 +4,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { Button } from "@reddb-io/design-system/base";
+  import { Alert, Button, ContentState, LoadingIndicator, collectionView } from "@reddb-io/design-system/base";
   import VirtualList from "./VirtualList.svelte";
   import {
     retainedEvents,
@@ -14,6 +14,8 @@
   import { operationalView } from "./operational.variants";
   import type { EventLogContract } from "./core/contracts/eventlog";
   interface Props extends EventLogContract {
+    /** Called when the person retries after a failed load. */
+    onretry?: () => void;
     /** Additional root classes. */
     class?: string;
   }
@@ -25,6 +27,11 @@
     following = false,
     onfollowingchange,
     emptyLabel = "No matching events",
+    state: collectionState,
+    errorMessage = "Could not load events.",
+    retryLabel = "Retry",
+    loadingRows = 5,
+    onretry,
     class: className,
   }: Props = $props();
   let host = $state<HTMLDivElement>();
@@ -33,6 +40,8 @@
   let previous: string | undefined;
 
   const retained = $derived(retainedEvents(events, limit, query));
+  // The header and follow control stay; only the body follows the state (ADR 0056).
+  const view = $derived(collectionView(collectionState, events.length));
   $effect(() => {
     const list = host?.querySelector<HTMLElement>("[data-virtual-list]");
     if (!list) return;
@@ -63,7 +72,7 @@
   const visual = operationalView();
 </script>
 
-<div bind:this={host} data-event-log class={visual.root({ class: className })}>
+<div bind:this={host} data-event-log data-state={collectionState ?? "ready"} aria-busy={view.busy ? "true" : undefined} class={visual.root({ class: className })}>
   <div class={visual.header()}>
     <p class={visual.title()}>{label}</p>
     {#if onfollowingchange}<Button
@@ -79,7 +88,14 @@
           ? "Pause following"
           : `Follow latest${unread ? ` (${unread} new)` : ""}`}</Button
       >{/if}
+    {#if collectionState === "refreshing" && !view.placeholder}<LoadingIndicator size="sm" label="Refreshing" />{/if}
   </div>
+  {#if view.stale}<Alert tone="danger">{errorMessage}{#if onretry} <Button size="sm" variant="secondary" onclick={onretry}>{retryLabel}</Button>{/if}</Alert>{/if}
+  {#if view.placeholder}
+    <ContentState state={view.placeholder} {label} emptyTitle={emptyLabel} {errorMessage} {retryLabel} {onretry} shape="table" rows={loadingRows} columns={1}>
+      <span></span>
+    </ContentState>
+  {:else}
   {#if retained.discarded}<p class={visual.text()}>
       {retained.discarded} earlier events outside retention
     </p>{/if}<VirtualList
@@ -106,4 +122,5 @@
         </p>
       </div>{/snippet}</VirtualList
   >
+  {/if}
 </div>

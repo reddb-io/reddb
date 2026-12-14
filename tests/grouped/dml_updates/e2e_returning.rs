@@ -286,3 +286,52 @@ fn returning_column_list_on_delete_projects_subset() {
         "age must not leak when not in RETURNING list"
     );
 }
+
+#[test]
+fn bound_delete_returning_respects_read_and_delete_policies() {
+    use reddb::auth::Role;
+    use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
+
+    let rt = rt();
+    for sql in [
+        "CREATE TABLE protected_rows (id INTEGER PRIMARY KEY, label TEXT)",
+        "INSERT INTO protected_rows (id,label) VALUES (1,'visible'),(2,'hidden'),(3,'retained')",
+        "CREATE POLICY readable ON protected_rows FOR SELECT USING (id != 2)",
+        "CREATE POLICY deletable ON protected_rows FOR DELETE USING (id != 3)",
+        "ALTER TABLE protected_rows ENABLE ROW LEVEL SECURITY",
+    ] {
+        rt.execute_query(sql).expect("fixture");
+    }
+    set_current_auth_identity("writer".into(), Role::Write);
+    let deleted = rt.execute_query_with_params(
+        "DELETE FROM protected_rows WHERE id >= $1 RETURNING id, label",
+        &[Value::Integer(1)],
+    );
+    clear_current_auth_identity();
+    let deleted = deleted.expect("bound delete");
+    assert_eq!(deleted.affected_rows, 1);
+    assert_eq!(deleted.result.records.len(), 1);
+    assert_eq!(
+        deleted.result.records[0].get("id"),
+        Some(&Value::Integer(1))
+    );
+    assert_eq!(
+        deleted.result.records[0].get("label"),
+        Some(&Value::text("visible"))
+    );
+
+    rt.execute_query("ALTER TABLE protected_rows DISABLE ROW LEVEL SECURITY")
+        .expect("disable row policies for verification");
+    let remaining = rt
+        .execute_query("SELECT id FROM protected_rows ORDER BY id")
+        .expect("remaining rows");
+    assert_eq!(remaining.result.records.len(), 2);
+    assert_eq!(
+        remaining.result.records[0].get("id"),
+        Some(&Value::Integer(2))
+    );
+    assert_eq!(
+        remaining.result.records[1].get("id"),
+        Some(&Value::Integer(3))
+    );
+}

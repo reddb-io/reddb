@@ -224,8 +224,9 @@ impl<P: PageStore> SortedProbe<'_, P> {
         match search_leaf(page, key)? {
             SearchResult::Found(position) => {
                 let (_, stored) = read_leaf_cell_borrowed(page, position)?;
-                Ok(Some(value_layout::decode_with_budget(
+                Ok(Some(decode_leaf_value(
                     self.tree.pager.as_ref(),
+                    page,
                     stored,
                     limit_bytes,
                 )?))
@@ -309,18 +310,11 @@ impl<P: PageStore> BTreeCursor<P> {
         if self.position < usize::from(page.cell_count()) {
             return Ok(true);
         }
-        let next = read_next_leaf(page);
-        if next == 0 {
+        let Some((next, next_page)) = next_occupied_leaf(self.pager.as_ref(), page)? else {
             self.leaf_page_id = 0;
             self.immutable_leaf = None;
             return Ok(false);
-        }
-        let next_page = self.pager.read_page(next)?;
-        if next_page.page_type()? != PageType::BTreeLeaf || next_page.cell_count() == 0 {
-            return Err(BTreeError::Corrupted(
-                "leaf chain reached an invalid leaf".into(),
-            ));
-        }
+        };
         let first_key = read_leaf_cell_borrowed(&next_page, 0)?.0;
         if leaf_high_key(page)?
             .as_ref()
@@ -404,17 +398,10 @@ impl<P: PageStore> BTreeCursor<P> {
         if self.position < usize::from(page.cell_count()) {
             return Ok(Some(page));
         }
-        let next = read_next_leaf(&page);
-        if next == 0 {
+        let Some((next, next_page)) = next_occupied_leaf(self.pager.as_ref(), &page)? else {
             self.leaf_page_id = 0;
             return Ok(None);
-        }
-        let next_page = self.pager.read_page(next)?;
-        if next_page.page_type()? != PageType::BTreeLeaf || next_page.cell_count() == 0 {
-            return Err(BTreeError::Corrupted(
-                "leaf chain reached an invalid leaf".into(),
-            ));
-        }
+        };
         let first_key = read_leaf_cell(&next_page, 0)?.0;
         if leaf_high_key(&page)?
             .as_ref()
@@ -474,52 +461,40 @@ impl<P: PageStore> BTreeCursor<P> {
 
         // Check if we have more cells in current page
         if self.position < cell_count {
-            let (key, stored) = read_leaf_cell(&page, self.position)?;
-            let value =
-                value_layout::decode_with_budget(self.pager.as_ref(), &stored, limit_bytes)?;
+            let (key, stored) = read_leaf_cell_borrowed(&page, self.position)?;
+            let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
             self.position += 1;
-            return Ok(Some((key, value)));
+            return Ok(Some((key.to_vec(), value)));
         }
 
-        // Move to next leaf
-        let next_leaf = read_next_leaf(&page);
-        if next_leaf == 0 {
+        // Move to the next leaf that holds a cell.
+        let Some((next_leaf, next_page)) = next_occupied_leaf(self.pager.as_ref(), &page)? else {
             self.leaf_page_id = 0;
             return Ok(None);
-        }
+        };
         let previous_high_key = leaf_high_key(&page)?;
 
         self.leaf_page_id = next_leaf;
         self.position = 0;
         self.prefetched_next = false; // reset for the new leaf
+        let page = next_page;
 
-        // Read from new leaf
-        let page = self.pager.read_page(self.leaf_page_id)?;
-        if page.page_type()? != PageType::BTreeLeaf {
-            return Err(BTreeError::Corrupted(
-                "leaf chain reached a non-leaf page".into(),
-            ));
-        }
-        if page.cell_count() == 0 {
-            return Ok(None);
-        }
-
-        let (key, stored) = read_leaf_cell(&page, 0)?;
+        let (key, stored) = read_leaf_cell_borrowed(&page, 0)?;
         // Every leaf transition must advance the key range. This bounds a
         // corrupt cyclic chain without growing a visited-page set or an
         // unbounded checkpoint buffer (#2376).
         if previous_high_key
             .as_ref()
-            .is_some_and(|previous| key <= *previous)
+            .is_some_and(|previous| key <= previous.as_slice())
         {
             self.leaf_page_id = 0;
             return Err(BTreeError::Corrupted(
                 "leaf chain does not advance its key range".into(),
             ));
         }
-        let value = value_layout::decode_with_budget(self.pager.as_ref(), &stored, limit_bytes)?;
+        let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
         self.position = 1;
-        Ok(Some((key, value)))
+        Ok(Some((key.to_vec(), value)))
     }
 
     fn next_immutable(&mut self, limit_bytes: usize) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
@@ -535,7 +510,7 @@ impl<P: PageStore> BTreeCursor<P> {
             self.prefetched_next = true;
         }
         let (key, stored) = read_leaf_cell_borrowed(page, self.position)?;
-        let value = value_layout::decode_with_budget(self.pager.as_ref(), stored, limit_bytes)?;
+        let value = decode_leaf_value(self.pager.as_ref(), page, stored, limit_bytes)?;
         self.position += 1;
         Ok(Some((key.to_vec(), value)))
     }
@@ -593,13 +568,13 @@ mod reclaim;
 
 mod page_proofs;
 
+#[path = "btree/lehman_yao.rs"]
+pub mod lehman_yao;
 #[cfg(test)]
 #[path = "btree/read_budget_tests.rs"]
 mod read_budget_tests;
 
-#[path = "btree/lehman_yao.rs"]
-pub mod lehman_yao;
-
+mod reference_dictionary;
 #[path = "btree/value_layout.rs"]
 pub mod value_layout;
 // ==================== Search Helpers ====================
@@ -677,7 +652,7 @@ fn leaf_entry_size(entry: &(Vec<u8>, Vec<u8>)) -> usize {
 }
 
 fn leaf_entries_size(entries: &[(Vec<u8>, Vec<u8>)]) -> usize {
-    entries.iter().map(leaf_entry_size).sum()
+    reference_dictionary::Occupancy::from_entries(entries).bytes
 }
 
 /// What `leaf_entries_size` returns for the page's entries, read from the
@@ -747,6 +722,103 @@ fn interior_entries_size(keys: &[Vec<u8>]) -> usize {
     keys.iter().map(|k| interior_key_size(k)).sum()
 }
 
+/// Whether an interior page rebuilt from `keys` fits in one page: each
+/// separator costs its slot and its `[key_len][key][child]` cell. Keys vary
+/// in length, so a rebalance that rotates or refreshes a separator, or merges
+/// two pages, has to ask before it rewrites anything.
+fn interior_keys_fit<K: AsRef<[u8]>>(keys: impl IntoIterator<Item = K>) -> bool {
+    let used: usize = keys
+        .into_iter()
+        .map(|key| 2 + interior_key_size(key.as_ref()))
+        .sum();
+    INTERIOR_DATA_OFFSET + used <= PAGE_SIZE
+}
+
+/// [`interior_keys_fit`] with the separator at `index` replaced.
+fn interior_keys_fit_replacing(keys: &[Vec<u8>], index: usize, replacement: &[u8]) -> bool {
+    interior_keys_fit(keys.iter().enumerate().map(|(position, key)| {
+        if position == index {
+            replacement
+        } else {
+            key.as_slice()
+        }
+    }))
+}
+
+/// Whether a leaf rebuilt from `entries` fits in one page, measured the way
+/// the leaf split measures each half.
+fn leaf_entries_fit(entries: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    leaf_entries_size(entries) <= PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET
+}
+
+/// Where to split an overfull run of interior separators: the separator at
+/// the returned index is promoted and each side keeps at least one. Keep the
+/// count midpoint whenever both halves fit, so trees that split before keep
+/// their layout. With keys of very different lengths it can put almost every
+/// long separator on one side; then balance bytes instead.
+fn interior_split_point(keys: &[Vec<u8>]) -> BTreeResult<usize> {
+    let mid = keys.len() / 2;
+    if mid > 0
+        && mid + 1 < keys.len()
+        && interior_keys_fit(&keys[..mid])
+        && interior_keys_fit(&keys[mid + 1..])
+    {
+        return Ok(mid);
+    }
+    let mut left_bytes = 0;
+    let total: usize = keys.iter().map(|key| 2 + interior_key_size(key)).sum();
+    let mut split = None;
+    let mut best_balance = usize::MAX;
+    for (mid, key) in keys.iter().enumerate() {
+        let right_bytes = total - left_bytes - (2 + interior_key_size(key));
+        if mid > 0
+            && mid + 1 < keys.len()
+            && INTERIOR_DATA_OFFSET + left_bytes <= PAGE_SIZE
+            && INTERIOR_DATA_OFFSET + right_bytes <= PAGE_SIZE
+        {
+            let balance = left_bytes.abs_diff(right_bytes);
+            if balance < best_balance {
+                split = Some(mid);
+                best_balance = balance;
+            }
+        }
+        left_bytes += 2 + interior_key_size(key);
+    }
+    split.ok_or_else(|| BTreeError::Corrupted("interior separators cannot fit in two pages".into()))
+}
+
+/// Empty leaves a chain walk may step over before treating the chain as
+/// corrupt; it bounds a cycle of empty leaves the key-range check cannot see.
+const MAX_EMPTY_LEAF_HOPS: usize = 4096;
+
+/// The first leaf after `page` that holds a cell, and its id. Builds before
+/// #3261 could leave an empty non-root leaf in the chain; a scan or a sorted
+/// insert must step over it instead of stopping or failing there.
+fn next_occupied_leaf<P: PageStore + ?Sized>(
+    pager: &P,
+    page: &Page,
+) -> BTreeResult<Option<(u32, Page)>> {
+    let mut next = read_next_leaf(page);
+    for _ in 0..MAX_EMPTY_LEAF_HOPS {
+        if next == 0 {
+            return Ok(None);
+        }
+        let candidate = pager.read_page(next)?;
+        if candidate.page_type()? != PageType::BTreeLeaf {
+            return Err(BTreeError::Corrupted(
+                "leaf chain reached a non-leaf page".into(),
+            ));
+        }
+        if candidate.cell_count() > 0 {
+            return Ok(Some((next, candidate)));
+        }
+        next = read_next_leaf(&candidate);
+    }
+    Err(BTreeError::Corrupted(
+        "leaf chain holds too many empty leaves".into(),
+    ))
+}
+
 // ==================== Leaf Page Helpers ====================
 
 /// Read the cell at slot `index` in O(1). Follows the u16 slot pointer
@@ -754,7 +826,25 @@ fn interior_entries_size(keys: &[Vec<u8>]) -> usize {
 /// followed by the raw key and value bytes.
 fn read_leaf_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, Vec<u8>)> {
     let (key, value) = read_leaf_cell_borrowed(page, index)?;
-    Ok((key.to_vec(), value.to_vec()))
+    let value = if reference_dictionary::shared(value) {
+        reference_dictionary::expand(page, value, true, usize::MAX)?
+    } else {
+        value.to_vec()
+    };
+    Ok((key.to_vec(), value))
+}
+
+fn decode_leaf_value<P: PageStore>(
+    pager: &P,
+    page: &Page,
+    stored: &[u8],
+    limit: usize,
+) -> BTreeResult<Vec<u8>> {
+    if reference_dictionary::shared(stored) {
+        reference_dictionary::expand(page, stored, false, limit)
+    } else {
+        Ok(value_layout::decode_with_budget(pager, stored, limit)?)
+    }
 }
 
 fn read_leaf_cell_borrowed(page: &Page, index: usize) -> BTreeResult<(&[u8], &[u8])> {
@@ -794,22 +884,10 @@ fn read_leaf_entries(page: &Page) -> BTreeResult<Vec<(Vec<u8>, Vec<u8>)>> {
 /// offset — same shape the single-key insert path produces.
 fn write_leaf_entries(page: &mut Page, entries: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
     clear_leaf_cells(page);
+    let mut names = std::collections::HashMap::new();
     for (i, (k, v)) in entries.iter().enumerate() {
-        let cell_size = 4 + k.len() + v.len();
-        let cells_start = leaf_cells_start(page);
-        let slot_end = LEAF_SLOT_ARRAY_OFFSET + (i + 1) * 2;
-        if slot_end + cell_size > cells_start {
-            return Err(BTreeError::Corrupted("leaf rebuild overflowed page".into()));
-        }
-        let cell_offset = cells_start - cell_size;
-        {
-            let data = page.as_bytes_mut();
-            data[cell_offset..cell_offset + 2].copy_from_slice(&(k.len() as u16).to_le_bytes());
-            data[cell_offset + 2..cell_offset + 4].copy_from_slice(&(v.len() as u16).to_le_bytes());
-            data[cell_offset + 4..cell_offset + 4 + k.len()].copy_from_slice(k);
-            data[cell_offset + 4 + k.len()..cell_offset + 4 + k.len() + v.len()].copy_from_slice(v);
-        }
-        page.set_free_end(cell_offset as u16);
+        let cell_offset =
+            append_leaf_cell(page, k, v, leaf_slot_offset_for(i + 1), Some(&mut names))?;
         leaf_write_slot(page, i, cell_offset as u16)?;
     }
     page.set_cell_count(entries.len() as u16);
@@ -817,8 +895,33 @@ fn write_leaf_entries(page: &mut Page, entries: &[(Vec<u8>, Vec<u8>)]) -> BTreeR
     Ok(())
 }
 
+fn append_leaf_cell<'a>(
+    page: &mut Page,
+    key: &[u8],
+    value: &'a [u8],
+    slot_end: usize,
+    cache: Option<&mut std::collections::HashMap<&'a [u8], u16>>,
+) -> BTreeResult<usize> {
+    let packed = reference_dictionary::pack(page, value, cache)?;
+    let size = 4 + key.len() + packed.len();
+    let start = leaf_cells_start(page);
+    if slot_end + size > start {
+        return Err(BTreeError::Corrupted("leaf rebuild overflowed page".into()));
+    }
+    let at = start - size;
+    let cell = &mut page.as_bytes_mut()[at..start];
+    cell[..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    cell[2..4].copy_from_slice(&(packed.len() as u16).to_le_bytes());
+    cell[4..4 + key.len()].copy_from_slice(key);
+    packed.write(&mut cell[4 + key.len()..]);
+    page.set_free_end(at as u16);
+    reference_dictionary::account_insert(page, size + 2);
+    Ok(at)
+}
+
 fn can_insert_leaf(page: &Page, key: &[u8], value: &[u8]) -> bool {
-    let needed = 2 + 4 + key.len() + value.len();
+    let val_bytes = reference_dictionary::packed_insert_bytes(page, value).unwrap_or(value.len());
+    let needed = 2 + 4 + key.len() + val_bytes;
     leaf_free_bytes(page) >= needed
 }
 
@@ -870,6 +973,7 @@ pub(crate) fn overwrite_leaf_value(
         data[cell_offset + 2..cell_offset + 4].copy_from_slice(&new_len.to_le_bytes());
     }
     data[value_start..value_start + new_value.len()].copy_from_slice(new_value);
+    reference_dictionary::account_removal(page, old_v_len - new_value.len());
     Ok(())
 }
 
@@ -896,22 +1000,8 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
     let insert_pos = low;
 
     // 2. Reserve the cell at the tail of the free area.
-    let cell_size = 4 + key.len() + value.len();
-    let slot_end_after = LEAF_SLOT_ARRAY_OFFSET + (cell_count + 1) * 2;
-    let cells_start = leaf_cells_start(page);
-    if slot_end_after + cell_size > cells_start {
-        return Err(BTreeError::Corrupted("leaf page full".into()));
-    }
-    let cell_offset = cells_start - cell_size;
-    {
-        let data = page.as_bytes_mut();
-        data[cell_offset..cell_offset + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-        data[cell_offset + 2..cell_offset + 4].copy_from_slice(&(value.len() as u16).to_le_bytes());
-        data[cell_offset + 4..cell_offset + 4 + key.len()].copy_from_slice(key);
-        data[cell_offset + 4 + key.len()..cell_offset + 4 + key.len() + value.len()]
-            .copy_from_slice(value);
-    }
-    page.set_free_end(cell_offset as u16);
+    let cell_offset =
+        append_leaf_cell(page, key, value, leaf_slot_offset_for(cell_count + 1), None)?;
 
     // 3. Shift the slot-array tail right by one slot, then write the
     //    new pointer into the freed slot. This is a single memmove on
@@ -942,6 +1032,10 @@ fn delete_from_leaf(page: &mut Page, index: usize) -> BTreeResult<()> {
     if index >= cell_count {
         return Err(BTreeError::Corrupted("delete index out of range".into()));
     }
+    if page.right_child() != 0 {
+        let (key, stored) = read_leaf_cell_borrowed(page, index)?;
+        reference_dictionary::account_removal(page, 6 + key.len() + stored.len());
+    }
     if index + 1 < cell_count {
         let shift_from = leaf_slot_offset_for(index + 1);
         let shift_to = leaf_slot_offset_for(index);
@@ -958,6 +1052,7 @@ fn delete_from_leaf(page: &mut Page, index: usize) -> BTreeResult<()> {
 /// cursors at the extremes. Zeroes the slot array + cell data area so
 /// stale bytes never leak through a corrupted read.
 fn clear_leaf_cells(page: &mut Page) {
+    page.set_right_child(0);
     {
         let data = page.as_bytes_mut();
         for byte in &mut data[LEAF_SLOT_ARRAY_OFFSET..] {
@@ -973,6 +1068,17 @@ fn init_leaf_links(page: &mut Page, prev: u32, next: u32) {
     let data = page.as_bytes_mut();
     data[LEAF_PREV_OFFSET..LEAF_PREV_OFFSET + 4].copy_from_slice(&prev.to_le_bytes());
     data[LEAF_NEXT_OFFSET..LEAF_NEXT_OFFSET + 4].copy_from_slice(&next.to_le_bytes());
+}
+
+#[cfg(test)]
+fn read_prev_leaf(page: &Page) -> u32 {
+    let data = page.as_bytes();
+    u32::from_le_bytes([
+        data[LEAF_PREV_OFFSET],
+        data[LEAF_PREV_OFFSET + 1],
+        data[LEAF_PREV_OFFSET + 2],
+        data[LEAF_PREV_OFFSET + 3],
+    ])
 }
 
 fn read_next_leaf(page: &Page) -> u32 {

@@ -1,4 +1,4 @@
-import { TONES, type Tone } from "@reddb-io/design-system/base/recipes";
+import { TONES, type Tone, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "tailwind-variants";
 
 export const kpiCard = tv({
@@ -10,15 +10,16 @@ export const kpiCard = tv({
     reading: "flex min-w-0 flex-col justify-between",
     details:
       "col-span-full grid content-start gap-[var(--reddb-spatial-gap-md)]",
-    label: "m-0 break-words text-caption",
+    label: "m-0 wrap-break-word text-caption",
     // The figure reads in the Theme's title role (ADR 0025): its size, weight,
     // tracking and line height follow the Theme, never a raw step.
-    value: "m-0 break-words text-title tabular-nums",
+    value: "m-0 wrap-break-word text-title tabular-nums",
     delta:
-      "m-0 inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] text-sm font-medium tabular-nums",
+      "m-0 inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] text-label tabular-nums",
     context:
       "col-span-full flex min-w-0 flex-wrap items-baseline justify-between gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)]",
     description: "m-0 text-caption",
+    action: "col-span-full self-end",
     sparkline: "min-w-0 [&_[data-chart-kind=sparkline]]:p-0",
   },
   variants: {
@@ -26,7 +27,7 @@ export const kpiCard = tv({
     // card-sized row. Its fluid figure sizes itself to this own column.
     trend: {
       true: {
-        root: "grid-cols-[minmax(0,1fr)_minmax(0,1fr)]",
+        root: "grid-cols-[minmax(0,2fr)_minmax(0,1fr)]",
         sparkline: "col-start-2 row-start-1 self-center",
       },
     },
@@ -37,13 +38,6 @@ export const kpiCard = tv({
         root: "border-muted bg-elevation-raised-surface text-foreground",
         label: "text-ink-muted",
         description: "text-ink-muted",
-      },
-      /**
-       * @deprecated The accent is an emphasis, not a tone (ADR 0026): kept one
-       * release with its accent fill, then removed. Use a tone, or `neutral`.
-       */
-      brand: {
-        root: "border-[var(--reddb-color-primary)] bg-[var(--reddb-color-primary)] text-[var(--reddb-color-on-primary)] [&_[data-ds-chart]]:[--color-primary:var(--reddb-color-on-primary)]",
       },
       success: {
         root: "border-[var(--reddb-color-feedback-success-border)] bg-[var(--reddb-color-feedback-success-surface)] text-[var(--reddb-color-feedback-success-foreground)] [&_[data-ds-chart]]:[--color-primary:var(--reddb-color-feedback-success-foreground)]",
@@ -87,15 +81,11 @@ export const kpiCard = tv({
     },
   ],
   defaultVariants: { tone: "neutral" },
-});
+}, typeRoleMerge);
 
 export type KpiCardVariants = VariantProps<typeof kpiCard>;
 /** The tones a KpiCard accepts: the shared vocabulary Base exports (ADR 0026). */
 export type KpiCardTone = Tone;
-/** Tone values kept for one release (ADR 0026): `brand` still draws its accent fill, and warns. */
-export const DEPRECATED_KPI_CARD_TONES = ["brand"] as const;
-/** @deprecated `brand` is an emphasis, not a tone (ADR 0026). Removed next release. */
-export type DeprecatedKpiCardTone = (typeof DEPRECATED_KPI_CARD_TONES)[number];
 /** The tones a KpiCard accepts, in the shared order. */
 export const KPI_CARD_TONES = TONES satisfies readonly NonNullable<
   KpiCardVariants["tone"]

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { KvClient } from '../src/index.js'
+import { KvClient, RedDB } from '../src/index.js'
 
 function fakeKv(responder) {
   const calls = []
@@ -13,6 +13,42 @@ function fakeKv(responder) {
   }
   return { kv: new KvClient(client), calls }
 }
+
+test('kv.incr uses one query and returns the post-increment count', async () => {
+  const calls = []
+  const db = new RedDB({
+    async call(method, { sql }) {
+      calls.push([method, sql])
+      return { rows: [{ value: calls.length }] }
+    },
+  })
+  assert.equal(await db.kv.incr('hits'), 1)
+  assert.equal(await db.kv('limits').incr("o'brien:3", { expireMs: 120_000 }), 2)
+  assert.equal(await db.kv.incr('hits', { collection: 'custom', by: 5, expireMs: 0 }), 3)
+  assert.deepEqual(calls, [
+    ['query', 'KV INCR kv_default.hits BY 1'],
+    ['query', "KV INCR limits.'o''brien:3' BY 1 EXPIRE 120000 ms"],
+    ['query', 'KV INCR custom.hits BY 5 EXPIRE 0 ms'],
+  ])
+})
+
+test('kv.incr rejects invalid amounts and TTLs before issuing a write', async () => {
+  const { kv, calls } = fakeKv()
+  for (const by of [0, -1, 1.5, '2', null, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(kv.incr('x', { by }), { code: 'INVALID_ARGUMENT' })
+  }
+  for (const expireMs of [-1, 0.5, '123', null, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(kv.incr('x', { expireMs }), { code: 'INVALID_ARGUMENT' })
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('kv.incr preserves exact i64 results', async () => {
+  for (const value of [{ $int: '9007199254740993' }, 9007199254740993n]) {
+    const { kv } = fakeKv(() => ({ rows: [{ value }] }))
+    assert.equal(await kv.incr('large'), 9007199254740993n)
+  }
+})
 
 test('kv.put quotes namespaced keys without rewriting', async () => {
   const { kv, calls } = fakeKv()

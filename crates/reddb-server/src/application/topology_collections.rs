@@ -373,9 +373,8 @@ pub fn refresh_from_runtime(rt: &RedDBRuntime) -> RedDBResult<RefreshOutcome> {
     let db = rt.db();
     let primary_addr = rt.config_string("grpc.advertise_addr", "");
     let primary_region = db.options().replication.region.clone();
-    let primary_lsn = db
-        .replication
-        .as_ref()
+    let primary_lsn = rt
+        .primary_replication()
         .map(|repl| repl.wal_buffer.current_lsn())
         .unwrap_or(0);
 
@@ -722,7 +721,7 @@ fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerpri
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(named),
+            named: Some(Box::new(named)),
             schema: None,
         }),
     );

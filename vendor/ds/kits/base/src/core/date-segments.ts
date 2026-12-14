@@ -16,3 +16,20 @@ export function segmentDigits(value: string, segment: DateSegment): string {
   const [min, max] = limits[segment];
   return digits.length === length && (number < min || number > max) ? "" : digits;
 }
+
+/** Local clock presentation. Stored values always use 00–23. */
+export function clockHour(hour: string, cycle: 12 | 24): string {
+  return cycle === 12 && hour.length === 2 ? String(Number(hour) % 12 || 12).padStart(2, "0") : hour;
+}
+
+export function readClockHour(text: string, cycle: 12 | 24, pm: boolean): string {
+  const digits = segmentDigits(text, "hour");
+  if (cycle === 24 || digits.length !== 2) return digits;
+  const hour = Number(digits);
+  return hour >= 1 && hour <= 12 ? String(hour % 12 + (pm ? 12 : 0)).padStart(2, "0") : "";
+}
+
+export function stepClock(value: string, segment: "hour" | "minute", delta: number): string {
+  const limit = segment === "hour" ? 24 : 60;
+  return String((Number(value) + limit + delta) % limit).padStart(2, "0");
+}

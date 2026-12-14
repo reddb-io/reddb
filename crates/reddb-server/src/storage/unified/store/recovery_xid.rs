@@ -9,13 +9,20 @@ pub(super) struct RecoveryXidSummary {
 }
 
 impl UnifiedStore {
+    /// `reserved`: bases a checkpoint holds locked for installation, whose
+    /// roots are read through the reservation.
     pub(super) fn base_xid_high_water_mark(
         &self,
         collections: &HashMap<String, Arc<SegmentManager>>,
+        reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
     ) -> Option<u64> {
         let summary = self.recovery_xid_summary.read();
         for (name, manager) in collections {
-            if let Some(root) = manager.backing_root_page() {
+            let root = match reserved.get(name) {
+                Some(reservation) => reservation.root_page(),
+                None => manager.backing_root_page(),
+            };
+            if let Some(root) = root {
                 if summary.as_ref()?.roots.get(name) != Some(&root) {
                     return None;
                 }
@@ -29,7 +36,7 @@ impl UnifiedStore {
     }
 
     pub(crate) fn startup_xid_high_water_mark(&self) -> Option<u64> {
-        self.base_xid_high_water_mark(&self.resident.collections.read())
+        self.base_xid_high_water_mark(&self.resident.collections.read(), &HashMap::new())
     }
 
     /// Exclusive constructor recovery has visited every physical header before

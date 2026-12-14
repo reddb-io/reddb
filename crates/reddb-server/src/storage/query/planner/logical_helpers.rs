@@ -401,6 +401,21 @@ pub(crate) fn join_expr_exposes_field_table(expr: &QueryExpr, table: &str) -> bo
 }
 
 pub(crate) fn is_document_like_collection(db: &RedDB, collection: &str) -> bool {
+    // The catalog takes a declared model over the one it infers by walking
+    // every resident entity of every collection: read the declaration first.
+    if db
+        .store()
+        .list_collections()
+        .iter()
+        .any(|name| name == collection)
+    {
+        if let Some(contract) = db.collection_contract_arc(collection) {
+            return matches!(
+                contract.declared_model,
+                crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::Mixed
+            );
+        }
+    }
     db.catalog_model_snapshot()
         .collections
         .into_iter()
@@ -565,6 +580,28 @@ pub(crate) fn join_strategy_reason(query: &JoinQuery) -> &'static str {
     }
 }
 
+pub(super) fn canonical_join_fields(query: &JoinQuery) -> (&FieldRef, &FieldRef) {
+    let left = &query.on.left_field;
+    let right = &query.on.right_field;
+    if let (
+        QueryExpr::Table(source),
+        FieldRef::TableColumn { table: first, .. },
+        FieldRef::TableColumn { table: second, .. },
+    ) = (query.right.as_ref(), left, right)
+    {
+        let right_name = source.alias.as_deref().unwrap_or(&source.table);
+        // Equality is symmetric. The plan's keys must follow its input order, even
+        // when an earlier join produces the entire left input.
+        if first == right_name
+            && second != right_name
+            && join_expr_exposes_field_table(query.left.as_ref(), second)
+        {
+            return (right, left);
+        }
+    }
+    (left, right)
+}
+
 pub(crate) fn field_ref_canonical_string(field: &FieldRef) -> String {
     match field {
         FieldRef::TableColumn { table, column } => format!("table:{table}.{column}"),
@@ -704,6 +741,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         })
     }
 
@@ -816,5 +855,40 @@ mod tests {
             rhs: Expr::lit(reddb_types::Value::text("gold")),
         };
         assert!(filter_uses_document_path(&f, &q));
+    }
+
+    #[test]
+    fn declared_models_classify_collections_as_the_catalog_does() {
+        use crate::catalog::CollectionModel;
+        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+            .expect("in-memory runtime");
+        for sql in [
+            "CREATE TABLE plain_rows (id INTEGER, name TEXT)",
+            "INSERT INTO plain_rows (id, name) VALUES (1, 'a')",
+            "CREATE DOCUMENT loose_docs",
+            r#"INSERT INTO loose_docs DOCUMENT VALUES ({"name":"a"})"#,
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let db = runtime.db();
+        let catalog = db.catalog_model_snapshot();
+        for name in ["plain_rows", "loose_docs", "absent"] {
+            let expected = catalog
+                .collections
+                .iter()
+                .find(|descriptor| descriptor.name == name)
+                .is_some_and(|descriptor| {
+                    matches!(
+                        descriptor.model,
+                        CollectionModel::Document | CollectionModel::Mixed
+                    )
+                });
+            assert_eq!(
+                super::is_document_like_collection(&db, name),
+                expected,
+                "{name}"
+            );
+        }
+        assert!(super::is_document_like_collection(&db, "loose_docs"));
     }
 }

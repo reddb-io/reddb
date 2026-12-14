@@ -19,10 +19,11 @@
 //! - "SIEVE is Simpler than LRU" (NSDI '24)
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::page::Page;
+use super::AtomicU64;
 
 fn cache_read<'a, T>(lock: &'a RwLock<T>) -> RwLockReadGuard<'a, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -56,8 +57,9 @@ pub const MIN_CACHE_CAPACITY: usize = 1;
 struct CacheEntry {
     /// Identity of the index key owning this slot, protected with its image.
     page_id: u32,
-    /// The cached page
-    page: Page,
+    /// The cached page (heap-boxed so unoccupied/evicted slots hold 8 bytes
+    /// rather than a 16 KiB inline buffer inside the slot Vec).
+    page: Box<Page>,
     /// Pin count (page cannot be evicted while pinned)
     pin_count: usize,
     /// Whether the page is dirty (modified)
@@ -68,7 +70,7 @@ impl CacheEntry {
     fn new(page_id: u32, page: Page, dirty: bool) -> Self {
         Self {
             page_id,
-            page,
+            page: Box::new(page),
             pin_count: 0,
             dirty,
         }
@@ -261,6 +263,34 @@ impl CacheStats {
     }
 }
 
+/// Lock-free per-shard statistics counters so the SIEVE read-hit path never
+/// takes a Mutex on hits or misses (ADR 0033).
+#[derive(Debug, Default)]
+struct AtomicCacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    writebacks: AtomicU64,
+}
+
+impl AtomicCacheStats {
+    fn snapshot(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            writebacks: self.writebacks.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+        self.evictions.store(0, Ordering::Relaxed);
+        self.writebacks.store(0, Ordering::Relaxed);
+    }
+}
+
 /// SIEVE-based page cache
 ///
 /// Thread-safe page cache using the SIEVE eviction algorithm.
@@ -283,8 +313,8 @@ pub struct PageCacheShard {
     free_slots: Mutex<Vec<usize>>,
     /// SIEVE eviction hand position
     hand: Mutex<usize>,
-    /// Cache statistics
-    stats: Mutex<CacheStats>,
+    /// Lock-free cache statistics
+    stats: AtomicCacheStats,
     /// Dirty images this shard has given up to its caller. Counted before the
     /// image stops being a hit, so a miss that reads it unchanged afterwards
     /// knows no dirty image was on its way to the file meanwhile.
@@ -299,13 +329,13 @@ impl PageCacheShard {
         Self {
             capacity,
             structure: Mutex::new(()),
-            index: RwLock::new(HashMap::with_capacity(capacity)),
-            fifo: Mutex::new(VecDeque::with_capacity(capacity)),
-            entries: RwLock::new(Vec::with_capacity(capacity)),
+            index: RwLock::new(HashMap::new()),
+            fifo: Mutex::new(VecDeque::new()),
+            entries: RwLock::new(Vec::new()),
             meta: ShardMeta::new(capacity),
             free_slots: Mutex::new(Vec::new()),
             hand: Mutex::new(0),
-            stats: Mutex::new(CacheStats::default()),
+            stats: AtomicCacheStats::default(),
             dirty_evictions: AtomicU64::new(0),
         }
     }
@@ -337,12 +367,12 @@ impl PageCacheShard {
 
     /// Get cache statistics
     pub fn stats(&self) -> CacheStats {
-        cache_lock(&self.stats).clone()
+        self.stats.snapshot()
     }
 
     /// Reset statistics
     pub fn reset_stats(&self) {
-        *cache_lock(&self.stats) = CacheStats::default();
+        self.stats.reset();
     }
 
     /// Get a page from cache
@@ -357,7 +387,7 @@ impl PageCacheShard {
             None => {
                 drop(index);
                 // Cache miss
-                cache_lock(&self.stats).misses += 1;
+                self.stats.misses.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
@@ -382,7 +412,7 @@ impl PageCacheShard {
             .and_then(|e| e.as_ref())
             .filter(|entry| entry.page_id == page_id)
         {
-            let page = entry.page.clone();
+            let page = entry.page.as_ref().clone();
             drop(entries);
 
             // Mark visited lock-free. Confirm the slot still tags this
@@ -395,11 +425,11 @@ impl PageCacheShard {
                 self.meta.mark_visited(slot);
             }
 
-            cache_lock(&self.stats).hits += 1;
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
 
             Some(page)
         } else {
-            cache_lock(&self.stats).misses += 1;
+            self.stats.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -433,7 +463,7 @@ impl PageCacheShard {
                 let mut entries = cache_write(&self.entries);
                 if let Some(Some(entry)) = entries.get_mut(slot) {
                     if replace_existing {
-                        entry.page = page;
+                        *entry.page = page;
                         entry.dirty |= dirty;
                     }
                 }
@@ -615,7 +645,7 @@ impl PageCacheShard {
                     // Still under the lock a hit reads through.
                     self.dirty_evictions.fetch_add(1, Ordering::SeqCst);
                 }
-                (entry.page, entry.dirty)
+                (*entry.page, entry.dirty)
             };
 
             // Release the metadata slot (tag -> empty, visited -> false).
@@ -637,12 +667,9 @@ impl PageCacheShard {
             }
 
             // Update stats
-            {
-                let mut stats = cache_lock(&self.stats);
-                stats.evictions += 1;
-                if dirty {
-                    stats.writebacks += 1;
-                }
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            if dirty {
+                self.stats.writebacks.fetch_add(1, Ordering::Relaxed);
             }
 
             // Return evicted page if dirty
@@ -760,7 +787,7 @@ impl PageCacheShard {
             free_slots.push(slot);
         }
 
-        entry.map(|e| e.page)
+        entry.map(|e| *e.page)
     }
 
     /// Flush all dirty pages
@@ -775,7 +802,7 @@ impl PageCacheShard {
         for (&page_id, &slot) in index.iter() {
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
-                    dirty_pages.push((page_id, entry.page.clone()));
+                    dirty_pages.push((page_id, entry.page.as_ref().clone()));
                 }
             }
         }
@@ -789,7 +816,9 @@ impl PageCacheShard {
         }
 
         let count = dirty_pages.len();
-        cache_lock(&self.stats).writebacks += count as u64;
+        self.stats
+            .writebacks
+            .fetch_add(count as u64, Ordering::Relaxed);
 
         dirty_pages
     }
@@ -804,11 +833,11 @@ impl PageCacheShard {
         if !entry.dirty {
             return None;
         }
-        let page = entry.page.clone();
+        let page = entry.page.as_ref().clone();
         entry.dirty = false;
         drop(entries);
         drop(index);
-        cache_lock(&self.stats).writebacks += 1;
+        self.stats.writebacks.fetch_add(1, Ordering::Relaxed);
         Some(page)
     }
 
@@ -832,7 +861,7 @@ impl PageCacheShard {
             }
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
-                    dirty_pages.push((page_id, entry.page.clone()));
+                    dirty_pages.push((page_id, entry.page.as_ref().clone()));
                 }
             }
         }
@@ -845,7 +874,9 @@ impl PageCacheShard {
         }
 
         let count = dirty_pages.len();
-        cache_lock(&self.stats).writebacks += count as u64;
+        self.stats
+            .writebacks
+            .fetch_add(count as u64, Ordering::Relaxed);
 
         dirty_pages
     }
@@ -876,6 +907,7 @@ impl PageCacheShard {
 
         index.clear();
         entries.clear();
+        entries.shrink_to_fit();
         fifo.clear();
         free_slots.clear();
         self.meta.reset();
@@ -1621,13 +1653,15 @@ mod tests {
     #[test]
     fn test_cache_recovers_after_stats_lock_poisoning() {
         let cache = std::sync::Arc::new(PageCacheShard::new(8));
+        // Stats are lock-free atomics and cannot poison; verify stats remain
+        // consistent even after a structural lock (`fifo`) is poisoned.
         let poison_target = std::sync::Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
             let _guard = poison_target
-                .stats
+                .fifo
                 .lock()
-                .expect("stats lock should be acquired");
-            panic!("poison stats lock");
+                .expect("fifo lock should be acquired");
+            panic!("poison fifo lock");
         })
         .join();
 
