@@ -1151,10 +1151,11 @@ mod tests {
         drop(seed);
 
         let runtime = RedDBRuntime::with_options(options).expect("cold runtime");
-        assert!(runtime
-            .index_store_ref()
-            .hash
-            .is_paged("range_rows", "idx_id"));
+        let indexes = runtime.index_store_ref();
+        let primary = indexes
+            .find_hash_index_for_column("range_rows", "id")
+            .expect("registered primary key");
+        assert!(indexes.hash.is_paged("range_rows", &primary.hash_lookup_name()));
         let visits = Arc::new(AtomicUsize::new(0));
         let scanned = Arc::clone(&visits);
         runtime
