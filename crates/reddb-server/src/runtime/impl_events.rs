@@ -58,7 +58,7 @@ impl RedDBRuntime {
             None
         };
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(&query.collection)
             .ok_or_else(|| RedDBError::NotFound(query.collection.clone()))?;
@@ -147,7 +147,7 @@ fn row_matches_filter(
 ) -> bool {
     filter.is_none_or(|filter| {
         crate::runtime::query_exec::evaluate_entity_filter_with_db(
-            Some(&runtime.inner.db),
+            Some(&runtime.inner.db.snapshot()),
             entity,
             filter,
             collection,

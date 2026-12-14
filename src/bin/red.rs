@@ -555,8 +555,8 @@ impl RemoteMcpServer {
         let mut writer = std::io::BufWriter::new(stdout.lock());
 
         loop {
-            let payload = match reddb::mcp::protocol::read_payload(&mut reader) {
-                Ok(Some(payload)) => payload,
+            let (payload, framing) = match reddb::mcp::protocol::read_payload_auto(&mut reader) {
+                Ok(Some(pair)) => pair,
                 Ok(None) => break,
                 Err(err) => {
                     eprintln!("red mcp: read error: {err}");
@@ -568,12 +568,18 @@ impl RemoteMcpServer {
                 Err(_) => {
                     let msg =
                         reddb::mcp::protocol::build_error_message(None, -32700, "parse error");
-                    let _ = reddb::mcp::protocol::write_message(&mut writer, &msg);
+                    let _ = reddb::mcp::protocol::write_message_with_framing(
+                        &mut writer,
+                        &msg,
+                        framing,
+                    );
                     continue;
                 }
             };
             if let Some(response) = self.handle_message(&request) {
-                if reddb::mcp::protocol::write_message(&mut writer, &response).is_err() {
+                if reddb::mcp::protocol::write_message_with_framing(&mut writer, &response, framing)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -652,7 +658,12 @@ impl RemoteMcpServer {
     fn handle_tools_list(&self, id: Option<&reddb::json::Value>) -> String {
         let mut tools_json: Vec<reddb::json::Value> = reddb::mcp::tools::all_tools()
             .into_iter()
-            .filter(|definition| Self::supports_remote_tool(definition.name))
+            .filter(|definition| {
+                Self::supports_remote_tool(definition.name)
+                    && self
+                        .capability
+                        .permits(reddb::mcp::capability::tool_capability(definition.name))
+            })
             .map(|def| {
                 let mut obj = reddb::json::Map::new();
                 obj.insert(
@@ -664,10 +675,21 @@ impl RemoteMcpServer {
                     reddb::json::Value::String(def.descriptor_description()),
                 );
                 obj.insert("inputSchema".to_string(), def.input_schema);
+                obj.insert(
+                    "annotations".to_string(),
+                    reddb::mcp::tools::tool_annotations(def.name, self.capability),
+                );
                 reddb::json::Value::Object(obj)
             })
             .collect();
-        tools_json.push(reddb::mcp::tools::ask_descriptor());
+        if self
+            .capability
+            .permits(reddb::mcp::capability::tool_capability(
+                reddb::runtime::ai::mcp_ask_tool::TOOL_NAME,
+            ))
+        {
+            tools_json.push(reddb::mcp::tools::ask_descriptor());
+        }
 
         let mut result = reddb::json::Map::new();
         result.insert("tools".to_string(), reddb::json::Value::Array(tools_json));
@@ -957,12 +979,16 @@ fn mcp_client_param(value: &reddb::json::Value) -> Result<reddb_client::Value, S
         ParamValue::Text(value) => Ok(Value::Text(value)),
         ParamValue::Bytes(value) => Ok(Value::Bytes(value)),
         ParamValue::Vector(value) => Ok(Value::Vector(value)),
+        ParamValue::Array(_) => Err("remote MCP parameters do not support SQL arrays".to_string()),
         ParamValue::Json(value) => {
             let json = reddb::json::from_slice(&value)
                 .map_err(|error| format!("invalid JSON parameter: {error}"))?;
             Ok(Value::Json(mcp_client_json(&json)?))
         }
         ParamValue::Timestamp(value) => Ok(Value::Timestamp(value)),
+        ParamValue::TimestampMs(_) => {
+            Err("remote MCP parameters support second-precision timestamps".to_string())
+        }
         ParamValue::Uuid(value) => Ok(Value::Uuid(value)),
     }
 }
@@ -3034,6 +3060,7 @@ fn run_cli() {
                     columns: cols,
                     value_exprs: Vec::new(),
                     values: vec![values],
+                    source: None,
                     on_conflict: None,
                     returning: None,
                     ttl_ms: None,
@@ -3687,7 +3714,7 @@ fn run_migrate_from_redis_command(flags: &HashMap<String, FlagValue>) -> i32 {
         .unwrap_or_else(|| "redis-migration".to_string());
 
     if phase == "dual-write" {
-        let msg = "red migrate-from-redis does not own the dual-write shadow phase; use the documented application-owned helper pattern in docs/guides/migrate-redis-to-blob-cache.md";
+        let msg = "red migrate-from-redis does not own the dual-write shadow phase; use the documented application-owned helper pattern in docs/legacy/guides/migrate-redis-to-blob-cache.md";
         if json_mode {
             json_error("migrate-from-redis", msg);
         }
@@ -3772,17 +3799,10 @@ fn run_compact_command(flags: &HashMap<String, FlagValue>) -> i32 {
         let destination = flag_string(flags, "destination-dir")
             .filter(|value| !value.is_empty())
             .ok_or("--destination-dir is required and must not exist")?;
-        if flag_bool(flags, "retain-canonical-system-config") {
-            reddb_server::storage::compact::compact_paged_canonical_system_config(
-                std::path::Path::new(&source),
-                std::path::Path::new(&destination),
-            )
-        } else {
-            reddb_server::storage::compact::compact_paged(
-                std::path::Path::new(&source),
-                std::path::Path::new(&destination),
-            )
-        }
+        reddb_server::storage::compact::compact_paged(
+            std::path::Path::new(&source),
+            std::path::Path::new(&destination),
+        )
     })();
     match result {
         Ok(report) => {
@@ -3814,8 +3834,8 @@ fn run_recover_paged_wal_command(flags: &HashMap<String, FlagValue>) -> i32 {
         let destination = flag_string(flags, "destination-dir")
             .filter(|value| !value.is_empty())
             .ok_or("--destination-dir is required and must not exist")?;
-        if flag_bool(flags, "retain-canonical-system-config") {
-            reddb_server::storage::compact::recover_paged_wal_canonical_system_config(
+        if flag_bool(flags, "reconcile-legacy-runtime-catalogs") {
+            reddb_server::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(
                 std::path::Path::new(&source),
                 std::path::Path::new(&destination),
             )
@@ -4912,6 +4932,13 @@ fn build_server_config(
                 .filter(|v| !v.trim().is_empty())
         })
         .map(PathBuf::from);
+    let ws_allowed_origins = flag_string(flags, "ws-allowed-origins")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| flag_string(flags, "ws-allowed-origin").filter(|v| !v.trim().is_empty()))
+        .or_else(|| env_string("REDDB_WS_ALLOWED_ORIGINS"))
+        .or_else(|| env_string("RED_WS_ALLOWED_ORIGINS"))
+        .map(|raw| reddb::service_cli::parse_ws_allowed_origins(&raw))
+        .unwrap_or_default();
 
     let http_limits_cli = build_http_limits_cli_input(flags)?;
     let bootstrap = build_bootstrap_config(flags)?;
@@ -4932,6 +4959,7 @@ fn build_server_config(
         http_tls_cert,
         http_tls_key,
         http_tls_client_ca,
+        ws_allowed_origins,
         wire_bind_addr,
         wire_bind_explicit: explicit_wire_bind_from_flag.is_some()
             || explicit_wire_bind_from_env.is_some(),
@@ -5073,7 +5101,8 @@ fn resolve_storage_profile(
     flags: &HashMap<String, FlagValue>,
     role: &str,
 ) -> Result<reddb::storage::StorageProfileSelection, String> {
-    let forced_role = matches!(role, "standalone" | "primary" | "replica").then(|| role);
+    let forced_role =
+        matches!(role, "standalone" | "primary" | "replica" | "witness").then(|| role);
     Ok(resolve_operational_bootstrap_without_topology_env(flags, forced_role)?.storage_profile)
 }
 
@@ -7649,6 +7678,34 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(
             config.ui_dir.as_deref(),
             Some(std::path::Path::new("/srv/red-ui/dist"))
+        );
+    }
+
+    #[test]
+    fn build_server_config_threads_ws_allowed_origins() {
+        let _lock = env_lock().lock().unwrap();
+        let _guard = EnvGuard::clear(&[
+            "REDDB_BIND_ADDR",
+            "REDDB_GRPC_BIND_ADDR",
+            "REDDB_HTTP_BIND_ADDR",
+            "REDDB_WIRE_BIND_ADDR",
+            "REDDB_WS_ALLOWED_ORIGINS",
+            "RED_WS_ALLOWED_ORIGINS",
+        ]);
+        let default_cfg = build_server_config(&HashMap::new(), None).unwrap();
+        assert!(default_cfg.ws_allowed_origins.is_empty());
+
+        let flags = HashMap::from([(
+            "ws-allowed-origins".to_string(),
+            str_flag("https://app.example.com, https://admin.example.com"),
+        )]);
+        let cfg = build_server_config(&flags, None).unwrap();
+        assert_eq!(
+            cfg.ws_allowed_origins,
+            vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string(),
+            ]
         );
     }
 

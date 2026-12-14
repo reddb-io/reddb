@@ -5,7 +5,10 @@ use crate::storage::collection_read::{
     CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay, MergedCollection,
 };
 use crate::storage::error::StoreError;
-use crate::storage::metadata_codec::serialize_paged_entity_record;
+use crate::storage::metadata_codec::{
+    sealed_record_outside_time_range, serialize_paged_entity_record, SealedBlockCache,
+    SealedTimeFilter,
+};
 use std::collections::HashSet;
 
 /// How long an in-place append waits for base readers that are merely busy.
@@ -299,6 +302,13 @@ impl SegmentManager {
             .read()
             .as_ref()
             .map(|base| Arc::clone(&base.source))
+    }
+
+    /// Changes whenever a checkpoint publishes a different physical base,
+    /// including an in-place delta that keeps the same root page. Sample under
+    /// the host write fence together with resident revisions and removals.
+    pub fn backing_revision(&self) -> u64 {
+        self.backing_revision.load(Ordering::Relaxed)
     }
 
     /// The host applies the same row allowance to model-specific expansion
@@ -652,6 +662,7 @@ impl SegmentManager {
             removed: HashSet::new(),
             logged_removals: HashSet::new(),
         });
+        self.backing_revision.fetch_add(1, Ordering::Relaxed);
         self.unconfirmed_removals.lock().clear();
     }
 
@@ -732,6 +743,7 @@ impl SegmentManager {
         {
             return None;
         }
+        self.backing_revision.fetch_add(1, Ordering::Relaxed);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
         if let Some((root_page, total_entities)) = published {
             backing.root_page = root_page;
@@ -982,6 +994,15 @@ impl SegmentManager {
     pub fn try_for_each_entity(
         &self,
         limit_bytes: usize,
+        callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_entity_with_time(limit_bytes, None, callback)
+    }
+
+    fn try_for_each_entity_with_time(
+        &self,
+        limit_bytes: usize,
+        time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let backing_guard = self.backing.read();
@@ -989,7 +1010,35 @@ impl SegmentManager {
             self.for_each_entity(callback);
             return Ok(());
         };
-        self.try_for_each_backed_entity(backing, limit_bytes, 0, |entity| callback(&entity))
+        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |entity| {
+            callback(&entity)
+        })
+    }
+
+    /// Visit the same physical entities in the same order as an ordinary scan.
+    /// A caller-proven projection can supply a row by ID, avoiding the backing
+    /// record's payload decode. The host fences mutations for the whole scan.
+    pub fn try_for_each_entity_with_projection(
+        &self,
+        limit_bytes: usize,
+        mut projected: impl FnMut(EntityId) -> bool,
+        mut visit: impl FnMut(EntityId, Option<&UnifiedEntity>) -> bool,
+    ) -> Result<(), StoreError> {
+        let guard = self.backing.read();
+        let Some(backing) = guard.as_ref() else {
+            self.for_each_entity(|entity| {
+                visit(entity.id, (!projected(entity.id)).then_some(entity))
+            });
+            return Ok(());
+        };
+        self.try_for_each_backed_entity_with_projection(
+            backing,
+            limit_bytes,
+            0,
+            None,
+            projected,
+            |id, row| visit(id, row.as_deref()),
+        )
     }
 
     /// Count the physical sources at the visitor boundary, after base/overlay reconciliation.
@@ -997,10 +1046,11 @@ impl SegmentManager {
         &self,
         limit_bytes: usize,
         counters: Option<&mut crate::storage::scan_metrics::CountScan>,
+        time_filter: Option<SealedTimeFilter<'_>>,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let Some(counters) = counters else {
-            return self.try_for_each_entity(limit_bytes, visit);
+            return self.try_for_each_entity_with_time(limit_bytes, time_filter, visit);
         };
         let guard = self.backing.read();
         let Some(backing) = guard.as_ref() else {
@@ -1010,7 +1060,7 @@ impl SegmentManager {
             });
             return Ok(());
         };
-        self.try_for_each_backed_entity(backing, limit_bytes, 0, |row| {
+        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |row| {
             match &row {
                 std::borrow::Cow::Borrowed(_) => counters.resident += 1,
                 std::borrow::Cow::Owned(_) => counters.decoded += 1,
@@ -1023,8 +1073,28 @@ impl SegmentManager {
         &self,
         backing: &BackingRead,
         limit_bytes: usize,
-        mut skip: usize,
+        skip: usize,
+        time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(std::borrow::Cow<'_, UnifiedEntity>) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_backed_entity_with_projection(
+            backing,
+            limit_bytes,
+            skip,
+            time_filter,
+            |_| false,
+            |_, row| callback(row.expect("unprojected scan decodes every row")),
+        )
+    }
+
+    fn try_for_each_backed_entity_with_projection(
+        &self,
+        backing: &BackingRead,
+        limit_bytes: usize,
+        mut skip: usize,
+        time_filter: Option<SealedTimeFilter<'_>>,
+        mut projected: impl FnMut(EntityId) -> bool,
+        mut callback: impl FnMut(EntityId, Option<std::borrow::Cow<'_, UnifiedEntity>>) -> bool,
     ) -> Result<(), StoreError> {
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let mut identities = Vec::new();
@@ -1036,6 +1106,10 @@ impl SegmentManager {
         identities.dedup();
         let mut identities = identities.into_iter().peekable();
         let mut cursor = backing.source.cursor()?;
+        // Always reuse a single bounded decoded block across adjacent selectors
+        // in the same scan — not only when a time_filter is active — so full
+        // and non-time-filtered scans do not decompress each 8-row LZ4 block 8x.
+        let mut sealed_cache = Some(SealedBlockCache::default());
         loop {
             let base = cursor.peek_id()?;
             let resident = identities.peek().copied();
@@ -1049,6 +1123,9 @@ impl SegmentManager {
                         skip -= 1;
                         return Ok(true);
                     }
+                    if projected(id) {
+                        return Ok(callback(id, None));
+                    }
                     let required_bytes = crate::storage::memory_size::entity_bytes(entity);
                     if required_bytes > limit_bytes {
                         return Err(StoreError::ReadLimitExceeded {
@@ -1056,7 +1133,7 @@ impl SegmentManager {
                             limit_bytes,
                         });
                     }
-                    Ok(callback(std::borrow::Cow::Borrowed(entity)))
+                    Ok(callback(id, Some(std::borrow::Cow::Borrowed(entity))))
                 });
                 if result.transpose()? == Some(false) {
                     return Ok(());
@@ -1075,15 +1152,29 @@ impl SegmentManager {
                 cursor.skip_record()?;
                 continue;
             }
+            if projected(id) {
+                cursor.skip_record()?;
+                if !callback(id, None) {
+                    return Ok(());
+                }
+                continue;
+            }
             let record = cursor
                 .next_record(limit_bytes)?
                 .expect("invariant: peeked physical row exists");
-            let (mut entity, _) = record.decode_with_budget(
+            if let Some(filter) = time_filter {
+                if sealed_record_outside_time_range(&record.bytes, filter)? {
+                    crate::storage::scan_metrics::record(|metrics| metrics.sealed_rows_pruned += 1);
+                    continue;
+                }
+            }
+            let (mut entity, _) = record.decode_with_sealed_cache(
                 backing.format_version,
-                limit_bytes.min(backing.read_bytes_max),
+                limit_bytes,
+                sealed_cache.as_mut(),
             )?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
-            if !callback(std::borrow::Cow::Owned(entity)) {
+            if !callback(id, Some(std::borrow::Cow::Owned(entity))) {
                 return Ok(());
             }
         }
@@ -1127,7 +1218,7 @@ impl SegmentManager {
             items.len() < limit
         };
         if let Some(backing) = backing_guard.as_ref() {
-            self.try_for_each_backed_entity(backing, limit_bytes, offset, &mut capture)?;
+            self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
         } else {
             let mut skip = offset;
             self.for_each_entity_in_id_order(|entity| {
@@ -1228,26 +1319,41 @@ impl SegmentManager {
         &self,
         snapshot: Option<&SnapshotContext>,
         limit_bytes: usize,
+        callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_scan_for_each_in_time_range(snapshot, limit_bytes, None, callback)
+    }
+
+    /// Reject disjoint sealed blocks before expansion. The caller still
+    /// checks the exact time predicate. Serializable readers keep all reads.
+    pub fn try_scan_for_each_in_time_range(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        self.try_for_each_entity(limit_bytes, |entity| {
+        let time_filter =
+            time_filter.filter(|_| snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none()));
+        self.try_for_each_entity_with_time(limit_bytes, time_filter, |entity| {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         })
     }
 
-    /// The disk base has no segment zone summaries yet: scan all candidates
-    /// and retain the caller's residual predicate. Resident mode keeps pruning.
+    /// Resident trees use their segment zones. Paged trees use the bounds
+    /// carried by sealed records and retain the caller's residual predicate.
     pub fn try_scan_for_each_zoned_with_stats(
         &self,
         snapshot: Option<&SnapshotContext>,
         zone_preds: &[(&str, ZoneColPred<'_>)],
+        time_filter: Option<SealedTimeFilter<'_>>,
         limit_bytes: usize,
         callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<SegmentScanStats, StoreError> {
         if !self.has_backing() {
             return Ok(self.scan_for_each_zoned_with_stats(snapshot, zone_preds, callback));
         }
-        self.try_scan_for_each(snapshot, limit_bytes, callback)?;
+        self.try_scan_for_each_in_time_range(snapshot, limit_bytes, time_filter, callback)?;
         Ok(SegmentScanStats {
             segments_total: 1,
             segments_scanned: 1,
@@ -1261,6 +1367,7 @@ impl SegmentManager {
         &self,
         snapshot: Option<&SnapshotContext>,
         zone_preds: &[(&str, ZoneColPred<'_>)],
+        time_filter: Option<SealedTimeFilter<'_>>,
         read_bytes_max: usize,
         project: F,
     ) -> Result<(Vec<T>, SegmentScanStats), StoreError>
@@ -1275,6 +1382,7 @@ impl SegmentManager {
         let stats = self.try_scan_for_each_zoned_with_stats(
             snapshot,
             zone_preds,
+            time_filter,
             read_bytes_max,
             |entity| {
                 if let Some(value) = project(entity) {

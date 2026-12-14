@@ -5,7 +5,6 @@ use super::{
     RemoteBackend,
 };
 use crate::crypto;
-use fs2::FileExt;
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -100,6 +99,19 @@ pub(crate) fn local_cas_lock_path_for(dest: &Path) -> PathBuf {
     lock_path_for(dest)
 }
 
+/// Fast `stat`-only stamp `(mtime, byte_len)` for a local control record,
+/// honoring the same [`confined_path`] boundary as `LocalBackend`.
+pub(crate) fn local_control_record_stamp(
+    key: &str,
+) -> Result<Option<(Option<std::time::SystemTime>, u64)>, BackendError> {
+    let path = confined_path(key)?;
+    match fs::metadata(&path) {
+        Ok(meta) => Ok(Some((meta.modified().ok(), meta.len()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BackendError::Transport(e.to_string())),
+    }
+}
+
 impl RemoteBackend for LocalBackend {
     fn name(&self) -> &str {
         "local"
@@ -115,7 +127,7 @@ impl RemoteBackend for LocalBackend {
         reddb_file::local_backend_atomic_upload(
             local_path,
             &confined_key(remote_key)?,
-            std::process::id(),
+            reddb_file::host::instance_id(),
             unique,
         )
         .map_err(|e| BackendError::Transport(format!("local upload failed: {e}")))
@@ -225,7 +237,7 @@ impl AtomicRemoteBackend for LocalBackend {
             .open(&lock_path)
             .map_err(|e| BackendError::Transport(format!("open CAS lock failed: {e}")))?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
 
         let observed = local_version_for(dest)?;
@@ -282,7 +294,7 @@ impl AtomicRemoteBackend for LocalBackend {
             .open(&lock_path)
             .map_err(|e| BackendError::Transport(format!("open CAS lock failed: {e}")))?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
 
         let observed = local_version_for(dest)?;

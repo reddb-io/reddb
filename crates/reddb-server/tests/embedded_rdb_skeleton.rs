@@ -239,7 +239,7 @@ fn reopening_an_embedded_store_does_not_grow_its_config() {
     let config_rows = |rt: &RedDBRuntime| {
         rt.db()
             .store()
-            .get_collection("red_config")
+            .get_collection("red.config")
             .map(|m| m.query_all(|_| true).len())
             .unwrap_or(0)
     };

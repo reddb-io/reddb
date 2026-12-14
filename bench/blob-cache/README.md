@@ -16,7 +16,7 @@ The goal — per issue #149 — is to validate whether Blob Cache
 produces real impact before any public API design lands.
 
 The bench report lives at
-[`docs/perf/blob-cache-bench-2026-05-06.md`](../../docs/perf/blob-cache-bench-2026-05-06.md).
+[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](../../docs/legacy/perf/blob-cache-bench-2026-05-06.md).
 The eight scenarios (with full per-scenario parameters) are
 formalised in [`scenarios.md`](scenarios.md). The exact Redis
 docker invocation lives in [`redis-setup.md`](redis-setup.md).
@@ -100,7 +100,7 @@ do that with intent.
 ## Interpreting the output
 
 See the **Interpretation** section of
-[`docs/perf/blob-cache-bench-2026-05-06.md`](../../docs/perf/blob-cache-bench-2026-05-06.md)
+[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](../../docs/legacy/perf/blob-cache-bench-2026-05-06.md)
 for the decision points the report is set up to resolve. The
 short version:
 
@@ -114,7 +114,7 @@ short version:
    SIEVE.
 4. **Restart-warm-cache** — is the "cache survives restart" story
    strong enough to land in
-   [`docs/perf/wins.md`](../../docs/perf/wins.md)?
+   [`docs/legacy/perf/wins.md`](../../docs/legacy/perf/wins.md)?
 
 ## Why a separate suite (not just `rdb-benchmark`)?
 

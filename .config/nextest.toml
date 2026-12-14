@@ -4,7 +4,7 @@
 # per-test timeout. A hung test is killed and reported as a timeout instead of
 # stalling the whole run — the same stall class that wedged AFK workers.
 #
-# Test lanes (run separately; see docs/testing/nextest-lanes.md and the
+# Test lanes (run separately; see docs/legacy/testing/nextest-lanes.md and the
 # `test-nextest-lib` / `test-nextest-e2e` Makefile targets):
 #   * lib lane — fast in-crate unit tests:
 #       cargo nextest run --workspace --lib

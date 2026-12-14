@@ -99,6 +99,8 @@ struct SpillBatch {
     path: PathBuf,
     bytes: u64,
     entries: usize,
+    /// Scratch-space accounting for this file; released when it is removed.
+    _space: Option<reddb_file::host::ScratchReservation>,
 }
 
 impl Drop for SpillBatch {
@@ -293,9 +295,11 @@ impl SpillDirectory {
             Self::Temporary(directory) => {
                 let dir = match directory {
                     Some(dir) => dir,
-                    None => {
-                        directory.insert(tempfile::Builder::new().prefix("reddb-agg-").tempdir()?)
-                    }
+                    None => directory.insert(
+                        tempfile::Builder::new()
+                            .prefix("reddb-agg-")
+                            .tempdir_in(reddb_file::host::scratch_dir())?,
+                    ),
                 };
                 Ok(dir.path())
             }
@@ -432,6 +436,7 @@ where
             path,
             bytes: 0,
             entries: self.table.len(),
+            _space: None,
         };
         let mut writer = BufWriter::new(file);
         let mut bytes_written = 0usize;
@@ -448,6 +453,9 @@ where
         writer.flush()?;
         batch.bytes = u64::try_from(bytes_written)
             .map_err(|_| SpillError::Codec("spill byte count overflow".into()))?;
+        // Past the scratch cap the batch is dropped (and its file removed)
+        // and the query fails, leaving the volume to the database's writes.
+        batch._space = Some(reddb_file::host::ScratchReservation::reserve(batch.bytes)?);
         let total_bytes = self
             .total_spilled_bytes
             .checked_add(batch.bytes)

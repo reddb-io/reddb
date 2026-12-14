@@ -39,6 +39,8 @@ use crate::physical::{ManifestEvent, ManifestEventKind};
 use crate::storage::engine::pager::PagerError;
 use crate::storage::engine::{BTree, BTreeError, Pager, PagerConfig, PhysicalFileHeader};
 use crate::storage::primitives::encoding::read_varu64;
+use reddb_engine::storage::metadata_codec::serialize_paged_entity_record_with_compression;
+pub(crate) use reddb_engine::storage::metadata_codec::DenseCheckpointRows;
 use reddb_types::types::Value;
 
 pub(crate) fn trace_startup_phase(path: &Path, phase: &'static str, started: std::time::Instant) {
@@ -305,6 +307,8 @@ impl CheckpointVersion {
     }
 }
 
+type CheckpointCompression = Box<dyn Fn(&str) -> Option<DenseCheckpointRows> + Send + Sync>;
+
 /// Unified storage for tables, graphs, and vectors
 ///
 /// UnifiedStore provides a single coherent interface for all data types:
@@ -397,6 +401,10 @@ pub struct UnifiedStore {
     /// Epoch in the durable catalog and the epoch being published, if any.
     ownership_catalog_epoch: AtomicU64,
     ownership_active_epoch: AtomicU64,
+    /// True after a whole-database `VACUUM FULL` finishes with zero free pages
+    /// and zero retired/deferred pages; cleared by any subsequent non-compact
+    /// checkpoint or reopen so repeat no-op `VACUUM FULL` calls return early.
+    full_compact_clean: std::sync::atomic::AtomicBool,
     /// Detached artifact pages stay unavailable until native metadata is durable.
     detached_native_blob_pages: parking_lot::Mutex<std::collections::BTreeSet<u32>>,
     /// Logical store WAL / grouped durability coordinator for paged mode.
@@ -428,6 +436,7 @@ pub struct UnifiedStore {
     /// this, aborted physical versions are reopened as committed rows.
     pub(crate) snapshot_manager:
         std::sync::OnceLock<Arc<crate::storage::transaction::snapshot::SnapshotManager>>,
+    pub(crate) checkpoint_compression: std::sync::OnceLock<CheckpointCompression>,
     embedded_commit_session: std::sync::OnceLock<crate::storage::embedded::EmbeddedCommitSession>,
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
@@ -479,6 +488,7 @@ pub(crate) use checkpoint_delta::{
 pub(crate) use checkpoint_delta::{
     DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
 };
+pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 #[cfg(test)]
 pub(crate) use impl_pages::{
@@ -493,6 +503,12 @@ pub(crate) use impl_pages::{
 type ConfigStamp = (usize, Option<u32>, Option<usize>, usize, Vec<(u64, u64)>);
 
 impl UnifiedStore {
+    fn dense_checkpoint_rows(&self, name: &str) -> Option<DenseCheckpointRows> {
+        self.checkpoint_compression
+            .get()
+            .and_then(|select| select(name))
+    }
+
     /// The collections under version control, read once per state of the VCS
     /// settings collection `settings`.
     pub(crate) fn versioned_collections_cached<E>(
@@ -543,7 +559,7 @@ mod recovery_xid;
 pub mod secondary_index;
 
 pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
-use self::commit::{StoreCommitCoordinator, StoreWalAction};
+use self::commit::StoreCommitCoordinator;
 use self::native_helpers::*;
 
 #[cfg(test)]

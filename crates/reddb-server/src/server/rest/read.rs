@@ -95,11 +95,11 @@ fn any(field: &str, values: &[JsonValue], params: &mut Vec<JsonValue>) -> String
     format!("({})", clauses.join(" OR "))
 }
 
-struct Filter {
+struct WhereClause {
     pred: Vec<String>,
     params: Vec<JsonValue>,
 }
-impl Filter {
+impl WhereClause {
     fn new() -> Self {
         Self {
             pred: Vec::new(),
@@ -256,7 +256,7 @@ fn bridge_page(
     rel: &Relation,
     parent: &JsonValue,
     dest: &Resource,
-    filter: &Filter,
+    filter: &WhereClause,
     after: Option<JsonValue>,
     count: usize,
 ) -> Result<Vec<Row>> {
@@ -264,7 +264,7 @@ fn bridge_page(
     let mut after = after;
     let mut items = Vec::new();
     for _ in (0..count.saturating_add(BRIDGE_BUDGET)).step_by(BATCH) {
-        let mut f = Filter::new();
+        let mut f = WhereClause::new();
         f.add(local, "=", parent.clone());
         if let Some(last) = after.take() {
             f.add(foreign, ">", last)
@@ -314,7 +314,7 @@ pub(super) fn get(
     headers: &Args,
     opts: &Args,
 ) -> Result<HttpResponse> {
-    let mut filter = Filter::new();
+    let mut filter = WhereClause::new();
     let mut bridge = None;
     let (spec, name, single) = match parts {
         [] => (root, name, false),

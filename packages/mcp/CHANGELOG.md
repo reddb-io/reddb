@@ -1,5 +1,65 @@
 # @reddb-io/mcp
 
+## 1.59.1
+
+## 1.59.0
+
+## 1.58.0
+
+## 1.57.1
+
+## 1.57.0
+
+## 1.56.1
+
+## 1.56.0
+
+## 1.55.0
+
+## 1.54.0
+
+## 1.53.1
+
+## 1.53.0
+
+## 1.52.0
+
+## 1.51.5
+
+## 1.51.4
+
+## 1.51.3
+
+## 1.51.2
+
+## 1.51.1
+
+## 1.51.0
+
+## 1.50.2
+
+## 1.50.1
+
+## 1.50.0
+
+## 1.49.4
+
+## 1.49.3
+
+## 1.49.2
+
+## 1.49.1
+
+## 1.49.0
+
+### Minor Changes
+
+- [#3173](https://github.com/reddb-io/reddb/pull/3173) [`64b044e`](https://github.com/reddb-io/reddb/commit/64b044eaeafa98ba8518672a460272b6fd1af631) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Require Node.js 22 or newer for the RedDB npm packages.
+
+## 1.48.10
+
+## 1.48.9
+
 ## 1.48.8
 
 ## 1.48.7

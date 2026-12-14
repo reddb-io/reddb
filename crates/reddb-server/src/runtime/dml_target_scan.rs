@@ -23,6 +23,7 @@ pub(super) struct DmlTargetScan<'a> {
     filter: Option<&'a Filter>,
     limit: Option<usize>,
     target: Option<UpdateTarget>,
+    delete_exists: Option<&'a super::having_exists::RowExists<'a>>,
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
@@ -70,6 +71,7 @@ impl<'a> DmlTargetScan<'a> {
             filter,
             limit,
             target: None,
+            delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: false,
@@ -89,6 +91,7 @@ impl<'a> DmlTargetScan<'a> {
             filter,
             limit,
             target: Some(target),
+            delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: runtime
@@ -98,6 +101,14 @@ impl<'a> DmlTargetScan<'a> {
                     contract.declared_model == crate::catalog::CollectionModel::Table
                 }),
         }
+    }
+
+    pub(super) fn with_delete_exists(
+        mut self,
+        plan: Option<&'a super::having_exists::RowExists<'a>>,
+    ) -> Self {
+        self.delete_exists = plan;
+        self
     }
 
     pub(super) fn with_live_table_rows(mut self) -> Self {
@@ -532,6 +543,13 @@ impl<'a> DmlTargetScan<'a> {
         entity: &crate::storage::UnifiedEntity,
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<bool> {
+        if let (Some(filter), Some(plan)) = (self.filter, self.delete_exists) {
+            return super::having_exists::DeletePredicate {
+                filter,
+                exists: Some(plan),
+            }
+            .matches(self.runtime, self.table, entity);
+        }
         match (self.filter, compiled_filter) {
             (_, Some(compiled)) => compiled
                 .try_evaluate(entity)?

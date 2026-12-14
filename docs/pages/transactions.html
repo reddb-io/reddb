@@ -1,0 +1,21 @@
+<h1>Transactions</h1>
+<p class="lead">A table transaction groups changes on one connection. A read on that connection can see its own pending writes. <code>COMMIT</code> makes the changes part of the committed table state. <code>ROLLBACK</code> discards them.</p>
+<h2 id="begin">Begin and read your writes</h2>
+<p>Send <code>BEGIN</code>, the statements that belong together, and the final decision on the <strong>same connection</strong>. With a connection pool, keep the connection checked out for this entire sequence. An update reporting one affected row confirms that the statement ran. The change is pending until commit.</p>
+<pre><code class="language-sql">CREATE TABLE fare_quotes (route TEXT, cents INT);
+INSERT INTO fare_quotes (route, cents) VALUES ('GIG-LHR', 108025);
+BEGIN;
+UPDATE fare_quotes SET cents = 95000 WHERE route = 'GIG-LHR';
+SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
+<p>The last read returns <code>95000</code>. The initial insert took place before <code>BEGIN</code>, so rolling back this transaction preserves the original row.</p>
+<h2 id="commit">Commit a change</h2>
+<p>Send <code>COMMIT</code> and check that it succeeds. A subsequent read in a fresh transaction sees the committed price, <code>95000</code> cents in this example. A reader already holding an older snapshot can continue to see its earlier value. Reversing a committed price change requires another write.</p>
+<pre><code class="language-sql">COMMIT;
+SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
+<h2 id="rollback">Roll back a change</h2>
+<p>Choose <code>ROLLBACK</code> while the transaction is still open. RedDB discards the pending update. Reading the same row after rollback returns <code>108025</code> cents. Run either ending against the open transaction.</p>
+<pre><code class="language-sql">ROLLBACK;
+SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
+<h2 id="visibility">Snapshots and conflicting updates</h2>
+<p>For SQL table rows, snapshot isolation gives a transaction a stable view of committed row versions plus its own writes. If two concurrent transactions update the same row from the same snapshot, the first successful commit wins. On a write conflict, retry the whole unit of work in a fresh transaction and read the inputs again before calculating the new value.</p>
+<p>The <a data-pagefind-meta="lab[href]" href="{{page:flight-fares}}#transactions">fare transaction lab</a> exercises the single-connection case with a private table in RedDB Wasm. Its three reads show the original, pending and final prices. The saved time series and Blob Cache on that page are separate collections with their own operations.</p>

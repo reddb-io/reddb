@@ -48,7 +48,7 @@
 use super::error::ParseError;
 use super::Parser;
 use super::PlaceholderMode;
-use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, Span, UnaryOp};
+use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, QueryExpr, Span, TableSource, UnaryOp};
 use crate::lexer::Token;
 use reddb_types::types::{DataType, Value};
 
@@ -77,6 +77,53 @@ fn is_duration_unit(unit: &str) -> bool {
             | "day"
             | "days"
     )
+}
+
+// The array-backed projection is equivalent to quantified membership as
+// long as it has no clauses that change the generated rows.
+fn json_text_array_subquery(query: &QueryExpr) -> Option<Expr> {
+    let QueryExpr::Table(table) = query else {
+        return None;
+    };
+    let Some(TableSource::Unnest { array, .. }) = &table.source else {
+        return None;
+    };
+    (table.table == super::table::JSON_ARRAY_TEXT_TABLE).then(|| (**array).clone())
+}
+
+pub(super) fn in_select_expr(left: Expr, query: QueryExpr, negated: bool, span: Span) -> Expr {
+    if let Some(array) = json_text_array_subquery(&query) {
+        let equality = Expr::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Box::new(left),
+            rhs: Box::new(Expr::FunctionCall {
+                name: "ANY".into(),
+                args: vec![array],
+                span,
+            }),
+            span,
+        };
+        return if negated {
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                operand: Box::new(equality),
+                span,
+            }
+        } else {
+            equality
+        };
+    }
+    Expr::InList {
+        target: Box::new(left),
+        values: vec![Expr::Subquery {
+            query: ExprSubquery {
+                query: Box::new(query),
+            },
+            span,
+        }],
+        negated,
+        span,
+    }
 }
 
 fn keyword_function_name(token: &Token) -> Option<&'static str> {
@@ -135,13 +182,23 @@ fn is_window_eligible_function(name: &str) -> bool {
     )
 }
 
-fn bare_zero_arg_function_name(name: &str) -> Option<&'static str> {
-    match name.to_ascii_uppercase().as_str() {
-        "CURRENT_TIMESTAMP" => Some("CURRENT_TIMESTAMP"),
-        "CURRENT_DATE" => Some("CURRENT_DATE"),
-        "CURRENT_TIME" => Some("CURRENT_TIME"),
-        _ => None,
-    }
+pub(super) fn bare_zero_arg_function_name(name: &str) -> Option<&'static str> {
+    ["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"]
+        .into_iter()
+        .find(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn sql_local_timestamp_result(expression: &Expr) -> bool {
+    let Expr::FunctionCall { name, args, .. } = expression else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "__SQL_LOCAL_TIMESTAMP" | "__SQL_ZONED_TO_LOCAL"
+    ) || (name.eq_ignore_ascii_case("date_trunc")
+        && matches!(args.as_slice(), [_, value] if sql_local_timestamp_result(value)))
+        || (name.eq_ignore_ascii_case("date_bin")
+            && matches!(args.as_slice(), [_, value, _] if sql_local_timestamp_result(value)))
 }
 
 impl<'a> Parser<'a> {
@@ -158,9 +215,36 @@ impl<'a> Parser<'a> {
         self.parse_expr_prec(min_prec)
     }
 
+    pub(super) fn parse_comparison_rhs(
+        &mut self,
+        min_prec: u8,
+        equality: bool,
+    ) -> Result<Expr, ParseError> {
+        let some_quantifier = equality
+            && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("SOME"));
+        let mut expression = self.parse_expr_prec(min_prec)?;
+        if some_quantifier {
+            if let Expr::FunctionCall { name, .. } = &mut expression {
+                if name.eq_ignore_ascii_case("SOME") {
+                    *name = "ANY".into();
+                }
+            }
+        }
+        Ok(expression)
+    }
+
     /// Continue parsing an expression after the caller has already
     /// materialized the left-hand side atom.
+    #[inline]
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
+        // A complete atom at a list, projection or statement boundary
+        // needs no suffix parsing. Keep this check at the caller.
+        if matches!(
+            self.peek(),
+            Token::Comma | Token::RParen | Token::From | Token::Semi | Token::Eof
+        ) {
+            return Ok(left);
+        }
         self.parse_expr_suffix(left, min_prec)
     }
 
@@ -174,7 +258,7 @@ impl<'a> Parser<'a> {
         self.enter_depth()?;
         let result = (|| {
             let left = self.parse_expr_unary()?;
-            self.parse_expr_suffix(left, min_prec)
+            self.continue_expr(left, min_prec)
         })();
         self.exit_depth();
         result
@@ -187,9 +271,35 @@ impl<'a> Parser<'a> {
             // PostgreSQL casts bind tighter than unary operators. Regex uses
             // the same generic operator precedence as concatenation.
             let regex_precedence = BinOp::Concat.precedence();
+            const AT_TIME_ZONE_PRECEDENCE: u8 = 65;
             let is_cast = self.check(&Token::DoubleColon);
+            let is_subscript = self.check(&Token::LBracket);
+            let is_time_zone = min_prec <= AT_TIME_ZONE_PRECEDENCE
+                && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("AT"))
+                && matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("TIME"));
+            let is_collation =
+                matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("COLLATE"));
             let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
-            if is_cast || is_regex {
+            let sql_operator = if min_prec <= regex_precedence {
+                match self.peek() {
+                    Token::Arrow => Some("__SQL_JSON_GET"),
+                    Token::ArrowText => Some("__SQL_JSON_GET_TEXT"),
+                    Token::JsonContains => Some("__SQL_JSONB_CONTAINS"),
+                    Token::ContainedBy => Some("__SQL_CONTAINED_BY"),
+                    Token::ArrayOverlap => Some("__SQL_ARRAY_OVERLAP"),
+                    Token::JsonTextPath => Some("__SQL_JSONB_TEXT_PATH"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if is_cast
+                || is_subscript
+                || is_time_zone
+                || is_collation
+                || is_regex
+                || sql_operator.is_some()
+            {
                 infix_chain += 1;
                 if infix_chain > max_infix_chain {
                     return Err(ParseError::token_limit(
@@ -201,17 +311,60 @@ impl<'a> Parser<'a> {
                 let start = self.span_start_of(&left);
                 self.advance()?;
                 left = if is_cast {
-                    let target = self.parse_cast_target()?;
-                    Expr::Cast {
-                        inner: Box::new(left),
-                        target,
+                    self.parse_cast_expression(left, start)?
+                } else if is_subscript {
+                    let index = self.parse_expr_prec(0)?;
+                    self.expect(Token::RBracket)?;
+                    Expr::FunctionCall {
+                        name: reddb_types::sql_array::ARRAY_SUBSCRIPT.into(),
+                        args: vec![left, index],
+                        span: Span::new(start, self.position()),
+                    }
+                } else if is_time_zone {
+                    self.advance()?; // TIME
+                    if !self.consume_ident_ci("ZONE")? {
+                        return Err(ParseError::new(
+                            "expected ZONE after AT TIME",
+                            self.position(),
+                        ));
+                    }
+                    let name = if sql_local_timestamp_result(&left)
+                        || matches!(
+                            left,
+                            Expr::Cast {
+                                target: DataType::Timestamp,
+                                ..
+                            }
+                        ) {
+                        "__SQL_LOCAL_TO_ZONED"
+                    } else {
+                        "__SQL_ZONED_TO_LOCAL"
+                    };
+                    let zone = self.parse_expr_prec(AT_TIME_ZONE_PRECEDENCE + 1)?;
+                    let end = self.span_end_of(&zone);
+                    Expr::FunctionCall {
+                        name: name.into(),
+                        args: vec![left, zone],
+                        span: Span::new(start, end),
+                    }
+                } else if is_collation {
+                    let name = self.parse_collation_name()?;
+                    if name != "C" {
+                        return Err(ParseError::new(
+                            format!("unsupported collation {name:?}"),
+                            self.position(),
+                        ));
+                    }
+                    Expr::FunctionCall {
+                        name: "__COLLATE_C".into(),
+                        args: vec![left],
                         span: Span::new(start, self.position()),
                     }
                 } else {
                     let right = self.parse_expr_prec(regex_precedence + 1)?;
                     let end = self.span_end_of(&right);
                     Expr::FunctionCall {
-                        name: "REGEXP_LIKE".into(),
+                        name: sql_operator.unwrap_or("REGEXP_LIKE").into(),
                         args: vec![left, right],
                         span: Span::new(start, end),
                     }
@@ -230,15 +383,6 @@ impl<'a> Parser<'a> {
                     if consumed_postfix {
                         continue;
                     }
-                }
-                // Didactic (#1704): `->` / `->>` are Postgres JSON operators a
-                // document-model newcomer predictably reaches for. Teach the
-                // dotted-path idiom instead of leaving a dangling `->` for the
-                // caller to reject as a generic "Unexpected token". Graph-mode
-                // traversal consumes `->` / `<-` in graph.rs before it ever
-                // reaches this scalar-expression path, so it is unaffected.
-                if matches!(self.peek(), Token::Arrow) {
-                    return Err(ParseError::json_arrow_operator(self.position()));
                 }
                 break;
             };
@@ -259,7 +403,7 @@ impl<'a> Parser<'a> {
             }
             self.advance()?; // consume the operator token
             let start_span = self.span_start_of(&left);
-            let rhs = self.parse_expr_prec(prec + 1)?;
+            let rhs = self.parse_comparison_rhs(prec + 1, op == BinOp::Eq)?;
             let end_span = self.span_end_of(&rhs);
             left = Expr::BinaryOp {
                 op,
@@ -311,11 +455,11 @@ impl<'a> Parser<'a> {
     fn parse_expr_factor(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
 
-        if self.allow_having_exists && self.consume(&Token::Exists)? {
+        if self.allow_exists && self.consume(&Token::Exists)? {
             self.expect(Token::LParen)?;
-            self.allow_having_exists = false;
+            self.allow_exists = false;
             let query = self.parse_select_query();
-            self.allow_having_exists = true;
+            self.allow_exists = true;
             let query = query?;
             self.expect(Token::RParen)?;
             let span = Span::new(start, self.position());
@@ -396,10 +540,32 @@ impl<'a> Parser<'a> {
             });
         }
         if let Token::String(ref s) = *self.peek() {
-            let text = s.clone();
+            let value = Value::text_str(s);
             self.advance()?;
             return Ok(Expr::Literal {
-                value: Value::text(text),
+                value,
+                span: Span::new(start, self.position()),
+            });
+        }
+
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ARRAY"))
+            && matches!(self.peek_next()?, Token::LBracket)
+        {
+            self.advance()?;
+            self.expect(Token::LBracket)?;
+            let mut arguments = vec![Expr::lit(Value::Null)];
+            if !self.check(&Token::RBracket) {
+                loop {
+                    arguments.push(self.parse_expr_prec(0)?);
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
+                }
+            }
+            self.expect(Token::RBracket)?;
+            return Ok(Expr::FunctionCall {
+                name: reddb_types::sql_array::ARRAY_CONSTRUCTOR.into(),
+                args: arguments,
                 span: Span::new(start, self.position()),
             });
         }
@@ -525,22 +691,40 @@ impl<'a> Parser<'a> {
         // otherwise it's a bare column ref.
         if let Token::Ident(ref name) | Token::QuotedIdent(ref name) = *self.peek() {
             let quoted = matches!(self.peek(), Token::QuotedIdent(_));
-            let name_upper = name.to_uppercase();
-
-            // CAST(expr AS type) — must test before consuming because
-            // CAST is not a reserved keyword; users could legitimately
-            // have a column literally named `cast`. Distinguish by
-            // looking at whether the identifier equals CAST AND is
-            // immediately followed by `(`. Since we can't two-step
-            // lookahead, handle CAST by parsing the ident, then if the
-            // uppercased name is CAST and the next token is `(`,
-            // switch to the CAST form; otherwise the saved name
-            // becomes the first segment of a column ref.
-            if !quoted && name_upper == "CASE" {
+            // Preserve Unicode case mappings for unquoted keywords without
+            // allocating uppercase copies of ordinary ASCII column names.
+            let folded = (!quoted && !name.is_ascii()).then(|| name.to_uppercase());
+            let keyword = folded.as_deref().unwrap_or(name);
+            if !quoted && keyword.eq_ignore_ascii_case("CASE") {
                 return self.parse_case_expr(start);
             }
 
             let saved_name = self.expect_ident()?;
+
+            if let Token::String(text) = self.peek() {
+                let keyword = folded.as_deref().unwrap_or(&saved_name);
+                if !quoted
+                    && (keyword.eq_ignore_ascii_case("TIMESTAMP")
+                        || keyword.eq_ignore_ascii_case("TIMESTAMPTZ")
+                        || keyword.eq_ignore_ascii_case("INTERVAL"))
+                {
+                    let literal = Expr::lit(Value::text_str(text));
+                    self.advance()?;
+                    if keyword.eq_ignore_ascii_case("TIMESTAMPTZ") {
+                        return Ok(self.cast_expr(start, literal, DataType::TimestampMs));
+                    }
+                    return Ok(Expr::FunctionCall {
+                        name: if keyword.eq_ignore_ascii_case("INTERVAL") {
+                            "__SQL_FIXED_INTERVAL"
+                        } else {
+                            "__SQL_LOCAL_TIMESTAMP"
+                        }
+                        .into(),
+                        args: vec![literal],
+                        span: Span::new(start, self.position()),
+                    });
+                }
+            }
 
             // Function call / CAST: IDENT (
             if matches!(self.peek(), Token::LParen) {
@@ -560,17 +744,17 @@ impl<'a> Parser<'a> {
             }
 
             // Qualified column or dotted function: IDENT.IDENT[.IDENT …]
-            if matches!(self.peek(), Token::Dot) {
-                let mut segments = vec![saved_name];
-                while self.consume(&Token::Dot)? {
-                    segments.push(self.expect_ident_or_keyword()?);
-                }
+            if self.consume(&Token::Dot)? {
+                let column = self.parse_field_ref_tail()?;
                 if matches!(self.peek(), Token::LParen) {
-                    return self.parse_function_call_expr_with_name(start, segments.join("."));
+                    return self.parse_function_call_expr_with_name(
+                        start,
+                        format!("{saved_name}.{column}"),
+                    );
                 }
                 let field = FieldRef::TableColumn {
-                    table: segments.remove(0),
-                    column: segments.join("."),
+                    table: saved_name,
+                    column,
                 };
                 let end = self.position();
                 return Ok(Expr::Column {
@@ -617,7 +801,11 @@ impl<'a> Parser<'a> {
         start: crate::lexer::Position,
         function_name: String,
     ) -> Result<Expr, ParseError> {
-        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER) {
+        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER)
+            || function_name
+                .to_ascii_uppercase()
+                .starts_with("__ARRAY_AGG_")
+        {
             return Err(ParseError::new("invalid SQL function name", start));
         }
         let mut call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
@@ -672,6 +860,14 @@ impl<'a> Parser<'a> {
         // FunctionCall are rejected by `parse_over_clause_for` so the
         // user gets a clear error rather than silent acceptance.
         if matches!(self.peek(), Token::Over) {
+            if matches!(&call, Expr::FunctionCall { name, args, .. }
+                if name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1)
+            {
+                return Err(ParseError::new(
+                    "aggregate DISTINCT and ORDER BY are not supported with OVER",
+                    self.position(),
+                ));
+            }
             return self.lift_to_window_call(start, call);
         }
         Ok(call)
@@ -684,17 +880,58 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
 
+        if function_name.eq_ignore_ascii_case("ARRAY") && self.check(&Token::Select) {
+            let query = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            return json_text_array_subquery(&query)
+                .ok_or_else(|| ParseError::new("unsupported ARRAY SELECT projection", start));
+        }
+
+        if function_name.eq_ignore_ascii_case("EXTRACT")
+            && matches!(self.peek(), Token::Ident(_) | Token::String(_))
+            && matches!(self.peek_next()?, Token::From)
+        {
+            let field = match self.peek() {
+                Token::Ident(field) | Token::String(field) => field.clone(),
+                _ => unreachable!("EXTRACT field checked"),
+            };
+            self.advance()?;
+            self.expect(Token::From)?;
+            let source = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: "EXTRACT".into(),
+                args: vec![Expr::lit(Value::text(field)), source],
+                span: Span::new(start, self.position()),
+            });
+        }
+
+        // Keep the field name: the first positional argument of PostgreSQL
+        // make_interval is years, whereas secs measures elapsed time.
+        if function_name.eq_ignore_ascii_case("make_interval")
+            && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("secs"))
+            && matches!(self.peek_next()?, Token::FatArrow)
+        {
+            self.advance()?;
+            self.expect(Token::FatArrow)?;
+            let seconds = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: "MAKE_INTERVAL_SECS".into(),
+                args: vec![seconds],
+                span: Span::new(start, self.position()),
+            });
+        }
+
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
-            let target = self.parse_cast_target()?;
+            let mut expression = self.parse_cast_expression(inner, start)?;
             self.expect(Token::RParen)?;
-            let end = self.position();
-            return Ok(Expr::Cast {
-                inner: Box::new(inner),
-                target,
-                span: Span::new(start, end),
-            });
+            if let Expr::Cast { span, .. } | Expr::FunctionCall { span, .. } = &mut expression {
+                *span = Span::new(start, self.position());
+            }
+            return Ok(expression);
         }
 
         // `GEO_WITHIN(<geo-column>, POLYGON(...))` — the composable form
@@ -762,6 +999,52 @@ impl<'a> Parser<'a> {
                 name: function_name,
                 args,
                 span: Span::new(start, end),
+            });
+        }
+
+        if function_name.eq_ignore_ascii_case("ARRAY_AGG") {
+            let distinct = self.consume(&Token::Distinct)?;
+            let input = self.parse_expr_prec(0)?;
+            let mut args = vec![input];
+            if distinct {
+                args.push(Expr::FunctionCall {
+                    name: crate::sql_lowering::ARRAY_AGG_DISTINCT.into(),
+                    args: Vec::new(),
+                    span: Span::synthetic(),
+                });
+            }
+            if self.consume(&Token::Order)? {
+                self.expect(Token::By)?;
+                for order in self.parse_order_by_list()? {
+                    let key = order.expr.unwrap_or_else(|| Expr::Column {
+                        field: order.field,
+                        span: Span::synthetic(),
+                    });
+                    if distinct
+                        && crate::sql_lowering::render_expr_label(&key)
+                            != crate::sql_lowering::render_expr_label(&args[0])
+                    {
+                        return Err(ParseError::new(
+                            "ORDER BY expressions must appear in the DISTINCT aggregate arguments",
+                            self.position(),
+                        ));
+                    }
+                    args.push(Expr::FunctionCall {
+                        name: crate::sql_lowering::array_agg_order_marker(
+                            order.ascending,
+                            order.nulls_first,
+                        )
+                        .into(),
+                        args: vec![key],
+                        span: Span::synthetic(),
+                    });
+                }
+            }
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: function_name,
+                args,
+                span: Span::new(start, self.position()),
             });
         }
 
@@ -834,6 +1117,14 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         let end = self.position();
+        if reddb_types::conditional::ConditionalFunction::from_name(&function_name)
+            .is_some_and(|function| !function.accepts_arity(args.len()))
+        {
+            return Err(ParseError::new(
+                format!("invalid number of arguments to {function_name}"),
+                end,
+            ));
+        }
         Ok(Expr::FunctionCall {
             name: function_name,
             args,
@@ -841,15 +1132,96 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_cast_target(&mut self) -> Result<DataType, ParseError> {
-        let type_name = self.expect_ident_or_keyword()?;
-        DataType::from_sql_name(&type_name).ok_or_else(|| {
+    fn cast_expr(&self, start: crate::lexer::Position, inner: Expr, target: DataType) -> Expr {
+        let span = Span::new(start, self.position());
+        if target == DataType::Text && sql_local_timestamp_result(&inner) {
+            return Expr::FunctionCall {
+                name: "__SQL_LOCAL_TIMESTAMP_TEXT".into(),
+                args: vec![inner],
+                span,
+            };
+        }
+        if target == DataType::Text
+            && matches!(&inner, Expr::FunctionCall { name, .. }
+                if name == "__SQL_JSON_GET" || name.eq_ignore_ascii_case("JSONB_SET"))
+        {
+            return Expr::FunctionCall {
+                name: "__SQL_JSONB_TEXT".into(),
+                args: vec![inner],
+                span,
+            };
+        }
+        Expr::Cast {
+            inner: Box::new(inner),
+            target,
+            span,
+        }
+    }
+
+    fn parse_cast_expression(
+        &mut self,
+        mut inner: Expr,
+        start: crate::lexer::Position,
+    ) -> Result<Expr, ParseError> {
+        use reddb_types::sql_array::{ARRAY_CAST, ARRAY_CONSTRUCTOR};
+
+        let sql_type = self.parse_sql_base_type_name()?;
+        let target = DataType::from_sql_type_name(&sql_type).ok_or_else(|| {
             // Quote caller-controlled type names in wire and log diagnostics.
+            let type_name = sql_type.to_string();
             ParseError::new(
                 format!("unknown type name {type_name:?} in CAST"),
                 self.position(),
             )
-        })
+        })?;
+        if self.consume(&Token::LBracket)? {
+            self.expect(Token::RBracket)?;
+            let span = Span::new(start, self.position());
+            let element_type = Expr::lit(Value::Integer(i64::from(target.to_byte())));
+            // A target type resolves the otherwise ambiguous empty constructor.
+            if let Expr::FunctionCall {
+                name,
+                args,
+                span: constructor_span,
+            } = &mut inner
+            {
+                if name == ARRAY_CONSTRUCTOR
+                    && matches!(
+                        args.as_slice(),
+                        [Expr::Literal {
+                            value: Value::Null,
+                            ..
+                        }]
+                    )
+                {
+                    args[0] = element_type;
+                    *constructor_span = span;
+                    return Ok(inner);
+                }
+            }
+            return Ok(Expr::FunctionCall {
+                name: ARRAY_CAST.into(),
+                args: vec![element_type, inner],
+                span,
+            });
+        }
+        Ok(self.cast_expr(start, inner, target))
+    }
+
+    fn parse_collation_name(&mut self) -> Result<String, ParseError> {
+        let quoted = matches!(self.peek(), Token::QuotedIdent(_));
+        let mut name = self.expect_ident()?;
+        if !quoted {
+            name.make_ascii_lowercase();
+        }
+        if name == "pg_catalog" && self.consume(&Token::Dot)? {
+            let quoted = matches!(self.peek(), Token::QuotedIdent(_));
+            name = self.expect_ident()?;
+            if !quoted {
+                name.make_ascii_lowercase();
+            }
+        }
+        Ok(name)
     }
 
     /// Parse the geo-column argument of `GEO_WITHIN`: one or more
@@ -1316,7 +1688,7 @@ impl<'a> Parser<'a> {
 
     /// Try to consume a postfix operator on top of the already-parsed
     /// `left` expression: `IS [NOT] NULL`, `[NOT] BETWEEN … AND …`,
-    /// `[NOT] IN (…)`. Returns `Ok(None)` if no postfix follows.
+    /// `[NOT] IN (…)`, or `LIKE …`. Returns whether a postfix was consumed.
     ///
     /// NOT at this position is unambiguous — prefix `NOT` is always
     /// consumed at `parse_expr_unary` level before reaching postfix.
@@ -1328,6 +1700,30 @@ impl<'a> Parser<'a> {
 
         if self.check(&Token::Is) {
             return self.parse_is_predicate(left).map(|expr| (expr, true));
+        }
+
+        if self.consume(&Token::Like)? {
+            let pattern = self.parse_expr_prec(35)?;
+            let span = Span::new(start, self.span_end_of(&pattern));
+            return Ok((
+                Expr::FunctionCall {
+                    name: "LIKE".into(),
+                    args: vec![left, pattern],
+                    span,
+                },
+                true,
+            ));
+        }
+
+        let not_ilike = self.check(&Token::Not)
+            && matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("ILIKE"));
+        if not_ilike {
+            self.advance()?;
+        }
+        if self.consume_ident_ci("ILIKE")? {
+            return self
+                .parse_ilike_predicate(left, not_ilike)
+                .map(|expr| (expr, true));
         }
 
         if matches!(self.peek(), Token::Not) {
@@ -1342,6 +1738,29 @@ impl<'a> Parser<'a> {
         }
 
         self.parse_between_or_in_postfix(left, start, false)
+    }
+
+    pub(super) fn parse_ilike_predicate(
+        &mut self,
+        left: Expr,
+        negated: bool,
+    ) -> Result<Expr, ParseError> {
+        let pattern = self.parse_expr_prec(35)?;
+        let span = Span::new(self.span_start_of(&left), self.span_end_of(&pattern));
+        let predicate = Expr::FunctionCall {
+            name: "ILIKE".into(),
+            args: vec![left, pattern],
+            span,
+        };
+        Ok(if negated {
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                operand: Box::new(predicate),
+                span,
+            }
+        } else {
+            predicate
+        })
     }
 
     pub(super) fn peek_distinctness_comparison(&mut self) -> Result<Option<BinOp>, ParseError> {
@@ -1418,12 +1837,9 @@ impl<'a> Parser<'a> {
             let mut values = Vec::new();
             if self.check(&Token::Select) {
                 let query = self.parse_select_query()?;
-                values.push(Expr::Subquery {
-                    query: ExprSubquery {
-                        query: Box::new(query),
-                    },
-                    span: Span::new(start, self.position()),
-                });
+                self.expect(Token::RParen)?;
+                let span = Span::new(start, self.position());
+                return Ok((in_select_expr(left, query, negated, span), true));
             } else if !self.check(&Token::RParen) {
                 loop {
                     values.push(self.parse_expr_prec(0)?);
@@ -1896,6 +2312,24 @@ mod tests {
     }
 
     #[test]
+    fn some_quantifier_keeps_quoted_function_calls() {
+        for (sql, quantified) in [("id = SOME($1)", true), (r#"id = "SOME"($1)"#, false)] {
+            let Expr::BinaryOp { rhs, .. } = parse(sql) else {
+                panic!("expected comparison expression");
+            };
+            assert_eq!(rhs.any_array_operand().is_some(), quantified);
+
+            let mut parser = Parser::new(sql).expect("lexer");
+            let crate::ast::Filter::CompareExpr { rhs, .. } =
+                parser.parse_filter().expect("comparison filter")
+            else {
+                panic!("expected comparison filter");
+            };
+            assert_eq!(rhs.any_array_operand().is_some(), quantified);
+        }
+    }
+
+    #[test]
     fn placeholder_zero_rejected() {
         let mut parser = Parser::new("$0").expect("lexer");
         let err = parser.parse_expr().unwrap_err();
@@ -2024,11 +2458,57 @@ mod tests {
     }
 
     #[test]
+    fn qualified_columns_keep_the_first_segment_and_preserve_case() {
+        for (input, table, column) in [
+            (r#""CURRENT_DATE""#, "", "CURRENT_DATE"),
+            (r#""Case""#, "", "Case"),
+            ("Orders.Total", "Orders", "Total"),
+            (r#"o."preço".Bruto"#, "o", "preço.Bruto"),
+        ] {
+            let mut parser = Parser::new(input).unwrap();
+            let Expr::Column { field, .. } = parser.parse_expr().unwrap() else {
+                panic!("expected column for {input}");
+            };
+            assert_eq!(
+                field,
+                FieldRef::TableColumn {
+                    table: table.into(),
+                    column: column.into()
+                }
+            );
+            assert_eq!(parser.peek(), &Token::Eof);
+            assert_eq!(
+                Parser::new(input).unwrap().parse_field_ref().unwrap(),
+                field
+            );
+        }
+        assert!(matches!(parse("pg_catalog.lower(name)"),
+            Expr::FunctionCall { name, .. } if name == "pg_catalog.lower"));
+        for invalid in ["a.", "a..b", "a.b.", r#"a."b.c""#] {
+            assert!(
+                crate::parse(&format!("SELECT {invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_keywords_keep_unicode_uppercase_mappings() {
+        assert!(matches!(
+            parse("caſe WHEN true THEN 1 END"),
+            Expr::Case { .. }
+        ));
+        assert!(matches!(parse("timeſtamp '2026-01-01'"),
+            Expr::FunctionCall { name, .. } if name == "__SQL_LOCAL_TIMESTAMP"));
+    }
+
+    #[test]
     fn bare_zero_arg_current_functions_parse_as_calls() {
         for (input, expected) in [
             ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
             ("CURRENT_DATE", "CURRENT_DATE"),
             ("CURRENT_TIME", "CURRENT_TIME"),
+            ("Current_tIMe", "CURRENT_TIME"),
         ] {
             let e = parse(input);
             let Expr::FunctionCall { name, args, .. } = e else {

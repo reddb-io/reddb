@@ -1638,6 +1638,38 @@ fn graph_shortest_path_resolves_labels_for_both_endpoints() {
 }
 
 #[test]
+fn directed_path_keeps_visible_native_edge_identity_after_a_policy_change() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    rt.execute_query("CREATE GRAPH tales")
+        .expect("create graph");
+    let source = insert_graph_node(&rt, "LIS", "Lisbon");
+    let target = insert_graph_node(&rt, "CIA", "Rome");
+    let mut ids = Vec::new();
+    for (weight, visible) in [(90, true), (10, false)] {
+        let added = rt.execute_query(&format!(
+            "INSERT INTO tales EDGE (label, from, to, weight, visible) VALUES ('flight',{source},{target},{weight},{visible}) RETURNING *"
+        )).expect("insert parallel edge");
+        ids.push(uint_at(&added, 0, "rid"));
+    }
+    let sql = r#"SELECT * FROM directed_path_edges(tales, 'dijkstra', '["LIS"]', '["CIA"]') ORDER BY step"#;
+    assert_eq!(
+        uint_at(&rt.execute_query(sql).expect("initial path"), 0, "edge_rid"),
+        ids[1]
+    );
+    for ddl in [
+        "CREATE POLICY all_nodes ON NODES OF tales USING (true)",
+        "CREATE POLICY visible_edges ON EDGES OF tales USING (properties.visible=true)",
+        "ALTER TABLE tales ENABLE ROW LEVEL SECURITY",
+    ] {
+        rt.execute_query(ddl).expect("configure graph policies");
+    }
+    assert_eq!(
+        uint_at(&rt.execute_query(sql).expect("visible path"), 0, "edge_rid"),
+        ids[0]
+    );
+}
+
+#[test]
 fn graph_shortest_path_no_path_is_explicit() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
@@ -3061,8 +3093,8 @@ fn insert_multi_row_edge_failure_is_atomic() {
 // to `FIRST_USER_ENTITY_ID` after seeding so the first user INSERT always gets
 // that id — stable regardless of how many config defaults the build ships
 // (#1369; previously the offset drifted up by one per config default). The
-// offset is part of the documented contract in `docs/data-models/graphs.md` and
-// `docs/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
+// offset is part of the documented contract in `docs/legacy/data-models/graphs.md` and
+// `docs/legacy/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
 // docs in the same commit — the number IS the contract for users computing ids
 // off-thread.
 
@@ -3079,7 +3111,7 @@ fn first_user_entity_id_is_the_reserved_floor() {
         id, 1024,
         "first user-inserted entity id must be FIRST_USER_ENTITY_ID (1024, the \
          reserved internal-id floor). If you changed FIRST_USER_ENTITY_ID, update \
-         docs/data-models/graphs.md AND docs/engine/file-format.md."
+         docs/legacy/data-models/graphs.md AND docs/legacy/engine/file-format.md."
     );
 }
 

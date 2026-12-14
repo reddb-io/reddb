@@ -1,4 +1,4 @@
 input = "DROP KV settings"
 expected_kind = "DropKv"
-source = "docs/query/ddl.md:160"
+source = "docs/legacy/query/ddl.md:160"
 kind = "positive"

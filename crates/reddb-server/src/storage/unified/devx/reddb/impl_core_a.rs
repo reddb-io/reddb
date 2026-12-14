@@ -366,6 +366,17 @@ impl RedDB {
         Ok(options.remote_key.clone())
     }
 
+    #[cfg(target_family = "wasm")]
+    fn bootstrap_replica_snapshot(
+        _primary_addr: &str,
+        _local_path: &Path,
+        _replica_id: &str,
+        _request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+        Err("replica bootstrap requires a server transport".into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn bootstrap_replica_snapshot(
         primary_addr: &str,
         local_path: &Path,
@@ -388,7 +399,7 @@ impl RedDB {
         );
         let payload = runtime.block_on(async move {
             use crate::grpc::proto::red_db_client::RedDbClient;
-            let max_message_bytes = crate::grpc::RedDBGrpcServer::max_message_bytes();
+            let max_message_bytes = crate::transport::grpc_max_message_bytes();
             let mut client = RedDbClient::connect(endpoint)
                 .await?
                 .max_decoding_message_size(max_message_bytes)
@@ -484,7 +495,7 @@ impl RedDB {
         // for writable opens: native writers hold the data lock for their lifetime.
         let _read_only_open_lock = if options.read_only {
             let file = File::open(options.resolved_path(reddb_file::default_database_path()))?;
-            fs2::FileExt::try_lock_shared(&file)?;
+            file.try_lock_shared().map_err(std::io::Error::from)?;
             Some(file)
         } else {
             None
@@ -520,7 +531,11 @@ impl RedDB {
         if let ReplicationRole::Replica { primary_addr } = &options.replication.role {
             let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
             let local_path = options.resolved_path(reddb_file::default_database_path());
-            if !local_path.exists() {
+            let is_ephemeral = options
+                .metadata
+                .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+                .is_some_and(|v| v == "true");
+            if options.replica_loop_enabled && !local_path.exists() {
                 let replica_id = request_auth
                     .principal()
                     .map(str::to_string)
@@ -536,6 +551,10 @@ impl RedDB {
                         .map_err(|_| "authenticated replica snapshot bootstrap failed")?
                         .ok_or("authenticated replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
+                } else if is_ephemeral {
+                    if let Ok(Some(snapshot_lsn)) = snapshot {
+                        replica_bootstrap = Some((snapshot_lsn, replica_id));
+                    }
                 } else {
                     let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
@@ -1007,7 +1026,7 @@ impl RedDB {
             return Ok(());
         }
         let _publication = self.store.vault_publication_lock.lock();
-        self.flush_local_data(false, None, Default::default())?;
+        self.flush_local_data(false, None, Default::default(), None)?;
         self.finish_local_flush()
     }
 
@@ -1017,6 +1036,7 @@ impl RedDB {
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -1024,7 +1044,7 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared, deferral)?;
+        self.flush_local_data(true, prepared, deferral, repack_collection)?;
         finish_cut();
         self.finish_local_flush()
     }
@@ -1034,6 +1054,7 @@ impl RedDB {
         runtime_snapshots_durable: bool,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -1055,12 +1076,14 @@ impl RedDB {
                     &qualification_started,
                     "metadata-publication",
                 );
-                if runtime_snapshots_durable {
-                    self.store
-                        .persist_after_runtime_snapshots(prepared, deferral)?;
-                } else {
-                    self.store.persist()?;
-                }
+                let row_blocks = self.append_only_block_policies()?;
+                self.store.persist_checkpoint(
+                    runtime_snapshots_durable,
+                    prepared,
+                    deferral,
+                    repack_collection,
+                    &row_blocks,
+                )?;
             } else if embedded_single_file_selected(&self.options) {
                 self.write_embedded_snapshot(path, "flush")?;
             } else {
@@ -1070,6 +1093,71 @@ impl RedDB {
             flush_local_only_qualification_phase(&qualification_started, "store-persist");
         }
         Ok(())
+    }
+
+    fn append_only_block_policies(
+        &self,
+    ) -> crate::RedDBResult<
+        HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    > {
+        use reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy;
+        use std::num::NonZeroU64;
+
+        let mut policies = HashMap::new();
+        for contract in self.contract_cache_map().values() {
+            if !contract.append_only
+                || contract.declared_model != crate::catalog::CollectionModel::Table
+                || crate::runtime::is_system_schema_name(&contract.name)
+            {
+                continue;
+            }
+            // The caller holds the checkpoint publication fence. Use the
+            // durable tenant catalog even during replica/catalog transitions.
+            let tenant_column = match self
+                .store
+                .try_get_config(&format!("tenant_tables.{}.column", contract.name))?
+            {
+                Some(reddb_types::Value::Text(column)) if !column.is_empty() => {
+                    Some(column.to_string())
+                }
+                None | Some(reddb_types::Value::Null) => None,
+                _ => continue,
+            };
+            let time_partition = match self.hypertables().get(&contract.name) {
+                Some(spec) => {
+                    let Some(width) = NonZeroU64::new(spec.chunk_interval_ns) else {
+                        continue;
+                    };
+                    Some((spec.time_column, width))
+                }
+                None => None,
+            };
+            policies.insert(
+                contract.name.clone(),
+                AppendOnlyBlockPolicy {
+                    tenant_column,
+                    time_partition,
+                },
+            );
+        }
+        Ok(policies)
+    }
+
+    pub(crate) fn compact_embedded_snapshot(&self) -> crate::RedDBResult<bool> {
+        if self.paged_mode
+            || self.options.read_only
+            || !embedded_single_file_selected(&self.options)
+        {
+            return Ok(false);
+        }
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let _publication = self.store.vault_publication_lock.lock();
+        let _ = self.ec_consolidate_all();
+        let snapshot = self.store.to_binary_dump_bytes();
+        let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
+        Ok(true)
     }
 
     pub(super) fn write_embedded_snapshot(
@@ -1144,9 +1232,13 @@ impl RedDB {
         let Some(map) = self.turbo_collections.get() else {
             return;
         };
-        let states: Vec<_> = map.lock().values().cloned().collect();
-        for state in states {
-            state.dump_snapshot_async(lsn);
+        let entries: Vec<_> = map
+            .lock()
+            .iter()
+            .map(|(collection, state)| (collection.clone(), Arc::clone(state)))
+            .collect();
+        for (collection, state) in entries {
+            state.dump_snapshot_async(&self.store, &collection, lsn);
         }
     }
 

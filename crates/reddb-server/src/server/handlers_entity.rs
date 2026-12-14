@@ -687,6 +687,9 @@ impl RedDBServer {
         key: &str,
         query: &BTreeMap<String, String>,
     ) -> HttpResponse {
+        if let Err(err) = crate::runtime::impl_kv::reject_red_config_kv(collection) {
+            return json_error(403, err.to_string());
+        }
         let since_lsn = query
             .get("since_lsn")
             .and_then(|value| value.parse::<u64>().ok())
@@ -1247,45 +1250,6 @@ pub(crate) fn process_batch_insert(
     }
 }
 
-struct BatchTransaction<'a> {
-    runtime: &'a crate::runtime::RedDBRuntime,
-    connection_id: u64,
-    previous_connection_id: u64,
-}
-
-impl<'a> BatchTransaction<'a> {
-    fn begin(runtime: &'a crate::runtime::RedDBRuntime) -> crate::api::RedDBResult<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(u64::MAX);
-        let previous_connection_id = crate::runtime::execution_context::current_connection_id();
-        let connection_id = NEXT_CONNECTION_ID.fetch_sub(1, Ordering::Relaxed);
-        crate::runtime::execution_context::set_current_connection_id(connection_id);
-        if let Err(error) = runtime.execute_query("BEGIN") {
-            crate::runtime::execution_context::set_current_connection_id(previous_connection_id);
-            return Err(error);
-        }
-        Ok(Self {
-            runtime,
-            connection_id,
-            previous_connection_id,
-        })
-    }
-
-    fn commit(self) -> crate::api::RedDBResult<()> {
-        self.runtime.execute_query("COMMIT").map(|_| ())
-    }
-}
-
-impl Drop for BatchTransaction<'_> {
-    fn drop(&mut self) {
-        if self.runtime.connection_in_transaction(self.connection_id) {
-            let _ = self.runtime.rollback_connection(self.connection_id);
-        }
-        crate::runtime::execution_context::set_current_connection_id(self.previous_connection_id);
-    }
-}
-
 fn commit_batch_with_durable_receipt(
     runtime: &crate::runtime::RedDBRuntime,
     collection: &str,
@@ -1294,7 +1258,7 @@ fn commit_batch_with_durable_receipt(
     outcome: &BatchOutcome,
     expires_at_ms: u64,
 ) -> crate::api::RedDBResult<()> {
-    let transaction = BatchTransaction::begin(runtime)?;
+    let transaction = crate::runtime::batch_insert::BatchTransaction::begin(runtime)?;
     runtime.with_deferred_store_wal_if_transaction(|| {
         crate::application::EntityUseCases::new(runtime).create_rows_batch(
             crate::application::CreateRowsBatchInput {
@@ -1312,7 +1276,7 @@ fn commit_batch_with_durable_receipt(
             expires_at_ms,
         )
     })?;
-    transaction.commit()
+    transaction.commit().map(|_| ())
 }
 
 /// Run `AnalyticsSchemaRegistry::validate` against a single row's

@@ -571,14 +571,7 @@ mod tests {
             ("phone", Value::Phone(5511999000000)),
             ("semver", Value::Semver(1_002_003)),
             ("uuid", Value::Uuid([0xAB; 16])),
-            (
-                "money",
-                Value::Money {
-                    asset_code: "USD".to_string(),
-                    minor_units: 9999,
-                    scale: 2,
-                },
-            ),
+            ("money", Value::money("USD", 9999, 2)),
             ("geo", Value::GeoPoint(-23_550_520, -46_633_308)),
             (
                 "ip_mixed",

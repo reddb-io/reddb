@@ -806,7 +806,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn rehydrate_vcs_snapshot_pins(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(commits) = store.get_collection(vc::COMMITS) else {
             return Ok(());
         };
@@ -843,7 +843,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_commit(&self, input: CreateCommitInput) -> RedDBResult<Commit> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
 
@@ -943,7 +943,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_branch_create(&self, input: CreateBranchInput) -> RedDBResult<Ref> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         let full_name = normalize_branch_name(&input.name);
@@ -978,7 +978,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_branch_delete(&self, name: &str) -> RedDBResult<()> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         let full = normalize_branch_name(name);
@@ -1004,7 +1004,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_tag_create(&self, input: CreateTagInput) -> RedDBResult<Ref> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         let full_name = normalize_tag_name(&input.name);
@@ -1025,7 +1025,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_tag_delete(&self, name: &str) -> RedDBResult<()> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         let full = normalize_tag_name(name);
@@ -1039,13 +1039,13 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_list_refs(&self, prefix: Option<&str>) -> RedDBResult<Vec<Ref>> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         list_refs_by_prefix(store, prefix)
     }
 
     pub fn vcs_checkout(&self, input: CheckoutInput) -> RedDBResult<Ref> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         if self
@@ -1133,7 +1133,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_merge(&self, input: MergeInput) -> RedDBResult<MergeOutcome> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, input.connection_id)?;
@@ -1326,7 +1326,7 @@ impl RedDBRuntime {
         commit: &str,
         author: Author,
     ) -> RedDBResult<MergeOutcome> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, connection_id)?;
@@ -1370,7 +1370,7 @@ impl RedDBRuntime {
         commit: &str,
         author: Author,
     ) -> RedDBResult<Commit> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, connection_id)?;
@@ -1401,7 +1401,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_reset(&self, input: ResetInput) -> RedDBResult<()> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, input.connection_id)?;
@@ -1457,7 +1457,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_log(&self, input: LogInput) -> RedDBResult<Vec<Commit>> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let start = match &input.range.to {
             Some(spec) => RedDBRuntime::vcs_resolve_commitish(self, spec)?,
@@ -1476,7 +1476,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_diff(&self, input: DiffInput) -> RedDBResult<Diff> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let from_hash = RedDBRuntime::vcs_resolve_commitish(self, &input.from)?;
         let to_hash = RedDBRuntime::vcs_resolve_commitish(self, &input.to)?;
@@ -1565,7 +1565,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_status(&self, input: StatusInput) -> RedDBResult<Status> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let workset = load_workset_state(store, input.connection_id)?;
         let (head_ref, head_commit, merge_state_id) = match workset {
@@ -1596,7 +1596,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_lca(&self, a: &str, b: &str) -> RedDBResult<Option<CommitHash>> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let a_hash = RedDBRuntime::vcs_resolve_commitish(self, a)?;
         let b_hash = RedDBRuntime::vcs_resolve_commitish(self, b)?;
@@ -1688,7 +1688,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn vcs_resolve_snapshot(&self, spec: AsOfSpec) -> RedDBResult<Snapshot> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         match spec {
             AsOfSpec::Snapshot(xid) => Ok(Snapshot {
@@ -1762,7 +1762,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         if collection.starts_with("red_") || collection.starts_with("red.") {
@@ -1893,7 +1893,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_list_versioned(&self) -> RedDBResult<Vec<String>> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let mut list = versioned_collections(store)?;
         list.sort();
@@ -1901,13 +1901,13 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_is_versioned(&self, collection: &str) -> RedDBResult<bool> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         is_versioned(store, collection)
     }
 
     pub fn vcs_resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         if spec.is_empty() {
             return Err(RedDBError::InvalidConfig("empty commitish".to_string()));

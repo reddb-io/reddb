@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
@@ -64,6 +66,27 @@ test("the MCU package is versioned, qualified and published after its engine dep
     /reddb-io-mcu --features host-flash-model/,
   );
   assert.doesNotMatch(read("crates/reddb-mcu/Cargo.toml"), /^publish = false$/m);
+});
+
+test("Nano ESP32 firmware ships the canonical version from the locked project", () => {
+  const dir = "crates/reddb-mcu/firmware/nano-esp32";
+  const version = JSON.parse(read("package.json")).version;
+  const sync = read("scripts/sync-version.js");
+  for (const file of ["Cargo.toml", "Cargo.lock"]) {
+    assert.ok(sync.includes(`'${dir}/${file}'`), `version commit must stage ${file}`);
+  }
+  assert.equal(read(`${dir}/Cargo.toml`).match(/^version = "(.+)"$/m)?.[1], version);
+  const entries = read(`${dir}/Cargo.lock`).split("[[package]]");
+  for (const name of ["reddb-mcu-nano-esp32", "reddb-io-mcu", "reddb-io-engine", "reddb-io-file", "reddb-io-rql", "reddb-io-types"]) {
+    const entry = entries.find(block => block.includes(`name = "${name}"`));
+    assert.equal(entry?.match(/^version = "(.+)"$/m)?.[1], version, name);
+  }
+  const workflow = read(".github/workflows/nano-release.yml");
+  assert.ok(workflow.includes(`working-directory: ${dir}`));
+  assert.match(workflow, /cargo \+esp build --locked --release/);
+  assert.match(workflow, /--chip esp32s3 --partition-table partitions\.csv/);
+  assert.match(workflow, /reddb-nano-esp32-\$VERSION\.tar\.gz/);
+  assert.match(workflow, /if-no-files-found: error/);
 });
 
 /**
@@ -195,7 +218,7 @@ test("main Docker image builds from files present in the repository", () => {
 test("verify-release-assets gates every npm publish on the binary contract (#418)", () => {
   const script = read("scripts/verify-release-assets.sh");
   const workflow = read(".github/workflows/release.yml");
-  const runbook = read("docs/release-runbook.md");
+  const runbook = read("docs/legacy/release-runbook.md");
   const assetName = read("packages/internal-asset-fetcher/src/asset-name.js");
 
   for (const suffix of [
@@ -216,19 +239,24 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
   assert.match(script, /BINS=\(red red_client\)/);
   assert.match(
     script,
-    /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
+    /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"reddb-io-browser-\$\{TAG#v\}\.tgz"\s+"reddb-docs-\$\{TAG#v\}\.tar\.gz"\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
   );
   assert.match(script, /gh release view "\$TAG" --repo "\$REPO" --json assets/);
 
   assert.match(workflow, /verify-release-assets:/);
+  assert.match(workflow, /-name 'reddb-io-browser-\*\.tgz'/);
+  assert.doesNotMatch(script, /reddb-nano-esp32/);
+  assert.match(workflow, /gh release upload "\$TAG".*"\$archive" "\$archive.sha256"/);
+  assert.match(workflow, /-name 'reddb-docs-\*\.tar\.gz'/);
   assert.match(workflow, /bash scripts\/verify-release-assets\.sh "\$RELEASE_TAG"/);
   for (const job of [
     "publish-npm",
     "publish-js-driver",
     "publish-js-client",
     "publish-bun-client",
+    "publish-browser",
   ]) {
-    const re = new RegExp(`${job}:[\\s\\S]*?needs: \\[plan, publish-github, verify-release-assets(, publish-npm-platforms)?\\]`);
+    const re = new RegExp(`${job}:[\\s\\S]*?needs: \\[plan, publish-github, verify-release-assets(, publish-(npm-platforms|js-client))?\\]`);
     assert.match(workflow, re, `${job} must depend on verify-release-assets`);
   }
 
@@ -262,35 +290,41 @@ test("npm platform packages publish before cli/sdk and no package runs an instal
   }
 });
 
-test("the Node addon is only shipped after it loaded on its own runner, and never blocks the release", () => {
+test("each enabled native Node addon must load before publication and after npm installation", () => {
   const workflow = read(".github/workflows/release.yml");
   const buildJob = workflow.slice(workflow.indexOf("\n  build:\n"), workflow.indexOf("\n  artifact-sizes:\n"));
   const step = buildJob.slice(buildJob.indexOf("- name: Build + smoke-test Node addon"));
   const stepBody = step.slice(0, step.indexOf("\n      - name: Strip"));
 
   assert.match(stepBody, /if: "!matrix\.cross"/, "cross/musl legs must not build an addon they cannot load");
-  assert.match(stepBody, /continue-on-error: true/, "an addon failure must not block the release");
+  assert.doesNotMatch(stepBody, /continue-on-error/, "native addon failures must fail the build");
+  assert.match(stepBody, /set -euo pipefail/);
   assert.match(stepBody, /cargo build --locked --release --target \$\{\{ matrix\.target \}\}/);
   assert.match(stepBody, /Engine\.open\(\)/, "the addon must be loaded and opened before it ships");
-  assert.match(stepBody, /rm -f "\$\{OUT\}"/, "an addon that fails to load must be dropped");
+  assert.match(stepBody, /native-engine\.e2e\.test\.mjs/);
   assert.match(buildJob, /reddb-node-\$\{\{ matrix\.asset_name \}\}\*/, "addon is uploaded with the leg's assets");
-  assert.match(buildJob, /timeout-minutes: 60/, "the second engine compile needs the longer timeout");
+  assert.match(buildJob, /timeout-minutes: 90/, "the second engine compile needs the longer timeout");
   assert.match(workflow, /-name 'reddb-node-\*'/, "the addon must be in SHA256SUMS so the platform package can verify it");
   const npmJob = workflow.slice(workflow.indexOf("\n  publish-npm-platforms:\n"), workflow.indexOf("\n  publish-npm:\n"));
   assert.match(npmJob, /gh release download[^\n]*\n[^\n]*--pattern 'reddb-node-\*\.node'/, "the npm builder must receive the released addon");
+  assert.match(read("scripts/verify-release-assets.sh"), /reddb-node-\$\{suffix\}\.node/);
+  const postPublishJob = workflow.slice(workflow.indexOf("\n  verify-published-sdk:\n"), workflow.indexOf("\n  publish-js-client:\n"));
+  assert.match(postPublishJob, /needs: \[plan, platforms, publish-js-driver\]/);
+  assert.match(postPublishJob, /wait-for-npm-package\.sh "\$VERSION" @reddb-io\/sdk "\$platform_package"/);
+  assert.match(postPublishJob, /test-published-sdk\.mjs/);
 });
 
 test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
   const workflow = read(".github/workflows/release.yml");
   const verifier = read("scripts/verify-release-assets.sh");
-  const runbook = read("docs/release-runbook.md");
+  const runbook = read("docs/legacy/release-runbook.md");
   const buildJob = workflow.slice(workflow.indexOf("\n  build:\n"), workflow.indexOf("\n  artifact-sizes:\n"));
 
   assert.match(buildJob, /cargo build --locked --release --target \$\{\{ matrix\.target \}\} -p reddb-io-ffi/);
   assert.match(buildJob, /name: Package shared embedded ABI[\s\S]*reddb_abi_version[\s\S]*reddb_open/);
   assert.match(buildJob, /reddb-ffi-\$\{\{ matrix\.asset_name \}\}\*/);
   assert.match(workflow, /-name 'reddb-ffi-\*'/);
-  assert.match(verifier, /FFI_SUFFIXES=\(\)/);
+  assert.match(verifier, /NATIVE_SUFFIXES=\(\)/);
   assert.match(verifier, /reddb-ffi-\$\{suffix\}\.tar\.gz/);
   assert.match(runbook, /shared embedded ABI archive/);
 });
@@ -301,7 +335,7 @@ test("release workflows publish aggregate checksum manifests for installers", ()
 
   for (const workflow of [releaseWorkflow, rcWorkflow]) {
     assert.match(workflow, /name: Generate checksum manifest/);
-    assert.match(workflow, new RegExp(`uses: ${actionRef("anchore/sbom-action/download-syft", "v0.24.2")}`));
+    assert.match(workflow, new RegExp(`uses: ${actionRef("anchore/sbom-action/download-syft", "v0.24.3")}`));
     assert.match(workflow, /syft-version: v1\.46\.0/);
     assert.match(workflow, /name: Generate source SBOMs/);
     assert.match(workflow, /--exclude '\.\/\.git\/\*\*'/);
@@ -347,7 +381,7 @@ test("changesets checkout uses the default token before release PAT handoff", ()
   const checkoutStep = workflow.match(new RegExp(`- uses: actions/checkout@(?:v\\d+|[0-9a-f]{40} # v\\d+)[\\s\\S]*?(?=\\n\\n      - uses: pnpm/action-setup@(?:v[\\d.]+|[0-9a-f]{40} # v[\\d.]+))`))?.[0] ?? "";
 
   assert.match(checkoutStep, /fetch-depth: 0/);
-  assert.doesNotMatch(checkoutStep, /\n\s+token:/);
+  assert.match(checkoutStep, /token: \$\{\{ github\.token \}\}/);
   assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.RELEASE_PAT \|\| secrets\.GITHUB_TOKEN \}\}/);
 });
 
@@ -506,4 +540,89 @@ test("the Helm chart's appVersion is synced, not hand-maintained", () => {
     version,
     "Chart.yaml appVersion must match the workspace version, or helm pulls a tag that was never published",
   );
+});
+
+test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-attempt cache", () => {
+  const script = read("scripts/wait-for-npm-package.sh");
+  const workflow = read(".github/workflows/release.yml");
+  const verifyJob = workflowJob(workflow, "verify-published-sdk");
+
+  // Regression guard for v1.55.0 release run 48960562965 where npm CDN took
+  // slightly over 2 minutes to propagate freshly published packages and the
+  // old 12x10s (110s) budget timed out on client-bun and verify-published-sdk.
+  const defaultAttempts = Number(script.match(/WAIT_NPM_MAX_ATTEMPTS:-(\d+)/)?.[1] ?? "0");
+  assert.ok(
+    defaultAttempts >= 30,
+    `wait-for-npm-package.sh must allow >= 30 attempts (~5+ min) for npm CDN propagation, got ${defaultAttempts}`,
+  );
+  assert.match(script, /--cache "\$attempt_cache"/, "each poll must use an isolated cache dir");
+  assert.match(verifyJob, /timeout-minutes:\s*12/, "verify-published-sdk needs headroom for CDN propagation");
+  assert.match(verifyJob, /for install_attempt in 1 2 3;/, "verify-published-sdk must retry transient CDN skew on npm install");
+
+  // Behavioral test: execute the script with a fake `npm` binary in PATH.
+  // Skip only if bash is unavailable on the host.
+  const bashCheck = spawnSync("bash", ["--version"], { encoding: "utf8" });
+  if (bashCheck.status !== 0) {
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wait-npm-test-"));
+  try {
+    const fakeBin = path.join(tmpDir, "bin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const counterFile = path.join(tmpDir, "calls.txt");
+    const fakeNpm = path.join(fakeBin, "npm");
+    fs.writeFileSync(
+      fakeNpm,
+      [
+        "#!/usr/bin/env bash",
+        'set -euo pipefail',
+        'count=0',
+        'if [[ -f "$FAKE_NPM_COUNTER" ]]; then count="$(cat "$FAKE_NPM_COUNTER")"; fi',
+        'count=$((count + 1))',
+        'printf "%s" "$count" > "$FAKE_NPM_COUNTER"',
+        'if (( count < FAKE_NPM_READY_AT )); then',
+        '  exit 1',
+        'fi',
+        'printf "%s\\n" "$FAKE_NPM_RETURN_VERSION"',
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const envBase = {
+      ...process.env,
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+      FAKE_NPM_COUNTER: counterFile,
+      WAIT_NPM_MAX_ATTEMPTS: "5",
+      WAIT_NPM_SLEEP_SECS: "0",
+    };
+
+    // Case 1: package appears on attempt 3 -> must succeed.
+    fs.rmSync(counterFile, { force: true });
+    const okRes = spawnSync(
+      "bash",
+      [path.join(repoRoot, "scripts/wait-for-npm-package.sh"), "1.56.0", "@reddb-io/client"],
+      {
+        encoding: "utf8",
+        env: { ...envBase, FAKE_NPM_READY_AT: "3", FAKE_NPM_RETURN_VERSION: "1.56.0" },
+      },
+    );
+    assert.equal(okRes.status, 0, `expected wait-for-npm-package.sh to succeed on attempt 3: ${okRes.stderr}`);
+    assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "3");
+
+    // Case 2: registry keeps serving stale version -> must fail cleanly after max attempts.
+    fs.rmSync(counterFile, { force: true });
+    const failRes = spawnSync(
+      "bash",
+      [path.join(repoRoot, "scripts/wait-for-npm-package.sh"), "1.56.0", "@reddb-io/client"],
+      {
+        encoding: "utf8",
+        env: { ...envBase, FAKE_NPM_READY_AT: "1", FAKE_NPM_RETURN_VERSION: "1.55.0" },
+      },
+    );
+    assert.equal(failRes.status, 1, "expected non-zero exit when version never matches");
+    assert.match(failRes.stderr, /after 5 checks/);
+    assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "5");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

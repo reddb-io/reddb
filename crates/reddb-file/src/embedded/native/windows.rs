@@ -8,7 +8,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    ReOpenFile, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    ReOpenFile, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
 };
 
 pub(super) fn read_fence(file: &File) -> Option<File> {
@@ -25,9 +26,22 @@ pub(super) fn read_fence(file: &File) -> Option<File> {
     (handle != INVALID_HANDLE_VALUE).then(|| unsafe { File::from_raw_handle(handle) })
 }
 
+pub(super) struct CachedProtectedState {
+    pub(super) file: File,
+    pub(super) open: EmbeddedRdbOpen,
+    pub(super) next_sequence: u64,
+    pub(super) previous_frame_crc: u32,
+    pub(super) valid_bytes: u64,
+}
+
+pub(super) enum ProtectedAppend {
+    Cached(CachedProtectedState),
+    Fresh(File),
+}
+
 pub(super) struct Writer {
     identity: (u64, [u8; 16]),
-    validated: Mutex<Option<(File, EmbeddedRdbSuperblock)>>,
+    validated: Mutex<Option<CachedProtectedState>>,
 }
 
 impl Writer {
@@ -45,10 +59,7 @@ impl Writer {
             .take();
     }
 
-    pub(super) fn open_append(
-        &self,
-        path: &Path,
-    ) -> std::io::Result<Option<(File, Option<EmbeddedRdbSuperblock>)>> {
+    pub(super) fn open_append(&self, path: &Path) -> std::io::Result<Option<ProtectedAppend>> {
         // Take before every fallible operation; an error closes the protected
         // handle and cannot leave a proof for a partially published commit.
         let cached = self
@@ -56,20 +67,24 @@ impl Writer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some((file, root)) = cached {
+        if let Some(state) = cached {
             // This handle only identifies the path. Data I/O uses the protected handle.
             let named = OpenOptions::new()
                 .access_mode(FILE_READ_ATTRIBUTES)
                 .open(path)?;
             self.check_identity(&named)?;
-            return Ok(Some((file, Some(root))));
+            return Ok(Some(ProtectedAppend::Cached(state)));
         }
         // A writable handle or mapping already held by another caller makes
         // this reservation fail. The ordinary append then verifies the bytes.
+        // Open with FILE_FLAG_WRITE_THROUGH so overwrites into the preallocated
+        // circular WAL region and alternate superblock slot reach non-volatile
+        // media via NVMe/SCSI FUA without a volume-wide FlushFileBuffers stall.
         let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_WRITE_THROUGH)
             .open(path)
         {
             Ok(file) => file,
@@ -78,7 +93,7 @@ impl Writer {
             }
             Err(err) => return Err(err),
         };
-        Ok(Some((file, None)))
+        Ok(Some(ProtectedAppend::Fresh(file)))
     }
 
     pub(super) fn check_identity(&self, file: &File) -> std::io::Result<()> {
@@ -91,8 +106,8 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn remember(&self, file: File, root: EmbeddedRdbSuperblock) {
-        *self.validated.lock().unwrap_or_else(|p| p.into_inner()) = Some((file, root));
+    pub(super) fn remember(&self, state: CachedProtectedState) {
+        *self.validated.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
     }
 }
 

@@ -38,6 +38,9 @@ pub(super) fn readers_leave(mut pinned: impl FnMut() -> bool) -> bool {
         if std::time::Instant::now() >= deadline {
             return false;
         }
+        #[cfg(windows)]
+        std::thread::yield_now();
+        #[cfg(not(windows))]
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
     true
@@ -731,16 +734,10 @@ impl DurableRows {
             Err(_) => return,
         };
         let entity = frame.map_or(record.as_slice(), |frame| frame.entity);
-        let mut position = 0;
-        let Ok(id) = read_varu64(entity, &mut position) else {
+        let Ok(Some(id)) = super::checkpoint_wal::table_row_id(entity) else {
             return;
         };
-        // The existing entity codec's table-row discriminator follows its ID.
-        // Other models keep their existing inline/checkpoint paths.
-        if entity.get(position) != Some(&0) {
-            return;
-        }
-        let key = (collection.to_owned(), EntityId::new(id));
+        let key = (collection.to_owned(), id);
         let standalone_bytes = record
             .capacity()
             .saturating_add(2 * (collection.len() + 128));
@@ -818,6 +815,26 @@ impl UnifiedStore {
         (!proven).then_some("a changed row has no retained WAL record")
     }
 
+    /// Cluster mirrors apply outside foreground statement admission. Count distinct
+    /// WAL-backed rows across all ranges, including those applied by mirrors.
+    /// This is only a scheduling hint. Publication still checks every WAL image.
+    pub(crate) fn cluster_delta_due(&self, threshold: usize) -> bool {
+        let Some(retained) = self.checkpoint_durable_rows.try_read() else {
+            return false;
+        };
+        if retained.references.row_count() < threshold {
+            return false;
+        }
+        drop(retained);
+        // A deferred collection retains its references. Let the reader finish
+        // instead of rescheduling the same work on every maintenance tick.
+        !self.checkpoint_versions.read().values().any(|v| {
+            v.publication_deferral
+                .as_ref()
+                .is_some_and(|d| d.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF)
+        })
+    }
+
     /// Bytes of WAL images and references kept for the next delta.
     fn checkpoint_rows_budget(&self) -> usize {
         // A store that does not size its page cache runs the pager's default
@@ -873,6 +890,16 @@ impl UnifiedStore {
         }
         let limit = self.checkpoint_rows_budget();
         let mut removed: Vec<(String, EntityId)> = Vec::new();
+        let total_records: usize = actions
+            .iter()
+            .map(|a| match a {
+                StoreWalAction::UpsertEntityRecord { .. } => 1,
+                StoreWalAction::BulkUpsertEntityRecords { records, .. } => records.len(),
+                _ => 0,
+            })
+            .sum();
+        let skip_row_retention =
+            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
@@ -882,20 +909,32 @@ impl UnifiedStore {
             for action in actions {
                 match action {
                     StoreWalAction::UpsertEntityRecord { collection, record } => {
-                        retained.remember(&collection, record, limit)
+                        if !skip_row_retention {
+                            retained.remember(&collection, record, limit);
+                        }
                     }
                     StoreWalAction::BulkUpsertEntityRecords {
                         collection,
                         records,
                     } => {
-                        for record in records {
-                            retained.remember(&collection, record, limit);
+                        if !skip_row_retention {
+                            for record in records {
+                                retained.remember(&collection, record, limit);
+                            }
                         }
                     }
                     StoreWalAction::DeleteEntityRecord {
                         collection,
                         entity_id,
                     } => removed.push((collection, EntityId::new(entity_id))),
+                    StoreWalAction::BulkDeleteEntityRecords {
+                        collection,
+                        entity_ids,
+                    } => {
+                        for entity_id in entity_ids {
+                            removed.push((collection.clone(), EntityId::new(entity_id)));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1147,6 +1186,7 @@ impl UnifiedStore {
         if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
             return declined("more than 8192 changed rows");
         }
+        let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
         let mut upserts = Vec::new();
         let mut projected_bytes = 0_usize;
@@ -1180,6 +1220,9 @@ impl UnifiedStore {
                         .any(|(_, xid)| current.excluded_xids.contains(xid))
                 });
                 let normalize_xmax = current.excluded_xids.contains(&entity.xmax);
+                // WAL proofs compare the canonical bytes. Only the published
+                // projection may use the replica's denser encoding.
+                let compression = dense_rows.as_ref().and_then(|select| select(entity));
                 let projected = if normalize_xmax || normalize_branch {
                     defer = true;
                     let mut normalized = entity.clone();
@@ -1187,11 +1230,20 @@ impl UnifiedStore {
                         normalized.xmax = 0;
                     }
                     normalized.retain_branch_deletions(|xid| !current.excluded_xids.contains(&xid));
-                    Some(Self::serialize_entity_record(
+                    Some(serialize_paged_entity_record_with_compression(
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
+                        compression,
                     ))
+                } else if compression.is_some() {
+                    let encoded = serialize_paged_entity_record_with_compression(
+                        entity,
+                        metadata.as_ref(),
+                        self.format_version(),
+                        compression,
+                    );
+                    (encoded != raw).then_some(encoded)
                 } else {
                     None
                 };
@@ -1324,7 +1376,8 @@ impl UnifiedStore {
         drop(retained);
         #[cfg(debug_assertions)]
         if tree.root_page_id() != root_before
-            && std::env::var_os("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE").is_some()
+            && std::env::var("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE")
+                .is_ok_and(|target| target == collection)
         {
             self.pager
                 .as_ref()

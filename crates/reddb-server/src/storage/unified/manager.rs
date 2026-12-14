@@ -264,12 +264,9 @@ mod tests {
             (
                 "runtime/impl_kv.rs",
                 include_str!("../../runtime/impl_kv.rs"),
-                2,
-                "non-versioned KV listings intentionally read physical rows; \
-                 versioned listings use the captured snapshot. Cold tag invalidation \
-                 collects physical keys, then re-resolves each visible version before \
-                 selecting its tags and deletion identity. Vault history/export \
-                 and point visibility are centralized in keyed_spine",
+                1,
+                "cold tag invalidation collects physical keys, then re-resolves each \
+                 visible version before selecting its tags and deletion identity",
             ),
             (
                 "runtime/keyed_spine.rs",
@@ -289,7 +286,7 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                9,
+                8,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
                  pending, gauge counts) — queue message bodies are \
                  read through scan. \
@@ -306,10 +303,9 @@ mod tests {
             (
                 "runtime/primary_queue_store.rs",
                 include_str!("../../runtime/primary_queue_store.rs"),
-                2,
-                "maintenance: the generic red.queue.meta read helper and the \
-                 resident-only next-position fallback, which must not collide with \
-                 rows invisible to the writer's snapshot",
+                1,
+                "the next-position fallback visits physical messages and filters \
+                 them against the captured snapshot",
             ),
             (
                 "runtime/record_search.rs",

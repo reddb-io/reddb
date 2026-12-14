@@ -94,7 +94,7 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
         },
         EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(
+            named: Some(Box::new(
                 [
                     ("collection".to_string(), Value::text("places")),
                     ("name".to_string(), Value::text(name)),
@@ -106,7 +106,7 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
                 ]
                 .into_iter()
                 .collect(),
-            ),
+            )),
             schema: None,
         }),
     );

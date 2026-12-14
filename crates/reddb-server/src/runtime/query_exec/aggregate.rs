@@ -16,7 +16,7 @@ use reddb_engine::query::planning::aggregation::{
     AggregateGroupBinding, AggregateShapeHost,
 };
 use reddb_engine::query::runtime::aggregation::{
-    aggregate_argument_key, aggregate_output_name, build_aggregate_group_key, sum_f64_to_value,
+    aggregate_argument_key, array_agg_order_keys, build_aggregate_group_key, sum_f64_to_value,
     AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
@@ -109,6 +109,18 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
             clauses,
             None,
             None,
+        )
+    }
+    fn evaluate_result_expression(
+        &self,
+        expr: &Expr,
+        record: &UnifiedRecord,
+    ) -> RedDBResult<Value> {
+        let projection = lower_expr_to_projection(expr)
+            .ok_or_else(|| RedDBError::Query("unsupported computed aggregate expression".into()))?;
+        Ok(
+            try_eval_projection_value_with_db(Some(self.db), &projection, record)?
+                .unwrap_or(Value::Null),
         )
     }
     fn secret_query_output(&self, value: Value) -> RedDBResult<Value> {
@@ -334,6 +346,136 @@ pub(super) fn execute_aggregate_query(
     })
 }
 
+pub(super) fn aggregate_materialized_records(
+    db: &RedDB,
+    query: &TableQuery,
+    records: &[UnifiedRecord],
+    exists: Option<&ExistsEvaluator<'_>>,
+) -> RedDBResult<UnifiedResult> {
+    use reddb_engine::query::runtime::aggregate_results::{
+        finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext,
+    };
+
+    validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
+    let runtime_plan = prepare_aggregate_runtime_plan(query)
+        .map_err(|message| RedDBError::Query(message.into()))?;
+    let projections = effective_table_projections(query);
+    let slots = CompiledAggPlan::compile(&runtime_plan.aggregate_projections)
+        .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
+    let mut groups = std::collections::HashMap::new();
+    let table = Some(query.table.as_str());
+    let alias = query.alias.as_deref().or(table);
+    let group_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+    let mut sensitivity_source = UnifiedRecord::new();
+    let regex_cache = RegexCache::default();
+    for record in records {
+        crate::runtime::function_budget::charge(1)?;
+        for (name, value) in record.iter_fields() {
+            if matches!(value, Value::Secret(_)) && sensitivity_source.get(name).is_none() {
+                sensitivity_source.set(name, Value::Secret(Vec::new()));
+            }
+        }
+        let mut values = Vec::with_capacity(runtime_plan.group_bindings.len());
+        for binding in &runtime_plan.group_bindings {
+            let value = match &binding.expression {
+                Expr::Column { field, .. } => resolve_runtime_field(record, field, table, alias)
+                    .map(try_secret_runtime_input)
+                    .transpose()?
+                    .flatten(),
+                _ => resolve_group_by_value(db, binding, record)?,
+            };
+            values.push(value.unwrap_or(Value::Null));
+        }
+        let key = build_aggregate_group_key(&values);
+        let limit_reached = groups.len() >= group_limit;
+        let group = match groups.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if limit_reached {
+                    crate::runtime::materialization_limit::guard(
+                        db,
+                        "GROUPING SETS aggregation",
+                        group_limit.saturating_add(1),
+                    )?;
+                }
+                entry.insert(AggregateGroup {
+                    group_values: values,
+                    state: SlottedAggState::new(&slots),
+                })
+            }
+        };
+        group.state.count += 1;
+        for (projection, slot) in runtime_plan
+            .aggregate_projections
+            .iter()
+            .zip(&slots.proj_slots)
+        {
+            let Projection::Function(func, arguments) = projection else {
+                continue;
+            };
+            if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
+                continue;
+            }
+            let (arguments, predicate) = aggregate_filter_projection(arguments)
+                .map_or((arguments.as_slice(), None), |(args, filter)| {
+                    (args, Some(filter))
+                });
+            if let Some(predicate) = predicate {
+                if !evaluate_aggregate_filter_with_db(
+                    db,
+                    record,
+                    predicate,
+                    table.unwrap_or_default(),
+                    alias.unwrap_or_default(),
+                    &regex_cache,
+                )? {
+                    continue;
+                }
+                if matches!(arguments.first(), Some(Projection::All)) {
+                    group
+                        .state
+                        .accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
+                    continue;
+                }
+            }
+            let value = match arguments
+                .first()
+                .and_then(reddb_rql::sql_lowering::projection_to_expr)
+            {
+                Some((expression, _)) => {
+                    crate::runtime::expr_eval::try_evaluate_runtime_expr_with_db(
+                        Some(db),
+                        &expression,
+                        record,
+                        table,
+                        alias,
+                    )?
+                }
+                None => resolve_aggregate_argument_value(db, arguments.first(), record)?,
+            };
+            let value = value.map(try_secret_runtime_input).transpose()?.flatten();
+            let order = array_agg_order_keys(base_function_name(func), arguments);
+            if let Some(value) = with_array_agg_order(db, record, value, order)? {
+                group.state.accumulate(&NativeAggregateHost, slot, value);
+            }
+        }
+    }
+    finish_aggregate_results_with_host(
+        &NativeAggregateResultHost { db, exists },
+        AggregateResultContext {
+            query,
+            visible_projections: &projections,
+            runtime_plan: &runtime_plan,
+            slots: &slots,
+            sensitivity_source: Some(&sensitivity_source),
+        },
+        groups.values().map(|group| AggregateGroupRef {
+            group_values: &group.group_values,
+            state: &group.state,
+        }),
+    )
+}
+
 /// `None` only for `indexed` rows that a change of the table raced.
 fn aggregate_rows(
     db: &RedDB,
@@ -417,6 +559,21 @@ fn aggregate_rows(
 
     let mut sensitive_query = uses_secrets(&sensitivity_source);
 
+    // Fast path — SELECT <col>, COUNT/SUM/AVG(...) FROM t GROUP BY <col>
+    // parallelised across segments via rayon + Maor Kern L1/L2 cache-resident
+    // radix partitioning for high-cardinality groupings. Runs before the
+    // single-threaded pushdown planner so eligible unfiltered GROUP BY queries
+    // take full advantage of multi-core radix partitioning.
+    if declared_schema
+        && !sensitive_query
+        && indexed.is_none()
+        && !crate::runtime::function_budget::stored_function_active()
+    {
+        if let Some(result) = try_execute_parallel_single_col_numeric_aggs(db, query)? {
+            return Ok(Some(result));
+        }
+    }
+
     // Untyped collections discover sensitive fields while scanning. Their
     // aggregate values must stay on this path, which tracks those fields.
     // ── Push-down GROUP BY planner — issue #161 ───────────────────────
@@ -432,20 +589,6 @@ fn aggregate_rows(
         if let Some(result) =
             super::aggregate_pushdown_dispatch::try_execute_pushdown_aggregate(db, query)?
         {
-            return Ok(Some(result));
-        }
-    }
-
-    // Fast path — SELECT <col>, COUNT/SUM/AVG(...) FROM t GROUP BY <col>
-    // parallelised across segments via rayon. This is the mini-duel
-    // aggregate_group shape and avoids the generic Vec<GroupKeyPart> +
-    // spill-capable accumulator for low-cardinality group scans.
-    if declared_schema
-        && !sensitive_query
-        && indexed.is_none()
-        && !crate::runtime::function_budget::active()
-    {
-        if let Some(result) = try_execute_parallel_single_col_numeric_aggs(db, query)? {
             return Ok(Some(result));
         }
     }
@@ -625,22 +768,22 @@ fn aggregate_rows(
         .map(Some)
     };
 
-    let count_projection_has_no_ttl = db.store().get_collection(table_name).is_none_or(|manager| {
-        manager.metadata_expiry_projection_ready() && manager.scheduled_metadata_expiry_count() == 0
-    });
-    if count_projection_has_no_ttl
+    let count_projection_has_no_expiry = !db.collection_has_timed_visibility(table_name);
+    if count_projection_has_no_expiry
         && effective_filter.is_none()
         && scalar_count
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
         && query.expand.is_none()
-        && !crate::runtime::function_budget::active()
+        && !crate::runtime::function_budget::stored_function_active()
     {
+        crate::runtime::query_budget::charge(0)?;
         if declared_table && !sensitive_query && indexed.is_none() {
             if let Some(scan) = db
                 .store()
                 .try_resident_row_count(table_name, snapshot.as_ref())
             {
+                crate::runtime::query_budget::charge(0)?;
                 reddb_engine::storage::scan_metrics::record_count(scan);
                 return finish_count((scan.matched != 0).then_some(scan.matched), None);
             }
@@ -649,13 +792,14 @@ fn aggregate_rows(
             .store()
             .try_count_from_index(table_name, snapshot.as_ref())?
         {
+            crate::runtime::query_budget::charge(0)?;
             return finish_count(Some(count), None);
         }
     }
 
     // Work-mem cap: 64 MB mirrors PostgreSQL's work_mem GUC default.
     // When the in-memory HashMap exceeds `max_groups` entries, we flush the
-    // current partial state to a SpilledHashAgg batch file on tmpfs and reset
+    // current partial state to a SpilledHashAgg batch file in the scratch dir and reset
     // the local HashMap.  The final drain() merges all on-disk batches back.
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
     // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
@@ -680,7 +824,7 @@ fn aggregate_rows(
         && declared_table
         && declared_schema
         && !sensitive_query
-        && !crate::runtime::function_budget::active()
+        && !crate::runtime::function_budget::stored_function_active()
         && snapshot
             .as_ref()
             .is_none_or(|ctx| ctx.serializable_reader.is_none())
@@ -694,12 +838,28 @@ fn aggregate_rows(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(compare) = integer_equality
         .as_ref()
-        .filter(|_| scalar_count && count_projection_has_no_ttl)
+        .filter(|_| scalar_count && count_projection_has_no_expiry)
     {
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        cancel.check()?;
         let snapshot = snapshot.as_ref();
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
         if let Some((counts, complete)) = manager.try_parallel_resident_count(|| {
             let mut compare = compare.clone();
+            let mut seen = 0u32;
             move |row| {
+                if cancel_ref.is_active() {
+                    seen = seen.wrapping_add(1);
+                    if (seen & 255) == 0 && cancel_ref.check().is_err() {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        return None;
+                    }
+                    if cancelled_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        return None;
+                    }
+                }
                 compare(row).map(|matched| {
                     matched
                         && crate::storage::unified::SegmentManager::scan_entity_visible(
@@ -708,6 +868,9 @@ fn aggregate_rows(
                 })
             }
         }) {
+            if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+                cancel.check()?;
+            }
             if reddb_engine::storage::scan_metrics::active() {
                 reddb_engine::storage::scan_metrics::record_count(counts);
             }
@@ -715,12 +878,26 @@ fn aggregate_rows(
                 return finish_count((counts.matched != 0).then_some(counts.matched), None);
             }
         }
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
     }
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
         (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
             .then(reddb_engine::storage::scan_metrics::CountScan::default);
+    let hypertable = (manager.has_backing()
+        && !sensitive_query
+        && snapshot
+            .as_ref()
+            .is_none_or(|ctx| ctx.serializable_reader.is_none()))
+    .then(|| db.hypertables().get(table_name))
+    .flatten();
+    let time_filter = effective_filter
+        .as_ref()
+        .zip(hypertable.as_ref())
+        .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // ── Lazy record materialisation ──────────────────────────────────
@@ -943,6 +1120,15 @@ fn aggregate_rows(
                 }
             };
             let val = val.map(try_secret_runtime_input).transpose()?.flatten();
+            let mut order = array_agg_order_keys(func_name, args).peekable();
+            let val = if order.peek().is_some() {
+                let Some(record) = get_or_make_record!() else {
+                    continue;
+                };
+                with_array_agg_order(db, record, val, order)?
+            } else {
+                val
+            };
             let Some(val) = val else { continue };
             state.accumulate(&NativeAggregateHost, slot, val);
         }
@@ -967,15 +1153,19 @@ fn aggregate_rows(
                     return manager.try_for_each_entity_observed(
                         usize::MAX,
                         observed.as_mut(),
+                        time_filter,
                         &mut check,
                     );
                 }
-                manager.try_for_each_entity_observed(usize::MAX, observed.as_mut(), |entity| {
-                    !visible(entity) || visit(entity)
-                })
+                manager.try_for_each_entity_observed(
+                    usize::MAX,
+                    observed.as_mut(),
+                    time_filter,
+                    |entity| !visible(entity) || visit(entity),
+                )
             },
             |entity| {
-                if RedDB::entity_visible_in_collection_at_read(table_name, &manager, entity) {
+                if db.entity_visible_in_collection_at_read(table_name, &manager, entity) {
                     consume(entity)
                 } else {
                     Ok(true)
@@ -1067,6 +1257,30 @@ fn aggregate_rows(
 
 fn projection_from_expr(expr: &Expr) -> Option<Projection> {
     lower_expr_to_projection(expr)
+}
+
+// Store the value and its sort keys together through the existing spill codec.
+fn with_array_agg_order<'a>(
+    db: &RedDB,
+    record: &UnifiedRecord,
+    value: Option<Value>,
+    keys: impl Iterator<Item = (bool, bool, &'a Projection)>,
+) -> RedDBResult<Option<Value>> {
+    let mut keys = keys.peekable();
+    if keys.peek().is_none() {
+        return Ok(value);
+    }
+    let Some(value) = value else { return Ok(None) };
+    let mut row = vec![value];
+    for (_, _, key) in keys {
+        let key = resolve_aggregate_argument_value(db, Some(key), record)?
+            .map(try_secret_runtime_input)
+            .transpose()?
+            .flatten()
+            .unwrap_or(Value::Null);
+        row.push(key);
+    }
+    Ok(Some(Value::Array(row)))
 }
 
 fn resolve_aggregate_argument_value(
@@ -1650,17 +1864,17 @@ mod agg_spill_codec {
                 w.write_all(value).map_err(SpillError::Io)?;
                 t += 4 + value.len();
             }
-            CanonicalKey::PairTextU64(family, left, right) => {
+            CanonicalKey::PairTextU64(family, pair) => {
                 t += w_u8(w, 7).map_err(SpillError::Io)?;
                 t += w_u8(w, family_to_tag(*family)).map_err(SpillError::Io)?;
-                t += w_str(w, left).map_err(SpillError::Io)?;
-                t += w_u64(w, *right).map_err(SpillError::Io)?;
+                t += w_str(w, &pair.0).map_err(SpillError::Io)?;
+                t += w_u64(w, pair.1).map_err(SpillError::Io)?;
             }
-            CanonicalKey::PairTextText(family, left, right) => {
+            CanonicalKey::PairTextText(family, pair) => {
                 t += w_u8(w, 8).map_err(SpillError::Io)?;
                 t += w_u8(w, family_to_tag(*family)).map_err(SpillError::Io)?;
-                t += w_str(w, left).map_err(SpillError::Io)?;
-                t += w_str(w, right).map_err(SpillError::Io)?;
+                t += w_str(w, &pair.0).map_err(SpillError::Io)?;
+                t += w_str(w, &pair.1).map_err(SpillError::Io)?;
             }
             CanonicalKey::PairU32U8(family, left, right) => {
                 t += w_u8(w, 9).map_err(SpillError::Io)?;
@@ -1727,19 +1941,25 @@ mod agg_spill_codec {
                 budget.charge_bytes(len).map_err(SpillError::Io)?;
                 let mut bytes = vec![0u8; len];
                 r.read_exact(&mut bytes).map_err(SpillError::Io)?;
-                Ok(CanonicalKey::Bytes(family, bytes))
+                Ok(CanonicalKey::Bytes(family, bytes.into_boxed_slice()))
             }
             7 => {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
                 let left = r_str(r, budget).map_err(SpillError::Io)?;
                 let right = r_u64(r).map_err(SpillError::Io)?;
-                Ok(CanonicalKey::PairTextU64(family, left, right))
+                budget
+                    .charge_bytes(std::mem::size_of::<(String, u64)>())
+                    .map_err(SpillError::Io)?;
+                Ok(CanonicalKey::PairTextU64(family, Box::new((left, right))))
             }
             8 => {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
                 let left = r_str(r, budget).map_err(SpillError::Io)?;
                 let right = r_str(r, budget).map_err(SpillError::Io)?;
-                Ok(CanonicalKey::PairTextText(family, left, right))
+                budget
+                    .charge_bytes(std::mem::size_of::<(String, String)>())
+                    .map_err(SpillError::Io)?;
+                Ok(CanonicalKey::PairTextText(family, Box::new((left, right))))
             }
             9 => {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
@@ -2238,28 +2458,36 @@ enum SingleGroupKey {
     Null,
     Bool(bool),
     Int(i64),
+    BigInt(i64),
     UInt(u64),
+    Uuid([u8; 16]),
     Text(std::sync::Arc<str>),
 }
 
 impl SingleGroupKey {
+    #[inline]
     fn from_value(value: &Value) -> Option<Self> {
         match value {
             Value::Null => Some(Self::Null),
             Value::Boolean(b) => Some(Self::Bool(*b)),
             Value::Integer(n) => Some(Self::Int(*n)),
+            Value::BigInt(n) => Some(Self::BigInt(*n)),
             Value::UnsignedInteger(n) => Some(Self::UInt(*n)),
+            Value::Uuid(bytes) => Some(Self::Uuid(*bytes)),
             Value::Text(s) => Some(Self::Text(s.clone())),
             _ => None,
         }
     }
 
+    #[inline]
     fn into_value(self) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Boolean(b),
             Self::Int(n) => Value::Integer(n),
+            Self::BigInt(n) => Value::BigInt(n),
             Self::UInt(n) => Value::UnsignedInteger(n),
+            Self::Uuid(bytes) => Value::Uuid(bytes),
             Self::Text(s) => Value::text(s),
         }
     }
@@ -2326,39 +2554,147 @@ impl FastAggOutput {
     }
 }
 
+const INLINE_NUMERIC_SLOTS: usize = 4;
+const RADIX_AGG_BITS: u32 = 7;
+const RADIX_AGG_PARTITIONS: usize = 1 << RADIX_AGG_BITS;
+const RADIX_AGG_MIN_ROWS: usize = 65_536;
+
+/// Inline numeric aggregate accumulator — avoids per-group heap `Vec`
+/// allocations (pointer chasing in DRAM) for the common case of <= 4 numeric
+/// aggregates (`COUNT`, `SUM`, `AVG`), falling back to boxed vectors only when
+/// a query requests more than 4 numeric slots.
 struct FastNumericGroupState {
     rows: u64,
-    sums: Vec<f64>,
-    counts: Vec<u64>,
+    sums: [f64; INLINE_NUMERIC_SLOTS],
+    counts: [u64; INLINE_NUMERIC_SLOTS],
+    extra: Option<Box<(Vec<f64>, Vec<u64>)>>,
 }
 
 impl FastNumericGroupState {
+    #[inline]
     fn new(numeric_slots: usize) -> Self {
+        let extra = if numeric_slots > INLINE_NUMERIC_SLOTS {
+            let extra_len = numeric_slots - INLINE_NUMERIC_SLOTS;
+            Some(Box::new((vec![0.0; extra_len], vec![0u64; extra_len])))
+        } else {
+            None
+        };
         Self {
             rows: 0,
-            sums: vec![0.0; numeric_slots],
-            counts: vec![0; numeric_slots],
+            sums: [0.0; INLINE_NUMERIC_SLOTS],
+            counts: [0; INLINE_NUMERIC_SLOTS],
+            extra,
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        self.rows += other.rows;
-        for (idx, value) in other.sums.into_iter().enumerate() {
-            if let Some(sum) = self.sums.get_mut(idx) {
-                *sum += value;
+    #[inline]
+    fn add_slot(&mut self, slot: usize, num: f64) {
+        if slot < INLINE_NUMERIC_SLOTS {
+            self.sums[slot] += num;
+            self.counts[slot] += 1;
+        } else if let Some(extra) = self.extra.as_mut() {
+            let idx = slot - INLINE_NUMERIC_SLOTS;
+            if let Some(sum) = extra.0.get_mut(idx) {
+                *sum += num;
+            }
+            if let Some(cnt) = extra.1.get_mut(idx) {
+                *cnt += 1;
             }
         }
-        for (idx, value) in other.counts.into_iter().enumerate() {
-            if let Some(count) = self.counts.get_mut(idx) {
-                *count += value;
+    }
+
+    #[inline]
+    fn slot_sum(&self, slot: usize) -> f64 {
+        if slot < INLINE_NUMERIC_SLOTS {
+            self.sums[slot]
+        } else {
+            self.extra
+                .as_ref()
+                .and_then(|extra| extra.0.get(slot - INLINE_NUMERIC_SLOTS).copied())
+                .unwrap_or_default()
+        }
+    }
+
+    #[inline]
+    fn slot_count(&self, slot: usize) -> u64 {
+        if slot < INLINE_NUMERIC_SLOTS {
+            self.counts[slot]
+        } else {
+            self.extra
+                .as_ref()
+                .and_then(|extra| extra.1.get(slot - INLINE_NUMERIC_SLOTS).copied())
+                .unwrap_or(0)
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.rows += other.rows;
+        for i in 0..INLINE_NUMERIC_SLOTS {
+            self.sums[i] += other.sums[i];
+            self.counts[i] += other.counts[i];
+        }
+        if let (Some(dst), Some(src)) = (self.extra.as_mut(), other.extra) {
+            for (d, s) in dst.0.iter_mut().zip(src.0.into_iter()) {
+                *d += s;
+            }
+            for (d, s) in dst.1.iter_mut().zip(src.1.into_iter()) {
+                *d += s;
             }
         }
     }
 }
 
 struct FastNumericGroupAccumulator {
-    groups: std::collections::HashMap<SingleGroupKey, FastNumericGroupState>,
+    groups: crate::runtime::fast_hash::FastHashMap<SingleGroupKey, FastNumericGroupState>,
     unsupported_value: bool,
+    scanned: u32,
+}
+
+/// Compact scatter entry for L1/L2 cache-resident radix-partitioned aggregation.
+struct RadixAggEntry {
+    key: SingleGroupKey,
+    vals: [f64; INLINE_NUMERIC_SLOTS],
+    valid_mask: u8,
+}
+
+struct RadixScatterAccumulator {
+    /// Per-partition chunk list so parallel fold merges do zero copies/hashing
+    /// (just moving `Vec<RadixAggEntry>` chunk pointers).
+    partitions: Vec<Vec<Vec<RadixAggEntry>>>,
+    unsupported_value: bool,
+    scanned: u32,
+}
+
+impl RadixScatterAccumulator {
+    fn new() -> Self {
+        Self {
+            partitions: (0..RADIX_AGG_PARTITIONS).map(|_| Vec::new()).collect(),
+            unsupported_value: false,
+            scanned: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, partition: usize, entry: RadixAggEntry) {
+        let chunks = &mut self.partitions[partition];
+        if chunks.is_empty() {
+            chunks.push(Vec::with_capacity(64));
+        }
+        if let Some(buf) = chunks.last_mut() {
+            buf.push(entry);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.unsupported_value |= other.unsupported_value;
+        if self.unsupported_value {
+            return;
+        }
+        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions.into_iter()) {
+            dst.append(&mut src);
+        }
+    }
 }
 
 fn try_execute_parallel_single_col_numeric_aggs(
@@ -2396,6 +2732,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
         .store()
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
+    if manager.has_backing() || db.collection_has_timed_visibility(query.table.as_str()) {
+        return Ok(None);
+    }
 
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
@@ -2448,74 +2787,592 @@ fn try_execute_parallel_single_col_numeric_aggs(
         return Ok(None);
     };
 
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+    let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let acc = manager.scan_fold_parallel(
-        snapshot.as_ref(),
-        || FastNumericGroupAccumulator {
-            groups: std::collections::HashMap::new(),
-            unsupported_value: false,
-        },
-        |mut local, entity| {
-            if local.unsupported_value {
-                return local;
-            }
-            let Some(value_cow) = group_accessor.get_value(entity) else {
-                local.unsupported_value = true;
-                return local;
-            };
-            let value = value_cow.into_owned();
-            let Some(key) = SingleGroupKey::from_value(&value) else {
-                local.unsupported_value = true;
-                return local;
-            };
-            let group = local
-                .groups
-                .entry(key)
-                .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
-            group.rows += 1;
+    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+    // Both radix finish paths spawn threads. Keep WASM on the serial path.
+    let use_radix = !cfg!(target_family = "wasm")
+        && numeric_slots <= INLINE_NUMERIC_SLOTS
+        && manager.count() >= RADIX_AGG_MIN_ROWS;
 
+    // Pre-build shared columnar output schema ONCE so Stage-2 workers can
+    // materialize `UnifiedRecord::with_schema` directly in parallel when
+    // no ORDER BY is requested.
+    let mut schema_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(outputs.len() + 1);
+    let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
+    for output in &outputs {
+        let name = output.output_name();
+        if let Some(pos) = schema_names
+            .iter()
+            .position(|existing| existing.as_ref() == name)
+        {
+            output_slots.push(pos);
+        } else {
+            output_slots.push(schema_names.len());
+            schema_names.push(std::sync::Arc::from(name));
+        }
+    }
+    let output_schema = std::sync::Arc::new(schema_names);
+    let schema_len = output_schema.len();
+
+    // Direct single-pass L1/L2-resident fast path for small/medium resident tables
+    // (< 65,536 rows): avoids 2-stage radix scatter allocations, OS thread spawning,
+    // per-row Cow wrapping, and per-row schema string comparisons.
+    if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
+        if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
+            (schema_cols.as_ref(), group_accessor.schema_idx)
+        {
+            let g_idx = g_idx_u16 as usize;
+            let row_schema_len = row_schema_arc.len();
+            let mut agg_cols: Vec<(usize, usize)> = Vec::with_capacity(numeric_slots);
+            let mut all_direct = true;
             for output in &outputs {
                 match output {
                     FastAggOutput::Sum { slot, accessor, .. }
                     | FastAggOutput::Avg { slot, accessor, .. } => {
-                        let Some(value) = accessor.get_value(entity) else {
-                            continue;
-                        };
-                        let Some(num) = super::aggregate_value_to_f64(value.as_ref()) else {
-                            continue;
-                        };
-                        if let Some(sum) = group.sums.get_mut(*slot) {
-                            *sum += num;
-                        }
-                        if let Some(count) = group.counts.get_mut(*slot) {
-                            *count += 1;
+                        if let Some(ci) = accessor.schema_idx {
+                            agg_cols.push((*slot, ci as usize));
+                        } else {
+                            all_direct = false;
+                            break;
                         }
                     }
                     FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                 }
             }
-
-            local
-        },
-        |mut a, b| {
-            a.unsupported_value |= b.unsupported_value;
-            for (key, state) in b.groups {
-                match a.groups.get_mut(&key) {
-                    Some(existing) => existing.merge(state),
-                    None => {
-                        a.groups.insert(key, state);
+            if all_direct {
+                let mut map: crate::runtime::fast_hash::FastHashMap<
+                    SingleGroupKey,
+                    FastNumericGroupState,
+                > = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                    manager.count().min(max_groups).min(1024),
+                    hasher,
+                );
+                let mut bail = false;
+                let mut cancel_err: Option<RedDBError> = None;
+                let mut limit_err: Option<RedDBError> = None;
+                let mut scanned = 0u32;
+                manager.scan_for_each(snapshot.as_ref(), |entity| {
+                    if cancel.is_active() && (scanned & 255) == 0 {
+                        if let Err(err) = cancel.check() {
+                            cancel_err = Some(err);
+                            return false;
+                        }
+                    }
+                    scanned = scanned.wrapping_add(1);
+                    let Some(row) = entity.data.as_row() else {
+                        bail = true;
+                        return false;
+                    };
+                    if row.named.is_some()
+                        || row.columns.len() != row_schema_len
+                        || !row
+                            .schema
+                            .as_ref()
+                            .is_none_or(|s| std::sync::Arc::ptr_eq(s, row_schema_arc))
+                    {
+                        bail = true;
+                        return false;
+                    }
+                    let Some(key) = SingleGroupKey::from_value(&row.columns[g_idx]) else {
+                        bail = true;
+                        return false;
+                    };
+                    let next_len = map.len() + 1;
+                    let state = match map.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            if let Err(err) = crate::runtime::materialization_limit::check(
+                                "aggregation",
+                                next_len,
+                                max_groups,
+                            ) {
+                                limit_err = Some(err);
+                                return false;
+                            }
+                            vac.insert(FastNumericGroupState::new(numeric_slots))
+                        }
+                    };
+                    state.rows += 1;
+                    for &(slot, col_idx) in &agg_cols {
+                        if let Some(num) = super::aggregate_value_to_f64(&row.columns[col_idx]) {
+                            state.sums[slot] += num;
+                            state.counts[slot] += 1;
+                        }
+                    }
+                    true
+                });
+                if let Some(err) = cancel_err {
+                    return Err(err);
+                }
+                if let Some(err) = limit_err {
+                    return Err(err);
+                }
+                if !bail {
+                    if order_by.is_none() {
+                        let mut records = Vec::with_capacity(map.len());
+                        for (key, state) in map {
+                            let mut group_val = Some(key.into_value());
+                            let mut values = vec![Value::Null; schema_len];
+                            for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
+                                values[col_idx] = match output {
+                                    FastAggOutput::Group { .. } => {
+                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                                    }
+                                    FastAggOutput::CountStar { .. } => {
+                                        Value::Integer(state.rows as i64)
+                                    }
+                                    FastAggOutput::Sum { slot, .. } => {
+                                        if state.counts[*slot] == 0 {
+                                            Value::Null
+                                        } else {
+                                            sum_f64_to_value(state.sums[*slot])
+                                        }
+                                    }
+                                    FastAggOutput::Avg { slot, .. } => {
+                                        let count = state.counts[*slot];
+                                        if count == 0 {
+                                            Value::Null
+                                        } else {
+                                            Value::Float(state.sums[*slot] / count as f64)
+                                        }
+                                    }
+                                };
+                            }
+                            records.push(UnifiedRecord::with_schema(
+                                std::sync::Arc::clone(&output_schema),
+                                values,
+                            ));
+                        }
+                        return Ok(Some(UnifiedResult {
+                            columns: outputs
+                                .iter()
+                                .map(|output| output.output_name().to_string())
+                                .collect(),
+                            records,
+                            stats: Default::default(),
+                            pre_serialized_json: None,
+                        }));
                     }
                 }
             }
-            a
-        },
-    );
+        }
+    }
 
-    if acc.unsupported_value {
+    // When a tight `stream.executor.max_materialized_rows` ceiling is smaller
+    // than the table size, yield to the streaming pushdown/generic executor so
+    // group admission terminates immediately at `limit + 1` instead of scanning
+    // all remaining rows in parallel first.
+    if max_groups < manager.count() {
         return Ok(None);
     }
 
-    let mut groups: Vec<_> = acc.groups.into_iter().collect();
+    if use_radix && order_by.is_none() {
+        // Maor Kern L1/L2 cache-resident 2-stage radix-partitioned aggregation
+        // with parallel Stage-2 columnar output materialization:
+        // Stage 1: scatter compact entries sequentially into 128 L1-sized partitions.
+        // Stage 2: each worker thread owns a disjoint slice of partitions, aggregates
+        //          in one L1-hot FastHashMap (~18 KiB), and materializes columnar
+        //          UnifiedRecords directly in parallel (zero intermediate Vec copy!).
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
+        let scattered = manager.scan_fold_parallel_mut(
+            snapshot.as_ref(),
+            RadixScatterAccumulator::new,
+            |local, entity| {
+                if local.unsupported_value {
+                    return;
+                }
+                if cancel_ref.is_active() {
+                    local.scanned = local.scanned.wrapping_add(1);
+                    if (local.scanned & 255) == 0
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        local.unsupported_value = true;
+                        return;
+                    }
+                }
+                let Some(value_cow) = group_accessor.get_value(entity) else {
+                    local.unsupported_value = true;
+                    return;
+                };
+                let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
+                    local.unsupported_value = true;
+                    return;
+                };
+                let hash = hasher.hash_val(&key);
+                let partition = (hash >> (64 - RADIX_AGG_BITS)) as usize;
+                let mut vals = [0.0f64; INLINE_NUMERIC_SLOTS];
+                let mut valid_mask = 0u8;
+                for output in &outputs {
+                    match output {
+                        FastAggOutput::Sum { slot, accessor, .. }
+                        | FastAggOutput::Avg { slot, accessor, .. } => {
+                            if let Some(v) = accessor.get_value(entity) {
+                                if let Some(num) = super::aggregate_value_to_f64(v.as_ref()) {
+                                    vals[*slot] = num;
+                                    valid_mask |= 1u8 << *slot;
+                                }
+                            }
+                        }
+                        FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
+                    }
+                }
+                local.push(
+                    partition,
+                    RadixAggEntry {
+                        key,
+                        vals,
+                        valid_mask,
+                    },
+                );
+            },
+            |mut a, b| {
+                a.merge(b);
+                a
+            },
+        );
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
+        if scattered.unsupported_value {
+            return Ok(None);
+        }
+
+        let partitions = scattered.partitions;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
+        let outputs_ref = &outputs;
+        let output_slots_ref = &output_slots;
+        let output_schema_ref = &output_schema;
+        let mut part_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
+        let mut total_groups = 0usize;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in partitions.chunks(chunk_size) {
+                let handle = scope.spawn(move || {
+                    let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                        512, hasher,
+                    );
+                    let mut out = Vec::new();
+                    for part_chunks in slice {
+                        if cancel_ref.is_active()
+                            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                                || cancel_ref.check().is_err())
+                        {
+                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return out;
+                        }
+                        let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
+                        if total_entries == 0 {
+                            continue;
+                        }
+                        map.clear();
+                        for chunk in part_chunks {
+                            for entry in chunk {
+                                let state = map
+                                    .entry(entry.key.clone())
+                                    .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+                                state.rows += 1;
+                                let mut mask = entry.valid_mask;
+                                while mask != 0 {
+                                    let slot = mask.trailing_zeros() as usize;
+                                    state.sums[slot] += entry.vals[slot];
+                                    state.counts[slot] += 1;
+                                    mask &= mask - 1;
+                                }
+                            }
+                        }
+                        out.reserve(map.len());
+                        for (key, state) in map.drain() {
+                            let mut group_val = Some(key.into_value());
+                            let mut values = vec![Value::Null; schema_len];
+                            for (output, &col_idx) in
+                                outputs_ref.iter().zip(output_slots_ref.iter())
+                            {
+                                values[col_idx] = match output {
+                                    FastAggOutput::Group { .. } => {
+                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                                    }
+                                    FastAggOutput::CountStar { .. } => {
+                                        Value::Integer(state.rows as i64)
+                                    }
+                                    FastAggOutput::Sum { slot, .. } => {
+                                        if state.counts[*slot] == 0 {
+                                            Value::Null
+                                        } else {
+                                            sum_f64_to_value(state.sums[*slot])
+                                        }
+                                    }
+                                    FastAggOutput::Avg { slot, .. } => {
+                                        let count = state.counts[*slot];
+                                        if count == 0 {
+                                            Value::Null
+                                        } else {
+                                            Value::Float(state.sums[*slot] / count as f64)
+                                        }
+                                    }
+                                };
+                            }
+                            out.push(UnifiedRecord::with_schema(
+                                std::sync::Arc::clone(output_schema_ref),
+                                values,
+                            ));
+                        }
+                    }
+                    out
+                });
+                handles.push(handle);
+            }
+            for handle in handles {
+                if let Ok(part_out) = handle.join() {
+                    total_groups += part_out.len();
+                    part_batches.push(part_out);
+                }
+            }
+        });
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
+
+        crate::runtime::materialization_limit::guard(db, "aggregation", total_groups)?;
+        let mut records = Vec::with_capacity(total_groups);
+        for mut batch in part_batches {
+            records.append(&mut batch);
+        }
+        return Ok(Some(UnifiedResult {
+            columns: outputs
+                .iter()
+                .map(|output| output.output_name().to_string())
+                .collect(),
+            records,
+            stats: Default::default(),
+            pre_serialized_json: None,
+        }));
+    }
+
+    let mut groups: Vec<(SingleGroupKey, FastNumericGroupState)> = if use_radix {
+        // Maor Kern L1/L2 cache-resident radix-partitioned aggregation:
+        // Stage 1 (consume): parallel workers scatter compact entries sequentially
+        // into 256 radix partitions (zero random HashMap probes in DRAM, zero
+        // giant HashMap merge).
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
+        let scattered = manager.scan_fold_parallel_mut(
+            snapshot.as_ref(),
+            RadixScatterAccumulator::new,
+            |local, entity| {
+                if local.unsupported_value {
+                    return;
+                }
+                if cancel_ref.is_active() {
+                    local.scanned = local.scanned.wrapping_add(1);
+                    if (local.scanned & 255) == 0
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        local.unsupported_value = true;
+                        return;
+                    }
+                }
+                let Some(value_cow) = group_accessor.get_value(entity) else {
+                    local.unsupported_value = true;
+                    return;
+                };
+                let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
+                    local.unsupported_value = true;
+                    return;
+                };
+                let hash = hasher.hash_val(&key);
+                let partition = (hash >> (64 - RADIX_AGG_BITS)) as usize;
+                let mut vals = [0.0f64; INLINE_NUMERIC_SLOTS];
+                let mut valid_mask = 0u8;
+                for output in &outputs {
+                    match output {
+                        FastAggOutput::Sum { slot, accessor, .. }
+                        | FastAggOutput::Avg { slot, accessor, .. } => {
+                            if let Some(v) = accessor.get_value(entity) {
+                                if let Some(num) = super::aggregate_value_to_f64(v.as_ref()) {
+                                    vals[*slot] = num;
+                                    valid_mask |= 1u8 << *slot;
+                                }
+                            }
+                        }
+                        FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
+                    }
+                }
+                local.push(
+                    partition,
+                    RadixAggEntry {
+                        key,
+                        vals,
+                        valid_mask,
+                    },
+                );
+            },
+            |mut a, b| {
+                a.merge(b);
+                a
+            },
+        );
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
+        if scattered.unsupported_value {
+            return Ok(None);
+        }
+
+        // Stage 2 (finish): aggregate each partition independently in parallel
+        // using a single reusable L1/L2-hot FastHashMap per worker thread.
+        let partitions = scattered.partitions;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
+        let mut results = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in partitions.chunks(chunk_size) {
+                let handle = scope.spawn(move || {
+                    let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                        256, hasher,
+                    );
+                    let mut out = Vec::new();
+                    for part_chunks in slice {
+                        if cancel_ref.is_active()
+                            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                                || cancel_ref.check().is_err())
+                        {
+                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return out;
+                        }
+                        let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
+                        if total_entries == 0 {
+                            continue;
+                        }
+                        map.clear();
+                        for chunk in part_chunks {
+                            for entry in chunk {
+                                let state = map
+                                    .entry(entry.key.clone())
+                                    .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+                                state.rows += 1;
+                                let mut mask = entry.valid_mask;
+                                while mask != 0 {
+                                    let slot = mask.trailing_zeros() as usize;
+                                    state.sums[slot] += entry.vals[slot];
+                                    state.counts[slot] += 1;
+                                    mask &= mask - 1;
+                                }
+                            }
+                        }
+                        out.reserve(map.len());
+                        out.extend(map.drain());
+                    }
+                    out
+                });
+                handles.push(handle);
+            }
+            for handle in handles {
+                if let Ok(mut part_out) = handle.join() {
+                    results.append(&mut part_out);
+                }
+            }
+        });
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
+        results
+    } else {
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
+        let acc = manager.scan_fold_parallel_mut(
+            snapshot.as_ref(),
+            || FastNumericGroupAccumulator {
+                groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
+                unsupported_value: false,
+                scanned: 0,
+            },
+            |local, entity| {
+                if local.unsupported_value {
+                    return;
+                }
+                if cancel_ref.is_active() {
+                    local.scanned = local.scanned.wrapping_add(1);
+                    if (local.scanned & 255) == 0
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        local.unsupported_value = true;
+                        return;
+                    }
+                }
+                let Some(value_cow) = group_accessor.get_value(entity) else {
+                    local.unsupported_value = true;
+                    return;
+                };
+                let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
+                    local.unsupported_value = true;
+                    return;
+                };
+                let group = local
+                    .groups
+                    .entry(key)
+                    .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+                group.rows += 1;
+
+                for output in &outputs {
+                    match output {
+                        FastAggOutput::Sum { slot, accessor, .. }
+                        | FastAggOutput::Avg { slot, accessor, .. } => {
+                            let Some(value) = accessor.get_value(entity) else {
+                                continue;
+                            };
+                            let Some(num) = super::aggregate_value_to_f64(value.as_ref()) else {
+                                continue;
+                            };
+                            group.add_slot(*slot, num);
+                        }
+                        FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
+                    }
+                }
+            },
+            |mut a, b| {
+                a.unsupported_value |= b.unsupported_value;
+                for (key, state) in b.groups {
+                    match a.groups.get_mut(&key) {
+                        Some(existing) => existing.merge(state),
+                        None => {
+                            a.groups.insert(key, state);
+                        }
+                    }
+                }
+                a
+            },
+        );
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
+
+        if acc.unsupported_value {
+            return Ok(None);
+        }
+        acc.groups.into_iter().collect()
+    };
+
     if let Some((ascending, nulls_first)) = order_by {
         groups.sort_by(|(left, _), (right, _)| {
             let ord = compare_single_group_key(left, right, nulls_first);
@@ -2534,43 +3391,35 @@ fn try_execute_parallel_single_col_numeric_aggs(
 
     let mut records = Vec::with_capacity(groups.len().max(1));
     for (key, state) in groups {
-        let group_value = key.clone().into_value();
-        let mut record = UnifiedRecord::new();
-        record.set(&group_col, group_value.clone());
-        for output in &outputs {
-            match output {
-                FastAggOutput::Group { output_name } => {
-                    record.set(output_name, group_value.clone());
-                }
-                FastAggOutput::CountStar { output_name } => {
-                    record.set(output_name, Value::Integer(state.rows as i64));
-                }
-                FastAggOutput::Sum {
-                    output_name, slot, ..
-                } => {
-                    let value = if state.counts.get(*slot).copied().unwrap_or(0) == 0 {
+        let mut group_value = Some(key.into_value());
+        let mut values = vec![Value::Null; schema_len];
+        for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
+            values[col_idx] = match output {
+                FastAggOutput::Group { .. } => group_value
+                    .take()
+                    .unwrap_or_else(|| values[col_idx].clone()),
+                FastAggOutput::CountStar { .. } => Value::Integer(state.rows as i64),
+                FastAggOutput::Sum { slot, .. } => {
+                    if state.slot_count(*slot) == 0 {
                         Value::Null
                     } else {
-                        sum_f64_to_value(state.sums.get(*slot).copied().unwrap_or_default())
-                    };
-                    record.set(output_name, value);
+                        sum_f64_to_value(state.slot_sum(*slot))
+                    }
                 }
-                FastAggOutput::Avg {
-                    output_name, slot, ..
-                } => {
-                    let count = state.counts.get(*slot).copied().unwrap_or(0);
-                    let value = if count == 0 {
+                FastAggOutput::Avg { slot, .. } => {
+                    let count = state.slot_count(*slot);
+                    if count == 0 {
                         Value::Null
                     } else {
-                        Value::Float(
-                            state.sums.get(*slot).copied().unwrap_or_default() / count as f64,
-                        )
-                    };
-                    record.set(output_name, value);
+                        Value::Float(state.slot_sum(*slot) / count as f64)
+                    }
                 }
-            }
+            };
         }
-        records.push(record);
+        records.push(UnifiedRecord::with_schema(
+            std::sync::Arc::clone(&output_schema),
+            values,
+        ));
     }
 
     Ok(Some(UnifiedResult {
@@ -2613,11 +3462,11 @@ fn build_fast_numeric_agg_output(
         return None;
     }
 
-    let (field, col_name) = projection_simple_field_arg(args)?;
+    let (field, _col_name) = projection_simple_field_arg(args)?;
     let accessor = build_fast_entity_accessor(&field, table_name, table_alias, schema_cols)?;
     let slot = *next_numeric_slot;
     *next_numeric_slot += 1;
-    let output_name = aggregate_output_name(projection, &func_name, &col_name);
+    let output_name = projection_name(projection);
     match func_name.as_str() {
         "SUM" => Some(FastAggOutput::Sum {
             output_name,
@@ -2754,8 +3603,12 @@ fn compare_single_group_key(
             }
         }
         (SingleGroupKey::Bool(a), SingleGroupKey::Bool(b)) => a.cmp(b),
-        (SingleGroupKey::Int(a), SingleGroupKey::Int(b)) => a.cmp(b),
+        (
+            SingleGroupKey::Int(a) | SingleGroupKey::BigInt(a),
+            SingleGroupKey::Int(b) | SingleGroupKey::BigInt(b),
+        ) => a.cmp(b),
         (SingleGroupKey::UInt(a), SingleGroupKey::UInt(b)) => a.cmp(b),
+        (SingleGroupKey::Uuid(a), SingleGroupKey::Uuid(b)) => a.cmp(b),
         (SingleGroupKey::Text(a), SingleGroupKey::Text(b)) => a.cmp(b),
         (a, b) => single_group_key_rank(a).cmp(&single_group_key_rank(b)),
     }
@@ -2765,9 +3618,10 @@ fn single_group_key_rank(key: &SingleGroupKey) -> u8 {
     match key {
         SingleGroupKey::Null => 0,
         SingleGroupKey::Bool(_) => 1,
-        SingleGroupKey::Int(_) => 2,
+        SingleGroupKey::Int(_) | SingleGroupKey::BigInt(_) => 2,
         SingleGroupKey::UInt(_) => 3,
-        SingleGroupKey::Text(_) => 4,
+        SingleGroupKey::Uuid(_) => 4,
+        SingleGroupKey::Text(_) => 5,
     }
 }
 
@@ -2991,7 +3845,7 @@ mod aggregate_numeric_route_parity_tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );
@@ -3640,7 +4494,7 @@ mod bounded_spill_decode_tests {
 
     #[test]
     fn spill_decode_shares_the_allowance_between_key_and_state() {
-        let key = vec![GroupKeyPart::Rendered("k".repeat(1400))];
+        let key = vec![GroupKeyPart::Rendered("k".repeat(1500))];
         let values = vec![Value::Array(vec![Value::Blob(vec![b'x'; 2400])])];
         let plan = CompiledAggPlan::compile(&[]).expect("empty aggregate slots");
         let group = AggregateGroup {
@@ -3831,6 +4685,83 @@ mod streaming_group_memory_tests {
             )
             .expect("aggregate input rows");
         runtime
+    }
+
+    #[test]
+    fn grouped_sql_shares_output_schema_and_preserves_nullable_slots() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE events (g INTEGER, v INTEGER)",
+            "INSERT INTO events (g, v) VALUES (NULL, NULL), (7, 3), (7, NULL)",
+        ] {
+            runtime.execute_query(sql).expect("group fixture");
+        }
+        let output = runtime
+            .execute_query("SELECT g, COUNT(*), COUNT(v), SUM(v) FROM events GROUP BY g")
+            .expect("grouped SQL")
+            .result;
+        assert_eq!(output.columns, ["g", "COUNT(*)", "COUNT(v)", "SUM(v)"]);
+        assert_eq!(output.records.len(), 2);
+        let null = output
+            .records
+            .iter()
+            .find(|r| r.get("g") == Some(&Value::Null))
+            .unwrap();
+        let seven = output
+            .records
+            .iter()
+            .find(|r| r.get("g") == Some(&Value::Integer(7)))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            null.columnar_schema().unwrap(),
+            seven.columnar_schema().unwrap()
+        ));
+        for (row, count, non_null, sum) in
+            [(null, 1, 0, Value::Null), (seven, 2, 1, Value::Integer(3))]
+        {
+            assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(count)));
+            assert_eq!(row.get("COUNT(v)"), Some(&Value::Integer(non_null)));
+            assert_eq!(row.get("SUM(v)"), Some(&sum));
+        }
+    }
+
+    #[test]
+    fn count_star_between_column_aggregates_keeps_their_inputs_aligned() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        for sql in [
+            "CREATE TABLE events (g INTEGER, amount INTEGER, stamp INTEGER)",
+            "INSERT INTO events (g, amount, stamp) VALUES (4, 7, NULL), (4, 12, 1)",
+        ] {
+            runtime.execute_query(sql).expect("mixed aggregate fixture");
+        }
+        let result = runtime
+            .execute_query("SELECT g, SUM(amount), COUNT(*), COUNT(stamp) FROM events GROUP BY g")
+            .expect("grouped SQL")
+            .result;
+        assert_eq!(result.records.len(), 1);
+        let row = &result.records[0];
+        assert_eq!(row.get("SUM(amount)"), Some(&Value::Integer(19)));
+        assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(2)));
+        assert_eq!(row.get("COUNT(stamp)"), Some(&Value::Integer(1)));
+    }
+
+    #[test]
+    fn aggregate_output_keeps_last_value_for_colliding_column_names() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        for sql in [
+            r#"CREATE TABLE events ("COUNT(*)" INTEGER)"#,
+            r#"INSERT INTO events ("COUNT(*)") VALUES (7), (7)"#,
+        ] {
+            runtime.execute_query(sql).expect("collision fixture");
+        }
+        let result = runtime
+            .execute_query(r#"SELECT "COUNT(*)", COUNT(*) FROM events GROUP BY "COUNT(*)""#)
+            .expect("grouped SQL")
+            .result;
+        assert_eq!(result.columns, ["COUNT(*)", "COUNT(*)"]);
+        assert_eq!(result.records.len(), 1);
+        assert_eq!(result.records[0].get("COUNT(*)"), Some(&Value::Integer(2)));
     }
 
     #[test]

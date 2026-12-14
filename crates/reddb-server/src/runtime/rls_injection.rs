@@ -91,7 +91,7 @@ pub(crate) fn entity_passes_rls_action(
         return false;
     };
     crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db),
+        Some(&runtime.inner.db.snapshot()),
         entity,
         &filter,
         collection,
@@ -204,7 +204,7 @@ pub(crate) fn node_passes_rls(
         return false;
     };
     crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db),
+        Some(&runtime.inner.db.snapshot()),
         entity,
         filter,
         collection,
@@ -245,7 +245,7 @@ pub(crate) fn edge_passes_rls(
         return false;
     };
     crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db),
+        Some(&runtime.inner.db.snapshot()),
         entity,
         filter,
         collection,
@@ -378,7 +378,15 @@ fn collect_join_side_policy(
     use reddb_rql::ast::{Filter, QueryExpr};
     match expr {
         QueryExpr::Table(t) => {
-            if !runtime.inner.rls_enabled_tables.read().contains(&t.table) {
+            if matches!(
+                t.source,
+                Some(
+                    reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Unnest { .. }
+                        | reddb_rql::ast::TableSource::Recursive { .. }
+                )
+            ) || !runtime.inner.rls_enabled_tables.read().contains(&t.table)
+            {
                 return true;
             }
             let role = frame.identity().map(|(_, role)| role);

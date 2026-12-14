@@ -247,6 +247,16 @@ impl GroupCommit {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
+                #[cfg(windows)]
+                if remaining <= Duration::from_millis(2) {
+                    // Windows `Condvar::wait_timeout` rounds sub-ms waits up to
+                    // the 15.625 ms system timer quantum. Yield briefly instead
+                    // so concurrent writers coalesce within the exact microsecond window.
+                    drop(state);
+                    std::thread::yield_now();
+                    state = lock(&self.state);
+                    continue;
+                }
                 let (next, timeout) = self
                     .changed
                     .wait_timeout(state, remaining)

@@ -13,13 +13,9 @@
     formatKpiDelta,
   } from "./core/kpi-card";
   import type { KpiCardContract } from "./core/contracts/kpicard";
+  import { Button } from "@reddb-io/design-system/base";
   import type { Snippet } from "svelte";
-  import { warnDeprecated } from "@reddb-io/design-system/base";
-  import {
-    kpiCard,
-    type DeprecatedKpiCardTone,
-    type KpiCardTone,
-  } from "./kpi-card.variants";
+  import { kpiCard } from "./kpi-card.variants";
 
   interface Props extends KpiCardContract {
     /** Optional chart content, normally a Sparkline imported by the caller. */
@@ -37,6 +33,7 @@
     description,
     polarity = "higher-is-better",
     tone = "neutral",
+    action,
     sparkline,
     class: className = "",
   }: Props = $props();
@@ -50,16 +47,6 @@
   const styles = $derived(
     kpiCard({ tone, sentiment, trend: Boolean(sparkline) }),
   );
-
-  $effect(() => {
-    if (tone === "brand") {
-      warnDeprecated(
-        "KpiCard",
-        'tone="brand"',
-        "a tone (neutral, info, success, warning, danger); the accent is an emphasis, not a tone",
-      );
-    }
-  });
 </script>
 
 <section
@@ -117,4 +104,5 @@
       {@render sparkline()}
     </div>
   {/if}
+  {#if action}<div data-kpi-action class={styles.action()}><Button size="sm" variant="secondary" onclick={action.onselect}>{action.label}</Button></div>{/if}
 </section>

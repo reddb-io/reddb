@@ -560,7 +560,7 @@ impl ServerlessWalArchive {
         let staged = runtime.stage_serverless_generation()?;
         let nonce = format!(
             "{:x}{:x}",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -1210,9 +1210,9 @@ impl Drop for StagedGeneration {
 
 fn staging_dir() -> std::io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = reddb_file::host::temp_dir().join(format!(
         "reddb-generation-{}-{}-{}",
-        std::process::id(),
+        reddb_file::host::instance_id(),
         unix_ms_now(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -1262,7 +1262,7 @@ impl RedDBRuntime {
     pub(crate) fn stage_serverless_generation(&self) -> RedDBResult<StagedGeneration> {
         let data_path = self
             .inner
-            .db
+            .db.snapshot()
             .path()
             .ok_or_else(|| {
                 RedDBError::InvalidOperation("serverless generations need a local data path".into())
@@ -1273,7 +1273,7 @@ impl RedDBRuntime {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let wal_path = store.commit_wal_path().ok_or_else(|| {
             RedDBError::InvalidOperation("serverless generations need the commit WAL".into())
         })?;
@@ -1376,7 +1376,7 @@ impl RedDBRuntime {
     /// excludes reads through a second handle while the writer holds it).
     fn copy_main_data_file(&self, source: &Path, target: &Path) -> RedDBResult<()> {
         use reddb_file::VfsFile;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if let Some(pager) = store.pager() {
             pager
                 .with_file(|file| -> std::io::Result<()> {

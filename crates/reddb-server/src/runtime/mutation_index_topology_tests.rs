@@ -988,6 +988,7 @@ fn create_index(
             .execute_create_index(
                 &sql,
                 &reddb_rql::ast::CreateIndexQuery {
+                    concurrently: false,
                     name: name.to_string(),
                     table: collection.to_string(),
                     columns: vec!["record_key".to_string()],
@@ -1582,4 +1583,190 @@ fn assert_savepoint_journal_available(block_publication: bool) {
     runtime
         .execute_query("COMMIT")
         .expect("transaction still usable after savepoint undo");
+}
+
+#[test]
+fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
+    use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    use crate::RedDBOptions;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let options = RedDBOptions::persistent(directory.path().join("online.rdb"));
+    let sql = "CREATE INDEX CONCURRENTLY IF NOT EXISTS by_score ON scores (score)";
+    let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+    set_current_connection_id(94001);
+    for statement in [
+        "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)",
+        "INSERT INTO scores (id, score) VALUES (1, 10), (2, 20), (3, 30)",
+    ] {
+        runtime.execute_query(statement).expect(statement);
+    }
+    let (started, paused) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Mutex::new(release);
+    *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
+        started.send(()).expect("notify writer");
+        release
+            .lock()
+            .expect("release receiver")
+            .recv_timeout(TIMEOUT)
+            .expect("writer committed before publication");
+    }));
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            set_current_connection_id(94002);
+            let result = runtime.execute_query(sql);
+            clear_current_connection_id();
+            result
+        });
+        paused
+            .recv_timeout(TIMEOUT)
+            .expect("builder paused after first posting");
+        assert!(!runtime
+            .index_store_ref()
+            .list_indices("scores")
+            .iter()
+            .any(|idx| idx.name == "by_score"));
+        for statement in [
+            "BEGIN",
+            "INSERT INTO scores (id, score) VALUES (4, 40)",
+            "UPDATE scores SET score = 99 WHERE id = 1",
+            "DELETE FROM scores WHERE id = 2",
+            "COMMIT",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+        resume.send(()).expect("writer finished during build");
+        build.join().expect("builder thread").expect("publish");
+    });
+    *runtime.index_store_ref().before_build.lock() = None;
+    runtime.execute_query(sql).expect("idempotent build");
+    for key in [30i64, 40, 99] {
+        assert_eq!(
+            runtime
+                .index_store_ref()
+                .hash_lookup("scores", "by_score_hash", &key.to_le_bytes())
+                .expect("physical index")
+                .len(),
+            1
+        );
+    }
+    let verify = |db: &RedDBRuntime| {
+        for (key, count) in [(10, 0), (20, 0), (30, 1), (40, 1), (99, 1)] {
+            assert_eq!(
+                db.execute_query(&format!("SELECT * FROM scores WHERE score = {key}"))
+                    .expect("indexed read")
+                    .result
+                    .records
+                    .len(),
+                count,
+                "score {key}"
+            );
+        }
+    };
+    verify(&runtime);
+    runtime.execute_query("BEGIN").expect("begin");
+    assert!(runtime
+        .execute_query(sql)
+        .expect_err("autocommit required")
+        .to_string()
+        .contains("cannot run inside a transaction block"));
+    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen");
+    assert!(reopened
+        .index_store_ref()
+        .list_indices("scores")
+        .iter()
+        .any(|idx| idx.name == "by_score"));
+    verify(&reopened);
+    clear_current_connection_id();
+}
+
+#[test]
+fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("grouped_pk.rdb");
+    let options = crate::RedDBOptions::persistent(&db_path)
+        .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+        .expect("cluster preset")
+        .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+    let runtime = Arc::new(RedDBRuntime::with_options(options.clone()).expect("open runtime"));
+    runtime
+        .execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, val TEXT)")
+        .expect("create pk table");
+
+    let before_fsyncs = runtime.db().store().wal_fsync_count();
+    let workers = 8usize;
+    let per_worker = 16usize;
+    let total_rows = workers * per_worker;
+    let start = Arc::new(Barrier::new(workers));
+
+    std::thread::scope(|scope| {
+        for w in 0..workers {
+            let rt = Arc::clone(&runtime);
+            let barrier = Arc::clone(&start);
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..per_worker {
+                    let id = (w * 1000 + i + 1) as i64;
+                    rt.execute_query(&format!(
+                        "INSERT INTO items (id, val) VALUES ({id}, 'v-{id}')"
+                    ))
+                    .expect("concurrent pk insert");
+                }
+            });
+        }
+    });
+
+    let after_fsyncs = runtime.db().store().wal_fsync_count();
+    let issued_fsyncs = after_fsyncs.saturating_sub(before_fsyncs);
+    assert!(
+        issued_fsyncs > 0 && issued_fsyncs < total_rows as u64,
+        "expected paged WAL group commit to coalesce fsyncs under 8 concurrent PK writers (issued {issued_fsyncs} fsyncs for {total_rows} commits)"
+    );
+
+    // Uniqueness must remain strictly enforced under concurrent duplicate PKs.
+    let dup_barrier = Arc::new(Barrier::new(4));
+    let mut dup_ok = 0usize;
+    let mut dup_err = 0usize;
+    let dup_results: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let rt = Arc::clone(&runtime);
+                let b = Arc::clone(&dup_barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    rt.execute_query("INSERT INTO items (id, val) VALUES (999999, 'race')")
+                        .is_ok()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for ok in dup_results {
+        if ok {
+            dup_ok += 1;
+        } else {
+            dup_err += 1;
+        }
+    }
+    assert_eq!(dup_ok, 1, "exactly one duplicate PK insert may succeed");
+    assert_eq!(dup_err, 3, "all competing duplicate PK inserts must fail");
+
+    // Drop without checkpointing and reopen from WAL to prove 100% durability.
+    drop(runtime);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen from WAL");
+    let count = reopened
+        .execute_query("SELECT COUNT(*) FROM items")
+        .expect("count after reopen");
+    let total = match count.result.records[0].iter_fields().next().map(|(_, v)| v) {
+        Some(reddb_types::Value::Integer(n) | reddb_types::Value::BigInt(n)) => *n as usize,
+        Some(reddb_types::Value::UnsignedInteger(n)) => *n as usize,
+        other => panic!("unexpected count value: {other:?}"),
+    };
+    assert_eq!(total, total_rows + 1, "every grouped commit must survive reopen");
 }

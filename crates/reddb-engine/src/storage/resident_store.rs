@@ -27,6 +27,8 @@ pub struct ResidentStore {
     /// Whether the paged registry on page 1 must be rewritten before the next flush.
     #[doc(hidden)]
     pub paged_registry_dirty: AtomicBool,
+    /// Monotonic reader floor for snapshots of databases that use foreign keys.
+    pub foreign_keys_required: AtomicBool,
     /// Counts how often `unindex_cross_refs_batch` took the read-only fast
     /// path (no inbound refs, no outbound refs for any deleted id) and so
     /// avoided acquiring the `cross_refs` / `reverse_refs` write locks.
@@ -37,6 +39,11 @@ pub struct ResidentStore {
     /// Global entity ID counter
     #[doc(hidden)]
     pub next_entity_id: AtomicU64,
+    /// Optional 16-bit node namespace prefix (`prefix << 48`) for multi-writer
+    /// sharded clusters so concurrent writers on different nodes allocate
+    /// globally disjoint `EntityId`s (`0` in standalone / primary-replica).
+    #[doc(hidden)]
+    pub entity_id_node_prefix: AtomicU64,
     /// Collections by name
     #[doc(hidden)]
     pub collections: RwLock<HashMap<String, Arc<SegmentManager>>>,
@@ -71,8 +78,10 @@ impl ResidentStore {
     pub fn new() -> Self {
         Self {
             paged_registry_dirty: AtomicBool::new(false),
+            foreign_keys_required: AtomicBool::new(false),
             unindex_cross_refs_fast_path: AtomicU64::new(0),
             next_entity_id: AtomicU64::new(1),
+            entity_id_node_prefix: AtomicU64::new(0),
             collections: RwLock::new(HashMap::new()),
             cross_refs: RwLock::new(HashMap::new()),
             reverse_refs: RwLock::new(HashMap::new()),
@@ -83,17 +92,48 @@ impl ResidentStore {
         }
     }
 
+    /// Configure a non-zero 16-bit cluster node prefix (`1..=65535`) so this
+    /// node allocates globally collision-free `EntityId`s (`(tag << 48) | seq`).
+    pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
+        self.entity_id_node_prefix
+            .store(u64::from(node_tag), Ordering::Release);
+    }
+
     pub fn next_entity_id(&self) -> EntityId {
-        EntityId::new(self.next_entity_id.fetch_add(1, Ordering::SeqCst))
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
+        let seq = self.next_entity_id.fetch_add(1, Ordering::SeqCst);
+        if prefix == 0 {
+            EntityId::new(seq)
+        } else {
+            EntityId::new((prefix << 48) | (seq & 0x0000_FFFF_FFFF_FFFF))
+        }
     }
 
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
         let start = self.next_entity_id.fetch_add(n, Ordering::SeqCst);
-        start..start + n
+        if prefix == 0 {
+            start..start + n
+        } else {
+            let base = (prefix << 48) | (start & 0x0000_FFFF_FFFF_FFFF);
+            base..base.saturating_add(n)
+        }
     }
 
     pub fn register_entity_id(&self, id: EntityId) {
-        let candidate = id.raw().saturating_add(1);
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
+        let raw = id.raw();
+        if prefix != 0 && (raw >> 48) != prefix {
+            // Replicated entity from a remote cluster owner: never advance
+            // this node's local sequence namespace.
+            return;
+        }
+        let local_raw = if prefix == 0 {
+            raw
+        } else {
+            raw & 0x0000_FFFF_FFFF_FFFF
+        };
+        let candidate = local_raw.saturating_add(1);
         let mut current = self.next_entity_id.load(Ordering::SeqCst);
         while candidate > current {
             match self.next_entity_id.compare_exchange(
@@ -126,7 +166,7 @@ impl ResidentStore {
     }
 
     pub fn remove_from_graph_label_index_batch(&self, collection: &str, entity_ids: &[EntityId]) {
-        if entity_ids.is_empty() {
+        if entity_ids.is_empty() || self.graph_label_index.read().is_empty() {
             return;
         }
         let id_set: std::collections::HashSet<EntityId> = entity_ids.iter().copied().collect();
@@ -614,6 +654,72 @@ impl ResidentStore {
         Ok(())
     }
 
+    pub fn apply_replayed_bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        if entity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<EntityId> = entity_ids.iter().copied().map(EntityId::new).collect();
+        self.entity_cache.remove_many(entity_ids.iter().copied());
+        let missed = manager.set_xmax_batch_growing_in_place(&ids, stamp, branch_epoch);
+        let mut stamped_ids: Vec<EntityId> = if missed.is_empty() {
+            ids
+        } else {
+            let missed_set: std::collections::HashSet<EntityId> = missed.iter().copied().collect();
+            let mut out: Vec<EntityId> = ids
+                .into_iter()
+                .filter(|id| !missed_set.contains(id))
+                .collect();
+            for id in missed {
+                if let Some(mut entity) = manager.try_get(id, usize::MAX)? {
+                    if let Some(epoch) = branch_epoch {
+                        entity.set_branch_xmax(epoch, stamp);
+                    } else {
+                        entity.set_xmax(stamp);
+                    }
+                    manager.update(entity)?;
+                    out.push(id);
+                }
+            }
+            out
+        };
+        stamped_ids.shrink_to_fit();
+        Ok(stamped_ids)
+    }
+
+    pub fn apply_replayed_bulk_delete(
+        &self,
+        collection: &str,
+        entity_ids: &[u64],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        if entity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.entity_cache.remove_many(entity_ids.iter().copied());
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<EntityId> = entity_ids.iter().copied().map(EntityId::new).collect();
+        let deleted_ids = manager.delete_batch(&ids)?;
+        if deleted_ids.is_empty() {
+            return Ok(deleted_ids);
+        }
+        let _ = self.unindex_cross_refs_batch(&deleted_ids);
+        self.remove_from_graph_label_index_batch(collection, &deleted_ids);
+        for &id in &deleted_ids {
+            self.context_index.remove_entity(id);
+        }
+        Ok(deleted_ids)
+    }
+
     pub fn swap_collection_state(
         &self,
         name: &str,
@@ -729,6 +835,27 @@ impl super::store_wal::StoreReplayTarget for ResidentReplayTarget<'_> {
     }
     fn delete(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
         self.store.apply_replayed_delete(collection, id, || {})
+    }
+    fn bulk_stamp_xmax(
+        &self,
+        collection: &str,
+        stamp: u64,
+        branch_epoch: Option<u64>,
+        entity_ids: &[u64],
+    ) -> Result<(), StoreError> {
+        let _ = self.store.apply_replayed_bulk_stamp_xmax(
+            collection,
+            stamp,
+            branch_epoch,
+            entity_ids,
+        )?;
+        Ok(())
+    }
+    fn bulk_delete(&self, collection: &str, entity_ids: &[u64]) -> Result<(), StoreError> {
+        let _ = self
+            .store
+            .apply_replayed_bulk_delete(collection, entity_ids)?;
+        Ok(())
     }
     fn refresh(&self, collection: &str, records: &[Vec<u8>]) -> Result<(), StoreError> {
         let (manager, prepared) = self.store.prepare_replayed_refresh_collection(

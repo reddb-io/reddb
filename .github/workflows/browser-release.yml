@@ -1,93 +1,76 @@
-name: Release RedDB Browser
+name: Build and verify RedDB Browser
 
 on:
-  push:
-    tags: ["browser-v*"]
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-
-concurrency:
-  group: browser-release-${{ github.ref }}
-  cancel-in-progress: false
-
-env:
-  CARGO_INCREMENTAL: 0
-  CARGO_BUILD_JOBS: 2
+  contents: read
 
 jobs:
-  publish:
-    if: startsWith(github.ref, 'refs/tags/')
-    name: Build, verify and publish Browser package
+  package:
+    name: Verify packed WebAssembly engines and portable runtimes
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
-        with:
-          targets: wasm32-unknown-unknown
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
           version: 9.15.0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
-          registry-url: https://registry.npmjs.org
-      - name: Verify release identity
-        run: |
-          node --input-type=module <<'JS'
-          import { readFileSync } from 'node:fs'
-          const pkg = JSON.parse(readFileSync('packages/browser/package.json'))
-          if (process.env.GITHUB_REF_NAME !== `browser-v${pkg.version}` || !/^\d+\.\d+\.\d+$/.test(pkg.version) || pkg.publishConfig.tag !== 'latest' || pkg.private) {
-            throw new Error('Browser releases require a matching stable package version, latest channel and browser-v tag')
-          }
-          JS
-      - name: Install build dependencies
-        run: |
-          pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser
-      - name: Install checksummed wasm-bindgen
+      - name: Match the release plan and check workspace versions
         env:
-          BINDGEN_SHA256: ceb6f0b9fea9d2868f258215a1d7f86a4c28330a0d64432cc7d53674618772d6
+          VERSION: ${{ inputs.version }}
         run: |
-          archive="$RUNNER_TEMP/wasm-bindgen.tar.gz"
-          curl --fail --location --retry 3 --output "$archive" https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.120/wasm-bindgen-0.2.120-x86_64-unknown-linux-musl.tar.gz
-          printf '%s  %s\n' "$BINDGEN_SHA256" "$archive" | sha256sum --check -
-          tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP"
-          printf '%s\n' "$RUNNER_TEMP/wasm-bindgen-0.2.120-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
-      - name: Build bundled JS, worker and WASM
-        run: pnpm --filter @reddb-io/browser build
-      - name: Pack immutable release asset
+          if [[ -n "$VERSION" ]]; then
+            node -e "const fs=require('node:fs');const p=require('./package.json');p.version=process.env.VERSION;fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
+            node scripts/sync-version.js
+          fi
+          bash scripts/check-versions.sh
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser
+      - uses: ./.github/actions/build-browser
+      - name: Type-check the offline SDK with the browser HTTP client
+        working-directory: packages/browser
+        run: pnpm exec tsc --noEmit --strict --module nodenext --target es2022 --ignoreConfig test/sync-types.mts
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.1'
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: '2.9.8'
+      - name: Verify the packed SDK on Node.js, Bun and Deno
         working-directory: packages/browser
         run: |
-          mkdir -p "$RUNNER_TEMP/browser-dist"
+          mkdir -p "$RUNNER_TEMP/browser-dist" "$RUNNER_TEMP/portable"
           npm pack --pack-destination "$RUNNER_TEMP/browser-dist"
-          cd "$RUNNER_TEMP/browser-dist"
-          sha256sum *.tgz > SHA256SUMS
-      - name: Publish GitHub release
+          tar -xzf "$RUNNER_TEMP/browser-dist/"*.tgz -C "$RUNNER_TEMP/browser-dist"
+          cp test/portable.mjs "$RUNNER_TEMP/portable"
+          cd "$RUNNER_TEMP/portable"
+          npm install --offline --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP/browser-dist/"*.tgz
+          node portable.mjs
+          bun portable.mjs
+          deno run --no-lock --node-modules-dir=manual --allow-read=node_modules portable.mjs
+      - name: Check offline note conflicts and the precompiled engine in workerd
+        working-directory: packages/browser
+        run: |
+          node --test test/offline-notes.test.mjs
+          pnpm exec workerd test examples/edge/test.capnp
+      - name: Verify browser compatibility and the embedded engines
+        working-directory: packages/browser
         env:
-          GH_TOKEN: ${{ github.token }}
+          REDDB_BROWSER_DIST: ${{ runner.temp }}/browser-dist/package
         run: |
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/browser-dist/"* --latest=false --title "RedDB Browser ${GITHUB_REF_NAME#browser-v}" --notes-file packages/browser/RELEASE.md --verify-tag
-      - name: Publish npm latest channel
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo '::error::NPM_TOKEN is required to publish @reddb-io/browser'
-            exit 1
-          fi
-          npm publish "$RUNNER_TEMP/browser-dist/"*.tgz --tag latest --access public --provenance
-      - name: Verify registry visibility
-        run: |
-          version=$(node -p "JSON.parse(require('node:fs').readFileSync('packages/browser/package.json')).version")
-          # New packages remain unavailable while npm processes the upload.
-          for attempt in $(seq 1 30); do
-            if npm view "@reddb-io/browser@$version" version dist.integrity dist.tarball --json --prefer-online; then
-              exit 0
-            fi
-            sleep 10
-          done
-          echo '::error::Published Browser package is still unavailable from npm'
-          exit 1
+          pnpm exec playwright install --with-deps --only-shell chromium firefox webkit
+          REDDB_BROWSER_BROWSERS=firefox,webkit node --test --test-name-pattern='probe the packed' test/session.test.mjs
+          REDDB_BROWSER_BROWSERS=chromium node --test test/session.test.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: browser-package
+          path: ${{ runner.temp }}/browser-dist/*.tgz
+          if-no-files-found: error

@@ -27,6 +27,10 @@ pub const REBOOTSTRAP_READY_EXTENSION: &str = "rebootstrap.ready";
 pub const REBOOTSTRAP_INTENT_LOG_EXTENSION: &str = "rebootstrap.intent.jsonl";
 pub const REBOOTSTRAP_PREVIOUS_EXTENSION: &str = "rebootstrap.previous.rdb";
 pub const PRIMARY_REPLICA_ROOT_EXTENSION: &str = "primary-replica";
+pub const REPLICATION_TERM_FILE_NAME: &str = "replication.term.json";
+pub const ELECTION_LAST_VOTE_FILE_NAME: &str = "election.lastvote.json";
+pub const WITNESS_WATERMARK_FILE_NAME: &str = "witness.watermark.json";
+pub const CONTROL_PLANE_LOG_FILE_NAME: &str = "control_plane.log.json";
 pub const LEGACY_LOGICAL_SLOTS_SUFFIX: &str = "logical.slots.json";
 pub const LEGACY_LOGICAL_SLOTS_TEMP_EXTENSION: &str = "logical.slots.tmp";
 pub const LEGACY_AUDIT_LOG_FILE_NAME: &str = ".audit.log";
@@ -123,9 +127,7 @@ impl StorageLayout {
     /// Default audit-log destination for this tier, before any override.
     pub fn default_audit_log_in(self, support_dir: &Path) -> LogDestination {
         match self {
-            Self::Performance | Self::Max => {
-                LogDestination::File(support_dir.join("logs").join("audit.log"))
-            }
+            Self::Performance | Self::Max => LogDestination::File(audit_log_path_in(support_dir)),
             Self::Minimal | Self::Standard => LogDestination::Stderr,
         }
     }
@@ -379,6 +381,11 @@ pub fn sidecar_file_name(path: &Path, extension: &str) -> String {
         .and_then(|name| name.to_str())
         .unwrap_or(DEFAULT_DATABASE_FILE_NAME)
         .to_string()
+}
+
+/// Durable audit log inside a store's support directory.
+pub fn audit_log_path_in(support_dir: &Path) -> PathBuf {
+    support_dir.join("logs").join("audit.log")
 }
 
 pub fn support_dir_for(data_path: &Path) -> PathBuf {
@@ -743,6 +750,50 @@ pub fn rebootstrap_previous_path(data_path: &Path) -> PathBuf {
 
 pub fn primary_replica_root(data_path: &Path) -> PathBuf {
     data_path.with_extension(PRIMARY_REPLICA_ROOT_EXTENSION)
+}
+
+/// Durable term-fence file for a data node. Stored outside the `.rdb` file
+/// under `primary_replica_root` so an online rebootstrap snapshot restore can
+/// never roll back an adopted replication term.
+pub fn replication_term_path(data_path: &Path) -> PathBuf {
+    primary_replica_root(data_path).join(REPLICATION_TERM_FILE_NAME)
+}
+
+/// Durable last-vote file for a data node participating in supervisor elections.
+/// Stored alongside [`replication_term_path`] outside `.rdb` so snapshot
+/// replacement never forgets a granted vote.
+pub fn election_last_vote_path(data_path: &Path) -> PathBuf {
+    primary_replica_root(data_path).join(ELECTION_LAST_VOTE_FILE_NAME)
+}
+
+/// Durable monotonic commit-watermark sidecar for a witness node, placed beside
+/// its `last_vote_path`.
+pub fn witness_watermark_path(last_vote_path: &Path) -> PathBuf {
+    sibling_path(last_vote_path, WITNESS_WATERMARK_FILE_NAME)
+}
+
+/// Durable control-plane consensus log for a data node, stored under
+/// `primary_replica_root` alongside the term and last-vote files so snapshot
+/// replacement never truncates committed control-plane metadata.
+pub fn control_plane_log_path(data_path: &Path) -> PathBuf {
+    primary_replica_root(data_path).join(CONTROL_PLANE_LOG_FILE_NAME)
+}
+
+/// Durable control-plane consensus log sidecar for a witness node, placed
+/// beside its `last_vote_path`.
+pub fn witness_control_plane_log_path(last_vote_path: &Path) -> PathBuf {
+    sibling_path(last_vote_path, CONTROL_PLANE_LOG_FILE_NAME)
+}
+
+/// Canonical supervisor-only state file paths for a witness directory
+/// (`--role witness`, zero `.rdb` database artifacts).
+pub fn witness_last_vote_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(ELECTION_LAST_VOTE_FILE_NAME)
+}
+
+/// Canonical durable term file inside a witness state directory.
+pub fn witness_term_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(REPLICATION_TERM_FILE_NAME)
 }
 
 pub fn legacy_logical_slots_path(data_path: &Path) -> PathBuf {

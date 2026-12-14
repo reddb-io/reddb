@@ -27,13 +27,17 @@ impl DurableLogicalRecord {
     fn decode(payload: String) -> Result<Self, String> {
         let bytes = payload.into_bytes();
         let record = ChangeRecord::decode(&bytes)?;
-        let is_kv_create = record.operation == ChangeOperation::Transaction
-            && record.metadata.as_ref().and_then(|value| value.as_str())
-                == Some(ChangeOperation::CreateKv.as_wire_str());
+        let is_catalog_create = record.operation == ChangeOperation::Transaction
+            && record
+                .metadata
+                .as_ref()
+                .and_then(|value| value.as_str())
+                .and_then(ChangeOperation::from_wire_str)
+                .is_some_and(ChangeOperation::is_catalog_create);
         Ok(Self {
             lsn: record.lsn,
             bytes,
-            catalog_transaction: is_kv_create.then_some(record),
+            catalog_transaction: is_catalog_create.then_some(record),
         })
     }
 }
@@ -130,8 +134,69 @@ impl PendingLogicalChanges {
 }
 
 impl RedDBRuntime {
+    /// Under the store publication fence, an explicit transaction with logical
+    /// changes consumes exactly one LSN. Its receipt can be included in that
+    /// same transaction before the outbox is written.
+    pub(crate) fn next_logical_transaction_lsn(&self) -> RedDBResult<Option<u64>> {
+        self.primary_replication()
+            .map(|_| {
+                assert!(self
+                    .db()
+                    .store()
+                    .vault_publication_lock
+                    .is_owned_by_current_thread());
+                self.inner
+                    .logical_allocated_lsn
+                    .load(Ordering::Acquire)
+                    .checked_add(1)
+                    .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))
+            })
+            .transpose()
+    }
+
     pub(super) fn stage_or_publish_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         self.stage_logical_record(record, false)
+    }
+
+    /// Stage or publish a batch of logical replication records in a single
+    /// outbox commit and a single `.redwal` / `LogicalWalSpool` durability
+    /// barrier instead of paying N per-row outbox + WAL syncs.
+    pub(super) fn stage_or_publish_logical_records(
+        &self,
+        mut records: Vec<ChangeRecord>,
+    ) -> RedDBResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if records.len() == 1 {
+            return self.stage_or_publish_logical_record(records.pop().unwrap());
+        }
+        for record in &mut records {
+            self.capture_publication(record);
+        }
+        if let Some(xid) = self
+            .current_xid()
+            .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
+        {
+            let mut pending = self.inner.pending_logical_records.lock();
+            let entry = pending.entry(current_connection_id()).or_default();
+            for record in records {
+                entry.push(xid, record)?;
+            }
+            return Ok(());
+        }
+        if self.primary_replication().is_none() {
+            return Ok(());
+        }
+        let store = self.inner.db.snapshot().store();
+        let _storage = store.vault_publication_lock.lock();
+        let _publication = self.inner.logical_publication.lock();
+        self.persist_logical_outbox(records, 0, DeferredStoreWalActions::default())?;
+        self.recover_transactional_replication().map_err(|error| {
+            RedDBError::Internal(format!(
+                "commit is locally durable; replication publication is pending: {error}"
+            ))
+        })
     }
 
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
@@ -143,7 +208,40 @@ impl RedDBRuntime {
         self.stage_logical_record(record, defer)
     }
 
-    fn stage_logical_record(&self, record: ChangeRecord, defer: bool) -> RedDBResult<()> {
+    #[cfg(target_family = "wasm")]
+    fn capture_publication(&self, _record: &mut ChangeRecord) {}
+
+    #[cfg(not(target_family = "wasm"))]
+    fn capture_publication(&self, record: &mut ChangeRecord) {
+        if self.primary_replication().is_none() || record.collection.is_empty() {
+            return;
+        }
+        let Some(contract) = self.db().collection_contract_arc(&record.collection) else {
+            return;
+        };
+        if contract.pg_publications.is_empty() {
+            return;
+        }
+        if let Some(def) = &contract.table_def {
+            record.publication = Some(reddb_wire::replication::change_record::PublishedRelation {
+                names: contract.pg_publications.clone(),
+                columns: contract
+                    .declared_columns
+                    .iter()
+                    .map(|col| {
+                        (
+                            col.name.clone(),
+                            crate::wire::postgres::pg_type_oid(&col.data_type),
+                            def.primary_key.contains(&col.name),
+                        )
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    fn stage_logical_record(&self, mut record: ChangeRecord, defer: bool) -> RedDBResult<()> {
+        self.capture_publication(&mut record);
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
@@ -156,10 +254,10 @@ impl RedDBRuntime {
                 .or_default()
                 .push(xid, record);
         }
-        if self.inner.db.replication.is_none() {
+        if self.primary_replication().is_none() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
         // This path also retains already-running autocommits when an earlier
@@ -175,12 +273,46 @@ impl RedDBRuntime {
         })
     }
 
+    pub(super) fn stage_published_delete(
+        &self,
+        collection: &str,
+        id: EntityId,
+        key: Vec<(String, String)>,
+    ) -> RedDBResult<()> {
+        let xid = self
+            .current_xid()
+            .expect("transactional delete has a writer");
+        let mut record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: 0,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::Delete,
+            collection: collection.to_string(),
+            entity_id: id.raw(),
+            entity_kind: "entity".into(),
+            entity_bytes: None,
+            metadata: None,
+            publication: None,
+            old_key: Some(key),
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.capture_publication(&mut record);
+        self.inner
+            .pending_logical_records
+            .lock()
+            .entry(current_connection_id())
+            .or_default()
+            .push(xid, record)
+    }
+
     pub(super) fn commit_transactional_replication(
         &self,
         connection_id: u64,
         actions: DeferredStoreWalActions,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let pending = self
             .inner
             .pending_logical_records
@@ -196,8 +328,17 @@ impl RedDBRuntime {
             .filter(|(xid, _)| !self.snapshot_manager().is_aborted(*xid))
             .collect();
         let mut outbox_xid = retained.first().map(|(xid, _)| *xid).unwrap_or(0);
+        // Published deletes were staged at the mutation, in statement order. Other
+        // tombstones (including KV and queues) still arrive through the commit list.
+        let staged_deletes: std::collections::HashSet<_> = retained
+            .iter()
+            .filter(|(_, record)| {
+                record.operation == ChangeOperation::Delete && record.old_key.is_some()
+            })
+            .map(|(xid, record)| (*xid, record.collection.clone(), record.entity_id))
+            .collect();
         let mut records: Vec<_> = retained.into_iter().map(|(_, record)| record).collect();
-        if self.inner.db.replication.is_some() {
+        if self.primary_replication().is_some() {
             for (collection, id, xid, _, _) in self
                 .inner
                 .pending_tombstones
@@ -218,6 +359,9 @@ impl RedDBRuntime {
                     id.raw(),
                     "entity",
                 );
+                if staged_deletes.contains(&(*xid, collection.clone(), id.raw())) {
+                    continue;
+                }
                 records.push(ChangeRecord {
                     term: self.current_replication_term(),
                     lsn: cdc_lsn,
@@ -228,6 +372,8 @@ impl RedDBRuntime {
                     entity_kind: "entity".into(),
                     entity_bytes: None,
                     metadata: None,
+                    publication: None,
+                    old_key: None,
                     refresh_records: None,
                     range_id: None,
                     ownership_epoch: None,
@@ -248,7 +394,7 @@ impl RedDBRuntime {
         outbox_xid: u64,
         mut actions: DeferredStoreWalActions,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         if records.is_empty() {
             return store
@@ -285,13 +431,14 @@ impl RedDBRuntime {
         if outbox_xid != 0
             && payloads.iter().any(|payload| {
                 payload.len().saturating_mul(2).saturating_add(96)
-                    > crate::grpc::RedDBGrpcServer::max_message_bytes().saturating_sub(64 * 1024)
+                    > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
             })
         {
             return Err(RedDBError::InvalidOperation(
                 "transaction exceeds replication transport limit; ROLLBACK is required".into(),
             ));
         }
+        let last = records.last().expect("nonempty outbox").lsn;
         let payload = crate::serde_json::to_string(&payloads)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         let mut outbox = UnifiedEntity::new(
@@ -302,7 +449,7 @@ impl RedDBRuntime {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
                         ("value".into(), reddb_types::Value::text(payload)),
@@ -310,23 +457,58 @@ impl RedDBRuntime {
                             "cdc_lsn".into(),
                             reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
                         ),
+                        ("last_lsn".into(), reddb_types::Value::UnsignedInteger(last)),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
         outbox.set_xmin(outbox_xid);
         let action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
+        // Coalesce retirement of already-published outbox frontier rows into
+        // the SAME `.rdb` WAL write so steady-state commits do not pay an
+        // extra synchronous `store.delete(OUTBOX_COLLECTION, previous)` fsync.
+        let mut retired_deletes = Vec::new();
+        if let Some(primary) = self.primary_replication() {
+            let published_head = primary.current_logical_lsn();
+            if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
+                let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                    if !self.snapshot_manager().is_active(entity.xmin) {
+                        if let EntityData::Row(row) = &entity.data {
+                            let is_outbox =
+                                row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY);
+                            let old_last_lsn = row.get_field("last_lsn").and_then(|v| match v {
+                                reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                                _ => None,
+                            });
+                            if is_outbox
+                                && old_last_lsn.is_some_and(|old_lsn| old_lsn <= published_head)
+                            {
+                                retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                                    collection: OUTBOX_COLLECTION.into(),
+                                    entity_id: entity.id.raw(),
+                                });
+                            }
+                        }
+                    }
+                    true
+                });
+            }
+        }
         // The caller holds the checkpoint fence. Install the outbox privately,
-        // then persist it together with the transaction's data in one batch.
+        // then persist it together with the transaction's data and any
+        // already-published outbox retirements in one atomic WAL batch.
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
             .apply_replayed_action(&action, true)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         actions.push(action);
+        for delete_action in &retired_deletes {
+            actions.push(delete_action.clone());
+        }
         replication_crash_point("before_wal");
         if let Err(error) = store.append_deferred_store_wal_actions(actions) {
             store
@@ -340,7 +522,11 @@ impl RedDBRuntime {
                 .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
             return Err(RedDBError::Internal(error.to_string()));
         }
-        let last = records.last().expect("nonempty outbox").lsn;
+        // Apply retired outbox deletes in memory only after the atomic WAL
+        // batch containing the replacement frontier has succeeded.
+        for delete_action in &retired_deletes {
+            let _ = store.apply_replayed_action(delete_action, true);
+        }
         self.inner
             .logical_allocated_lsn
             .store(last, Ordering::Release);
@@ -362,49 +548,72 @@ impl RedDBRuntime {
         contract: crate::physical::CollectionContract,
         tenant: Option<String>,
     ) -> RedDBResult<()> {
-        crate::replication::logical::kv_catalog_already_installed(
-            &self.inner.db,
-            &contract,
-            tenant.as_deref(),
-        )?;
+        self.create_replicated_catalog(ChangeOperation::CreateKv, contract, tenant.map(Into::into))
+    }
+
+    pub(super) fn create_replicated_tenant_table(
+        &self,
+        contract: crate::physical::CollectionContract,
+        options: crate::replication::logical::CatalogCreateOptions,
+    ) -> RedDBResult<()> {
+        let metadata = ::serde_json::to_value(options)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.create_replicated_catalog(ChangeOperation::CreateTenantTable, contract, Some(metadata))
+    }
+
+    fn create_replicated_catalog(
+        &self,
+        operation: ChangeOperation,
+        contract: crate::physical::CollectionContract,
+        metadata: Option<reddb_wire::replication::ChangeRecordJsonValue>,
+    ) -> RedDBResult<()> {
+        let entity_kind = if operation == ChangeOperation::CreateKv {
+            "kv"
+        } else {
+            "table_row"
+        };
         let record = ChangeRecord {
             term: self.current_replication_term(),
             lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
-            operation: ChangeOperation::CreateKv,
+            operation,
             collection: contract.name.clone(),
-            entity_kind: "kv".into(),
+            entity_kind: entity_kind.into(),
             entity_id: 0,
             entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
-            metadata: tenant.map(Into::into),
+            metadata,
+            publication: None,
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,
         };
         // Use the same admission ceiling as an ordinary transaction member.
         if record.encode().len() > MAX_PENDING_BYTES {
-            return Err(RedDBError::InvalidOperation(
-                "CREATE KV exceeds replication size limit".into(),
-            ));
+            return Err(RedDBError::InvalidOperation(format!(
+                "{} exceeds replication size limit",
+                operation.as_wire_str()
+            )));
         }
+        crate::replication::logical::validate_catalog_create(&self.inner.db.snapshot(), &record)?;
         // DDL takes effect immediately. Persist its intent under the caller's
         // storage fence before changing the catalog or exposing the logical LSN.
         // Older replicas reject the unknown member inside this known envelope.
         // Store the exact envelope that will be published, including on retry.
         let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
             .with_term(record.term);
-        envelope.metadata = Some(ChangeOperation::CreateKv.as_wire_str().into());
+        envelope.metadata = Some(operation.as_wire_str().into());
         self.persist_logical_outbox(vec![envelope], 0, DeferredStoreWalActions::default())?;
         self.recover_transactional_replication()?;
         if self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_collection(&record.collection)
             .is_none()
         {
             // An earlier open transaction can temporarily block publication.
-            crate::replication::logical::apply_create_kv(&self.inner.db, &record)?;
+            crate::replication::logical::apply_catalog_create(&self.inner.db.snapshot(), &record)?;
         }
         Ok(())
     }
@@ -413,7 +622,7 @@ impl RedDBRuntime {
         &self,
         records: impl Iterator<Item = DurableLogicalRecord>,
     ) -> RedDBResult<()> {
-        let Some(primary) = &self.inner.db.replication else {
+        let Some(primary) = self.primary_replication() else {
             return Ok(());
         };
         let head = primary.current_logical_lsn();
@@ -435,7 +644,7 @@ impl RedDBRuntime {
                 if record.lsn > primary.current_logical_lsn() {
                     use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
                     LogicalChangeApplier::apply_record(
-                        &self.inner.db,
+                        &self.inner.db.snapshot(),
                         catalog,
                         ApplyMode::Restore,
                     )?;
@@ -455,11 +664,11 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(super) fn recover_transactional_replication(&self) -> RedDBResult<()> {
-        if self.inner.db.replication.is_none() {
+    pub(crate) fn recover_transactional_replication(&self) -> RedDBResult<()> {
+        if self.primary_replication().is_none() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
@@ -554,6 +763,102 @@ fn replication_crash_point(point: &str) {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn published_keys_survive_reopen_and_private_updates_keep_the_legacy_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keys.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .unwrap()
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            for table in ["items", "private_items"] {
+                rt.execute_query(&format!(
+                    "CREATE TABLE {table} (tenant_id TEXT, id INT, PRIMARY KEY (tenant_id,id))"
+                ))
+                .unwrap();
+            }
+            rt.db()
+                .change_pg_publication("p", Some(&["items".into()]))
+                .unwrap();
+            for table in ["items", "private_items"] {
+                rt.execute_query(&format!(
+                    "INSERT INTO {table} (tenant_id,id) VALUES ('a',1),('b',1)"
+                ))
+                .unwrap();
+            }
+            for sql in [
+                "BEGIN",
+                "SAVEPOINT s",
+                "UPDATE items SET id=9 WHERE tenant_id='a'",
+                "ROLLBACK TO s",
+                "UPDATE items SET id=2 WHERE tenant_id='a'",
+                "UPDATE items SET tenant_id='c' WHERE id=2",
+                "DELETE FROM items WHERE tenant_id='c'",
+                "UPDATE private_items SET id=2 WHERE tenant_id='a'",
+                "DELETE FROM private_items WHERE id=2",
+                "COMMIT",
+            ] {
+                rt.execute_query(sql).unwrap();
+            }
+        }
+        let rt = open();
+        let db = rt.db();
+        assert_eq!(
+            db.collection_contract_arc("items").unwrap().pg_publications,
+            ["p"]
+        );
+        let primary = rt.primary_replication().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let mut keys = Vec::new();
+        let mut private_changes = 0;
+        for (_, bytes) in spool.read_since(0, 100).unwrap() {
+            let record = ChangeRecord::decode(&bytes).unwrap();
+            if record.operation != ChangeOperation::Transaction {
+                continue;
+            }
+            for nested in record.refresh_records.unwrap() {
+                let member = ChangeRecord::decode(&nested).unwrap();
+                if member.collection == "items" {
+                    assert_eq!(member.publication.unwrap().names, ["p"]);
+                    if matches!(
+                        member.operation,
+                        ChangeOperation::Update | ChangeOperation::Delete
+                    ) {
+                        keys.push(member.old_key.unwrap());
+                    } else {
+                        assert!(member.old_key.is_none());
+                    }
+                } else if member.collection == "private_items" {
+                    if matches!(
+                        member.operation,
+                        ChangeOperation::Update | ChangeOperation::Delete
+                    ) {
+                        private_changes += 1;
+                    }
+                    assert!(member.old_key.is_none());
+                    assert!(member.publication.is_none());
+                }
+            }
+        }
+        let key = |tenant: &str, id: &str| {
+            vec![
+                ("tenant_id".to_string(), tenant.to_string()),
+                ("id".to_string(), id.to_string()),
+            ]
+        };
+        assert_eq!(keys, vec![key("a", "1"), key("a", "2"), key("c", "2")]);
+        assert_eq!(private_changes, 2);
+    }
 
     #[test]
     fn retained_outbox_keeps_the_original_wire_encoding() {

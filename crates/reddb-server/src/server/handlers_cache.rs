@@ -2,39 +2,21 @@
 //! Application namespaces never address the runtime's internal result cache.
 use super::*;
 use crate::auth::policies::{EvalContext, ResourceRef};
+use crate::presentation::cache::{
+    self, cache_field, cache_fields, cache_hit_json, cache_integer, cache_miss_json,
+    CachePolicyInput, CachePutInput, KEY_BYTES_MAX, NAMESPACE_BYTES_MAX, VALUE_BYTES_MAX,
+};
 use crate::serde_json::JsonDecode;
 use crate::server::handlers_auth::resolve_auth_caller;
 use crate::server::route_catalog::RouteRequest;
-use crate::storage::cache::blob::{
-    BlobCachePolicy, BlobCachePut, CacheError, CachePresence, L1Admission,
-};
+use crate::storage::cache::blob::{BlobCachePolicy, BlobCachePut, CacheError, CachePresence};
 use crate::storage::cache::sweeper::BlobCacheSweeper;
+#[cfg(test)]
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-const VALUE_BYTES_MAX: usize = 1024 * 1024;
-const KEY_BYTES_MAX: usize = 4096;
-const NAMESPACE_BYTES_MAX: usize = 256;
-const TAG_COUNT_MAX: usize = 64;
 const BATCH_ITEMS_MAX: usize = 256;
 const BATCH_VALUE_BYTES_MAX: usize = 8 * 1024 * 1024;
 const BATCH_KEYS_BODY_BYTES_MAX: usize = BATCH_ITEMS_MAX * (KEY_BYTES_MAX + 16);
-
-#[derive(Default)]
-struct CachePolicyInput {
-    ttl_ms: Option<u64>,
-    expires_at_unix_ms: Option<u64>,
-    max_blob_bytes: Option<usize>,
-    l1_admission: Option<String>,
-    priority: Option<u8>,
-    version: Option<u64>,
-}
-
-struct CachePutInput {
-    value: String,
-    ttl_ms: Option<u64>,
-    tags: Vec<String>,
-    policy: CachePolicyInput,
-}
 
 struct CacheTagsInput {
     tags: Vec<String>,
@@ -61,83 +43,6 @@ struct CacheExpiryInput {
     ttl_ms: Option<u64>,
     expires_at_unix_ms: Option<u64>,
     persist: Option<bool>,
-}
-
-fn cache_fields(value: &JsonValue, allowed: &[&str]) -> Result<(), String> {
-    let fields = value.as_object().ok_or("cache body must be an object")?;
-    if fields.keys().any(|name| !allowed.contains(&name.as_str())) {
-        return Err("unknown cache field".into());
-    }
-    Ok(())
-}
-
-fn cache_field<T: JsonDecode>(value: &JsonValue, name: &str) -> Result<Option<T>, String> {
-    value.get(name).cloned().map(T::from_json_value).transpose()
-}
-
-fn cache_integer(value: &JsonValue, name: &str) -> Result<Option<u64>, String> {
-    value
-        .get(name)
-        .map(|number| match number {
-            JsonValue::Integer(number) => {
-                u64::try_from(*number).map_err(|_| "negative cache integer".into())
-            }
-            JsonValue::Number(number)
-                if number.is_finite()
-                    && *number >= 0.0
-                    && number.fract() == 0.0
-                    && *number <= 9_007_199_254_740_991.0 =>
-            {
-                number
-                    .to_string()
-                    .parse::<u64>()
-                    .map_err(|_| "invalid cache integer".into())
-            }
-            _ => Err("invalid cache integer".into()),
-        })
-        .transpose()
-}
-
-impl JsonDecode for CachePutInput {
-    fn from_json_value(value: JsonValue) -> Result<Self, String> {
-        cache_fields(&value, &["value", "ttl_ms", "tags", "policy"])?;
-        Ok(Self {
-            value: cache_field(&value, "value")?.ok_or("cache value is required")?,
-            ttl_ms: cache_integer(&value, "ttl_ms")?,
-            tags: cache_field(&value, "tags")?.unwrap_or_default(),
-            policy: cache_field(&value, "policy")?.unwrap_or_default(),
-        })
-    }
-}
-
-impl JsonDecode for CachePolicyInput {
-    fn from_json_value(value: JsonValue) -> Result<Self, String> {
-        cache_fields(
-            &value,
-            &[
-                "ttl_ms",
-                "expires_at_unix_ms",
-                "max_blob_bytes",
-                "l1_admission",
-                "priority",
-                "version",
-            ],
-        )?;
-        Ok(Self {
-            ttl_ms: cache_integer(&value, "ttl_ms")?,
-            expires_at_unix_ms: cache_integer(&value, "expires_at_unix_ms")?,
-            max_blob_bytes: cache_integer(&value, "max_blob_bytes")?
-                .map(usize::try_from)
-                .transpose()
-                .map_err(|_| "cache size is too large")?,
-            l1_admission: cache_field(&value, "l1_admission")?,
-            priority: cache_integer(&value, "priority")?
-                .map(u8::try_from)
-                .transpose()
-                .map_err(|_| "cache priority is too large")?,
-            version: cache_integer(&value, "version")?,
-        })
-    }
 }
 
 impl JsonDecode for CacheTagsInput {
@@ -237,16 +142,9 @@ impl RedDBServer {
                     return Err(json_error(413, "cache request is too large"));
                 }
                 let input: CachePutInput = cache_json(request.body)?;
+                let value = cache::decode_blob(&input.value)
+                    .map_err(|(code, msg)| json_error(code, msg))?;
                 validate_tags(&input.tags)?;
-                if input.value.len() > VALUE_BYTES_MAX.div_ceil(3) * 4 {
-                    return Err(json_error(413, "cache value is too large"));
-                }
-                let value = STANDARD
-                    .decode(&input.value)
-                    .map_err(|_| json_error(400, "cache value must be standard base64"))?;
-                if value.len() > VALUE_BYTES_MAX {
-                    return Err(json_error(413, "cache value is too large"));
-                }
                 let policy = cache_policy(input.ttl_ms, input.policy)?;
                 let key = cache_segment(key, KEY_BYTES_MAX)?;
                 cache
@@ -294,15 +192,8 @@ impl RedDBServer {
                 for entry in input.entries {
                     validate_cache_text(&entry.key, KEY_BYTES_MAX, false)?;
                     validate_tags(&entry.tags)?;
-                    if entry.value.len() > VALUE_BYTES_MAX.div_ceil(3) * 4 {
-                        return Err(json_error(413, "cache value is too large"));
-                    }
-                    let value = STANDARD
-                        .decode(&entry.value)
-                        .map_err(|_| json_error(400, "cache value must be standard base64"))?;
-                    if value.len() > VALUE_BYTES_MAX {
-                        return Err(json_error(413, "cache value is too large"));
-                    }
+                    let value = cache::decode_blob(&entry.value)
+                        .map_err(|(code, msg)| json_error(code, msg))?;
                     total_bytes = total_bytes.saturating_add(value.len());
                     if total_bytes > BATCH_VALUE_BYTES_MAX {
                         return Err(json_error(413, "cache batch values are too large"));
@@ -480,26 +371,6 @@ fn cache_segment(value: Option<&str>, limit: usize) -> Result<String, HttpRespon
     Ok(value)
 }
 
-fn validate_cache_text(value: &str, limit: usize, allow_empty: bool) -> Result<(), HttpResponse> {
-    if (!allow_empty && value.is_empty())
-        || value.len() > limit
-        || value.chars().any(char::is_control)
-    {
-        return Err(json_error(400, "invalid cache key, namespace or tag"));
-    }
-    Ok(())
-}
-
-fn validate_tags(tags: &[String]) -> Result<(), HttpResponse> {
-    if tags.len() > TAG_COUNT_MAX {
-        return Err(json_error(400, "too many cache tags"));
-    }
-    for tag in tags {
-        validate_cache_text(tag, NAMESPACE_BYTES_MAX, false)?;
-    }
-    Ok(())
-}
-
 fn validate_batch_count(count: usize) -> Result<(), HttpResponse> {
     if count == 0 || count > BATCH_ITEMS_MAX {
         return Err(json_error(
@@ -510,82 +381,23 @@ fn validate_batch_count(count: usize) -> Result<(), HttpResponse> {
     Ok(())
 }
 
-fn cache_hit_json(key: &str, hit: &crate::storage::cache::BlobCacheHit) -> JsonValue {
-    let now_ms = crate::utils::now_unix_millis();
-    let expires_at = hit
-        .expires_at_unix_ms()
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    let ttl_ms = hit
-        .remaining_ttl_ms_at(now_ms)
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    let version = hit
-        .version()
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    crate::json!({
-        "key": key,
-        "value": STANDARD.encode(hit.value()),
-        "size_bytes": hit.value().len(),
-        "expires_at_unix_ms": expires_at,
-        "ttl_ms": ttl_ms,
-        "version": version,
-        "stale": hit.is_stale()
-    })
-}
-
-fn cache_miss_json(key: &str) -> JsonValue {
-    crate::json!({
-        "key": key,
-        "value": JsonValue::Null,
-        "size_bytes": JsonValue::Null,
-        "expires_at_unix_ms": JsonValue::Null,
-        "ttl_ms": JsonValue::Null,
-        "version": JsonValue::Null,
-        "stale": false
-    })
-}
-
 fn cache_json<T: JsonDecode>(body: &[u8]) -> Result<T, HttpResponse> {
     crate::serde_json::from_slice(body).map_err(|_| json_error(400, "invalid cache JSON body"))
+}
+
+fn validate_cache_text(value: &str, limit: usize, allow_empty: bool) -> Result<(), HttpResponse> {
+    cache::validate_cache_text(value, limit, allow_empty).map_err(|msg| json_error(400, msg))
+}
+
+fn validate_tags(tags: &[String]) -> Result<(), HttpResponse> {
+    cache::validate_tags(tags).map_err(|msg| json_error(400, msg))
 }
 
 fn cache_policy(
     ttl_ms: Option<u64>,
     input: CachePolicyInput,
 ) -> Result<BlobCachePolicy, HttpResponse> {
-    if ttl_ms.is_some() && input.ttl_ms.is_some() && ttl_ms != input.ttl_ms {
-        return Err(json_error(400, "conflicting cache TTL values"));
-    }
-    let mut policy = BlobCachePolicy::default().max_blob_bytes(VALUE_BYTES_MAX);
-    if let Some(ttl) = ttl_ms.or(input.ttl_ms) {
-        policy = policy.ttl_ms(ttl);
-    }
-    if let Some(expires) = input.expires_at_unix_ms {
-        policy = policy.expires_at_unix_ms(expires);
-    }
-    if let Some(size) = input.max_blob_bytes {
-        policy = policy.max_blob_bytes(size.min(VALUE_BYTES_MAX));
-    }
-    if let Some(priority) = input.priority {
-        policy = policy.priority(priority);
-    }
-    if let Some(version) = input.version {
-        policy = policy.version(version);
-    }
-    if let Some(admission) = input.l1_admission {
-        policy = policy.l1_admission(match admission.as_str() {
-            "auto" => L1Admission::Auto,
-            "always" => L1Admission::Always,
-            "never" => L1Admission::Never,
-            _ => return Err(json_error(400, "invalid cache L1 admission")),
-        });
-    }
-    Ok(policy)
+    cache::cache_policy(ttl_ms, input).map_err(|msg| json_error(400, msg))
 }
 
 fn cache_error(error: CacheError) -> HttpResponse {

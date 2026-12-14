@@ -13,16 +13,7 @@ use std::mem::{align_of, size_of};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use reddb_types::Value;
-
-// Mirror of the Money struct variant fields — used only to measure layout.
-// Must stay in sync with `Value::Money { asset_code, minor_units, scale }`.
-#[allow(dead_code)]
-struct MoneyLayout {
-    asset_code: String,
-    minor_units: i64,
-    scale: u8,
-}
+use reddb_types::{MoneyValue, Value};
 
 fn main() {
     print_report();
@@ -96,13 +87,13 @@ fn print_report() {
         ("Json", "heap", size_of::<Vec<u8>>()),
         ("Secret", "heap", size_of::<Vec<u8>>()),
         ("Vector", "heap", size_of::<Vec<f32>>()),
-        // heap-allocating variants — String + scalar (32 bytes on x86-64)
-        ("DocRef", "heap", size_of::<String>() + size_of::<u64>()),
-        ("RowRef", "heap", size_of::<String>() + size_of::<u64>()),
-        ("VectorRef", "heap", size_of::<String>() + size_of::<u64>()),
-        // fat variants — struct or two Strings
-        ("Money", "heap", size_of::<MoneyLayout>()),
-        ("KeyRef", "heap", size_of::<(String, String)>()),
+        // heap-allocating variants — Arc<str> + scalar (24 bytes on x86-64)
+        ("DocRef", "heap", size_of::<(Arc<str>, u64)>()),
+        ("RowRef", "heap", size_of::<(Arc<str>, u64)>()),
+        ("VectorRef", "heap", size_of::<(Arc<str>, u64)>()),
+        // boxed rare variants (8 bytes inline pointer on x86-64)
+        ("Money", "heap", size_of::<Box<MoneyValue>>()),
+        ("KeyRef", "heap", size_of::<Box<(String, String)>>()),
     ];
 
     let max_payload = variants.iter().map(|e| e.2).max().unwrap_or(0);

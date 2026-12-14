@@ -4,10 +4,10 @@ use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
     AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType,
-    InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem,
-    UpdateQuery, UpdateTarget,
+    InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem, Span,
+    SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
-use crate::lexer::Token;
+use crate::lexer::{Spanned, Token, TokenRef};
 use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
 use reddb_types::types::Value;
 
@@ -59,7 +59,18 @@ impl<'a> Parser<'a> {
     /// Parse: INSERT INTO table [NODE|EDGE|VECTOR|DOCUMENT|KV] (col1, col2) VALUES (val1, val2), (val3, val4) [RETURNING]
     pub fn parse_insert_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Insert)?;
-        self.expect(Token::Into)?;
+        self.require(&Token::Into)?;
+        let super::InsertRowBuffers {
+            mut table,
+            mut columns,
+            exprs: mut all_value_exprs,
+            values: mut all_values,
+        } = self
+            .insert_rows
+            .take()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        self.advance_to_name(Some(&mut table))?;
         // Issue #789 — Analytics v0 explicitly excludes `INSERT INTO
         // METRIC <path>` as a raw write path (PRD #782 non-goal). Raw
         // samples land in ordinary RedDB collections; the metric
@@ -113,57 +124,71 @@ impl<'a> Parser<'a> {
         // column list.
         let columns = if matches!(entity_type, InsertEntityType::Document) {
             self.parse_document_insert_columns()?
-        } else if matches!(entity_type, InsertEntityType::Row) && self.check(&Token::Values) {
+        } else if matches!(entity_type, InsertEntityType::Row)
+            && matches!(self.peek(), Token::Values | Token::Select)
+        {
             // ADR 0067 (#1710): the bare `INSERT INTO c VALUES (…)` form
             // carries no column list and no model marker. The model is
             // inferred from the catalog at analysis time — an existing
             // document collection routes to document creation — so the
             // parser leaves the column list empty and defers the routing
-            // decision to the runtime.
+            // decision to the runtime. INSERT ... SELECT without a target
+            // list uses positional columns from the declared table.
             Vec::new()
         } else {
-            self.expect(Token::LParen)?;
-            let columns = self.parse_ident_list()?;
+            self.require(&Token::LParen)?;
+            self.advance_to_name(columns.first_mut())?;
+            let columns = self.parse_ident_list_into(columns)?;
             self.expect(Token::RParen)?;
             columns
         };
 
-        // Parse VALUES
-        self.expect(Token::Values)?;
-        let mut all_values = Vec::new();
-        let mut all_value_exprs = Vec::new();
-        loop {
-            self.expect(Token::LParen)?;
-            let row_exprs = self.parse_dml_expr_list()?;
+        let source = if entity_type == InsertEntityType::Row && self.check(&Token::Select) {
+            Some(Box::new(self.parse_select_query()?))
+        } else {
+            self.expect(Token::Values)?;
+            None
+        };
+        let mut row = 0;
+        while source.is_none() {
+            self.require(&Token::LParen)?;
+            if row == all_value_exprs.len() {
+                let width = all_value_exprs.last().map_or(0, Vec::len);
+                all_value_exprs.push(Vec::with_capacity(width));
+            }
+            let row_exprs = &mut all_value_exprs[row];
+            loop {
+                self.parse_insert_value(row_exprs)?;
+                if !self.check(&Token::Comma) {
+                    break;
+                }
+            }
             self.expect(Token::RParen)?;
-            // Tolerate `$N` / `?` placeholders in VALUES rows: fold to
-            // Value::Null and rely on `user_params::bind` to substitute
-            // the caller's values before execution. Issue #355.
-            // Tolerate `$N` / `?` placeholders in VALUES rows: if fold
-            // fails on an expression that contains `Expr::Parameter`,
-            // emit a `Value::Null` placeholder. `user_params::bind`
-            // substitutes the caller-supplied value before execution.
-            // Issue #355.
-            let row_values = row_exprs
-                .iter()
-                .map(|expr| match fold_expr_to_value(expr.clone()) {
-                    Ok(value) => Ok(value),
-                    Err(msg) => {
-                        if crate::sql_lowering::expr_contains_parameter(expr) {
-                            Ok(Value::Null)
-                        } else {
-                            Err(msg)
-                        }
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|msg| ParseError::new(msg, self.position()))?;
-            all_value_exprs.push(row_exprs);
-            all_values.push(row_values);
+            if row == all_values.len() {
+                all_values.push(Vec::with_capacity(row_exprs.len()));
+            }
+            let row_values = &mut all_values[row];
+            for expr in row_exprs.iter() {
+                // Keep the expression for binding. A bare parameter needs no
+                // attempt to fold it (and no temporary error string). #355.
+                let value = match expr {
+                    Expr::Literal { value, .. } => value.clone(),
+                    Expr::Parameter { .. } => Value::Null,
+                    _ => match crate::sql_lowering::fold_insert_template_value(expr.clone()) {
+                        Ok(value) => value,
+                        Err(_) if crate::sql_lowering::expr_contains_parameter(expr) => Value::Null,
+                        Err(msg) => return Err(ParseError::new(msg, self.position())),
+                    },
+                };
+                row_values.push(value);
+            }
+            row += 1;
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
+        all_value_exprs.truncate(row);
+        all_values.truncate(row);
 
         // ADR 0067 (#1709): a document body is an inline strict-JSON
         // literal. Reject the removed quoted-string coercion
@@ -209,6 +234,7 @@ impl<'a> Parser<'a> {
             columns,
             value_exprs: all_value_exprs,
             values: all_values,
+            source,
             on_conflict,
             returning,
             ttl_ms,
@@ -260,7 +286,15 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            OnConflictAction::DoUpdate { assignments }
+            let predicate = if self.consume(&Token::Where)? {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            OnConflictAction::DoUpdate {
+                assignments,
+                predicate,
+            }
         };
         Ok(Some(OnConflictClause { target, action }))
     }
@@ -417,7 +451,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Expect a case-insensitive identifier (error if not found)
-    fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
+    pub(super) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             Ok(())
         } else {
@@ -482,6 +516,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::Update)?;
         let table = self.parse_collection_name()?;
         let target = self.parse_update_target()?;
+        let target_alias = self.parse_dml_relation_alias()?;
         self.expect(Token::Set)?;
 
         let mut assignments = Vec::new();
@@ -524,6 +559,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let source = self.parse_dml_source(Token::From, target_alias)?;
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_filter()?)
         } else {
@@ -589,7 +625,11 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let returning = self.parse_returning_clause()?;
+        let returning = self.parse_returning_clause_for(
+            source
+                .as_ref()
+                .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
+        )?;
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
@@ -600,6 +640,7 @@ impl<'a> Parser<'a> {
 
         Ok(QueryExpr::Update(UpdateQuery {
             table,
+            source,
             target,
             assignment_exprs,
             compound_assignment_ops,
@@ -676,16 +717,25 @@ impl<'a> Parser<'a> {
         self.expect(Token::Delete)?;
         self.expect(Token::From)?;
         let table = self.parse_collection_name()?;
+        let target_alias = self.parse_dml_relation_alias()?;
+        let source = self.parse_dml_source(Token::Using, target_alias)?;
 
         let filter = if self.consume(&Token::Where)? {
-            Some(self.parse_filter()?)
+            let previous = std::mem::replace(&mut self.allow_exists, true);
+            let parsed = self.parse_filter();
+            self.allow_exists = previous;
+            Some(parsed?)
         } else {
             None
         };
 
         let where_expr = filter.as_ref().map(filter_to_expr);
 
-        let returning = self.parse_returning_clause()?;
+        let returning = self.parse_returning_clause_for(
+            source
+                .as_ref()
+                .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
+        )?;
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
@@ -696,6 +746,7 @@ impl<'a> Parser<'a> {
 
         Ok(QueryExpr::Delete(DeleteQuery {
             table,
+            source,
             where_expr,
             filter,
             returning,
@@ -703,10 +754,121 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_dml_relation_alias(&mut self) -> Result<Option<String>, ParseError> {
+        if self.consume(&Token::As)?
+            || matches!(self.peek(), Token::Ident(name) if !name.eq_ignore_ascii_case("SUPPRESS"))
+            || matches!(self.peek(), Token::QuotedIdent(_))
+        {
+            return self.expect_ident().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn parse_dml_source(
+        &mut self,
+        keyword: Token,
+        target_alias: Option<String>,
+    ) -> Result<Option<SqlDmlSource>, ParseError> {
+        if !self.consume(&keyword)? {
+            if target_alias.is_some() {
+                return Err(ParseError::new(
+                    "a target alias requires FROM or USING in this mutation",
+                    self.position(),
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(Some(SqlDmlSource {
+            target_alias,
+            table: self.parse_collection_name()?,
+            alias: self.parse_dml_relation_alias()?,
+            merge_insert: None,
+        }))
+    }
+
+    pub(crate) fn parse_merge_into(&mut self) -> Result<UpdateQuery, ParseError> {
+        self.expect_ident_ci("MERGE")?;
+        self.expect(Token::Into)?;
+        let table = self.parse_collection_name()?;
+        let target_alias = self.parse_dml_relation_alias()?;
+        self.expect(Token::Using)?;
+        let source_table = self.parse_collection_name()?;
+        let source_alias = self.parse_dml_relation_alias()?;
+        self.expect(Token::On)?;
+        let filter = self.parse_filter()?;
+        let where_expr = Some(filter_to_expr(&filter));
+
+        self.expect_ident_ci("WHEN")?;
+        self.expect_ident_ci("MATCHED")?;
+        self.expect_ident_ci("THEN")?;
+        self.expect(Token::Update)?;
+        self.expect(Token::Set)?;
+        let mut assignment_exprs = Vec::new();
+        loop {
+            let column = self.expect_column_ident()?;
+            self.expect(Token::Eq)?;
+            assignment_exprs.push((column, self.parse_expr()?));
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+
+        self.expect_ident_ci("WHEN")?;
+        self.expect(Token::Not)?;
+        self.expect_ident_ci("MATCHED")?;
+        self.expect_ident_ci("THEN")?;
+        self.expect(Token::Insert)?;
+        self.expect(Token::LParen)?;
+        let columns = self.parse_ident_list()?;
+        self.expect(Token::RParen)?;
+        self.expect(Token::Values)?;
+        self.expect(Token::LParen)?;
+        let values = self.parse_dml_expr_list()?;
+        self.expect(Token::RParen)?;
+        if columns.len() != values.len() {
+            return Err(ParseError::new(
+                "MERGE INSERT column and value counts differ",
+                self.position(),
+            ));
+        }
+
+        Ok(UpdateQuery {
+            table,
+            source: Some(SqlDmlSource {
+                target_alias,
+                table: source_table,
+                alias: source_alias,
+                merge_insert: Some(SqlMergeInsert { columns, values }),
+            }),
+            target: UpdateTarget::Rows,
+            compound_assignment_ops: vec![None; assignment_exprs.len()],
+            assignment_exprs,
+            assignments: Vec::new(),
+            where_expr,
+            filter: Some(filter),
+            ttl_ms: None,
+            expires_at_ms: None,
+            with_metadata: Vec::new(),
+            returning: None,
+            claim_limit: None,
+            claim_exact: false,
+            order_by: Vec::new(),
+            limit: None,
+            suppress_events: false,
+        })
+    }
+
     /// Parse optional `RETURNING (* | col [, col ...])` clause.
     /// Returns `None` if no RETURNING token, errors if RETURNING is present
     /// but not followed by `*` or a non-empty column list.
     fn parse_returning_clause(&mut self) -> Result<Option<Vec<ReturningItem>>, ParseError> {
+        self.parse_returning_clause_for(None)
+    }
+
+    fn parse_returning_clause_for(
+        &mut self,
+        qualifier: Option<&str>,
+    ) -> Result<Option<Vec<ReturningItem>>, ParseError> {
         if !self.consume(&Token::Returning)? {
             return Ok(None);
         }
@@ -718,7 +880,20 @@ impl<'a> Parser<'a> {
             if returning_expr_start(self.peek()) {
                 return Err(returning_expr_not_supported(self.position()));
             }
-            let col = self.expect_update_returning_column()?;
+            let mut col = self.expect_update_returning_column()?;
+            if qualifier.is_some() && self.consume(&Token::Dot)? {
+                if qualifier != Some(col.as_str()) {
+                    return Err(ParseError::new(
+                        "RETURNING currently supports target columns only",
+                        self.position(),
+                    ));
+                }
+                if self.consume(&Token::Star)? {
+                    items.push(ReturningItem::All);
+                    break;
+                }
+                col = self.expect_update_returning_column()?;
+            }
             items.push(ReturningItem::Column(col));
             if returning_expr_tail(self.peek()) {
                 return Err(returning_expr_not_supported(self.position()));
@@ -927,15 +1102,53 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// Consume a checked separator. Only change how a borrowed name becomes
+    /// owned, leaving keyword handling and identifier validation to the caller.
+    fn advance_to_name(&mut self, spare: Option<&mut String>) -> Result<(), ParseError> {
+        let Some(buffer) = spare.filter(|s| s.capacity() != 0) else {
+            self.advance()?;
+            return Ok(());
+        };
+        self.count_token()?;
+        let next = self.lexer.next_token_ref()?;
+        let mut reuse = |text: &str| {
+            debug_assert!(buffer.is_empty());
+            buffer.push_str(text);
+            std::mem::take(buffer)
+        };
+        let token = match next.token {
+            TokenRef::Ident(s) => Token::Ident(reuse(s)),
+            TokenRef::QuotedIdent(s) => Token::QuotedIdent(reuse(s)),
+            other => other.into_owned(),
+        };
+        self.current = Spanned::new(token, next.start, next.end);
+        Ok(())
+    }
+
     /// Parse comma-separated identifiers (accepts keywords as column names in DML context)
-    fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
-        let mut idents = Vec::new();
+    pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+        self.parse_ident_list_into(Vec::new())
+    }
+
+    fn parse_ident_list_into(
+        &mut self,
+        mut idents: Vec<String>,
+    ) -> Result<Vec<String>, ParseError> {
+        let mut count = 0;
         loop {
-            idents.push(self.expect_ident_or_keyword()?);
-            if !self.consume(&Token::Comma)? {
+            let name = self.expect_ident_or_keyword()?;
+            if let Some(slot) = idents.get_mut(count) {
+                *slot = name;
+            } else {
+                idents.push(name);
+            }
+            count += 1;
+            if !self.check(&Token::Comma) {
                 break;
             }
+            self.advance_to_name(idents.get_mut(count))?;
         }
+        idents.truncate(count);
         Ok(idents)
     }
 
@@ -948,7 +1161,7 @@ impl<'a> Parser<'a> {
             .map_err(|msg| ParseError::new(msg, self.position()))
     }
 
-    fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
+    pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut values = Vec::new();
         loop {
             values.push(self.parse_expr()?);
@@ -957,6 +1170,42 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(values)
+    }
+
+    /// Consume the opening parenthesis or comma and parse the next VALUES
+    /// expression. Plain string atoms can go straight from SQL to Value.
+    fn parse_insert_value(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
+        self.count_token()?;
+        let next = self.lexer.next_token_ref()?;
+        // Let the normal cursor report limit errors at the literal itself.
+        let text = match next.token {
+            TokenRef::String(text)
+                if self.tokens_consumed < self.max_tokens
+                    && self.depth.depth < self.depth.max_depth =>
+            {
+                text
+            }
+            _ => {
+                self.current = next.into_owned();
+                values.push(self.parse_expr()?);
+                return Ok(());
+            }
+        };
+        let value = Value::text_str(text);
+        // On a lexer error, peek() must still see the literal we just read.
+        if let Err(error) = self.advance() {
+            self.current = next.into_owned();
+            return Err(error);
+        }
+        let atom = Expr::Literal {
+            value,
+            span: Span::new(next.start, self.position()),
+        };
+        self.enter_depth()?;
+        let result = self.continue_expr(atom, 0);
+        self.exit_depth();
+        values.push(result?);
+        Ok(())
     }
 
     /// Parse a single literal value (string, number, true, false, null, array)
@@ -986,6 +1235,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_literal_value_inner(&mut self) -> Result<Value, ParseError> {
+        if let Token::String(text) = self.peek() {
+            let value = Value::text_str(text);
+            self.advance()?;
+            return Ok(value);
+        }
+
         // Recognize PASSWORD('plaintext') and SECRET('plaintext') as
         // typed literal constructors. The parser stores them as
         // sentinel-prefixed values so that the INSERT executor can
@@ -1025,11 +1280,6 @@ impl<'a> Parser<'a> {
         }
 
         match self.peek().clone() {
-            Token::String(s) => {
-                let s = s.clone();
-                self.advance()?;
-                Ok(Value::text(s))
-            }
             Token::JsonLiteral(raw) => {
                 // The lexer already validated brace balance and the
                 // 16 MiB payload ceiling. Parse the raw text into a
@@ -1357,6 +1607,178 @@ mod tests {
             panic!("expected ask query");
         };
         query
+    }
+
+    #[test]
+    fn borrowed_text_preserves_owned_peek_and_advance() {
+        let mut parser = make_parser("alpha 'one' 'two' 'it''s' \"beta\"");
+        for expected in [
+            Token::Ident("alpha".into()),
+            Token::String("one".into()),
+            Token::String("two".into()),
+            Token::String("it's".into()),
+            Token::QuotedIdent("beta".into()),
+        ] {
+            assert!(parser.check(&expected));
+            assert_eq!(parser.peek(), &expected);
+            assert_eq!(parser.peek(), &expected);
+            assert_eq!(parser.advance().unwrap(), expected);
+        }
+        assert_eq!(parser.peek(), &Token::Eof);
+    }
+
+    #[test]
+    fn insert_value_matches_regular_expression_including_limits_and_cursor_on_error() {
+        for sql in [
+            "('São Paulo' || 'x')",
+            ", /* note */ 'a'::TEXT,",
+            "('first' 'bad",
+            "('it''s',",
+            "('',",
+            "('a' || ($1 || 'b'))",
+            "($1,",
+        ] {
+            for max_depth in 0..=3 {
+                for max_tokens in 0..=10 {
+                    let limits = crate::ParserLimits {
+                        max_depth,
+                        max_tokens,
+                        ..Default::default()
+                    };
+                    let mut regular = Parser::with_limits(sql, limits).unwrap();
+                    let mut insert = Parser::with_limits(sql, limits).unwrap();
+                    let expected = regular.advance().and_then(|_| regular.parse_expr());
+                    let mut values = Vec::new();
+                    let actual = insert
+                        .parse_insert_value(&mut values)
+                        .map(|()| values.pop().unwrap());
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+                    assert_eq!(insert.peek(), regular.peek());
+                    assert_eq!(insert.position(), regular.position());
+                    assert_eq!(insert.tokens_consumed, regular.tokens_consumed);
+                    assert_eq!(insert.depth.depth, regular.depth.depth);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recycled_rows_match_owned_inserts_across_batch_shapes_and_errors() {
+        let mut buffers = crate::InsertRowBuffers::default();
+        for sql in [
+            "INSERT INTO products (id, title, price) VALUES (1, 'one', 2)",
+            "INSERT INTO \"db.items\" (\"ação\", count) VALUES (1, 2)",
+            "INSERT INTO t (x, y, z, w) VALUES (1, 2, 3, 4)",
+            "INSERT INTO db.t (\"a.b\") VALUES (1)",
+            "INSERT INTO t (a, b) VALUES (1, 2)",
+            "INSERT INTO \"bad..name\" (a) VALUES (1)",
+            "INSERT INTO t (id) VALUES (1)",
+            "INSERT INTO \"a\"\"b\" (\"x\"\"y\") SELECT id FROM s",
+            "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+            "INSERT INTO t VALUES ($1)",
+            "INSERT INTO t VALUES (1), (2, 3, 4, 5), (6, ''), (7, 'á')",
+            "INSERT INTO t VALUES (1, ?), (2, ?), (3, ?)",
+            "INSERT INTO t VALUES (1) ON CONFLICT (id) DO SELECT RETURNING id",
+            "INSERT INTO t VALUES (1), (2) ON CONFLICT (id) DO SELECT RETURNING id",
+            "INSERT INTO t VALUES (4), (5)",
+            "INSERT INTO t SELECT id FROM s",
+            "INSERT INTO t DOCUMENT VALUES ({\"id\":1})",
+            "INSERT INTO t DOCUMENT VALUES ('bad')",
+            "INSERT INTO t VALUES (4, CURRENT_TIMESTAMP)",
+            "INSERT INTO t VALUES (1), (2, )",
+            "INSERT INTO t VALUES (9, -1)",
+        ] {
+            let parsed = buffers.parse(sql);
+            assert_eq!(
+                format!("{parsed:?}"),
+                format!("{:?}", crate::parse(sql)),
+                "{sql}"
+            );
+            if let Ok(parsed) = parsed {
+                let QueryExpr::Insert(query) = parsed.query else {
+                    panic!("expected INSERT");
+                };
+                buffers.recycle(query);
+            }
+        }
+    }
+
+    #[test]
+    fn recycling_clears_names_and_counts_their_spare_capacity() {
+        let mut buffers = crate::InsertRowBuffers::default();
+        let sql = "INSERT INTO products (title, price) VALUES ('a', 1)";
+        buffers.recycle(insert(sql));
+        assert!(buffers.table.is_empty());
+        assert_eq!(buffers.columns.len(), 2);
+        assert!(buffers.columns.iter().all(String::is_empty));
+
+        let QueryExpr::Insert(mut query) = buffers.parse(sql).unwrap().query else {
+            panic!("expected INSERT");
+        };
+        query.columns[0].reserve(128 * 1024);
+        buffers.recycle(query);
+        assert!(buffers.columns.is_empty() && buffers.exprs.is_empty());
+        assert_eq!(buffers.table.capacity(), 0);
+    }
+
+    #[test]
+    fn recycling_drops_payloads_and_limits_spare_capacity() {
+        use std::sync::Arc;
+
+        let mut buffers = crate::InsertRowBuffers::default();
+        let query = insert("INSERT INTO t VALUES ('a long value outside the short text cache')");
+        let Value::Text(text) = &query.values[0][0] else {
+            panic!("expected text");
+        };
+        let weak = Arc::downgrade(text);
+        buffers.recycle(query);
+        assert!(weak.upgrade().is_none());
+        buffers.parse_frontend("SELECT 1").unwrap();
+        assert_eq!(buffers.exprs.len(), 1);
+        assert!(buffers.exprs[0].is_empty() && buffers.values[0].is_empty());
+
+        let QueryExpr::Insert(mut query) = buffers.parse("INSERT INTO t VALUES (1)").unwrap().query
+        else {
+            panic!("expected INSERT");
+        };
+        query.value_exprs[0].reserve(128 * 1024 / size_of::<Expr>() + 1);
+        buffers.recycle(query);
+        assert!(buffers.exprs.is_empty() && buffers.values.is_empty());
+    }
+
+    #[test]
+    fn insert_preserves_expressions_and_folded_values_across_rows() {
+        let query = insert(
+            "INSERT INTO \"catalog.items\" (id, \"título\", price) VALUES \
+             (1, 'São ''Paulo''', 2.5), ($1, 'São ''Paulo''', -3), (3, '', $2)",
+        );
+        assert_eq!(query.table, "catalog.items");
+        assert_eq!(query.columns, ["id", "título", "price"]);
+        assert_eq!(
+            query.values,
+            [
+                vec![
+                    Value::Integer(1),
+                    Value::text("São 'Paulo'"),
+                    Value::Float(2.5)
+                ],
+                vec![Value::Null, Value::text("São 'Paulo'"), Value::Integer(-3)],
+                vec![Value::Integer(3), Value::text(""), Value::Null],
+            ]
+        );
+        assert_eq!(query.value_exprs.len(), 3);
+        assert!(matches!(
+            query.value_exprs[1][0],
+            Expr::Parameter { index: 0, .. }
+        ));
+        assert!(matches!(
+            query.value_exprs[2][2],
+            Expr::Parameter { index: 1, .. }
+        ));
+        for (exprs, values) in query.value_exprs.iter().zip(&query.values) {
+            assert_eq!(exprs.len(), values.len());
+            assert!(matches!(&exprs[1], Expr::Literal { value, .. } if value == &values[1]));
+        }
     }
 
     #[test]

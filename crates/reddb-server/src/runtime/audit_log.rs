@@ -18,7 +18,12 @@
 //!     (default 64 MiB) the writer renames it to
 //!     `.audit.log.<ms>.zst`, zstd-compresses it, and starts a fresh
 //!     active file. The repo already pulls `zstd`; we don't add a gzip
-//!     dependency.
+//!     dependency. Only the newest `RED_AUDIT_MAX_ARCHIVES` (default 16)
+//!     archives are kept, so the log's disk use is bounded; each pruning
+//!     writes an `audit.archive_pruned` event carrying the hash of the last
+//!     removed event. Deployments that must retain every event set
+//!     `RED_AUDIT_MAX_ARCHIVES=0` (keep all) and/or ship lines to a SIEM
+//!     with `RED_AUDIT_STREAM_URL`.
 //!   * **Hash chain (tamper-evidence)**: each event carries a
 //!     `prev_hash` field — the sha256 of the previous JSON line. An
 //!     auditor verifying the file recomputes the chain; a single edit
@@ -630,9 +635,8 @@ impl FsyncMode {
 // Channel message
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::large_enum_variant)]
 enum WriterMsg {
-    Event(AuditEvent),
+    Event(Box<AuditEvent>),
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
@@ -748,6 +752,8 @@ impl AuditLogger {
             pending: Arc::clone(&pending),
             handle: Mutex::new(None),
         };
+        // On the browser Worker, record_event uses the existing synchronous sink.
+        #[cfg(not(target_family = "wasm"))]
         if !logger.path.as_os_str().is_empty() {
             logger.start_writer_thread();
         }
@@ -764,7 +770,7 @@ impl AuditLogger {
     }
 
     fn start_writer_thread(&self) {
-        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(4096);
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(1024);
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let path = self.path.clone();
         let max_bytes = self.max_bytes;
@@ -839,7 +845,7 @@ impl AuditLogger {
         let recovered_event: AuditEvent;
         if let Some(tx) = tx_guard.as_ref() {
             self.pending.fetch_add(1, Ordering::SeqCst);
-            match tx.try_send(WriterMsg::Event(event)) {
+            match tx.try_send(WriterMsg::Event(Box::new(event))) {
                 Ok(()) => return,
                 Err(mpsc::TrySendError::Full(msg)) => {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
@@ -848,14 +854,14 @@ impl AuditLogger {
                         "audit channel saturated; falling back to sync write"
                     );
                     recovered_event = match msg {
-                        WriterMsg::Event(ev) => ev,
+                        WriterMsg::Event(ev) => *ev,
                         _ => return,
                     };
                 }
                 Err(mpsc::TrySendError::Disconnected(msg)) => {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
                     recovered_event = match msg {
-                        WriterMsg::Event(ev) => ev,
+                        WriterMsg::Event(ev) => *ev,
                         _ => return,
                     };
                 }
@@ -878,27 +884,37 @@ impl AuditLogger {
             .clone();
         let line = event.to_json_line(prev.as_deref());
         let written = if self.path.as_os_str().is_empty() {
-            writeln!(std::io::stderr().lock(), "{line}")
+            writeln!(std::io::stderr().lock(), "{line}").map(|()| None)
         } else {
             append_line_with_rotation(&self.path, &line, self.max_bytes)
         };
-        if let Err(err) = written {
-            tracing::warn!(
-                target: "reddb::audit",
-                error = %err,
-                path = %self.path.display(),
-                "direct audit append failed"
-            );
-            return;
-        }
-        let new_hash = crate::utils::to_hex(&sha256::sha256(line.as_bytes()));
-        if let Ok(mut g) = self.last_hash.lock() {
-            *g = Some(new_hash);
-        }
+        let pruned = match written {
+            Ok(pruned) => pruned,
+            Err(err) => {
+                tracing::warn!(
+                    target: "reddb::audit",
+                    error = %err,
+                    path = %self.path.display(),
+                    "direct audit append failed"
+                );
+                return;
+            }
+        };
+        let mut new_hash = crate::utils::to_hex(&sha256::sha256(line.as_bytes()));
         if let Some(url) = &self.stream_url {
             stream_post(url, &line);
         }
         tracing::info!(target: "reddb::audit", "{line}");
+        if let Some(pruned) = pruned {
+            let line = archive_pruned_event(&pruned).to_json_line(Some(&new_hash));
+            if append_line_with_rotation(&self.path, &line, u64::MAX).is_ok() {
+                new_hash = crate::utils::to_hex(&sha256::sha256(line.as_bytes()));
+                tracing::info!(target: "reddb::audit", "{line}");
+            }
+        }
+        if let Ok(mut g) = self.last_hash.lock() {
+            *g = Some(new_hash);
+        }
     }
 }
 
@@ -932,7 +948,7 @@ fn writer_loop(
 ) {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = reddb_file::host::create_private_dir(parent);
         }
     }
 
@@ -1011,13 +1027,17 @@ fn writer_loop(
                 if bytes_written >= max_bytes {
                     let _ = writer.flush();
                     let _ = writer.get_ref().sync_data();
-                    if let Err(err) = rotate(&path) {
-                        tracing::warn!(
-                            target: "reddb::audit",
-                            error = %err,
-                            "audit rotation failed; continuing in-place"
-                        );
-                    }
+                    let pruned = match rotate(&path) {
+                        Ok(pruned) => pruned,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "reddb::audit",
+                                error = %err,
+                                "audit rotation failed; continuing in-place"
+                            );
+                            None
+                        }
+                    };
                     match open_active(&path) {
                         Ok(w2) => writer = w2,
                         Err(err) => {
@@ -1032,6 +1052,17 @@ fn writer_loop(
                     last_flush = Instant::now();
                     buffered_since_fsync = 0;
                     bytes_written = 0;
+                    if let Some(pruned) = pruned {
+                        let prev = last_hash.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let line = archive_pruned_event(&pruned).to_json_line(prev.as_deref());
+                        if write_line(&mut writer, &line).is_ok() {
+                            bytes_written = line.len() as u64 + 1;
+                            if let Ok(mut g) = last_hash.lock() {
+                                *g = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
+                            }
+                            tracing::info!(target: "reddb::audit", "{line}");
+                        }
+                    }
                 }
             }
             Ok(WriterMsg::Flush(ack)) => {
@@ -1071,7 +1102,7 @@ fn writer_loop(
 fn open_active(path: &Path) -> std::io::Result<BufWriter<std::fs::File>> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            reddb_file::host::create_private_dir(parent)?;
         }
     }
     let f = std::fs::OpenOptions::new()
@@ -1087,10 +1118,14 @@ fn write_line(writer: &mut BufWriter<std::fs::File>, line: &str) -> std::io::Res
     Ok(())
 }
 
-fn append_line_with_rotation(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+fn append_line_with_rotation(
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+) -> std::io::Result<Option<reddb_file::AuditArchivePrune>> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            reddb_file::host::create_private_dir(parent)?;
         }
     }
     let mut file = std::fs::OpenOptions::new()
@@ -1103,10 +1138,10 @@ fn append_line_with_rotation(path: &Path, line: &str, max_bytes: u64) -> std::io
     drop(file);
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= max_bytes {
-            let _ = rotate(path);
+            return Ok(rotate(path).ok().flatten());
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Rename the active file to `<path>.<ms>.zst` and zstd-compress it
@@ -1116,7 +1151,7 @@ fn append_line_with_rotation(path: &Path, line: &str, max_bytes: u64) -> std::io
 /// Rotation timestamp uses unix nanos so back-to-back rotations
 /// under load (or in a tight test loop) don't collide on the same
 /// filename.
-fn rotate(active: &Path) -> std::io::Result<()> {
+fn rotate(active: &Path) -> std::io::Result<Option<reddb_file::AuditArchivePrune>> {
     let ts = crate::utils::now_unix_nanos();
     let rotation = reddb_file::rotate_audit_log(active, ts)?;
     if let Some(err) = rotation.compression_error {
@@ -1126,8 +1161,62 @@ fn rotate(active: &Path) -> std::io::Result<()> {
             "audit rotation: zstd compress failed; leaving plaintext"
         );
     }
-    Ok(())
+    let keep = archive_retention();
+    if keep == 0 {
+        return Ok(None);
+    }
+    match reddb_file::prune_audit_log_archives(active, keep) {
+        Ok(pruned) => Ok(pruned),
+        Err(err) => {
+            tracing::warn!(
+                target: "reddb::audit",
+                error = %err,
+                "audit rotation: pruning old archives failed"
+            );
+            Ok(None)
+        }
+    }
 }
+
+/// Recorded in the active log when retention removes archives, so the
+/// remaining chain names the hash it starts from.
+fn archive_pruned_event(pruned: &reddb_file::AuditArchivePrune) -> AuditEvent {
+    let archives: Vec<JsonValue> = pruned
+        .removed
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str())
+        .map(|name| JsonValue::String(name.to_string()))
+        .collect();
+    let mut detail = Map::new();
+    detail.insert(
+        "removed".to_string(),
+        JsonValue::Number(archives.len() as f64),
+    );
+    detail.insert("archives".to_string(), JsonValue::Array(archives));
+    detail.insert(
+        "last_removed_hash".to_string(),
+        pruned
+            .last_removed_hash
+            .clone()
+            .map_or(JsonValue::Null, JsonValue::String),
+    );
+    AuditEvent::builder("audit.archive_pruned")
+        .principal("system")
+        .detail(JsonValue::Object(detail))
+        .build()
+}
+
+/// Rotated archives kept next to the active file (`RED_AUDIT_MAX_ARCHIVES`,
+/// default 16; `0` keeps all). Bounds the log's disk use to about
+/// `RED_AUDIT_MAX_BYTES` plus that many compressed archives.
+fn archive_retention() -> usize {
+    std::env::var("RED_AUDIT_MAX_ARCHIVES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_AUDIT_MAX_ARCHIVES)
+}
+
+const DEFAULT_AUDIT_MAX_ARCHIVES: usize = 16;
 
 // ---------------------------------------------------------------------------
 // SIEM streaming (fire-and-forget)
@@ -1210,7 +1299,7 @@ mod tests {
     }
 
     fn drain(logger: &AuditLogger) {
-        assert!(logger.wait_idle(Duration::from_secs(2)));
+        assert!(logger.wait_idle(Duration::from_secs(30)));
     }
 
     #[test]
@@ -1356,6 +1445,48 @@ mod tests {
             !rotated.is_empty(),
             "expected at least one rotated .zst file"
         );
+    }
+
+    #[test]
+    fn retention_prunes_old_archives_and_records_the_anchor() {
+        let directory = tempfile::tempdir().expect("log directory");
+        let logger = AuditLogger::with_max_bytes(directory.path().join("audit.log"), 256);
+        for i in 0..200 {
+            logger.record_event(
+                AuditEvent::builder(format!("test/retention/{i}"))
+                    .principal("rotator")
+                    .build(),
+            );
+        }
+        drain(&logger);
+        let mut archives = Vec::new();
+        let mut text = std::fs::read_to_string(logger.path()).unwrap();
+        for entry in std::fs::read_dir(directory.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "zst") {
+                let bytes = std::fs::read(&path).unwrap();
+                text.push_str(&String::from_utf8(zstd::decode_all(&bytes[..]).unwrap()).unwrap());
+                archives.push(path);
+            }
+        }
+        assert!(
+            archives.len() <= DEFAULT_AUDIT_MAX_ARCHIVES,
+            "{} archives kept",
+            archives.len()
+        );
+        let pruned = text
+            .lines()
+            .filter_map(|line| crate::serde_json::from_str::<crate::serde_json::Value>(line).ok())
+            .find(|event| {
+                event.get("action").and_then(|v| v.as_str()) == Some("audit.archive_pruned")
+            })
+            .expect("pruning recorded in the kept log");
+        let anchor = pruned
+            .get("detail")
+            .and_then(|detail| detail.get("last_removed_hash"))
+            .and_then(|hash| hash.as_str())
+            .expect("anchor hash");
+        assert_eq!(anchor.len(), 64);
     }
 
     #[test]

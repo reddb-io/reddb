@@ -6,6 +6,7 @@
 // A disabled option dims its control and steps its label to secondary ink.
 
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 import { checkbox, choiceBox } from "./checkbox.variants";
 import { fieldset } from "./fieldset.variants";
 
@@ -27,7 +28,7 @@ export const radioGroup = tv({
     root: fieldset().root(),
     list: "grid gap-[var(--reddb-spatial-gap-sm)]",
     option: [
-      "flex cursor-pointer items-center gap-[var(--reddb-spatial-gap-sm)] text-sm text-foreground",
+      "flex cursor-pointer items-center gap-[var(--reddb-spatial-gap-sm)] text-label font-regular text-foreground",
       "has-disabled:cursor-not-allowed has-disabled:text-ink-muted",
     ].join(" "),
     choice: choice.root(),
@@ -48,12 +49,12 @@ export const radioGroup = tv({
       cards: {
         root: "@container/radio-cards",
         list: "grid-cols-1 @lg/radio-cards:grid-cols-2",
-        option: "items-start rounded-md border border-control-edge p-[var(--reddb-spatial-inset-md)] has-checked:bg-foreground/10 has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-foreground/8 has-checked:hover:bg-foreground/10 active:bg-foreground/12",
+        option: "items-start rounded-md border border-control-edge p-[var(--reddb-spatial-inset-md)] has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
         label: "text-body font-medium",
       },
     },
   },
   defaultVariants: { variant: "list" },
-});
+}, typeRoleMerge);
 
 export type RadioGroupVariants = VariantProps<typeof radioGroup>;

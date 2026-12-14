@@ -360,7 +360,7 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
         };
         let mut records = Vec::new();
         for i in 0..4096u64 {
-            let name = format!("collection_{:016x}", i % 32);
+            let name: std::sync::Arc<str> = format!("collection_{:016x}", i % 32).into();
             let row = UnifiedEntity::table_row(
                 EntityId::new(i + 1024),
                 "items",

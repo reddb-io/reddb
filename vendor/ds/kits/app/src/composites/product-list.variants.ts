@@ -1,4 +1,4 @@
-import { gridList, list, type GridListColumn } from "@reddb-io/design-system/base/recipes";
+import { gridList, list, type GridListColumn, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "tailwind-variants";
 
 const ROOT = list({
@@ -16,10 +16,10 @@ export const productList = tv({
     // The product's name reads in the Theme's `heading` role, through the
     // Base Heading (ADR 0025).
     name: "min-w-0",
-    price: "shrink-0 text-sm font-medium text-foreground",
-    description: "text-sm text-ink-muted",
+    price: "shrink-0 text-label text-foreground",
+    description: "text-body text-ink-muted",
     actions: "flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
-    empty: "text-sm text-ink-muted",
+    empty: "text-body text-ink-muted",
   },
   variants: {
     columns: {
@@ -30,6 +30,6 @@ export const productList = tv({
     } satisfies Record<GridListColumn, { root: string }>,
   },
   defaultVariants: { columns: 2 },
-});
+}, typeRoleMerge);
 
 export type ProductListVariants = VariantProps<typeof productList>;

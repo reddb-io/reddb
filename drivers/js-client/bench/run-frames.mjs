@@ -18,7 +18,7 @@ const report = {
   host: { platform: platform(), arch: arch(), cpu: cpus()[0]?.model },
   head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   baseline: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: baselineRoot, encoding: 'utf8' }).trim(),
-  method: 'Scripted socket events in actual runtimes; receive accumulation, decode and Promise delivery. Prebuilt input, handshake and byte-parity checks are outside timings. Copy counts instrument Uint8Array.set separately, excluding decoder payload slices; they are not peak memory. No network, WebSocket delivery or database execution is measured.',
+  method: 'Scripted socket events in actual runtimes. Times include receive accumulation, decode and Promise delivery. Prebuilt input, handshake and byte-parity checks are outside timings. Copy counts include Uint8Array.set and slice, measured separately from timing. No peak memory, network, WebSocket delivery or database execution is measured.',
   node: { version: process.version, ...await measureFrames(await load(baselineRoot), await load(root), options) },
 }
 const server = createServer(async (request, response) => {

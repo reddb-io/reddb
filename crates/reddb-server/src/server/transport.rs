@@ -178,6 +178,18 @@ pub(crate) fn cors_header_pairs() -> Vec<(&'static str, String)> {
 /// Resolve the configured `Access-Control-Allow-Origin`, or `None` to send no
 /// CORS headers at all. See [`cors_header_pairs`].
 fn cors_allow_origin() -> Option<String> {
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        return CACHED.get_or_init(resolve_cors_allow_origin).clone();
+    }
+    #[cfg(test)]
+    {
+        resolve_cors_allow_origin()
+    }
+}
+
+fn resolve_cors_allow_origin() -> Option<String> {
     let Ok(configured) = std::env::var("RED_HTTP_CORS_ORIGINS") else {
         return Some("*".to_string());
     };
@@ -379,6 +391,7 @@ pub(crate) fn map_runtime_error(err: &crate::api::RedDBError) -> (u16, String) {
         NotFound(_) => 404,
         ReadOnly(_) => 403,
         CommitUncertain { .. } => 504,
+        MovedRedirect(_) => 421,
         // Issue #524 — chain-INSERT conflict surfaces as a 409 so a polite
         // client can retry against the advanced tip. The body still carries
         // the marker so deeper handlers can parse the tip payload back out.
@@ -454,6 +467,19 @@ mod transport_tests {
         // Spot-check: status code is the contract, not the message.
         assert_eq!(map_runtime_error(&RedDBError::NotFound("x".into())).0, 404);
         assert_eq!(map_runtime_error(&RedDBError::ReadOnly("x".into())).0, 403);
+        assert_eq!(
+            map_runtime_error(&RedDBError::MovedRedirect(reddb_wire::MovedRedirect {
+                slot: Some(42),
+                collection: "orders".into(),
+                range_id: 1,
+                owner_addr: "http://127.0.0.1:8002".into(),
+                ownership_epoch: 2,
+                catalog_version: 2,
+                reason: "forwarding_disabled".into(),
+            }))
+            .0,
+            421
+        );
         assert_eq!(
             map_runtime_error(&RedDBError::InvalidConfig("x".into())).0,
             400

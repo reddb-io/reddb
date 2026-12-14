@@ -412,6 +412,9 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         if reclaimed > 0 {
             self.bytes_in_use.store(new_bytes, Ordering::Relaxed);
         }
+        if !more {
+            self.synopsis.write().remove(namespace);
+        }
         drop(operation);
         // The durable generation fences all remaining records. Reclaim any
         // additional bounded batches using the ordinary deletion path.
@@ -584,10 +587,20 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
     }
 
     fn delete_namespace(&self, namespace: &str) -> usize {
-        self.delete_where(|record| record.namespace == namespace)
+        let removed = self.delete_where(|record| record.namespace == namespace);
+        self.synopsis.write().remove(namespace);
+        removed
     }
 
     fn has_namespace(&self, namespace: &str) -> bool {
+        if self.synopsis_complete.load(Ordering::Acquire) {
+            if self.bytes_in_use.load(Ordering::Relaxed) == 0 {
+                return false;
+            }
+            if !self.synopsis.read().contains_key(namespace) {
+                return false;
+            }
+        }
         let _operation = self.operation.lock();
         let mut found = false;
         self.visit_records(|_, record| {

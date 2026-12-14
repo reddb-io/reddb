@@ -366,14 +366,14 @@ mod tests {
     #[test]
     fn vault_import_validation_preserves_v8_v9_and_current_records() {
         let mut row = RowData::new(Vec::new());
-        row.named = Some(HashMap::from([
+        row.named = Some(Box::new(HashMap::from([
             ("key".into(), Value::text("token")),
             ("value".into(), Value::Secret(vec![1, 2, 3])),
             ("version".into(), Value::Integer(1)),
             ("tombstone".into(), Value::Boolean(false)),
             ("op".into(), Value::text("put")),
             ("_vault_tenant".into(), Value::text("acme")),
-        ]));
+        ])));
         let mut entity = UnifiedEntity::new(
             EntityId::new(5),
             EntityKind::TableRow {

@@ -10,8 +10,8 @@ function read(relativePath) {
 }
 
 test("migration branch conflict contract is explicitly scoped to current runtime behavior", () => {
-  const overview = read("docs/migrations/overview.md");
-  const vcsIntegration = read("docs/migrations/vcs-integration.md");
+  const overview = read("docs/legacy/migrations/overview.md");
+  const vcsIntegration = read("docs/legacy/migrations/vcs-integration.md");
   const migrationTests = read("tests/e2e_migrations_bootstrap.rs");
 
   assert.match(overview, /Branch-scoped migration visibility is not implemented/);

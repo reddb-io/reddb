@@ -70,7 +70,8 @@ fn guarded_dwb_survives_each_write_sync_and_superblock_fallback() {
     let mut successful = memory(baseline.clone());
     pager_io::write_pages(&mut successful, &updated, true).expect("complete guarded write");
     let operations = successful.operations.borrow().clone();
-    let start = pager_io::dwb_zone_offset() as usize;
+    let start =
+        usize::try_from(pager_io::dwb_zone_offset()).expect("fixture DWB zone fits in memory");
     assert_eq!(
         successful.durable.borrow()[start..start + pager_io::DWB_ZONE_BYTES],
         baseline[start..start + pager_io::DWB_ZONE_BYTES],

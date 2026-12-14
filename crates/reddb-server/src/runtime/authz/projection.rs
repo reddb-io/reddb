@@ -26,8 +26,9 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
         columns: BTreeSet<String>,
     ) -> RedDBResult<Option<TableQuery>> {
-        if let Some(TableSource::Subquery(inner)) = table.source.take() {
-            let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+        if let Some(TableSource::Subquery(inner)) = &mut table.source {
+            let authorized_inner =
+                self.authorize_relational_select_expr((**inner).clone(), frame)?;
             table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
             return Ok(Some(table));
         }
@@ -48,6 +49,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<JoinQuery>> {
         self.check_join_column_projection_authz(&join, frame)?;
         join.left = Box::new(self.authorize_relational_join_child(*join.left, frame)?);
+        if join.lateral {
+            // Each side enters the normal read path before evaluating a
+            // correlated expression, including any row policy on the left.
+            return Ok(Some(join));
+        }
         join.right = Box::new(self.authorize_relational_join_child(*join.right, frame)?);
         Ok(inject_rls_into_join(self, frame, join))
     }
@@ -59,8 +65,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<QueryExpr> {
         match expr {
             QueryExpr::Table(mut table) => {
-                if let Some(TableSource::Subquery(inner)) = table.source.take() {
-                    let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+                if let Some(TableSource::Subquery(inner)) = &mut table.source {
+                    let authorized_inner =
+                        self.authorize_relational_select_expr((**inner).clone(), frame)?;
                     table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
                 }
                 Ok(QueryExpr::Table(table))
@@ -116,7 +123,16 @@ impl RedDBRuntime {
         // so table-read authorization does not apply. Secret/KV/CONFIG
         // scalars carry their own action gates enforced at execution time,
         // so skipping the table gate here does not weaken those.
-        if super::super::query_exec::table_query_is_implicit_scalar_select(table) {
+        if super::super::query_exec::table_query_is_implicit_scalar_select(table)
+            || matches!(
+                table.source,
+                Some(
+                    TableSource::Values { .. }
+                        | TableSource::Recursive { .. }
+                        | TableSource::Unnest { .. }
+                )
+            )
+        {
             return Ok(());
         }
         let Some((username, role)) = frame.identity() else {
@@ -184,6 +200,18 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let mut by_table: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        if !join.using_columns.is_empty() {
+            for input in [join.left.as_ref(), join.right.as_ref()] {
+                if let QueryExpr::Table(input) = input {
+                    let name = input.alias.as_deref().unwrap_or(&input.table);
+                    projections.extend(
+                        join.using_columns
+                            .iter()
+                            .map(|column| Projection::Field(FieldRef::column(name, column), None)),
+                    );
+                }
+            }
+        }
         projections.extend(
             join.group_by
                 .iter()
@@ -199,6 +227,30 @@ impl RedDBRuntime {
                     }
                 }
             });
+        }
+        if join.lateral {
+            use super::super::query_exec::lateral::{inputs, outer_column};
+
+            let (left, right, inner) = inputs(join)?;
+            let left_name = left.alias.as_deref().unwrap_or(&left.table);
+            let mut authorize_outer = |field: &FieldRef| {
+                if let Some(column) = outer_column(left, inner, field) {
+                    projections.push(Projection::Field(FieldRef::column(left_name, column), None));
+                }
+            };
+            reddb_engine::query::parameters::visit_query_expr(
+                &QueryExpr::Table(right.clone()),
+                &mut |expr| {
+                    if let Expr::Column { field, .. } = expr {
+                        authorize_outer(field);
+                    }
+                },
+            );
+            for order in &inner.order_by {
+                if order.expr.is_none() {
+                    authorize_outer(&order.field);
+                }
+            }
         }
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
@@ -224,6 +276,8 @@ impl RedDBRuntime {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             };
             self.check_table_column_projection_authz(&query, frame)?;
         }
@@ -237,7 +291,11 @@ impl RedDBRuntime {
         out: &mut HashMap<String, BTreeSet<String>>,
     ) -> RedDBResult<()> {
         let left = table_side_context(join.left.as_ref());
-        let right = table_side_context(join.right.as_ref());
+        let right = if join.lateral {
+            None
+        } else {
+            table_side_context(join.right.as_ref())
+        };
 
         if projections
             .iter()
@@ -283,11 +341,32 @@ impl RedDBRuntime {
                 &mut columns,
             );
         }
+        for expr in table
+            .distinct_on
+            .iter()
+            .chain(table.grouping_sets.iter().flatten())
+        {
+            collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
+        }
+        if !table.distinct_on.is_empty() {
+            for order in &table.order_by {
+                if let Some(expr) = order.expr.as_ref() {
+                    collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
+                } else {
+                    collect_field_ref_column(
+                        &order.field,
+                        &table.table,
+                        table.alias.as_deref(),
+                        &mut columns,
+                    );
+                }
+            }
+        }
         Ok(columns.into_iter().collect())
     }
 
     pub(crate) fn table_all_projection_columns(&self, table: &str) -> RedDBResult<Vec<String>> {
-        if let Some(contract) = self.inner.db.collection_contract_arc(table) {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(table) {
             let columns: Vec<String> = contract
                 .declared_columns
                 .iter()
@@ -298,7 +377,7 @@ impl RedDBRuntime {
             }
         }
 
-        let records = scan_runtime_table_source_records_limited(&self.inner.db, table, Some(1))?;
+        let records = scan_runtime_table_source_records_limited(&self.inner.db.snapshot(), table, Some(1))?;
         Ok(records
             .first()
             .map(|record| {

@@ -47,7 +47,7 @@ help:
 	@echo "  make cold-start-bench - Measure cold-start P50/P95/P99 baselines"
 	@echo "  make binary-size   - Measure release-static binary size"
 	@echo "  make image-size    - Measure Docker image size"
-	@echo "  make perf-bench    - Capture an insert_sequential flamegraph (requires relaxed kernel knobs; see docs/perf/perf-knobs.md)"
+	@echo "  make perf-bench    - Capture an insert_sequential flamegraph (requires relaxed kernel knobs; see docs/legacy/perf/perf-knobs.md)"
 	@echo ""
 	@echo "Release:"
 	@echo "  make patch         - Release bump + verify + commit/tag (patch)"
@@ -87,7 +87,7 @@ test-full:
 
 # cargo-nextest lanes (issue #973). nextest enforces per-test process isolation
 # and a hard per-test timeout (see .config/nextest.toml) so a hung test is
-# killed and reported instead of stalling the run. See docs/testing/nextest-lanes.md.
+# killed and reported instead of stalling the run. See docs/legacy/testing/nextest-lanes.md.
 test-nextest:
 	./scripts/cargo-fast.sh nextest run --workspace --locked
 
@@ -319,8 +319,8 @@ package-check:
 
 # Capture a CPU flamegraph of `red` while the bench-runner drives
 # `insert_sequential`. Implements P5 from
-# docs/perf/insert_sequential-2026-05-05.md. See
-# docs/perf/perf-knobs.md for the host requirements
+# docs/legacy/perf/insert_sequential-2026-05-05.md. See
+# docs/legacy/perf/perf-knobs.md for the host requirements
 # (kernel.perf_event_paranoid <= 1, kernel.yama.ptrace_scope = 0)
 # and how to relax them.
 #
@@ -348,14 +348,14 @@ perf-bench:
 	if [ "$$paranoid" -gt 1 ]; then \
 		echo "ERROR: kernel.perf_event_paranoid is $$paranoid — must be <= 1 for unprivileged perf record."; \
 		echo "  Fix (until reboot): sudo sysctl kernel.perf_event_paranoid=1 kernel.yama.ptrace_scope=0"; \
-		echo "  See docs/perf/perf-knobs.md for the security trade-off and a permanent fix."; \
+		echo "  See docs/legacy/perf/perf-knobs.md for the security trade-off and a permanent fix."; \
 		exit 1; \
 	fi; \
 	ptrace=$$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 1); \
 	if [ "$$ptrace" -gt 0 ]; then \
 		echo "ERROR: kernel.yama.ptrace_scope is $$ptrace — must be 0 to attach perf to a sibling-shell process."; \
 		echo "  Fix (until reboot): sudo sysctl kernel.yama.ptrace_scope=0"; \
-		echo "  See docs/perf/perf-knobs.md for the security trade-off."; \
+		echo "  See docs/legacy/perf/perf-knobs.md for the security trade-off."; \
 		exit 1; \
 	fi; \
 	if ! command -v inferno-flamegraph >/dev/null 2>&1; then \

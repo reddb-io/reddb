@@ -45,7 +45,9 @@ use super::transport::{
     cors_header_pairs, find_header_end, json_error, query_for_path, HttpRequest, HttpResponse,
 };
 use super::RedDBServer;
+use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::transport::execution_admission::ExecutionAdmissionError;
+use crate::transport::ingress_connection::IngressConnection;
 use crate::transport::overload::{problem_json, OverloadReason, OverloadSnapshot};
 
 /// Bounded buffer between the sync streaming producer (running on the
@@ -159,7 +161,12 @@ pub(super) struct EdgeState {
 /// canonical routing table lives in [`RedDBServer::route`] and must stay
 /// the single source of truth.
 async fn edge_fallback(State(state): State<EdgeState>, req: axum::extract::Request) -> Response {
-    state.server.handle_edge_request(req, state.transport).await
+    let response = state.server.handle_edge_request(req, state.transport).await;
+    state
+        .server
+        .http_metrics
+        .record_edge_response(state.transport, response.status().as_u16());
+    response
 }
 
 impl RedDBServer {
@@ -194,6 +201,8 @@ impl RedDBServer {
         transport: HttpTransport,
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
+        let telemetry = self.runtime.node_load_telemetry();
+        telemetry.listen(ConnectionTransport::Http);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -206,7 +215,9 @@ impl RedDBServer {
             };
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
+            let connection = telemetry.accept(ConnectionTransport::Http);
             tokio::spawn(async move {
+                let _connection = connection;
                 let io = TokioIo::new(stream);
                 if let Err(err) = connection_builder().serve_connection(io, service).await {
                     tracing::debug!(target: "reddb::http", error = %err, "connection closed with error");
@@ -224,6 +235,8 @@ impl RedDBServer {
         transport: HttpTransport,
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
+        let telemetry = self.runtime.node_load_telemetry();
+        telemetry.listen_with_rejections(ConnectionTransport::Https);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -235,6 +248,11 @@ impl RedDBServer {
             let acceptor = acceptor.clone();
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
+            let stream = IngressConnection {
+                stream,
+                _connection: telemetry.accept(ConnectionTransport::Https),
+            };
+            let telemetry = Arc::clone(telemetry);
             tokio::spawn(async move {
                 // A peer that opens a socket and then stalls mid-handshake
                 // used to pin this task forever: `accept` has no deadline of
@@ -245,14 +263,20 @@ impl RedDBServer {
                 match accepted {
                     Ok(Ok(tls_stream)) => {
                         let io = TokioIo::new(tls_stream);
-                        if let Err(err) = connection_builder().serve_connection(io, service).await {
+                        // Hand the live TLS stream to axum after a successful /redwire upgrade.
+                        if let Err(err) = connection_builder()
+                            .serve_connection_with_upgrades(io, service)
+                            .await
+                        {
                             tracing::debug!(target: "reddb::http_tls", error = %err, "connection closed with error");
                         }
                     }
                     Ok(Err(err)) => {
+                        telemetry.reject(ConnectionTransport::Https);
                         tracing::warn!(target: "reddb::http_tls", error = %err, "TLS handshake failed");
                     }
                     Err(_elapsed) => {
+                        telemetry.reject(ConnectionTransport::Https);
                         tracing::warn!(
                             target: "reddb::http_tls",
                             timeout_secs = TLS_HANDSHAKE_TIMEOUT.as_secs(),
@@ -292,6 +316,10 @@ impl RedDBServer {
     /// `serve_one_on`). The connection may carry multiple keep-alive
     /// requests; it returns when the peer closes.
     pub(crate) async fn serve_edge_one(self, stream: tokio::net::TcpStream) {
+        let _connection = self
+            .runtime
+            .node_load_telemetry()
+            .accept(ConnectionTransport::Http);
         let router = self.build_edge_router(HttpTransport::Http);
         let router = match stream.peer_addr() {
             Ok(peer) => router.layer(axum::Extension(peer.ip())),
@@ -707,6 +735,15 @@ async fn read_edge_request(
     if super::rest::is_collection_path(&path) && method == "POST" {
         if let Some(peer) = parts.extensions.get::<std::net::IpAddr>() {
             headers.insert(":rest-peer".into(), peer.to_string());
+        }
+    }
+    headers.remove(super::handlers_auth::LOGIN_PEER_HEADER);
+    if super::handlers_auth::is_password_login_path(&path) {
+        if let Some(peer) = parts.extensions.get::<std::net::IpAddr>() {
+            headers.insert(
+                super::handlers_auth::LOGIN_PEER_HEADER.into(),
+                peer.to_string(),
+            );
         }
     }
 
@@ -1227,6 +1264,37 @@ mod tests {
             out.push(item.expect("frame ok").to_vec());
         }
         out
+    }
+
+    async fn edge_request_from(path: &str, peer: std::net::IpAddr) -> HttpRequest {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .expect("request");
+        request.extensions_mut().insert(peer);
+        match read_edge_request(request, 1024).await {
+            Ok(request) => request,
+            Err(_) => panic!("edge request rejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn password_logins_carry_the_tcp_peer_for_the_source_bucket() {
+        use super::super::handlers_auth::{login_peer, LOGIN_PEER_HEADER};
+        let peer: std::net::IpAddr = "10.1.2.3".parse().expect("ip");
+        for path in [
+            "/auth/login",
+            "/v1/auth/login",
+            "/auth/browser/login",
+            "/v1/auth/browser/login",
+        ] {
+            let request = edge_request_from(path, peer).await;
+            assert_eq!(login_peer(&request.headers), Some(peer), "{path}");
+        }
+        let request = edge_request_from("/query", peer).await;
+        assert!(!request.headers.contains_key(LOGIN_PEER_HEADER));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

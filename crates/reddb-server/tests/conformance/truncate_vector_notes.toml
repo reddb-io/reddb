@@ -1,4 +1,4 @@
 input = "TRUNCATE VECTOR notes"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:167"
+source = "docs/legacy/query/ddl.md:167"
 kind = "positive"
