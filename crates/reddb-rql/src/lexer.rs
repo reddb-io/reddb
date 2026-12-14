@@ -641,8 +641,7 @@ pub const JSON_LITERAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// RQL Lexer
 #[derive(Clone)]
 pub struct Lexer<'a> {
-    /// Original input text — kept so the JSON sub-mode can slice raw
-    /// bytes between `{` and the matching `}` without re-tokenising.
+    /// Original text for slicing literals and identifiers by byte offset.
     input: &'a str,
     /// Input characters
     chars: Peekable<Chars<'a>>,
@@ -1009,128 +1008,82 @@ impl<'a> Lexer<'a> {
     fn scan_string(&mut self) -> Result<Token, LexerError> {
         let quote = self.advance().unwrap(); // ' or "
         let start = self.position();
+        let mut segment = start.offset as usize;
         let mut value = String::new();
 
         loop {
-            match self.peek() {
-                None => {
-                    return Err(LexerError::new("Unterminated string", start));
+            let end = self.offset as usize;
+            let Some(ch) = self.advance() else {
+                return Err(LexerError::new("Unterminated string", start));
+            };
+            if ch != quote && ch != '\\' {
+                continue;
+            }
+
+            // Copy plain strings once. Only escapes need a decoding buffer.
+            let text = &self.input[segment..end];
+            if ch == quote && self.peek() != Some(quote) {
+                if value.is_empty() {
+                    return Ok(Token::String(text.to_owned()));
                 }
-                Some(c) if c == quote => {
-                    self.advance();
-                    // Check for escaped quote ('')
-                    if self.peek() == Some(quote) {
-                        self.advance();
-                        value.push(quote);
-                    } else {
-                        break;
-                    }
-                }
-                Some('\\') => {
-                    self.advance();
-                    match self.peek() {
-                        Some('n') => {
-                            self.advance();
-                            value.push('\n');
-                        }
-                        Some('r') => {
-                            self.advance();
-                            value.push('\r');
-                        }
-                        Some('t') => {
-                            self.advance();
-                            value.push('\t');
-                        }
-                        Some('\\') => {
-                            self.advance();
-                            value.push('\\');
-                        }
-                        Some(c) if c == quote => {
-                            self.advance();
-                            value.push(quote);
-                        }
-                        Some(c) => {
-                            // Unknown escape, keep as-is
-                            value.push('\\');
-                            value.push(c);
-                            self.advance();
-                        }
-                        None => {
-                            return Err(LexerError::new("Unterminated string", start));
-                        }
-                    }
-                }
+                value.push_str(text);
+                return Ok(Token::String(value));
+            }
+
+            value.push_str(text);
+            // A doubled quote and a backslash-escaped quote both decode to one quote.
+            match self.advance() {
+                Some('n') => value.push('\n'),
+                Some('r') => value.push('\r'),
+                Some('t') => value.push('\t'),
+                Some('\\') => value.push('\\'),
+                Some(c) if c == quote => value.push(quote),
                 Some(c) => {
-                    self.advance();
+                    value.push('\\');
                     value.push(c);
                 }
+                None => return Err(LexerError::new("Unterminated string", start)),
             }
+            segment = self.offset as usize;
         }
+    }
 
-        Ok(Token::String(value))
+    /// Return the byte offset just past the digits.
+    fn scan_digits(&mut self) -> usize {
+        while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            self.advance();
+        }
+        self.offset as usize
     }
 
     /// Scan a number (integer or float)
     fn scan_number(&mut self) -> Result<Token, LexerError> {
-        let mut value = String::new();
+        let start = self.offset as usize;
+        let mut end = self.scan_digits();
         let mut is_float = false;
 
-        // Integer part
-        while let Some(ch) = self.peek() {
-            if ch.is_ascii_digit() {
-                value.push(ch);
-                self.advance();
-            } else {
-                break;
-            }
-        }
-
-        // Check for decimal point
         if self.peek() == Some('.') {
-            // Look ahead to distinguish from .. and method calls
             let dot_pos = self.position();
-            self.advance(); // consume the first '.'
-
-            if self.peek() == Some('.') {
-                // It's ".." - put back the first dot using unget
-                self.unget('.', dot_pos);
-                // Return integer without the dot
-            } else if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            self.advance();
+            if self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
                 is_float = true;
-                value.push('.');
-                while let Some(ch) = self.peek() {
-                    if ch.is_ascii_digit() {
-                        value.push(ch);
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
+                end = self.scan_digits();
             } else {
-                // Just a dot after number (like `x.method`), put it back
+                // Keep the dot out of the numeric slice for ranges and method calls.
                 self.unget('.', dot_pos);
             }
         }
 
-        // Check for exponent
-        if self.peek() == Some('e') || self.peek() == Some('E') {
+        if matches!(self.peek(), Some('e' | 'E')) {
             is_float = true;
-            value.push(self.advance().unwrap());
-
-            if self.peek() == Some('+') || self.peek() == Some('-') {
-                value.push(self.advance().unwrap());
+            self.advance();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.advance();
             }
-
-            while let Some(ch) = self.peek() {
-                if ch.is_ascii_digit() {
-                    value.push(ch);
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            end = self.scan_digits();
         }
 
+        let value = &self.input[start..end];
         if is_float {
             match value.parse::<f64>() {
                 Ok(n) => Ok(Token::Float(n)),
@@ -1154,67 +1107,39 @@ impl<'a> Lexer<'a> {
     fn scan_identifier(&mut self) -> Result<Token, LexerError> {
         let start_pos = self.position();
         let max = self.max_identifier_chars;
-        // Stack buffer for short ASCII identifiers/keywords avoids both the
-        // O(L^2) `chars().count()` loop and the `to_uppercase()` heap alloc on
-        // every SQL keyword and identifier.
-        let mut stack_buf = [0u8; 32];
-        let mut stack_len = 0usize;
-        let mut heap_value: Option<String> = None;
         let mut char_count = 0usize;
 
         while let Some(ch) = self.peek() {
-            if ch.is_alphanumeric() || ch == '_' {
-                if char_count >= max {
-                    // Bail before pushing — every additional char is
-                    // bounded work for the attacker (1 char of input
-                    // = 1 byte of allocation), so refuse early.
-                    return Err(LexerError::with_limit(
-                        format!(
-                            "identifier exceeds maximum length (max_identifier_chars = {})",
-                            max
-                        ),
-                        start_pos,
-                        LexerLimitHit::IdentifierTooLong {
-                            limit_name: "max_identifier_chars",
-                            value: max,
-                        },
-                    ));
-                }
-                char_count += 1;
-                if let Some(ref mut s) = heap_value {
-                    s.push(ch);
-                } else if ch.is_ascii() && stack_len < stack_buf.len() {
-                    stack_buf[stack_len] = ch as u8;
-                    stack_len += 1;
-                } else {
-                    let mut s = String::with_capacity(stack_len + 16);
-                    // Safety: every byte in stack_buf[..stack_len] is ASCII.
-                    s.push_str(
-                        std::str::from_utf8(&stack_buf[..stack_len])
-                            .expect("invariant: stack_buf holds ASCII bytes"),
-                    );
-                    s.push(ch);
-                    heap_value = Some(s);
-                }
-                self.advance();
-            } else {
+            if !ch.is_alphanumeric() && ch != '_' {
                 break;
             }
+            if char_count >= max {
+                return Err(LexerError::with_limit(
+                    format!(
+                        "identifier exceeds maximum length (max_identifier_chars = {})",
+                        max
+                    ),
+                    start_pos,
+                    LexerLimitHit::IdentifierTooLong {
+                        limit_name: "max_identifier_chars",
+                        value: max,
+                    },
+                ));
+            }
+            char_count += 1;
+            self.advance();
         }
 
-        // All RQL keywords are <= 16 ASCII bytes. Only tokens that fit in the
-        // 32-byte ASCII stack buffer can match a keyword — longer or non-ASCII
-        // tokens go straight to `Token::Ident` without any `to_uppercase()`.
-        if let Some(value) = heap_value {
-            return Ok(Token::Ident(value));
-        }
-
+        // Only ASCII keywords need case folding. Keep the original spelling for identifiers.
+        let word = &self.input[start_pos.offset as usize..self.offset as usize];
         let mut upper_buf = [0u8; 32];
-        for i in 0..stack_len {
-            upper_buf[i] = stack_buf[i].to_ascii_uppercase();
+        if word.len() > upper_buf.len() || !word.is_ascii() {
+            return Ok(Token::Ident(word.to_owned()));
         }
-        let upper = std::str::from_utf8(&upper_buf[..stack_len])
-            .expect("invariant: upper_buf holds ASCII bytes");
+        let upper = &mut upper_buf[..word.len()];
+        upper.copy_from_slice(word.as_bytes());
+        upper.make_ascii_uppercase();
+        let upper = std::str::from_utf8(upper).expect("invariant: upper_buf holds ASCII bytes");
 
         // Check for keywords (case-insensitive, zero heap allocations)
         let token = match upper {
@@ -1402,11 +1327,7 @@ impl<'a> Lexer<'a> {
             "FOLLOWING" => Token::Following,
             "UNBOUNDED" => Token::Unbounded,
             "CURRENT" => Token::Current,
-            _ => Token::Ident(
-                std::str::from_utf8(&stack_buf[..stack_len])
-                    .expect("invariant: stack_buf holds ASCII bytes")
-                    .to_owned(),
-            ),
+            _ => Token::Ident(word.to_owned()),
         };
 
         Ok(token)
@@ -1682,6 +1603,68 @@ mod tests {
                 Token::Eof
             ]
         );
+    }
+
+    #[test]
+    fn numeric_slices_stop_at_delimiters_and_preserve_errors() {
+        assert_eq!(
+            tokenize("00042..7 123.foo 0.25E+2 1e-2 9223372036854775807"),
+            vec![
+                Token::Integer(42),
+                Token::DotDot,
+                Token::Integer(7),
+                Token::Integer(123),
+                Token::Dot,
+                Token::Ident("foo".into()),
+                Token::Float(25.0),
+                Token::Float(0.01),
+                Token::Integer(i64::MAX),
+                Token::Eof,
+            ]
+        );
+        for (literal, kind) in [
+            ("1e", "float"),
+            ("2.5E+", "float"),
+            ("3e-", "float"),
+            ("9223372036854775808", "integer"),
+        ] {
+            let input = format!("/* é */\n{literal},");
+            let mut lexer = Lexer::new(&input);
+            let err = lexer.next_token().unwrap_err();
+            assert_eq!(err.message, format!("Invalid {kind}: {literal}"));
+            assert_eq!(err.position.offset as usize, input.len() - 1);
+            assert_eq!(lexer.next_token().unwrap().token, Token::Comma);
+        }
+    }
+
+    #[test]
+    fn string_and_identifier_slices_preserve_utf8_and_escapes() {
+        assert_eq!(
+            tokenize(r#"'' 'é''a\nβ\q' "a""b" 'São Paulo' café_32"#),
+            vec![
+                Token::String(String::new()),
+                Token::String("é'a\nβ\\q".into()),
+                Token::QuotedIdent("a\"b".into()),
+                Token::String("São Paulo".into()),
+                Token::Ident("café_32".into()),
+                Token::Eof,
+            ]
+        );
+        let limits = crate::limits::ParserLimits {
+            max_identifier_chars: 4,
+            ..crate::limits::ParserLimits::default()
+        };
+        let mut lexer = Lexer::with_limits("café caféx", limits);
+        assert_eq!(
+            lexer.next_token().unwrap().token,
+            Token::Ident("café".into())
+        );
+        let err = lexer.next_token().unwrap_err();
+        assert_eq!(err.position.offset as usize, "café ".len());
+        assert!(matches!(
+            err.limit_hit,
+            Some(LexerLimitHit::IdentifierTooLong { value: 4, .. })
+        ));
     }
 
     #[test]

@@ -54,6 +54,22 @@ fn measure(sql: &str, run: fn(&str)) -> [usize; 3] {
 }
 
 fn main() {
+    // Scan through EOF, including range dots and parameters, without building a token Vec.
+    let numbers = "SELECT 0, 9223372036854775807, 12.5, 1e+2, 3.25E-5, $1, 1..5";
+    assert_eq!(measure(numbers, common::lex), [0; 3], "numeric tokens");
+    for input in [
+        "'São Paulo e região'",
+        "\"nome da coleção\"",
+        "identifier_longer_than_the_keyword_stack_buffer_123456789",
+        "identificador_com_acentuação",
+    ] {
+        let [allocs, reallocs, bytes] = measure(input, common::lex);
+        assert!(
+            allocs <= 1 && reallocs == 0 && bytes <= input.len(),
+            "{input}"
+        );
+    }
+
     // Exercise the non-SQL routes too, without adding them to the SQL timings.
     for (input, expected) in [
         ("/* ?s */ ShOw/* note */CoLLeCtIoNs", QueryMode::Sql),
