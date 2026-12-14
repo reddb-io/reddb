@@ -72,6 +72,9 @@ impl PhysicalMetadataFile {
             tree_definitions: previous
                 .map(|previous| previous.tree_definitions.clone())
                 .unwrap_or_default(),
+            pg_publication_names: previous
+                .map(|m| m.pg_publication_names.clone())
+                .unwrap_or_default(),
             collection_ttl_defaults_ms: previous
                 .map(|previous| previous.collection_ttl_defaults_ms.clone())
                 .unwrap_or_default(),
@@ -312,6 +315,7 @@ impl PhysicalMetadataFile {
                 .iter()
                 .map(|definition| tree_definition_to_json(definition).to_string_compact())
                 .collect(),
+            pg_publication_names: self.pg_publication_names.clone(),
             collection_ttl_defaults_ms: self.collection_ttl_defaults_ms.clone(),
             collection_contracts_json: self
                 .collection_contracts
@@ -378,6 +382,7 @@ impl PhysicalMetadataFile {
                 "tree_definitions",
                 tree_definition_from_json,
             )?,
+            pg_publication_names: envelope.pg_publication_names,
             collection_ttl_defaults_ms: envelope.collection_ttl_defaults_ms,
             collection_contracts: parse_document_fragments(
                 &envelope.collection_contracts_json,
@@ -518,30 +523,30 @@ mod tests {
         metadata
             .catalog
             .stats_by_collection
-            .insert("red_config".to_string(), CollectionStats::default());
+            .insert("red_queue_meta".to_string(), CollectionStats::default());
         metadata
             .superblock
             .collection_roots
-            .insert("red_config".to_string(), 41);
+            .insert("red_queue_meta".to_string(), 41);
         metadata
             .collection_ttl_defaults_ms
-            .insert("red_config".to_string(), 5000);
+            .insert("red_queue_meta".to_string(), 5000);
         metadata.canonicalize_system_collection_names().unwrap();
 
         assert!(metadata
             .catalog
             .stats_by_collection
-            .contains_key("red.config"));
-        assert_eq!(metadata.superblock.collection_roots["red.config"], 41);
-        assert_eq!(metadata.collection_ttl_defaults_ms["red.config"], 5000);
+            .contains_key("red.queue.meta"));
+        assert_eq!(metadata.superblock.collection_roots["red.queue.meta"], 41);
+        assert_eq!(metadata.collection_ttl_defaults_ms["red.queue.meta"], 5000);
 
         metadata
             .superblock
             .collection_roots
-            .insert("red_config".to_string(), 42);
+            .insert("red_queue_meta".to_string(), 42);
         let error = metadata.canonicalize_system_collection_names().unwrap_err();
         assert!(error.to_string().contains("both legacy collection"));
-        assert_eq!(metadata.superblock.collection_roots["red.config"], 41);
-        assert_eq!(metadata.superblock.collection_roots["red_config"], 42);
+        assert_eq!(metadata.superblock.collection_roots["red.queue.meta"], 41);
+        assert_eq!(metadata.superblock.collection_roots["red_queue_meta"], 42);
     }
 }

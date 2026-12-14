@@ -1,0 +1,36 @@
+<h1>Arduino Nano ESP32</h1>
+<p class="lead">Install RedDB over USB and watch a database recover from a restart on the board itself. You only need a desktop browser with Web Serial and a USB data cable.</p>
+<p><strong>Use a dedicated test board.</strong> This experimental image replaces the Arduino bootloader, your sketch and all saved data. Back up anything you need first.</p>
+<ol class="nano-steps">
+  <li>Connect your Nano ESP32. Close the Arduino Serial Monitor and any other app using the port.</li>
+  <li>Connect <strong>B1</strong> to <strong>GND</strong> with a jumper. Press and release <strong>RST</strong>, then remove the jumper. The board is now in download mode.</li>
+  <li>Choose the firmware, confirm the erase and click <strong>Install RedDB</strong>. Select the board’s USB serial port and keep it plugged in until verification finishes.</li>
+</ol>
+<aside id="nano" aria-label="Web Serial installer">
+  <div class="nano-board">
+    <svg viewBox="0 0 114 48" width="100" height="44" fill="none" aria-hidden="true">
+      <rect x="6" y="1" width="107" height="46" rx="5" fill="#087477"/>
+      <path d="M12 6H110M12 42H110" stroke="#ffe6a6" stroke-width="4" stroke-dasharray="4 3"/>
+      <rect x="0" y="16" width="19" height="16" rx="2" fill="#cad5dd"/><path d="M3 19V29" stroke="#778796" stroke-width="2"/>
+      <rect x="25" y="17" width="12" height="13" rx="2" fill="#31404a"/><circle cx="31" cy="23.5" r="4" fill="white"/>
+      <rect x="67" y="10" width="34" height="28" rx="2" fill="#c6d0d4"/><path d="M103 33V15H106V33H109V15" stroke="#ffd482" stroke-width="1.5"/>
+      <path d="M44 15H51M44 21H51M44 27H51M44 33H51M56 15H61M56 33H61" stroke="#c5d5cc" stroke-width="3"/>
+    </svg>
+    <div><strong>ESP32-S3</strong><small>16 MiB flash · 8 MiB PSRAM</small></div>
+  </div>
+  <div class="nano-controls">
+    <label for="nano-version">Firmware version</label>
+    <select id="nano-version" disabled><option>Checking releases…</option></select>
+    <label class="nano-confirm"><input id="nano-erase" type="checkbox" disabled> I have a Nano ESP32 and agree to erase its entire flash.</label>
+    <button id="nano-install" type="button" disabled>Install RedDB</button>
+    <progress aria-label="Installation progress" max="100" hidden></progress>
+    <div id="nano-status" role="status" aria-live="polite">Waiting for the installer.</div>
+    <noscript>Enable JavaScript to install over USB.</noscript>
+    <a id="nano-release" href="https://github.com/reddb-io/reddb/releases">View releases on GitHub ↗</a>
+  </div>
+</aside>
+<h2 id="verify">Check the recovery test</h2>
+<p>After installation, the board writes 43,200 simulated temperature readings. It restarts deliberately during a write after 16,384 readings, recovers the committed rows and finishes the batch. The installer verifies the flash contents. The test runs separately on the board.</p>
+<p>Open the serial monitor at 115200 baud to check the result. A successful run prints <code>REDB_MCU_OK rows=43200</code>.</p>
+<h2 id="restore">Return to Arduino</h2>
+<p>To run Arduino sketches again, follow the <a href="https://support.arduino.cc/hc/en-us/articles/9810414060188-Reset-the-Arduino-bootloader-on-the-Nano-ESP32">Arduino bootloader recovery guide</a>. You can also inspect the <a href="https://github.com/reddb-io/reddb/tree/main/crates/reddb-mcu/firmware/nano-esp32">firmware source and partition layout</a>.</p>

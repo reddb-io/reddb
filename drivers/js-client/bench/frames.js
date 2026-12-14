@@ -35,7 +35,7 @@ export async function measureFrames(baseline, candidate, { rounds = 20, sampleMs
     const chunks = []
     for (let offset = 0; offset < input.length; offset += chunkSize) chunks.push(input.subarray(offset, offset + chunkSize))
     const functions = {}
-    const accumulatorCopiedBytes = {}
+    const receiveCopiedBytes = {}
     for (const [variant, core] of Object.entries({ baseline, javascript: candidate })) {
       const { socket, reader } = await openFrameReader(core)
       const run = () => {
@@ -45,7 +45,7 @@ export async function measureFrames(baseline, candidate, { rounds = 20, sampleMs
       }
       functions[variant] = run
       let pending
-      accumulatorCopiedBytes[variant] = countFrameCopies(() => { pending = run() })
+      receiveCopiedBytes[variant] = countFrameCopies(() => { pending = run() })
       const frames = await pending
       for (let index = 0; index < expected.length; index++) {
         const actual = frames[index]
@@ -64,7 +64,7 @@ export async function measureFrames(baseline, candidate, { rounds = 20, sampleMs
         samples[variant].push(await sample(functions[variant]))
       }
     }
-    results.push({ ...workload, inputBytes: input.length, accumulatorCopiedBytes, samples })
+    results.push({ ...workload, inputBytes: input.length, receiveCopiedBytes, samples })
   }
   return { rounds, sampleMs, results, sinkPayloadBytes: sink.reduce((sum, frame) => sum + frame.payload.length, 0) }
 }

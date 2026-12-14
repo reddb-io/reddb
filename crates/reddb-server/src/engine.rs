@@ -54,6 +54,11 @@ impl RedDBEngine {
     }
 
     pub fn with_options(options: RedDBOptions) -> RedDBResult<Self> {
+        if options.mode == StorageMode::InMemory {
+            return Err(RedDBError::InvalidConfig(
+                "use RedDBRuntime for a database in memory".into(),
+            ));
+        }
         let started_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

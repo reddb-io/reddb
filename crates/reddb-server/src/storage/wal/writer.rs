@@ -15,6 +15,11 @@ pub const WAL_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalSyncMethod {
+    /// Non-extending overwrite into a synced preallocated V4 WAL opened with
+    /// OS write-through (`FILE_FLAG_WRITE_THROUGH` on Windows, `O_DSYNC` on
+    /// Linux): `VfsBufWriter::flush()` already persisted the write directly to
+    /// non-volatile media via NVMe/SCSI FUA.
+    WriteThrough,
     Data,
     All,
 }
@@ -32,6 +37,7 @@ impl<F: VfsFile> WalGroupSync<F> {
 
     pub(crate) fn sync(&self) -> io::Result<()> {
         match self.method {
+            WalSyncMethod::WriteThrough => Ok(()),
             WalSyncMethod::Data => self.sync_handle.sync_data(),
             WalSyncMethod::All => self.sync_handle.sync_all(),
         }
@@ -215,6 +221,21 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     /// range and that allocation metadata has not yet been covered by a full
     /// sync.
     prealloc_metadata_dirty: bool,
+    /// True when this WAL uses V4 preallocated fixed-VDL zero-tailed storage.
+    preallocated_v4: bool,
+    /// Physical byte length already zero-filled and `sync_all()`'d on disk
+    /// (so writes with `end <= synced_vdl_len` never extend EOF or NTFS VDL).
+    synced_vdl_len: u64,
+    /// Probed filesystem characteristics governing write-through, preallocation
+    /// caps, CoW avoidance, and volatile-FS sync elision.
+    fs_profile: reddb_file::FsProfile,
+    /// VFS handle and path retained for buffered zero-fill extensions on V4
+    /// write-through WALs without issuing dozens of synchronous FUA writes.
+    vfs: V,
+    path: std::path::PathBuf,
+    /// True if `FS_NOCOW_FL` was successfully applied on a fresh Btrfs WAL file
+    /// (or not needed because the filesystem is non-CoW).
+    fua_effective: bool,
     #[cfg(test)]
     last_sync_method: Option<WalSyncMethod>,
 }
@@ -223,6 +244,13 @@ impl WalWriter<StdVfs> {
     /// Open a WAL file for writing. Creates it if it doesn't exist.
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Self::open_with_vfs(StdVfs, path)
+    }
+
+    /// Open a WAL file in V4 preallocated fixed-VDL write-through mode
+    /// (`FILE_FLAG_WRITE_THROUGH` on Windows, `O_DSYNC` on Linux). Existing
+    /// legacy V2/V3 files are opened seamlessly in legacy mode.
+    pub fn open_preallocated<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        Self::open_preallocated_with_vfs(StdVfs, path)
     }
 }
 
@@ -234,50 +262,272 @@ impl<V: Vfs> WalWriter<V> {
 
     /// Open a WAL file through `vfs`. Creates it if it doesn't exist.
     pub fn open_with_vfs<P: AsRef<Path>>(vfs: V, path: P) -> io::Result<Self> {
-        // We do all initial bookkeeping (write header, seek to EOF) on
-        // the raw VFS file BEFORE wrapping in a VfsBufWriter so we don't
-        // have to worry about flush ordering during construction.
-        let mut raw = vfs.open(path.as_ref(), OpenMode::create_keep())?;
-        let existing_len = raw.file_len()?;
+        Self::open_impl(vfs, path.as_ref(), false)
+    }
 
-        let current_lsn = if existing_len == 0 {
-            raw.write_all(&reddb_file::encode_wal_file_header())?;
-            raw.sync_all()?;
-            reddb_file::WAL_FILE_HEADER_BYTES as u64
+    /// Open a WAL file through `vfs` using V4 preallocated fixed-VDL mode for
+    /// new files (or existing V4 files).
+    pub fn open_preallocated_with_vfs<P: AsRef<Path>>(vfs: V, path: P) -> io::Result<Self> {
+        Self::open_impl(vfs, path.as_ref(), true)
+    }
+
+    fn zero_fill_range(raw: &mut V::File, start: u64, end: u64) -> io::Result<()> {
+        if end <= start {
+            return Ok(());
+        }
+        raw.seek(SeekFrom::Start(start))?;
+        let zeros = [0u8; 256 * 1024];
+        let mut remaining = end - start;
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
+            raw.write_all(&zeros[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    /// Scan an existing V4 WAL file through `raw` to locate its exact logical
+    /// append frontier (stopping at the first `0x00` tail sentinel or at an
+    /// incomplete torn tail frame).
+    fn scan_v4_logical_end(raw: &mut V::File, file_len: u64) -> io::Result<u64> {
+        struct RawReader<'a, F: VfsFile> {
+            file: &'a mut F,
+            count: u64,
+        }
+        impl<F: VfsFile> io::Read for RawReader<'_, F> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.file.read(buf)?;
+                self.count += n as u64;
+                Ok(n)
+            }
+        }
+
+        let mut position = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        raw.seek(SeekFrom::Start(position))?;
+        while position < file_len {
+            let mut reader = RawReader {
+                file: raw,
+                count: 0,
+            };
+            match WalRecord::read_with_format_version(&mut reader, reddb_file::WAL_FILE_VERSION_V4)
+            {
+                Ok(Some(_)) => {
+                    position += reader.count;
+                }
+                Ok(None) => {
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    // Check whether this is a torn tail into zeroed space; if
+                    // so stop at `position` so recovery can truncate_incomplete_tail.
+                    raw.seek(SeekFrom::Start(position))?;
+                    let rem_len = usize::try_from(file_len.saturating_sub(position))
+                        .map_err(|_| io::Error::other("WAL tail exceeds addressable memory"))?;
+                    let mut tail = vec![0u8; rem_len];
+                    raw.read_exact(&mut tail)?;
+                    if let Some(last_nz) = tail.iter().rposition(|&b| b != 0) {
+                        let mut trimmed = io::Cursor::new(&tail[..=last_nz]);
+                        if matches!(
+                            WalRecord::read_with_format_version(
+                                &mut trimmed,
+                                reddb_file::WAL_FILE_VERSION,
+                            ),
+                            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
+                        ) {
+                            break;
+                        }
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(position)
+    }
+
+    fn open_impl(vfs: V, path: &Path, prefer_v4: bool) -> io::Result<Self> {
+        let fs_profile = vfs.fs_profile(path);
+        // On CoW filesystems (ZFS/APFS/ReFS), network mounts (NFS/SMB),
+        // FAT32/exFAT, and overlayfs, do not blindly open with O_DSYNC /
+        // FILE_FLAG_WRITE_THROUGH (CoW triggers write amplification; network FS
+        // turns every frame into a synchronous COMMIT RPC). On fresh Btrfs
+        // files we still attempt FS_NOCOW_FL before writing byte 0.
+        let want_write_through = prefer_v4
+            && (fs_profile.fua_write_through_safe || fs_profile.kind == reddb_file::FsKind::Btrfs);
+        let mode = if want_write_through {
+            OpenMode::wal_write_through()
         } else {
-            // Existing file, set LSN to current end. Append-mode files
-            // ignore this seek for *writes*, but we use the returned
-            // position as our LSN counter.
-            raw.seek(SeekFrom::End(0))?
+            OpenMode::create_keep()
+        };
+        let mut raw = vfs.open(path, mode)?;
+        let existing_len = raw.file_len()?;
+        let nocow_applied =
+            if existing_len == 0 && fs_profile.kind == reddb_file::FsKind::Btrfs && prefer_v4 {
+                raw.try_disable_cow()
+            } else {
+                false
+            };
+        let fua_effective =
+            (fs_profile.fua_write_through_safe || nocow_applied) && raw.is_write_through();
+        // On Btrfs where FS_NOCOW_FL could not be applied (e.g. non-empty or
+        // unprivileged/nested mount), fall back to ordinary buffered handle so
+        // O_DSYNC overwrites do not fragment the CoW extent tree.
+        if prefer_v4
+            && fs_profile.kind == reddb_file::FsKind::Btrfs
+            && !nocow_applied
+            && raw.is_write_through()
+        {
+            drop(raw);
+            raw = vfs.open(path, OpenMode::create_keep())?;
+        }
+
+        let (current_lsn, preallocated_v4, synced_vdl_len) = if existing_len == 0 {
+            if prefer_v4 {
+                raw.write_all(&reddb_file::encode_wal_file_header_v4())?;
+                let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
+                Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
+                raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
+                (reddb_file::WAL_FILE_HEADER_BYTES as u64, true, target)
+            } else {
+                raw.write_all(&reddb_file::encode_wal_file_header())?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
+                (
+                    reddb_file::WAL_FILE_HEADER_BYTES as u64,
+                    false,
+                    reddb_file::WAL_FILE_HEADER_BYTES as u64,
+                )
+            }
+        } else if existing_len >= reddb_file::WAL_FILE_HEADER_BYTES as u64 {
+            let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+            raw.seek(SeekFrom::Start(0))?;
+            raw.read_exact(&mut header)?;
+            let decoded = reddb_file::decode_wal_file_header(&header)?;
+            if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
+                let logical_end = Self::scan_v4_logical_end(&mut raw, existing_len)?;
+                let target = existing_len.max(Self::capped_prealloc_size(&fs_profile, logical_end));
+                if target > existing_len {
+                    Self::zero_fill_range(&mut raw, existing_len, target)?;
+                    if !fs_profile.is_volatile {
+                        raw.sync_all()?;
+                    }
+                }
+                raw.seek(SeekFrom::Start(logical_end))?;
+                (logical_end, true, target)
+            } else {
+                let end = raw.seek(SeekFrom::End(0))?;
+                (end, false, end)
+            }
+        } else {
+            let end = raw.seek(SeekFrom::End(0))?;
+            (end, false, end)
         };
 
-        // Clone the file handle BEFORE wrapping in BufWriter. The
-        // clone shares the same kernel file description, so
-        // sync_all() on either descriptor flushes the whole inode.
-        // The VfsBufWriter owns the original; the Arc handle is shared
-        // with the group-commit leader.
         let sync_handle = Arc::new(raw.try_clone()?);
         let file = VfsBufWriter::with_capacity(WAL_BUFFER_BYTES, raw);
 
-        // On open, every byte already on disk is by definition durable
-        // (any pre-crash unflushed tail was lost when the OS dropped
-        // page cache). Initialise `durable_lsn` to `current_lsn`.
         let mut writer = Self {
             file,
             sync_handle,
             current_lsn,
             durable_lsn: current_lsn,
-            last_synced_size: current_lsn,
-            preallocated_to: 0,
-            prealloc_supported: true,
+            last_synced_size: if preallocated_v4 {
+                synced_vdl_len
+            } else {
+                current_lsn
+            },
+            preallocated_to: if preallocated_v4 { synced_vdl_len } else { 0 },
+            prealloc_supported: !preallocated_v4 && fs_profile.supports_fallocate,
             prealloc_metadata_dirty: false,
+            preallocated_v4,
+            synced_vdl_len,
+            fs_profile,
+            vfs,
+            path: path.to_path_buf(),
+            fua_effective,
             #[cfg(test)]
             last_sync_method: None,
         };
-        // Reserve the first segment up front so the very first appends land in
-        // contiguous extents rather than growing the file page-by-page.
-        writer.ensure_preallocated()?;
+        if !preallocated_v4 {
+            writer.ensure_preallocated()?;
+        }
         Ok(writer)
+    }
+
+    /// Return the probed filesystem profile for this WAL file.
+    pub fn fs_profile(&self) -> &reddb_file::FsProfile {
+        &self.fs_profile
+    }
+
+    fn capped_prealloc_size(fs_profile: &reddb_file::FsProfile, needed_end: u64) -> u64 {
+        let base = reddb_file::next_prealloc_wal_size(needed_end);
+        let Some(cap) = fs_profile.recommended_wal_prealloc_cap else {
+            return base;
+        };
+        if needed_end <= cap {
+            cap
+        } else {
+            // On removable/FAT32 media grow in small 256 KiB increments past
+            // the cap rather than multi-megabyte synchronous zero-fills.
+            let step = cap.max(64 * 1024);
+            let rem = needed_end % step;
+            if rem == 0 {
+                needed_end
+            } else {
+                needed_end.saturating_add(step - rem)
+            }
+        }
+    }
+
+    fn ensure_v4_capacity(&mut self, needed_end: u64) -> io::Result<()> {
+        if !self.preallocated_v4 || needed_end <= self.synced_vdl_len {
+            return Ok(());
+        }
+        self.file.flush()?;
+        let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
+        let old_vdl = self.synced_vdl_len;
+        let resume_pos = self.current_lsn;
+        let growth = target.saturating_sub(old_vdl);
+        let zeroed_buffered = if self.file.get_ref().is_write_through() && growth > 64 * 1024 {
+            // Avoid issuing dozens of sequential synchronous FUA writes to
+            // zero-extend a multi-MiB V4 growth step: write zeros through a
+            // buffered handle into the page cache and flush durably once via
+            // `sync_all()` below (identical crash-safety before `synced_vdl_len`
+            // advances).
+            match self.vfs.open(&self.path, OpenMode::create_keep()) {
+                Ok(mut buffered) => {
+                    Self::zero_fill_range(&mut buffered, old_vdl, target)?;
+                    if !self.fs_profile.is_volatile {
+                        buffered.sync_all()?;
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        {
+            let raw = self.file.get_mut();
+            if !zeroed_buffered {
+                Self::zero_fill_range(raw, old_vdl, target)?;
+                if !self.fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
+            }
+            raw.seek(SeekFrom::Start(resume_pos))?;
+        }
+        self.synced_vdl_len = target;
+        self.preallocated_to = target;
+        self.last_synced_size = target;
+        Ok(())
     }
 
     /// Ensure disk blocks are reserved at least up to the next segment
@@ -323,6 +573,7 @@ impl<V: Vfs> WalWriter<V> {
     /// Returns the LSN (Log Sequence Number) of the record.
     pub fn append(&mut self, record: &WalRecord) -> io::Result<u64> {
         let bytes = record.encode();
+        self.ensure_v4_capacity(self.current_lsn.saturating_add(bytes.len() as u64))?;
         self.file.write_all(&bytes)?;
 
         let record_lsn = self.current_lsn;
@@ -344,9 +595,44 @@ impl<V: Vfs> WalWriter<V> {
     /// byte offset synchronised with the externally-tracked LSN
     /// counter; this method just appends and advances.
     pub fn append_bytes(&mut self, bytes: &[u8]) -> io::Result<u64> {
-        self.file.write_all(bytes)?;
         let record_lsn = self.current_lsn;
-        self.current_lsn += bytes.len() as u64;
+        let needed_end = record_lsn.saturating_add(bytes.len() as u64);
+        // Fast single-pass V4 growth + large batch write: when a bulk batch
+        // (>= 256 KiB, e.g. PGWire COPY 25k) crosses `synced_vdl_len` on a
+        // write-through handle, write `bytes` directly at `current_lsn` and
+        // zero-fill ONLY the trailing slack `[needed_end..target]` through a
+        // buffered handle + 1 `sync_all()`. Eliminates double-writing the
+        // entire payload (zero-fill + write-through overwrite) while preserving
+        // exact crash-recovery semantics.
+        if self.preallocated_v4
+            && needed_end > self.synced_vdl_len
+            && bytes.len() >= 256 * 1024
+            && self.file.get_ref().is_write_through()
+        {
+            self.file.flush()?;
+            let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
+            if let Ok(mut buffered) = self.vfs.open(&self.path, OpenMode::create_keep()) {
+                buffered.seek(SeekFrom::Start(record_lsn))?;
+                buffered.write_all(bytes)?;
+                if target > needed_end {
+                    Self::zero_fill_range(&mut buffered, needed_end, target)?;
+                }
+                if !self.fs_profile.is_volatile {
+                    buffered.sync_all()?;
+                }
+                self.file.get_mut().seek(SeekFrom::Start(needed_end))?;
+                self.current_lsn = needed_end;
+                self.durable_lsn = needed_end;
+                self.synced_vdl_len = target;
+                self.preallocated_to = target;
+                self.last_synced_size = target;
+                self.prealloc_metadata_dirty = false;
+                return Ok(record_lsn);
+            }
+        }
+        self.ensure_v4_capacity(needed_end)?;
+        self.file.write_all(bytes)?;
+        self.current_lsn = needed_end;
         self.ensure_preallocated()?;
         Ok(record_lsn)
     }
@@ -371,6 +657,35 @@ impl<V: Vfs> WalWriter<V> {
             ));
         }
         self.file.flush()?;
+        if self.preallocated_v4 {
+            let vdl = self.synced_vdl_len;
+            {
+                let raw = self.file.get_mut();
+                // Zero every chunk past `valid_lsn` that contains any non-zero
+                // torn bytes while keeping the preallocated fixed VDL intact.
+                let mut offset = valid_lsn;
+                let mut probe = vec![0u8; 64 * 1024];
+                let zeros = [0u8; 64 * 1024];
+                while offset < vdl {
+                    let chunk = usize::try_from((vdl - offset).min(probe.len() as u64))
+                        .unwrap_or(probe.len());
+                    raw.seek(SeekFrom::Start(offset))?;
+                    raw.read_exact(&mut probe[..chunk])?;
+                    if probe[..chunk].iter().any(|&b| b != 0) {
+                        raw.seek(SeekFrom::Start(offset))?;
+                        raw.write_all(&zeros[..chunk])?;
+                    }
+                    offset += chunk as u64;
+                }
+                raw.sync_all()?;
+                raw.seek(SeekFrom::Start(valid_lsn))?;
+            }
+            self.current_lsn = valid_lsn;
+            self.durable_lsn = valid_lsn;
+            self.last_synced_size = self.synced_vdl_len;
+            self.prealloc_metadata_dirty = false;
+            return Ok(());
+        }
         {
             let raw = self.file.get_mut();
             raw.set_len(valid_lsn)?;
@@ -393,6 +708,9 @@ impl<V: Vfs> WalWriter<V> {
     /// `current_lsn`.
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
+        if self.durable_lsn >= self.current_lsn {
+            return self.file.check_write_error();
+        }
         self.sync_flushed_file()?;
         self.durable_lsn = self.current_lsn;
         Ok(())
@@ -418,6 +736,7 @@ impl<V: Vfs> WalWriter<V> {
     fn sync_flushed_file(&mut self) -> io::Result<()> {
         let method = self.next_sync_method();
         let result = match method {
+            WalSyncMethod::WriteThrough => Ok(()),
             WalSyncMethod::Data => self.file.get_ref().sync_data(),
             WalSyncMethod::All => self.file.get_ref().sync_all(),
         };
@@ -429,7 +748,15 @@ impl<V: Vfs> WalWriter<V> {
     }
 
     fn next_sync_method(&self) -> WalSyncMethod {
-        if !self.prealloc_metadata_dirty && self.current_lsn <= self.last_synced_size {
+        if self.fs_profile.is_volatile {
+            // RAM-backed tmpfs/ramfs has no non-volatile media to flush.
+            WalSyncMethod::WriteThrough
+        } else if self.preallocated_v4
+            && self.fua_effective
+            && self.current_lsn <= self.synced_vdl_len
+        {
+            WalSyncMethod::WriteThrough
+        } else if !self.prealloc_metadata_dirty && self.current_lsn <= self.last_synced_size {
             WalSyncMethod::Data
         } else {
             WalSyncMethod::All
@@ -438,7 +765,7 @@ impl<V: Vfs> WalWriter<V> {
 
     fn mark_sync_complete(&mut self, method: WalSyncMethod, lsn: u64) {
         match method {
-            WalSyncMethod::Data => {}
+            WalSyncMethod::WriteThrough | WalSyncMethod::Data => {}
             WalSyncMethod::All => {
                 self.last_synced_size = self.preallocated_to.max(lsn);
                 self.prealloc_metadata_dirty = false;
@@ -516,6 +843,65 @@ impl<V: Vfs> WalWriter<V> {
         // BufWriter would flush them to a re-shrunken file in
         // confused order.
         self.file.flush()?;
+
+        if self.preallocated_v4 {
+            let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+            let clear_end = self.current_lsn.min(self.synced_vdl_len);
+            let shrink_after_burst = self.synced_vdl_len > 1024 * 1024;
+            {
+                let raw = self.file.get_mut();
+                // Zero the leading page at offset 8 first so a crash mid-zero
+                // always leaves a clean `0x00` sentinel at the start of the log.
+                let first_end = clear_end.min(header_len + 4096);
+                if first_end > header_len {
+                    Self::zero_fill_range(raw, header_len, first_end)?;
+                    if !raw.is_write_through() {
+                        raw.sync_all()?;
+                    }
+                }
+                let final_vdl = if shrink_after_burst {
+                    reddb_file::PREALLOC_WAL_INITIAL_BYTES
+                } else {
+                    self.synced_vdl_len
+                };
+                let rest_end = clear_end.min(final_vdl);
+                if rest_end > first_end {
+                    let zeroed_buffered =
+                        if raw.is_write_through() && rest_end - first_end > 64 * 1024 {
+                            match self.vfs.open(&self.path, OpenMode::create_keep()) {
+                                Ok(mut buffered) => {
+                                    Self::zero_fill_range(&mut buffered, first_end, rest_end)?;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+                    if !zeroed_buffered {
+                        Self::zero_fill_range(raw, first_end, rest_end)?;
+                    }
+                }
+                if shrink_after_burst {
+                    raw.set_len(final_vdl)?;
+                }
+                raw.sync_all()?;
+                raw.seek(SeekFrom::Start(header_len))?;
+            }
+            if shrink_after_burst {
+                self.synced_vdl_len = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
+                self.preallocated_to = self.synced_vdl_len;
+            }
+            self.current_lsn = header_len;
+            self.durable_lsn = header_len;
+            self.last_synced_size = self.synced_vdl_len;
+            self.prealloc_metadata_dirty = false;
+            #[cfg(test)]
+            {
+                self.last_sync_method = Some(WalSyncMethod::All);
+            }
+            return Ok(());
+        }
 
         {
             let raw = self.file.get_mut();
@@ -1243,5 +1629,321 @@ mod tests {
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].1, WalRecord::Begin { tx_id: 1 });
         assert_eq!(records[2].1, WalRecord::Commit { tx_id: 1 });
+    }
+
+    #[test]
+    fn v4_preallocated_wal_round_trip_grow_truncate_and_reopen() {
+        use super::super::reader::WalReader;
+        let (_guard, path) = temp_wal("v4_prealloc_roundtrip");
+
+        // 1. Fresh open preallocates initial 256 KiB zeroed file with V4 header.
+        let mut expected = Vec::new();
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("open_preallocated");
+            assert!(writer.preallocated_v4);
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta").len(),
+                reddb_file::PREALLOC_WAL_INITIAL_BYTES
+            );
+            // Cross the 256 KiB -> 1 MiB growth tier with real TxCommitBatch frames.
+            for i in 0..90u64 {
+                let rec = WalRecord::TxCommitBatch {
+                    tx_id: i + 1,
+                    actions: vec![vec![(i % 251) as u8; 3_500]],
+                };
+                writer.append(&rec).expect("append");
+                expected.push(rec);
+            }
+            writer.sync().expect("sync");
+            #[cfg(any(windows, target_os = "linux"))]
+            assert_eq!(
+                writer.last_sync_method,
+                Some(WalSyncMethod::WriteThrough),
+                "V4 preallocated WAL must use OS write-through inside synced VDL"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta grown").len(),
+                512 * 1024
+            );
+        }
+
+        // 2. Reopen via open_preallocated must resume at exact logical end (not 1 MiB).
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("reopen v4");
+            assert!(writer.current_lsn() < 400_000);
+            let extra = WalRecord::TxCommitBatch {
+                tx_id: 999,
+                actions: vec![b"post-reopen-payload".to_vec()],
+            };
+            writer.append(&extra).expect("append after reopen");
+            writer.sync().expect("sync after reopen");
+            expected.push(extra);
+        }
+
+        let read_back: Vec<_> = WalReader::open(&path)
+            .expect("reader open")
+            .iter()
+            .map(|r| r.expect("valid v4 record").1)
+            .collect();
+        assert_eq!(read_back, expected);
+
+        // 3. Truncate clears logical records in-place and re-enables clean appends.
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("reopen for truncate");
+            writer.truncate().expect("truncate");
+            assert_eq!(writer.current_lsn(), 8);
+            assert_eq!(WalReader::open(&path).expect("reader").iter().count(), 0);
+            let raw = std::fs::read(&path).expect("read truncated v4");
+            assert_eq!(&raw[..8], &reddb_file::encode_wal_file_header_v4());
+            assert!(
+                raw[8..].iter().all(|&b| b == 0),
+                "truncate must zero every byte past header"
+            );
+
+            let fresh = WalRecord::Begin { tx_id: 42 };
+            writer.append(&fresh).expect("append after truncate");
+            writer.sync().expect("sync after truncate");
+        }
+        let after_trunc: Vec<_> = WalReader::open(&path)
+            .expect("reader after truncate")
+            .iter()
+            .map(|r| r.expect("post-truncate record").1)
+            .collect();
+        assert_eq!(after_trunc, vec![WalRecord::Begin { tx_id: 42 }]);
+    }
+
+    #[test]
+    fn v4_preallocated_wal_torn_tail_recovers_while_bitrot_fails_closed() {
+        use super::super::reader::WalReader;
+        use std::io::{Seek, Write};
+        let (_guard, path) = temp_wal("v4_torn_and_bitrot");
+
+        let valid_lsn;
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("open v4");
+            for tx in 1..=5u64 {
+                writer
+                    .append(&WalRecord::TxCommitBatch {
+                        tx_id: tx,
+                        actions: vec![format!("committed-batch-{tx}").into_bytes()],
+                    })
+                    .expect("append");
+            }
+            writer.sync().expect("sync");
+            valid_lsn = writer.current_lsn();
+        }
+
+        // 1. Simulate a power-loss torn write: write only the first half of a 6th
+        //    frame into the pre-zeroed tail, leaving zeros after it.
+        let full_6 = WalRecord::TxCommitBatch {
+            tx_id: 6,
+            actions: vec![b"this-record-will-be-torn-mid-write-on-power-loss".to_vec()],
+        }
+        .encode();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("raw open");
+            f.seek(SeekFrom::Start(valid_lsn)).expect("seek");
+            f.write_all(&full_6[..full_6.len() / 2])
+                .expect("write half frame");
+            f.sync_all().expect("sync");
+        }
+
+        {
+            let mut iter = WalReader::open(&path).expect("reader").iter();
+            for tx in 1..=5u64 {
+                let (_, rec) = iter
+                    .next()
+                    .expect("record exists")
+                    .expect("valid committed record");
+                assert!(matches!(rec, WalRecord::TxCommitBatch { tx_id, .. } if tx_id == tx));
+            }
+            let err = iter
+                .next()
+                .expect("torn tail must surface an error")
+                .expect_err("torn tail must fail");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "torn tail in preallocated V4 WAL must report UnexpectedEof for recovery"
+            );
+            assert_eq!(iter.next_record_lsn(), valid_lsn);
+        }
+
+        // Recover torn tail cleanly via truncate_incomplete_tail, then append record #6.
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("reopen after torn tail");
+            assert_eq!(writer.current_lsn(), valid_lsn);
+            writer
+                .truncate_incomplete_tail(valid_lsn)
+                .expect("zero torn tail");
+            writer
+                .append(&WalRecord::TxCommitBatch {
+                    tx_id: 6,
+                    actions: vec![b"clean-sixth-commit".to_vec()],
+                })
+                .expect("append 6");
+            writer.sync().expect("sync 6");
+        }
+        let recovered: Vec<_> = WalReader::open(&path)
+            .expect("reader")
+            .iter()
+            .collect::<Result<_, _>>()
+            .expect("clean recovery after torn tail");
+        assert_eq!(recovered.len(), 6);
+
+        // 2. Flip a single bit in the last committed frame (record #6): MUST fail
+        //    closed with InvalidData, NEVER silently truncate committed data!
+        let rec6_pos = recovered[5].0;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("raw open");
+            let mut byte = [0u8; 1];
+            f.seek(SeekFrom::Start(rec6_pos + 20)).expect("seek");
+            io::Read::read_exact(&mut f, &mut byte).expect("read");
+            byte[0] ^= 0x01;
+            f.seek(SeekFrom::Start(rec6_pos + 20)).expect("seek");
+            f.write_all(&byte).expect("flip bit");
+            f.sync_all().expect("sync");
+        }
+        let err = WalReader::open(&path)
+            .expect("reader")
+            .iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect_err("bitrot in committed frame must fail closed");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "bitrot must report InvalidData, not UnexpectedEof"
+        );
+    }
+
+    #[test]
+    fn v4_preallocated_open_remains_backward_compatible_with_legacy_v3() {
+        use super::super::reader::WalReader;
+        let (_guard, path) = temp_wal("v4_opens_v3");
+        {
+            let mut v3 = WalWriter::open(&path).expect("open v3");
+            v3.append(&WalRecord::Begin { tx_id: 1 }).expect("append 1");
+            v3.sync().expect("sync 1");
+        }
+        {
+            let mut reopened = WalWriter::open_preallocated(&path).expect("open legacy v3");
+            assert!(!reopened.preallocated_v4);
+            reopened
+                .append(&WalRecord::Commit { tx_id: 1 })
+                .expect("append 2");
+            reopened.sync().expect("sync 2");
+        }
+        let recs: Vec<_> = WalReader::open(&path)
+            .expect("reader")
+            .iter()
+            .map(|r| r.expect("record").1)
+            .collect();
+        assert_eq!(
+            recs,
+            vec![
+                WalRecord::Begin { tx_id: 1 },
+                WalRecord::Commit { tx_id: 1 }
+            ]
+        );
+    }
+
+    #[test]
+    fn v4_wal_adapts_sync_and_prealloc_to_filesystem_profile() {
+        #[derive(Clone)]
+        struct ProfiledVfs {
+            profile: reddb_file::FsProfile,
+        }
+        impl Vfs for ProfiledVfs {
+            type File = reddb_file::vfs::StdFile;
+            fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
+                StdVfs.open(path, mode)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                StdVfs.rename(from, to)
+            }
+            fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+                StdVfs.sync_dir(dir)
+            }
+            fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+                StdVfs.create_dir_all(dir)
+            }
+            fn read_dir(&self, dir: &Path) -> io::Result<Vec<reddb_file::vfs::VfsDirEntry>> {
+                StdVfs.read_dir(dir)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                StdVfs.remove_file(path)
+            }
+            fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+                StdVfs.remove_dir_all(path)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                StdVfs.exists(path)
+            }
+            fn is_file(&self, path: &Path) -> bool {
+                StdVfs.is_file(path)
+            }
+            fn fs_profile(&self, _path: &Path) -> reddb_file::FsProfile {
+                self.profile.clone()
+            }
+        }
+
+        // 1. FAT32: disables write-through FUA and grows in 256 KiB steps instead
+        //    of multi-megabyte jumps.
+        {
+            let (_guard, path) = temp_wal("fs_fat32");
+            let vfs = ProfiledVfs {
+                profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Fat32, "FAT32", 4096),
+            };
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open fat32");
+            assert!(!w.fua_effective, "FAT32 must not enable FUA write-through");
+            let big = WalRecord::TxCommitBatch {
+                tx_id: 1,
+                actions: vec![vec![0xAB; 300 * 1024]],
+            };
+            w.append(&big).expect("append");
+            w.sync().expect("sync");
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta").len(),
+                512 * 1024,
+                "FAT32 growth must use 256 KiB steps"
+            );
+        }
+
+        // 2. NFS & ZFS: disable FUA write-through and use explicit sync_data.
+        for (tag, kind) in [
+            ("fs_nfs", reddb_file::FsKind::Nfs),
+            ("fs_zfs", reddb_file::FsKind::Zfs),
+        ] {
+            let (_guard, path) = temp_wal(tag);
+            let vfs = ProfiledVfs {
+                profile: reddb_file::FsProfile::from_kind(kind, kind.as_str(), 4096),
+            };
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open");
+            assert!(!w.fua_effective, "{tag} must not enable FUA write-through");
+            w.append(&WalRecord::Begin { tx_id: 7 }).expect("append");
+            w.sync().expect("sync");
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+        }
+
+        // 3. tmpfs: volatile RAM disk skips redundant sync barriers.
+        {
+            let (_guard, path) = temp_wal("fs_tmpfs");
+            let vfs = ProfiledVfs {
+                profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Tmpfs, "tmpfs", 4096),
+            };
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open tmpfs");
+            w.append(&WalRecord::Begin { tx_id: 9 }).expect("append");
+            w.sync().expect("sync");
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::WriteThrough));
+        }
     }
 }

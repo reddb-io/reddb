@@ -86,7 +86,10 @@ fn checkpoint_reuses_only_identical_clean_paged_sources() {
             128 * 1024,
             0,
         );
-        manager.current_backing_overlay().unwrap().0
+        manager
+            .current_backing_overlay()
+            .expect("installed backing overlay")
+            .0
     };
     let initial = install(&keys);
     assert!(Arc::ptr_eq(&initial, &install(&keys)));
@@ -106,7 +109,7 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
         &1u64.to_be_bytes(),
         &serialize_entity_record(&cold, None, 11),
     )
-    .unwrap();
+    .expect("seed the cold row");
     let root = tree.root_page_id();
     manager.install_paged_backing(
         PagedCollection::with_key_index(tree.clone(), keys),
@@ -115,10 +118,17 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
         128 * 1024,
         1,
     );
-    let initial = manager.current_backing_overlay().unwrap().0;
-    let cut = manager.clean_backing_cut().unwrap();
-    manager.insert(row(2)).unwrap();
-    assert!(manager.delete(EntityId::new(1)).unwrap());
+    let initial = manager
+        .current_backing_overlay()
+        .expect("installed backing overlay")
+        .0;
+    let cut = manager
+        .clean_backing_cut()
+        .expect("clean backing before mutation");
+    manager.insert(row(2)).expect("insert the later row");
+    assert!(manager
+        .delete(EntityId::new(1))
+        .expect("delete the cold row"));
     assert!(manager.clean_backing_cut().is_none());
     let next = PagedCollection::with_key_index(tree.clone(), Arc::new(BTree::new(pages)));
     assert!(manager
@@ -126,16 +136,19 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
         .is_none());
     assert!(!Arc::ptr_eq(
         &initial,
-        &manager.current_backing_overlay().unwrap().0
+        &manager
+            .current_backing_overlay()
+            .expect("installed backing overlay")
+            .0
     ));
     assert_eq!(manager.count(), 1);
     assert!(manager
         .try_get(EntityId::new(1), usize::MAX)
-        .unwrap()
+        .expect("read deleted row")
         .is_none());
     assert!(manager
         .try_get(EntityId::new(2), usize::MAX)
-        .unwrap()
+        .expect("read preserved row")
         .is_some());
 }
 
@@ -477,7 +490,8 @@ fn medium_inline_values_keep_large_keys_and_overflow_replacements_intact() {
         key[..8].copy_from_slice(&id.to_be_bytes());
         key
     };
-    let value = noise(4096);
+    let limit = reddb_engine::storage::btree::value_layout::OVERFLOW_THRESHOLD;
+    let value = noise(limit);
     for id in 0..128 {
         tree.insert(&key(id), &value)
             .expect("maximum key and medium value");
@@ -493,7 +507,7 @@ fn medium_inline_values_keep_large_keys_and_overflow_replacements_intact() {
     };
     assert_eq!(overflow_pages(), 0);
     for _ in 0..6 {
-        let overflow = noise(4097);
+        let overflow = noise(limit + 1);
         tree.upsert(&key(64), &overflow)
             .expect("grow beyond inline capacity");
         assert_eq!(

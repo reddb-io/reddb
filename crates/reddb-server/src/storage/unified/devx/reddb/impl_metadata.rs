@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::unified::metadata::MetadataValue;
+use crate::storage::unified::SegmentManager;
 
 const PHYSICAL_METADATA_KEY: &str = "physical";
 
@@ -32,6 +32,17 @@ impl RedDB {
         let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
         self.store
             .try_set_storage_metadata(PHYSICAL_METADATA_KEY, &value)?;
+        Ok(())
+    }
+
+    pub(super) fn persist_sql_alter_with_rows(
+        &self,
+        metadata: &PhysicalMetadataFile,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
+        self.store
+            .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, &value, rows)?;
         Ok(())
     }
 
@@ -112,35 +123,59 @@ impl RedDB {
         Ok(())
     }
 
+    pub(crate) fn has_explicit_retention(&self, collection: &str) -> bool {
+        self.collection_contract_arc(collection)
+            .is_some_and(|contract| contract.retention_column.is_some())
+    }
+
+    pub(crate) fn collection_has_timed_visibility(&self, collection: &str) -> bool {
+        self.has_explicit_retention(collection)
+            || self
+                .store
+                .get_collection(collection)
+                .is_some_and(|manager| {
+                    !manager.metadata_expiry_projection_ready()
+                        || manager.scheduled_metadata_expiry_count() != 0
+                })
+    }
+
     pub fn entity_visible_at_read(
         &self,
         collection: &str,
         entity: &crate::storage::UnifiedEntity,
     ) -> bool {
-        if self
-            .store
-            .get_collection(collection)
-            .is_some_and(|manager| {
-                manager.metadata_expiry_projection_ready()
-                    && manager.scheduled_metadata_expiry_count() == 0
-            })
+        self.store.get_collection(collection).is_none_or(|manager| {
+            self.entity_visible_in_collection_at_read(collection, &manager, entity)
+        })
+    }
+
+    pub(crate) fn entity_visible_in_collection_at_read(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        entity: &crate::storage::UnifiedEntity,
+    ) -> bool {
+        if let Some(contract) = self.collection_contract_arc(collection) {
+            if contract.retention_column.is_some()
+                && crate::runtime::retention_filter::explicit_policy_expired(
+                    &contract,
+                    entity,
+                    current_unix_ms(),
+                )
+            {
+                return false;
+            }
+        }
+        if manager.metadata_expiry_projection_ready()
+            && manager.scheduled_metadata_expiry_count() == 0
         {
             return true;
         }
-        !self.entity_expired_at(collection, entity, current_unix_ms())
-    }
-
-    pub(crate) fn entity_expired_at(
-        &self,
-        collection: &str,
-        entity: &crate::storage::UnifiedEntity,
-        now_ms: u64,
-    ) -> bool {
-        match self.try_entity_expired_at(collection, entity, now_ms) {
-            Ok(expired) => expired,
+        match Self::try_entity_expired_in_collection_at(manager, entity, current_unix_ms()) {
+            Ok(expired) => !expired,
             Err(error) => {
                 tracing::warn!(%error, collection, entity_id = entity.id.raw(), "TTL metadata read failed closed");
-                true
+                false
             }
         }
     }
@@ -151,10 +186,18 @@ impl RedDB {
         entity: &crate::storage::UnifiedEntity,
         now_ms: u64,
     ) -> Result<bool, crate::storage::StoreError> {
-        let Some(metadata) = self
-            .store
-            .try_get_metadata(collection, entity.id, usize::MAX)?
-        else {
+        let Some(manager) = self.store.get_collection(collection) else {
+            return Ok(false);
+        };
+        Self::try_entity_expired_in_collection_at(&manager, entity, now_ms)
+    }
+
+    fn try_entity_expired_in_collection_at(
+        manager: &SegmentManager,
+        entity: &crate::storage::UnifiedEntity,
+        now_ms: u64,
+    ) -> Result<bool, crate::storage::StoreError> {
+        let Some(metadata) = manager.try_get_metadata(entity.id, usize::MAX)? else {
             return Ok(false);
         };
 
@@ -166,49 +209,8 @@ impl RedDB {
         metadata: &crate::storage::unified::metadata::Metadata,
         now_ms: u64,
     ) -> bool {
-        if metadata
-            .get("_expires_at")
-            .and_then(Self::metadata_u64)
-            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
-        {
-            return true;
-        }
-
-        let ttl_ms = metadata.get("_ttl_ms").and_then(Self::metadata_u64);
-        let ttl_secs = if ttl_ms.is_none() {
-            metadata.get("_ttl").and_then(|value| {
-                Self::metadata_u64(value).and_then(|value_secs| value_secs.checked_mul(1000))
-            })
-        } else {
-            None
-        };
-
-        let Some(ttl_ms) = ttl_ms.or(ttl_secs) else {
-            return false;
-        };
-        entity
-            .created_at
-            .saturating_mul(1000)
-            .saturating_add(ttl_ms)
-            <= now_ms
-    }
-
-    fn metadata_u64(value: &MetadataValue) -> Option<u64> {
-        match value {
-            MetadataValue::Int(v) if *v >= 0 => Some(*v as u64),
-            MetadataValue::Timestamp(v) => Some(*v),
-            MetadataValue::Float(v) => {
-                if !v.is_finite() || !v.is_sign_positive() || v.fract().abs() >= f64::EPSILON {
-                    return None;
-                }
-                if *v > u64::MAX as f64 {
-                    return None;
-                }
-                Some(v.trunc() as u64)
-            }
-            MetadataValue::String(v) => v.parse::<u64>().ok(),
-            _ => None,
-        }
+        reddb_engine::storage::manager::metadata_expiry_deadline_ms(entity, metadata)
+            .is_some_and(|deadline_ms| deadline_ms <= now_ms)
     }
 
     // ========================================================================
@@ -410,6 +412,7 @@ impl RedDB {
     }
 
     pub(crate) fn with_initialized_metadata(self) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut boot_metadata = None;
         if self.options.mode == StorageMode::Persistent {
             // A damaged authoritative record must never fall back to stale sidecars.
             let has_internal_metadata = self.load_internal_physical_metadata()?.is_some();
@@ -421,6 +424,7 @@ impl RedDB {
                     if !has_internal_metadata && !self.options.read_only {
                         self.persist_physical_metadata_record(&metadata)?;
                     }
+                    boot_metadata = Some(metadata);
                 }
                 Err(error)
                     if error
@@ -439,7 +443,7 @@ impl RedDB {
             // This avoids the recursive catalog_model_snapshot → physical_metadata loop
             // that caused stack overflow / 12-second hang on startup.
         }
-        self.load_collection_ttl_defaults_from_metadata();
+        self.load_collection_ttl_defaults_from_metadata(boot_metadata.as_ref());
         // Single-file artifact: collection contracts ride the store's binary
         // dump, not the metadata sidecar (which is never written in this
         // profile). Seed the contract cache from that blob so each
@@ -456,7 +460,9 @@ impl RedDB {
         // Issue #866 — rehydrate the hypertable chunk spine before the
         // API opens so chunk routing / pruning / TTL work immediately
         // after a restart.
-        self.load_hypertables_from_metadata();
+        if let Some(metadata) = &boot_metadata {
+            self.load_hypertables_from_metadata(metadata);
+        }
         // Pending deliveries retain their persisted lock deadlines on recovery
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.
@@ -963,6 +969,9 @@ impl RedDB {
                 updated_at: SystemTime::now(),
             },
             manifest_events,
+            pg_publication_names: previous
+                .map(|m| m.pg_publication_names.clone())
+                .unwrap_or_default(),
             collection_ttl_defaults_ms: previous
                 .map(|metadata| metadata.collection_ttl_defaults_ms.clone())
                 .unwrap_or_default(),
@@ -1582,14 +1591,21 @@ impl RedDB {
         header.metadata_state_checksum = metadata_state_checksum;
         header.vector_artifact_page = vector_artifact_page;
         header.vector_artifact_checksum = vector_artifact_checksum;
-        self.persist_physical_metadata_record(metadata)?;
+        let will_flush_registry = publication != CatalogPublication::WithCheckpoint
+            || self.store.has_detached_native_blob_pages();
+        if will_flush_registry {
+            let (res, _) = self.store.with_deferred_paged_registry_flush(|| {
+                self.persist_physical_metadata_record(metadata)
+            });
+            res?;
+        } else {
+            self.persist_physical_metadata_record(metadata)?;
+        }
         self.store.update_physical_file_header(header)?;
         // The checkpoint caller holds the publication fence until persist()
         // seals the data roots and syncs this header. Detached blob pages need
         // the earlier durable header before they can enter reclamation.
-        if publication == CatalogPublication::WithCheckpoint
-            && !self.store.has_detached_native_blob_pages()
-        {
+        if !will_flush_registry {
             return Ok(());
         }
         self.store.flush_paged_registry()?;

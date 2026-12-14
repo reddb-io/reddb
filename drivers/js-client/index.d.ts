@@ -85,9 +85,17 @@ export interface ChangePasswordResult { ok: true }
 export interface RevokeApiKeyResult { ok: true }
 
 export class RedDBError extends Error {
-  readonly name: 'RedDBError'
+  readonly name: 'RedDBError' | 'EmbeddedNotSupported'
   readonly code: string
   readonly data: unknown
+  /** HTTP status of a failed `login()` (e.g. `401`, `429`). */
+  readonly status?: number
+  /**
+   * Set when `login()` was rate limited (`code: 'AUTH_LOGIN_RATE_LIMITED'`,
+   * `status: 429`): milliseconds to wait before logging in again, from the
+   * `Retry-After` header (clamped to 1 s..300 s, 5 s when absent).
+   */
+  readonly retryAfterMs?: number
   constructor(code: string, message: string, data?: unknown)
 }
 
@@ -155,8 +163,8 @@ export class CacheClient {
 export class ScopedCacheClient {
   readonly namespace: string
   get(key: string): Promise<Uint8Array | null>
-  getEntry(key: string): Promise<CacheEntry | null>
-  getMany(keys: string[]): Promise<Array<CacheEntry & { value: Uint8Array | null }>>
+  getEntry(key: string): Promise<CacheHitResult | null>
+  getMany(keys: string[]): Promise<CacheEntryResult[]>
   put(key: string, value: Uint8Array | string, options?: CachePutOptions): Promise<void>
   putMany(entries: CachePutEntry[]): Promise<number>
   exists(key: string): Promise<'present' | 'absent' | 'maybe'>
@@ -185,6 +193,8 @@ export class KvClient {
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
+  /** Atomically add a positive integer and return the updated counter. TTL is in milliseconds. */
+  incr(key: string, options?: { collection?: string; by?: number; expireMs?: number }): Promise<number | bigint>
   get(key: string, options?: { collection?: string }): Promise<unknown | null>
   getMany(keys: string[], options?: { collection?: string }): Promise<Array<unknown | null>>
   exists(key: string, options?: { collection?: string }): Promise<{ exists: boolean }>
@@ -589,10 +599,15 @@ export class RedDB {
  */
 export function connect(uri: string, options?: ConnectOptions): Promise<RedDB>
 
-/** Exchange username + password for a bearer token via /auth/login. */
+/**
+ * Exchange username + password for a bearer token via /auth/login.
+ * HTTP 429 throws `RedDBError` with `code: 'AUTH_LOGIN_RATE_LIMITED'`,
+ * `status: 429` and `retryAfterMs`; do not log in again before it elapses.
+ */
 export function login(
   loginUrl: string,
   credentials: { username: string; password: string },
+  options?: { fetch?: typeof fetch; signal?: AbortSignal; now?: () => number },
 ): Promise<LoginResult>
 
 export interface ParsedUri {

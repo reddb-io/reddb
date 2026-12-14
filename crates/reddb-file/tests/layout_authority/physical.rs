@@ -12,6 +12,9 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
     file.push_str(&read(
         root.join("crates/reddb-file/src/physical_metadata/json_helpers.rs"),
     ));
+    file.push_str(&read(
+        root.join("crates/reddb-file/src/physical_metadata/hypertable_codec.rs"),
+    ));
 
     for forbidden in [
         "\"collection_roots\"",

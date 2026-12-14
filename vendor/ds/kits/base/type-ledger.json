@@ -1,4 +1,34 @@
 {
-  "$comment": "Type debt this Kit carried when kit-lint's type rule arrived (ADR 0025), deferred to the type-role migration (wave 3). Each entry is a file, a class as written and its occurrences. The lint fails on any type violation beyond these entries and on any entry larger than what the source still holds, so this ledger only shrinks: remove a line when its debt is migrated. Base paid its debt in full in wave 3a (ADR 0025): the ledger stays, empty, so any new type violation fails.",
-  "debts": {}
+  "$comment": "Type debt a Kit carries against kit-lint's type rule (ADR 0025): Tailwind and arbitrary sizes, off-Brand weights and, since ADR 0055, raw Brand steps (text-sm, text-xs, …) that bypass the Theme's type roles. Each entry is a file, a class as written and its occurrences. The lint fails on any type violation beyond these entries and on any entry larger than what the source still holds, so this ledger only shrinks: move the text onto a role (text-label, text-body, text-caption, text-code, …) and lower or remove the line.",
+  "debts": {
+    "src/avatar.variants.ts": {
+      "text-base": 1,
+      "text-xs": 1
+    },
+    "src/button.variants.ts": {
+      "text-base": 1
+    },
+    "src/dropdown-menu.variants.ts": {
+      "text-base": 1
+    },
+    "src/kbd.variants.ts": {
+      "text-xs": 3
+    },
+    "src/loading-indicator.variants.ts": {
+      "text-base": 1
+    },
+    "src/navigation-menu.variants.ts": {
+      "text-base": 1
+    },
+    "src/radial-progress.variants.ts": {
+      "text-base": 1,
+      "text-xs": 1
+    },
+    "src/section-heading.variants.ts": {
+      "text-base": 1
+    },
+    "src/toggle-group.variants.ts": {
+      "text-base": 1
+    }
+  }
 }

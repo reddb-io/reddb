@@ -39,7 +39,7 @@ fn val_bool(v: &Value) -> Option<bool> {
 }
 
 fn migration_author(rt: &RedDBRuntime) -> Author {
-    let store = rt.inner.db.store();
+    let store = rt.inner.db.snapshot().store();
     let name = store
         .get_config("vcs.author.name")
         .and_then(|v| {
@@ -80,7 +80,7 @@ fn insert_meta_row(
                 },
                 EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(fields),
+                    named: Some(Box::new(fields)),
                     schema: None,
                 }),
             ),
@@ -105,7 +105,7 @@ fn find_migration(
     results.into_iter().find_map(|entity| {
         if let EntityData::Row(ref row) = entity.data {
             if let Some(ref named) = row.named {
-                return Some((entity.clone(), named.clone()));
+                return Some((entity.clone(), (**named).clone()));
             }
         }
         None
@@ -202,7 +202,7 @@ impl RedDBRuntime {
         raw_query: &str,
         q: &CreateMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
         if find_migration(store, &q.name).is_some() {
@@ -347,7 +347,7 @@ impl RedDBRuntime {
     }
 
     fn apply_all_pending(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let pending = self.collect_pending_migrations(store);
         if pending.is_empty() {
@@ -489,7 +489,7 @@ impl RedDBRuntime {
         raw_query: &str,
         name: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
         let (_, fields) = find_migration(store, name)
@@ -705,7 +705,7 @@ impl RedDBRuntime {
         raw_query: &str,
         q: &RollbackMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
         let (_, fields) = find_migration(store, &q.name)
@@ -784,7 +784,7 @@ impl RedDBRuntime {
         raw_query: &str,
         q: &ExplainMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store_arc = self.inner.db.store();
+        let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 
         let columns = vec![

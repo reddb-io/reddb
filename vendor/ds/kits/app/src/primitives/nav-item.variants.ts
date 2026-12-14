@@ -18,12 +18,13 @@
 // Tokens Layer ships no second surface yet.
 
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 // Current-ness is `current` on an item (ADR 0026), as on the Base Navbar's
 // links; `active` is its one-release alias, in the recipe as on the component.
 const CURRENT = {
   /** Where you are. */
-  true: { root: "border-foreground bg-foreground/10 font-medium text-foreground" },
+  true: { root: "border-foreground bg-state-selected font-medium text-foreground" },
   /** Everywhere else you could go. */
   // Rest, hover, pressed and focus come from the quiet-control contract the
   // component wraps this slot in (wave 6A).
@@ -39,18 +40,16 @@ const DISABLED = {
 export const navItem = tv({
   slots: {
     // Focus is the ink focus outline every DS control draws (ADR 0023).
-    root: "inline-flex w-full items-center gap-[var(--reddb-spatial-gap-md)] rounded-s-none rounded-e-md border-s-2 min-h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-sm)] text-sm leading-tight focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+    root: "inline-flex w-full items-center gap-[var(--reddb-glyph-gap)] [--reddb-glyph-size:var(--reddb-type-label-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-label-glyph-gap)] rounded-s-none rounded-e-md border-s-2 min-h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-sm)] text-body leading-tight focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
     icon: "order-first shrink-0",
     label: "truncate",
     trailing: "ms-auto shrink-0",
   },
   variants: {
     current: CURRENT,
-    /** @deprecated Renamed `current` (ADR 0026); removed next release. */
-    active: { true: CURRENT.true, false: {} },
     disabled: DISABLED,
   },
   defaultVariants: { current: false, disabled: false },
-});
+}, typeRoleMerge);
 
 export type NavItemVariants = VariantProps<typeof navItem>;

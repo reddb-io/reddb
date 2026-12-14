@@ -46,6 +46,12 @@ export interface RuntimeBridge {
 
 /** No OPFS or Web Locks required; scalar execution only. */
 export function createRuntime(options?: { worker?: Worker }): Promise<Runtime>
+/** Opens an ephemeral in-memory engine and probes a disposable OPFS file. Consumes the supplied Worker. */
+export function probeBrowser(options?: { worker?: Worker }): Promise<{
+  memory: boolean
+  persistent: boolean
+  reason: 'RUNTIME_UNSUPPORTED' | 'STORAGE_UNSUPPORTED' | 'STORAGE_DENIED' | 'STORAGE_QUOTA' | 'STORAGE_IO' | null
+}>
 /** JSON-safe adapter boundary; does not expose artifact mutation or stored-data queries. */
 export function createInteropRuntime(options?: { worker?: Worker }): RuntimeBridge
 
@@ -134,3 +140,29 @@ export interface DatabaseSessionBridge {
 }
 
 export function createInteropDatabaseSession(options?: { worker?: Worker }): DatabaseSessionBridge
+
+/** The Rust embedded driver. Omit name for an isolated in-memory database. */
+export function openEmbedded(options?: {
+  name?: string
+  create?: boolean
+  /** Restore a .rdb into a new named OPFS file. */
+  backup?: Uint8Array
+  worker?: Worker
+  /** Statements to execute only on creation, before returning the new database. */
+  initialSql?: readonly string[]
+  memoryBudgetBytes?: number
+  /** Permit the dedicated worker to contact configured AI providers. Defaults to false. */
+  allowProviderRequests?: boolean
+}): Promise<{
+  invoke(method: string, params?: Record<string, unknown>): Promise<unknown>
+  readonly cache: import('./wasm/embedded-driver.js').RedDB['cache']
+  /** Copy the recoverable .rdb including its committed WAL. Requires a named database. */
+  exportBackup(): Promise<Uint8Array>
+  query(sql: string, params?: readonly unknown[]): Promise<{
+    columns: string[]; rows: unknown[][]; statement: string; affected: number | { $uint: string }
+  }>
+  close(): Promise<void>
+}>
+
+/** Open the native JavaScript SDK in a Worker using memory://, tmp:// or a file:// OPFS path. */
+export function connect(uri: string, options?: { worker?: Worker; memoryBudgetBytes?: number; allowProviderRequests?: boolean }): Promise<import('./wasm/embedded-driver.js').RedDB>

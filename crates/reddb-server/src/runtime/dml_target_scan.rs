@@ -25,6 +25,7 @@ pub(super) struct DmlTargetScan<'a> {
     filter: Option<&'a Filter>,
     limit: Option<usize>,
     target: Option<UpdateTarget>,
+    delete_exists: Option<&'a super::having_exists::RowExists<'a>>,
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
@@ -123,6 +124,7 @@ impl<'a> DmlTargetScan<'a> {
             filter,
             limit,
             target: None,
+            delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: false,
@@ -142,6 +144,7 @@ impl<'a> DmlTargetScan<'a> {
             filter,
             limit,
             target: Some(target),
+            delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: runtime
@@ -151,6 +154,14 @@ impl<'a> DmlTargetScan<'a> {
                     contract.declared_model == crate::catalog::CollectionModel::Table
                 }),
         }
+    }
+
+    pub(super) fn with_delete_exists(
+        mut self,
+        plan: Option<&'a super::having_exists::RowExists<'a>>,
+    ) -> Self {
+        self.delete_exists = plan;
+        self
     }
 
     pub(super) fn with_live_table_rows(mut self) -> Self {
@@ -255,19 +266,7 @@ impl<'a> DmlTargetScan<'a> {
                 );
                 // A table on disk keeps its BTREE indexes paged: a target by
                 // such a column is found there before the resident sorted index.
-                let candidates =
-                    match query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
-                        Some(ids) => Some(ids),
-                        None => match index_store.paged_btree_lookup(self.table, filter)? {
-                            Some(ids) => Some(ids),
-                            None => query_exec::try_sorted_index_lookup(
-                                filter,
-                                self.table,
-                                index_store,
-                                None,
-                            )?,
-                        },
-                    };
+                let candidates = self.lookup_index(filter)?;
                 let candidates = match candidates {
                     None if manager.has_backing()
                         && snapshot
@@ -389,6 +388,39 @@ impl<'a> DmlTargetScan<'a> {
             Some(error) => Err(error),
             None => Ok(ids),
         }
+    }
+
+    /// Accept positive evidence for one row of a primary-key equality. A peer
+    /// can be replacing index entries, so a miss is never an answer here.
+    pub(super) fn indexed_point_update_target(&self) -> RedDBResult<Option<EntityId>> {
+        let Some(filter) = self.filter else {
+            return Ok(None);
+        };
+        if !query_exec::runtime_indexes_queryable(self.table, self.runtime.index_store_ref()) {
+            return Ok(None);
+        }
+        let Some(candidates) = self.lookup_index(filter)? else {
+            return Ok(None);
+        };
+        let ids = self.recheck_index_candidates(&candidates, self.compiled_filter().as_ref())?;
+        Ok(match ids.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn lookup_index(
+        &self,
+        filter: &Filter,
+    ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
+        let index_store = self.runtime.index_store_ref();
+        if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
+            return Ok(Some(ids));
+        }
+        if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+            return Ok(Some(ids));
+        }
+        query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
     }
 
     fn try_integer_primary_key_range(
@@ -628,6 +660,13 @@ impl<'a> DmlTargetScan<'a> {
         entity: &crate::storage::UnifiedEntity,
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<bool> {
+        if let (Some(filter), Some(plan)) = (self.filter, self.delete_exists) {
+            return super::having_exists::DeletePredicate {
+                filter,
+                exists: Some(plan),
+            }
+            .matches(self.runtime, self.table, entity);
+        }
         match (self.filter, compiled_filter) {
             (_, Some(compiled)) => compiled
                 .try_evaluate(entity)?

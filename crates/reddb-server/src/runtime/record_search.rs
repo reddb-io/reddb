@@ -1,5 +1,7 @@
 use super::*;
-use crate::storage::query::unified::{sys_key_collection, sys_key_created_at, sys_key_updated_at};
+use crate::storage::query::unified::{
+    sys_key_collection, sys_key_created_at, sys_key_rcollection, sys_key_updated_at,
+};
 pub(super) use reddb_engine::query::records::{
     apply_runtime_identity_hints, fill_document_body_fields, runtime_any_record_from_entity,
     runtime_any_record_from_entity_ref, runtime_documentish_value,
@@ -13,8 +15,19 @@ pub(super) use reddb_engine::query::records::{
 };
 use reddb_rql::sql_lowering::effective_table_projections;
 
-fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
-    record.set_arc(sys_key_collection(), Value::text(collection.to_string()));
+pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
+    let prev_rcollection = record.get("rcollection").cloned();
+    let val = Value::text(collection);
+    record.set_arc(sys_key_rcollection(), val.clone());
+    // Keep the legacy `collection` alias aligned with `rcollection` whenever it
+    // was populated from the default envelope (e.g. a graph node's `node_type`)
+    // rather than a user-declared column/property.
+    let current_collection = record.get("collection");
+    if current_collection.is_none()
+        || (prev_rcollection.is_some() && current_collection == prev_rcollection.as_ref())
+    {
+        record.set_arc(sys_key_collection(), val);
+    }
 }
 
 #[inline(never)]
@@ -57,9 +70,11 @@ pub(super) fn scan_runtime_table_source_records_limited(
     // Finite windows have already taken the bounded sequential path above.
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
     let entity_count = manager.count();
-    let go_parallel =
-        !crate::runtime::function_budget::active() && entity_count >= MIN_PARALLEL_ROWS;
+    let go_parallel = !crate::runtime::function_budget::stored_function_active()
+        && entity_count >= MIN_PARALLEL_ROWS;
     if go_parallel {
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        cancel.check()?;
         let schema = manager.column_schema();
         let table_name = table.to_string();
         let hydrate_store = db.store();
@@ -74,26 +89,42 @@ pub(super) fn scan_runtime_table_source_records_limited(
                 true
             },
         )?;
+        cancel.check()?;
+        let cancel_err: Arc<parking_lot::Mutex<Option<RedDBError>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let cancel_worker = cancel.clone();
+        let cancel_err_worker = Arc::clone(&cancel_err);
         let records = crate::storage::query::executors::parallel_scan::parallel_scan_default(
             &entities,
             move |chunk| {
-                chunk
-                    .iter()
-                    .filter_map(|e| {
-                        let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                            hydrate_store.as_ref(),
-                            e,
-                        );
-                        let mut record = runtime_table_record_from_entity_ref_with_schema(
-                            &hydrated,
-                            schema.as_ref(),
-                        )?;
+                let mut out = Vec::with_capacity(chunk.len());
+                for (idx, e) in chunk.iter().enumerate() {
+                    if cancel_worker.is_active() && (idx & 255) == 0 {
+                        if let Err(err) = cancel_worker.check() {
+                            let mut slot = cancel_err_worker.lock();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            return out;
+                        }
+                    }
+                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+                        hydrate_store.as_ref(),
+                        e,
+                    );
+                    if let Some(mut record) =
+                        runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
+                    {
                         set_source_collection(&mut record, &table_name);
-                        Some(record)
-                    })
-                    .collect()
+                        out.push(record);
+                    }
+                }
+                out
             },
         );
+        if let Some(err) = cancel_err.lock().take() {
+            return Err(err);
+        }
         return Ok(records);
     }
 
@@ -161,8 +192,10 @@ pub(super) fn scan_runtime_table_source_records_matching(
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
             }
-            let hydrated =
-                crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), entity);
+            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
+                store.as_ref(),
+                entity,
+            );
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {
@@ -196,6 +229,10 @@ pub(super) fn scan_runtime_universal_source_records_limited(
     // the snapshot so worker threads see the same MVCC view instead of
     // defaulting to "no snapshot" (every row visible).
     let snapshot = capture_current_snapshot();
+    // `FROM any` must not surface system collections to a non-admin.
+    let hide_system = super::execution_context::system_collections_hidden_from_current_caller();
+    let readable =
+        |collection: &str| !hide_system || !super::impl_ddl::is_system_schema_name(collection);
     let budget_collections = (crate::runtime::function_budget::active()
         || db.store().config().resident_memory_bytes_max.is_some())
     .then(|| db.store().list_collections());
@@ -208,6 +245,9 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             None => Vec::new(),
         };
         for collection in collections {
+            if !readable(collection) {
+                continue;
+            }
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
@@ -240,7 +280,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
         .scan(snapshot.as_ref(), |_| true)
         .into_iter()
         .filter_map(|(collection, entity)| {
-            if !db.entity_visible_at_read(&collection, &entity) {
+            if !readable(&collection) || !db.entity_visible_at_read(&collection, &entity) {
                 return None;
             }
             let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
@@ -293,6 +333,9 @@ pub(crate) fn stream_runtime_table_source_scan(
         if let Some(cursor) = cursor {
             let schema = schema.clone();
             let table = table_name.clone();
+            let policy = db
+                .collection_contract_arc(&table)
+                .filter(|contract| contract.retention_column.is_some());
             let mut source = cursor.filter_map(move |entry| {
                 let (entity, metadata) = match entry {
                     Ok(record) => record,
@@ -301,7 +344,13 @@ pub(crate) fn stream_runtime_table_source_scan(
                 if let Err(error) = crate::runtime::function_budget::charge(1) {
                     return Some(Err(error));
                 }
-                if metadata.as_ref().is_some_and(|metadata| {
+                if policy.as_ref().is_some_and(|contract| {
+                    super::retention_filter::explicit_policy_expired(
+                        contract,
+                        &entity,
+                        crate::utils::now_unix_millis(),
+                    )
+                }) || metadata.as_ref().is_some_and(|metadata| {
                     RedDB::entity_metadata_expired_at(
                         &entity,
                         metadata,
@@ -476,7 +525,8 @@ pub(super) fn resolve_runtime_vector_source(
     runtime: &RedDBRuntime,
     source: &VectorSource,
 ) -> RedDBResult<Vec<f32>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     match source {
         VectorSource::Literal(vector) => Ok(vector.clone()),
         VectorSource::Reference {
@@ -508,7 +558,8 @@ pub(super) fn resolve_runtime_vector_source(
 }
 
 fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<Vec<f32>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
         match db.get_kv("red.config", key) {
             Some((Value::Text(value), _)) => Ok(Some(value.to_string())),
@@ -588,7 +639,7 @@ fn execute_runtime_vector_subquery_records(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     match expr {
         QueryExpr::Graph(_) | QueryExpr::Path(_) => {
-            let plan = CanonicalPlanner::new(&runtime.inner.db).build(expr);
+            let plan = CanonicalPlanner::new(&runtime.inner.db.snapshot()).build(expr);
             execute_runtime_canonical_expr_node(runtime, &plan.root, expr)
         }
         QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Vector(_) | QueryExpr::Hybrid(_) => {
@@ -679,7 +730,8 @@ fn runtime_vector_entity_by_id(
     runtime: &RedDBRuntime,
     vector_id: u64,
 ) -> RedDBResult<Option<Vec<f32>>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let Some(entity) = db.get(EntityId::new(vector_id)) else {
         return Ok(None);
     };
@@ -771,7 +823,7 @@ pub(super) fn runtime_vector_record_from_match(item: SimilarResult) -> UnifiedRe
         EntityData::Row(row) => {
             record.set("dimension", Value::Null);
             if let Some(named) = row.named {
-                for (key, value) in named {
+                for (key, value) in *named {
                     record.set(&key, value);
                 }
             }
@@ -828,14 +880,16 @@ pub(super) fn hybrid_candidate_keys(
     }
 }
 
+pub(super) const SOURCE_IDENTITY_FIELDS: [&str; 5] = [
+    "_source_row",
+    "_source_node",
+    "_source_edge",
+    "_source_entity",
+    "_linked_identity",
+];
+
 pub(super) fn runtime_record_identity_key(record: &UnifiedRecord) -> String {
-    for key in [
-        "_source_row",
-        "_source_node",
-        "_source_edge",
-        "_source_entity",
-        "_linked_identity",
-    ] {
+    for key in SOURCE_IDENTITY_FIELDS {
         if let Some(value) = record.get(key) {
             if let Some(fragment) = runtime_identity_fragment(value) {
                 return format!("link:{fragment}");
@@ -1151,6 +1205,243 @@ pub(super) fn merge_hybrid_records(
 
 pub(super) const JOIN_LEFT_AGGREGATE_INPUTS: &str = "_\0join_left_aggregate_inputs";
 pub(super) const JOIN_RIGHT_AGGREGATE_INPUTS: &str = "_\0join_right_aggregate_inputs";
+pub(super) const JOIN_ABSENT_RELATION: &str = "_\0join_absent_relation:";
+
+/// Reusable join record merger that avoids recomputing `effective_table_projections`,
+/// formatting `{right_prefix}.{col}` strings on every row, and allocating per-row
+/// `HashMap`s when both sides are columnar SQL records sharing a schema.
+pub(super) struct JoinRecordMerger<'a> {
+    left_table_name: &'a str,
+    left_table_alias: &'a str,
+    right_prefix: Option<&'a str>,
+    left_projections: Vec<Projection>,
+    select_all_only: bool,
+    prefixed_cache: HashMap<Arc<str>, Arc<str>>,
+    columnar_plan: Option<ColumnarJoinPlan>,
+}
+
+struct ColumnarJoinPlan {
+    left_schema_ptr: (*const Arc<str>, usize),
+    right_schema_ptr: (*const Arc<str>, usize),
+    merged_schema: Arc<Vec<Arc<str>>>,
+    left_indices: Vec<usize>,
+    right_indices: Vec<usize>,
+}
+
+impl<'a> JoinRecordMerger<'a> {
+    pub(super) fn new(left_query: &'a TableQuery, right_prefix: Option<&'a str>) -> Self {
+        let left_table_name = left_query.table.as_str();
+        let left_table_alias = left_query.alias.as_deref().unwrap_or(left_table_name);
+        let left_projections = effective_table_projections(left_query);
+        let select_all_only = left_projections.is_empty()
+            || (left_projections.len() == 1 && matches!(left_projections[0], Projection::All));
+        Self {
+            left_table_name,
+            left_table_alias,
+            right_prefix,
+            left_projections,
+            select_all_only,
+            prefixed_cache: HashMap::new(),
+            columnar_plan: None,
+        }
+    }
+
+    #[inline]
+    fn can_use_columnar(record: &UnifiedRecord) -> bool {
+        record.overflow().is_none()
+            && !record.columns().is_empty()
+            && record.columns().len() == record.schema_values().len()
+            && record.nodes.is_empty()
+            && record.edges.is_empty()
+            && record.paths.is_empty()
+            && record.vector_results.is_empty()
+    }
+
+    fn build_columnar_plan(
+        left: &UnifiedRecord,
+        right: &UnifiedRecord,
+        right_prefix: Option<&str>,
+    ) -> Option<ColumnarJoinPlan> {
+        let left_cols = left.columns();
+        let right_cols = right.columns();
+        // Check for duplicate column names or special join marker keys on left.
+        let mut seen: HashMap<String, usize> =
+            HashMap::with_capacity(left_cols.len() + right_cols.len());
+        let mut merged_names = Vec::with_capacity(left_cols.len() + right_cols.len());
+        let mut left_indices = Vec::with_capacity(left_cols.len());
+
+        for (idx, col) in left_cols.iter().enumerate() {
+            let k: &str = col;
+            if k == JOIN_LEFT_AGGREGATE_INPUTS || k.starts_with(JOIN_ABSENT_RELATION) {
+                return None;
+            }
+            if k.starts_with('_') {
+                continue;
+            }
+            if let Some(&existing_pos) = seen.get(k) {
+                // Mirror UnifiedRecord::get last-occurrence-wins semantics
+                // (e.g. system `created_at` followed by user `created_at`).
+                left_indices[existing_pos] = idx;
+                continue;
+            }
+            seen.insert(k.to_string(), left_indices.len());
+            merged_names.push(Arc::clone(col));
+            left_indices.push(idx);
+        }
+
+        let mut right_indices = Vec::with_capacity(right_cols.len());
+        for (idx, col) in right_cols.iter().enumerate() {
+            let k: &str = col;
+            if k.starts_with(JOIN_ABSENT_RELATION) {
+                return None;
+            }
+            if seen.contains_key(k) {
+                if let Some(prefix) = right_prefix {
+                    let prefixed = format!("{prefix}.{k}");
+                    if seen.contains_key(&prefixed) {
+                        return None;
+                    }
+                    seen.insert(prefixed.clone(), usize::MAX);
+                    merged_names.push(Arc::from(prefixed));
+                    right_indices.push(idx);
+                }
+            } else {
+                seen.insert(k.to_string(), usize::MAX);
+                merged_names.push(Arc::clone(col));
+                right_indices.push(idx);
+            }
+        }
+
+        Some(ColumnarJoinPlan {
+            left_schema_ptr: (left_cols.as_ptr(), left_cols.len()),
+            right_schema_ptr: (right_cols.as_ptr(), right_cols.len()),
+            merged_schema: Arc::new(merged_names),
+            left_indices,
+            right_indices,
+        })
+    }
+
+    #[inline]
+    pub(super) fn merge(
+        &mut self,
+        left: Option<&UnifiedRecord>,
+        right: Option<&UnifiedRecord>,
+    ) -> UnifiedRecord {
+        if self.select_all_only {
+            if let (Some(l), Some(r)) = (left, right) {
+                if Self::can_use_columnar(l) && Self::can_use_columnar(r) {
+                    let l_ptr = (l.columns().as_ptr(), l.columns().len());
+                    let r_ptr = (r.columns().as_ptr(), r.columns().len());
+                    let hit = self
+                        .columnar_plan
+                        .as_ref()
+                        .is_some_and(|p| p.left_schema_ptr == l_ptr && p.right_schema_ptr == r_ptr);
+                    if !hit {
+                        self.columnar_plan = Self::build_columnar_plan(l, r, self.right_prefix);
+                    }
+                    if let Some(plan) = self.columnar_plan.as_ref() {
+                        let l_vals = l.schema_values();
+                        let r_vals = r.schema_values();
+                        let mut values =
+                            Vec::with_capacity(plan.left_indices.len() + plan.right_indices.len());
+                        for &i in &plan.left_indices {
+                            values.push(l_vals[i].clone());
+                        }
+                        for &j in &plan.right_indices {
+                            values.push(r_vals[j].clone());
+                        }
+                        return UnifiedRecord::with_schema(Arc::clone(&plan.merged_schema), values);
+                    }
+                }
+            }
+        }
+
+        let cap = left.map_or(0, UnifiedRecord::field_count)
+            + right.map_or(0, UnifiedRecord::field_count);
+        let mut merged = UnifiedRecord::with_capacity(cap);
+
+        if let Some(left_record) = left {
+            if self.select_all_only {
+                merged.nodes = left_record.nodes.clone();
+                merged.edges = left_record.edges.clone();
+                merged.paths = left_record.paths.clone();
+                merged.vector_results = left_record.vector_results.clone();
+                let copy_absent = self.left_table_alias.is_empty();
+                for (key, value) in left_record.iter_fields() {
+                    let k: &str = key;
+                    if !k.starts_with('_')
+                        || k == JOIN_LEFT_AGGREGATE_INPUTS
+                        || (copy_absent && k.starts_with(JOIN_ABSENT_RELATION))
+                    {
+                        merged.set_arc(Arc::clone(key), value.clone());
+                    }
+                }
+            } else {
+                merged = project_runtime_record(
+                    left_record,
+                    &self.left_projections,
+                    Some(self.left_table_name),
+                    Some(self.left_table_alias),
+                    false,
+                    false,
+                );
+                if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
+                    merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
+                }
+                if self.left_table_alias.is_empty() {
+                    for (key, value) in left_record.iter_fields() {
+                        if key.starts_with(JOIN_ABSENT_RELATION) {
+                            merged.set_arc(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+        } else if !self.left_table_alias.is_empty() {
+            merged.set(
+                &format!("{JOIN_ABSENT_RELATION}{}", self.left_table_alias),
+                Value::Null,
+            );
+        }
+
+        if let Some(right_record) = right {
+            for (key, value) in right_record.iter_fields() {
+                let key_str: &str = key;
+                if key_str.starts_with(JOIN_ABSENT_RELATION) {
+                    merged.set_arc(Arc::clone(key), value.clone());
+                } else if merged.contains_column(key_str) {
+                    if let Some(prefix) = self.right_prefix {
+                        let prefixed = self
+                            .prefixed_cache
+                            .entry(Arc::clone(key))
+                            .or_insert_with(|| Arc::from(format!("{prefix}.{key_str}")));
+                        merged.set_arc(Arc::clone(prefixed), value.clone());
+                    }
+                } else {
+                    merged.set_arc(Arc::clone(key), value.clone());
+                }
+            }
+
+            for (alias, node) in &right_record.nodes {
+                merged.nodes.insert(alias.clone(), node.clone());
+            }
+            for (alias, edge) in &right_record.edges {
+                merged.edges.insert(alias.clone(), edge.clone());
+            }
+            if !right_record.paths.is_empty() {
+                merged.paths.extend(right_record.paths.iter().cloned());
+            }
+            if !right_record.vector_results.is_empty() {
+                merged
+                    .vector_results
+                    .extend(right_record.vector_results.iter().cloned());
+            }
+        } else if let Some(prefix) = self.right_prefix {
+            merged.set(&format!("{JOIN_ABSENT_RELATION}{prefix}"), Value::Null);
+        }
+
+        merged
+    }
+}
 
 pub(super) fn merge_join_records(
     left: Option<&UnifiedRecord>,
@@ -1158,53 +1449,7 @@ pub(super) fn merge_join_records(
     left_query: &TableQuery,
     right_prefix: Option<&str>,
 ) -> UnifiedRecord {
-    let left_table_name = left_query.table.as_str();
-    let left_table_alias = left_query.alias.as_deref().unwrap_or(left_table_name);
-    let mut merged = UnifiedRecord::new();
-
-    if let Some(left_record) = left {
-        merged = project_runtime_record(
-            left_record,
-            &effective_table_projections(left_query),
-            Some(left_table_name),
-            Some(left_table_alias),
-            false,
-            false,
-        );
-        if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
-            merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
-        }
-    }
-
-    if let Some(right_record) = right {
-        let pairs: Vec<(std::sync::Arc<str>, Value)> = right_record
-            .iter_fields()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (key, value) in pairs {
-            let key_str: &str = &key;
-            if merged.contains_column(key_str) {
-                if let Some(prefix) = right_prefix {
-                    merged.set_arc(std::sync::Arc::from(format!("{prefix}.{key_str}")), value);
-                }
-            } else {
-                merged.set_arc(key, value);
-            }
-        }
-
-        for (alias, node) in &right_record.nodes {
-            merged.nodes.insert(alias.clone(), node.clone());
-        }
-        for (alias, edge) in &right_record.edges {
-            merged.edges.insert(alias.clone(), edge.clone());
-        }
-        merged.paths.extend(right_record.paths.clone());
-        merged
-            .vector_results
-            .extend(right_record.vector_results.clone());
-    }
-
-    merged
+    JoinRecordMerger::new(left_query, right_prefix).merge(left, right)
 }
 
 pub(super) fn join_condition_matches(

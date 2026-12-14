@@ -14,7 +14,16 @@ use std::io;
 pub const WAL_FILE_MAGIC: &[u8; 4] = b"RDBW";
 pub const WAL_FILE_VERSION: u8 = 3;
 pub const WAL_FILE_VERSION_V2: u8 = 2;
+/// Preallocated fixed-VDL WAL format whose record framing matches V3 while
+/// treating `0x00` bytes past the append frontier as a clean end-of-log
+/// sentinel so writers can overwrite pre-zeroed extents with
+/// `FILE_FLAG_WRITE_THROUGH` / `O_DSYNC` without extending EOF/VDL.
+pub const WAL_FILE_VERSION_V4: u8 = 4;
 pub const WAL_FILE_HEADER_BYTES: usize = 8;
+/// Initial zero-filled size of a V4 preallocated main-engine WAL file.
+/// Small enough to keep empty/small databases compact (~256 KiB, < 0.2 ms init)
+/// while absorbing ~800+ OLTP commits before the first growth step.
+pub const PREALLOC_WAL_INITIAL_BYTES: u64 = 256 * 1024;
 /// Size of one main-engine WAL segment/preallocation extent.
 ///
 /// This is the file-contract boundary used by the server writer when it
@@ -35,6 +44,13 @@ pub fn encode_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
     header
 }
 
+pub fn encode_wal_file_header_v4() -> [u8; WAL_FILE_HEADER_BYTES] {
+    let mut header = [0u8; WAL_FILE_HEADER_BYTES];
+    header[0..4].copy_from_slice(WAL_FILE_MAGIC);
+    header[4] = WAL_FILE_VERSION_V4;
+    header
+}
+
 pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Result<WalFileHeader> {
     if &header[0..4] != WAL_FILE_MAGIC {
         return Err(io::Error::new(
@@ -44,7 +60,10 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
     }
 
     let version = header[4];
-    if version != WAL_FILE_VERSION && version != WAL_FILE_VERSION_V2 {
+    if version != WAL_FILE_VERSION
+        && version != WAL_FILE_VERSION_V2
+        && version != WAL_FILE_VERSION_V4
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Unsupported WAL version: {version}"),
@@ -52,6 +71,33 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
     }
 
     Ok(WalFileHeader { version })
+}
+
+/// Compute the next preallocated V4 WAL file size strictly `>= needed` using
+/// 2x geometric growth up to 8 MiB (`256 KiB -> 512 KiB -> 1 MiB -> 2 MiB ->
+/// 4 MiB -> 8 MiB`) and `+4 MiB` steps thereafter so bulk loads never over-
+/// allocate 12+ MiB of empty zero slack.
+pub fn next_prealloc_wal_size(needed: u64) -> u64 {
+    const TIERS: [u64; 6] = [
+        PREALLOC_WAL_INITIAL_BYTES,
+        512 * 1024,
+        1024 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+        8 * 1024 * 1024,
+    ];
+    for &tier in &TIERS {
+        if needed <= tier {
+            return tier;
+        }
+    }
+    const STEP: u64 = 4 * 1024 * 1024;
+    let rem = needed % STEP;
+    if rem == 0 {
+        needed
+    } else {
+        needed.saturating_add(STEP - rem)
+    }
 }
 
 /// Next main-WAL segment boundary strictly above `pos`.

@@ -18,6 +18,7 @@
     value = $bindable(""),
     name,
     disabled = false,
+    size = "md",
     class: className,
     listClass,
     optionClass,
@@ -34,8 +35,10 @@
   bind:value
   {name}
   {disabled}
+  {size}
   data-filter
   class={styles.root({ class: className })}
+  overflow="wrap"
   listClass={styles.list({ class: listClass })}
   {optionClass}
   {onvaluechange}

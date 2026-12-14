@@ -163,14 +163,7 @@ fn clock_money_and_geo() {
         &[Value::AssetCode("BTC".into()), Value::text("0.125")],
     )
     .expect("money");
-    assert_eq!(
-        money,
-        Value::Money {
-            asset_code: "BTC".into(),
-            minor_units: 125,
-            scale: 3
-        }
-    );
+    assert_eq!(money, Value::money("BTC", 125, 3));
     assert_eq!(
         call(&host, "MONEY_MINOR", std::slice::from_ref(&money)),
         Some(Value::BigInt(125))
