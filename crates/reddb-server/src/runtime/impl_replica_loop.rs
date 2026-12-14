@@ -474,6 +474,90 @@ mod tests {
         assert_eq!(runtime.config_string("replication.state", ""), "ack_error");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_wal_keeps_apply_error_and_acks_only_the_valid_prefix() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        for (malformed, expected_error) in [
+            (vec![0], "failed to decode logical WAL record at LSN 2"),
+            (
+                ChangeRecord::for_refresh(2, 2, "items", vec![vec![0]]).encode(),
+                "apply error at lsn=2",
+            ),
+        ] {
+            let primary = RedDBRuntime::with_options(
+                RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+            )
+            .expect("primary");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            let endpoint = format!("http://{address}");
+            let mut config = ReplicationConfig::replica(endpoint.clone());
+            config.poll_interval_ms = 20;
+            // Start at LSN 0 without taking a snapshot of the already populated primary.
+            let replica = RedDBRuntime::with_options(
+                RedDBOptions::temporary()
+                    .with_replication(config)
+                    .with_replica_loop_enabled(false),
+            )
+            .expect("replica");
+            let log = primary.primary_replication().expect("primary replication");
+            assert_eq!(log.register_replica(replica.resolve_replica_id()), 0);
+            let refresh = |lsn| ChangeRecord::for_refresh(lsn, lsn, "items", vec![]).encode();
+            log.append_logical_record(1, refresh(1));
+            log.append_logical_record(2, malformed);
+            log.append_logical_record(3, refresh(3));
+            assert_eq!(primary.primary_logical_head_lsn(), 3);
+
+            let server = RedDBGrpcServer::with_options(
+                primary.clone(),
+                GrpcServerOptions {
+                    bind_addr: address.to_string(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    enabled: false,
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            );
+            let task = tokio::spawn(async move {
+                server.serve_on(listener).await.expect("gRPC server");
+            });
+            replica.start_replica_loop(endpoint);
+            let metrics = &replica.inner.replica_apply_metrics;
+            // First pull accepts the prefix. The retry rejects its very first record.
+            let retried = tokio::time::timeout(Duration::from_secs(10), async {
+                while metrics.apply_error_total.load(AtomicOrdering::Relaxed)
+                    + metrics.decode_error_total.load(AtomicOrdering::Relaxed)
+                    < 2
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            replica.stop_replica_loop();
+            task.abort();
+            let error = replica.config_string("replication.last_error", "");
+            assert!(retried.is_ok(), "did not retry rejected record: {error}");
+            assert_eq!(
+                replica.config_string("replication.state", ""),
+                "apply_error"
+            );
+            assert!(error.contains(expected_error), "unexpected error: {error}");
+            assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), 1);
+            assert_eq!(
+                replica.config_u64("replication.last_seen_primary_lsn", 0),
+                3
+            );
+            assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, 1);
+            assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
+        }
+    }
+
     #[test]
     fn legacy_wal_fallback_is_only_for_old_servers() {
         assert!(should_fallback_to_legacy_wal(
@@ -1713,17 +1797,16 @@ impl RedDBRuntime {
                             let mut progress_publication = None;
                             for record in &chunk.records {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
-                                    active_stream = None;
                                     self.inner.replica_apply_metrics.record(
                                         crate::replication::logical::ApplyErrorKind::Decode,
                                     );
                                     persist_health(
                                         "apply_error",
-                                        "failed to decode logical WAL record",
+                                        &format!("failed to decode logical WAL record at LSN {}", record.lsn),
                                         current_lsn,
                                         oldest_available_lsn,
                                     );
-                                    continue;
+                                    break;
                                 };
                                 let range_authority =
                                     self.inner.write_gate.primary_replica_range_authority();
@@ -1770,6 +1853,7 @@ impl RedDBRuntime {
                                     ) => {}
                                     Err(err) if progress_publication == Some(false) => {
                                         active_stream = None;
+                                        prefetched = None;
                                         persist_health(
                                             "relay_error",
                                             &format!("failed to persist replica replay progress: {err}"),
@@ -1788,7 +1872,6 @@ impl RedDBRuntime {
                                         continue 'replay;
                                     }
                                     Err(err) => {
-                                        active_stream = None;
                                         self.inner.replica_apply_metrics.record(err.kind());
                                         // Issue #205 — emit operator-grade event
                                         // for the two replication-fatal kinds. `Gap`
@@ -1863,6 +1946,25 @@ impl RedDBRuntime {
                                 batch_applied_lsn = Some(since_lsn.max(change.lsn));
                                 applied_relay_records.push((change.lsn, &record.data));
                             }
+                            let rejected = applied_relay_records.len() != chunk.records.len();
+                            if rejected {
+                                // Both receive slots are past the rejected record. Retry from
+                                // the durable cursor, never treating a rejection as an idle pull.
+                                active_stream = None;
+                                prefetched = None;
+                                if batch_applied_lsn.is_none() {
+                                    if !cancellable_sleep(
+                                        std::time::Duration::from_millis(poll_ms.max(250)),
+                                        &stopped,
+                                        &shutdown_notify,
+                                    )
+                                    .await
+                                    {
+                                        break 'replay;
+                                    }
+                                    continue 'replay;
+                                }
+                            }
                             if let Some(applied_lsn) = batch_applied_lsn {
                                 let advanced = applied_lsn > since_lsn;
                                 let persisted = if progress_publication == Some(true) {
@@ -1892,6 +1994,7 @@ impl RedDBRuntime {
                                 };
                                 if let Err(err) = persisted {
                                     active_stream = None;
+                                    prefetched = None;
                                     persist_health(
                                         "relay_error",
                                         &format!("failed to persist replica replay progress: {err}"),
@@ -1922,6 +2025,11 @@ impl RedDBRuntime {
                                         REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK,
                                         applied_lsn,
                                     );
+                                    if rejected {
+                                        // Reconcile the prefix ACK on the next pull. Publishing
+                                        // healthy on this ACK would erase the apply error.
+                                        continue 'replay;
+                                    }
                                     let next_open = reddb_wire::replication::WalStreamOpen {
                                         since_lsn,
                                         installed_snapshot_token: installed_snapshot_token.clone(),
