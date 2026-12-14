@@ -60,6 +60,10 @@ jobs:
       - uses: ./.github/actions/test-native-drivers
         with:
           ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
+      - name: Verify PGWire and RedWire parameter and session parity
+        run: |
+          node --test tests/pgwire_clients/params.test.mjs
+          cargo test --locked -p reddb-io-server --lib -- pgwire_parity redwire_parity
       - name: Rust and JavaScript remote driver tests
         run: |
           cargo test --locked -p reddb-io-client --features redwire --test conformance redwire

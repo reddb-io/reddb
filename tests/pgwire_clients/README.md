@@ -20,6 +20,87 @@ cargo build --locked --bin red
 bash tests/pgwire_clients/run.sh
 ```
 
+## PGWire and RedWire parity
+
+The server unit tests compare PostgreSQL text and binary parameters with
+RedWire `QueryWithParams` at the shared executor boundary. They also start
+both protocol sessions over in-memory streams on one database, write through
+each session and read through the other. Run the focused checks without
+Docker or external ports from the repository root.
+
+The PR quick check exercises the JavaScript RedWire encoder with the text
+and binary fields in `testdata/conformance/redwire/params/pgwire.json`.
+The driver release workflow also runs the Rust tests below. They decode the
+same fixtures with both server codecs. The PGWire client workflow runs the
+PostgreSQL server tests and cross-protocol tests before the client matrix.
+
+```sh
+node --test tests/pgwire_clients/params.test.mjs
+cargo test --locked -p reddb-io-server --lib -- pgwire_parity redwire_parity
+```
+
+The fixtures cover every SMALLINT, signed integer boundaries, unsigned OIDs,
+floating-point precision, UTF-8, BYTEA, UUID, JSONB, timestamps and vectors.
+The four-column Bind matrix covers all 256 combinations of input formats
+and NULL positions. The read path checks all 16 result-format combinations
+with text and binary keys, including exact field bytes. The session test
+checks that a rolled-back PGWire insert stays invisible to RedWire, then
+reuses the statement and key. The decoders must reject every truncated
+prefix of the sample Bind and QueryWithParams payloads. Protocol errors are
+followed by valid commands on the same sessions. Tests use fixed data and
+compare decoded values to explicit expectations without timing thresholds.
+
+To check the OID, REAL and byte-order fixtures independently in PostgreSQL
+17, 18 or 19, the following should return a single row with all fields true.
+
+```sql
+SELECT '-1'::oid = '4294967295'::oid,
+       encode(oidsend('4294967295'::oid), 'hex') = 'ffffffff',
+       '0.1'::real::double precision = '0.10000000149011612'::double precision,
+       encode(int4send(133), 'hex') = '00000085',
+       encode(int4send(-133), 'hex') = 'ffffff7b',
+       bool_and(int2send(i::int2) = decode(lpad(to_hex(i & 65535), 4, '0'), 'hex'))
+FROM generate_series(-32768, 32767) AS s(i);
+```
+
+### Node.js binary results
+
+Use the default text result format with `pg` 8.23.1. In a local comparison
+with PostgreSQL 16.2 and RedDB, both sent `00000085` for binary INT4 133.
+The optional binary result path in that driver returned 239 on both servers.
+Text results, libpq binary results and the native RedWire JavaScript client
+preserved all nine tested integer values. The JS fixture check exercises
+parameter encoding independently of the third-party result parser.
+
+## Local round-trip benchmark
+
+Run against one or two **disposable** local RedDB PG listeners with TLS
+disabled. Each connection uses the `reddb` database and user. The script
+creates, seeds and drops `pg_latency_items` on each server.
+
+```sh
+python -m pip install "psycopg[binary]"
+python tests/pgwire_clients/latency.py 15432 --out current.json
+python tests/pgwire_clients/latency.py 15432 15433 --text-only --out pair.json
+python tests/pgwire_clients/latency.py 15432 15433 --text-only --reverse --out reverse.json
+```
+
+The default run checks simple, extended, prepared text and prepared binary
+results over warm libpq connections. Use `--text-only` for a baseline that
+does not honor binary Bind requests. The script verifies values and formats
+outside the timed loop, alternates servers, discards two warmup groups and
+writes nanoseconds per operation for each group in port order. Compare the
+medians on an idle machine. Timing is informational and has no pass threshold.
+
+### Node.js binary results
+
+Keep the default text results with the JavaScript driver `pg` 8.23.1.
+In a prepared binary query, the driver returned 239 for the INTEGER 133.
+The socket carried the correct four bytes (`00 00 00 85`), which libpq also
+decoded as 133. The JavaScript driver converted the payload through UTF-8
+before decoding it. Include integers above 127 and negative values when
+rechecking this behavior with a different driver version.
+
 ## Array parameters and NetBird networks
 
 The real-client checks cover prepared `= ANY(...)` queries with Go `pgx`,

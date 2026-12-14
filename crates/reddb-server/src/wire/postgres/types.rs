@@ -138,11 +138,29 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
             "f" | "false" | "0" | "no" | "off" => Ok(ParamValue::Bool(false)),
             _ => Err(format!("invalid bool parameter {text:?}")),
         },
-        PgOid::Int2 | PgOid::Int4 | PgOid::Int8 | PgOid::Oid => text
-            .parse::<i64>()
-            .map(ParamValue::Int64)
-            .map_err(|e| format!("invalid integer parameter {text:?}: {e}")),
-        PgOid::Float4 | PgOid::Float8 | PgOid::Numeric => text
+        PgOid::Int2 | PgOid::Int4 | PgOid::Int8 => {
+            let value = match oid {
+                PgOid::Int2 => text.parse::<i16>().map(i64::from),
+                PgOid::Int4 => text.parse::<i32>().map(i64::from),
+                _ => text.parse::<i64>(),
+            };
+            value
+                .map(ParamValue::Int64)
+                .map_err(|e| format!("invalid integer parameter {text:?}: {e}"))
+        }
+        PgOid::Oid => {
+            // PostgreSQL accepts signed 32-bit spellings of unsigned OIDs.
+            let oid = text
+                .parse::<u32>()
+                .or_else(|_| text.parse::<i32>().map(i32::cast_unsigned))
+                .map_err(|e| format!("invalid oid parameter {text:?}: {e}"))?;
+            Ok(ParamValue::Int64(i64::from(oid)))
+        }
+        PgOid::Float4 => text
+            .parse::<f32>()
+            .map(|value| ParamValue::Float64(f64::from(value)))
+            .map_err(|e| format!("invalid float parameter {text:?}: {e}")),
+        PgOid::Float8 | PgOid::Numeric => text
             .parse::<f64>()
             .map(ParamValue::Float64)
             .map_err(|e| format!("invalid float parameter {text:?}: {e}")),
@@ -202,7 +220,10 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
                 i16::from_be_bytes([bytes[0], bytes[1]]) as i64
             ))
         }
-        PgOid::Int4 | PgOid::Oid if bytes.len() == 4 => {
+        PgOid::Oid if bytes.len() == 4 => Ok(ParamValue::Int64(i64::from(u32::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))),
+        PgOid::Int4 if bytes.len() == 4 => {
             Ok(ParamValue::Int64(
                 i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64,
             ))
@@ -280,13 +301,7 @@ fn parse_bytea_text(text: &str) -> Result<Vec<u8>, String> {
     if hex.len() % 2 != 0 {
         return Err("invalid bytea hex length".to_string());
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|idx| {
-            u8::from_str_radix(&hex[idx..idx + 2], 16)
-                .map_err(|e| format!("invalid bytea hex: {e}"))
-        })
-        .collect()
+    hex::decode(hex).map_err(|e| format!("invalid bytea hex: {e}"))
 }
 
 fn parse_vector_text(text: &str) -> Result<Vec<f32>, String> {
@@ -339,80 +354,70 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     if compact.len() != 32 {
         return Err(format!("invalid uuid parameter {text:?}"));
     }
-    let bytes = (0..compact.len())
-        .step_by(2)
-        .map(|idx| {
-            u8::from_str_radix(&compact[idx..idx + 2], 16)
-                .map_err(|e| format!("invalid uuid parameter {text:?}: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let mut out = [0u8; 16];
-    out.copy_from_slice(&bytes);
+    hex::decode_to_slice(compact, &mut out)
+        .map_err(|e| format!("invalid uuid parameter {text:?}: {e}"))?;
     Ok(out)
 }
 
-/// Encode a `Value` as the UTF-8 text representation PG's text-mode
-/// protocol expects. Binary format is opt-in via a flag in the client's
-/// `Bind` message — we don't advertise binary support yet, so simple
-/// text encoding is sufficient for every supported client.
+/// Encode a `Value` as the UTF-8 text representation PG's text mode expects.
 ///
 /// Returns `None` for `Value::Null` (the caller emits a `-1` length).
 pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    append_text(&mut out, value)?;
+    Some(out)
+}
+
+/// Append directly to a DataRow. A NULL leaves the output unchanged.
+pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
+    use std::io::Write;
     match value {
-        Value::Null => None,
-        Value::Boolean(b) => Some((if *b { "t" } else { "f" }).as_bytes().to_vec()),
-        Value::Integer(n) => Some(n.to_string().into_bytes()),
-        Value::UnsignedInteger(n) => Some(n.to_string().into_bytes()),
-        Value::BigInt(n) => Some(n.to_string().into_bytes()),
-        Value::Float(f) => {
-            let text = if f.is_nan() {
-                "NaN".to_string()
-            } else if f.is_infinite() {
-                if f.is_sign_positive() {
-                    "Infinity"
-                } else {
-                    "-Infinity"
-                }
-                .to_string()
-            } else {
-                f.to_string()
-            };
-            Some(text.into_bytes())
+        Value::Null => return None,
+        Value::Boolean(b) => out.push(if *b { b't' } else { b'f' }),
+        Value::Integer(n) | Value::BigInt(n) => {
+            out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes())
         }
-        Value::Text(s) => Some(s.as_bytes().to_vec()),
+        Value::UnsignedInteger(n) => {
+            out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes())
+        }
+        Value::Float(f) if f.is_infinite() => {
+            if f.is_sign_negative() {
+                out.push(b'-');
+            }
+            out.extend_from_slice(b"Infinity");
+        }
+        Value::Float(f) => write!(out, "{f}").expect("write to Vec"),
+        Value::Text(s) => out.extend_from_slice(s.as_bytes()),
         Value::Array(values) => match super::arrays::encode_typed_array(values) {
-            Some(encoded) => Some(encoded),
-            None => Some(value.to_string().into_bytes()),
+            Some(encoded) => out.extend_from_slice(&encoded),
+            None => write!(out, "{value}").expect("write to Vec"),
         },
         Value::Vector(floats) => {
-            use std::fmt::Write as _;
-            let mut out = String::with_capacity(2 + floats.len() * 8);
-            out.push('[');
+            out.push(b'[');
             for (i, f) in floats.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
-                let _ = write!(out, "{f}");
+                write!(out, "{f}").expect("write to Vec");
             }
-            out.push(']');
-            Some(out.into_bytes())
+            out.push(b']');
         }
         Value::Blob(b) => {
             // PG bytea text format: `\xHEX...`. Two chars per byte.
-            let mut out = Vec::with_capacity(2 + b.len() * 2);
             out.extend_from_slice(b"\\x");
-            for byte in b {
-                out.extend_from_slice(format!("{byte:02x}").as_bytes());
-            }
-            Some(out)
+            let start = out.len();
+            out.resize(start + 2 * b.len(), 0);
+            hex::encode_to_slice(b, &mut out[start..]).expect("two hex digits per byte");
         }
-        Value::Json(bytes) => Some(bytes.clone()),
+        Value::Json(bytes) => out.extend_from_slice(bytes),
         Value::Timestamp(_) | Value::TimestampMs(_) => {
-            reddb_types::coerce::sql_timestamp_text(value).map(String::into_bytes)
+            out.extend_from_slice(reddb_types::coerce::sql_timestamp_text(value)?.as_bytes())
         }
         // Other values use their RedDB display representation.
-        other => Some(other.to_string().into_bytes()),
+        other => write!(out, "{other}").expect("write to Vec"),
     }
+    Some(())
 }
 
 #[cfg(test)]
