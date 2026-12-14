@@ -238,15 +238,21 @@ impl<'a> Parser<'a> {
                         self.position(),
                     ));
                 }
-                let name = name.clone();
-                self.advance()?;
-                Ok(name)
+                self.advance_ident()
             }
             other => Err(ParseError::expected(
                 vec!["identifier"],
                 other,
                 self.position(),
             )),
+        }
+    }
+
+    /// Take the token's string after the caller validates its spelling.
+    fn advance_ident(&mut self) -> Result<String, ParseError> {
+        match self.advance()? {
+            Token::Ident(name) | Token::QuotedIdent(name) => Ok(name),
+            _ => unreachable!("identifier already checked"),
         }
     }
 
@@ -268,9 +274,7 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-            let name = name.clone();
-            self.advance()?;
-            Ok(name)
+            self.advance_ident()
         } else if matches!(self.peek(), Token::Ident(_)) || !allow_keyword {
             self.expect_ident()
         } else {
