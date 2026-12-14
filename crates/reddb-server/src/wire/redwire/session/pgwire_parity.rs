@@ -7,6 +7,41 @@ use reddb_wire::query_with_params::{
     decode_query_with_params_request, encode_query_with_params, ParamValue as Native,
 };
 
+#[test]
+fn shared_postgres_fields_agree_with_redwire_driver_bytes() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        oid: u32,
+        text: Option<String>,
+        pg_hex: Option<String>,
+        redwire_hex: String,
+    }
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../../../../../testdata/conformance/redwire/params/pgwire.json"
+    ))
+    .unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let bytes = hex::decode(&case.redwire_hex).unwrap();
+        let mut pos = 0;
+        let native = reddb_wire::query_with_params::decode_value(&bytes, &mut pos).unwrap();
+        assert_eq!(pos, bytes.len());
+        let expected = param_to_request_value(native);
+        let binary = case.pg_hex.as_ref().map(hex::decode).transpose().unwrap();
+        for (format, value) in [
+            (0, case.text.as_deref().map(str::as_bytes)),
+            (1, binary.as_deref()),
+        ] {
+            let actual = pg_param_to_param_value(case.oid, format, value).unwrap();
+            assert_eq!(
+                actual, expected,
+                "OID {} format {format} {:?}",
+                case.oid, case.text
+            );
+        }
+    }
+}
+
 fn redwire(value: Native) -> ParamValue {
     let payload = encode_query_with_params("SELECT $1", &[value]).unwrap();
     let request = decode_query_with_params_request(&payload).unwrap();

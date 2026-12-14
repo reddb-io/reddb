@@ -28,7 +28,14 @@ both protocol sessions over in-memory streams on one database, write through
 each session and read through the other. Run the focused checks without
 Docker or external ports from the repository root.
 
+The PR quick check exercises the JavaScript RedWire encoder with the text
+and binary fields in `testdata/conformance/redwire/params/pgwire.json`.
+The driver release workflow also runs the Rust tests below. They decode the
+same fixtures with both server codecs. The PGWire client workflow runs the
+PostgreSQL server tests and cross-protocol tests before the client matrix.
+
 ```sh
+node --test tests/pgwire_clients/params.test.mjs
 cargo test --locked -p reddb-io-server --lib -- pgwire_parity redwire_parity
 ```
 
@@ -55,6 +62,15 @@ SELECT '-1'::oid = '4294967295'::oid,
        bool_and(int2send(i::int2) = decode(lpad(to_hex(i & 65535), 4, '0'), 'hex'))
 FROM generate_series(-32768, 32767) AS s(i);
 ```
+
+### Node.js binary results
+
+Use the default text result format with `pg` 8.23.1. In a local comparison
+with PostgreSQL 16.2 and RedDB, both sent `00000085` for binary INT4 133.
+The optional binary result path in that driver returned 239 on both servers.
+Text results, libpq binary results and the native RedWire JavaScript client
+preserved all nine tested integer values. The JS fixture check exercises
+parameter encoding independently of the third-party result parser.
 
 ## Local round-trip benchmark
 

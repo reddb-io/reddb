@@ -59,6 +59,10 @@ jobs:
         id: build_server
         run: cargo build --locked --bin red
 
+      - name: Verify PGWire and RedWire parameter and session parity
+        run: |
+          cargo test --locked -p reddb-io-server --lib -- wire::postgres:: pgwire_parity --test-threads=1
+
       - name: Package the server for local qualification
         if: inputs.export_server
         run: tar -czf "$RUNNER_TEMP/pgwire-server.tgz" -C target/debug red
@@ -144,5 +148,4 @@ jobs:
           cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
           cargo test --locked --test grouped_sql_core e2e_returning
           cargo test --locked -p reddb-io-server --test sql_result_parity
-          cargo test --locked -p reddb-io-server --lib wire::postgres::
           cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen
