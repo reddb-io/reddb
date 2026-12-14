@@ -102,6 +102,7 @@ use crate::storage::{EntityId, UnifiedStore};
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
+mod snapshot_batches;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
@@ -2551,55 +2552,21 @@ impl LiveClusterCoordinator {
         };
 
         let total_sent = snapshot_records.len() as u64;
-        if snapshot_records.is_empty() {
-            let req = ClusterRangeBatchRequest {
+        let batches = snapshot_batches::prepare(
+            snapshot_records,
+            ClusterRangeBatchRequest {
                 collection: collection.to_string(),
                 range_id,
                 term,
                 ownership_epoch: cur_epoch,
                 owner_id,
-                change_records_json: Vec::new(),
-                change_records_binary: Vec::new(),
-                is_range_snapshot: true,
-                reset_range_before_apply: true,
-                snapshot_final: true,
                 snapshot_watermark_lsn: snapshot_lsn,
-            };
-            let reply = self
-                .supervisor
-                .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
-                .await
-                .map_err(|err| {
-                    RedDBError::Internal(format!(
-                        "backfill empty snapshot {collection}/{range_id} to {target_node_id}: {err}"
-                    ))
-                })?;
-            if !reply.accepted || reply.range_applied_lsn < snapshot_lsn {
-                return Err(RedDBError::Internal(format!(
-                    "empty backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
-                    reply.range_applied_lsn, reply.error
-                )));
-            }
-            return Ok((0, snapshot_lsn));
-        }
-
-        let chunks: Vec<&[ChangeRecord]> = snapshot_records.chunks(512).collect();
-        let total_chunks = chunks.len();
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let binary = encode_change_batch_binary(chunk);
-            let req = ClusterRangeBatchRequest {
-                collection: collection.to_string(),
-                range_id,
-                term,
-                ownership_epoch: cur_epoch,
-                owner_id: owner_id.clone(),
-                change_records_json: Vec::new(),
-                change_records_binary: binary,
-                is_range_snapshot: true,
-                reset_range_before_apply: idx == 0,
-                snapshot_final: idx + 1 == total_chunks,
-                snapshot_watermark_lsn: snapshot_lsn,
-            };
+                ..Default::default()
+            },
+            crate::transport::grpc_max_message_bytes(),
+        )?;
+        for (idx, req) in batches.into_iter().enumerate() {
+            let is_final = req.snapshot_final;
             let reply = self
                 .supervisor
                 .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
@@ -2609,9 +2576,7 @@ impl LiveClusterCoordinator {
                         "backfill {collection}/{range_id} chunk {idx} to {target_node_id}: {err}"
                     ))
                 })?;
-            if !reply.accepted
-                || (idx + 1 == total_chunks && reply.range_applied_lsn < snapshot_lsn)
-            {
+            if !reply.accepted || (is_final && reply.range_applied_lsn < snapshot_lsn) {
                 return Err(RedDBError::Internal(format!(
                     "backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
                     reply.range_applied_lsn, reply.error
@@ -4513,6 +4478,25 @@ impl LiveClusterCoordinator {
             rec.ownership_epoch = Some(new_ownership_epoch);
         }
 
+        // A local-only restore does not cross the gRPC transport.
+        let message_limit = if targets.iter().any(|id| id != &self.config.node_id) {
+            crate::transport::grpc_max_message_bytes()
+        } else {
+            usize::MAX
+        };
+        let batches = snapshot_batches::prepare(
+            decoded_records,
+            ClusterRangeBatchRequest {
+                collection: collection.to_string(),
+                range_id,
+                term: apply_term,
+                ownership_epoch: new_ownership_epoch,
+                owner_id: primary_target_id,
+                snapshot_watermark_lsn: effective_watermark_lsn,
+                ..Default::default()
+            },
+            message_limit,
+        )?;
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
         let mut repaired_nodes = Vec::new();
         for node_id in targets {
@@ -4534,43 +4518,7 @@ impl LiveClusterCoordinator {
                 }
             }
 
-            let batches: Vec<ClusterRangeBatchRequest> = if decoded_records.is_empty() {
-                vec![ClusterRangeBatchRequest {
-                    collection: collection.to_string(),
-                    range_id,
-                    term: apply_term,
-                    ownership_epoch: new_ownership_epoch,
-                    owner_id: primary_target_id.clone(),
-                    change_records_json: Vec::new(),
-                    change_records_binary: Vec::new(),
-                    is_range_snapshot: true,
-                    reset_range_before_apply: true,
-                    snapshot_final: true,
-                    snapshot_watermark_lsn: effective_watermark_lsn,
-                }]
-            } else {
-                let chunks: Vec<&[ChangeRecord]> = decoded_records.chunks(512).collect();
-                let total_chunks = chunks.len();
-                chunks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, chunk)| ClusterRangeBatchRequest {
-                        collection: collection.to_string(),
-                        range_id,
-                        term: apply_term,
-                        ownership_epoch: new_ownership_epoch,
-                        owner_id: primary_target_id.clone(),
-                        change_records_json: Vec::new(),
-                        change_records_binary: encode_change_batch_binary(chunk),
-                        is_range_snapshot: true,
-                        reset_range_before_apply: idx == 0,
-                        snapshot_final: idx + 1 == total_chunks,
-                        snapshot_watermark_lsn: effective_watermark_lsn,
-                    })
-                    .collect()
-            };
-
-            for batch_req in batches {
+            for batch_req in batches.iter().cloned() {
                 let reply = if node_id == self.config.node_id {
                     self.handle_replicate_range_batch(batch_req)
                 } else {
