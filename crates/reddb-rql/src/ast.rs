@@ -214,6 +214,18 @@ impl PartialEq for ExprSubquery {
 }
 
 impl Expr {
+    /// Array operand of the PostgreSQL spelling of quantified equality.
+    pub fn any_array_operand(&self) -> Option<&Expr> {
+        if let Self::FunctionCall { name, args, .. } = self {
+            if name.eq_ignore_ascii_case("ANY") {
+                if let [array] = args.as_slice() {
+                    return Some(array);
+                }
+            }
+        }
+        None
+    }
+
     /// Extract the span of this expression. Synthetic nodes return
     /// `Span::synthetic()` — callers that need a real location should
     /// check `span.is_synthetic()` before rendering diagnostics.

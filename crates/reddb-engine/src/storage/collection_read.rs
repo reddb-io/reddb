@@ -7,7 +7,7 @@ use super::btree::{BTree, BTreeCursor, BTreeError};
 use super::entity::{EntityId, UnifiedEntity};
 use super::error::{StorageIntegrityError, StoreError};
 use super::metadata::Metadata;
-use super::metadata_codec::deserialize_entity_record;
+use super::metadata_codec::{deserialize_entity_record, SealedBlockCache};
 use super::page_store::PageStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,14 +25,24 @@ impl EncodedRecord {
         version: u32,
         limit_bytes: usize,
     ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+        self.decode_with_sealed_cache(version, limit_bytes, None)
+    }
+
+    pub(super) fn decode_with_sealed_cache(
+        &self,
+        version: u32,
+        limit_bytes: usize,
+        cache: Option<&mut SealedBlockCache>,
+    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
         let mut budget = reddb_file::native_value::DecodeBudget::new(limit_bytes);
         budget
             .charge(self.bytes.len())
             .map_err(super::metadata_codec::decode_error)?;
-        let record = super::metadata_codec::deserialize_entity_record_with_budget(
+        let record = super::metadata_codec::deserialize_entity_record_with_sealed_cache(
             &self.bytes,
             version,
             &mut budget,
+            cache,
         )?;
         self.validate_identity(record)
     }
@@ -67,7 +77,15 @@ pub trait CollectionCursor {
     fn skip_record(&mut self) -> Result<bool, StoreError>;
 }
 
+pub type SortedRecordProbe<'a> =
+    Box<dyn FnMut(EntityId, usize) -> Result<Option<EncodedRecord>, StoreError> + 'a>;
+
 pub trait CollectionRead {
+    /// Exact sealed primary generation, when the source can prove one.
+    fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
+        None
+    }
+
     /// Native page-backed sources can be compared by their actual tree handles.
     /// Borrowed overlays and other read implementations have no such identity.
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
@@ -78,6 +96,10 @@ pub trait CollectionRead {
         id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<EncodedRecord>, StoreError>;
+    /// Optional point probe for ascending physical IDs on an immutable source.
+    fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
+        None
+    }
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError>;
     /// The cursor retains its page-retirement fence independently of this handle.
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError>;
@@ -153,6 +175,10 @@ impl<P: PageStore> PagedCollection<P> {
 }
 
 impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
+    fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
+        self.tree.sealed_primary_image()
+    }
+
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -165,6 +191,16 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
             .get_with_budget(&id.raw().to_be_bytes(), limit_bytes)
             .map(|record| record.map(|bytes| EncodedRecord { id, bytes }))
             .map_err(read_error)
+    }
+
+    fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
+        let mut probe = self.tree.sorted_probe();
+        Some(Box::new(move |id, limit_bytes| {
+            probe
+                .get(&id.raw().to_be_bytes(), limit_bytes)
+                .map(|record| record.map(|bytes| EncodedRecord { id, bytes }))
+                .map_err(read_error)
+        }))
     }
 
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {

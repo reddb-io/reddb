@@ -12,31 +12,25 @@
 <script lang="ts">
   import type { TreeViewContract } from "./core/contracts/treeview";
   import { onDestroy, tick, type Snippet } from "svelte";
-  import { quietControl, warnDeprecated } from "@reddb-io/design-system/base";
+  import { Alert, Button, ContentState, LoadingIndicator, collectionView, quietControl } from "@reddb-io/design-system/base";
   import { flattenTree as flatten, findTreeNode as findNode, treeContains as contains, treeDropPosition, type VisibleTreeNode as VisibleNode, type TreeNode, type TreeReorder, type TreeReorderPosition } from "./tree";
 
   interface Props extends TreeViewContract {
     /** Reports the expanded node ids after a node opens or closes. */
     onexpandedchange?: (expanded: readonly string[]) => void;
-    /** @deprecated Renamed `onexpandedchange` (ADR 0026); removed next release. */
-    onExpanded?: (expanded: readonly string[]) => void;
     /** Reports the selected node id after the selection moves. */
     onselectedchange?: (selected: string | null) => void;
-    /** @deprecated Renamed `onselectedchange` (ADR 0026); removed next release. */
-    onSelected?: (selected: string | null) => void;
     /** Receives a committed rename: the node and its new label. */
     onrename?: (node: TreeNode, label: string) => void;
-    /** @deprecated Renamed `onrename` (ADR 0026); removed next release. */
-    onRename?: (node: TreeNode, label: string) => void;
     /** Receives a dropped move. */
     onreorder?: (move: TreeReorder) => void;
-    /** @deprecated Renamed `onreorder` (ADR 0026); removed next release. */
-    onReorder?: (move: TreeReorder) => void;
     /** Caller-owned decoration before a node's label, such as a kind icon. */
     leading?: Snippet<[TreeNode]>;
     /** Caller-owned detail after a node's label, such as a count or type. */
     trailing?: Snippet<[TreeNode]>;
-    /** Extra classes, merged onto the root `ul` that is the tree. */
+    /** Called when the person retries after a failed load. */
+    onretry?: () => void;
+    /** Extra classes, merged onto the root `ul` that is the tree (or onto the loading, empty or error state that replaces it). */
     class?: string;
   }
 
@@ -46,22 +40,23 @@
     nodes,
     expanded: controlledExpanded,
     onexpandedchange,
-    onExpanded,
     selected: controlledSelected,
     onselectedchange,
-    onSelected,
     renamable = true,
     onrename,
-    onRename,
     reorderable = true,
     onreorder,
-    onReorder,
     leading,
     trailing,
+    state: collectionState,
+    errorMessage = "Could not load the tree.",
+    retryLabel = "Retry",
+    loadingRows = 5,
+    onretry,
     class: className = "",
   }: Props = $props();
 
-  let tree: HTMLUListElement;
+  let tree = $state<HTMLUListElement>();
   let localExpanded = $state<readonly string[]>([]);
   let localSelected = $state<string | null>(null);
   let activeId = $state<string | null>(null);
@@ -78,20 +73,13 @@
   );
   const expandedIds = $derived(new Set(activeExpanded));
   const visible = $derived(flatten(nodes, expandedIds));
+  // Only the tree itself follows the state (ADR 0056).
+  const view = $derived(collectionView(collectionState, nodes.length));
 
   $effect(() => {
     if (!visible.some((entry) => entry.node.id === activeId)) {
       activeId = visible[0]?.node.id ?? null;
     }
-  });
-
-  // Each deprecated camelCase name still fires beside its canonical callback
-  // for one release and warns once in development (ADR 0026).
-  $effect(() => {
-    if (onExpanded) warnDeprecated("TreeView", "onExpanded", "onexpandedchange");
-    if (onSelected) warnDeprecated("TreeView", "onSelected", "onselectedchange");
-    if (onRename) warnDeprecated("TreeView", "onRename", "onrename");
-    if (onReorder) warnDeprecated("TreeView", "onReorder", "onreorder");
   });
 
   onDestroy(() => {
@@ -101,7 +89,6 @@
   function updateExpanded(next: readonly string[]): void {
     if (controlledExpanded === undefined) localExpanded = next;
     onexpandedchange?.(next);
-    onExpanded?.(next);
   }
 
   function setExpanded(id: string, open: boolean): void {
@@ -114,11 +101,10 @@
   function select(id: string): void {
     if (controlledSelected === undefined) localSelected = id;
     onselectedchange?.(id);
-    onSelected?.(id);
   }
 
   function canRename(node: TreeNode): boolean {
-    if (!onrename && !onRename) return false;
+    if (!onrename) return false;
     return typeof renamable === "function" ? renamable(node) : renamable;
   }
 
@@ -139,7 +125,6 @@
     renamingId = null;
     if (commit && next.length > 0 && next !== node.label) {
       onrename?.(node, next);
-      onRename?.(node, next);
     }
     void tick().then(() => focus(node.id));
   }
@@ -155,7 +140,7 @@
   }
 
   function canReorder(node: TreeNode): boolean {
-    if (!onreorder && !onReorder) return false;
+    if (!onreorder) return false;
     return typeof reorderable === "function" ? reorderable(node) : reorderable;
   }
 
@@ -196,7 +181,6 @@
     event.preventDefault();
     const move = { sourceId, targetId: node.id, position: dropPosition(event, node) };
     onreorder?.(move);
-    onReorder?.(move);
     draggedId = null;
   }
 
@@ -265,12 +249,21 @@
   }
 </script>
 
+{#if view.stale}<Alert tone="danger">{errorMessage}{#if onretry} <Button size="sm" variant="secondary" onclick={onretry}>{retryLabel}</Button>{/if}</Alert>{/if}
+{#if collectionState === "refreshing" && !view.placeholder}<LoadingIndicator size="sm" label="Refreshing" />{/if}
+{#if view.placeholder}
+  <ContentState state={view.placeholder} {label} emptyTitle="No items" {errorMessage} {retryLabel} {onretry} shape="list" rows={loadingRows} data-tree-view-state={view.placeholder} class={className || undefined}>
+    <span></span>
+  </ContentState>
+{:else}
 <ul
   bind:this={tree}
   role="tree"
   aria-label={label}
+  aria-busy={view.busy ? "true" : undefined}
   data-tree-view
-  class={`m-0 grid list-none gap-[var(--reddb-spatial-gap-sm)] p-0 text-sm text-foreground ${className}`.trim()}
+  data-state={collectionState ?? "ready"}
+  class={`m-0 grid list-none gap-[var(--reddb-spatial-gap-sm)] p-0 text-body text-foreground ${className}`.trim()}
 >
   {#each visible as entry (entry.node.id)}
     <li
@@ -284,7 +277,7 @@
       data-tree-id={entry.node.id}
       data-tree-reorderable={canReorder(entry.node) ? "" : undefined}
       draggable={canReorder(entry.node)}
-      class="cursor-default rounded-sm px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] hover:bg-foreground/8 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-selected:bg-foreground/10 aria-selected:font-medium"
+      class="cursor-default rounded-sm px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] hover:bg-state-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-selected:bg-state-selected aria-selected:font-medium"
       style:padding-inline-start={`calc(var(--reddb-spatial-inset-sm) + ${(entry.level - 1)} * var(--reddb-spatial-inset-md))`}
       onclick={(event) => {
         activeId = entry.node.id;
@@ -346,3 +339,4 @@
     </li>
   {/each}
 </ul>
+{/if}

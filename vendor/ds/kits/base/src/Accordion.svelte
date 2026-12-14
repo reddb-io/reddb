@@ -1,20 +1,16 @@
 <!-- Bits UI keyboard and expanded-state behavior with canonical Button triggers. -->
 <script lang="ts">
   import type { AccordionContract } from "./core/contracts/accordion";
-  import { untrack, type Snippet } from "svelte";
+  import type { Snippet } from "svelte";
   import { Accordion as Bits } from "bits-ui";
   import Button from "./Button.svelte";
-  import { warnDeprecated } from "./deprecation";
+  import Icon from "./Icon.svelte";
   import { sanitizeCollapsibleStyle } from "./collapsible.style";
   import { accordion, type AccordionItem } from "./accordion.variants";
 
   interface Props extends AccordionContract {
-    /** @deprecated Renamed `value` (`bind:value`, ADR 0026); removed next release. */
-    expanded?: string[];
     /** Called with the expanded item values after each change. */
     onvaluechange?: (value: readonly string[]) => void;
-    /** @deprecated Renamed `onvaluechange` (ADR 0026); removed next release. */
-    onchange?: (value: readonly string[]) => void;
     /**
      * Panel content for a section, called with `{ value }` of the item it belongs to so the caller
      * picks the content.
@@ -30,11 +26,9 @@
     label,
     items,
     value = $bindable(),
-    expanded = $bindable(),
     multiple = false,
     disabled = false,
     onvaluechange,
-    onchange,
     children,
     class: className,
     triggerClass,
@@ -44,23 +38,13 @@
   const uid = $props.id();
   const styles = accordion();
 
-  // A caller that still binds the deprecated `expanded` (and not `value`) keeps
-  // driving the Accordion through it for one release; `value` wins otherwise.
-  const aliased = untrack(() => value === undefined && expanded !== undefined);
-  const current = $derived((aliased ? expanded : value) ?? []);
+  const current = $derived(value ?? []);
 
   function update(next: string[]): void {
     const normalized = multiple ? next : next.slice(-1);
-    if (aliased) expanded = normalized;
-    else value = normalized;
+    value = normalized;
     onvaluechange?.(normalized);
-    onchange?.(normalized);
   }
-
-  $effect(() => {
-    if (aliased) warnDeprecated("Accordion", "expanded", "value (bind:value)");
-    if (onchange) warnDeprecated("Accordion", "onchange", "onvaluechange");
-  });
 </script>
 
 <Bits.Root
@@ -89,7 +73,7 @@
               class={styles.trigger({ class: triggerClass })}
             >
               <span class={styles.label()} data-accordion-label>{item.label}</span>
-              <span aria-hidden="true" class={styles.indicator()}>⌄</span>
+              <span aria-hidden="true" class={styles.indicator()}><Icon icon="chevron-down" size="text" aria-hidden="true" /></span>
             </Button>
           {/snippet}
         </Bits.Trigger>

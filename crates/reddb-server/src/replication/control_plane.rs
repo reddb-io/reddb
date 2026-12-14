@@ -198,6 +198,101 @@ pub trait ControlPlaneConsensus {
         -> Result<ControlPlaneLogIndex, ProposeRefusal>;
 }
 
+/// Durable, file-backed implementation of [`ControlPlaneConsensus`] wrapping
+/// [`reddb_file::FileControlPlaneLog`] alongside the node's live role/term/quorum.
+///
+/// Used by the Supervisor runtime and shared directly with the cluster
+/// membership and ownership-catalog layer (ADR 0052).
+pub struct DurableControlPlane {
+    log: reddb_file::FileControlPlaneLog,
+    role: ControlPlaneRole,
+    term: u64,
+    leader: Option<MemberId>,
+    has_quorum: bool,
+}
+
+impl DurableControlPlane {
+    pub fn new(
+        log: reddb_file::FileControlPlaneLog,
+        role: ControlPlaneRole,
+        term: u64,
+        leader: Option<MemberId>,
+    ) -> Self {
+        Self {
+            log,
+            role,
+            term,
+            leader,
+            has_quorum: true,
+        }
+    }
+
+    pub fn set_role(&mut self, role: ControlPlaneRole, term: u64, leader: Option<MemberId>) {
+        self.role = role;
+        self.term = term;
+        self.leader = leader;
+    }
+
+    pub fn set_quorum(&mut self, has_quorum: bool) {
+        self.has_quorum = has_quorum;
+    }
+
+    pub fn commit_up_to(&self, index: ControlPlaneLogIndex) -> Result<ControlPlaneLogIndex, String> {
+        self.log
+            .advance_commit_index(index)
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn load_state(&self) -> Result<reddb_file::DurableControlPlaneLogState, String> {
+        self.log.load_state().map_err(|err| err.to_string())
+    }
+}
+
+impl ControlPlaneConsensus for DurableControlPlane {
+    fn role(&self) -> ControlPlaneRole {
+        self.role
+    }
+
+    fn term(&self) -> u64 {
+        self.term
+    }
+
+    fn leader(&self) -> Option<MemberId> {
+        self.leader.clone()
+    }
+
+    fn committed_index(&self) -> ControlPlaneLogIndex {
+        self.log.load_state().map(|s| s.commit_index).unwrap_or(0)
+    }
+
+    fn propose(
+        &mut self,
+        entry: ControlPlaneEntry,
+    ) -> Result<ControlPlaneLogIndex, ProposeRefusal> {
+        if self.role != ControlPlaneRole::Leader {
+            return Err(ProposeRefusal::NotLeader {
+                leader: self.leader.clone(),
+            });
+        }
+        if !self.has_quorum {
+            return Err(ProposeRefusal::NoQuorum);
+        }
+        let kind = match entry.kind() {
+            ControlPlaneEntryKind::MembershipChange => {
+                reddb_file::DurableControlPlaneKind::MembershipChange
+            }
+            ControlPlaneEntryKind::OwnershipTransition => {
+                reddb_file::DurableControlPlaneKind::OwnershipTransition
+            }
+        };
+        let appended = self
+            .log
+            .append(self.term, kind, entry.payload().as_bytes().to_vec())
+            .map_err(|_| ProposeRefusal::NoQuorum)?;
+        Ok(appended.index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

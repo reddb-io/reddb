@@ -11,7 +11,7 @@ exercise the in-process engine through their public facade. Rust currently uses
 its live server journey in this inventory. A passing PoC
 does **not** claim that the facade supports all four deployment modes; the
 authoritative gaps remain in
-[`deployment-mode-matrix.json`](../../docs/conformance/deployment-mode-matrix.json).
+[`deployment-mode-matrix.json`](../../docs/legacy/conformance/deployment-mode-matrix.json).
 
 The implementation of each PoC lives with its SDK so it compiles against the
 same source and test infrastructure as that SDK. [`manifest.json`](manifest.json)

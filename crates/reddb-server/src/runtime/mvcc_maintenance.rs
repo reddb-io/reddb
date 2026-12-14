@@ -25,12 +25,13 @@ impl RedDBRuntime {
     }
 
     fn reclaim_history_tick(&self, state: &mut MvccMaintenance) -> bool {
-        let options = self.inner.db.options();
+        let db = self.db();
+        let options = db.options();
         // Replicated profiles need a distributed reader/replica low-water
         // mark before local physical history can be reclaimed automatically.
         if options.read_only
             || options.storage_profile.deploy_profile != DeployProfile::Embedded
-            || options.replication.role != crate::replication::ReplicationRole::Standalone
+            || self.replication_role() != crate::replication::ReplicationRole::Standalone
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !self.config_bool("runtime.mvcc.autovacuum.enabled", true)
         {
@@ -45,7 +46,7 @@ impl RedDBRuntime {
         if state.retry_after.is_some_and(|at| Instant::now() < at) {
             return false;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if state
             .current
             .as_ref()
@@ -514,7 +515,7 @@ mod tests {
 
         outgrow("second");
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             let _publication = store.vault_publication_lock.lock();
             runtime.checkpoint_local().unwrap();
         }
@@ -706,7 +707,7 @@ mod tests {
         // What a scan holds for as long as it runs.
         let reader = runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_collection("scanned")
             .unwrap()
@@ -1351,7 +1352,7 @@ mod tests {
         // What a scan holds, for longer than a delta waits with writers held.
         let reader = runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_collection("awaited")
             .unwrap()

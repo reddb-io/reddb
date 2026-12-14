@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 export const DIFF_MODES = ["inline", "side-by-side"] as const;
 export type DiffMode = (typeof DIFF_MODES)[number];
@@ -19,13 +20,14 @@ export const diff = tv({
     split: "w-full min-w-0",
     pane: "min-w-0",
     heading:
-      "border-b border-muted px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] text-sm font-medium text-foreground",
-    lines: "m-0 overflow-x-auto py-[var(--reddb-spatial-inset-sm)] font-mono text-sm leading-relaxed",
+      "border-b border-muted px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] text-label text-foreground",
+    lines:
+      "m-0 overflow-x-auto py-[var(--reddb-spatial-inset-sm)] text-code leading-relaxed focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus",
     line: "grid grid-cols-[auto_1fr] gap-[var(--reddb-spatial-gap-sm)] px-[var(--reddb-spatial-inset-md)] whitespace-pre",
     marker: "select-none",
   },
   variants: { change: CHANGE },
   defaultVariants: { change: "context" },
-});
+}, typeRoleMerge);
 
 export type DiffVariants = VariantProps<typeof diff>;

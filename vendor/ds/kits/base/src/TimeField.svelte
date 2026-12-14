@@ -1,10 +1,11 @@
 <!-- A segmented clock value composed from the canonical Field and Input. -->
 <script lang="ts">
   import { untrack } from "svelte";
-  import { possibleTime, segmentDigits } from "./core/date-segments";
+  import { clockHour, readClockHour, stepClock, possibleTime, segmentDigits } from "./core/date-segments";
   import { afterFormReset } from "./core/native-controls";
   import type { TimeFieldContract } from "./core/contracts/timefield";
   import Field from "./Field.svelte";
+  import Button from "./Button.svelte";
   import Input from "./Input.svelte";
   import { timeField } from "./time-field.variants";
 
@@ -16,7 +17,7 @@
   }
 
   let {
-    label,
+    label, hourCycle = 24,
     name,
     value = $bindable(""),
     onvaluechange,
@@ -34,6 +35,8 @@
   let publishedValue = initialValue;
   let hour = $state(initial?.[1] ?? "");
   let minute = $state(initial?.[2] ?? "");
+  let lastPm = $state(Number(initial?.[1]) >= 12);
+  const pm = $derived(hour.length === 2 ? Number(hour) >= 12 : lastPm);
   let hourControl = $state<HTMLInputElement>();
   let minuteControl = $state<HTMLInputElement>();
   const complete = $derived(possibleTime(`${hour}:${minute}`) !== null);
@@ -56,9 +59,10 @@
 
   function handleInput(event: Event, segment: "hour" | "minute"): void {
     const input = event.currentTarget as HTMLInputElement;
-    const next = segmentDigits(input.value, segment);
+    const next = segment === "hour" ? readClockHour(input.value, hourCycle, pm) : segmentDigits(input.value, segment);
+    lastPm = pm;
 
-    input.value = next;
+    input.value = segment === "hour" ? clockHour(next, hourCycle) : next;
     if (segment === "hour") hour = next;
     else minute = next;
     publish();
@@ -66,7 +70,13 @@
   }
 
   function handleKeydown(event: KeyboardEvent, segment: "hour" | "minute"): void {
-    if (event.key === "ArrowLeft" && segment === "minute") {
+    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      const delta = event.key === "ArrowUp" ? 1 : -1;
+      if (segment === "hour") hour = stepClock(hour, segment, delta);
+      else minute = stepClock(minute, segment, delta);
+      publish();
+    } else if (event.key === "ArrowLeft" && segment === "minute") {
       event.preventDefault();
       hourControl?.focus();
     } else if (event.key === "ArrowRight" && segment === "hour") {
@@ -85,7 +95,7 @@
         type="text"
         inputmode="numeric"
         maxlength={2}
-        value={hour}
+        value={clockHour(hour, hourCycle)}
         {disabled}
         aria-label={`${label}, hour`}
         data-time-segment="hour"
@@ -112,6 +122,12 @@
         oninput={(event) => handleInput(event, "minute")}
         onkeydown={(event) => handleKeydown(event, "minute")}
       />
+      {#if hourCycle === 12}
+        <Button size="sm" variant="ghost" {disabled} aria-label={`${label}, ${pm ? "PM" : "AM"}`}
+          onclick={() => { lastPm = !pm; if (hour.length === 2) hour = stepClock(hour, "hour", 12); publish(); }}>
+          {pm ? "PM" : "AM"}
+        </Button>
+      {/if}
       {#if name && complete && !disabled}<input type="hidden" {name} {value} />{/if}
     </div>
   {/snippet}

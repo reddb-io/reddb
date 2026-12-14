@@ -22,7 +22,8 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
 
-        let (columns, unique_constraints) = self.parse_create_table_elements()?;
+        let (columns, unique_constraints, foreign_keys) =
+            self.parse_create_table_elements(&name)?;
 
         let mut default_ttl_ms = None;
         let mut context_index_fields = Vec::new();
@@ -69,6 +70,7 @@ impl<'a> Parser<'a> {
             description: None,
             columns,
             unique_constraints,
+            foreign_keys,
             if_not_exists,
             default_ttl_ms,
             metrics_rollup_policies: Vec::new(),
@@ -87,25 +89,59 @@ impl<'a> Parser<'a> {
 
     fn parse_create_table_elements(
         &mut self,
-    ) -> Result<(Vec<CreateColumnDef>, Vec<CreateUniqueConstraint>), ParseError> {
+        table: &str,
+    ) -> Result<
+        (
+            Vec<CreateColumnDef>,
+            Vec<CreateUniqueConstraint>,
+            Vec<reddb_types::Constraint>,
+        ),
+        ParseError,
+    > {
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
         let mut unique_constraints = Vec::new();
+        let mut foreign_keys = Vec::new();
         loop {
             let name = if self.consume_ident_ci("CONSTRAINT")? {
                 Some(self.expect_ident()?)
             } else {
                 None
             };
-            if name.is_some() || self.check(&Token::Unique) {
-                self.expect(Token::Unique)?;
-                self.expect(Token::LParen)?;
-                let mut keys = vec![self.expect_ident()?];
-                while self.consume(&Token::Comma)? {
-                    keys.push(self.expect_ident()?);
+            let primary_key = self.match_primary_key()?;
+            if !primary_key && self.consume(&Token::Foreign)? {
+                self.expect(Token::Key)?;
+                let columns = self.parse_constraint_columns()?;
+                if !self.consume_ident_ci("REFERENCES")? {
+                    return Err(ParseError::expected(
+                        vec!["REFERENCES"],
+                        self.peek(),
+                        self.position(),
+                    ));
                 }
-                self.expect(Token::RParen)?;
+                let parent = self.parse_collection_name()?;
+                let parent_columns = self.parse_constraint_columns()?;
+                let action = if self.consume(&Token::On)? {
+                    self.expect(Token::Delete)?;
+                    self.expect(Token::Cascade)?;
+                    reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
+                } else {
+                    reddb_types::ConstraintType::ForeignKey
+                };
+
+                let name = name.unwrap_or_else(|| format!("{table}_{}_fkey", columns.join("_")));
+                foreign_keys.push(
+                    reddb_types::Constraint::new(name, action)
+                        .on_columns(columns)
+                        .references(parent, parent_columns),
+                );
+            } else if primary_key || name.is_some() || self.check(&Token::Unique) {
+                if !primary_key {
+                    self.expect(Token::Unique)?;
+                }
+                let keys = self.parse_constraint_columns()?;
                 unique_constraints.push(CreateUniqueConstraint {
+                    primary_key,
                     name,
                     columns: keys,
                 });
@@ -117,7 +153,28 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        Ok((columns, unique_constraints))
+        for key in unique_constraints.iter().filter(|key| key.primary_key) {
+            for column in &mut columns {
+                if key
+                    .columns
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&column.name))
+                {
+                    column.not_null = true;
+                }
+            }
+        }
+        Ok((columns, unique_constraints, foreign_keys))
+    }
+
+    fn parse_constraint_columns(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(Token::LParen)?;
+        let mut columns = vec![self.expect_column_ident()?];
+        while self.consume(&Token::Comma)? {
+            columns.push(self.expect_column_ident()?);
+        }
+        self.expect(Token::RParen)?;
+        Ok(columns)
     }
 
     /// Parse: DROP TABLE [IF EXISTS] name
@@ -187,10 +244,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let (columns, unique_constraints) = if as_select.is_some() {
-            (Vec::new(), Vec::new())
+        let (columns, unique_constraints, foreign_keys) = if as_select.is_some() {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
-            self.parse_create_table_elements()?
+            self.parse_create_table_elements(&name)?
         };
 
         let mut default_ttl_ms = None;
@@ -312,7 +369,7 @@ impl<'a> Parser<'a> {
                 ));
             };
             self.expect(Token::LParen)?;
-            let column = self.expect_ident()?;
+            let column = self.expect_column_ident()?;
             self.expect(Token::RParen)?;
             Some(PartitionSpec { kind, column })
         } else {
@@ -367,6 +424,7 @@ impl<'a> Parser<'a> {
             description,
             columns,
             unique_constraints,
+            foreign_keys,
             if_not_exists,
             default_ttl_ms,
             metrics_rollup_policies: Vec::new(),
@@ -518,6 +576,7 @@ impl<'a> Parser<'a> {
             description,
             columns: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms: None,
             metrics_rollup_policies: Vec::new(),
@@ -1001,31 +1060,66 @@ impl<'a> Parser<'a> {
             } else {
                 // DROP COLUMN name (COLUMN keyword is optional)
                 let _ = self.consume(&Token::Column)?;
-                let col_name = self.expect_ident()?;
+                let col_name = self.expect_column_ident()?;
                 Ok(AlterOperation::DropColumn(col_name))
             }
         } else if self.consume(&Token::Rename)? {
             // RENAME COLUMN from TO to
             let _ = self.consume(&Token::Column)?; // COLUMN keyword is optional
-            let from = self.expect_ident()?;
+            let from = self.expect_column_ident()?;
             self.expect(Token::To)?;
-            let to = self.expect_ident()?;
+            let to = self.expect_column_ident()?;
             Ok(AlterOperation::RenameColumn { from, to })
         } else if self.consume(&Token::Alter)? {
-            self.expect(Token::Column)?;
-            let column = self.expect_ident()?;
-            self.expect(Token::Set)?;
-            if !self.consume_ident_ci("DESCRIPTION")? {
-                return Err(ParseError::expected(
-                    vec!["DESCRIPTION"],
+            let _ = self.consume(&Token::Column)?;
+            let column = self.expect_column_ident()?;
+            if self.consume(&Token::Set)? {
+                if self.consume_ident_ci("DESCRIPTION")? {
+                    Ok(AlterOperation::SetDescription {
+                        column: Some(column),
+                        description: self.parse_description()?,
+                    })
+                } else if self.match_not_null()? {
+                    Ok(AlterOperation::SetColumnNotNull {
+                        column,
+                        not_null: true,
+                    })
+                } else if self.consume(&Token::Default)? {
+                    let (default, default_current_timestamp) = self.parse_column_default_value()?;
+                    Ok(AlterOperation::SetColumnDefault {
+                        column,
+                        default,
+                        default_current_timestamp,
+                    })
+                } else {
+                    Err(ParseError::expected(
+                        vec!["DESCRIPTION", "NOT NULL", "DEFAULT"],
+                        self.peek(),
+                        self.position(),
+                    ))
+                }
+            } else if self.consume(&Token::Drop)? {
+                if self.match_not_null()? {
+                    Ok(AlterOperation::SetColumnNotNull {
+                        column,
+                        not_null: false,
+                    })
+                } else if self.consume(&Token::Default)? {
+                    Ok(AlterOperation::DropColumnDefault { column })
+                } else {
+                    Err(ParseError::expected(
+                        vec!["NOT NULL", "DEFAULT"],
+                        self.peek(),
+                        self.position(),
+                    ))
+                }
+            } else {
+                Err(ParseError::expected(
+                    vec!["SET", "DROP"],
                     self.peek(),
                     self.position(),
-                ));
+                ))
             }
-            Ok(AlterOperation::SetDescription {
-                column: Some(column),
-                description: self.parse_description()?,
-            })
         } else if self.consume(&Token::Attach)? {
             // ATTACH PARTITION child FOR VALUES ...
             self.expect(Token::Partition)?;
@@ -1103,8 +1197,13 @@ impl<'a> Parser<'a> {
                 // `30 m`, `1 h`, `90 d` all parse identically.
                 let value = self.parse_float()?;
                 let unit = self.parse_duration_unit()?;
+                let column = self
+                    .consume(&Token::On)?
+                    .then(|| self.expect_ident_or_keyword())
+                    .transpose()?;
                 Ok(AlterOperation::SetRetention {
                     duration_ms: (value * unit) as u64,
+                    column,
                 })
             } else {
                 Err(ParseError::expected(
@@ -1282,6 +1381,8 @@ impl<'a> Parser<'a> {
             sql_type: sql_type.clone(),
             not_null: false,
             default: None,
+            default_current_timestamp: false,
+            identity: None,
             generated: None,
             check: None,
             compress: None,
@@ -1293,12 +1394,31 @@ impl<'a> Parser<'a> {
         };
 
         // Parse modifiers in any order
+        let mut explicit_not_null = false;
+        let mut explicit_null = false;
         loop {
             if self.match_not_null()? {
+                if explicit_null {
+                    return Err(ParseError::new(
+                        "conflicting NULL and NOT NULL constraints on column",
+                        self.position(),
+                    ));
+                }
+                explicit_not_null = true;
                 def.not_null = true;
+            } else if self.consume(&Token::Null)? {
+                if explicit_not_null {
+                    return Err(ParseError::new(
+                        "conflicting NOT NULL and NULL constraints on column",
+                        self.position(),
+                    ));
+                }
+                explicit_null = true;
             } else if self.consume(&Token::Default)? {
-                self.expect(Token::Eq)?;
-                def.default = Some(self.parse_literal_string_for_ddl()?);
+                self.consume(&Token::Eq)?;
+                let (default, default_current_timestamp) = self.parse_column_default_value()?;
+                def.default_current_timestamp = default_current_timestamp;
+                def.default = Some(default);
             } else if self.consume(&Token::Compress)? {
                 self.expect(Token::Colon)?;
                 def.compress = Some(self.parse_integer()? as u8);
@@ -1309,13 +1429,32 @@ impl<'a> Parser<'a> {
             } else if self.match_primary_key()? {
                 def.primary_key = true;
             } else if self.consume_ident_ci("GENERATED")? {
-                if def.generated.is_some() || !self.consume_ident_ci("ALWAYS")? {
+                use crate::ast::IdentityGeneration;
+                if def.generated.is_some() || def.identity.is_some() {
                     return Err(ParseError::new(
-                        "expected GENERATED ALWAYS AS (...) STORED",
+                        "duplicate GENERATED column clause",
                         self.position(),
                     ));
                 }
+                let generation = if self.consume_ident_ci("ALWAYS")? {
+                    IdentityGeneration::Always
+                } else {
+                    self.expect(Token::By)?;
+                    self.expect(Token::Default)?;
+                    IdentityGeneration::ByDefault
+                };
                 self.expect(Token::As)?;
+                if self.consume_ident_ci("IDENTITY")? {
+                    def.identity = Some(generation);
+                    def.not_null = true;
+                    continue;
+                }
+                if generation == IdentityGeneration::ByDefault {
+                    return Err(ParseError::new(
+                        "GENERATED BY DEFAULT requires AS IDENTITY",
+                        self.position(),
+                    ));
+                }
                 def.generated = Some(self.parse_schema_expression()?);
                 if !self.consume_ident_ci("STORED")? {
                     return Err(ParseError::new(
@@ -1336,6 +1475,31 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // PostgreSQL SERIAL/BIGSERIAL/SMALLSERIAL columns are implicitly NOT NULL
+        // and auto-incrementing (GENERATED BY DEFAULT AS IDENTITY).
+        let is_serial = matches!(
+            sql_type.base_name().as_str(),
+            "SMALLSERIAL" | "SERIAL2" | "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8"
+        );
+        if is_serial {
+            if explicit_null {
+                return Err(ParseError::new(
+                    "SERIAL column cannot be declared NULL",
+                    self.position(),
+                ));
+            }
+            def.not_null = true;
+            if def.identity.is_none() && def.default.is_none() && def.generated.is_none() {
+                def.identity = Some(crate::ast::IdentityGeneration::ByDefault);
+            }
+        }
+
+        if def.identity.is_some() && def.default.is_some() {
+            return Err(ParseError::new(
+                "an identity column cannot have a separate DEFAULT",
+                self.position(),
+            ));
+        }
         Ok(def)
     }
 
@@ -1398,16 +1562,72 @@ impl<'a> Parser<'a> {
         .map_err(|error| ParseError::new(error, self.position()))
     }
 
-    /// Parse column type: TEXT, INTEGER, EMAIL, ENUM('a','b','c'), ARRAY(TEXT), DECIMAL(2)
-    pub(crate) fn parse_column_type(&mut self) -> Result<SqlTypeName, ParseError> {
-        let type_name = self.expect_ident_or_keyword()?;
-        if self.consume(&Token::LParen)? {
+    /// Parse a SQL scalar/multi-word type without trailing PostgreSQL `[]`
+    /// array suffix: `TEXT`, `VARCHAR(255)`, `CHARACTER VARYING(255)`,
+    /// `DOUBLE PRECISION`, `TIMESTAMP(0) WITHOUT TIME ZONE`,
+    /// `TIMESTAMP WITH TIME ZONE`, `ENUM('a','b')`, `ARRAY(TEXT)`, `DECIMAL(10,2)`.
+    pub(crate) fn parse_sql_base_type_name(&mut self) -> Result<SqlTypeName, ParseError> {
+        let mut type_name = self.expect_ident_or_keyword()?;
+        if type_name.eq_ignore_ascii_case("DOUBLE") && self.consume_ident_ci("PRECISION")? {
+            type_name = "DOUBLE PRECISION".to_string();
+        } else if type_name.eq_ignore_ascii_case("CHARACTER") && self.consume_ident_ci("VARYING")? {
+            type_name = "CHARACTER VARYING".to_string();
+        } else if type_name.eq_ignore_ascii_case("UNSIGNED") && self.consume_ident_ci("INTEGER")? {
+            type_name = "UNSIGNED INTEGER".to_string();
+        }
+
+        let modifiers = if self.consume(&Token::LParen)? {
             let inner = self.parse_type_params()?;
             self.expect(Token::RParen)?;
-            Ok(SqlTypeName::new(type_name).with_modifiers(inner))
+            inner
         } else {
-            Ok(SqlTypeName::new(type_name))
+            Vec::new()
+        };
+
+        if type_name.eq_ignore_ascii_case("TIMESTAMP") || type_name.eq_ignore_ascii_case("TIME") {
+            let tz_qualifier = if self.consume(&Token::With)? {
+                Some("WITH")
+            } else if self.consume_ident_ci("WITHOUT")? {
+                Some("WITHOUT")
+            } else {
+                None
+            };
+            if let Some(qualifier) = tz_qualifier {
+                if !self.consume_ident_ci("TIME")? {
+                    return Err(ParseError::expected(
+                        vec!["TIME"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+                if !self.consume_ident_ci("ZONE")? {
+                    return Err(ParseError::expected(
+                        vec!["ZONE"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+                type_name = format!("{type_name} {qualifier} TIME ZONE");
+            }
         }
+
+        let mut sql_type = SqlTypeName::new(type_name);
+        if !modifiers.is_empty() {
+            sql_type = sql_type.with_modifiers(modifiers);
+        }
+        Ok(sql_type)
+    }
+
+    /// Parse column type: TEXT, INTEGER, EMAIL, ENUM('a','b','c'), ARRAY(TEXT),
+    /// DECIMAL(2), VARCHAR(255), TIMESTAMP(0) WITHOUT TIME ZONE, TEXT[].
+    pub(crate) fn parse_column_type(&mut self) -> Result<SqlTypeName, ParseError> {
+        let mut sql_type = self.parse_sql_base_type_name()?;
+        if self.consume(&Token::LBracket)? {
+            self.expect(Token::RBracket)?;
+            sql_type = SqlTypeName::new("ARRAY")
+                .with_modifiers(vec![TypeModifier::Type(Box::new(sql_type))]);
+        }
+        Ok(sql_type)
     }
 
     /// Parse type parameters inside parentheses: 'a','b' or TEXT or 2
@@ -1435,40 +1655,103 @@ impl<'a> Parser<'a> {
         Ok(parts)
     }
 
+    /// Parse a DDL `DEFAULT` value: `CURRENT_TIMESTAMP[(p)]`, `NOW()`, or a
+    /// scalar literal (optionally signed, parenthesized, and/or suffixed with
+    /// PostgreSQL `::type` cast(s)).
+    fn parse_column_default_value(&mut self) -> Result<(String, bool), ParseError> {
+        if self.consume_ident_ci("CURRENT_TIMESTAMP")? {
+            if self.consume(&Token::LParen)? {
+                let _ = self.parse_integer()?;
+                self.expect(Token::RParen)?;
+            }
+            return Ok(("CURRENT_TIMESTAMP".to_string(), true));
+        }
+        if self.consume_ident_ci("NOW")? {
+            self.expect(Token::LParen)?;
+            self.expect(Token::RParen)?;
+            return Ok(("CURRENT_TIMESTAMP".to_string(), true));
+        }
+        Ok((self.parse_literal_string_for_ddl()?, false))
+    }
+
     /// Parse a literal string value for DDL DEFAULT expressions
     fn parse_literal_string_for_ddl(&mut self) -> Result<String, ParseError> {
-        match self.peek().clone() {
-            Token::String(s) => {
-                let s = s.clone();
-                self.advance()?;
-                Ok(s)
+        let value = if self.consume(&Token::LParen)? {
+            let inner = self.parse_literal_string_for_ddl()?;
+            self.expect(Token::RParen)?;
+            inner
+        } else if self.consume(&Token::Dash)? || self.consume(&Token::Minus)? {
+            match self.peek().clone() {
+                Token::Integer(n) => {
+                    self.advance()?;
+                    n.checked_neg()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| format!("-{n}"))
+                }
+                Token::Float(n) => {
+                    self.advance()?;
+                    (-n).to_string()
+                }
+                ref other => {
+                    return Err(ParseError::expected(vec!["number"], other, self.position()));
+                }
             }
-            Token::Integer(n) => {
-                self.advance()?;
-                Ok(n.to_string())
+        } else if self.consume(&Token::Plus)? {
+            match self.peek().clone() {
+                Token::Integer(n) => {
+                    self.advance()?;
+                    n.to_string()
+                }
+                Token::Float(n) => {
+                    self.advance()?;
+                    n.to_string()
+                }
+                ref other => {
+                    return Err(ParseError::expected(vec!["number"], other, self.position()));
+                }
             }
-            Token::Float(n) => {
-                self.advance()?;
-                Ok(n.to_string())
+        } else {
+            match self.peek().clone() {
+                Token::String(s) => {
+                    let s = s.clone();
+                    self.advance()?;
+                    s
+                }
+                Token::Integer(n) => {
+                    self.advance()?;
+                    n.to_string()
+                }
+                Token::Float(n) => {
+                    self.advance()?;
+                    n.to_string()
+                }
+                Token::True => {
+                    self.advance()?;
+                    "true".to_string()
+                }
+                Token::False => {
+                    self.advance()?;
+                    "false".to_string()
+                }
+                Token::Null => {
+                    self.advance()?;
+                    "null".to_string()
+                }
+                ref other => {
+                    return Err(ParseError::expected(
+                        vec!["string", "number", "true", "false", "null"],
+                        other,
+                        self.position(),
+                    ));
+                }
             }
-            Token::True => {
-                self.advance()?;
-                Ok("true".to_string())
-            }
-            Token::False => {
-                self.advance()?;
-                Ok("false".to_string())
-            }
-            Token::Null => {
-                self.advance()?;
-                Ok("null".to_string())
-            }
-            ref other => Err(ParseError::expected(
-                vec!["string", "number", "true", "false", "null"],
-                other,
-                self.position(),
-            )),
+        };
+        // Consume optional PostgreSQL type casts such as `'[]'::jsonb` or
+        // `''::character varying`.
+        while self.consume(&Token::DoubleColon)? {
+            let _ = self.parse_column_type()?;
         }
+        Ok(value)
     }
 
     fn check_ttl_keyword(&self) -> bool {
@@ -2371,7 +2654,7 @@ mod tests {
         ));
         assert!(matches!(
             &alter.operations[12],
-            AlterOperation::SetRetention { duration_ms } if *duration_ms == 7_200_000
+            AlterOperation::SetRetention { duration_ms, column: None } if *duration_ms == 7_200_000
         ));
         assert!(matches!(
             &alter.operations[13],
@@ -2440,5 +2723,94 @@ mod tests {
 
     fn reddb_rql_parse(sql: &str) -> QueryExpr {
         crate::parser::parse(sql).expect("parse DDL").query
+    }
+
+    #[test]
+    fn postgres_laravel_ddl_null_serial_types_defaults_indexes_and_alter() {
+        let QueryExpr::CreateTable(table) = reddb_rql_parse(
+            r#"CREATE TABLE laravel_posts (
+                "id" bigserial not null primary key,
+                "title" character varying(255) not null,
+                "subtitle" varchar(255) null,
+                "bio" text NULL,
+                "score" double precision default -1.5,
+                "offset" integer default -42,
+                "meta" jsonb not null default '[]'::jsonb,
+                "tags" text[] null,
+                "published_at" timestamp(0) without time zone null,
+                "created_at" timestamp(6) with time zone default now(),
+                "updated_at" timestamp(0) without time zone default current_timestamp(0)
+            )"#,
+        ) else {
+            panic!("expected CreateTable");
+        };
+        assert_eq!(table.columns.len(), 11);
+        assert_eq!(table.columns[0].name, "id");
+        assert!(table.columns[0].not_null);
+        assert_eq!(
+            table.columns[0].identity,
+            Some(crate::ast::IdentityGeneration::ByDefault)
+        );
+        assert_eq!(table.columns[1].data_type, "CHARACTER VARYING(255)");
+        assert!(!table.columns[2].not_null);
+        assert!(!table.columns[3].not_null);
+        assert_eq!(table.columns[4].data_type, "DOUBLE PRECISION");
+        assert_eq!(table.columns[4].default.as_deref(), Some("-1.5"));
+        assert_eq!(table.columns[5].default.as_deref(), Some("-42"));
+        assert_eq!(table.columns[6].default.as_deref(), Some("[]"));
+        assert_eq!(table.columns[7].data_type, "ARRAY(TEXT)");
+        assert_eq!(table.columns[8].data_type, "TIMESTAMP WITHOUT TIME ZONE(0)");
+        assert_eq!(table.columns[9].data_type, "TIMESTAMP WITH TIME ZONE(6)");
+        assert!(table.columns[9].default_current_timestamp);
+        assert!(table.columns[10].default_current_timestamp);
+
+        // Conflicting NULL / NOT NULL must fail cleanly.
+        assert!(crate::parser::parse("CREATE TABLE bad (a TEXT NOT NULL NULL)").is_err());
+        assert!(crate::parser::parse("CREATE TABLE bad (a TEXT NULL NOT NULL)").is_err());
+        assert!(crate::parser::parse("CREATE TABLE bad (id BIGSERIAL NULL)").is_err());
+
+        // CREATE INDEX with PostgreSQL USING-before-columns and ASC/DESC.
+        let QueryExpr::CreateIndex(idx) = reddb_rql_parse(
+            "CREATE INDEX posts_created_idx ON laravel_posts USING btree (created_at DESC NULLS LAST, id ASC)",
+        ) else {
+            panic!("expected CreateIndex");
+        };
+        assert_eq!(idx.method, crate::ast::IndexMethod::BTree);
+        assert_eq!(idx.columns, vec!["created_at", "id"]);
+        // Duplicate USING is rejected.
+        assert!(crate::parser::parse(
+            "CREATE INDEX dup ON laravel_posts USING btree (id) USING hash"
+        )
+        .is_err());
+
+        // ALTER TABLE ALTER [COLUMN] SET/DROP NOT NULL & DEFAULT.
+        let QueryExpr::AlterTable(alter) = reddb_rql_parse(
+            "ALTER TABLE laravel_posts ALTER COLUMN subtitle SET NOT NULL, ALTER bio DROP NOT NULL, ALTER COLUMN score SET DEFAULT -2.5, ALTER score DROP DEFAULT",
+        ) else {
+            panic!("expected AlterTable");
+        };
+        assert!(matches!(
+            &alter.operations[0],
+            AlterOperation::SetColumnNotNull { column, not_null: true } if column == "subtitle"
+        ));
+        assert!(matches!(
+            &alter.operations[1],
+            AlterOperation::SetColumnNotNull { column, not_null: false } if column == "bio"
+        ));
+        assert!(matches!(
+            &alter.operations[2],
+            AlterOperation::SetColumnDefault { column, default, default_current_timestamp: false }
+                if column == "score" && default == "-2.5"
+        ));
+        assert!(matches!(
+            &alter.operations[3],
+            AlterOperation::DropColumnDefault { column } if column == "score"
+        ));
+
+        // Cast expressions with PostgreSQL type modifiers & multi-word names.
+        assert!(crate::parser::parse(
+            "SELECT CAST(title AS VARCHAR(255)), score::double precision, published_at::timestamp(0) without time zone FROM laravel_posts"
+        )
+        .is_ok());
     }
 }

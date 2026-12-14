@@ -29,6 +29,41 @@ fn seed() -> Database {
 }
 
 #[test]
+fn successive_inserts_keep_only_current_rows_and_validate_parameters() {
+    let mut database = create();
+    run(
+        &mut database,
+        "CREATE TABLE batches (id INTEGER PRIMARY KEY, name TEXT)",
+    );
+    run(
+        &mut database,
+        "INSERT INTO batches VALUES (1, 'a'), (2, 'b')",
+    );
+    database
+        .query_with_params(
+            "INSERT INTO batches VALUES (3, $1)",
+            &[Value::text("c")],
+            2000,
+        )
+        .expect("shorter parameterized batch");
+    assert!(database
+        .query("INSERT INTO batches VALUES (4, $1)", 2000)
+        .is_err());
+    run(&mut database, "INSERT INTO batches VALUES (4, 'd')");
+    run(&mut database, "BEGIN");
+    run(
+        &mut database,
+        "INSERT INTO batches VALUES (5, 'e'), (6, 'f')",
+    );
+    run(&mut database, "ROLLBACK");
+    run(&mut database, "INSERT INTO batches VALUES (5, 'g')");
+    assert_eq!(
+        rows(&mut database, "SELECT name FROM batches ORDER BY id"),
+        ["a", "b", "c", "d", "g"].map(|s| vec![Value::text(s)])
+    );
+}
+
+#[test]
 fn inspection_filters_sources_before_caller_predicates_and_limits() {
     use reddb_engine::query::local_read::ReadScope;
     let mut database = create();
@@ -276,6 +311,38 @@ fn rejected_batches_are_atomic_and_abort_explicit_transactions() {
     assert_eq!(
         rows(&mut database, "SELECT id FROM people ORDER BY id"),
         [vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
+}
+
+#[test]
+fn insert_checks_composite_keys_against_committed_and_staged_rows() {
+    let mut database = create();
+    run(
+        &mut database,
+        "CREATE TABLE pairs (id INT PRIMARY KEY, region TEXT, label TEXT, CONSTRAINT pair_key UNIQUE (region, label))",
+    );
+    run(
+        &mut database,
+        "INSERT INTO pairs VALUES (1, 'north', 'a'), (2, NULL, 'a'), (3, NULL, 'a')",
+    );
+    for sql in [
+        "INSERT INTO pairs VALUES (4, 'south', 'a'), (5, 'north', 'a')",
+        "INSERT INTO pairs VALUES (4, 'south', 'a'), (5, 'south', 'a')",
+    ] {
+        let error = database.query(sql, 2000).expect_err("reject duplicate key");
+        assert!(error.to_string().contains("pair_key"), "{error}");
+    }
+    run(&mut database, "BEGIN");
+    run(&mut database, "INSERT INTO pairs VALUES (4, 'south', 'a')");
+    let error = database
+        .query("INSERT INTO pairs VALUES (5, 'south', 'a')", 2000)
+        .expect_err("reject a key already staged in the transaction");
+    assert!(error.to_string().contains("pair_key"), "{error}");
+    run(&mut database, "ROLLBACK");
+    let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("reopen");
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM pairs ORDER BY id"),
+        [1, 2, 3].map(|id| vec![Value::Integer(id)])
     );
 }
 

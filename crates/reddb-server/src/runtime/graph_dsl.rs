@@ -16,7 +16,7 @@ pub(super) fn materialize_graph_with_projection(
 
 /// Native API calls need the same snapshot and transaction-local scope as RQL.
 /// Nested graph reads inherit the enclosing statement instead of resnapshotting.
-fn native_graph_read_scope(
+pub(super) fn native_graph_read_scope(
     runtime: &RedDBRuntime,
 ) -> RedDBResult<Option<super::statement_frame::StatementFrameGuards>> {
     use super::statement_frame::{StatementExecutionFrame, StatementIdentity};
@@ -49,6 +49,7 @@ pub(super) fn resolve_graph_node_properties(
             continue;
         };
         super::graph_tvf::visit_graph_materialization_entities(
+            &store,
             &manager,
             snapshot.as_ref(),
             crate::storage::unified::segment::GraphEntityKind::Node,

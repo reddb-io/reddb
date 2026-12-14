@@ -23,6 +23,7 @@ use std::sync::{Arc, Weak};
 const SCAN_REQUIRED: u8 = 255;
 
 struct BtreeProjection {
+    uuid_columns: Arc<[String]>,
     columns: Vec<String>,
     schema: Option<Arc<Vec<String>>>,
 }
@@ -35,7 +36,9 @@ impl BtreeProjection {
             let Some(value) = index_field_value(fields, column) else {
                 return Ok(None);
             };
-            let Some(key) = value_to_canonical_key(value.as_ref()) else {
+            let uuid =
+                super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
+            let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
                 return Ok(Some(vec![SCAN_REQUIRED]));
             };
             match encode_ordered_key(&key, &mut output[length..]) {
@@ -90,7 +93,9 @@ impl SecondaryIndexProjector for BtreeProjection {
             let Some(value) = index_field_value(&fields, column) else {
                 return Ok(None);
             };
-            let Some(key) = value_to_canonical_key(value.as_ref()) else {
+            let uuid =
+                super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
+            let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
                 output[0] = SCAN_REQUIRED;
                 return Ok(Some(1));
             };
@@ -109,7 +114,11 @@ impl SecondaryIndexProjector for BtreeProjection {
 
 /// The definition a BTREE tree is published under: encoding, uniqueness, the
 /// indexed columns and the collection schema the projection read them with.
-fn ordered_identity(index: &RegisteredIndex, schema: Option<&[String]>) -> SecondaryIndexIdentity {
+fn ordered_identity(
+    index: &RegisteredIndex,
+    schema: Option<&[String]>,
+    uuid_columns: &[String],
+) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
     let mut digest = Sha256::new();
@@ -117,6 +126,13 @@ fn ordered_identity(index: &RegisteredIndex, schema: Option<&[String]>) -> Secon
         2 => b"runtime-btree-current-ordered-v2".as_slice(),
         _ => b"runtime-btree-current-ordered-v3".as_slice(),
     });
+    // Legacy ordered roots distinguished TEXT from UUID. Bind the indexed UUID positions.
+    for (position, name) in index.columns.iter().enumerate() {
+        if uuid_columns.contains(name) {
+            digest.update(b"uuid-16");
+            digest.update((position as u64).to_le_bytes());
+        }
+    }
     digest.update([u8::from(index.unique), u8::from(schema.is_some())]);
     for names in [index.columns.as_slice(), schema.unwrap_or(&[])] {
         digest.update((names.len() as u64).to_le_bytes());
@@ -138,6 +154,24 @@ pub(super) struct RuntimeBtreeIndex {
     identity: SecondaryIndexIdentity,
     projection: Arc<BtreeProjection>,
     overlay: parking_lot::RwLock<OverlayBtree>,
+    /// Bumped before a checkpoint retires the overlay for the index it
+    /// published. A range read without the publication lock checks it around
+    /// its reads of the tree and the overlay: unchanged, they belong together.
+    generation: AtomicU64,
+}
+
+/// Attempts of a range read without the publication lock before it takes it.
+const UNFENCED_ATTEMPTS: usize = 3;
+
+/// What a range read without the publication lock found.
+enum Unfenced {
+    /// The answer the fenced read gives too: the rows, or `None` when the
+    /// index cannot answer this range.
+    Done(Option<Vec<EntityId>>),
+    /// A checkpoint retired the overlay during the reads: try again.
+    Retry,
+    /// Only the fenced read can answer.
+    Fenced,
 }
 
 #[derive(Default)]
@@ -311,6 +345,11 @@ struct Range {
 }
 
 impl Range {
+    /// False for bounds no key lies between, such as `BETWEEN 5 AND 3`.
+    fn admits_a_key(&self) -> bool {
+        admits_a_key(as_slices(&self.lower), as_slices(&self.upper))
+    }
+
     fn bounds_fingerprint(&self) -> u64 {
         let mut hash = DefaultHasher::new();
         self.lower.hash(&mut hash);
@@ -407,6 +446,14 @@ fn as_slices(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 /// Visit the postings of `[lower, upper)` in key order: the published ones
 /// the overlay does not supersede, merged with the overlay's own, until
 /// `visit` returns false.
+fn admits_a_key(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    match (lower, upper) {
+        (Included(low), Included(high)) => low <= high,
+        (Included(low) | Excluded(low), Included(high) | Excluded(high)) => low < high,
+        _ => true,
+    }
+}
+
 fn for_each_merged_posting(
     index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
     overlay: &OverlayBtree,
@@ -414,12 +461,7 @@ fn for_each_merged_posting(
     upper: Bound<&[u8]>,
     mut visit: impl FnMut(&[u8], EntityId) -> Result<bool, StoreError>,
 ) -> Result<(), StoreError> {
-    let admits_a_key = match (lower, upper) {
-        (Included(low), Included(high)) => low <= high,
-        (Included(low) | Excluded(low), Included(high) | Excluded(high)) => low < high,
-        _ => true,
-    };
-    if !admits_a_key {
+    if !admits_a_key(lower, upper) {
         return Ok(());
     }
     let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
@@ -768,7 +810,7 @@ impl RuntimeBtreeIndex {
         let contract = self
             .runtime
             .upgrade()
-            .and_then(|inner| inner.db.collection_contract(&self.collection));
+            .and_then(|inner| inner.db.snapshot().collection_contract(&self.collection));
         range.supports_order(&self.projection.columns, order_by, |column| {
             contract.as_ref().is_some_and(|contract| {
                 contract.declared_columns.iter().any(|declared| {
@@ -882,6 +924,11 @@ impl RuntimeBtreeIndex {
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
+        // No key lies between the bounds: no row matches, and an ordered map
+        // refuses such a range.
+        if !range.admits_a_key() {
+            return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
+        }
         let inner = self
             .runtime
             .upgrade()
@@ -1067,6 +1114,175 @@ impl RuntimeBtreeIndex {
         Ok(Some(()))
     }
 
+    /// The range read of the fenced lookup, without the publication lock.
+    ///
+    /// A checkpoint publishes the new index, then bumps `generation` and
+    /// retires the overlay. The published postings are read first and the tree
+    /// released before the overlay is read, with no page read under its guard;
+    /// an unchanged generation proves the two belong together (the overlay
+    /// still holds every change the tree may lack). Rows are read last, with
+    /// no lock held, and one this read cannot vouch for sends the lookup to
+    /// the fenced path, where no statement commits meanwhile.
+    fn unfenced_range(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        range: &Range,
+        read_bytes_max: usize,
+        ids_max: usize,
+        not_selective: &std::cell::Cell<bool>,
+    ) -> Result<Unfenced, StoreError> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let Some(index) =
+            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+        else {
+            return Ok(Unfenced::Fenced);
+        };
+        let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
+        for scope in &range.families {
+            let mut family_start = scope.prefix.clone();
+            family_start.push(scope.family);
+            let mut family_end = scope.prefix.clone();
+            family_end.push(scope.family + 1);
+            let prefix_end = successor(scope.prefix.clone());
+            let upper = prefix_end.as_deref().map(Excluded).unwrap_or(Unbounded);
+            for (lower, upper) in [
+                (
+                    Included(scope.prefix.as_slice()),
+                    Excluded(family_start.as_slice()),
+                ),
+                (Included(family_end.as_slice()), upper),
+            ] {
+                if index
+                    .ordered_range(lower, upper)?
+                    .next_posting(&mut posting)?
+                    .is_some()
+                {
+                    return Ok(Unfenced::Done(None));
+                }
+            }
+        }
+        let candidates_max = (manager.count() / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let mut candidates = Vec::new();
+        {
+            let mut cursor = index.ordered_range(
+                range.lower.as_ref().map(Vec::as_slice),
+                range.upper.as_ref().map(Vec::as_slice),
+            )?;
+            while let Some((_, entity_id)) = cursor.next_posting(&mut posting)? {
+                if candidates.len() >= candidates_max {
+                    // Too broad: the fenced read's verdict, without its wait.
+                    self.overlay
+                        .read()
+                        .last_broad_range
+                        .store(range.bounds_fingerprint(), Ordering::Relaxed);
+                    not_selective.set(true);
+                    return Ok(Unfenced::Done(None));
+                }
+                candidates
+                    .try_reserve(1)
+                    .map_err(|error| StoreError::Serialization(error.to_string()))?;
+                candidates.push(entity_id);
+            }
+        }
+        drop(index);
+        {
+            let overlay = self.overlay.read();
+            if !overlay.scan_required.is_empty() {
+                return Ok(Unfenced::Done(None));
+            }
+            for scope in &range.families {
+                let mut family_start = scope.prefix.clone();
+                family_start.push(scope.family);
+                let mut family_end = scope.prefix.clone();
+                family_end.push(scope.family + 1);
+                let before = overlay
+                    .postings
+                    .range((Included(scope.prefix.clone()), Excluded(family_start)))
+                    .next()
+                    .is_some();
+                let after = match successor(scope.prefix.clone()) {
+                    Some(prefix_end) => overlay
+                        .postings
+                        .range((Included(family_end), Excluded(prefix_end)))
+                        .next()
+                        .is_some(),
+                    None => overlay
+                        .postings
+                        .range((Included(family_end), Unbounded))
+                        .next()
+                        .is_some(),
+                };
+                if before || after {
+                    return Ok(Unfenced::Done(None));
+                }
+            }
+            let mut counted = candidates.len();
+            candidates.retain(|entity_id| !overlay.touched.contains_key(entity_id));
+            for (_, entity_ids) in overlay
+                .postings
+                .range((range.lower.clone(), range.upper.clone()))
+            {
+                counted += entity_ids.len();
+                if counted > candidates_max {
+                    overlay
+                        .last_broad_range
+                        .store(range.bounds_fingerprint(), Ordering::Relaxed);
+                    not_selective.set(true);
+                    return Ok(Unfenced::Done(None));
+                }
+                candidates
+                    .try_reserve(entity_ids.len())
+                    .map_err(|error| StoreError::Serialization(error.to_string()))?;
+                candidates.extend(entity_ids.iter().copied());
+            }
+        }
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Ok(Unfenced::Retry);
+        }
+        let mut ids = Vec::new();
+        let mut key = [0; SECONDARY_KEY_BYTES_MAX];
+        for entity_id in candidates {
+            let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
+                return Ok(Unfenced::Fenced);
+            };
+            let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
+            if required_bytes > read_bytes_max {
+                return Err(StoreError::ReadLimitExceeded {
+                    required_bytes,
+                    limit_bytes: read_bytes_max,
+                });
+            }
+            if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
+                return Ok(Unfenced::Fenced);
+            }
+            let Some(length) = self.projection.project(&entity, &mut key)? else {
+                continue;
+            };
+            let mut outside = false;
+            for scope in &range.families {
+                if !key[..length].starts_with(&scope.prefix) {
+                    outside = true;
+                    break;
+                }
+                if key.get(scope.prefix.len()) != Some(&scope.family) {
+                    return Ok(Unfenced::Fenced);
+                }
+            }
+            if outside || !range.contains(&key[..length]) {
+                continue;
+            }
+            if ids.len() == ids_max {
+                return Err(StoreError::ReadLimitExceeded {
+                    required_bytes: read_bytes_max.saturating_add(std::mem::size_of::<EntityId>()),
+                    limit_bytes: read_bytes_max,
+                });
+            }
+            ids.push(entity.id);
+        }
+        Ok(Unfenced::Done(Some(ids)))
+    }
+
     fn lookup_with_limit(
         &self,
         runtime: &RedDBRuntime,
@@ -1089,6 +1305,32 @@ impl RuntimeBtreeIndex {
                 StoreError::Serialization("BTREE candidates exceed shared memory budget".into())
             })?;
         let ids_max = read_bytes_max / std::mem::size_of::<EntityId>();
+        // A range read does not wait for a checkpoint: it reads the published
+        // postings and the overlay without the publication lock, and takes it
+        // only when that read cannot answer on its own. Ordered reads and
+        // walks of groups keep the fenced path.
+        if distinct.is_none() && !preserve_index_order {
+            for _ in 0..UNFENCED_ATTEMPTS {
+                match self.unfenced_range(
+                    &store,
+                    &manager,
+                    range,
+                    read_bytes_max,
+                    ids_max,
+                    not_selective,
+                )? {
+                    Unfenced::Done(found) => {
+                        return Ok(found.map(|mut found| {
+                            found.sort_unstable();
+                            found.dedup();
+                            HashCandidates::owned(found, Box::new(output))
+                        }));
+                    }
+                    Unfenced::Retry => continue,
+                    Unfenced::Fenced => break,
+                }
+            }
+        }
         let mut ids = Vec::new();
         ids.try_reserve_exact(ids_max)
             .map_err(|error| StoreError::Serialization(error.to_string()))?;
@@ -1362,6 +1604,7 @@ impl BtreeCheckpoint {
                     deferred,
                     &provider.collection,
                 );
+                provider.generation.fetch_add(1, Ordering::AcqRel);
                 provider.overlay.write().retire_through(cut, rows)
             })
             .collect::<Vec<_>>()
@@ -1414,6 +1657,9 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let providers: Vec<_> = self
             .paged_btrees
             .read()
@@ -1433,6 +1679,9 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let providers: Vec<_> = self
             .paged_btrees
             .read()
@@ -1453,6 +1702,9 @@ impl IndexStore {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let providers: Vec<_> = self
             .paged_btrees
             .read()
@@ -1500,44 +1752,124 @@ impl IndexStore {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
         };
-        let Some((field, values)) = leaves.iter().find_map(|leaf| {
-            matches!(leaf, Filter::In { .. } | Filter::Or(..))
-                .then(|| equality_disjunction(leaf))
-                .flatten()
-                .filter(|(_, values)| !values.is_empty())
-        }) else {
-            return Ok(None);
+        // Acquire the index map lock ONCE and collect matching collection
+        // providers instead of re-locking and re-ranking on every IN element.
+        let (rows, collection_providers) = {
+            let guard = self.paged_btrees.read();
+            let mut rows = None;
+            let mut providers = Vec::new();
+            for provider in guard.values() {
+                if provider.collection == collection {
+                    if rows.is_none() {
+                        rows = provider.collection_rows();
+                    }
+                    providers.push(Arc::clone(provider));
+                }
+            }
+            (rows, providers)
         };
-        let Some(rows) = self
-            .paged_btrees
-            .read()
-            .values()
-            .find(|provider| provider.collection == collection)
-            .and_then(|provider| provider.collection_rows())
-        else {
+        let Some(rows) = rows else {
             return Ok(None);
         };
         let rows_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
-        let mut ids = Vec::new();
-        let mut parts = Vec::with_capacity(values.len());
-        for value in values {
-            let equal = Filter::Compare {
-                field: field.clone(),
-                op: CompareOp::Eq,
-                value: value.clone(),
-            };
-            let Some(candidates) = self.paged_btree_lookup(collection, &equal)? else {
-                return Ok(None);
-            };
-            ids.extend_from_slice(&candidates);
-            if ids.len() > rows_max {
-                return Ok(None);
+        // Inspect every IN/OR conjunct so an unindexed first conjunct does not
+        // prevent a later indexed IN conjunct in the same AND from using the index.
+        for leaf in leaves {
+            if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
+                continue;
             }
-            parts.push(candidates);
+            let Some((field, values)) =
+                equality_disjunction(leaf).filter(|(_, values)| !values.is_empty())
+            else {
+                continue;
+            };
+            let FieldRef::TableColumn {
+                column: field_col, ..
+            } = field
+            else {
+                continue;
+            };
+            let mut matching_providers: Vec<&Arc<RuntimeBtreeIndex>> = collection_providers
+                .iter()
+                .filter(|p| {
+                    p.projection.columns.first().map(String::as_str) == Some(field_col.as_str())
+                })
+                .collect();
+            if matching_providers.is_empty() {
+                continue;
+            }
+            matching_providers.sort_by(|left, right| {
+                right
+                    .projection
+                    .columns
+                    .len()
+                    .cmp(&left.projection.columns.len())
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            for provider in matching_providers {
+                let mut ranges = Vec::with_capacity(values.len());
+                let mut all_bound = true;
+                for value in &values {
+                    let equal = Filter::Compare {
+                        field: field.clone(),
+                        op: CompareOp::Eq,
+                        value: value.clone(),
+                    };
+                    match Range::for_index(&provider.projection.columns, &equal) {
+                        Some(range) => ranges.push(range),
+                        None => {
+                            all_bound = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_bound {
+                    continue;
+                }
+                // Sort and dedup probes in B-tree key order so adjacent leaves
+                // stay hot in L1/L2 cache and the page cache.
+                fn lower_key(r: &Range) -> &[u8] {
+                    match &r.lower {
+                        Bound::Included(bytes) | Bound::Excluded(bytes) => bytes.as_slice(),
+                        Bound::Unbounded => &[],
+                    }
+                }
+                ranges.sort_by(|a, b| lower_key(a).cmp(lower_key(b)));
+                ranges.dedup_by(|a, b| a.lower == b.lower && a.upper == b.upper);
+
+                let mut ids = Vec::new();
+                let mut parts = Vec::with_capacity(ranges.len());
+                let mut complete = true;
+                let mut any_not_selective = false;
+                for range in &ranges {
+                    let not_selective = std::cell::Cell::new(false);
+                    match provider.lookup(range, false, &not_selective, None)? {
+                        Some(candidates) => {
+                            ids.extend_from_slice(&candidates);
+                            if ids.len() > rows_max {
+                                complete = false;
+                                break;
+                            }
+                            parts.push(candidates);
+                        }
+                        None => {
+                            any_not_selective = not_selective.get();
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return Ok(Some(HashCandidates::owned(ids, Box::new(parts))));
+                }
+                if !any_not_selective {
+                    break;
+                }
+            }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(Some(HashCandidates::owned(ids, Box::new(parts))))
+        Ok(None)
     }
 
     /// The first `groups_max` distinct values of `column` among the rows
@@ -1647,16 +1979,17 @@ impl RedDBRuntime {
             .get_collection(&index.collection)
             .and_then(|manager| manager.column_schema());
         let projection = Arc::new(BtreeProjection {
+            uuid_columns: super::index_store::declared_uuid_columns(&self.db(), &index.collection),
             columns: index.columns.clone(),
             schema,
         });
         let schema = projection.schema.as_deref().map(Vec::as_slice);
-        let identity = ordered_identity(index, schema);
+        let identity = ordered_identity(index, schema, &projection.uuid_columns);
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
         let predecessors = super::paged_hash_index::earlier_schemas(schema)
             .into_iter()
-            .map(|earlier| ordered_identity(index, earlier))
+            .map(|earlier| ordered_identity(index, earlier, &projection.uuid_columns))
             .collect();
         self.db().store().register_optional_secondary_index_after(
             &index.collection,
@@ -1702,8 +2035,10 @@ impl RedDBRuntime {
                 identity,
                 projection,
                 overlay: parking_lot::RwLock::new(overlay),
+                generation: AtomicU64::new(0),
             }),
         );
+        prepared.has_paged_btrees.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -1824,6 +2159,259 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn uuid_equality_and_conjunction_survive_reopen() {
+        let directory = tempfile::tempdir().expect("UUID fixture");
+        let options = RedDBOptions::persistent(directory.path().join("uuid.rdb"));
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        for sql in [
+            "CREATE TABLE events (id INTEGER, uid UUID)",
+            "CREATE INDEX events_uid ON events (uid) USING BTREE",
+            "INSERT INTO events (id,uid) VALUES (7,'00112233-4455-6677-8899-aabbccddeeff')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let verify = |runtime: &RedDBRuntime| {
+            let literal = "'00112233-4455-6677-8899-aabbccddeeff'";
+            for predicate in [
+                format!("uid={literal}"),
+                format!("id=7 AND uid={literal}"),
+                format!("uid={literal} AND id=7"),
+                format!("uid=CAST({literal} AS UUID)"),
+                format!("uid={}", literal.to_uppercase()),
+            ] {
+                assert_eq!(
+                    ids(runtime, &format!("SELECT id FROM events WHERE {predicate}")),
+                    [7]
+                );
+            }
+            assert!(ids(
+                runtime,
+                &format!("SELECT id FROM events WHERE id=8 AND uid={literal}")
+            )
+            .is_empty());
+        };
+        verify(&runtime);
+        runtime.flush().expect("UUID checkpoint");
+        drop(runtime);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+        verify(&runtime);
+        runtime
+            .execute_query("CREATE INDEX events_id ON events (id) USING BTREE")
+            .expect("second index");
+        verify(&runtime);
+        runtime.flush().expect("checkpoint both indexes");
+        drop(runtime);
+        verify(&RedDBRuntime::with_options(options.clone()).expect("reopen"));
+    }
+
+    #[test]
+    fn uuid_equality_projects_mixed_legacy_and_native_rows() {
+        for paged in [false, true] {
+            let directory = tempfile::tempdir().expect("mixed UUID fixture");
+            let database = directory.path().join("mixed.rdb");
+            let mut options = RedDBOptions::persistent(&database);
+            if paged {
+                options = options
+                    .with_memory_budget(64 << 20)
+                    .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("paged");
+                // Publish the historical paged layout: textual rows and postings beneath
+                // a UUID declaration. Changing the contract alone leaves the old root intact.
+                let seed = open(&options);
+                seed.execute_query("CREATE TABLE events (id INTEGER, uid TEXT)")
+                    .unwrap();
+                seed.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
+                    .unwrap();
+                seed.execute_query(
+                    "INSERT INTO events (id,uid) VALUES (7,'00112233445566778899AABBCCDDEEFF')",
+                )
+                .unwrap();
+                seed.flush().unwrap();
+                let mut contract = seed.db().collection_contract("events").unwrap();
+                let uid = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|column| column.name == "uid")
+                    .unwrap();
+                uid.data_type = "UUID".into();
+                uid.sql_type = Some(reddb_types::SqlTypeName::new("UUID"));
+                seed.db().save_collection_contract(contract).unwrap();
+                seed.flush().unwrap();
+            } else {
+                // Same table, index and row created with the public embedded release 1.46.0.
+                let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+                let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+                std::io::copy(&mut source, &mut std::fs::File::create(&database).unwrap()).unwrap();
+            }
+            let open_fixture = || {
+                if paged {
+                    open(&options)
+                } else {
+                    RedDBRuntime::with_options(options.clone()).expect("open eager")
+                }
+            };
+            let rt = open_fixture();
+            assert_eq!(
+                ids(&rt, "SELECT id FROM events WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'"),
+                [7],
+                "old index on first open, paged={paged}"
+            );
+            rt.execute_query(
+                "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
+            )
+            .expect("native row");
+            let verify = |rt: &RedDBRuntime| {
+                let predicate = "uid='00112233-4455-6677-8899-aabbccddeeff'";
+                let mut result = ids(rt, &format!("SELECT id FROM events WHERE {predicate}"));
+                result.sort_unstable();
+                assert_eq!(result, [7, 8]);
+                assert_eq!(
+                    ids(
+                        rt,
+                        &format!("SELECT id FROM events WHERE id=7 AND {predicate}")
+                    ),
+                    [7]
+                );
+                assert_eq!(
+                    ids(
+                        rt,
+                        &format!("SELECT id FROM events WHERE {predicate} AND id=8")
+                    ),
+                    [8]
+                );
+            };
+            verify(&rt);
+            rt.flush().expect("checkpoint");
+            drop(rt);
+            let rt = open_fixture();
+            verify(&rt);
+            rt.execute_query("UPDATE events SET uid='00000000-0000-0000-0000-000000000009' WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'").expect("update legacy row");
+            assert_eq!(
+                ids(
+                    &rt,
+                    "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff'"
+                ),
+                [8]
+            );
+            assert_eq!(
+                ids(
+                    &rt,
+                    "SELECT id FROM events WHERE uid='00000000-0000-0000-0000-000000000009'"
+                ),
+                [7]
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_1460_uuid_conversion_preserves_declared_type_and_conjunction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("converted.rdb");
+        let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+        let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+        std::io::copy(&mut source, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 << 20)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        let uid = "uid='00112233-4455-6677-8899-aabbccddeeff'";
+        for phase in ["conversion", "reopen"] {
+            let runtime = open(&options);
+            assert!(runtime.db().store().pager().is_some());
+            assert!(
+                runtime
+                    .index_store_ref()
+                    .find_hash_index_for_column("events", "uid")
+                    .is_some(),
+                "missing UUID index at {phase}"
+            );
+            let contract = runtime.db().collection_contract("events").expect(phase);
+            let column = contract
+                .declared_columns
+                .iter()
+                .find(|c| c.name == "uid")
+                .expect(phase);
+            assert_eq!(
+                reddb_types::knowledge::resolve_type_name(&column.data_type),
+                Some(reddb_types::DataType::Uuid),
+                "{phase}"
+            );
+            for predicate in [format!("id=7 AND {uid}"), format!("{uid} AND id=7")] {
+                assert_eq!(
+                    ids(
+                        &runtime,
+                        &format!("SELECT id FROM events WHERE {predicate}")
+                    ),
+                    [7],
+                    "{phase}: {predicate}"
+                );
+            }
+            assert!(ids(
+                &runtime,
+                &format!("SELECT id FROM events WHERE {uid} AND id=8")
+            )
+            .is_empty());
+            runtime.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_conversion_replays_committed_wal_before_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("embedded.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
+        runtime
+            .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
+            .unwrap();
+        runtime
+            .execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
+            .unwrap();
+        runtime.flush().unwrap();
+        runtime
+            .execute_query(
+                "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')",
+            )
+            .unwrap();
+        // Copy before close checkpoints the committed insert out of the WAL.
+        let path = directory.path().join("copy.rdb");
+        std::fs::copy(&source, &path).unwrap();
+        drop(runtime);
+        let artifact = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
+        assert!(
+            !crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)
+                .unwrap()
+                .is_empty()
+        );
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        for _ in 0..2 {
+            let runtime = open(&options);
+            assert_eq!(ids(&runtime, "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' AND id=42"), [42]);
+            runtime.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_conversion_keeps_source_on_invalid_contracts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        runtime
+            .db()
+            .store()
+            .persist_aux_metadata(vec![0xff])
+            .unwrap();
+        drop(runtime);
+        let before = std::fs::read(&path).unwrap();
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        assert!(RedDBRuntime::with_options(options).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     /// `column IN (…)` and the targets of UPDATE and DELETE are found
     /// through the paged BTREE indexes: the collection itself cannot be walked.
     #[test]
@@ -1919,6 +2507,158 @@ mod tests {
             2,
             "the untouched rows remain"
         );
+    }
+
+    /// A checkpoint holds the publication lock while it writes; a range or
+    /// IN read through a paged index answers meanwhile instead of waiting.
+    #[test]
+    fn range_reads_do_not_wait_for_the_publication_lock() {
+        let (_directory, runtime, _options) = fixture();
+        runtime
+            .execute_query(
+                "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
+            )
+            .expect("resident row");
+        // A running store has its result-cache format fenced; the first
+        // statement fences it.
+        ids(&runtime, "SELECT id FROM ordered_rows WHERE id = 1");
+        assert!(runtime.db().store().result_cache_format_fenced());
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let store = runtime.db().store();
+                let _publication = store.vault_publication_lock.lock();
+                held.send(()).expect("held");
+                let _ = wait_release.recv();
+            })
+        };
+        wait_held.recv().expect("lock taken");
+        let (done, finished) = std::sync::mpsc::channel();
+        let reader = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let between = Filter::Between {
+                    field: FieldRef::column("ordered_rows", "id"),
+                    low: Value::Integer(3),
+                    high: Value::Integer(5),
+                };
+                let direct = runtime
+                    .index_store_ref()
+                    .paged_btree_lookup("ordered_rows", &between)
+                    .expect("range lookup")
+                    .map(|candidates| candidates.len());
+                let mut range = ids(
+                    &runtime,
+                    "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5",
+                );
+                range.sort();
+                let mut listed = ids(
+                    &runtime,
+                    "SELECT id FROM ordered_rows WHERE label IN ('key-07', 'key-40', 'missing')",
+                );
+                listed.sort();
+                let _ = done.send((direct, range, listed));
+            })
+        };
+        let found = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a range read waited for the publication lock");
+        release.send(()).expect("release");
+        holder.join().expect("holder");
+        reader.join().expect("reader");
+        assert_eq!(found, (Some(3), vec![3, 4, 5], vec![7, 40]));
+    }
+
+    /// Range reads without the publication lock see the published tree and the
+    /// overlay as one while checkpoints publish trees and retire the overlay.
+    #[test]
+    fn unfenced_range_reads_find_every_committed_row_across_checkpoints() {
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+        let (_directory, runtime, _options) = fixture();
+        let inserted = Arc::new(AtomicI64::new(100));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let runtime = runtime.clone();
+                let inserted = Arc::clone(&inserted);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut reads = 0usize;
+                    while !stop.load(Ordering::SeqCst) {
+                        let upto = inserted.load(Ordering::SeqCst);
+                        if upto == 100 {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        let low = (upto - 6).max(100);
+                        let filter = Filter::Between {
+                            field: FieldRef::column("ordered_rows", "id"),
+                            low: Value::Integer(low),
+                            high: Value::Integer(upto - 1),
+                        };
+                        let expected = usize::try_from(upto - low).expect("count");
+                        if let Some(candidates) = runtime
+                            .index_store_ref()
+                            .paged_btree_lookup("ordered_rows", &filter)
+                            .expect("range lookup")
+                        {
+                            assert!(
+                                candidates.len() >= expected,
+                                "rows {low}..{upto} committed, {} found",
+                                candidates.len()
+                            );
+                        }
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        for id in 100..140 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO ordered_rows (id, label, payload) VALUES ({id}, 'key-{id}', 'p')"
+                ))
+                .expect("insert");
+            inserted.store(id + 1, Ordering::SeqCst);
+            if id % 4 == 3 {
+                runtime.checkpoint().expect("checkpoint");
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.join().expect("reader") > 0);
+        }
+        let mut all = ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id BETWEEN 100 AND 139",
+        );
+        all.sort();
+        assert_eq!(all, (100..140).collect::<Vec<_>>());
+    }
+
+    /// Bounds no key lies between answer no rows; they used to panic in the
+    /// overlay's ordered map once a row was resident.
+    #[test]
+    fn a_range_with_no_key_between_its_bounds_finds_no_rows() {
+        let (_directory, runtime, _options) = fixture();
+        runtime
+            .execute_query(
+                "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
+            )
+            .expect("resident row");
+        assert!(ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id BETWEEN 5 AND 3"
+        )
+        .is_empty());
+        assert!(ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id >= 9 AND id <= 2"
+        )
+        .is_empty());
     }
 
     #[test]

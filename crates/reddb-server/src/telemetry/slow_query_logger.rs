@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(target_family = "wasm"))]
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 
 use crate::runtime::EffectiveScope;
@@ -89,8 +90,12 @@ impl QueryKind {
 
 pub struct SlowQueryLogger {
     /// Interior-mutable because `Write::write_all` takes `&mut self`.
+    #[cfg(not(target_family = "wasm"))]
     writer: Mutex<NonBlocking>,
+    #[cfg(target_family = "wasm")]
+    writer: Mutex<Box<dyn Write + Send>>,
     /// Keeps the background writer thread alive for the process lifetime.
+    #[cfg(not(target_family = "wasm"))]
     _guard: WorkerGuard,
     threshold_ms: AtomicU64,
     /// 0..100; 100 means "emit every above-threshold query".
@@ -165,13 +170,17 @@ impl SlowQueryLogger {
         threshold_ms: u64,
         sample_pct: u8,
     ) -> Arc<Self> {
+        #[cfg(not(target_family = "wasm"))]
         let (writer, guard) = NonBlockingBuilder::default()
-            .buffered_lines_limit(65_536)
+            .buffered_lines_limit(2_048)
             .lossy(true)
             .finish(sink);
 
+        #[cfg(target_family = "wasm")]
+        let writer: Box<dyn Write + Send> = Box::new(sink);
         Arc::new(Self {
             writer: Mutex::new(writer),
+            #[cfg(not(target_family = "wasm"))]
             _guard: guard,
             threshold_ms: AtomicU64::new(threshold_ms),
             sample_pct: AtomicU8::new(sample_pct.min(100)),
@@ -198,23 +207,35 @@ impl SlowQueryLogger {
         sql_redacted: String,
         scope: &EffectiveScope,
     ) {
+        if self.should_record(duration_ms) {
+            self.emit(kind, duration_ms, sql_redacted, scope);
+        }
+    }
+
+    /// Build the log payload only for statements that pass both gates.
+    pub(crate) fn record_lazy(
+        &self,
+        kind: QueryKind,
+        duration_ms: u64,
+        details: impl FnOnce() -> (String, EffectiveScope),
+    ) {
+        if self.should_record(duration_ms) {
+            let (sql_redacted, scope) = details();
+            self.emit(kind, duration_ms, sql_redacted, &scope);
+        }
+    }
+
+    fn should_record(&self, duration_ms: u64) -> bool {
         // Hot path: threshold gate — single relaxed atomic load.
         if duration_ms < self.threshold_ms.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
 
         // Sampling: deterministic round-robin counter.
         // `above_count % 100 < sample_pct` gives exactly sample_pct% over
         // long runs without any floating-point or RNG overhead.
         let pct = u64::from(self.sample_pct.load(Ordering::Relaxed));
-        if pct < 100 {
-            let n = self.above_count.fetch_add(1, Ordering::Relaxed);
-            if (n % 100) >= pct {
-                return;
-            }
-        }
-
-        self.emit(kind, duration_ms, sql_redacted, scope);
+        pct == 100 || self.above_count.fetch_add(1, Ordering::Relaxed) % 100 < pct
     }
 
     fn emit(
@@ -394,6 +415,18 @@ mod tests {
     // -----------------------------------------------------------------------
     // Below-threshold: zero writes, fast
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn lazy_slow_log_skips_details_for_filtered_queries() {
+        let dir = tmp_dir();
+        let log = logger(&dir, 10, 1);
+        let store = super::super::slow_query_store::SlowQueryStore::new(4);
+        log.attach_store(Arc::clone(&store));
+        log.record_lazy(QueryKind::Select, 9, || panic!("below threshold"));
+        log.record_lazy(QueryKind::Select, 10, || ("SELECT ?".into(), empty_scope()));
+        log.record_lazy(QueryKind::Select, 11, || panic!("sampled out"));
+        assert_eq!(store.len(), 1);
+    }
 
     #[test]
     fn below_threshold_no_file_writes() {

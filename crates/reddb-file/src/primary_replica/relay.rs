@@ -54,6 +54,19 @@ impl ReplicaRelayLogSegment {
         write_bytes_atomically(path.as_ref(), &self.encode()?)
     }
 
+    /// Publish the segment durably, then verify the exact bytes used for the relay ACK.
+    pub fn write_verified_to_path(&self, path: &Path) -> RdbFileResult<u32> {
+        let bytes = self.encode()?;
+        write_bytes_atomically(path, &bytes)?;
+        if fs::read(path)? != bytes {
+            return Err(RdbFileError::InvalidOperation(format!(
+                "relay segment read-back mismatch at {}",
+                path.display()
+            )));
+        }
+        Ok(crc32(&bytes))
+    }
+
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }

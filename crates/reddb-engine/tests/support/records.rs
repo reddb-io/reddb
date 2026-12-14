@@ -175,6 +175,40 @@ fn projection() {
         Some(&Value::UnsignedInteger(1700000000123))
     );
     assert_eq!(full.get("tenant"), Some(&Value::text("org-a")));
+    let mut typed_timestamps = schema_row.clone();
+    if let EntityData::Row(row) = &mut typed_timestamps.data {
+        row.columns[1] = Value::TimestampMs(1700000000123);
+        row.columns[2] = Value::Null;
+    }
+    let lean = runtime_table_record_lean_ref(&typed_timestamps).expect("borrowed columnar row");
+    assert_eq!(
+        lean.get("created_at"),
+        Some(&Value::TimestampMs(1700000000123))
+    );
+    assert_eq!(lean.get("updated_at"), Some(&Value::Null));
+    for field in ["created_at", "updated_at"] {
+        assert_eq!(
+            lean.column_names()
+                .iter()
+                .filter(|name| name.as_ref() == field)
+                .count(),
+            1
+        );
+    }
+    if let EntityData::Row(row) = &mut typed_timestamps.data {
+        let fields = Arc::make_mut(row.schema.as_mut().expect("columnar schema"));
+        fields.remove(2);
+        row.columns.remove(2);
+    }
+    let lean = runtime_table_record_lean_ref(&typed_timestamps).expect("single declared timestamp");
+    assert_eq!(
+        lean.get("created_at"),
+        Some(&Value::TimestampMs(1700000000123))
+    );
+    assert_eq!(
+        lean.get("updated_at"),
+        Some(&Value::UnsignedInteger(typed_timestamps.updated_at))
+    );
     let mut unhydrated = schema_row.clone();
     if let EntityData::Row(row) = &mut unhydrated.data {
         row.schema = None;

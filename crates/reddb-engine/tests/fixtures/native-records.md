@@ -7,5 +7,7 @@ Inputs: `../support/record_corpus.rs` and `../support/codec_corpus.rs`.
 The oracle includes full, lean, projected and universal materialization, each
 by value and by reference. Existing differences between these paths are retained.
 Fields use the canonical `Value::to_json` representation; object order is ignored.
+Updated for the canonical `r*` system envelope (`rcollection`, `rkind`, `rtenant`,
+`rcreated_at`, `rupdated_at`) alongside non-colliding legacy aliases.
 
-SHA-256: `c0df58240d9dc41361fcf4ab996c28f66da84a08537f96997d97f1758bf36312`.
+SHA-256: `b82277583d9aa4ffd6e4c48ce32017109b69337cadceaa95e16ad4af42ca98f5`.

@@ -189,22 +189,6 @@ impl ParseError {
         }
     }
 
-    /// Didactic (#1704): a document-model newcomer used the Postgres JSON
-    /// operators `->` / `->>` in a query. The native idiom is the dotted
-    /// path. (Graph-mode `->` / `<-` traversal is parsed elsewhere and is
-    /// unaffected.)
-    pub fn json_arrow_operator(position: Position) -> Self {
-        Self {
-            message: "the `->` / `->>` JSON operators are not supported: use the \
-                      dotted-path idiom instead (e.g. `body.details.ip` rather than \
-                      `body->'details'->>'ip'`)"
-                .to_string(),
-            position,
-            expected: Vec::new(),
-            kind: ParseErrorKind::Syntax,
-        }
-    }
-
     /// Didactic (#1709 / ADR 0067): the document INSERT column list is
     /// removed. Documents are written with a bare inline JSON literal, so
     /// the old ceremonial `(body)` column list no longer exists.
@@ -286,6 +270,8 @@ fn recognized_keyword_name(token: &Token) -> Option<String> {
         | Token::Dollar
         | Token::Question
         | Token::Arrow
+        | Token::ArrowText
+        | Token::JsonContains
         | Token::ArrowLeft
         | Token::Dash
         | Token::DotDot

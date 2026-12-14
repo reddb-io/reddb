@@ -17,6 +17,25 @@ export class KvClient {
     })
   }
 
+  async incr(key, { collection = this.collection, by = 1, expireMs } = {}) {
+    if (!Number.isSafeInteger(by) || by < 1) {
+      throw new RedDBError('INVALID_ARGUMENT', 'kv.incr by must be a positive safe integer')
+    }
+    if (expireMs !== undefined && (!Number.isSafeInteger(expireMs) || expireMs < 0)) {
+      throw new RedDBError('INVALID_ARGUMENT', 'kv.incr expireMs must be a non-negative safe integer')
+    }
+    const expire = expireMs === undefined ? '' : ` EXPIRE ${expireMs} ms`
+    const result = await this.client.call('query', {
+      sql: `KV INCR ${kvPath(collection, key)} BY ${by}${expire}`,
+    })
+    const value = result?.rows?.[0]?.value
+    // Embedded JSON-RPC can return the exact i64 envelope. Other transports
+    // may already have decoded it to bigint.
+    if (typeof value?.$int === 'string') return BigInt(value.$int)
+    if (typeof value === 'bigint' || Number.isSafeInteger(value)) return value
+    throw new RedDBError('INVALID_RESPONSE', 'kv.incr expected an integer counter')
+  }
+
   async get(key, options = {}) {
     const collection = options.collection ?? this.collection
     const result = await this.client.call('query', {

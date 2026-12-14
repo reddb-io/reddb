@@ -110,6 +110,15 @@ impl EmbeddedRdbArtifact {
         ))
     }
 
+    pub fn compact_snapshot(
+        path: impl AsRef<Path>,
+        snapshot: &[u8],
+    ) -> RedDBResult<EmbeddedRdbOpen> {
+        map_result(reddb_file::EmbeddedRdbArtifact::compact_snapshot(
+            path, snapshot,
+        ))
+    }
+
     pub fn wal_payloads_encoded_len(payloads: &[Vec<u8>]) -> RedDBResult<u64> {
         map_result(reddb_file::EmbeddedRdbArtifact::wal_payloads_encoded_len(
             payloads,

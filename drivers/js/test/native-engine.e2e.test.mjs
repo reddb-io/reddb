@@ -3,7 +3,7 @@
 //   REDDB_NATIVE_ADDON=/path/reddb.node node --test test/native-engine.e2e.test.mjs
 // Skips (does not fail) when no addon is available.
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -15,6 +15,61 @@ const addon = resolveNativeAddon()
 const opts = { skip: addon ? false : 'no reddb.node (set REDDB_NATIVE_ADDON)' }
 
 const rows = (r) => (r.rows ?? r).map((x) => ({ ...x }))
+
+async function checkStorageLifecycle(options) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'reddb-uri-lifecycle-'))
+  try {
+    await withEnv({ TEMP: directory, TMP: directory, TMPDIR: directory }, async () => {
+      for (const uri of ['memory://', 'tmp://']) {
+        const db = await connect(uri, options)
+        try {
+          await db.query('CREATE TABLE items (id INTEGER PRIMARY KEY)')
+          await db.query('BEGIN')
+          await db.query('INSERT INTO items (id) VALUES (1)')
+          await db.query('COMMIT')
+          await db.query('BEGIN')
+          await db.query('INSERT INTO items (id) VALUES (2)')
+          await db.query('ROLLBACK')
+          assert.deepEqual(rows(await db.query('SELECT id FROM items')).map(row => row.id), [1])
+
+          const entries = await readdir(directory)
+          if (uri === 'memory://') {
+            assert.deepEqual(entries, [])
+          } else {
+            const databases = entries.filter(name => name.startsWith('reddb-ephemeral-'))
+            assert.equal(databases.length, 1)
+            assert.ok((await readdir(path.join(directory, databases[0]))).includes('db.rdb'))
+          }
+        } finally { await db.close() }
+        const entriesAfterClose = await readdir(directory)
+        if (uri === 'memory://') assert.deepEqual(entriesAfterClose, [])
+        else assert.ok(!entriesAfterClose.some(name => name.startsWith('reddb-ephemeral-')))
+      }
+    })
+  } finally { await rm(directory, { recursive: true, force: true }) }
+}
+
+test('native RAM and temporary connections have distinct file lifecycles', opts, () =>
+  checkStorageLifecycle())
+
+const binary = process.env.REDDB_BINARY_PATH
+test('stdio RAM and temporary connections have distinct file lifecycles',
+  { skip: binary ? false : 'no red binary (set REDDB_BINARY_PATH)' }, () =>
+    checkStorageLifecycle({ binary }))
+
+test('memory:// rejects writes over its configured memory budget', opts, async () => {
+  await withEnv({ REDDB_MEMORY_BUDGET: '2MiB' }, async () => {
+    const db = await connect('memory://')
+    try {
+      await db.query('CREATE TABLE budgeted (id INTEGER PRIMARY KEY, payload TEXT)')
+      await assert.rejects(
+        db.query('INSERT INTO budgeted (id, payload) VALUES ($1, $2)', 1, 'x'.repeat(3 * 1024 * 1024)),
+        /over budget/,
+      )
+      assert.deepEqual(rows(await db.query('SELECT id FROM budgeted')), [])
+    } finally { await db.close() }
+  })
+})
 
 test('memory:// round-trips through the addon, no subprocess', opts, async () => {
   const db = await connect('memory://')

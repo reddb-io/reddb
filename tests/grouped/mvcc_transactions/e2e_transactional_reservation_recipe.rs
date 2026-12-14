@@ -16,7 +16,7 @@ use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_engine::storage::store_wal::StoreWalAction;
 use reddb_types::Value;
 
-const TRANSACTIONS_DOC: &str = include_str!("../../../docs/query/transactions.md");
+const TRANSACTIONS_DOC: &str = include_str!("../../../docs/legacy/query/transactions.md");
 
 #[derive(Debug, PartialEq)]
 enum ReservationAttempt {

@@ -172,8 +172,11 @@ fn with_read_frame<R>(runtime: &RedDBRuntime, frame: &dyn ReadFrame, run: impl F
         auth: frame
             .identity()
             .map(|(name, role)| (name.to_string(), role)),
-        auth_principal: None,
+        auth_principal: frame.auth_principal().cloned(),
         tenant: frame.effective_scope().map(str::to_string),
+        // The frame is opened on the request thread, where a transport marks
+        // an anonymous request; keep that mark inside the bridge.
+        anonymous: super::execution_context::anonymous_request_active(),
     };
     super::execution_context::with_snapshot_bundle(&bundle, run)
 }
@@ -650,8 +653,13 @@ mod frame_regression_tests {
             auth_principal: Some(crate::auth::UserId::platform("bob")),
             tenant: Some("other".into()),
             snapshot: None,
+            anonymous: false,
         };
         with_snapshot_bundle(&outer, || {
+            let caller = rt.ai_scope();
+            super::with_read_frame(&rt, &caller, || {
+                assert_eq!(snapshot_bundle().auth_principal, outer.auth_principal);
+            });
             assert_eq!(text(&rt, &frame, 1), ["needle visible"]);
             assert_eq!(text(&rt, &frame, 10), ["needle visible"]);
             let restored = snapshot_bundle();

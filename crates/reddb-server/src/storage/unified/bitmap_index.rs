@@ -196,6 +196,10 @@ impl BitmapIndexManager {
         indices.extend(prepared.indices.into_inner());
     }
 
+    pub(crate) fn clear(&self) {
+        self.indices.write().clear();
+    }
+
     /// Create a new manager
     pub fn new() -> Self {
         Self {

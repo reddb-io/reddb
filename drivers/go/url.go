@@ -54,6 +54,8 @@ func ParseURI(uri string) (*ParsedURI, error) {
 	switch {
 	case uri == "memory:" || uri == "memory://":
 		return &ParsedURI{Kind: KindEmbedded, Original: uri}, nil
+	case uri == "tmp:" || uri == "tmp://":
+		return &ParsedURI{Kind: KindEmbedded, Path: "tmp://", Original: uri}, nil
 	case strings.HasPrefix(strings.ToLower(uri), "file://"):
 		return parseFileURI(uri)
 	case isRedScheme(uri):

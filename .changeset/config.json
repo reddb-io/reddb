@@ -6,6 +6,7 @@
     [
       "@reddb-io/cli",
       "@reddb-io/sdk",
+      "@reddb-io/browser",
       "@reddb-io/client",
       "@reddb-io/client-bun",
       "@reddb-io/mcp",

@@ -94,6 +94,34 @@ const fn entry(
     }
 }
 
+const fn scalar(name: &'static str, args: &'static [DataType], result: DataType) -> FunctionEntry {
+    entry(name, args, result, FunctionKind::Scalar, false)
+}
+
+const fn variadic(
+    name: &'static str,
+    args: &'static [DataType],
+    result: DataType,
+) -> FunctionEntry {
+    entry(name, args, result, FunctionKind::Scalar, true)
+}
+
+const fn aggregate(
+    name: &'static str,
+    args: &'static [DataType],
+    result: DataType,
+) -> FunctionEntry {
+    entry(name, args, result, FunctionKind::Aggregate, false)
+}
+
+const fn volatile(
+    name: &'static str,
+    args: &'static [DataType],
+    result: DataType,
+) -> FunctionEntry {
+    entry(name, args, result, FunctionKind::Volatile, false)
+}
+
 // ── Argument-list constants used by multiple entries ──
 // These are static slices so the FunctionEntry::arg_types pointer
 // stays the same across overloads sharing identical signatures.
@@ -103,8 +131,12 @@ const fn entry(
 const ARGS_INT: &[DataType] = &[DataType::Integer];
 const ARGS_FLOAT: &[DataType] = &[DataType::Float];
 const ARGS_BIGINT: &[DataType] = &[DataType::BigInt];
+const ARGS_ARRAY: &[DataType] = &[DataType::Array];
+const ARGS_ARRAY_INT: &[DataType] = &[DataType::Array, DataType::Integer];
 const ARGS_TEXT: &[DataType] = &[DataType::Text];
 const ARGS_TWO_TEXT: &[DataType] = &[DataType::Text, DataType::Text];
+const ARGS_THREE_TEXT: &[DataType] = &[DataType::Text, DataType::Text, DataType::Text];
+const ARGS_TWO_TEXT_INT: &[DataType] = &[DataType::Text, DataType::Text, DataType::Integer];
 const ARGS_TEXT_INT: &[DataType] = &[DataType::Text, DataType::Integer];
 const ARGS_TEXT_TWO_INT: &[DataType] = &[DataType::Text, DataType::Integer, DataType::Integer];
 const ARGS_NONE: &[DataType] = &[];
@@ -162,534 +194,105 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     // Integer` here; the parser distinguishes the star form via
     // a separate Projection variant so the catalog doesn't need
     // a magic asterisk overload.
-    entry(
-        "COUNT",
-        ARGS_INT,
-        DataType::Integer,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "COUNT",
-        ARGS_TEXT,
-        DataType::Integer,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "COUNT",
-        ARGS_FLOAT,
-        DataType::Integer,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "SUM",
-        ARGS_INT,
-        DataType::Integer,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "SUM",
-        ARGS_BIGINT,
-        DataType::BigInt,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "SUM",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "AVG",
-        ARGS_INT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "AVG",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "MIN",
-        ARGS_INT,
-        DataType::Integer,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "MIN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "MIN",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "MAX",
-        ARGS_INT,
-        DataType::Integer,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "MAX",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "MAX",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "STDDEV",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "VARIANCE",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "GROUP_CONCAT",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Aggregate,
-        false,
-    ),
-    entry(
-        "STRING_AGG",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Aggregate,
-        false,
-    ),
+    aggregate("COUNT", ARGS_INT, DataType::Integer),
+    aggregate("COUNT", ARGS_TEXT, DataType::Integer),
+    aggregate("COUNT", ARGS_FLOAT, DataType::Integer),
+    aggregate("SUM", ARGS_INT, DataType::Integer),
+    aggregate("SUM", ARGS_BIGINT, DataType::BigInt),
+    aggregate("SUM", ARGS_FLOAT, DataType::Float),
+    aggregate("AVG", ARGS_INT, DataType::Float),
+    aggregate("AVG", ARGS_FLOAT, DataType::Float),
+    aggregate("MIN", ARGS_INT, DataType::Integer),
+    aggregate("MIN", ARGS_FLOAT, DataType::Float),
+    aggregate("MIN", ARGS_TEXT, DataType::Text),
+    aggregate("MAX", ARGS_INT, DataType::Integer),
+    aggregate("MAX", ARGS_FLOAT, DataType::Float),
+    aggregate("MAX", ARGS_TEXT, DataType::Text),
+    aggregate("STDDEV", ARGS_FLOAT, DataType::Float),
+    aggregate("VARIANCE", ARGS_FLOAT, DataType::Float),
+    aggregate("GROUP_CONCAT", ARGS_TWO_TEXT, DataType::Text),
+    aggregate("STRING_AGG", ARGS_TWO_TEXT, DataType::Text),
     // ─────────────────────────────────────────────────────────────
     // Scalar — string
     // ─────────────────────────────────────────────────────────────
-    entry(
-        "UPPER",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "REGEXP_LIKE",
-        ARGS_TWO_TEXT,
-        DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LOWER",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LENGTH",
-        ARGS_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CHAR_LENGTH",
-        ARGS_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CHARACTER_LENGTH",
-        ARGS_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "OCTET_LENGTH",
-        ARGS_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "BIT_LENGTH",
-        ARGS_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SUBSTRING",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SUBSTRING",
-        ARGS_TEXT_INT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SUBSTRING",
-        ARGS_TEXT_TWO_INT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SUBSTR",
-        ARGS_TEXT_INT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SUBSTR",
-        ARGS_TEXT_TWO_INT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "POSITION",
-        ARGS_TWO_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "TRIM",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "TRIM",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LTRIM",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LTRIM",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "RTRIM",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "RTRIM",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "BTRIM",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "BTRIM",
-        ARGS_TWO_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CONCAT",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        true,
-    ),
-    entry(
-        "CONCAT_WS",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        true,
-    ),
-    entry(
-        "REVERSE",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LEFT",
-        ARGS_TEXT_INT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "RIGHT",
-        ARGS_TEXT_INT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "QUOTE_LITERAL",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("UPPER", ARGS_TEXT, DataType::Text),
+    scalar("REGEXP_LIKE", ARGS_TWO_TEXT, DataType::Boolean),
+    scalar("STARTS_WITH", ARGS_TWO_TEXT, DataType::Boolean),
+    scalar("STRPOS", ARGS_TWO_TEXT, DataType::Integer),
+    scalar("ASCII", ARGS_TEXT, DataType::Integer),
+    scalar("CHR", ARGS_INT, DataType::Text),
+    scalar("TRANSLATE", ARGS_THREE_TEXT, DataType::Text),
+    scalar("SPLIT_PART", ARGS_TWO_TEXT_INT, DataType::Text),
+    scalar("LOWER", ARGS_TEXT, DataType::Text),
+    scalar("LENGTH", ARGS_TEXT, DataType::Integer),
+    scalar("CHAR_LENGTH", ARGS_TEXT, DataType::Integer),
+    scalar("CHARACTER_LENGTH", ARGS_TEXT, DataType::Integer),
+    scalar("OCTET_LENGTH", ARGS_TEXT, DataType::Integer),
+    scalar("CARDINALITY", ARGS_ARRAY, DataType::Integer),
+    scalar("ARRAY_LENGTH", ARGS_ARRAY_INT, DataType::Integer),
+    scalar("BIT_LENGTH", ARGS_TEXT, DataType::Integer),
+    scalar("SUBSTRING", ARGS_TWO_TEXT, DataType::Text),
+    scalar("SUBSTRING", ARGS_TEXT_INT, DataType::Text),
+    scalar("SUBSTRING", ARGS_TEXT_TWO_INT, DataType::Text),
+    scalar("SUBSTR", ARGS_TEXT_INT, DataType::Text),
+    scalar("SUBSTR", ARGS_TEXT_TWO_INT, DataType::Text),
+    scalar("POSITION", ARGS_TWO_TEXT, DataType::Integer),
+    scalar("TRIM", ARGS_TEXT, DataType::Text),
+    scalar("TRIM", ARGS_TWO_TEXT, DataType::Text),
+    scalar("LTRIM", ARGS_TEXT, DataType::Text),
+    scalar("LTRIM", ARGS_TWO_TEXT, DataType::Text),
+    scalar("RTRIM", ARGS_TEXT, DataType::Text),
+    scalar("RTRIM", ARGS_TWO_TEXT, DataType::Text),
+    scalar("BTRIM", ARGS_TEXT, DataType::Text),
+    scalar("BTRIM", ARGS_TWO_TEXT, DataType::Text),
+    variadic("CONCAT", ARGS_TEXT, DataType::Text),
+    variadic("CONCAT_WS", ARGS_TEXT, DataType::Text),
+    scalar("REVERSE", ARGS_TEXT, DataType::Text),
+    scalar("LEFT", ARGS_TEXT_INT, DataType::Text),
+    scalar("RIGHT", ARGS_TEXT_INT, DataType::Text),
+    scalar("QUOTE_LITERAL", ARGS_TEXT, DataType::Text),
     // COALESCE is variadic over a uniform element type. The
     // resolver matches each call-site arg against arg_types[0]
     // (any concrete type), and the return type is propagated
     // from the first non-null argument's type at typing time.
-    entry(
-        "COALESCE",
-        ARGS_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        true,
+    variadic("COALESCE", ARGS_TEXT, DataType::Text),
+    scalar(
+        "NULLIF",
+        &[DataType::Unknown, DataType::Unknown],
+        DataType::Unknown,
     ),
+    variadic("GREATEST", &[DataType::Unknown], DataType::Unknown),
+    variadic("LEAST", &[DataType::Unknown], DataType::Unknown),
     // ─────────────────────────────────────────────────────────────
     // Scalar — math
     // ─────────────────────────────────────────────────────────────
-    entry(
-        "ABS",
-        ARGS_INT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ABS",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ROUND",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "FLOOR",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CEIL",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SQRT",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "POWER",
-        ARGS_TWO_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "POW",
-        ARGS_TWO_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "EXP",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LOG",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LOG",
-        ARGS_TWO_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "LOG10",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "SIN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "COS",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "TAN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ASIN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ARCSIN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ACOS",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ARCCOS",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ATAN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ARCTAN",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "ATAN2",
-        ARGS_TWO_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "COT",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "DEGREES",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "RADIANS",
-        ARGS_FLOAT,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "PI",
-        ARGS_NONE,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("ABS", ARGS_INT, DataType::Integer),
+    scalar("ABS", ARGS_FLOAT, DataType::Float),
+    scalar("ROUND", ARGS_FLOAT, DataType::Float),
+    scalar("FLOOR", ARGS_FLOAT, DataType::Float),
+    scalar("CEIL", ARGS_FLOAT, DataType::Float),
+    scalar("SQRT", ARGS_FLOAT, DataType::Float),
+    scalar("POWER", ARGS_TWO_FLOATS, DataType::Float),
+    scalar("POW", ARGS_TWO_FLOATS, DataType::Float),
+    scalar("EXP", ARGS_FLOAT, DataType::Float),
+    scalar("LN", ARGS_FLOAT, DataType::Float),
+    scalar("LOG", ARGS_FLOAT, DataType::Float),
+    scalar("LOG", ARGS_TWO_FLOATS, DataType::Float),
+    scalar("LOG10", ARGS_FLOAT, DataType::Float),
+    scalar("SIN", ARGS_FLOAT, DataType::Float),
+    scalar("COS", ARGS_FLOAT, DataType::Float),
+    scalar("TAN", ARGS_FLOAT, DataType::Float),
+    scalar("ASIN", ARGS_FLOAT, DataType::Float),
+    scalar("ARCSIN", ARGS_FLOAT, DataType::Float),
+    scalar("ACOS", ARGS_FLOAT, DataType::Float),
+    scalar("ARCCOS", ARGS_FLOAT, DataType::Float),
+    scalar("ATAN", ARGS_FLOAT, DataType::Float),
+    scalar("ARCTAN", ARGS_FLOAT, DataType::Float),
+    scalar("ATAN2", ARGS_TWO_FLOATS, DataType::Float),
+    scalar("COT", ARGS_FLOAT, DataType::Float),
+    scalar("DEGREES", ARGS_FLOAT, DataType::Float),
+    scalar("RADIANS", ARGS_FLOAT, DataType::Float),
+    scalar("PI", ARGS_NONE, DataType::Float),
     // ─────────────────────────────────────────────────────────────
     // Scalar — time
     // ─────────────────────────────────────────────────────────────
@@ -697,160 +300,50 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     // NOW / CURRENT_TIMESTAMP / CURRENT_DATE are no-arg volatile
     // scalars that read the wall clock at evaluation time. The
     // planner must not constant-fold them across rows.
-    entry(
-        "NOW",
-        ARGS_NONE,
-        DataType::TimestampMs,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "CURRENT_TIMESTAMP",
-        ARGS_NONE,
-        DataType::TimestampMs,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "CURRENT_DATE",
-        ARGS_NONE,
-        DataType::Date,
-        FunctionKind::Volatile,
-        false,
-    ),
+    volatile("NOW", ARGS_NONE, DataType::TimestampMs),
+    volatile("CURRENT_TIMESTAMP", ARGS_NONE, DataType::TimestampMs),
+    volatile("CURRENT_DATE", ARGS_NONE, DataType::Date),
     // Phase 2.5.3 multi-tenancy + PG session identity scalars. Marked
     // Volatile so the planner cannot constant-fold them across rows
     // — the thread-local value is hot-swappable per statement.
-    entry(
-        "CURRENT_TENANT",
-        ARGS_NONE,
-        DataType::Text,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "CURRENT_USER",
-        ARGS_NONE,
-        DataType::Text,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "SESSION_USER",
-        ARGS_NONE,
-        DataType::Text,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "CURRENT_ROLE",
-        ARGS_NONE,
-        DataType::Text,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "TIME_BUCKET",
-        ARGS_TIME_BUCKET,
+    volatile("CURRENT_TENANT", ARGS_NONE, DataType::Text),
+    volatile("CURRENT_USER", ARGS_NONE, DataType::Text),
+    volatile("SESSION_USER", ARGS_NONE, DataType::Text),
+    volatile("CURRENT_ROLE", ARGS_NONE, DataType::Text),
+    scalar("TIME_BUCKET", ARGS_TIME_BUCKET, DataType::TimestampMs),
+    scalar(
+        "DATE_TRUNC",
+        &[DataType::Text, DataType::Unknown],
         DataType::TimestampMs,
-        FunctionKind::Scalar,
-        false,
+    ),
+    scalar(
+        "EXTRACT",
+        &[DataType::Text, DataType::Unknown],
+        DataType::DecimalText,
     ),
     // ─────────────────────────────────────────────────────────────
     // Scalar — geo
     // ─────────────────────────────────────────────────────────────
-    entry(
-        "GEO_DISTANCE",
-        ARGS_GEO_PAIR,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "GEO_DISTANCE",
-        ARGS_FOUR_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "GEO_BEARING",
-        ARGS_FOUR_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "HAVERSINE",
-        ARGS_FOUR_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "VINCENTY",
-        ARGS_FOUR_FLOATS,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("GEO_DISTANCE", ARGS_GEO_PAIR, DataType::Float),
+    scalar("GEO_DISTANCE", ARGS_FOUR_FLOATS, DataType::Float),
+    scalar("GEO_BEARING", ARGS_FOUR_FLOATS, DataType::Float),
+    scalar("HAVERSINE", ARGS_FOUR_FLOATS, DataType::Float),
+    scalar("VINCENTY", ARGS_FOUR_FLOATS, DataType::Float),
     // Geofencing (PRD #1939, #1945). `POLYGON` is variadic over its
     // coordinate list and yields the flat `[lat0, lon0, …]` array that
     // `GEO_WITHIN` tests a point against, returning a plain boolean so
     // the predicate composes with the rest of the WHERE clause.
-    entry(
-        "POLYGON",
-        ARGS_FLOAT,
-        DataType::Array,
-        FunctionKind::Scalar,
-        true,
-    ),
-    entry(
-        "GEO_WITHIN",
-        ARGS_GEO_WITHIN,
-        DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
-    ),
+    variadic("POLYGON", ARGS_FLOAT, DataType::Array),
+    scalar("GEO_WITHIN", ARGS_GEO_WITHIN, DataType::Boolean),
     // H3 hexagonal index scalars (PRD #1574 slice 1, #1575). Pure
     // wrappers over `crate::geo::h3`. H3_INDEX returns a u64 cell id;
     // H3_TO_LATLNG returns a [lat, lon] array; H3_RING returns the
     // kRing as an array of cell ids.
-    entry(
-        "H3_INDEX",
-        ARGS_H3_INDEX,
-        DataType::UnsignedInteger,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "H3_CELL",
-        ARGS_H3_POINT,
-        DataType::UnsignedInteger,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "H3_PARENT",
-        ARGS_H3_RING,
-        DataType::UnsignedInteger,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "H3_TO_LATLNG",
-        ARGS_H3_CELL,
-        DataType::Array,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "H3_RING",
-        ARGS_H3_RING,
-        DataType::Array,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("H3_INDEX", ARGS_H3_INDEX, DataType::UnsignedInteger),
+    scalar("H3_CELL", ARGS_H3_POINT, DataType::UnsignedInteger),
+    scalar("H3_PARENT", ARGS_H3_RING, DataType::UnsignedInteger),
+    scalar("H3_TO_LATLNG", ARGS_H3_CELL, DataType::Array),
+    scalar("H3_RING", ARGS_H3_RING, DataType::Array),
     // ─────────────────────────────────────────────────────────────
     // Scalar — security
     // ─────────────────────────────────────────────────────────────
@@ -859,125 +352,47 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     // plaintext Text and returns Boolean. Marked Volatile because
     // the underlying argon2id verify is intentionally slow and the
     // planner should not cache results.
-    entry(
-        "VERIFY_PASSWORD",
-        ARGS_VERIFY_PWD,
-        DataType::Boolean,
-        FunctionKind::Volatile,
-        false,
-    ),
-    entry(
-        "MONEY",
-        ARGS_ONE_TEXT,
-        DataType::Money,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CRON",
-        ARGS_TEXT,
-        DataType::Cron,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CRON",
-        ARGS_TWO_TEXT,
-        DataType::Cron,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
+    volatile("VERIFY_PASSWORD", ARGS_VERIFY_PWD, DataType::Boolean),
+    scalar("MONEY", ARGS_ONE_TEXT, DataType::Money),
+    scalar("CRON", ARGS_TEXT, DataType::Cron),
+    scalar("CRON", ARGS_TWO_TEXT, DataType::Cron),
+    scalar(
         "CRON_NEXT",
         &[DataType::Cron, DataType::TimestampMs],
         DataType::TimestampMs,
-        FunctionKind::Scalar,
-        false,
     ),
-    entry(
+    scalar(
         "CRON_NEXT",
         &[DataType::Cron, DataType::Timestamp],
         DataType::TimestampMs,
-        FunctionKind::Scalar,
-        false,
     ),
-    entry(
+    scalar(
         "CRON_OVERLAPS",
         &[DataType::Cron, DataType::TimestampMs, DataType::TimestampMs],
         DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
     ),
-    entry(
+    scalar(
         "CRON_OVERLAPS",
         &[DataType::Cron, DataType::Timestamp, DataType::Timestamp],
         DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
     ),
-    entry(
+    scalar(
         "CRON_OVERLAPS",
         &[DataType::Cron, DataType::TimestampMs, DataType::Timestamp],
         DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
     ),
-    entry(
+    scalar(
         "CRON_OVERLAPS",
         &[DataType::Cron, DataType::Timestamp, DataType::TimestampMs],
         DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
     ),
-    entry(
-        "TEMPERATURE",
-        ARGS_ONE_TEXT,
-        DataType::Temperature,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "TEMPERATURE_UNIT",
-        ARGS_TEMPERATURE,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "TEMPERATURE_VALUE",
-        ARGS_TEMPERATURE_VALUE,
-        DataType::Float,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "MONEY",
-        ARGS_TWO_TEXT_ANY,
-        DataType::Money,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "MONEY_ASSET",
-        ARGS_MONEY,
-        DataType::AssetCode,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "MONEY_MINOR",
-        ARGS_MONEY,
-        DataType::BigInt,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "MONEY_SCALE",
-        ARGS_MONEY,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("TEMPERATURE", ARGS_ONE_TEXT, DataType::Temperature),
+    scalar("TEMPERATURE_UNIT", ARGS_TEMPERATURE, DataType::Text),
+    scalar("TEMPERATURE_VALUE", ARGS_TEMPERATURE_VALUE, DataType::Float),
+    scalar("MONEY", ARGS_TWO_TEXT_ANY, DataType::Money),
+    scalar("MONEY_ASSET", ARGS_MONEY, DataType::AssetCode),
+    scalar("MONEY_MINOR", ARGS_MONEY, DataType::BigInt),
+    scalar("MONEY_SCALE", ARGS_MONEY, DataType::Integer),
     // ─────────────────────────────────────────────────────────────
     // Scalar — JSON (Phase 1.4 PG parity)
     // ─────────────────────────────────────────────────────────────
@@ -985,140 +400,38 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     // JSON_PARSE(text) → Json
     //   Explicit string-to-JSON conversion. Unlike JSON_VALID, invalid JSON is
     //   a runtime error in evaluator paths that can surface errors.
-    entry(
-        "JSON_PARSE",
-        ARGS_JSON_TEXT,
-        DataType::Json,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_PARSE", ARGS_JSON_TEXT, DataType::Json),
     // JSON_EXTRACT(json_or_text, path) → Text
     //   Returns the value at `path` serialised as JSON text. Scalar strings
     //   come back with surrounding quotes; scalar numbers/booleans come back
     //   as bare tokens. Returns NULL when the path does not resolve.
-    entry(
-        "JSON_EXTRACT",
-        ARGS_JSON_EXTRACT_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "JSON_EXTRACT",
-        ARGS_JSON_EXTRACT_JSON,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_EXTRACT", ARGS_JSON_EXTRACT_TEXT, DataType::Text),
+    scalar("JSON_EXTRACT", ARGS_JSON_EXTRACT_JSON, DataType::Text),
     // JSON_EXTRACT_TEXT(json_or_text, path) → Text
     //   Same as JSON_EXTRACT but strings come back unquoted (PG `->>` style).
-    entry(
-        "JSON_EXTRACT_TEXT",
-        ARGS_JSON_EXTRACT_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "JSON_EXTRACT_TEXT",
-        ARGS_JSON_EXTRACT_JSON,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CONTAINS",
-        ARGS_CONTAINS_TEXT,
-        DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CONTAINS",
-        ARGS_CONTAINS_JSON,
-        DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "CONTAINS",
-        ARGS_CONTAINS_ARRAY,
-        DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_EXTRACT_TEXT", ARGS_JSON_EXTRACT_TEXT, DataType::Text),
+    scalar("JSON_EXTRACT_TEXT", ARGS_JSON_EXTRACT_JSON, DataType::Text),
+    scalar("CONTAINS", ARGS_CONTAINS_TEXT, DataType::Boolean),
+    scalar("CONTAINS", ARGS_CONTAINS_JSON, DataType::Boolean),
+    scalar("CONTAINS", ARGS_CONTAINS_ARRAY, DataType::Boolean),
     // JSON_SET(json_or_text, path, value) → Json
     //   Immutable update — returns a new JSON blob with `value` written at `path`.
     //   Creates missing parent objects/arrays on the path.
-    entry(
-        "JSON_SET",
-        ARGS_JSON_SET_TEXT,
-        DataType::Json,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "JSON_SET",
-        ARGS_JSON_SET_JSON,
-        DataType::Json,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_SET", ARGS_JSON_SET_TEXT, DataType::Json),
+    scalar("JSON_SET", ARGS_JSON_SET_JSON, DataType::Json),
     // JSON_ARRAY_LENGTH(json) → Integer
-    entry(
-        "JSON_ARRAY_LENGTH",
-        ARGS_JSON_TEXT,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "JSON_ARRAY_LENGTH",
-        ARGS_JSON_JSON,
-        DataType::Integer,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_ARRAY_LENGTH", ARGS_JSON_TEXT, DataType::Integer),
+    scalar("JSON_ARRAY_LENGTH", ARGS_JSON_JSON, DataType::Integer),
     // JSON_TYPEOF(json) → Text ("null" | "boolean" | "number" | "string" | "array" | "object")
-    entry(
-        "JSON_TYPEOF",
-        ARGS_JSON_TEXT,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
-    entry(
-        "JSON_TYPEOF",
-        ARGS_JSON_JSON,
-        DataType::Text,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_TYPEOF", ARGS_JSON_TEXT, DataType::Text),
+    scalar("JSON_TYPEOF", ARGS_JSON_JSON, DataType::Text),
     // JSON_VALID(text) → Boolean — returns true if the argument parses.
-    entry(
-        "JSON_VALID",
-        ARGS_TEXT,
-        DataType::Boolean,
-        FunctionKind::Scalar,
-        false,
-    ),
+    scalar("JSON_VALID", ARGS_TEXT, DataType::Boolean),
     // JSON_ARRAY(any*) → Json — variadic array constructor.
     // Resolver uses arg_types[0] as the template; Unknown means "any scalar".
-    entry(
-        "JSON_ARRAY",
-        &[DataType::Unknown],
-        DataType::Json,
-        FunctionKind::Scalar,
-        true,
-    ),
+    variadic("JSON_ARRAY", &[DataType::Unknown], DataType::Json),
     // JSON_OBJECT(key, value, ...) → Json — variadic k/v pair object constructor.
-    entry(
-        "JSON_OBJECT",
-        &[DataType::Unknown],
-        DataType::Json,
-        FunctionKind::Scalar,
-        true,
-    ),
+    variadic("JSON_OBJECT", &[DataType::Unknown], DataType::Json),
 ];
 
 /// Look up a function by name, returning the slice of overloads

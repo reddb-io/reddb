@@ -1,5 +1,534 @@
 # Changelog
 
+## 1.59.1
+
+### Patch Changes
+
+- [#3384](https://github.com/reddb-io/reddb/pull/3384) [`66bfef8`](https://github.com/reddb-io/reddb/commit/66bfef83985c5a77d5b05cf1226b8ecbd5f81859) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep the native HTTP and gRPC connection wrapper out of WebAssembly builds so RedDB Browser compiles without Tokio TCP sockets.
+
+## 1.59.0
+
+### Minor Changes
+
+- [#3382](https://github.com/reddb-io/reddb/pull/3382) [`a956b93`](https://github.com/reddb-io/reddb/commit/a956b930d9e9a89ed2c026ef22ef032ed10dbbef) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add paired release benchmarks for CPU time, peak memory, storage and indexed HTTP query latency. Consolidate the built-in SQL function catalog while preserving all 141 signatures and their resolution order.
+
+### Patch Changes
+
+- [#3370](https://github.com/reddb-io/reddb/pull/3370) [`fc73aa8`](https://github.com/reddb-io/reddb/commit/fc73aa8314fd3637fc9a2266e2a2d9227799a64d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse the query norm during cosine searches and index construction.
+  Growing vector segments now copy only the vectors and metadata selected for the result.
+
+- [#3381](https://github.com/reddb-io/reddb/pull/3381) [`515e47b`](https://github.com/reddb-io/reddb/commit/515e47b7179f39955f8f755a60c00f56a4a3ba58) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse the PostgreSQL DataRow buffer across result rows and honor binary result formats for direct SELECT projections on tables with declared columns.
+
+  Keep PGWire text and binary parameters consistent for OID and REAL. Reject out-of-range SMALLINT and INTEGER inputs and report invalid hexadecimal BYTEA and UUID text as input errors.
+
+  Node.js applications using the JavaScript driver `pg` 8.23.1 should keep its default text results. Its optional binary decoder can return incorrect integers.
+
+- [#3369](https://github.com/reddb-io/reddb/pull/3369) [`bff8861`](https://github.com/reddb-io/reddb/commit/bff8861dc859289f4e1c89962cc998ae92adf403) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep direct RedWire WebSocket sessions open after the HTTPS upgrade on `/redwire`.
+  Count the connection as active until the WebSocket closes.
+
+- [#3379](https://github.com/reddb-io/reddb/pull/3379) [`cb6259e`](https://github.com/reddb-io/reddb/commit/cb6259e34ce0c1c0d2cabac7881490a5d5360261) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Borrow unescaped SQL text during lexing and avoid temporary string copies in INSERT VALUES on native and WebAssembly builds.
+
+- [#3380](https://github.com/reddb-io/reddb/pull/3380) [`6be91ac`](https://github.com/reddb-io/reddb/commit/6be91aca2ee4360fdbeb38aac640e78fc8f00de4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse INSERT table and column buffers and reduce short-text cache collisions in native and WebAssembly builds.
+
+- [#3371](https://github.com/reddb-io/reddb/pull/3371) [`725a220`](https://github.com/reddb-io/reddb/commit/725a220a609bb7e2698b61a780605a90cba8f5db) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Return the expected HTTP 403 when the private workspace service rejects a request on Windows.
+
+## 1.58.0
+
+### Minor Changes
+
+- [#3367](https://github.com/reddb-io/reddb/pull/3367) [`d16079b`](https://github.com/reddb-io/reddb/commit/d16079b55ddea94a19d743d7776ac3260b373b81) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep hot mirrors caught up across repeated owner changes. Set REDDB_CLUSTER_FAILURE_DOMAINS consistently across members to prefer separate physical hosts during hash placement, repair and mirror rebalancing.
+
+  Combine adjacent checkpoint writes covered by WAL reservations or before-images, preserving publication barriers and recovery checks.
+
+  Opt in to managed sharded clusters with REDDB_CLUSTER_VOTERS. Discover configured workers with a fixed voting majority, expose membership and physical placement over HTTP, and rebalance after members stabilize.
+
+  Inspect member health and per-node volume capacity with `GET /cluster/status?members=1` in standalone, Primary/Replica and sharded deployments. Observing topology never promotes a replica. For operator-controlled promotion in Primary/Replica deployments, leave `REDDB_SUPERVISOR_PEERS` unset.
+
+### Patch Changes
+
+- [#3374](https://github.com/reddb-io/reddb/pull/3374) [`919fefc`](https://github.com/reddb-io/reddb/commit/919fefc33b9df42f5c71cbc21f4b1db749454a22) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Avoid allocating a lowercase copy of each query during language detection in native and WebAssembly builds.
+
+- [#3376](https://github.com/reddb-io/reddb/pull/3376) [`98d23ac`](https://github.com/reddb-io/reddb/commit/98d23aca31b01ebd7a3107bc7ff83098679d97e2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce allocations when parsing SQL identifiers, text literals, and multi-row INSERT statements in native and WebAssembly builds.
+
+- [#3375](https://github.com/reddb-io/reddb/pull/3375) [`7f5e60b`](https://github.com/reddb-io/reddb/commit/7f5e60b6f60a26ad9394f1147575444563dd1331) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce memory allocations when tokenizing numbers, string literals, and identifiers in native and WebAssembly builds.
+
+- [#3372](https://github.com/reddb-io/reddb/pull/3372) [`8525761`](https://github.com/reddb-io/reddb/commit/8525761cc95b9cb5e70ec04972e1f5b1a8035cc4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep SQL queries on the SQL path when comments or whitespace precede or separate keywords.
+  Preserve WITH clauses when binding parameters on native and WebAssembly runtimes.
+
+- [#3377](https://github.com/reddb-io/reddb/pull/3377) [`3854ec4`](https://github.com/reddb-io/reddb/commit/3854ec4210af758639d459ad1cce7481f4da7bc0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse empty INSERT row buffers across local SQL calls on native and WebAssembly builds while preserving owned query results.
+
+## 1.57.1
+
+## 1.57.0
+
+### Minor Changes
+
+- [#3360](https://github.com/reddb-io/reddb/pull/3360) [`cd4ee2b`](https://github.com/reddb-io/reddb/commit/cd4ee2b2604fe0c18a723f1a72bc92c3e84159cf) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Choose a replication factor per collection before placement, optionally compress the third active copy at RF 3, inspect disk capacity and rebalance hot mirrors after adding nodes. Upgrade all members before enabling per-collection policies.
+
+  Cluster members now stagger incremental checkpoints for committed table rows. Publication can still pause writers. This release also improves ordered mirror delivery, replicates the current row after an upsert, and resets the peer observation window on leader election. Prometheus writes follow the range owner and repeated scrape labels take less space on disk.
+
+### Patch Changes
+
+- [#3361](https://github.com/reddb-io/reddb/pull/3361) [`723e533`](https://github.com/reddb-io/reddb/commit/723e533e5c4d78d394656016af2c37280ed3da3b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix table creation and reopening on bounded MCU storage. Stable RedDB releases now include a version-matched experimental Arduino Nano ESP32 firmware archive with the recovery workload, ELF and partition layout.
+
+## 1.56.1
+
+## 1.56.0
+
+### Minor Changes
+
+- **Cluster WAL Group Commit, Zero-Alloc Direct Storage Aggregations & Atomic Batched Failover (Phase I: [#3339](https://github.com/reddb-io/reddb/pull/3339)):**
+  - Implemented split-phase paged & embedded WAL group commit (`enqueue_paged_actions` with `'static` `ArcRwLockReadGuard` + `enqueue_deferred_store_wal_actions`) releasing `row_constraint_lock`, `topology_guard`, and `vault_publication_lock` before awaiting `fsync` on both single-row `PRIMARY KEY` `INSERT`s and RF=3 hot-mirror `apply_fenced_batch` streams, plus fixed a monotonic counter-leak bug in `StoreCommitCoordinator::run_group_commit_loop` under sustained overlapping bursts — lifting `W3a` (`120x50` QUORUM) by `+69%` (`19,613 rows/s`, `p99 = 18.6 ms`), `W3b` (`120x200` QUORUM) by `+50%` (`39,760 rows/s`, `p99 = 47.2 ms`), `W7` 2D Hypertable (`30k` pts QUORUM) by `+44%` (`44,699 pts/s`, `p99 = 40.5 ms`), and `W1` single-row `12w` QUORUM by `+24%` (`1,990 ops/s`, `p99 = 17.7 ms`) while preserving 100% WAL `fsync` durability.
+  - Replaced full SQL `QueryRecord` materialization in distributed partial aggregations and scatter-gather `COUNT(*)` (`LiveClusterCoordinator`) with direct MVCC `scan_for_each_zoned_with_stats` + `ZoneColPred` pushdown, L1-cached `OwnedHashFilter` slot spans, stack integer formatting, schema-pointer slot caching, low-cardinality text memoization, and concurrent remote-first scatter dispatch — slashing 1h window multi-agg `p50` by `6.62x` (`90.4 ms -> 13.65 ms`, `p95 = 14.44 ms`), `GROUP BY host` Top-10 `p50` by `7.36x` (`104.4 ms -> 14.19 ms`, `p95 = 15.37 ms`), and `W4` scatter-gather `COUNT(*)` / secondary filters by `3.0x-5.0x` (`14.08 ms` / `10.18 ms`).
+  - Added atomic batched failover (`ClusterCatalogEvent::FailoverRanges` + `apply_range_updates_batch` + immediate `broadcast_heartbeat_once`) and bounded failover retry with surviving-seed-first topology refresh and 400 ms connect timeout to `ClusterHttpClient` and `ClusterRedWireClient` (never retrying SQL syntax, PK/UNIQUE, auth, or 400/404 errors) — cutting catalog failover latency by `-36%` (`1,106 ms -> 705 ms`) and disruption window by `2.22x` (`2,101 ms -> 948 ms`) with zero committed row loss under `SIGKILL`.
+- **Release Tooling Hardening ([#3340](https://github.com/reddb-io/reddb/pull/3340)):**
+  - Hardened `scripts/wait-for-npm-package.sh` (36x10s default propagation window + per-attempt isolated npm cache) and `verify-published-sdk` (bounded `npm install` retry + 12m timeout) so npm CDN propagation delays no longer fail `@reddb-io/client-bun` publication or post-publish SDK verification.
+
+## 1.55.0
+
+### Minor Changes
+
+- **Live Multi-Writer Sharded Cluster (`LiveClusterCoordinator`) & Raft-Equivalent Supervisor Quorum ([#3329](https://github.com/reddb-io/reddb/pull/3329), [#3330](https://github.com/reddb-io/reddb/pull/3330), [#3331](https://github.com/reddb-io/reddb/pull/3331), [#3332](https://github.com/reddb-io/reddb/pull/3332), [#3333](https://github.com/reddb-io/reddb/pull/3333)):**
+  - Shipped live multi-writer cluster sharding across 16,384 BLAKE3 hash slots (`ShardOwnershipCatalog`) with 16-bit node-prefixed `EntityId` collision isolation, durable `FileControlPlaneLog` / `FileTermStore` / `FileLastVoteStore` / `FileWatermarkStore` consensus, standalone Witness voting nodes (`--role witness`), hot in-process failover (`SwapDb`), and automatic per-range hot-mirror failover with `(range_id, term, ownership_epoch)` fencing.
+  - Added any-node routing (`ForwardQuery`, `ForwardBulkInsert`), typed `MOVED` redirects (`HTTP 421` + `X-RedDB-Moved` / RedWire `0x31`), smart topology-aware `ClusterHttpClient` and `ClusterRedWireClient`, zero-double-parse prepared statement routing, coalesced `QUORUM` mirror shippers, and transactional `apply_fenced_batch`.
+  - Added distributed 2D Space×Time Hypertable sharding (`CREATE HYPERTABLE ... TIME_COLUMN ts CHUNK_INTERVAL '...' PARTITION BY HASH (space_col)`) with synchronized chunk metadata across owners and hot mirrors plus local event-time chunk pruning.
+- **Compact Binary+Zstd Mirror Codec, Elastic Scaling, Self-Healing & Distributed Metrics Aggregations (Phase F: [#3334](https://github.com/reddb-io/reddb/pull/3334), [#3336](https://github.com/reddb-io/reddb/pull/3336)):**
+  - Replaced JSON replication wire records with compact binary + opportunistic zstd (`RDCB` v1) framing (`crates/reddb-wire/src/replication/change_record.rs`).
+  - Added one-call elastic cluster join (`POST /cluster/join`, `auto_rebalance` enabled by default for data nodes), online `POST /cluster/split` & `POST /cluster/rebalance` via fenced binary `BackfillRange` snapshots (`716 ms` 3→4 auto-scale), async eviction of unowned range rows, and automatic RF=3 self-healing + crash-rejoin catch-up in `reconcile_cluster_health` (with active-mirror checkpoint stall grace preventing false snapshot storms during `.rdb` checkpoints).
+  - Implemented bounded scatter-gather reads with two-phase partial-state distributed aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) and zero RF=3 mirror double-counting.
+- **Cold-Tier Reed-Solomon `k+m` Erasure Coding & Isolated Physical Range Backup/Restore (Phase G: [#3335](https://github.com/reddb-io/reddb/pull/3335)):**
+  - Added pure-Rust `GF(2^8)` systematic Cauchy Reed-Solomon erasure coding (`crates/reddb-server/src/cluster/erasure.rs`) with `RDES` v1 per-shard CRC32 integrity verification and bit-rot self-healing, cutting cold storage amplification from `3.0x` (RF=3) to `1.5x` (`2+1` / `4+2`; `-50.0%` vs RF=3 zstd, `-93.5%` vs raw RF=3).
+  - Wired live `ArchivedRangeReplica` recovery (`StoreArchiveShard`, `FetchArchiveShard`, `DeleteArchiveShard`, `ExportRangeArchive` RPCs), `POST /cluster/range/backup` (`erasure` or self-contained `RDAR` v1 `file`), and `POST /cluster/range/restore` with RPO watermark guard and isolated single-range quarantine/repair.
+- **Hot-Path Mirror Apply Optimization, Automated Cold-Tiering & Auto-Split, and Rebalance Consistency Hardening (Phase H: [#3337](https://github.com/reddb-io/reddb/pull/3337)):**
+  - Eliminated a hidden `O(N^2)` `table_row_versions_by_logical_id` scan on fresh replicated `INSERT`s, eliminated redundant `store.get` and duplicate `UPDATE` scans, switched `apply_fenced_batch` to lazy SHA-256 tail/duplicate hashing, hoisted batch guards/cache invalidation, and added `IndexStore::has_any_index_for_collection` zero-index fast path — reaching `30,488 rows/s` (`p99 = 68.0 ms`) on `120x200` bulk ingest and `36,520 pts/s` (`p99 = 55.6 ms`) on 30k 2D Hypertable telemetry (`3-node RF=3 QUORUM`, `57.1 MB` idle cluster RAM).
+  - Added replicated `WireTieringPolicy`, `POST /cluster/tiering/policy`, `ClusterCatalogEvent::SetTieringPolicy` & `RemoveArchive`, and bounded background automation in `reconcile_cluster_health` for scheduled cold-tier Reed-Solomon sealing, archive retention rotation GC, and hot-range online auto-splitting.
+  - Hardened live rebalance & scatter consistency: exact disjoint scatter-gather partition invariant (`scatter_partition_is_exact` + atomic `handle_forward_query`), authoritative owner-watermark backfill guard in `rebalance_range_online` (`rebalance_target_proven_caught_up`), uncommitted insert rollback + transparent epoch-transition retry on hot-mirror fences, and immediate `broadcast_heartbeat_once` after control-plane transitions.
+
+## 1.54.0
+
+### Minor Changes
+
+- **Security — PromQL & Prometheus `remote_write` IAM enforcement ([#3325](https://github.com/reddb-io/reddb/pull/3325), closes [#3286](https://github.com/reddb-io/reddb/issues/3286)):**
+  - Enforced IAM `select` policies on `/api/v1/query`, `/api/v1/query_range`, and `/prometheus/api/v1/*` aliases across `metrics:<tenant>`, `metrics:<collection>`, `table:<collection>`, and `collection:<collection>` in both `LegacyRbac` and `PolicyOnly` modes, preventing write-only cross-tenant credentials from reading any tenant (including `default`) and filtering out denied metrics collections.
+  - Enforced IAM `insert` policies and write-role floor on `/api/v1/write` (`remote_write`) prior to collection metadata lookup and payload decoding.
+  - Allowed `Role::Read` callers to execute read-only form `POST /api/v1/query` and `POST /api/v1/query_range` under the same IAM `select` gate.
+- **Storage, WAL, `VACUUM FULL` & Bulk `DELETE` performance (Waves 2–6: [#3317](https://github.com/reddb-io/reddb/pull/3317), [#3318](https://github.com/reddb-io/reddb/pull/3318), [#3319](https://github.com/reddb-io/reddb/pull/3319), [#3320](https://github.com/reddb-io/reddb/pull/3320), [#3322](https://github.com/reddb-io/reddb/pull/3322), [#3324](https://github.com/reddb-io/reddb/pull/3324)):**
+  - Added compact bulk `DELETE` WAL frames (`BulkStampXmax` tag 8 & `BulkDeleteEntityRecords` tag 9) with lossless cold-reopen replay, cutting 20k-row `DELETE` latency `12.6x` (`206.0 -> 16.4 ms`) and combined `DELETE 80% + VACUUM FULL` by `-58.5%` (`serverless`: `436.4 -> 180.9 ms`) and `-63.4%` (`embedded`: `402.5 -> 147.2 ms`), reclaiming `90.5%` of physical `.rdb` space (`284 KB`, `4.7x` smaller than PostgreSQL 18.7).
+  - Eliminated redundant `fsync`s during `VACUUM FULL` and skipped internal system collections (`red.query.stats_catalog`, `red.cache.blob_l2`) in planner-stats refresh (fixing a repeat `VACUUM FULL` stats rewrite loop and cutting no-op `VACUUM FULL` `28.8x`: `296.6 -> 10.3 ms`).
+  - Added write-through preallocated WAL, filesystem-aware storage profile detection (`Ext4`/`Xfs`/`Apfs`/`Ntfs`/`Nfs`/`Fat32`/etc.), single-row OLTP write fast paths, and lock-free read/write concurrency hardening (`4R+2W`).
+- **Loaded RAM USS compaction & L1/L2/L3 cache density (Wave 5B: [#3323](https://github.com/reddb-io/reddb/pull/3323)):**
+  - Shrank `UnifiedEntity` (`<= 144 B`), `EntityData` (`<= 40 B`), `RowData` (`<= 40 B`), `CanonicalKey` (`<= 24 B`), and `UnifiedRecord` (`<= 184 B`) via boxed cold variants and thread-local short-string interning (`<= 16 B`).
+  - Added `HashIndex::Fixed8Unique`, deduplicated covering unique indexes, streaming `CREATE INDEX`, and `SortedCompositeIndex::PairScalar`, cutting loaded 25k-row USS to `29.01 MiB` (`embedded`) / `30.43 MiB` (`serverless`) with zero memory spike on bulk `DELETE` and `12.91 / 14.84 MiB` post-`VACUUM FULL`.
+- **Direct Columnar PGWire `COPY ... FROM STDIN` & Protocol Hardening ([#3311](https://github.com/reddb-io/reddb/pull/3311), [#3312](https://github.com/reddb-io/reddb/pull/3312), [#3313](https://github.com/reddb-io/reddb/pull/3313), [#3314](https://github.com/reddb-io/reddb/pull/3314), [#3317](https://github.com/reddb-io/reddb/pull/3317), [#3320](https://github.com/reddb-io/reddb/pull/3320), [#3322](https://github.com/reddb-io/reddb/pull/3322), [#3324](https://github.com/reddb-io/reddb/pull/3324)):**
+  - Implemented direct columnar PGWire `COPY ... FROM STDIN` with unrolled CSV/TEXT parsing, single-pass unique/PK validation, and single-frame WAL commit (`357k rows/s`, `69.9 ms` for 25k CSV+HEADER rows).
+  - Fixed PGWire extended-query parameter binding, SQL `UPDATE` schema preservation, gRPC `BIGINT` encoding, mixed graph `collection` queries, WSS CLI upgrades, embedded `VACUUM FULL` physical compaction, parameterized `BETWEEN`/`IN` index lowering, and compiled fast point lookups.
+- **P1/P2 Hardening & Permanent Regression Suite ([#3321](https://github.com/reddb-io/reddb/pull/3321), [#3322](https://github.com/reddb-io/reddb/pull/3322), [#3323](https://github.com/reddb-io/reddb/pull/3323), [#3324](https://github.com/reddb-io/reddb/pull/3324), [#3325](https://github.com/reddb-io/reddb/pull/3325)):**
+  - Fixed document B-tree index persistence/maintenance, plan cache invalidation across DDL/rollback, `paged_hash_index` recovery (`#3137`), `COPY` CSV quote/delimiter/null edge cases, and lock-manager fast-intent vs DDL exclusivity.
+  - Added `hotfix_and_wave_regressions` (`23/23`), `handlers_metrics` IAM regression suite (`6/6`), `perf_and_space_truth` (`9/9`), and cross-platform `perf_gate.py` / `perf_gate.ps1` verification preserving strict guarded DWB durability (`8.00 fsyncs/frame`).
+
+## 1.53.1
+
+### Patch Changes
+
+- Enable `CARGO_PROFILE_RELEASE_LTO=thin` in the source `Dockerfile` build so the release container image stays comfortably below the 69 MiB Artifact Size Gate while preserving `opt-level = 3` runtime throughput.
+- Make `VACUUM FULL` always execute an explicit repacking pass (and a second relocation pass when interior holes open) even on clean/0-freelist legacy `.rdb` files upgraded from `<= 1.52.0`, so a single `VACUUM FULL;` compacts legacy ~50%-full B-tree leaves into dense 95%-packed dictionary leaves and truncates reclaimed tail pages in place; return exact net physical pages reclaimed.
+- Add `docs/release/v1.53.1.md` documenting in-place upgrade, one-way format markers (`0xd9` BigInt varint, `RER3`, `RDZ1` ZSTD snapshots), and post-upgrade `VACUUM FULL` guidance.
+
+## 1.53.0
+
+### Minor Changes
+
+- [#3308](https://github.com/reddb-io/reddb/pull/3308) [`beef4b2`](https://github.com/reddb-io/reddb/commit/beef4b2b6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Major engine performance, storage compaction, cache-residency, schema ergonomics, and crash-safe `VACUUM FULL` release:
+  - **Memory & hot-path throughput:** shrank `Value` (`48B -> 32B`), `EntityData` (`120B -> 104B`), and `UnifiedEntity` (`232B -> 216B`); eliminated FP32 copies in `TurboQuant` (`-71.6%` resident RAM, `RwLock` concurrent queries); cut guarded DWB writes to `8` `fsync`s/frame; added direct `WHERE rid IN (...)` point lookup (`0` rows scanned), streaming zero-DOM query JSON, local `CredentialRegistry` auth cache, Streamable HTTP `/mcp`, and MCP VCS sandbox tools.
+  - **On-disk compaction (backward-compatible):** added zigzag varint `BigInt` (`0xd9`), RER2/RER3 row compaction, ZSTD (`RDZ1`) compact snapshots (`>= 64 KiB`, shrinking embedded `.rdb` by `-70%` and snapshots by `-80%`), and B-tree rightmost-leaf append packing (`49.8% -> 95.2%` leaf occupancy, shrinking paged `.rdb` by `-43%` with `-57%` fewer leaves).
+  - **L1/L2 cache-resident SQL execution:** added 128-partition radix `GROUP BY` (`2.66x` faster on 150k rows / 50k groups) and fused direct-scan L1-hot radix `HASH JOIN` (`59x` faster on 25k x 25k joins).
+  - **Canonical `r*` system envelope & auto-PK unique index:** exposed `rid`, `rcollection`, `rkind`, `rtenant`, `rcreated_at`, `rupdated_at`, freeing `kind`, `collection` (including unquoted in RQL), `tenant`, `created_at`, and `updated_at` for user schemas without breaking legacy aliases; auto-created unique hash index `__pk_idx_<table>` on declared `PRIMARY KEY`s with cold-safe boot rehydration.
+  - **Crash-safe `VACUUM FULL` physical `.rdb` compaction:** added `FreeList::drain_contiguous_tail`, lowest-page-ID trunk allocation order, `Pager::truncate_trailing_free_pages` (dual-superblock atomic publication before `set_len` + `fsync`), and 2-epoch CoW repacking wired to `VACUUM FULL` (`-40.2%` physical `.rdb` shrink after 85% delete with lossless cold reopen).
+  - **Anti-gaming truth suite & CI perf gate:** added `perf_and_space_truth` (`truth_01..truth_09`), cross-platform `scripts/perf_gate.py`, and manual `.github/workflows/perf-gate.yml`.
+
+### Patch Changes
+
+- [#3307](https://github.com/reddb-io/reddb/pull/3307) [`39810aa`](https://github.com/reddb-io/reddb/commit/39810aa20) [`3d26fc7`](https://github.com/reddb-io/reddb/commit/3d26fc785) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply `LIMIT`/`OFFSET` pagination strictly after filtering and ordering on indexed scans, preserve signed expressions in `WHERE col BETWEEN` bounds without losing range-index literal folding, short-circuit `LIMIT 0` on hash-index lookups, and use `O(N log k)` Top-K selection with in-place offset draining.
+
+## 1.52.0
+
+### Minor Changes
+
+- [#3284](https://github.com/reddb-io/reddb/pull/3284) [`7f72423`](https://github.com/reddb-io/reddb/commit/7f72423ce) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Close every way around `red.config` permissions: require admin for sensitive config namespaces across HTTP, `PUT CONFIG`, AI credentials, and model registry; treat `red.config` as a system collection redacted for non-admins and excluded from non-admin search/inline resolvers; retire legacy `red_config` migration (`reddb_storage_retired_collection_present`) and add `red recover-paged-wal --reconcile-legacy-runtime-catalogs`.
+
+### Patch Changes
+
+- [#3281](https://github.com/reddb-io/reddb/pull/3281) [`3afc605`](https://github.com/reddb-io/reddb/commit/3afc605f8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Guard logins against brute force with per-principal SCRAM rate limiting (refunding successful exchanges), optional source bans (`REDDB_AUTH_BAN_SOURCE=on`) and progressive account/source delays (`429` + `Retry-After`), `/admin/auth/login-guard`, `reddb_auth_login_*` metrics, `auth.login_ban` ledger events, and live `SET CONFIG auth.login.*` / `auth.session_ttl_secs`.
+
+- [#3285](https://github.com/reddb-io/reddb/pull/3285) [`d4d1bcf`](https://github.com/reddb-io/reddb/commit/d4d1bcff0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep writable server scratch files (`<data>.red/tmp`) and audit logs (`<data>.red/logs/audit.log`) on the data volume instead of `/tmp`, with crash cleanup, ownership validation, `REDDB_TEMP_MAX_BYTES` cap, and `RED_AUDIT_MAX_ARCHIVES` rotation pruning (`audit.archive_pruned`).
+
+## 1.51.5
+
+### Patch Changes
+
+- [#3273](https://github.com/reddb-io/reddb/pull/3273) [`651edba`](https://github.com/reddb-io/reddb/commit/651edba0a3a4862f8c12698c2df311a72dfd2d34) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept boolean COALESCE predicates in PostgreSQL queries and preserve NULL through negation. This fixes the NetBird Management query that reads proxy-targeted domain resources in its network-map snapshot.
+
+## 1.51.4
+
+### Patch Changes
+
+- [#3270](https://github.com/reddb-io/reddb/pull/3270) [`80c8619`](https://github.com/reddb-io/reddb/commit/80c8619a9f09f27f96b371d35537c92cf6294e9b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Throttle password logins with per-principal and per-source token buckets that answer `429` with `Retry-After` before hashing, and cut the per-login cost of persistent session issuance by writing the credential record in one buffered write.
+
+## 1.51.3
+
+### Patch Changes
+
+- [#3261](https://github.com/reddb-io/reddb/pull/3261) [`f55f991`](https://github.com/reddb-io/reddb/commit/f55f991f5bbd5268cd5c701627472ac0035fe4bd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep B-tree interior pages within one page when deletes rebalance trees with keys of very different lengths. A delete could refresh a parent separator to a longer key, rotate a longer key through a full parent, or merge pages whose separators no longer fit, and an interior split could leave almost every long separator on one side. Each refused with "interior rebuild overflowed page" after the leaves were written, and the store fenced writes on every reopen. Rebalancing now keeps the old separator, skips a borrow or leaves a page underfull when the rewrite would not fit, and an interior split balances bytes when its count midpoint would not fit. An interior page is never left without a separator: its sibling lends an edge child and the parent splits if needed. Cursors and sorted inserts step over empty leaves left by earlier builds, and a leaf emptied under a separator-less page is removed.
+
+- [#3267](https://github.com/reddb-io/reddb/pull/3267) [`01972f1`](https://github.com/reddb-io/reddb/commit/01972f144257e6019a54e3d4f16e8c2beb3e5d95) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Extend PostgreSQL SQL compatibility with ordered and distinct array aggregation, array containment and overlap, UNNEST WITH ORDINALITY, JSONB text-path extraction, and parameterized Unicode ILIKE. Require parity for all 91 forms in the PGWire SQL vocabulary corpus.
+
+## 1.51.2
+
+### Patch Changes
+
+- [#3265](https://github.com/reddb-io/reddb/pull/3265) [`a69bf94`](https://github.com/reddb-io/reddb/commit/a69bf94a72ba2d22f42f7c78daf06646b1703241) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Return parameterized UPDATE and DELETE rows over PGWire, keep single-table wildcard results aligned with declared columns, and support bound PostgreSQL column, key, type, and relation metadata lookups.
+
+- [#3263](https://github.com/reddb-io/reddb/pull/3263) [`c42036d`](https://github.com/reddb-io/reddb/commit/c42036d4b28cb30ad60980970379efb98759cb56) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix PGWire queries that expand JSON peer-group IDs, including NetBird network router membership, allowed users, and service access groups.
+
+## 1.51.1
+
+### Patch Changes
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support one-dimensional SQL array subscripts, fixed-interval DATE_BIN, and timestamp conversion with AT TIME ZONE through PGWire.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Populate existing table rows when a column is added with a default, and publish the schema and rows together.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Generate omitted SQL identity values from durable column-owned counters in CREATE TABLE.
+
+- [#3250](https://github.com/reddb-io/reddb/pull/3250) [`62488a2`](https://github.com/reddb-io/reddb/commit/62488a2136ccfed51c7f20f5849ddaa1b363f4ca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Map INSERT SELECT without a column list to the declared table columns in positional order.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support UPDATE FROM and DELETE USING with a named source table through PGWire.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL JSON extraction operators, JSONB containment and JSONB_SET through PGWire.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep SQL savepoints available after ROLLBACK TO so clients can roll back again or release the savepoint.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support SQL MERGE INTO with a named source table, a matched UPDATE arm and an unmatched INSERT arm.
+
+- [#3250](https://github.com/reddb-io/reddb/pull/3250) [`62488a2`](https://github.com/reddb-io/reddb/commit/62488a2136ccfed51c7f20f5849ddaa1b363f4ca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve SQL NULL semantics for NOT IN filters and projections with a nullable subquery.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support correlated scalar SELECT projections, including NetBird group membership arrays, as well as INNER JOIN USING and LEFT JOIN LATERAL ON TRUE. Preserve null extension for unmatched rows in outer joins.
+
+- [#3250](https://github.com/reddb-io/reddb/pull/3250) [`62488a2`](https://github.com/reddb-io/reddb/commit/62488a2136ccfed51c7f20f5849ddaa1b363f4ca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support SQL ROLLUP and CUBE for table grouping, and ARRAY_LENGTH for one-dimensional arrays over PGWire.
+
+## 1.51.0
+
+### Minor Changes
+
+- [#3251](https://github.com/reddb-io/reddb/pull/3251) [`86c2d7b`](https://github.com/reddb-io/reddb/commit/86c2d7b3f3472ae81dcfcf8b7ea3c4bb2a93a3ed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Expose native RedDB dashboard metrics for ingress connections, HTTP responses, and SQL failures. Include an authenticated Prometheus scrape contract and local pilot.
+
+## 1.50.2
+
+### Patch Changes
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support one-dimensional SQL array construction and casts, CARDINALITY, and standalone UNNEST sources over PGWire.
+
+- [#3246](https://github.com/reddb-io/reddb/pull/3246) [`805d037`](https://github.com/reddb-io/reddb/commit/805d037d60cd708cb341a8fd62c412fc359aadf0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept PostgreSQL boolean columns as WHERE predicates, including qualified columns in NetBird's DNS joins.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL bytewise C collation comparisons, timestamp literal truncation and epoch extraction from fixed intervals.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `NULLIF`, `GREATEST`, and `LEAST` expressions in projections and filters.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support ordered DISTINCT ON and explicit GROUPING SETS on SQL table queries.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support correlated subqueries in PostgreSQL-style `CROSS JOIN LATERAL`.
+
+- [#3246](https://github.com/reddb-io/reddb/pull/3246) [`805d037`](https://github.com/reddb-io/reddb/commit/805d037d60cd708cb341a8fd62c412fc359aadf0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept SELECT projection aliases without `AS` and return aliased constants from JOIN projections for NetBird DNS zone reads.
+
+- [#3244](https://github.com/reddb-io/reddb/pull/3244) [`5db8447`](https://github.com/reddb-io/reddb/commit/5db844782836bf09faeee1efd7725644e14296ed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support parenthesized `LIKE` predicates with bound PostgreSQL parameters in the policy lookup used when NetBird removes a peer.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept PostgreSQL `SELECT ALL`, `LIMIT ALL`, and null pagination counts. `LIMIT` and `FETCH ... ONLY` treat null as unbounded, while `OFFSET` treats null as zero, including when supplied as a bound parameter.
+
+- [#3244](https://github.com/reddb-io/reddb/pull/3244) [`5db8447`](https://github.com/reddb-io/reddb/commit/5db844782836bf09faeee1efd7725644e14296ed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL read-only transactions, including NetBird's repeatable-read network-map snapshots.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `= SOME($1)` for bound arrays with the same semantics as `= ANY($1)`.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support SQL UNION, INTERSECT, and EXCEPT over SELECT results, including ALL, compound ordering, and pagination.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `translate`, `split_part`, `ascii`, and `chr` through PGWire, including Unicode code points and negative field positions.
+
+## 1.50.1
+
+### Patch Changes
+
+- [#3239](https://github.com/reddb-io/reddb/pull/3239) [`21c667a`](https://github.com/reddb-io/reddb/commit/21c667a79be96cd946aee807b6fe036a50e94531) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Set the source-built Docker image budget to 69 MiB and generate release notes from the last published stable tag.
+
+## 1.50.0
+
+### Minor Changes
+
+- [#3214](https://github.com/reddb-io/reddb/pull/3214) [`64319d1`](https://github.com/reddb-io/reddb/commit/64319d1971bdc05c928e1b0b86be790c8683db65) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Pack complete append-only SQL rows into durable compressed checkpoint blocks, keeping tenant and hypertable partition boundaries and preserving logical reads and replication.
+
+- [#3215](https://github.com/reddb-io/reddb/pull/3215) [`cb40867`](https://github.com/reddb-io/reddb/commit/cb40867aba726608a6a9758dd54a73faba86e824) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Skip LZ4 decoding for sealed metrics and hypertable rows outside a dashboard's time window during disk-backed scans. Expose skipped rows and LZ4 expansions in filtered count scan diagnostics.
+
+- [#3213](https://github.com/reddb-io/reddb/pull/3213) [`9aaa614`](https://github.com/reddb-io/reddb/commit/9aaa614ae551c09542009d3e4cae3a5238ff0467) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Store eligible scalar time-series history in durable compressed checkpoint blocks and reclaim replaced row pages through the existing reader and checkpoint fences.
+
+### Patch Changes
+
+- [#3219](https://github.com/reddb-io/reddb/pull/3219) [`7a33dd5`](https://github.com/reddb-io/reddb/commit/7a33dd5cff7db7c974bb4aad803b62085b923f4f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Let tables opt into retention based on a declared timestamp column without changing existing schemas or row TTL behavior.
+
+- [#2976](https://github.com/reddb-io/reddb/pull/2976) [`19b2c94`](https://github.com/reddb-io/reddb/commit/19b2c941acb5ed33fd79e177564774720f325424) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep failed SQL statements out of SELECT latency metrics.
+
+- [#3225](https://github.com/reddb-io/reddb/pull/3225) [`441d08d`](https://github.com/reddb-io/reddb/commit/441d08d468755b56eb2c1a35479295934d646a73) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept prepared LIKE patterns and FOR NO KEY UPDATE in PostgreSQL queries used by the NetBird store.
+
+- [#3218](https://github.com/reddb-io/reddb/pull/3218) [`d422795`](https://github.com/reddb-io/reddb/commit/d42279523144bca650ea13d4d5c97ff62e5bc091) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep PostgreSQL wire column types consistent when the first result row contains NULL and a later row contains a typed value.
+
+- [#3217](https://github.com/reddb-io/reddb/pull/3217) [`a70a90d`](https://github.com/reddb-io/reddb/commit/a70a90d1d6eeb113a1aaf8f62578b9c7b789652d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve declared SQL timestamp values in wildcard reads after reopening a stored database.
+
+- [#3220](https://github.com/reddb-io/reddb/pull/3220) [`0d51d4c`](https://github.com/reddb-io/reddb/commit/0d51d4cfabe06e971dc7f5b49967847cb47c8469) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept one-dimensional PostgreSQL bind arrays in equality predicates using `ANY`, including type inference for pgx and SQL NULL semantics.
+
+- [#3232](https://github.com/reddb-io/reddb/pull/3232) [`a365ecf`](https://github.com/reddb-io/reddb/commit/a365ecfd6c4ccf2d7db68b0b765bd1c99be5aa9e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL SELECT pagination with `FETCH FIRST` or `FETCH NEXT` and `OFFSET ... ROWS`, including zero-valued row limits.
+
+- [#3231](https://github.com/reddb-io/reddb/pull/3231) [`312a882`](https://github.com/reddb-io/reddb/commit/312a8823a19508d323ac3f037007beae4911b8b1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `starts_with` and `strpos` in projections and filters, and measure SQL compatibility against a pinned PostgreSQL vocabulary corpus.
+
+- [#3210](https://github.com/reddb-io/reddb/pull/3210) [`d04571b`](https://github.com/reddb-io/reddb/commit/d04571b1d633e4eba41fd49b2f34da73374560a5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Remove primary-local sealed time-series page addresses when restoring a replica from a logical base backup.
+
+- [#3207](https://github.com/reddb-io/reddb/pull/3207) [`e93b15c`](https://github.com/reddb-io/reddb/commit/e93b15cd8fbd1e27e48c0dee3a2e4860ddbf6207) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Seal bounded Prometheus collections into reusable time-series blocks at paged checkpoints. Queries can read the projection after sealing and reopening while the transactional rows remain authoritative.
+
+- [#3206](https://github.com/reddb-io/reddb/pull/3206) [`cf57e74`](https://github.com/reddb-io/reddb/commit/cf57e7477095530fe6739e05b046e23164438355) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate `CREATE TABLE ... TENANT BY` through the logical WAL so running replicas install tenant isolation before applying the table's rows.
+
+- [#3228](https://github.com/reddb-io/reddb/pull/3228) [`2dfbd43`](https://github.com/reddb-io/reddb/commit/2dfbd43d1b99b9038dc64b871cb9643aecd10d00) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse decompressed checkpoint blocks during time-bounded SQL scans, including COUNT(\*) queries on hypertables.
+
+- [#3208](https://github.com/reddb-io/reddb/pull/3208) [`625d323`](https://github.com/reddb-io/reddb/commit/625d3231ff25a974a1ef779479fea3a252c16ed7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read verified Prometheus blocks together with recent and late samples, and append new sealed batches without rewriting the previous batches.
+
+- [#3212](https://github.com/reddb-io/reddb/pull/3212) [`b786319`](https://github.com/reddb-io/reddb/commit/b7863192bf84dc18a3f3489957c8577b8712022a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Recycle sealed metrics pages when retention expires samples in their batch, while preserving unaffected batches and reads of surviving samples.
+
+## 1.49.4
+
+### Patch Changes
+
+- [#3201](https://github.com/reddb-io/reddb/pull/3201) [`28e25ca`](https://github.com/reddb-io/reddb/commit/28e25ca83a0adb1c9afbeda73a3510ef21552e92) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce grouped SQL COUNT(\*) scan overhead by preparing per-row arguments only for aggregates that read a column.
+
+- [#3203](https://github.com/reddb-io/reddb/pull/3203) [`915d8e7`](https://github.com/reddb-io/reddb/commit/915d8e718fbd2b7420bb5feb7482c8504495bd5c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Make Prometheus remote write honor the configured replica commit policy and safely retry the original batch after an uncertain acknowledgement.
+
+## 1.49.3
+
+### Patch Changes
+
+- [#3198](https://github.com/reddb-io/reddb/pull/3198) [`e494453`](https://github.com/reddb-io/reddb/commit/e494453f2d14d141be173b17e3da31cbe2b620bb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Improve PostgreSQL wire compatibility for clients that use prepared statements, transaction savepoints, catalog introspection, CSV COPY, and logical subscriptions. Add protocol fixtures and a live comparison matrix against PostgreSQL 17, 18, and 19.
+
+- [#3200](https://github.com/reddb-io/reddb/pull/3200) [`516d44a`](https://github.com/reddb-io/reddb/commit/516d44aece5cec7b32f9ab472168a7562c485f1a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve Prometheus staleness markers through restart so raw Grafana queries show missing readings as gaps, and honor the requested time on instant selectors.
+
+## 1.49.2
+
+### Patch Changes
+
+- [#3197](https://github.com/reddb-io/reddb/pull/3197) [`689d799`](https://github.com/reddb-io/reddb/commit/689d799d247c32056fb31eb06267e059de43ad28) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce memory used to materialize single-column SQL GROUP BY results by sharing column names across output rows.
+
+## 1.49.1
+
+### Patch Changes
+
+- [#3193](https://github.com/reddb-io/reddb/pull/3193) [`4abf8ac`](https://github.com/reddb-io/reddb/commit/4abf8ac35549dc7a1bd2dcc8874a60af601630f6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce the size of the x86-64 server image built from source by packing ELF relative relocations.
+
+## 1.49.0
+
+### Minor Changes
+
+- [#3173](https://github.com/reddb-io/reddb/pull/3173) [`64b044e`](https://github.com/reddb-io/reddb/commit/64b044eaeafa98ba8518672a460272b6fd1af631) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Require Node.js 22 or newer for the RedDB npm packages.
+
+### Patch Changes
+
+- [#3180](https://github.com/reddb-io/reddb/pull/3180) [`868f97d`](https://github.com/reddb-io/reddb/commit/868f97d0f232f12acf211c8bbfdfdda8115199fa) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up SQL `GROUP BY` with a single `COUNT(*)` on integer keys by keeping counts inline and partitioning larger group tables.
+
+## 1.48.10
+
+## 1.48.9
+
+### Patch Changes
+
+- [#3166](https://github.com/reddb-io/reddb/pull/3166) [`a451a97`](https://github.com/reddb-io/reddb/commit/a451a97f41f8e2b81c146024567088d5c3a71ad3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce shortest-path allocations with predecessor tracking and add opt-in bidirectional BFS for indexed graph searches. The Rust shortest-path algorithm enum keeps its existing variants.
+
+## 1.48.8
+
+### Patch Changes
+
+- [#3161](https://github.com/reddb-io/reddb/pull/3161) [`14d1130`](https://github.com/reddb-io/reddb/commit/14d113033bd60aeefa93aada62fbaa7de1acb3e8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce embedded commit latency by skipping the group commit window for a solitary writer. Under sustained concurrency, gather returning writers into a shared WAL publication and start syncing as soon as the observed group is ready. On Windows, warm appends verify the database file identity with a metadata-only handle.
+
+## 1.48.7
+
+### Patch Changes
+
+- [#3158](https://github.com/reddb-io/reddb/pull/3158) [`e108801`](https://github.com/reddb-io/reddb/commit/e108801965fd26898da239a9c7a33664873c729d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - On Windows, a single embedded writer can reuse its validated snapshot across WAL commits while it holds the same file protected from other writes. Opening and recovery still verify the snapshot checksum.
+
+## 1.48.6
+
+### Patch Changes
+
+- [#3155](https://github.com/reddb-io/reddb/pull/3155) [`c0d12e7`](https://github.com/reddb-io/reddb/commit/c0d12e7f64639c3c634e7b9231d3c03e9321be95) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up unfiltered COUNT(\*) on embedded tables using exact collection metadata when the transaction can see all counted rows. Preserve row visibility checks for other snapshots.
+
+- [#3142](https://github.com/reddb-io/reddb/pull/3142) [`7206f49`](https://github.com/reddb-io/reddb/commit/7206f496623484b2d8b4e0d2fa53c6d0cc7a267e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve signed numeric literals across repeated queries on the same connection. Filtered aggregates on declared tables resolve column positions once per statement and create a temporary directory only when a batch spills to disk.
+
+  During an unindexed aggregate scan, discard definite integer equality mismatches before checking row visibility. Matching rows retain the usual visibility checks, and serializable reads and budgeted scans retain their existing visitation order.
+
+  Accumulate ungrouped COUNT(\*) queries in one counter after each row passes its visibility checks and WHERE clause.
+
+  Reuse the physical column positions and proven integer equality result during aggregate scans over rows with the same layout.
+
+## 1.48.5
+
+### Patch Changes
+
+- [#3132](https://github.com/reddb-io/reddb/pull/3132) [`78ddc12`](https://github.com/reddb-io/reddb/commit/78ddc127bd80e31edf99c6a020b4925780fd0f65) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A periodic checkpoint asked for with `POST /checkpoint` and `{"defer_read_collections": true}` no longer copies a whole table, with every writer waiting, because a scan of that table is in progress. It leaves the table where the previous checkpoint published it, keeps the WAL holding its changes, and the next checkpoint writes them as a delta. After three uncut checkpoints the next ones wait for the readers first, and nothing is deferred once the WAL reaches 256 MiB or a quarter of resident memory. Checkpoints without the flag (operator, backup, snapshot, fork, memory pressure) never defer; checkpoints by write volume defer only with `RED_CHECKPOINT_DEFER_BY_VOLUME=true`.
+
+  Changes that apply without the flag too:
+
+  - Paged stores without bounded residency whose file has tree proofs (every file created by recent versions) now keep the WAL image of each write, as bounded-residency stores already did, so their checkpoints write a delta instead of copying a collection after any insert. Each write reads the in-memory file header once more to know whether the file has tree proofs.
+  - Each checkpoint validates only the part of the WAL's page-ownership journal appended since the previous validation, instead of reading the whole WAL with the writers held.
+  - A copy of a large table staged ahead of a checkpoint that turns out stale lets go of the table's base at once, so the checkpoint no longer takes its own staged copy for a reader of the table.
+  - A delta given up because the table's reader left just then is tried once more instead of copying the table.
+  - `POST /checkpoint` reads its body: a `defer_read_collections` that is not a boolean is answered with 400. An empty body or one that is not JSON is ignored, as before.
+
+  New metrics: `reddb_checkpoint_reader_deferrals_total`, `reddb_checkpoint_deferred_collections`, `reddb_checkpoint_deferred_wal_bytes`, `reddb_checkpoint_forced_publications_total`.
+
+## 1.48.4
+
+### Patch Changes
+
+- [#3146](https://github.com/reddb-io/reddb/pull/3146) [`da72b62`](https://github.com/reddb-io/reddb/commit/da72b62b32cfca2219cb0a1bb6de4579aafbcd56) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep cached SQL results for indexed integer ranges when an update affects only rows outside the queried range. Use `red vcs impact` to see which rows a query gains or loses between two committed database revisions.
+
+## 1.48.3
+
+### Patch Changes
+
+- [#3140](https://github.com/reddb-io/reddb/pull/3140) [`49213a4`](https://github.com/reddb-io/reddb/commit/49213a4783c9d0b7318bafaf8c8f861c749fc0ff) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group WAL publication for concurrent increments of the same replicated KV key while preserving each increment's result and replication bookmark.
+
+## 1.48.2
+
+### Patch Changes
+
+- [#3137](https://github.com/reddb-io/reddb/pull/3137) [`0fe2d2f`](https://github.com/reddb-io/reddb/commit/0fe2d2f6c61bcbdb3f93320433398b92fe483863) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use the same 16-byte UUID key for indexed writes and lookups. Preserve declared UUID columns when converting an embedded database to paged storage so indexed AND queries continue to find legacy rows after reopening.
+
+## 1.48.1
+
+### Patch Changes
+
+- [#3133](https://github.com/reddb-io/reddb/pull/3133) [`2c9e649`](https://github.com/reddb-io/reddb/commit/2c9e649f8f98186e74af14e0773154ae8fed857e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Prevent concurrent writers from acknowledging divergent versions of a table row. Explicit commits validate through publication, and an autocommit UPDATE or DELETE reports a serialization conflict if another writer already owns the row version.
+
+  Keep superseded row versions hidden from fresh readers while a stale transaction stages an UPDATE or DELETE.
+
+## 1.48.0
+
+### Minor Changes
+
+- [#3101](https://github.com/reddb-io/reddb/pull/3101) [`24ec4af`](https://github.com/reddb-io/reddb/commit/24ec4af53b51b3230316442b8cec00c850031e43) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Serve opt-in collection resources at `/rest/v1` under the caller’s native session, collection policies and tenant. Read-only credentials can list and traverse published resources.
+
+  Add opt-in caching of authorized table reads and publish tenant-scoped Blob Cache namespaces as keyed REST resources.
+
+  Allow public lead submissions when an administrator publishes the collection and grants the visitor an INSERT policy. RedDB derives the tenant from the open form and returns the same empty receipt for new and repeated submissions.
+
+  Administrators can publish tables and manage visitor access with `red rest`. Table reads support cursor pagination and related resources through `include`. Publications also support document relationships, bounded time-series reads, keyed KV reads and tenant-scoped queue deliveries. Per-database configuration controls activation, page sizes, rate limits and read caching.
+
+  Persist row policies and browser sessions across cold starts. Revoking an active login also denies its next query on an open RedWire connection in another worker. Other logins by the same user keep their own sessions.
+
+  When upgrading from a release with memory-only SQL policy definitions, reapply the application's policy migration before publishing its collections. Sessions issued by a memory-only server require a fresh login.
+
+## 1.47.0
+
+### Minor Changes
+
+- [#3130](https://github.com/reddb-io/reddb/pull/3130) [`d08c0f5`](https://github.com/reddb-io/reddb/commit/d08c0f532998fede49fbc007ea49619d41301994) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Verify that native ASK tools, catalog counts, citations and conversation follow-ups respect the caller's tenant, collection and column permissions, and row-level policies across HTTP and RedWire.
+
+### Patch Changes
+
+- [#3125](https://github.com/reddb-io/reddb/pull/3125) [`a2edc52`](https://github.com/reddb-io/reddb/commit/a2edc52c67abe95372946ab18c33e6f037fdee35) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL pulls available while synchronous writes wait for a replica ACK, including on two-vCPU deployments.
+
+- [#3119](https://github.com/reddb-io/reddb/pull/3119) [`4aa5839`](https://github.com/reddb-io/reddb/commit/4aa5839033248a5400038afc34b86f8120cf9aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate CREATE KV and its native collection contract to connected replicas before acknowledging dependent increments.
+
+## 1.46.4
+
+### Patch Changes
+
+- [#3121](https://github.com/reddb-io/reddb/pull/3121) [`73162c2`](https://github.com/reddb-io/reddb/commit/73162c2a57fe9653fc0ada1a828140e2902f4c98) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK can correct a malformed final SQL proposal once within the planning budget. Relative rankings select the requested row in one read-only query.
+
+- [#3115](https://github.com/reddb-io/reddb/pull/3115) [`6a061ed`](https://github.com/reddb-io/reddb/commit/6a061ede73e358777288661ae509dc1a716a650f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use native collection names and 64-bit IDs as indexed SQL join keys for VECTORREF and DOCREF columns.
+
+- [#3113](https://github.com/reddb-io/reddb/pull/3113) [`f4e0f53`](https://github.com/reddb-io/reddb/commit/f4e0f53276018603c68f711b566c21b914dd0699) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read back each new replica relay segment before acknowledging it. Replicas check retained relay segments on recovery and before promotion, and retry a failed relay write before advancing their replication cursor.
+
+## 1.46.3
+
+### Patch Changes
+
+- [#3117](https://github.com/reddb-io/reddb/pull/3117) [`95d7e57`](https://github.com/reddb-io/reddb/commit/95d7e570d92f1ed76cecd8c29cbff268775ba028) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept an optional trailing semicolon in an ASK tool query and keep validating the entire statement before execution.
+
+- [#3116](https://github.com/reddb-io/reddb/pull/3116) [`cec7b66`](https://github.com/reddb-io/reddb/commit/cec7b66d82f29aec3f3739121270857875409b90) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `--no-create-if-missing` (and the new `REDDB_NO_CREATE_IF_MISSING=true`) now holds on the vault and bootstrap-preset boot path: a server that must reopen existing data refuses an empty or missing data path, or one holding only leftovers, with exit status 66 and a `RED_DATA_MISSING` message instead of creating a new empty database.
+
+## 1.46.2
+
+### Patch Changes
+
+- [#3110](https://github.com/reddb-io/reddb/pull/3110) [`2dfcf04`](https://github.com/reddb-io/reddb/commit/2dfcf04b1acef87bea2ec83d836a291066d6b40e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK now investigates factual questions with read-only database tools by default. It can discover collections without a matching schema keyword and compare their row counts under the caller's row-level policies. RedUI clients and RQL can continue a conversation using a caller-scoped continuation. The CLI prints the answer by default and shows executed tool steps with `--verbose`.
+
+- [#3108](https://github.com/reddb-io/reddb/pull/3108) [`cf03b54`](https://github.com/reddb-io/reddb/commit/cf03b54ef0af54bce8e75c13e3eeac948eeabf94) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce repeated row copies in paged SQL joins and collection lookups during embedded snapshot recovery while preserving the compact file format.
+
+- [#3112](https://github.com/reddb-io/reddb/pull/3112) [`9a8c50a`](https://github.com/reddb-io/reddb/commit/9a8c50af14358497f10aa3f403fe00436858b599) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Compare native references of the same type directly in SQL equality filters and use native collection and ID pairs for indexed joins over ROWREF columns.
+
+- [#3109](https://github.com/reddb-io/reddb/pull/3109) [`9286db9`](https://github.com/reddb-io/reddb/commit/9286db967f53c82cd7fb082f3894165af0d80d91) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate keyed replacements atomically and reuse the verified base backup when multiple replicas bootstrap at the same WAL position. A fresh replica reports a failed snapshot before serving reads.
+
+## 1.46.1
+
+### Patch Changes
+
+- [#3105](https://github.com/reddb-io/reddb/pull/3105) [`dc40035`](https://github.com/reddb-io/reddb/commit/dc40035fc9e8ace53249c8ecf42340368c7ff7e1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Share a durable WAL write among concurrent increments on the same ordinary KV key with the same expiry. Each caller still receives its own counter value.
+
+- [#3104](https://github.com/reddb-io/reddb/pull/3104) [`c6c1ff4`](https://github.com/reddb-io/reddb/commit/c6c1ff41850e255bc1a1f11b831870aa0ca767fb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Validate SQL literals for native columns and preserve their declared value type during writes. UUID, MACADDR, IPADDR, reference and DECIMAL_TEXT columns now use their native representation. Malformed literals return a conversion error.
+
+  Before upgrading a database that stored textual literals in affected columns, recreate the affected tables and their indexes in a fresh database and reload their values through the new writer. Existing rows and index keys are not rewritten on open. Mixing legacy text and native keys can invalidate uniqueness checks.
+
+## 1.46.0
+
+### Patch Changes
+
+- [#3100](https://github.com/reddb-io/reddb/pull/3100) [`04b89ec`](https://github.com/reddb-io/reddb/commit/04b89ecab4aa9969f5728bd6f209ea336cb4d4e5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep integer steps exact in `KV INCR` and `KV DECR`, including values above
+  2^53. Both commands reuse the selected row when updating an existing
+  counter in ordinary in-memory KV collections.
+
+## 1.45.0
+
+### Minor Changes
+
+- [#3093](https://github.com/reddb-io/reddb/pull/3093) [`eee0b27`](https://github.com/reddb-io/reddb/commit/eee0b2741b07dc3a1aa9240cdcca516660cc7ef1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Lease-fenced serverless writers with a paged store, including the vault store `red server --vault true` creates, can now keep recovery copies in object storage with a recovery point of at most 5 seconds. The mode is opt-in with `RED_SERVERLESS_WAL_ARCHIVE=true` and one-way: the first boot with it publishes a full generation and rewrites `HEAD.json` to format 2. Older binaries and boots without the variable then refuse to start from that head. Commits are still acknowledged on the local WAL fsync. The WAL is uploaded to the bucket in immutable, checksummed segments, at most once per 4-second window and only when there is new WAL. Physical generations copy every file needed to reopen the store, and `HEAD.json` records which writer epoch owns each WAL range. A new node restores the latest generation and replays the archived WAL after it. Restore fails closed on a missing, corrupted or foreign segment. A graceful shutdown uploads and verifies the whole WAL before it releases the lease. A successor that restored before taking the lease refuses to claim when the previous writer archived more WAL in the meantime. Uploads no longer block lease renewal. New `reddb_serverless_*` metrics report archive lag, archived LSN, upload errors and object PUTs. The S3 backend now reads every page of a bucket listing, so the first WAL retention pass may delete an older backlog beyond the first 1000 keys that listings used to hide. A 401 or 403 on a read is now an authorization error instead of a missing object. A failed or partial download no longer touches the existing file, because downloads land in a temporary file that is renamed into place only after a complete response. Uploads stream from disk instead of buffering the whole file, and every request now has a connect timeout and a stall timeout. With `RED_LEASE_REQUIRED=true`, boot now fails when the bucket accepts a write whose `If-Match` or `If-None-Match` no longer holds, as OCI's S3-compatible API does. The docs now say that the `remote_wal` commit policy is not available.
+
+### Patch Changes
+
+- [#3093](https://github.com/reddb-io/reddb/pull/3093) [`8cf1ec5`](https://github.com/reddb-io/reddb/commit/8cf1ec50138fc2c0c776b573ad66eb2a6f5aed13) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix two S3 backend defects that break the writer lease and serverless snapshot head on real object stores:
+
+  - Read object versions with `curl -I` instead of `-X HEAD`. With `-X HEAD`, curl waits for the `Content-Length` body that a HEAD response never sends. Every version read of a non-empty object then blocked until the server dropped the connection, which takes minutes on Cloudflare R2.
+  - Take the version installed by a conditional PUT from that PUT's own `ETag` response header instead of a follow-up HEAD. A writer that stalled between its PUT and the HEAD could adopt a successor's ETag and then overwrite the successor's lease or snapshot head with its next `If-Match`. A 2xx response without an `ETag` now fails closed.
+
+  Add the opt-in `s3_conditional_writes_live` provider qualification test (`REDDB_S3_CAS_FIXTURE`). It checks create-only and versioned PUTs, conditional DELETE, concurrent compare-and-swap races and lease fencing against a real staging bucket. Cloudflare R2 passes it. The OCI Object Storage S3 Compatibility API ignores `If-Match` on PUT and DELETE, so it must not back `RED_LEASE_REQUIRED=true`.
+
+## 1.44.0
+
+### Patch Changes
+
+- [#3095](https://github.com/reddb-io/reddb/pull/3095) [`43b2d7e`](https://github.com/reddb-io/reddb/commit/43b2d7e31191b086f1578916cffdb4ea9ce8a68d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group durable single-row autocommit updates across tables and across distinct indexed integer primary keys in the same table. Share a WAL sync across compatible updates and confirm each commit after the batch is durable.
+
+## 1.43.21
+
+### Patch Changes
+
+- Speed up paged joins between tables and documents. RedDB handles larger candidate batches and more pending document writes, reuses B-tree leaves across document lookups, and materializes only the fields needed for joins with simple column projections and sort keys.
+
+## 1.43.20
+
+### Patch Changes
+
+- [#3077](https://github.com/reddb-io/reddb/pull/3077) [`d47a9bf`](https://github.com/reddb-io/reddb/commit/d47a9bfe631f8a524958f403593469f67ba34b7e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A query whose `WHERE` ends in expression predicates (`COALESCE(col, '') <= $1`, `UPPER(col) = 'X'`, `CAST`, `CASE`, arithmetic) no longer gives up the index: the plain conjuncts still pick the candidate rows through the paged BTREE, sorted or hash index, and the expressions are evaluated only on those candidates with the same evaluator, sort, limit and projection as the full scan. On 60k rows such a query went from ~700 ms to ~1.6 ms. Only pure functions qualify, and an expression under OR or NOT, before a plain conjunct, or without an indexed plain conjunct keeps the previous path.
+
+  A parenthesised predicate now ends before any following clause: `WHERE a = $1 AND (b IS NULL OR b <= $2) ORDER BY id LIMIT 10` used to fail with "Unexpected token: ORDER (expected: =, <>, ...)".
+
+## 1.43.19
+
+### Patch Changes
+
+- [#3054](https://github.com/reddb-io/reddb/pull/3054) [`f896642`](https://github.com/reddb-io/reddb/commit/f896642905130f6c2460ce22fa8ec85cd3eb17fd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Range and IN reads through a paged BTREE index no longer wait for a checkpoint, and a checkpoint no longer waits for them: the postings and the overlay are read without the publication lock and checked against a generation the checkpoint bumps before it retires the overlay, and the candidate rows are read with no lock held. A range with no key between its bounds (`BETWEEN 5 AND 3`) answers no rows instead of panicking once a row of the table is resident.
+
 ## 1.43.18
 
 ### Patch Changes

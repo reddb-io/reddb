@@ -1,0 +1,433 @@
+syntax = "proto3";
+
+package reddb.supervisor.v1;
+
+// Decoupled control-plane supervisor service (ADR 0030 / ADR 0052 / ADR 0073).
+//
+// Mounted alongside `reddb.v1.RedDb` on data-bearing nodes (Primary, Replica,
+// ClusterMember) and mounted ALONE on Witness nodes (`--role witness`) so a
+// witness never boots or exposes any data-plane RPC or storage engine.
+service RedDbSupervisor {
+  // Pre-vote (`dry_run = true`) and real vote (`dry_run = false`) RPC for
+  // quorum-gated leader election. Real grants durably persist `LastVote`
+  // before returning `granted = true`.
+  rpc RequestVote(SupervisorVoteRequest) returns (SupervisorVoteReply);
+
+  // Leader liveness heartbeat, monotonic commit-watermark propagation, lease
+  // renewal, and Raft-equivalent control-plane log replication.
+  rpc Heartbeat(SupervisorHeartbeatRequest) returns (SupervisorHeartbeatReply);
+
+  // Non-authoritative intra-cluster signal dissemination (ADR 0073):
+  // liveness, health inputs, load samples, catalog/topology hints.
+  rpc ExchangeSignals(SupervisorSignalFrame) returns (SupervisorSignalReply);
+
+  // Leader-only durable proposal of a control-plane log entry
+  // (`MembershipChange`, `OwnershipTransition`, `LeaderConfiguration`).
+  // User data is structurally unrepresentable in this RPC (ADR 0052).
+  rpc ProposeControlPlaneEntry(SupervisorControlPlaneProposal) returns (SupervisorControlPlaneReply);
+
+  // Planned zero-downtime leadership handover to a target voting replica.
+  rpc CoordinatedSwitchover(SupervisorSwitchoverRequest) returns (SupervisorSwitchoverReply);
+
+  // Lightweight supervisor health and topology state probe (supported on both
+  // Data nodes and Witness nodes).
+  rpc SupervisorStatus(SupervisorStatusRequest) returns (SupervisorStatusReply);
+
+  // Sharded multi-writer cluster topology snapshot (ShardOwnershipCatalog
+  // projection + cluster peer directory).
+  rpc GetClusterTopology(ClusterTopologyRequest) returns (ClusterTopologyReply);
+
+  // Bounded internal forwarding of a safe single-key point op or a single-owner
+  // scatter-gather read leg to the range owner (ADR 0037 / PRD #987).
+  rpc ForwardQuery(ClusterForwardRequest) returns (ClusterForwardReply);
+
+  // Per-range hot-mirror replication of range-authority-stamped ChangeRecords
+  // from range owner to its HotMirror replicas (enforced by RangeAuthority
+  // term + ownership_epoch fencing at the apply boundary).
+  rpc ReplicateRangeBatch(ClusterRangeBatchRequest) returns (ClusterRangeBatchReply);
+
+  // Idempotent DDL schema synchronization across cluster data members so every
+  // range owner and hot-mirror has the collection schema contract installed.
+  rpc ReplicateRangeDdl(ClusterDdlSyncRequest) returns (ClusterDdlSyncReply);
+
+  // Zero-SQL-parse binary bulk insert forwarding to the owning cluster node.
+  rpc ForwardBulkInsert(ClusterBulkForwardRequest) returns (ClusterBulkForwardReply);
+
+  // Ask a range's owner (or live hot-mirror) to stream a fenced range snapshot
+  // to a joining, rebalanced, or recovering replica node.
+  rpc BackfillRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
+
+  // Store one Reed-Solomon erasure-coded cold-tier archive shard on a data node
+  // under its local `archive_shards/` directory (ADR 0045 / ADR 0086).
+  rpc StoreArchiveShard(ClusterArchiveShardStoreRequest) returns (ClusterArchiveShardStoreReply);
+
+  // Fetch one stored Reed-Solomon erasure shard by `(collection, range_id, archive_id, shard_index)`.
+  rpc FetchArchiveShard(ClusterArchiveShardFetchRequest) returns (ClusterArchiveShardFetchReply);
+
+  // Delete one stored Reed-Solomon erasure shard during archive retention/GC.
+  rpc DeleteArchiveShard(ClusterArchiveShardDeleteRequest) returns (ClusterArchiveShardDeleteReply);
+
+  // Capture a fenced, checksummed zstd-compressed binary snapshot of one range
+  // from its owner or hot mirror for physical backup or cold-tier erasure sealing.
+  rpc ExportRangeArchive(ClusterExportRangeArchiveRequest) returns (ClusterExportRangeArchiveReply);
+}
+
+message SupervisorVoteRequest {
+  string candidate_id = 1;
+  uint64 term = 2;
+  uint64 last_log_lsn = 3;
+  bool dry_run = 4;
+  string candidate_addr = 5;
+}
+
+message SupervisorVoteReply {
+  bool granted = 1;
+  // Empty when granted; otherwise one of:
+  // "watermark_not_covered", "already_voted", "stale_term", "unauthorized".
+  string refusal_reason = 2;
+  uint64 voter_term = 3;
+  uint64 voter_watermark = 4;
+  string voted_for = 5;
+  string voter_id = 6;
+}
+
+message SupervisorControlPlaneEntry {
+  uint64 index = 1;
+  uint64 term = 2;
+  // 1 = MembershipChange, 2 = OwnershipTransition, 3 = LeaderConfiguration
+  uint32 kind = 3;
+  bytes payload = 4;
+}
+
+message SupervisorHeartbeatRequest {
+  string leader_id = 1;
+  string leader_addr = 2;
+  uint64 term = 3;
+  uint64 commit_watermark = 4;
+  uint64 lease_duration_ms = 5;
+  uint64 control_plane_commit_index = 6;
+  repeated SupervisorControlPlaneEntry control_plane_entries = 7;
+  uint64 leader_head_lsn = 8;
+}
+
+message RangeWatermark {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 applied_term = 3;
+  uint64 applied_lsn = 4;
+  uint64 applied_epoch = 5;
+}
+
+message SupervisorHeartbeatReply {
+  bool accepted = 1;
+  uint64 peer_term = 2;
+  uint64 peer_applied_lsn = 3;
+  uint64 peer_watermark = 4;
+  uint64 peer_control_plane_last_index = 5;
+  string peer_id = 6;
+  string known_leader_id = 7;
+  string known_leader_addr = 8;
+  repeated RangeWatermark peer_range_watermarks = 9;
+}
+
+message SupervisorSignalMessage {
+  // 1 = LivenessObservation, 2 = MemberHealthInput, 3 = LoadMetricSample,
+  // 4 = CatalogVersionHint, 5 = TopologyHint
+  uint32 kind = 1;
+  string subject_member = 2;
+  string observer_member = 3;
+  uint64 u64_a = 4;
+  uint64 u64_b = 5;
+  uint64 u64_c = 6;
+  uint32 u32_a = 7;
+  uint32 u32_b = 8;
+  bool flag_a = 9;
+  bool flag_b = 10;
+  string str_a = 11;
+  string str_b = 12;
+  string str_c = 13;
+}
+
+message SupervisorSignalFrame {
+  string from_member = 1;
+  string to_member = 2;
+  repeated SupervisorSignalMessage messages = 3;
+}
+
+message SupervisorSignalReply {
+  bool accepted = 1;
+  uint64 received_count = 2;
+  string reject_reason = 3;
+}
+
+message SupervisorControlPlaneProposal {
+  // 1 = MembershipChange, 2 = OwnershipTransition, 3 = LeaderConfiguration
+  uint32 kind = 1;
+  bytes payload = 2;
+}
+
+message SupervisorControlPlaneReply {
+  bool committed = 1;
+  uint64 index = 2;
+  uint64 term = 3;
+  string error = 4;
+  string leader_id = 5;
+  string leader_addr = 6;
+}
+
+message SupervisorSwitchoverRequest {
+  string target_node_id = 1;
+  string target_addr = 2;
+  uint64 timeout_ms = 3;
+}
+
+message SupervisorSwitchoverReply {
+  bool ok = 1;
+  uint64 new_term = 2;
+  string new_leader_id = 3;
+  string new_leader_addr = 4;
+  string error = 5;
+}
+
+message SupervisorStatusRequest {}
+
+message SupervisorStatusReply {
+  string node_id = 1;
+  // "data" or "witness"
+  string profile = 2;
+  // "primary", "replica", "witness", or "standalone"
+  string role = 3;
+  uint64 term = 4;
+  string leader_id = 5;
+  string leader_addr = 6;
+  uint64 commit_watermark = 7;
+  uint64 last_applied_lsn = 8;
+  uint64 lease_remaining_ms = 9;
+  uint64 control_plane_commit_index = 10;
+  uint32 peers_reachable = 11;
+  bool lease_valid = 12;
+  // Only for an authenticated operator observation, never a heartbeat.
+  optional bool ready_to_route = 13;
+  optional uint64 volume_total_bytes = 14;
+  optional uint64 volume_available_bytes = 15;
+}
+
+message ClusterPeerEndpoint {
+  string node_id = 1;
+  string grpc_addr = 2;
+  string http_addr = 3;
+  string redwire_addr = 4;
+  bool is_witness = 5;
+}
+
+message ClusterTopologyRange {
+  string collection = 1;
+  uint64 range_id = 2;
+  // "hash" or "ordered"
+  string shard_key_mode = 3;
+  uint32 slot_start = 4;
+  uint32 slot_end = 5;
+  string owner_id = 6;
+  string owner_grpc_addr = 7;
+  string owner_http_addr = 8;
+  string owner_redwire_addr = 9;
+  repeated string hot_mirror_replicas = 10;
+  uint64 ownership_epoch = 11;
+  uint64 catalog_version = 12;
+  string shard_column = 13;
+}
+
+message ClusterTopologyRequest {
+  // Optional filter to a single collection; empty returns all collections.
+  string collection = 1;
+}
+
+message ClusterTopologyReply {
+  string cluster_id = 1;
+  uint64 supervisor_term = 2;
+  uint64 catalog_version = 3;
+  string supervisor_leader_id = 4;
+  string supervisor_leader_addr = 5;
+  repeated ClusterPeerEndpoint peers = 6;
+  repeated ClusterTopologyRange ranges = 7;
+}
+
+message ClusterForwardRequest {
+  string sql = 1;
+  // Optional JSON-encoded array of parameter values.
+  bytes params_json = 2;
+  // Optional CommitPolicy name ("local", "quorum", "ack_n:1", "all").
+  string commit_policy = 3;
+  uint32 hop = 4;
+  string collection = 5;
+  uint64 expected_range_id = 6;
+  uint64 expected_epoch = 7;
+  // When true, execute locally across this node's owned ranges only (used for
+  // bounded scatter-gather read legs; never forwards further).
+  bool local_only = 8;
+  // Optional caller principal for audit/context propagation.
+  string principal = 9;
+  string tenant = 10;
+}
+
+message ClusterForwardReply {
+  bool ok = 1;
+  string statement_type = 2;
+  uint64 affected = 3;
+  // JSON-encoded array of row objects (`Vec<Map<String, Value>>`).
+  bytes rows_json = 4;
+  string bookmark = 5;
+  string error = 6;
+  // When non-empty, JSON-encoded `reddb_wire::MovedRedirect` indicating the
+  // target range moved to another owner/epoch.
+  bytes moved_json = 7;
+  // Owned range ids that contributed to this reply (for scatter-gather trace).
+  repeated uint64 served_ranges = 8;
+}
+
+message ClusterRangeBatchRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 term = 3;
+  uint64 ownership_epoch = 4;
+  string owner_id = 5;
+  // Legacy wire JSON-encoded `reddb_wire::replication::ChangeRecord` payloads.
+  repeated bytes change_records_json = 6;
+  // Compact framed binary `RDCB` batch (optionally zstd-compressed) carrying
+  // `ChangeRecord` payloads without JSON/hex overhead.
+  bytes change_records_binary = 7;
+  // When true, this batch belongs to a full fenced range snapshot backfill.
+  bool is_range_snapshot = 8;
+  // When true (first chunk of a range snapshot), evict stale local rows in this
+  // range before applying snapshot records so deleted keys never resurrect.
+  bool reset_range_before_apply = 9;
+  // When true (final chunk of a range snapshot), advance the mirror's applied
+  // LSN watermark to `snapshot_watermark_lsn` and drain queued post-snapshot LSNs.
+  bool snapshot_final = 10;
+  // Owner range LSN watermark captured atomically when the snapshot began.
+  uint64 snapshot_watermark_lsn = 11;
+}
+
+message ClusterRangeBatchReply {
+  bool accepted = 1;
+  uint64 range_applied_lsn = 2;
+  bool fenced = 3;
+  string error = 4;
+}
+
+message ClusterDdlSyncRequest {
+  string collection = 1;
+  string sql = 2;
+  string shard_column = 3;
+  string origin_node_id = 4;
+}
+
+message ClusterDdlSyncReply {
+  bool ok = 1;
+  string error = 2;
+}
+
+message ClusterBulkForwardRequest {
+  string collection = 1;
+  bytes bulk_binary_payload = 2;
+  bool prevalidated = 3;
+  string commit_policy = 4;
+  uint32 hop = 5;
+  // Alternative to bulk_binary_payload. Older owners reject the empty row payload.
+  ClusterMetricsWrite metrics = 6;
+}
+
+message ClusterMetricsWrite {
+  string tenant = 1;
+  string namespace = 2;
+  bytes snappy_write_request = 3;
+}
+
+message ClusterBulkForwardReply {
+  bool ok = 1;
+  uint64 inserted = 2;
+  string error = 3;
+  bytes moved_json = 4;
+  // Invalid samples must not be retried as transient transport failures.
+  bool invalid_request = 5;
+}
+
+message ClusterBackfillRangeRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string target_node_id = 3;
+  string target_grpc_addr = 4;
+  // When set, only the current owner may replace this mirror after backfill.
+  string replace_mirror_id = 5;
+  uint64 expected_catalog_version = 6;
+}
+
+message ClusterBackfillRangeReply {
+  bool ok = 1;
+  uint64 records_sent = 2;
+  uint64 snapshot_lsn = 3;
+  string error = 4;
+  // Older peers perform a plain backfill and leave this false.
+  bool mirror_replaced = 5;
+}
+
+message ClusterArchiveShardStoreRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string archive_id = 3;
+  uint32 shard_index = 4;
+  bytes shard_file_bytes = 5;
+}
+
+message ClusterArchiveShardStoreReply {
+  bool ok = 1;
+  uint64 bytes_written = 2;
+  string local_path = 3;
+  string error = 4;
+}
+
+message ClusterArchiveShardFetchRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string archive_id = 3;
+  uint32 shard_index = 4;
+}
+
+message ClusterArchiveShardFetchReply {
+  bool ok = 1;
+  bool found = 2;
+  bytes shard_file_bytes = 3;
+  string error = 4;
+}
+
+message ClusterArchiveShardDeleteRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string archive_id = 3;
+  uint32 shard_index = 4;
+}
+
+message ClusterArchiveShardDeleteReply {
+  bool ok = 1;
+  bool deleted = 2;
+  string error = 4;
+}
+
+message ClusterExportRangeArchiveRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+}
+
+message ClusterExportRangeArchiveReply {
+  bool ok = 1;
+  uint64 records_count = 2;
+  uint64 watermark_term = 3;
+  uint64 watermark_lsn = 4;
+  uint64 ownership_epoch = 5;
+  uint32 raw_crc32 = 6;
+  uint64 raw_bytes_len = 7;
+  bytes compressed_payload = 8;
+  string shard_column = 9;
+  string ddl_sql = 10;
+  string error = 11;
+}

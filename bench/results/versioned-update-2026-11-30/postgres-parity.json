@@ -1,0 +1,114 @@
+{
+  "original_setup": {
+    "aggregates": {
+      "both_command_different_tag": 8,
+      "both_command_same_tag": 61,
+      "both_error_different_state": 21,
+      "different_rows": 9,
+      "missing_relation": 75,
+      "red_rejected": 375,
+      "same_rows_different_metadata": 1,
+      "same_sqlstate": 4
+    },
+    "create_aggregate": {
+      "both_error_different_state": 13,
+      "different_result_kind": 4,
+      "pg_error_red_accepted": 2,
+      "red_rejected": 39,
+      "same_sqlstate": 1
+    },
+    "create_index": {
+      "both_command_different_tag": 61,
+      "both_command_same_tag": 47,
+      "both_error_different_state": 50,
+      "different_result_kind": 5,
+      "different_result_width": 12,
+      "missing_relation": 108,
+      "pg_error_red_accepted": 2,
+      "red_rejected": 395,
+      "same_sqlstate": 2
+    },
+    "create_misc": {
+      "both_command_different_tag": 6,
+      "both_command_same_tag": 30,
+      "different_result_width": 1,
+      "red_rejected": 51
+    },
+    "join": {
+      "both_command_different_tag": 38,
+      "both_command_same_tag": 104,
+      "both_error_different_state": 31,
+      "different_result_kind": 1,
+      "different_result_width": 2,
+      "missing_relation": 96,
+      "pg_error_red_accepted": 1,
+      "red_rejected": 652
+    },
+    "meta": {
+      "red_rejected": 1
+    },
+    "select_distinct": {
+      "both_command_different_tag": 3,
+      "both_command_same_tag": 25,
+      "different_rows": 4,
+      "missing_relation": 20,
+      "red_rejected": 41,
+      "same_rows_same_metadata": 8
+    },
+    "test_setup": {
+      "both_command_different_tag": 7,
+      "both_command_same_tag": 13,
+      "both_error_different_state": 1,
+      "red_rejected": 47
+    }
+  },
+  "portable_setup": {
+    "aggregates": {
+      "both_error_different_state": 7,
+      "red_rejected": 11,
+      "same_rows_different_metadata": 23,
+      "same_rows_same_metadata": 3,
+      "same_sqlstate": 7
+    },
+    "fixture": {
+      "both_command_different_tag": 5,
+      "both_command_same_tag": 90
+    },
+    "fixture_audit": {
+      "different_result_width": 5
+    },
+    "join": {
+      "red_rejected": 13,
+      "same_rows_different_metadata": 4
+    },
+    "meta": {
+      "red_rejected": 1
+    },
+    "probe_aggregates": {
+      "red_rejected": 5,
+      "same_rows_different_metadata": 4,
+      "same_rows_same_metadata": 3
+    },
+    "probe_distinct": {
+      "missing_relation": 1,
+      "red_rejected": 2,
+      "same_rows_different_metadata": 6,
+      "same_rows_same_metadata": 3
+    },
+    "probe_join": {
+      "red_rejected": 5,
+      "same_rows_different_metadata": 6,
+      "same_rows_same_metadata": 1
+    },
+    "select_distinct": {
+      "missing_relation": 1,
+      "red_rejected": 1,
+      "same_rows_different_metadata": 6,
+      "same_rows_same_metadata": 1
+    }
+  },
+  "postgres": "18.6",
+  "reddb": "1.43.19",
+  "reddb_binary_sha256": "cf27da4c2044c92924dd1d8f0d1c6aaa2f03852a3783561d8b46c4a78ab702a9",
+  "reddb_revision": "3ba44e0b392067a658405bfecdb0b481347c9b43"
+}

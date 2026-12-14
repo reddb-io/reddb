@@ -264,7 +264,7 @@ test('browser connect(?proto=pg) throws BROWSER_TRANSPORT_UNSUPPORTED', async ()
 // Functional: embedded URIs rejected with the shared wording.
 // ---------------------------------------------------------------------------
 
-for (const uri of ['memory://', 'file:///tmp/db', 'red:///var/data', 'red://:memory:']) {
+for (const uri of ['memory://', 'tmp://', 'file:///tmp/db', 'red:///var/data', 'red://:memory:']) {
   test(`browser connect(${uri}) rejects embedded with the shared wording`, async () => {
     await assert.rejects(
       connect(uri),

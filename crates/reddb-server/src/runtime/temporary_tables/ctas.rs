@@ -130,6 +130,7 @@ impl TemporaryTables {
         let mut result = engine.execute_create_table(sql, table)?;
         if !values.is_empty() {
             let insert = InsertQuery {
+                source: None,
                 table: table.name.clone(),
                 entity_type: InsertEntityType::Row,
                 columns: names,
@@ -214,6 +215,8 @@ fn ctas_column(
         sql_type,
         not_null: false,
         default: None,
+        default_current_timestamp: false,
+        identity: None,
         generated: None,
         check: None,
         compress: None,

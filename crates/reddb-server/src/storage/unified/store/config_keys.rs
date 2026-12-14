@@ -177,6 +177,7 @@ impl UnifiedStore {
         }
 
         self.publish_rows(RowPublication {
+            versioned_update: None,
             replacements: Vec::new(),
             inserts,
             deletes,
@@ -316,14 +317,14 @@ pub(crate) mod tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
                         ("value".to_string(), value),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
@@ -345,14 +346,14 @@ pub(crate) mod tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
                         ("value".to_string(), value),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         )
@@ -388,7 +389,7 @@ pub(crate) mod tests {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(
+                named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
                         ("value".to_string(), Value::text(value)),
@@ -398,7 +399,7 @@ pub(crate) mod tests {
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 schema: None,
             }),
         );
@@ -695,14 +696,14 @@ pub(crate) mod tests {
                 },
                 EntityData::Row(RowData {
                     columns: Vec::new(),
-                    named: Some(
+                    named: Some(Box::new(
                         [
                             ("key".to_string(), Value::text("red.auth.enabled")),
                             ("value".to_string(), Value::Boolean(true)),
                         ]
                         .into_iter()
                         .collect(),
-                    ),
+                    )),
                     schema: None,
                 }),
             )
@@ -730,6 +731,7 @@ pub(crate) mod tests {
             .prepare_and_publish_rows(|_, _| {
                 Ok((
                     RowPublication {
+                        versioned_update: None,
                         replacements: Vec::new(),
                         inserts: vec![
                             (

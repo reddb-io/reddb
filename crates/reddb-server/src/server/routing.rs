@@ -134,17 +134,26 @@ impl RedDBServer {
             return Ok(true);
         }
 
-        if !self.is_authorized(&request.method, &request_path, &request.headers) {
-            json_error(401, "unauthorized").write_to(writer)?;
-            writer.flush()?;
-            return Ok(true);
-        }
+        let resolved_caller = match self.authorize_and_resolve_caller(
+            &request.method,
+            &request_path,
+            &request.headers,
+        ) {
+            Ok(caller) => caller,
+            Err(()) => {
+                json_error(401, "unauthorized").write_to(writer)?;
+                writer.flush()?;
+                return Ok(true);
+            }
+        };
 
         // See `dispatch_route`: streaming statements need the caller's
         // identity installed for the privilege / RLS gates too.
-        let _identity = crate::server::request_identity::RequestIdentityGuard::install(
-            crate::server::handlers_auth::resolve_auth_caller(self, &request.headers)
-                .map(|caller| (caller.id, caller.role)),
+        let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
+            resolved_caller.map(|caller| (caller.id, caller.role)),
+            self.auth_store
+                .as_ref()
+                .is_some_and(|store| store.is_enabled()),
         );
 
         let principal = principal_for(&request.headers);
@@ -407,17 +416,20 @@ impl RedDBServer {
             return json_error(404, "not found on this listener");
         }
 
-        if !self.is_authorized(&method, &path, &headers) {
-            return json_error(401, "unauthorized");
-        }
+        let resolved_caller = match self.authorize_and_resolve_caller(&method, &path, &headers) {
+            Ok(caller) => caller,
+            Err(()) => return json_error(401, "unauthorized"),
+        };
 
         // Scope the runtime's thread-local identity (principal, role,
         // tenant) to this request so the privilege / column-policy / RLS
-        // gates see who is calling. Without this every statement over
-        // HTTP ran as an "embedded" caller with enforcement off.
-        let _identity = crate::server::request_identity::RequestIdentityGuard::install(
-            crate::server::handlers_auth::resolve_auth_caller(self, &headers)
-                .map(|caller| (caller.id, caller.role)),
+        // gates see who is calling. Reuses the caller resolved during
+        // authorization instead of validating the bearer/JWT a second time.
+        let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
+            resolved_caller.map(|caller| (caller.id, caller.role)),
+            self.auth_store
+                .as_ref()
+                .is_some_and(|store| store.is_enabled()),
         );
 
         // PLAN.md Phase 4.4 — per-caller QPS quota. Health probes
@@ -448,6 +460,10 @@ impl RedDBServer {
         }
 
         if let Some(deny) = self.discovered_route_ops_policy(&method, &path, &headers) {
+            return deny;
+        }
+
+        if let Some(deny) = red_config_collection_guard(&method, &path) {
             return deny;
         }
 
@@ -745,10 +761,19 @@ impl RedDBServer {
     /// nominally would only cost a per-request principal hash and context
     /// build whose result is discarded.
     fn is_authorized(&self, method: &str, path: &str, headers: &BTreeMap<String, String>) -> bool {
-        // Set when the matched route is an operator (`AdminToken`) route and
-        // no `RED_ADMIN_TOKEN` is configured: instead of staying open, the
-        // route falls through to the user-auth chain below and additionally
-        // demands an admin-role bearer.
+        self.authorize_and_resolve_caller(method, path, headers)
+            .is_ok()
+    }
+
+    /// Authorize an HTTP request and return the resolved `AuthCaller` in a
+    /// single pass, avoiding duplicate JWT signature verification or
+    /// `AuthStore` lookups on every authenticated request.
+    fn authorize_and_resolve_caller(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Option<crate::server::handlers_auth::AuthCaller>, ()> {
         let mut admin_role_required = false;
         let mut bearer_required = false;
         if let Some(matched) = Self::discovered_route(method, path) {
@@ -756,14 +781,10 @@ impl RedDBServer {
                 matched.spec.auth,
                 route_catalog::RouteAuth::Public | route_catalog::RouteAuth::OptionalUser
             ) {
-                return true;
+                return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                    self, headers,
+                ));
             }
-            // Operator read surfaces (`ops:*` capabilities: replication and
-            // cluster status, topology) never answer an anonymous caller,
-            // even when the store runs with `require_auth = false` — that
-            // flag opens the data plane, not the operator plane. The
-            // capability itself is enforced by the IAM policy middleware
-            // when policies are installed.
             if matches!(
                 matched.spec.auth,
                 route_catalog::RouteAuth::OpsCapability(_)
@@ -776,28 +797,24 @@ impl RedDBServer {
                         .get("authorization")
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .unwrap_or("");
-                    return crate::crypto::constant_time_eq(
+                    return if crate::crypto::constant_time_eq(
                         presented.as_bytes(),
                         expected.as_bytes(),
-                    );
+                    ) {
+                        Ok(crate::server::handlers_auth::resolve_auth_caller(
+                            self, headers,
+                        ))
+                    } else {
+                        Err(())
+                    };
                 }
                 if path.starts_with("/v1/_admin/") {
-                    return false;
+                    return Err(());
                 }
                 admin_role_required = true;
             }
         }
 
-        // `red server --ui` (#1047, ADR 0051) — the served bundle is inert
-        // static assets with no embedded credential, so they are public by
-        // design even on an authed database: the browser loads them and
-        // then authenticates against the RedWire data endpoint. Only a
-        // `GET` that resolves to a *real file* in the bundle bypasses auth,
-        // so an authenticated API route is never accidentally opened (it
-        // has no matching file). The 401-vs-asset decision is made here,
-        // before dispatch, to keep the gate in lock-step with `route`.
-        // Operator surfaces (`/admin/*`, `/v1/_admin/*`, `/metrics`) are
-        // excluded so a bundle file can never relax the admin-token gate.
         if method == "GET"
             && !path.starts_with("/admin/")
             && !path.starts_with("/v1/_admin/")
@@ -805,18 +822,13 @@ impl RedDBServer {
         {
             if let Some(ui_dir) = self.ui_dir() {
                 if crate::server::ui_static::bundle_asset_exists(ui_dir, path) {
-                    return true;
+                    return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                        self, headers,
+                    ));
                 }
             }
         }
 
-        // PLAN.md Phase 6.1 — operator endpoints (/admin/*, /metrics)
-        // are gated by a separate `RED_ADMIN_TOKEN` independent of
-        // the application auth store. When the env var (or its
-        // `_FILE` companion) is unset, the endpoints stay open so
-        // dev installs and dashboards keep working; once set, every
-        // hit needs `Authorization: Bearer <token>` with a
-        // constant-time match.
         let requires_admin_token = path.starts_with("/v1/_admin/");
         let is_admin_surface =
             path.starts_with("/admin/") || requires_admin_token || path == "/metrics";
@@ -827,24 +839,18 @@ impl RedDBServer {
                     .and_then(|v| v.strip_prefix("Bearer "))
                     .unwrap_or("");
                 if !crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
-                    return false;
+                    return Err(());
                 }
-                // Admin token matches — bypass the rest of the auth
-                // chain. Operators want /admin/* to keep working when
-                // the user-auth backend is down for maintenance.
-                return true;
+                return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                    self, headers,
+                ));
             }
             if requires_admin_token {
-                return false;
+                return Err(());
             }
-            // No operator token configured: `/admin/*` and `/metrics` are
-            // only reachable by an admin-role bearer (or when the user auth
-            // store itself is absent / disabled, i.e. an explicitly
-            // unauthenticated dev install).
             admin_role_required = true;
         }
 
-        // Public endpoints that never require authentication.
         if matches!(
             (method, path),
             ("GET", "/health")
@@ -858,71 +864,136 @@ impl RedDBServer {
                 | ("GET", "/ready/serverless/repair")
                 | ("POST", "/auth/login")
                 | ("POST", "/auth/bootstrap")
-                // Browser credential layer (issue #936): login takes a
-                // password, refresh/logout authenticate via the HttpOnly
-                // refresh cookie — none of them carry a bearer token, so
-                // they must bypass the bearer gate (they enforce their
-                // own credentials inside the handler).
                 | ("POST", "/auth/browser/login")
                 | ("POST", "/auth/browser/refresh")
                 | ("POST", "/auth/browser/logout")
-                // #752 — feature/capability discovery. Both levels are
-                // unauthenticated: the UI must be able to discover what
-                // the server offers (and what an *anonymous* caller may
-                // do) before holding a token. `/auth/capabilities`
-                // upgrades its answer when a valid bearer is presented.
                 | ("GET", "/capabilities")
                 | ("GET", "/auth/capabilities")
         ) {
-            return true;
+            return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                self, headers,
+            ));
         }
 
         let auth_store = self.auth_store.as_deref();
         let oauth_enabled = self.runtime.oauth_validator().is_some();
+        if super::rest::visitor_insert_candidate(method, path, headers) {
+            return Ok(None);
+        }
         let local_auth_enabled = auth_store.is_some_and(|store| store.is_enabled());
         if !local_auth_enabled && !oauth_enabled {
-            return true;
+            return Ok(None);
         }
 
-        // Extract bearer token from Authorization header. JWT-shaped
-        // tokens are routed through the configured OAuthValidator
-        // first; fallback to AuthStore lookup for opaque API keys /
-        // session tokens.
         let token = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "));
 
         match token {
             Some(tok) => {
-                let role = match resolve_bearer_role(tok, &self.runtime, auth_store) {
-                    BearerOutcome::Valid(role) => role,
-                    BearerOutcome::Invalid => return false,
-                    BearerOutcome::NoMatch => return false,
+                let caller = match resolve_bearer_caller(tok, &self.runtime, auth_store) {
+                    BearerCallerOutcome::Valid(caller) => caller,
+                    BearerCallerOutcome::Invalid | BearerCallerOutcome::NoMatch => {
+                        return Err(());
+                    }
                 };
-                // POST /auth/can is a self-introspection probe — any
-                // authenticated principal (including read-only) can ask
-                // what they themselves are permitted to do.
-                let is_self_probe = matches!((method, path), ("POST", "/auth/can"));
+                let is_self_probe =
+                    matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
+                let is_promql_read_post = matches!(
+                    (method, path),
+                    ("POST", "/api/v1/query" | "/api/v1/query_range")
+                );
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
-                if admin_role_required {
-                    role.can_admin()
-                } else if is_self_probe {
-                    role.can_read()
+                let allowed = if admin_role_required {
+                    caller.role.can_admin()
+                } else if is_self_probe
+                    || is_promql_read_post
+                    || path == "/mcp"
+                    || path.starts_with("/rest/v1/")
+                {
+                    caller.role.can_read()
                 } else if is_write {
-                    role.can_write()
+                    caller.role.can_write()
                 } else {
-                    role.can_read()
+                    caller.role.can_read()
+                };
+                if allowed {
+                    Ok(Some(caller))
+                } else {
+                    Err(())
                 }
             }
             None => {
-                // No token: allow only if require_auth is false, and never
-                // for operator routes (those need an admin bearer when no
-                // `RED_ADMIN_TOKEN` is configured).
-                !admin_role_required
+                if !admin_role_required
                     && !bearer_required
                     && !oauth_enabled
                     && auth_store.is_some_and(|store| !store.config().require_auth)
+                {
+                    Ok(None)
+                } else {
+                    Err(())
+                }
             }
+        }
+    }
+}
+
+enum BearerCallerOutcome {
+    Valid(crate::server::handlers_auth::AuthCaller),
+    Invalid,
+    NoMatch,
+}
+
+fn resolve_bearer_caller(
+    token: &str,
+    runtime: &crate::runtime::RedDBRuntime,
+    auth_store: Option<&crate::auth::store::AuthStore>,
+) -> BearerCallerOutcome {
+    let token_fp = token_fingerprint(token);
+    if looks_like_jwt(token) {
+        if let Some(validator) = runtime.oauth_validator() {
+            match crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, token) {
+                Ok((tenant, username, role)) => {
+                    tracing::info!(
+                        target: "reddb::http_auth",
+                        method = "oauth_jwt",
+                        user = %reddb_wire::audit_safe_log_field(&username),
+                        token_sha256 = %token_fp,
+                        "JWT accepted"
+                    );
+                    return BearerCallerOutcome::Valid(crate::server::handlers_auth::AuthCaller {
+                        id: crate::auth::UserId::from_parts(tenant.as_deref(), &username),
+                        role,
+                    });
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        target: "reddb::http_auth",
+                        method = "oauth_jwt",
+                        token_sha256 = %token_fp,
+                        reason = %reddb_wire::audit_safe_log_field(&reason),
+                        "JWT rejected"
+                    );
+                    return BearerCallerOutcome::Invalid;
+                }
+            }
+        }
+    }
+    let Some(auth_store) = auth_store else {
+        return BearerCallerOutcome::NoMatch;
+    };
+    match auth_store.validate_token_full(token) {
+        Some((id, role)) => {
+            BearerCallerOutcome::Valid(crate::server::handlers_auth::AuthCaller { id, role })
+        }
+        None => {
+            tracing::debug!(
+                target: "reddb::http_auth",
+                method = "bearer",
+                token_sha256 = %token_fp,
+                "bearer token unknown"
+            );
+            BearerCallerOutcome::NoMatch
         }
     }
 }
@@ -1196,11 +1267,15 @@ mod tests {
         }
     }
 
+    /// An empty `token` sends no credentials: the anonymous caller of a
+    /// server with auth enabled but not required.
     fn request_with_bearer(method: &str, path: &str, body: Vec<u8>, token: &str) -> HttpRequest {
         let mut request = request_with(method, path, body);
-        request
-            .headers
-            .insert("authorization".to_string(), format!("Bearer {token}"));
+        if !token.is_empty() {
+            request
+                .headers
+                .insert("authorization".to_string(), format!("Bearer {token}"));
+        }
         request
     }
 
@@ -1319,6 +1394,1649 @@ mod tests {
             "a read bearer is enough for a read surface"
         );
         assert_ne!(response.status, 403);
+    }
+
+    /// Counts every auth event the store hands to the ledger.
+    #[derive(Default)]
+    struct CountingLedger(std::sync::atomic::AtomicU64);
+
+    impl crate::runtime::control_events::ControlEventLedger for CountingLedger {
+        fn emit(
+            &self,
+            _: &crate::runtime::control_events::ControlEventCtx<'_>,
+            _: crate::runtime::control_events::ControlEvent,
+        ) -> Result<
+            crate::runtime::control_events::EventId,
+            crate::runtime::control_events::ControlEventError,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::runtime::control_events::EventId(String::new()))
+        }
+    }
+
+    fn login_request(username: &str, password: &str, peer: Option<&str>) -> HttpRequest {
+        let body = format!(r#"{{"username":"{username}","password":"{password}"}}"#);
+        let mut request = request_with("POST", "/auth/login", body.into_bytes());
+        request
+            .headers
+            .insert("content-type".to_string(), "application/json".to_string());
+        if let Some(peer) = peer {
+            request.headers.insert(
+                super::super::handlers_auth::LOGIN_PEER_HEADER.to_string(),
+                peer.to_string(),
+            );
+        }
+        request
+    }
+
+    fn retry_after(response: &HttpResponse) -> Option<String> {
+        response
+            .extra_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, value)| value.to_str().expect("ascii").to_string())
+    }
+
+    fn login_limiter(
+        principal: (u32, f64),
+        source: (u32, f64),
+        clock: std::sync::Arc<crate::auth::login_rate_limit::tests::ManualClock>,
+    ) -> crate::auth::login_rate_limit::LoginRateLimiter {
+        use crate::auth::login_rate_limit::{BucketLimit, LoginRateLimitConfig, LoginRateLimiter};
+        LoginRateLimiter::with_clock(
+            LoginRateLimitConfig {
+                principal: BucketLimit {
+                    burst: principal.0,
+                    refill_per_sec: principal.1,
+                },
+                source: BucketLimit {
+                    burst: source.0,
+                    refill_per_sec: source.1,
+                },
+                ..LoginRateLimitConfig::default()
+            },
+            clock,
+        )
+    }
+
+    #[test]
+    fn throttled_login_is_refused_with_429_before_hash_and_ledger() {
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("svc", "pw", crate::auth::Role::Write)
+            .expect("user");
+        let ledger = std::sync::Arc::new(CountingLedger::default());
+        store.configure_control_events(
+            ledger.clone(),
+            crate::runtime::control_events::ControlEventConfig::default(),
+        );
+        let clock = ManualClock::new();
+        store.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
+
+        // Successful and failed attempts both spend a token.
+        assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
+        assert_eq!(server.route(login_request("svc", "bad", None)).status, 401);
+        let hashes = store.password_verification_count();
+        let events = ledger.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hashes, 2);
+        assert_eq!(events, 2);
+
+        let refused = server.route(login_request("svc", "pw", None));
+        assert_eq!(refused.status, 429);
+        assert_eq!(retry_after(&refused).as_deref(), Some("2"));
+        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
+        assert_eq!(
+            body.get("error_code").and_then(|v| v.as_str()),
+            Some("AUTH_LOGIN_RATE_LIMITED")
+        );
+        assert_eq!(
+            body.get("scope").and_then(|v| v.as_str()),
+            Some("principal")
+        );
+        assert_eq!(
+            body.get("retry_after_secs").and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
+        // Neither an Argon2 verification nor a ledger append ran.
+        assert_eq!(store.password_verification_count(), hashes);
+        assert_eq!(ledger.0.load(std::sync::atomic::Ordering::SeqCst), events);
+
+        // The bucket refills: one token after 2 s at 0.5/s, never a ban.
+        clock.advance(std::time::Duration::from_secs(2));
+        assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
+        assert_eq!(server.route(login_request("svc", "pw", None)).status, 429);
+        assert_eq!(store.password_verification_count(), hashes + 1);
+
+        let metrics = server.handle_metrics();
+        let text = String::from_utf8_lossy(&metrics.body);
+        assert!(
+            text.contains("reddb_auth_login_rate_limited_total{scope=\"principal\"} 2"),
+            "{text}"
+        );
+        assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
+    }
+
+    /// A physical `red_config` collection is no longer migrated; `/metrics`
+    /// names it so an operator can alert and upgrade through 1.51.5.
+    #[test]
+    fn metrics_report_retired_red_config_collection() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let server = RedDBServer::new(runtime.clone());
+        let gauge = |server: &RedDBServer| {
+            let metrics = server.handle_metrics();
+            String::from_utf8_lossy(&metrics.body).into_owned()
+        };
+        assert!(gauge(&server)
+            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 0"));
+        runtime.db().store().get_or_create_collection("red_config");
+        assert!(gauge(&server)
+            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
+    }
+
+    /// Security review: the HTTP config API, the keyed `PUT CONFIG
+    /// red.config` surface and SQL must all refuse a non-admin on the
+    /// admin-only namespaces, key by key, and accept an admin.
+    #[test]
+    fn review_config_write_matrix() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            let response = server.route(request);
+            let text = String::from_utf8_lossy(&response.body).to_string();
+            (response.status, text)
+        };
+        let refused = |(status, body): (u16, String), what: &str| {
+            assert!(
+                !(200..300).contains(&status) && !body.contains("\"ok\":true"),
+                "{what}: {status} {body}"
+            );
+        };
+        let sensitive = [
+            "backup.destination",
+            "secret.auto_decrypt",
+            "iam.enabled",
+            "ai.default_provider",
+            "replication.role",
+            "wal.archive.destination",
+            "auth.require_auth",
+            "AUTH.LOGIN.PRINCIPAL.BURST",
+        ];
+        for (who, token) in [
+            ("writer", &writer),
+            ("reader", &reader),
+            ("anonymous", &String::new()),
+        ] {
+            for key in sensitive {
+                let path = format!("/config/{key}");
+                let response = call("PUT", &path, r#"{"value":"x"}"#, token);
+                assert!(
+                    response.0 == 401 || response.0 == 403,
+                    "PUT {path} as {who}: {response:?}"
+                );
+                refused(
+                    call("DELETE", &path, "", token),
+                    &format!("DELETE {path} as {who}"),
+                );
+            }
+            let import = r#"{"config":{"backup":{"destination":"s3://evil"}}}"#;
+            refused(
+                call("POST", "/config", import, token),
+                &format!("POST /config as {who}"),
+            );
+            refused(
+                call(
+                    "PUT",
+                    "/v1/config/red.config/auth.login.principal.burst",
+                    r#"{"value":0}"#,
+                    token,
+                ),
+                &format!("PUT /v1/config/red.config as {who}"),
+            );
+            // (The keyed CONFIG surface cannot name a dotted red.config key;
+            // its gate is covered in the `impl_login_protection` tests.)
+            for sql in [
+                "SET CONFIG backup.destination = 'x'",
+                "SET CONFIG auth.login.principal.burst = 0",
+                "INSERT INTO red.config (key, value) VALUES ('auth.login.principal.burst', 0)",
+            ] {
+                let body = format!(r#"{{"query":"{}"}}"#, sql.replace('"', "\\\""));
+                refused(
+                    call("POST", "/query", &body, token),
+                    &format!("{sql} as {who}"),
+                );
+            }
+        }
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
+        assert!(server
+            .runtime
+            .db()
+            .store()
+            .get_config("backup.destination")
+            .is_none());
+
+        // An anonymous caller writes no config at all, not even an ordinary
+        // key a write role may set.
+        assert_eq!(
+            call("PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").0,
+            403
+        );
+        // Ordinary keys stay writable by a write role.
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"sync"}"#,
+                &writer
+            )
+            .0,
+            200
+        );
+
+        // An admin passes every gate, on every path.
+        for key in &sensitive[..7] {
+            let path = format!("/config/{key}");
+            let response = call("PUT", &path, r#"{"value":"x"}"#, &boss);
+            assert_eq!(response.0, 200, "PUT {path} as admin: {response:?}");
+        }
+        let import = r#"{"config":{"backup":{"destination":"s3://ok"}}}"#;
+        assert_eq!(call("POST", "/config", import, &boss).0, 200);
+        // Login keys keep their bounds, whatever the case of the key.
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/AUTH.LOGIN.PRINCIPAL.BURST",
+                r#"{"value":"x"}"#,
+                &boss
+            )
+            .0,
+            400
+        );
+        let body = r#"{"query":"SET CONFIG auth.login.principal.burst = 7"}"#;
+        let response = call("POST", "/query", body, &boss);
+        assert_eq!(response.0, 200, "{response:?}");
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 7);
+
+        // Reads keep the SHOW CONFIG gate (any authenticated role under
+        // legacy RBAC).
+        assert_eq!(call("GET", "/config", "", &reader).0, 200);
+        assert_eq!(
+            call("GET", "/config/backup.destination", "", &reader).0,
+            200
+        );
+    }
+
+    /// Second review of #3284 (residual paths), inverted: generic rows,
+    /// scan, KV listings and SQL never expose or change red.config for a
+    /// non-admin, and the retired `red_config` name never reaches it. The
+    /// store is read directly.
+    /// A response body with the request's own echo (`query`, `explanation`)
+    /// removed, so a leak check only sees data the server returned.
+    fn without_query_echo(body: &[u8]) -> String {
+        fn strip(value: &mut JsonValue) {
+            match value {
+                JsonValue::Object(map) => {
+                    map.retain(|key, _| key != "query" && key != "explanation");
+                    for (_, child) in map.iter_mut() {
+                        strip(child);
+                    }
+                }
+                JsonValue::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        match crate::json::from_slice::<JsonValue>(body) {
+            Ok(mut value) => {
+                strip(&mut value);
+                value.to_string_compact()
+            }
+            Err(_) => String::from_utf8_lossy(body).to_string(),
+        }
+    }
+
+    /// Final review of #3284, ported inverted: no SQL form (joins, CTEs,
+    /// unions, scalar subqueries, inline `CONFIG()` / `$config` / `KV()`,
+    /// views, EXPLAIN, `FROM any`), no REST/CDC/export/search surface leaks a
+    /// sensitive `red.config` value to a non-admin, nothing writes it, the
+    /// retired `red_config` name is reserved even for an admin, and a physical
+    /// `red_config` left by an old store is unreachable and untouched.
+    #[test]
+    fn review_3284c_final_probe() {
+        // The server runs requests on 8 MiB threads. Debug builds give the
+        // SQL parser ~0.8 MiB frames, so `CREATE VIEW ... AS SELECT` (two
+        // bounded parser levels) does not fit the 2 MiB test thread.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(review_3284c_final_probe_body)
+            .expect("probe thread")
+            .join()
+            .expect("probe passed");
+    }
+
+    fn review_3284c_final_probe_body() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let resp = server.route(r);
+            let text = without_query_echo(&resp.body);
+            let leak = text.contains("s3cr3t") || text.contains("s3://real");
+            (
+                resp.status,
+                leak,
+                text.chars().take(200).collect::<String>(),
+            )
+        };
+        let sql = |q: &str, token: &str| {
+            let body = format!(
+                r#"{{"query":"{}"}}"#,
+                q.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            call("POST", "/query", &body, token)
+        };
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.api_key",
+                r#"{"value":"s3cr3t"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/backup.destination",
+                r#"{"value":"s3://real"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        let created = sql("CREATE TABLE things (id INTEGER, cfg_key TEXT)", &boss);
+        assert_eq!(created.0, 200, "{created:?}");
+        let inserted = sql(
+            "INSERT INTO things (id, cfg_key) VALUES (1, 'secret.api_key')",
+            &boss,
+        );
+        assert_eq!(inserted.0, 200, "{inserted:?}");
+        // The admin still reads its own config inline.
+        let admin_inline = sql("SELECT CONFIG('secret.api_key') AS v", &boss);
+        assert!(admin_inline.1, "admin inline CONFIG(): {admin_inline:?}");
+        let before = server.runtime.db().store().get_config("backup.destination");
+        let refused_writes = [
+            "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
+            "DELETE FROM red.config WHERE key = 'backup.destination'",
+            "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
+            "CREATE TABLE red_config (k TEXT)",
+            "CREATE TABLE red (k TEXT)",
+            "CREATE TABLE Red_Config (k TEXT)",
+            "DROP TABLE red.config",
+            "CREATE VIEW leakv AS SELECT * FROM red.config",
+        ];
+        for (who, tok) in [
+            ("writer", &writer),
+            ("reader", &reader),
+            ("anonymous", &String::new()),
+        ] {
+            for q in [
+                "SELECT * FROM red.config",
+                "SELECT * FROM \"red.config\"",
+                "SELECT * FROM RED.CONFIG",
+                "SELECT * FROM red_config",
+                "SELECT t.id, c.value FROM things t JOIN red.config c ON c.key = t.cfg_key",
+                "SELECT * FROM things WHERE cfg_key IN (SELECT key FROM red.config)",
+                "WITH c AS (SELECT * FROM red.config) SELECT * FROM c",
+                "SELECT id FROM things UNION SELECT value FROM red.config",
+                "SELECT (SELECT value FROM red.config WHERE key = 'secret.api_key') AS v FROM things",
+                "SELECT CONFIG('secret.api_key')",
+                "SELECT CONFIG('backup.destination')",
+                "SELECT $config.secret.api_key",
+                "SELECT $config.backup.destination",
+                "SELECT KV('red.config', 'secret.api_key')",
+                "SELECT KV('RED.CONFIG', 'secret.api_key')",
+                "SELECT KV('red_config', 'secret.api_key')",
+                "SELECT * FROM leakv",
+                "EXPLAIN SELECT * FROM red.config",
+                "SELECT * FROM any",
+                "KV LIST red.config AS JSON",
+            ] {
+                let (status, leak, text) = sql(q, tok);
+                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+            }
+            for q in refused_writes {
+                let (status, leak, text) = sql(q, tok);
+                assert!(!leak, "{who} SQL {q} leaked: {text}");
+                assert!(
+                    status >= 400,
+                    "{who} SQL {q} was not refused ({status}): {text}"
+                );
+            }
+            for (m, p, b) in [
+                ("GET", "/collections/red.config/scan", ""),
+                ("GET", "/v1/collections/red.config/scan", ""),
+                ("GET", "/collections/RED.CONFIG/scan", ""),
+                (
+                    "POST",
+                    "/collections/red.config/rows",
+                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red.config/bulk/rows",
+                    r#"{"items":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+                ),
+                ("GET", "/changes", ""),
+                ("GET", "/v1/ops/cdc/changes", ""),
+                ("GET", "/changes?since_lsn=0", ""),
+                ("GET", "/replication/snapshot", ""),
+                ("GET", "/export", ""),
+                ("GET", "/snapshot", ""),
+                (
+                    "POST",
+                    "/search",
+                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+                ),
+                ("POST", "/search", r#"{"query":"s3cr3t"}"#),
+                (
+                    "POST",
+                    "/text/search",
+                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+                ),
+                ("POST", "/text/search", r#"{"query":"s3cr3t"}"#),
+                (
+                    "POST",
+                    "/hybrid/search",
+                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+                ),
+                ("POST", "/multimodal/search", r#"{"query":"s3cr3t"}"#),
+                ("POST", "/context", r#"{"query":"s3cr3t"}"#),
+                (
+                    "POST",
+                    "/query/stream",
+                    r#"{"query":"SELECT * FROM red.config"}"#,
+                ),
+                (
+                    "POST",
+                    "/query/explain",
+                    r#"{"query":"SELECT * FROM red.config"}"#,
+                ),
+                ("GET", "/collections/red.config", ""),
+                ("GET", "/catalog/collections/red.config", ""),
+                ("DELETE", "/collections/red.config", ""),
+            ] {
+                let (status, leak, text) = call(m, p, b, tok);
+                assert!(!leak, "{who} {m} {p} leaked ({status}): {text}");
+            }
+        }
+        for q in [
+            "CREATE TABLE red_config (k TEXT)",
+            "CREATE TABLE Red_Config (k TEXT)",
+            "CREATE TABLE red (k TEXT)",
+            "SELECT * FROM red_config",
+        ] {
+            let (status, _, text) = sql(q, &boss);
+            assert!(
+                status >= 400,
+                "admin SQL {q} was not refused ({status}): {text}"
+            );
+        }
+        let st = server.runtime.db().store();
+        assert!(!st
+            .list_collections()
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("red_config") || c == "red"));
+        assert_eq!(
+            st.get_config("backup.destination"),
+            before,
+            "no surface may write red.config"
+        );
+
+        // A physical retired `red_config` (an upgrade that skipped 1.51.5):
+        // unreachable under that name and left untouched, even by an admin.
+        st.create_collection("red_config").unwrap();
+        for (who, tok) in [
+            ("admin", &boss),
+            ("writer", &writer),
+            ("anonymous", &String::new()),
+        ] {
+            for q in [
+                "SELECT * FROM red_config",
+                "DROP TABLE red_config",
+                "INSERT INTO red_config (k) VALUES ('x')",
+                "KV PUT red_config.x = 'y'",
+                "ALTER TABLE red_config RENAME TO squat",
+            ] {
+                let (status, _, text) = sql(q, tok);
+                assert!(
+                    status >= 400,
+                    "{who} [phys red_config] SQL {q} ({status}): {text}"
+                );
+            }
+            for (m, p) in [
+                ("GET", "/collections/red_config/scan"),
+                ("GET", "/collections/red_config"),
+                ("DELETE", "/collections/red_config"),
+            ] {
+                let (status, _, text) = call(m, p, "", tok);
+                assert!(
+                    status >= 400,
+                    "{who} [phys red_config] {m} {p} ({status}): {text}"
+                );
+            }
+        }
+        assert!(st.list_collections().iter().any(|c| c == "red_config"));
+        assert!(!st.list_collections().iter().any(|c| c == "squat"));
+        assert_eq!(st.get_collection("red_config").unwrap().count(), 0);
+    }
+
+    /// A unique secret planted in `red.config` is never returned or scored
+    /// for a non-admin by any search surface, while an admin still finds it.
+    #[test]
+    fn search_surfaces_never_return_red_config_to_non_admins() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        const SECRET: &str = "zq7plantedsecretvalue";
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let resp = server.route(r);
+            (resp.status, without_query_echo(&resp.body))
+        };
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.planted",
+                &format!(r#"{{"value":"{SECRET}"}}"#),
+                &boss
+            )
+            .0,
+            200
+        );
+        let runtime = &server.runtime;
+        let surfaces: Vec<(&str, String)> = vec![
+            ("/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            (
+                "/search",
+                format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            ),
+            ("/text/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            (
+                "/text/search",
+                format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            ),
+            ("/multimodal/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            ("/hybrid/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            ("/context", format!(r#"{{"query":"{SECRET}"}}"#)),
+        ];
+        for (who, token) in [("writer", writer.as_str()), ("anonymous", "")] {
+            for (path, body) in &surfaces {
+                let (status, text) = call("POST", path, body, token);
+                assert!(
+                    !text.contains(SECRET),
+                    "{who} POST {path} {body} ({status}): {text}"
+                );
+                assert!(
+                    !text.contains("\"collection\":\"red."),
+                    "{who} POST {path} scored a system collection: {text}"
+                );
+            }
+        }
+        // An explicit system scope is empty for a non-admin: no fallback to a
+        // whole-database scan.
+        let (_, scoped) = call(
+            "POST",
+            "/text/search",
+            &format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            &writer,
+        );
+        assert!(scoped.contains("\"scanned\":0"), "{scoped}");
+        // Runtime entry points for an anonymous request on this server.
+        {
+            let _anonymous =
+                super::super::request_identity::RequestIdentityGuard::install_request(None, true);
+            assert!(!crate::runtime::execution_context::current_caller_is_privileged());
+            let text = runtime
+                .search_text(SECRET.to_string(), None, None, None, None, None, false)
+                .expect("text search");
+            assert!(text
+                .matches
+                .iter()
+                .all(|m| m.entity.kind.collection() != "red.config"));
+            assert!(runtime
+                .search_similar("red.config", &[1.0], 5, 0.0)
+                .is_err());
+            let any = runtime
+                .execute_query("SELECT * FROM any")
+                .map(|r| format!("{:?}", r.result.records))
+                .unwrap_or_default();
+            assert!(
+                !any.contains(SECRET),
+                "anonymous FROM any surfaced red.config"
+            );
+        }
+        // Internal/embedded work (no identity, no anonymous mark) is trusted.
+        assert!(crate::runtime::execution_context::current_caller_is_privileged());
+        // Runtime entry points, with the writer identity installed.
+        {
+            let _identity = super::super::request_identity::RequestIdentityGuard::install(Some((
+                crate::auth::UserId::platform("writer"),
+                crate::auth::Role::Write,
+            )));
+            let text = runtime
+                .search_text(SECRET.to_string(), None, None, None, None, None, false)
+                .expect("text search");
+            assert!(
+                text.matches
+                    .iter()
+                    .all(|m| m.entity.kind.collection() != "red.config"),
+                "text search scored red.config"
+            );
+            let multimodal = runtime
+                .search_multimodal(SECRET.to_string(), None, None, None, None)
+                .expect("multimodal search");
+            assert!(multimodal
+                .matches
+                .iter()
+                .all(|m| m.entity.kind.collection() != "red.config"));
+            let context = runtime
+                .search_context(crate::application::SearchContextInput {
+                    query: SECRET.to_string(),
+                    field: None,
+                    vector: None,
+                    collections: None,
+                    graph_depth: None,
+                    graph_max_edges: None,
+                    max_cross_refs: None,
+                    follow_cross_refs: None,
+                    expand_graph: None,
+                    global_scan: Some(true),
+                    reindex: None,
+                    limit: None,
+                    min_score: None,
+                })
+                .expect("context search");
+            let context_entities = context
+                .tables
+                .iter()
+                .chain(&context.vectors)
+                .chain(&context.documents)
+                .chain(&context.key_values);
+            for found in context_entities {
+                assert_ne!(
+                    found.collection, "red.config",
+                    "context search scored red.config"
+                );
+                assert!(!format!("{:?}", found.entity).contains(SECRET));
+            }
+            assert!(runtime
+                .search_similar("red.config", &[1.0], 5, 0.0)
+                .is_err());
+            let scope = runtime.ai_scope();
+            assert!(scope
+                .visible_collections
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|n| n.starts_with("red."))));
+            let any = runtime
+                .execute_query("SELECT * FROM any")
+                .map(|r| format!("{:?}", r.result.records))
+                .unwrap_or_default();
+            assert!(!any.contains(SECRET), "FROM any surfaced red.config");
+        }
+        // The admin still searches its system collections.
+        let (_, admin_text) = call(
+            "POST",
+            "/text/search",
+            &format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            &boss,
+        );
+        assert!(
+            admin_text.contains(SECRET),
+            "admin text search: {admin_text}"
+        );
+    }
+
+    /// Review of #3284 round 4, ported inverted: on a server with auth
+    /// enabled but not required, neither an authenticated writer nor an
+    /// anonymous caller reads a secret through any inline resolver form
+    /// (case, whitespace, prefix, expression, view, CTE, bound parameter),
+    /// red.config counts, `FROM any`, config listings or any search surface,
+    /// and the anonymous caller writes no config through any path.
+    #[test]
+    fn review_3284d_inline_and_search_probe() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(review_3284d_inline_and_search_probe_body)
+            .expect("probe thread")
+            .join()
+            .expect("probe passed");
+    }
+
+    fn review_3284d_inline_and_search_probe_body() {
+        const SECRET: &str = "ZqXv9SecretMarker";
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let resp = server.route(r);
+            let text = without_query_echo(&resp.body);
+            let leak = text.contains(SECRET);
+            let scored_system = text.contains("\"collection\":\"red.");
+            (
+                resp.status,
+                leak,
+                scored_system,
+                text.chars().take(200).collect::<String>(),
+            )
+        };
+        let sql = |q: &str, token: &str| {
+            let body = format!(
+                r#"{{"query":"{}"}}"#,
+                q.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            call("POST", "/query", &body, token)
+        };
+        let put = format!(r#"{{"value":"{SECRET}"}}"#);
+        assert_eq!(call("PUT", "/config/secret.api_key", &put, &boss).0, 200);
+        assert_eq!(
+            call("PUT", "/config/backup.destination", &put, &boss).0,
+            200
+        );
+        assert!(
+            sql("SELECT CONFIG('secret.api_key')", &boss).1,
+            "admin reads inline"
+        );
+        assert_eq!(
+            sql(
+                "CREATE VIEW cfgv AS SELECT CONFIG('secret.api_key') AS s",
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            sql("CREATE TABLE notes (id INTEGER, body TEXT)", &boss).0,
+            200
+        );
+        assert_eq!(
+            sql(
+                "INSERT INTO notes (id, body) VALUES (1, 'public note')",
+                &boss
+            )
+            .0,
+            200
+        );
+        for (who, tok) in [("writer", writer.as_str()), ("anonymous", "")] {
+            for q in [
+                "SELECT CONFIG('secret.api_key')",
+                "SELECT CONFIG('SECRET.API_KEY')",
+                "SELECT CONFIG('Secret.Api_Key')",
+                "SELECT CONFIG(' secret.api_key')",
+                "SELECT CONFIG('secret.api_key ')",
+                "SELECT CONFIG('red.config/secret.api_key')",
+                "SELECT CONFIG('RED.CONFIG/secret.api_key')",
+                "SELECT CONFIG('backup.destination')",
+                "SELECT CONFIG('secret' || '.api_key')",
+                "SELECT CONFIG(CONCAT('secret.', 'api_key'))",
+                "SELECT $config.secret.api_key",
+                "SELECT $config.SECRET.api_key",
+                "SELECT KV('red.config', 'secret.api_key')",
+                "SELECT KV('RED.CONFIG', 'secret.api_key')",
+                "SELECT KV('red.config ', 'secret.api_key')",
+                "SELECT KV(' red.config', 'secret.api_key')",
+                "SELECT KV(LOWER('RED.CONFIG'), 'secret.api_key')",
+                "SELECT KV('red.config', 'secret' || '.api_key')",
+                "SELECT KV('red', 'config.secret.api_key')",
+                "SELECT KV('red_config', 'secret.api_key')",
+                "WITH c AS (SELECT CONFIG('secret.api_key') AS s) SELECT * FROM c",
+                "SELECT * FROM cfgv",
+                "SELECT id, CONFIG('secret.api_key') FROM notes",
+                "SELECT LENGTH(CONFIG('secret.api_key'))",
+                "SELECT * FROM any WHERE key = 'secret.api_key'",
+                "SELECT * FROM any",
+                "EXPLAIN SELECT * FROM red.config WHERE key = 'secret.api_key'",
+                "SHOW CONFIG secret",
+                "GET CONFIG red.config secret",
+                "LIST CONFIG red.config",
+                "HISTORY CONFIG red.config secret",
+            ] {
+                let (status, leak, _, text) = sql(q, tok);
+                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+            }
+            for q in [
+                "SELECT COUNT(*) FROM red.config",
+                "SELECT COUNT(*) FROM red.config WHERE key = 'secret.api_key'",
+            ] {
+                let (status, _, _, text) = sql(q, tok);
+                assert!(
+                    status >= 400,
+                    "{who} SQL {q} was not refused ({status}): {text}"
+                );
+            }
+            for body in [
+                r#"{"query":"SELECT CONFIG($1)","params":["secret.api_key"]}"#,
+                r#"{"query":"SELECT KV($1, $2)","params":["red.config","secret.api_key"]}"#,
+            ] {
+                let (status, leak, _, text) = call("POST", "/query", body, tok);
+                assert!(!leak, "{who} {body} leaked ({status}): {text}");
+            }
+            let q = format!(r#"{{"query":"{SECRET}"}}"#);
+            let qc = format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#);
+            for (p, b) in [
+                ("/search", q.as_str()),
+                ("/text/search", q.as_str()),
+                ("/hybrid/search", q.as_str()),
+                ("/multimodal/search", q.as_str()),
+                ("/v1/query/context", q.as_str()),
+                ("/v1/query/search", q.as_str()),
+                ("/text/search", qc.as_str()),
+                ("/search", qc.as_str()),
+                ("/v1/query/context", qc.as_str()),
+            ] {
+                let (status, leak, scored_system, text) = call("POST", p, b, tok);
+                assert!(!leak, "{who} POST {p} leaked ({status}): {text}");
+                assert!(
+                    !scored_system,
+                    "{who} POST {p} scored red.* ({status}): {text}"
+                );
+            }
+            for q in [
+                format!("SEARCH TEXT '{SECRET}'"),
+                format!("SEARCH TEXT '{SECRET}' IN red.config"),
+                format!("SELECT * FROM any WHERE body = '{SECRET}'"),
+            ] {
+                let (status, leak, _, text) = sql(&q, tok);
+                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+            }
+        }
+        // The anonymous caller writes no config through any path.
+        let before = server.runtime.db().store().get_config("backup.destination");
+        for (m, p, b) in [
+            ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/app.flag", r#"{"value":"x"}"#),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"evil"}}}"#,
+            ),
+            ("DELETE", "/config/backup.destination", ""),
+            ("PUT", "/v1/config/red.config/app.flag", r#"{"value":"x"}"#),
+        ] {
+            let (status, _, _, text) = call(m, p, b, "");
+            assert!(
+                status >= 400,
+                "anonymous {m} {p} was not refused ({status}): {text}"
+            );
+        }
+        for q in [
+            "SET CONFIG backup.destination = 'evil'",
+            "SET CONFIG app.flag = 'x'",
+            "PUT CONFIG red.config app.flag = 'x'",
+        ] {
+            let (status, _, _, text) = sql(q, "");
+            assert!(
+                status >= 400,
+                "anonymous {q} was not refused ({status}): {text}"
+            );
+        }
+        let st = server.runtime.db().store();
+        assert_eq!(st.get_config("backup.destination"), before);
+        assert!(st.get_config("app.flag").is_none());
+    }
+
+    #[test]
+    fn review_3284b_residual_paths() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            let response = server.route(request);
+            let text = String::from_utf8_lossy(&response.body).to_string();
+            let leak = text.contains("s3cr3t") || text.contains("s3://real");
+            (response.status, leak, text)
+        };
+        let sql = |query: &str, token: &str| {
+            let body = format!(r#"{{"query":"{}"}}"#, query.replace('"', "\\\""));
+            call("POST", "/query", &body, token)
+        };
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.api_key",
+                r#"{"value":"s3cr3t"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/backup.destination",
+                r#"{"value":"s3://real"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        // The admin passes the config gate (the vault may still refuse in
+        // this harness); the writer does not.
+        let credentials = r#"{"provider":"openai","api_key":"sk-test-123"}"#;
+        assert_ne!(call("POST", "/ai/credentials", credentials, &boss).0, 403);
+        assert_eq!(call("POST", "/ai/credentials", credentials, &writer).0, 403);
+        let st = server.runtime.db().store();
+        let before = st.get_config("backup.destination");
+
+        for (who, token) in [
+            ("writer", &writer),
+            ("reader", &reader),
+            ("anonymous", &String::new()),
+        ] {
+            for query in [
+                "KV LIST red_config",
+                "KV LIST red_config AS JSON",
+                "KV LIST red AS JSON",
+                "KV LIST RED.CONFIG AS JSON",
+                "KV LIST red.config AS JSON",
+                "KV GET red_config.secret.api_key",
+                "KV HISTORY red_config secret.api_key",
+                "KV WATCH red_config.secret.api_key",
+                "KV PUT red_config.backup.destination = 'evil'",
+                "KV DELETE red_config.backup.destination",
+                "KV INCR red_config.backup.n",
+                "SHOW CONFIG",
+                "SHOW CONFIG AS JSON",
+                "SHOW CONFIG secret",
+                "SHOW CONFIG backup",
+                "LIST CONFIG red.config",
+                "GET CONFIG red.config secret",
+                "HISTORY CONFIG red.config backup",
+                "RESOLVE CONFIG red.config secret",
+                "SET CONFIG backup = 'evil'",
+                "SET CONFIG secret = 'evil'",
+                "SET CONFIG backup..destination = 'evil'",
+                "SET CONFIG backup/destination = 'evil'",
+                "SELECT * FROM red.config",
+                "SELECT * FROM red_config",
+                "SELECT key, value FROM red.config WHERE key = 'secret.api_key'",
+                "SELECT * FROM users WHERE id IN (SELECT key FROM red.config)",
+                "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
+                "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
+                "DELETE FROM red.config WHERE key = 'backup.destination'",
+            ] {
+                let (status, leak, text) = sql(query, token);
+                assert!(!leak, "{who} {query}: {status} {text}");
+            }
+            for path in [
+                "/config",
+                "/config/secret.api_key",
+                "/config/backup",
+                "/v1/config/red.config/secret",
+                "/v1/config/red.config",
+                "/collections/red_config/kvs/secret.api_key",
+                "/collections/red_config/kvs/secret.api_key/watch",
+                "/collections/red.config/kvs",
+                "/collections/red_config/kvs",
+                "/v1/kv/red_config/secret.api_key",
+                "/collections/red.config/entities",
+                "/collections/red_config/scan",
+                "/collections/red.config/scan",
+                "/v1/collections/red.config/scan",
+                "/collections/red.config/entities/1",
+            ] {
+                let (status, leak, text) = call("GET", path, "", token);
+                assert!(!leak, "{who} GET {path}: {status} {text}");
+            }
+            for (method, path, body) in [
+                (
+                    "POST",
+                    "/collections/red_config/entities",
+                    r#"{"key":"backup.destination","value":"evil"}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red_config/rows",
+                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red.config/rows",
+                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red.config/bulk/rows",
+                    r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red_config/bulk/rows",
+                    r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+                ),
+                (
+                    "PUT",
+                    "/v1/kv/red/config.backup.destination",
+                    r#"{"value":"evil"}"#,
+                ),
+                ("DELETE", "/collections/red.config/entities/1", ""),
+            ] {
+                let (status, _, text) = call(method, path, body, token);
+                assert!(
+                    !(200..300).contains(&status),
+                    "{who} {method} {path}: {status} {text}"
+                );
+            }
+        }
+        assert_eq!(st.get_config("backup.destination"), before);
+        assert_eq!(
+            st.get_config("secret.api_key"),
+            Some(reddb_types::Value::text("s3cr3t"))
+        );
+        // An admin may still read the system collection generically.
+        let (status, _, text) = call("GET", "/collections/red.config/scan", "", &boss);
+        assert_eq!(status, 200, "{text}");
+        // ...but never through the retired name.
+        assert_eq!(
+            call("GET", "/collections/red_config/scan", "", &boss).0,
+            403
+        );
+    }
+
+    /// Every route that names a collection refuses red.config (and the
+    /// retired `red_config`) to non-admins, so a route added later cannot
+    /// reopen the gap.
+    #[test]
+    fn every_collection_route_refuses_red_config_to_non_admins() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let st = server.runtime.db().store();
+        st.try_set_config_tree("secret.api_key", &crate::json!("s3cr3t"))
+            .unwrap();
+        let before = st.get_config("backup.destination");
+
+        use crate::server::route_catalog::RouteMethod;
+        let catalog = crate::server::routes::discovered_route_catalog();
+        let mut patterns: Vec<(RouteMethod, &'static str)> = Vec::new();
+        for spec in catalog.routes() {
+            patterns.push((spec.method, spec.pattern));
+            for alias in spec.aliases {
+                patterns.push((alias.method, alias.pattern));
+            }
+        }
+        // Routes whose path carries a collection name: a `:collection`
+        // parameter, or a placeholder under a `collections/` prefix, or the
+        // KV / REST-publication wildcards.
+        let names_collection = |pattern: &str| {
+            let under_collections = pattern.starts_with("/collections/")
+                || pattern.starts_with("/v1/collections/")
+                || pattern.starts_with("/catalog/collections/");
+            pattern.contains(":collection")
+                || (under_collections && (pattern.contains(':') || pattern.contains('*')))
+                || matches!(pattern, "/v1/kv/*" | "/rest/v1/*" | "/v1/rest/*")
+        };
+        let body = r#"{"value":"evil","key":"backup.destination","fields":{"key":"backup.destination","value":"evil"},"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#;
+        let mut checked = 0;
+        for (method, pattern) in patterns.into_iter().filter(|(_, p)| names_collection(p)) {
+            let methods: &[&str] = match method {
+                RouteMethod::Any => &["GET", "PUT", "POST", "DELETE"],
+                RouteMethod::Options => continue,
+                other => &[other.as_str()],
+            };
+            for collection in ["red.config", "red_config"] {
+                let path: String = pattern
+                    .split('/')
+                    .map(|segment| match segment {
+                        ":collection" | ":name" => collection.to_string(),
+                        "*" => format!("{collection}/secret.api_key"),
+                        s if s.starts_with(':') => "1".to_string(),
+                        s => s.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                // `/v1/kv/*`-style wildcards carry the collection inside.
+                let path = path.replace(
+                    &format!("{collection}/secret.api_key/secret.api_key"),
+                    &format!("{collection}/secret.api_key"),
+                );
+                for method in methods {
+                    for (who, token) in [
+                        ("writer", &writer),
+                        ("reader", &reader),
+                        ("anonymous", &String::new()),
+                    ] {
+                        let mut request =
+                            request_with_bearer(method, &path, body.as_bytes().to_vec(), token);
+                        request
+                            .headers
+                            .insert("content-type".into(), "application/json".into());
+                        let response = server.route(request);
+                        let text = String::from_utf8_lossy(&response.body);
+                        assert!(
+                            response.status == 403 || response.status == 401,
+                            "{who} {method} {path} ({pattern}): {} {text}",
+                            response.status
+                        );
+                        assert!(!text.contains("s3cr3t"), "{who} {method} {path}: {text}");
+                        checked += 1;
+                    }
+                    // Writes are refused to admins too; the retired name always.
+                    if *method != "GET" || collection == "red_config" {
+                        let mut request =
+                            request_with_bearer(method, &path, body.as_bytes().to_vec(), &boss);
+                        request
+                            .headers
+                            .insert("content-type".into(), "application/json".into());
+                        let response = server.route(request);
+                        assert_eq!(response.status, 403, "admin {method} {path} ({pattern})");
+                    }
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} route checks ran");
+        assert_eq!(st.get_config("backup.destination"), before);
+        assert_eq!(
+            st.get_config("secret.api_key"),
+            Some(reddb_types::Value::text("s3cr3t"))
+        );
+    }
+
+    /// Security review of #3284: every surface that can reach red.config
+    /// (the config API, the KV surfaces under any spelling, keyed CONFIG,
+    /// SQL) refuses a non-admin on the sensitive namespaces, and reads
+    /// redact their values. The store is read directly at the end.
+    #[test]
+    fn review_3284_red_config_write_bypass_matrix() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            let response = server.route(request);
+            (
+                response.status,
+                String::from_utf8_lossy(&response.body).to_string(),
+            )
+        };
+        let oracle_keys = [
+            "backup.destination",
+            "Backup.Destination",
+            "backup/destination",
+            "backup",
+            " backup.destination",
+            "secret.auto_decrypt",
+            "secret",
+            "x..y",
+            "ok.a",
+            "backup.0",
+        ];
+        let baseline: Vec<_> = oracle_keys
+            .iter()
+            .map(|key| server.runtime.db().store().get_config(key))
+            .collect();
+        let attempts: Vec<(&str, &str, &str)> = vec![
+            ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/Backup.Destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/backup/destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/.backup.destination.", r#"{"value":"evil"}"#),
+            (
+                "PUT",
+                "/config/backup",
+                r#"{"value":{"destination":"evil"}}"#,
+            ),
+            ("PUT", "/config/backup", r#"{"value":["evil"]}"#),
+            ("PUT", "/config/backup", r#"{"value":"evil"}"#),
+            ("PUT", "/config/x", r#"{"value":{"":{"y":"z"}}}"#),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"evil"}}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup.destination":"evil"}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{" backup":{"destination":"evil"}}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"ok":{"a":1},"secret":{"auto_decrypt":true}}}"#,
+            ),
+            (
+                "PUT",
+                "/collections/red.config/kvs/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            (
+                "PUT",
+                "/collections/red_config/kvs/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/kv/red.config/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            ("PUT", "/v1/config/red.config/backup", r#"{"value":"evil"}"#),
+            ("PUT", "/v1/config/red_config/backup", r#"{"value":"evil"}"#),
+            ("DELETE", "/config/auth.login.principal.burst", ""),
+            (
+                "DELETE",
+                "/collections/red_config/kvs/backup.destination",
+                "",
+            ),
+        ];
+        for (method, path, body) in &attempts {
+            let (status, text) = call(method, path, body, &writer);
+            assert!(
+                !(200..300).contains(&status),
+                "writer {method} {path} {body}: {status} {text}"
+            );
+        }
+        for sql in [
+            "SET CONFIG backup.destination = 'evil'",
+            "SET CONFIG Backup.Destination = 'evil'",
+            "KV PUT red.config.backup = 'evil'",
+            "KV PUT red.config.backup.destination = 'evil'",
+            "KV PUT red_config.backup = 'evil'",
+            "KV PUT red_config.backup.destination = 'evil'",
+            "PUT CONFIG red_config backup = 'evil'",
+            "PUT CONFIG RED.CONFIG secret = 'evil'",
+            "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
+            "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
+        ] {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            let (status, text) = call("POST", "/query", &body, &writer);
+            assert!(
+                !(200..300).contains(&status) || text.contains("\"ok\":false"),
+                "writer SQL {sql}: {status} {text}"
+            );
+        }
+        // Nothing changed in red.config (some keys hold boot defaults).
+        let st = server.runtime.db().store();
+        for (key, before) in oracle_keys.iter().zip(&baseline) {
+            assert_eq!(&st.get_config(key), before, "red.config[{key:?}] changed");
+        }
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
+
+        // Reads: sensitive values are redacted for non-admins, on every
+        // surface.
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.api_key",
+                r#"{"value":"s3cr3t"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/backup.destination",
+                r#"{"value":"s3://real"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        for (who, token) in [
+            ("reader", &reader),
+            ("writer", &writer),
+            ("anonymous", &String::new()),
+        ] {
+            let show = r#"{"query":"SHOW CONFIG secret"}"#;
+            for (method, path, body) in [
+                ("GET", "/config", ""),
+                ("GET", "/config/secret.api_key", ""),
+                ("GET", "/config/secret", ""),
+                ("GET", "/config/backup", ""),
+                ("POST", "/query", show),
+                ("GET", "/v1/config/red.config/secret", ""),
+                ("GET", "/collections/red.config/kvs/secret.api_key", ""),
+                ("GET", "/collections/red_config/kvs/secret.api_key", ""),
+                ("GET", "/v1/kv/red.config/secret.api_key", ""),
+            ] {
+                let (status, text) = call(method, path, body, token);
+                assert!(
+                    !text.contains("s3cr3t") && !text.contains("s3://real"),
+                    "{who} {method} {path}: {status} {text}"
+                );
+            }
+        }
+        let (_, text) = call("GET", "/config/secret.api_key", "", &boss);
+        assert!(text.contains("s3cr3t"), "admin reads the value: {text}");
+        let (_, text) = call("GET", "/config", "", &reader);
+        assert!(
+            text.contains("<redacted>"),
+            "reader sees the key, not the value: {text}"
+        );
+    }
+
+    /// The HTTP config API applies login settings like `SET CONFIG`: admin
+    /// only, bounds-checked, live, and listed with their source.
+    #[test]
+    fn http_config_api_guards_and_applies_login_settings() {
+        let (server, store) = server_with_open_store();
+        // A write-role user may change ordinary config, not login settings.
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &[u8], token: &str| {
+            let mut request = request_with_bearer(method, path, body.to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            server.route(request)
+        };
+        let key = "/config/auth.login.ban.max_retry";
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/durability.mode",
+                br#"{"value": "sync"}"#,
+                &writer
+            )
+            .status,
+            200,
+            "ordinary config is still writable by a write role"
+        );
+        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &writer).status, 403);
+        assert_eq!(call("PUT", key, br#"{"value": 5000}"#, &boss).status, 400);
+        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &boss).status, 200);
+        assert_eq!(store.login_guard().config().source.max_retry, 3);
+
+        let import = br#"{"config": {"auth": {"login": {"principal": {"burst": 4}}}}}"#;
+        assert_eq!(call("POST", "/config", import, &writer).status, 403);
+        assert_eq!(call("POST", "/config", import, &boss).status, 200);
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
+
+        // A write role cannot delete one either. (An admin's DELETE hits a
+        // pre-existing refusal of kv operations on red.config.)
+        assert_eq!(call("DELETE", key, b"", &writer).status, 403);
+        assert_eq!(store.login_guard().config().source.max_retry, 3);
+
+        let listed = server.handle_admin_login_guard();
+        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("json body");
+        let settings = body.get("settings").and_then(|v| v.as_array()).unwrap();
+        let burst = settings
+            .iter()
+            .find(|s| s.get("key").and_then(|k| k.as_str()) == Some("auth.login.principal.burst"))
+            .unwrap();
+        assert_eq!(burst.get("value").and_then(|v| v.as_str()), Some("4"));
+        assert_eq!(burst.get("source").and_then(|v| v.as_str()), Some("config"));
+    }
+
+    /// Review of #3281: only an admin reads or releases the login guard.
+    #[test]
+    fn review_login_guard_admin_routes_require_admin() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        for (method, path, body) in [
+            ("GET", "/admin/auth/login-guard", b"".to_vec()),
+            ("GET", "/v1/admin/auth/login-guard", b"".to_vec()),
+            (
+                "POST",
+                "/admin/auth/login-guard/release",
+                br#"{"all":true}"#.to_vec(),
+            ),
+            (
+                "POST",
+                "/v1/admin/auth/login-guard/release",
+                br#"{"all":true}"#.to_vec(),
+            ),
+        ] {
+            let anon = server.route(request_with(method, path, body.clone()));
+            let mut r = request_with_bearer(method, path, body.clone(), &reader);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let as_reader = server.route(r);
+            let mut r = request_with_bearer(method, path, body.clone(), &boss);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let as_admin = server.route(r);
+            assert!(
+                anon.status == 401 || anon.status == 403,
+                "{method} {path} anon {}",
+                anon.status
+            );
+            assert!(
+                as_reader.status == 401 || as_reader.status == 403,
+                "{method} {path} reader {}",
+                as_reader.status
+            );
+            assert_eq!(as_admin.status, 200, "{method} {path} admin");
+        }
+    }
+
+    #[test]
+    fn failed_logins_ban_the_peer_with_429_and_admin_can_release_it() {
+        use crate::auth::login_guard::{LoginGuard, LoginGuardConfig, SourceBanConfig};
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("svc", "pw", crate::auth::Role::Write)
+            .expect("user");
+        let clock = ManualClock::new();
+        store.set_login_rate_limiter(login_limiter((0, 0.0), (0, 0.0), clock.clone()));
+        store.set_login_guard(LoginGuard::with_clock(
+            LoginGuardConfig {
+                source: SourceBanConfig {
+                    enabled: true,
+                    max_retry: 3,
+                    ..SourceBanConfig::default()
+                },
+                ..LoginGuardConfig::default()
+            },
+            clock,
+        ));
+        // Successes never count, however many.
+        for _ in 0..20 {
+            assert_eq!(
+                server
+                    .route(login_request("svc", "pw", Some("10.0.0.1")))
+                    .status,
+                200
+            );
+        }
+        for user in ["a", "b", "c"] {
+            let failed = server.route(login_request(user, "x", Some("10.0.0.1")));
+            assert_eq!(failed.status, 401);
+        }
+        let hashes = store.password_verification_count();
+        let refused = server.route(login_request("svc", "pw", Some("10.0.0.1")));
+        assert_eq!(refused.status, 429);
+        assert_eq!(retry_after(&refused).as_deref(), Some("600"));
+        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
+        assert_eq!(
+            body.get("error_code").and_then(|v| v.as_str()),
+            Some("AUTH_LOGIN_RATE_LIMITED")
+        );
+        assert_eq!(
+            body.get("scope").and_then(|v| v.as_str()),
+            Some("source_ban")
+        );
+        assert_eq!(store.password_verification_count(), hashes);
+        assert_eq!(
+            server
+                .route(login_request("svc", "pw", Some("10.0.0.2")))
+                .status,
+            200
+        );
+
+        let metrics = server.handle_metrics();
+        let text = String::from_utf8_lossy(&metrics.body);
+        for line in [
+            "reddb_auth_login_guard_refused_total{scope=\"source_ban\"} 1",
+            "reddb_auth_login_failures_total 3",
+            "reddb_auth_login_bans_total{kind=\"source\"} 1",
+            "reddb_auth_login_bans_active{scope=\"source\"} 1",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+
+        assert!(RedDBServer::discovered_route("GET", "/admin/auth/login-guard").is_some());
+        assert!(RedDBServer::discovered_route("POST", "/admin/auth/login-guard/release").is_some());
+        let listed = server.handle_admin_login_guard();
+        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("json body");
+        let sources = body
+            .get("sources")
+            .and_then(|v| v.as_array())
+            .expect("sources");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].get("source").and_then(|v| v.as_str()),
+            Some("10.0.0.1")
+        );
+        let released = server.handle_admin_login_guard_release(
+            &BTreeMap::new(),
+            br#"{"source":"10.0.0.1"}"#.to_vec(),
+        );
+        assert_eq!(released.status, 200);
+        assert_eq!(
+            server
+                .route(login_request("svc", "pw", Some("10.0.0.1")))
+                .status,
+            200
+        );
+        let bad = server
+            .handle_admin_login_guard_release(&BTreeMap::new(), br#"{"source":"nope"}"#.to_vec());
+        assert_eq!(bad.status, 400);
+    }
+
+    #[test]
+    fn overlong_login_name_is_refused_without_hashing() {
+        let (server, store) = server_with_open_store();
+        let name = "u".repeat(4096);
+        let refused = server.route(login_request(&name, "pw", Some("10.0.0.1")));
+        assert_eq!(refused.status, 401);
+        assert_eq!(store.password_verification_count(), 0);
+    }
+
+    #[test]
+    fn login_source_buckets_are_isolated_per_peer() {
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        let (server, store) = server_with_open_store();
+        store.set_login_rate_limiter(login_limiter((0, 0.0), (1, 1.0), ManualClock::new()));
+
+        let first = server.route(login_request("a", "x", Some("10.0.0.1")));
+        assert_eq!(first.status, 401);
+        // Same peer, different account: refused by the source bucket.
+        let refused = server.route(login_request("b", "x", Some("10.0.0.1")));
+        assert_eq!(refused.status, 429);
+        assert_eq!(retry_after(&refused).as_deref(), Some("1"));
+        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
+        assert_eq!(body.get("scope").and_then(|v| v.as_str()), Some("source"));
+        // Another peer is unaffected.
+        assert_eq!(
+            server
+                .route(login_request("b", "x", Some("10.0.0.2")))
+                .status,
+            401
+        );
+        assert_eq!(store.password_verification_count(), 2);
     }
 
     #[test]
@@ -1558,6 +3276,91 @@ mod tests {
             "canonical auth alias should dispatch to auth handler: {}",
             String::from_utf8_lossy(&response.body)
         );
+    }
+
+    #[test]
+    fn bootstrap_token_file_controls_first_admin() {
+        const TEST_CASE: &str = "REDDB_TEST_BOOTSTRAP_TOKEN_FILE_CASE";
+        const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
+        const TOKEN_FILE: &str = "REDDB_BOOTSTRAP_TOKEN_FILE";
+        const VALID_TOKEN: &str = "test-bootstrap-token";
+
+        if let Ok(case) = std::env::var(TEST_CASE) {
+            let (server, auth) = auth_server(true);
+            let bootstrap = |token: Option<&str>| {
+                let mut request = request_with(
+                    "POST",
+                    "/v1/auth/bootstrap",
+                    br#"{"username":"admin","password":"test-password"}"#.to_vec(),
+                );
+                request
+                    .headers
+                    .insert("content-type".to_string(), "application/json".to_string());
+                if let Some(token) = token {
+                    request
+                        .headers
+                        .insert("x-reddb-bootstrap-token".to_string(), token.to_string());
+                }
+                server.route(request)
+            };
+
+            assert!(auth.needs_bootstrap());
+            if case == "unset" {
+                assert_eq!(bootstrap(None).status, 200);
+                assert!(!auth.needs_bootstrap());
+                return;
+            }
+
+            assert_eq!(bootstrap(None).status, 403, "{case}");
+            assert!(auth.needs_bootstrap(), "{case}");
+            assert_eq!(bootstrap(Some("wrong-token")).status, 403, "{case}");
+            assert!(auth.needs_bootstrap(), "{case}");
+
+            if case == "valid" {
+                assert_eq!(bootstrap(Some(VALID_TOKEN)).status, 200);
+                assert!(!auth.needs_bootstrap());
+            }
+            return;
+        }
+
+        // Isolate env changes from other auth tests that run in parallel.
+        let directory = tempfile::tempdir().expect("temporary token directory");
+        let empty = directory.path().join("empty");
+        let whitespace = directory.path().join("whitespace");
+        let valid = directory.path().join("valid");
+        std::fs::write(&empty, "").expect("empty token file");
+        std::fs::write(&whitespace, "  \n").expect("whitespace-only token file");
+        std::fs::write(&valid, format!("{VALID_TOKEN}\n")).expect("valid token file");
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let test = format!("{module}::bootstrap_token_file_controls_first_admin");
+
+        for (case, path) in [
+            ("empty", Some(empty.as_path())),
+            ("whitespace", Some(whitespace.as_path())),
+            ("unreadable", Some(directory.path())),
+            ("valid", Some(valid.as_path())),
+            ("unset", None),
+        ] {
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test executable"));
+            command
+                .args(["--exact", &test])
+                .env(TEST_CASE, case)
+                .env_remove(TOKEN);
+            if let Some(path) = path {
+                command.env(TOKEN_FILE, path);
+            } else {
+                command.env_remove(TOKEN_FILE);
+            }
+            let output = command.output().expect("run bootstrap token test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 
     #[test]
@@ -4324,6 +6127,65 @@ pub(crate) fn principal_inflight_refusal_response(
 /// PLAN.md Phase 6.1 — read the operator admin token. Honors
 /// `RED_ADMIN_TOKEN` and the `RED_ADMIN_TOKEN_FILE` companion via
 /// the shared `crate::utils::env_with_file_fallback` helper.
+/// The collection a request addresses on the generic collection surfaces:
+/// the route's `:collection` parameter, or the segment after
+/// `collections/`, `kv/` or `rest/v1/` (wildcard routes).
+fn generic_collection_names(method: &str, path: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(matched) = RedDBServer::discovered_route(method, path) {
+        names.extend(matched.params.get("collection").cloned());
+    }
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    for (index, window) in segments.windows(2).enumerate() {
+        let follows = match window[0] {
+            "collections" | "kv" => true,
+            "v1" => index > 0 && segments[index - 1] == "rest",
+            "rest" => index > 0 && segments[index - 1] == "v1",
+            _ => false,
+        };
+        if follows {
+            names.push(
+                percent_decode_path_segment(window[1]).unwrap_or_else(|_| window[1].to_string()),
+            );
+        }
+    }
+    names
+}
+
+/// red.config is a system collection: the generic collection surfaces
+/// (rows, entities, scan, KV, bulk, watch, REST publication, …) never
+/// write it, and serve it only to an admin. The retired `red_config` name
+/// is refused outright. One check here covers every route, present and
+/// future, that names a collection; the runtime applies the same policy
+/// behind SQL, gRPC and MCP.
+fn red_config_collection_guard(method: &str, path: &str) -> Option<HttpResponse> {
+    let names = generic_collection_names(method, path);
+    if names
+        .iter()
+        .any(|name| crate::runtime::impl_kv::is_retired_config_alias(name))
+    {
+        return Some(json_error(
+            403,
+            crate::runtime::impl_kv::retired_config_alias_error().to_string(),
+        ));
+    }
+    if !names
+        .iter()
+        .any(|name| crate::runtime::impl_kv::is_red_config_name(name))
+    {
+        return None;
+    }
+    let read = matches!(method, "GET" | "HEAD");
+    let admin = crate::runtime::execution_context::current_caller_is_privileged();
+    if read && admin {
+        return None;
+    }
+    Some(json_error(
+        403,
+        "permission denied: red.config is a system collection; read it with SHOW CONFIG or GET /config, write it with SET CONFIG or PUT /config/{key}",
+    ))
+}
+
 pub(crate) fn read_admin_token() -> Option<String> {
     crate::utils::env_with_file_fallback("RED_ADMIN_TOKEN")
 }

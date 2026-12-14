@@ -4,6 +4,19 @@ use super::*;
 pub(super) const ROW_REFERENCES_MAX: usize = 8192;
 const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
+/// Both inline (0) and vocabulary-backed (6) table names encode a table row.
+/// Only the ID and kind are needed here. Publication compares the full image.
+pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
+    let mut position = 0;
+    let id = read_varu64(entity, &mut position).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid checkpoint WAL entity ID",
+        )
+    })?;
+    Ok(matches!(entity.get(position), Some(0 | 6)).then(|| EntityId::new(id)))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WalRowReference {
     pub(super) generation: u64,
@@ -32,6 +45,9 @@ impl CheckpointWalBatch {
         generation: u64,
     ) -> std::io::Result<(Vec<u8>, Self)> {
         let mut batch = Self::default();
+        if actions.len() > ROW_REFERENCES_MAX {
+            batch.incomplete = true;
+        }
         let bytes = reddb_file::encode_main_wal_commit_batch_with_visitor(
             tx_id,
             actions,
@@ -41,33 +57,26 @@ impl CheckpointWalBatch {
         Ok((bytes, batch))
     }
 
-    /// The rows of a commit frame recovery read back from the WAL, so the
-    /// first checkpoint after a crash can prove them like rows committed
-    /// since. `frame` is the frame as the file holds it, starting at
-    /// `start_lsn`; a frame that does not hold each action where the encoder
-    /// puts it proves nothing, about these rows or earlier images of them.
+    /// Recover exact row references from the span and unmodified action bytes of
+    /// a CRC-validated commit frame. The framing code derives each action's
+    /// position from the length-prefixed suffix shared by both WAL versions.
     pub(super) fn replayed(
-        frame: &[u8],
-        start_lsn: u64,
+        span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
         generation: u64,
     ) -> Self {
+        const FRAME_BYTES_MAX: u64 = 64 * 1024 * 1024;
+        let length = span.end.saturating_sub(span.start);
+        if length == 0 || length > FRAME_BYTES_MAX {
+            return Self::unknown();
+        }
         let mut batch = Self::default();
         let visited = reddb_file::visit_main_wal_commit_batch_actions(
-            frame.len(),
+            length as usize,
             actions,
-            |offset, action| {
-                let start = offset as usize;
-                if frame.get(start..start.saturating_add(action.len())) != Some(action) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "commit frame holds its actions elsewhere",
-                    ));
-                }
-                batch.visit_action(offset, action, generation)
-            },
+            |offset, action| batch.visit_action(offset, action, generation),
         );
-        if visited.is_err() || batch.relocate(start_lsn).is_err() {
+        if visited.is_err() || batch.relocate(span.start).is_err() {
             return Self::unknown();
         }
         batch
@@ -87,6 +96,19 @@ impl CheckpointWalBatch {
         action: &[u8],
         generation: u64,
     ) -> std::io::Result<()> {
+        if self.incomplete {
+            return Ok(());
+        }
+        if let Some(record_count) = reddb_file::store_wal_entity_record_count(action) {
+            if record_count == 0 {
+                return Ok(());
+            }
+            if self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX {
+                self.rows.clear();
+                self.incomplete = true;
+                return Ok(());
+            }
+        }
         let batch = self;
         reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
             if batch.incomplete {
@@ -96,16 +118,9 @@ impl CheckpointWalBatch {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
             })?;
             let entity = frame.map_or(record, |frame| frame.entity);
-            let mut position = 0;
-            let id = read_varu64(entity, &mut position).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid checkpoint WAL entity ID",
-                )
-            })?;
-            if entity.get(position) != Some(&0) {
+            let Some(id) = table_row_id(entity)? else {
                 return Ok(());
-            }
+            };
             let bytes = collection.len().saturating_add(192);
             if batch.rows.len() == ROW_REFERENCES_MAX
                 || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
@@ -116,7 +131,7 @@ impl CheckpointWalBatch {
             }
             batch.rows.push(CheckpointWalRow {
                 collection: collection.to_owned(),
-                id: EntityId::new(id),
+                id,
                 reference: WalRowReference {
                     generation,
                     offset: action_offset + offset as u64,
@@ -152,6 +167,10 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }
@@ -196,6 +215,14 @@ impl WalRowReferences {
         }
     }
 
+    /// Keep the references of `kept` collections only.
+    pub(super) fn retain_collections(&mut self, kept: &std::collections::HashSet<&str>) {
+        self.rows
+            .retain(|(name, _), _| kept.contains(name.as_str()));
+        self.rows.shrink_to_fit();
+        self.recount();
+    }
+
     fn recount(&mut self) {
         self.bytes = self
             .rows
@@ -224,6 +251,50 @@ mod tests {
             },
             record,
         )
+    }
+
+    #[test]
+    fn replayed_references_cover_the_exact_bytes_in_current_and_legacy_commit_frames() {
+        use crate::storage::wal::WalRecord;
+        use reddb_file::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
+        use std::io::Cursor;
+
+        let (action, record) = action();
+        let actions = vec![
+            StoreWalAction::CreateCollection {
+                name: "rows".into(),
+            }
+            .encode(),
+            action.encode(),
+        ];
+        let frame = reddb_file::MainWalRecordFrame::TxCommitBatch { tx_id: 1, actions };
+        let current = reddb_file::encode_main_wal_record_frame(&frame, 1).expect("encode commit");
+        for version in [WAL_FILE_VERSION, WAL_FILE_VERSION_V2] {
+            let mut encoded = current.clone();
+            if version == WAL_FILE_VERSION_V2 {
+                encoded.truncate(encoded.len() - size_of::<u32>());
+                // Version 2 has no term or ownership epoch after the type tag.
+                encoded.drain(1..1 + 2 * size_of::<u64>());
+                encoded.extend_from_slice(&crc32fast::hash(&encoded).to_le_bytes());
+            }
+            let start = 4096;
+            let mut reader = Cursor::new(&encoded);
+            let (_, WalRecord::TxCommitBatch { actions, .. }) =
+                WalRecord::read_with_format_version(&mut reader, version)
+                    .expect("validate commit CRC")
+                    .expect("decode commit frame")
+            else {
+                panic!("expected a commit batch");
+            };
+            let batch = CheckpointWalBatch::replayed(start..start + reader.position(), &actions, 7);
+            assert!(!batch.incomplete);
+            assert_eq!(batch.rows.len(), 1);
+            let reference = batch.rows[0].reference;
+            assert_eq!(reference.generation, 7);
+            let offset = usize::try_from(reference.offset - start).expect("offset in frame");
+            assert_eq!(&encoded[offset..offset + reference.length as usize], record);
+            assert_eq!(reference.checksum, crc32fast::hash(&record));
+        }
     }
 
     #[test]

@@ -22,9 +22,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use super::distance::{
-    cmp_f32, distance_simd, DistanceMetric, DistanceResult, ReverseDistanceResult,
-};
+use super::distance::{cmp_f32, DistanceMetric, DistanceResult, ReverseDistanceResult};
+use super::simd_distance::PreparedQuery;
 
 /// Node identifier in the HNSW graph
 pub type NodeId = u64;
@@ -207,6 +206,7 @@ impl HnswIndex {
         // But we need to find neighbors first... let's clone the vector
         let vector = node.vector.clone();
         self.nodes.insert(id, node);
+        let query = PreparedQuery::new(&vector, self.config.metric);
 
         // Find entry point for search
         let mut current = entry_point;
@@ -214,13 +214,13 @@ impl HnswIndex {
         // Traverse from top layer down to node_layer + 1
         // This finds the best entry point for the insertion layer
         for layer in (node_layer + 1..=self.max_layer).rev() {
-            current = self.search_layer_single(&vector, current, layer);
+            current = self.search_layer_single(&query, current, layer);
         }
 
         // For layers from node_layer down to 0, find and connect to neighbors
         for layer in (0..=node_layer.min(self.max_layer)).rev() {
             // Find ef_construction nearest neighbors at this layer
-            let neighbors = self.search_layer(&vector, current, self.config.ef_construction, layer);
+            let neighbors = self.search_layer(&query, current, self.config.ef_construction, layer);
 
             // Select M best neighbors
             let m = if layer == 0 {
@@ -264,16 +264,17 @@ impl HnswIndex {
             return Vec::new();
         }
 
+        let query = PreparedQuery::new(query, self.config.metric);
         let entry_point = self.entry_point.unwrap();
         let mut current = entry_point;
 
         // Traverse from top layer down to layer 1
         for layer in (1..=self.max_layer).rev() {
-            current = self.search_layer_single(query, current, layer);
+            current = self.search_layer_single(&query, current, layer);
         }
 
         // Search layer 0 with ef candidates
-        let candidates = self.search_layer(query, current, ef.max(k), 0);
+        let candidates = self.search_layer(&query, current, ef.max(k), 0);
 
         // Return top k
         candidates.into_iter().take(k).collect()
@@ -301,18 +302,19 @@ impl HnswIndex {
             return Vec::new();
         }
 
+        let query = PreparedQuery::new(query, self.config.metric);
         let entry_point = self.entry_point.unwrap();
         let mut current = entry_point;
 
         // Traverse from top layer down to layer 1
         for layer in (1..=self.max_layer).rev() {
-            current = self.search_layer_single(query, current, layer);
+            current = self.search_layer_single(&query, current, layer);
         }
 
         // Search layer 0 with filter
         // We need to search with higher ef to account for filtered results
         let expanded_ef = (ef * 2).max(k * 4);
-        let candidates = self.search_layer(query, current, expanded_ef, 0);
+        let candidates = self.search_layer(&query, current, expanded_ef, 0);
 
         // Filter and return top k
         candidates
@@ -342,7 +344,12 @@ impl HnswIndex {
     }
 
     /// Search a single layer for the closest node (greedy)
-    fn search_layer_single(&self, query: &[f32], entry: NodeId, layer: usize) -> NodeId {
+    fn search_layer_single(
+        &self,
+        query: &PreparedQuery<'_>,
+        entry: NodeId,
+        layer: usize,
+    ) -> NodeId {
         let mut current = entry;
         let mut current_dist = self.compute_distance(query, current);
 
@@ -373,7 +380,7 @@ impl HnswIndex {
     /// Search a layer for ef nearest neighbors
     fn search_layer(
         &self,
-        query: &[f32],
+        query: &PreparedQuery<'_>,
         entry: NodeId,
         ef: usize,
         layer: usize,
@@ -468,23 +475,14 @@ impl HnswIndex {
 
     /// Prune connections to max_connections using simple heuristic
     fn prune_connections(&mut self, node_id: NodeId, layer: usize, max_connections: usize) {
-        let node_vector = self.nodes.get(&node_id).map(|n| n.vector.clone());
-        let node_vector = match node_vector {
-            Some(v) => v,
-            None => return,
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
         };
-
-        // Get all neighbors with distances
-        let neighbors: Vec<NodeId> = self
-            .nodes
-            .get(&node_id)
-            .map(|n| n.connections[layer].clone())
-            .unwrap_or_default();
-
-        let mut scored: Vec<DistanceResult> = neighbors
+        let query = PreparedQuery::new(&node.vector, self.config.metric);
+        let mut scored: Vec<DistanceResult> = node.connections[layer]
             .iter()
             .map(|&neighbor_id| {
-                let dist = self.compute_distance(&node_vector, neighbor_id);
+                let dist = self.compute_distance(&query, neighbor_id);
                 DistanceResult::new(neighbor_id, dist)
             })
             .collect();
@@ -505,9 +503,9 @@ impl HnswIndex {
     }
 
     /// Compute distance between query and a node (SIMD-accelerated)
-    fn compute_distance(&self, query: &[f32], node_id: NodeId) -> f32 {
+    fn compute_distance(&self, query: &PreparedQuery<'_>, node_id: NodeId) -> f32 {
         match self.nodes.get(&node_id) {
-            Some(node) => distance_simd(query, &node.vector, self.config.metric),
+            Some(node) => query.distance(&node.vector),
             None => f32::MAX,
         }
     }
@@ -935,6 +933,34 @@ mod tests {
         // Search for something at 45 degrees
         let results = index.search(&[0.707, 0.707, 0.0], 1);
         assert_eq!(results[0].id, 2);
+    }
+
+    #[test]
+    fn cosine_search_keeps_scores_across_filters_and_reload() {
+        let mut index = HnswIndex::new(
+            33,
+            HnswConfig::default().with_metric(DistanceMetric::Cosine),
+        );
+        for id in 1..=64 {
+            index.insert_with_id(id, random_vector(33, id));
+        }
+        let query = random_vector(33, 17);
+        let allowed = (1..=64).filter(|id| id % 2 == 1).collect();
+        let scores = |index: &HnswIndex| {
+            let hits = index.search_filtered(&query, 8, &allowed);
+            assert_eq!(hits.len(), 8);
+            hits.into_iter()
+                .map(|hit| {
+                    assert!(allowed.contains(&hit.id));
+                    let candidate = index.get_vector(hit.id).expect("stored vector");
+                    let expected = super::super::distance::cosine_distance_simd(&query, candidate);
+                    assert_eq!(hit.distance.to_bits(), expected.to_bits());
+                    (hit.id, hit.distance.to_bits())
+                })
+                .collect::<Vec<_>>()
+        };
+        let restored = HnswIndex::from_bytes(&index.to_bytes()).expect("reload index");
+        assert_eq!(scores(&index), scores(&restored));
     }
 
     #[test]

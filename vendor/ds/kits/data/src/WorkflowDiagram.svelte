@@ -10,9 +10,10 @@
 <script lang="ts">
   import { operationalView } from "./operational.variants";
 
-  import { observeActivity } from "@reddb-io/design-system/base";
+  import { Button, observeActivity } from "@reddb-io/design-system/base";
   import SceneViewport from "./SceneViewport.svelte";
   import Mark from "./internal/VisualizationMark.svelte";
+  import HitStroke from "./internal/HitStroke.svelte";
   import { operationalToneInk } from "./operational";
   import { workflowLayout, workflowFocus, workflowNodeLabel } from "./workflow";
   import {
@@ -49,6 +50,8 @@
     if (host) return observeActivity(host, (next) => (allowed = next));
   });
   const visual = operationalView();
+  const taskLabel = (id: string) =>
+    data.nodes.find((node) => node.id === id)?.label ?? id;
 </script>
 
 <div
@@ -75,7 +78,7 @@
           label={`${channel.label}: ${channel.source} → ${channel.target}`}
           selected={selected ?? undefined}
           onselect={interactive ? onselectedchange : undefined}
-          ><path
+          >{#if interactive}<HitStroke d={channel.path} />{/if}<path
             d={channel.path}
             fill="none"
             stroke={selected === channel.id ? ink : mutedInk}
@@ -158,11 +161,44 @@
         >{/each}</svg
     ></SceneViewport
   >
-  <ul class={visual.srOnly()} aria-label={`${label} tasks`}>
-    {#each data.nodes as node (node.id)}<li>
-        {node.label}: {node.state}{node.progress == null
-          ? ""
-          : `, ${node.progress}%`}
-      </li>{/each}
-  </ul>
+  <details
+    class={visual.data()}
+    data-mark-equivalent={interactive ? "each" : undefined}
+  >
+    <summary class={visual.dataSummary()}
+      >Explore data ({data.nodes.length + data.edges.length})</summary
+    >
+    <ul class={visual.dataList()} aria-label={`${label} tasks`}>
+      {#each data.nodes as node (node.id)}<li class={visual.dataRow()}>
+          {#if interactive}<Button
+              variant="ghost"
+              size="sm"
+              data-equivalent-for={node.id}
+              aria-pressed={selected === node.id}
+              onclick={() => onselectedchange?.(node.id)}>{node.label}</Button
+            >{:else}<span>{node.label}</span>{/if}
+          <span
+            >{node.state}{node.progress == null
+              ? ""
+              : `, ${node.progress}%`}</span
+          >
+        </li>{/each}
+    </ul>
+    {#if data.edges.length}<ul
+        class={visual.dataList()}
+        aria-label={`${label} channels`}
+      >
+        {#each data.edges as channel (channel.id)}<li class={visual.dataRow()}>
+            {#if interactive}<Button
+                variant="ghost"
+                size="sm"
+                data-equivalent-for={channel.id}
+                aria-pressed={selected === channel.id}
+                onclick={() => onselectedchange?.(channel.id)}
+                >{channel.label}</Button
+              >{:else}<span>{channel.label}</span>{/if}
+            <span>{taskLabel(channel.source)} → {taskLabel(channel.target)}</span>
+          </li>{/each}
+      </ul>{/if}
+  </details>
 </div>
