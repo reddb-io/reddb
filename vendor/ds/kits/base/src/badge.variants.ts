@@ -9,23 +9,12 @@
 // Neutral is ink on the muted surface, ink as a fill, or ink in a muted edge.
 // No tone fills with the Brand red: red on a status is danger (DESIGN.md).
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 import type { Tone } from "./tone";
 
 /** How strongly a Badge's tone is drawn — its emphasis axis. */
 export const BADGE_VARIANTS = ["tinted", "filled", "outline"] as const;
 export type BadgeVariant = (typeof BADGE_VARIANTS)[number];
-
-/**
- * Variant values kept for one release (ADR 0026). `neutral` is the tinted
- * neutral badge it always drew; `primary` keeps its accent fill and warns —
- * a status is a tone (`tone="danger" variant="filled"`), never the accent.
- */
-export const DEPRECATED_BADGE_VARIANTS = {
-  neutral: "tinted",
-  primary: "filled",
-} as const satisfies Record<string, BadgeVariant>;
-/** @deprecated `neutral` is `variant="tinted"`; `primary` is a filled tone. Removed next release. */
-export type DeprecatedBadgeVariant = keyof typeof DEPRECATED_BADGE_VARIANTS;
 
 const APPEARANCE = {
   tinted: {
@@ -51,19 +40,18 @@ const APPEARANCE = {
   },
 } as const satisfies Record<BadgeVariant, Record<Tone, string>>;
 
-/** The accent fill the deprecated `variant="primary"` still draws for one release. */
-const DEPRECATED_PRIMARY = "border-transparent bg-primary text-on-primary";
-
 const TONE = { neutral: "", info: "", success: "", warning: "", danger: "" } as const satisfies Record<
   Tone,
   string
 >;
-const VARIANT = { tinted: "", filled: "", outline: "", neutral: "", primary: "" } as const;
+const VARIANT = { tinted: "", filled: "", outline: "" } as const satisfies Record<BadgeVariant, string>;
 
 export const badge = tv({
   base: [
-    "inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border px-2 py-0.5",
-    "text-xs font-medium leading-tight whitespace-nowrap",
+    // A glyph beside the badge's text follows the caption role (ADR 0054):
+    // `Icon size="text"` inside takes its size, and the gap is its gap.
+    "inline-flex items-center gap-[var(--reddb-glyph-gap)] [--reddb-glyph-size:var(--reddb-type-caption-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-caption-glyph-gap)] rounded-md border px-[var(--reddb-spatial-gap-md)] py-0.5",
+    "text-caption font-medium leading-tight whitespace-nowrap",
   ].join(" "),
   variants: { tone: TONE, variant: VARIANT },
   compoundVariants: [
@@ -74,16 +62,9 @@ export const badge = tv({
         class: className,
       })),
     ),
-    // The deprecated neutral variant is the tinted badge, tone for tone.
-    ...(Object.entries(APPEARANCE.tinted) as [Tone, string][]).map(([tone, className]) => ({
-      variant: "neutral" as const,
-      tone,
-      class: className,
-    })),
-    { variant: "primary" as const, class: DEPRECATED_PRIMARY },
   ],
   defaultVariants: { tone: "neutral", variant: "tinted" },
-});
+}, typeRoleMerge);
 
 export type BadgeVariants = VariantProps<typeof badge>;
 export type BadgeTone = Tone;

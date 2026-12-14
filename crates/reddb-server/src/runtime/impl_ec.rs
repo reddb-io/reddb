@@ -73,7 +73,7 @@ impl RedDBRuntime {
         let tx_collection = config.tx_collection_name();
 
         let id = create_transaction(
-            self.inner.db.store().as_ref(),
+            self.inner.db.snapshot().store().as_ref(),
             &tx_collection,
             target_id,
             field,
@@ -85,7 +85,7 @@ impl RedDBRuntime {
 
         // Sync mode: consolidate immediately
         if config.mode == EcMode::Sync {
-            consolidation::consolidate(self.inner.db.store().as_ref(), &config, Some(target_id))
+            consolidation::consolidate(self.inner.db.snapshot().store().as_ref(), &config, Some(target_id))
                 .map_err(RedDBError::Internal)?;
         }
 
@@ -99,7 +99,7 @@ impl RedDBRuntime {
         target_id: Option<u64>,
     ) -> RedDBResult<consolidation::ConsolidationResult> {
         let config = self.ec_config_or_default(collection, field);
-        consolidation::consolidate(self.inner.db.store().as_ref(), &config, target_id)
+        consolidation::consolidate(self.inner.db.snapshot().store().as_ref(), &config, target_id)
             .map_err(RedDBError::Internal)
     }
 
@@ -110,7 +110,7 @@ impl RedDBRuntime {
         target_id: u64,
     ) -> consolidation::EcStatus {
         let config = self.ec_config_or_default(collection, field);
-        consolidation::get_ec_status(self.inner.db.store().as_ref(), &config, target_id)
+        consolidation::get_ec_status(self.inner.db.snapshot().store().as_ref(), &config, target_id)
     }
 
     pub fn ec_register_field(&self, config: EcFieldConfig) {
@@ -120,7 +120,7 @@ impl RedDBRuntime {
         {
             self.inner.ec_worker.start(
                 std::sync::Arc::clone(&self.inner.ec_registry),
-                std::sync::Arc::clone(&self.inner.db.store()),
+                std::sync::Arc::clone(&self.inner.db.snapshot().store()),
             );
         }
     }
@@ -131,7 +131,7 @@ impl RedDBRuntime {
         for config in configs {
             let tx_collection = config.tx_collection_name();
             let pending = crate::ec::transactions::query_pending_transactions(
-                self.inner.db.store().as_ref(),
+                self.inner.db.snapshot().store().as_ref(),
                 &tx_collection,
                 None,
             );
@@ -165,7 +165,7 @@ impl RedDBRuntime {
         let mut total = 0u64;
         for config in configs {
             if let Ok(result) =
-                consolidation::consolidate(self.inner.db.store().as_ref(), &config, None)
+                consolidation::consolidate(self.inner.db.snapshot().store().as_ref(), &config, None)
             {
                 total += result.transactions_applied;
             }

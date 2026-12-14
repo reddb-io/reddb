@@ -157,6 +157,7 @@ fn physical_metadata_document_root_envelope_round_trips() {
         graph_projections_json: vec![r#"{"name":"graph"}"#.to_string()],
         analytics_jobs_json: vec![r#"{"id":"job"}"#.to_string()],
         tree_definitions_json: vec![r#"{"name":"tree"}"#.to_string()],
+        pg_publication_names: vec!["flights".into()],
         collection_ttl_defaults_ms: ttl,
         collection_contracts_json: vec![r#"{"name":"events"}"#.to_string()],
         hypertables_json: vec![r#"{"name":"metrics"}"#.to_string()],
@@ -380,6 +381,7 @@ fn physical_collection_contract_round_trips() {
         timestamps_enabled: true,
         context_index_enabled: false,
         metrics_raw_retention_ms: Some(60_000),
+        pg_publications: Vec::new(),
         metrics_rollup_policies: vec!["1m".to_string()],
         metrics_tenant_identity: Some("tenant_id".to_string()),
         metrics_namespace: Some("default".to_string()),
@@ -404,6 +406,7 @@ fn physical_collection_contract_round_trips() {
         session_key: Some("session_id".to_string()),
         session_gap_ms: Some(10_000),
         retention_duration_ms: Some(86_400_000),
+        retention_column: None,
         analytical_storage: Some(PhysicalAnalyticalStorageConfig {
             columnar: true,
             time_key: "ts".to_string(),
@@ -450,6 +453,7 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -459,6 +463,7 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
         ai_policy: Some(PhysicalAiPolicy {
             embed: Some(PhysicalAiEmbedPolicy {

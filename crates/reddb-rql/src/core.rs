@@ -137,7 +137,7 @@ pub enum QueryExpr {
     /// thread-local that `CURRENT_TENANT()` reads and that RLS
     /// policies combine with via `USING (tenant_id = CURRENT_TENANT())`.
     /// `None` clears the current tenant (RESET TENANT or SET TENANT
-    /// NULL). Unlike `SetConfig` this is *not* persisted to red_config —
+    /// NULL). Unlike `SetConfig` this is *not* persisted to red.config —
     /// it lives for the connection's lifetime only.
     SetTenant(Option<String>),
     /// `SHOW TENANT` — returns the thread-local tenant id (or NULL).
@@ -191,7 +191,7 @@ pub enum QueryExpr {
     /// `CREATE SCHEMA [IF NOT EXISTS] name`
     ///
     /// Phase 1.3 (PG parity): schemas are logical namespaces stored in
-    /// `red_config` under the key `schema.{name}`. Tables created inside a
+    /// `red.config` under the key `schema.{name}`. Tables created inside a
     /// schema use `schema.table` qualified names (collection name = "schema.table").
     CreateSchema(CreateSchemaQuery),
     /// `DROP SCHEMA [IF EXISTS] name [CASCADE]`
@@ -199,7 +199,7 @@ pub enum QueryExpr {
     /// `CREATE SEQUENCE [IF NOT EXISTS] name [START [WITH] n] [INCREMENT [BY] n]`
     ///
     /// Phase 1.3 (PG parity): sequences are 64-bit monotonic counters persisted
-    /// in `red_config` under the key `sequence.{name}`. Values are produced by
+    /// in `red.config` under the key `sequence.{name}`. Values are produced by
     /// the scalar functions `nextval('name')` and `currval('name')`.
     CreateSequence(CreateSequenceQuery),
     /// `DROP SEQUENCE [IF EXISTS] name`
@@ -212,7 +212,7 @@ pub enum QueryExpr {
     /// `CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] name AS SELECT ...`
     ///
     /// Phase 2.1 (PG parity): views are stored as `view.{name}` entries in
-    /// `red_config`. Materialized views additionally allocate a slot in the
+    /// `red.config`. Materialized views additionally allocate a slot in the
     /// shared `MaterializedViewCache`; `REFRESH MATERIALIZED VIEW` re-runs
     /// the underlying query and repopulates the cache.
     CreateView(CreateViewQuery),
@@ -515,6 +515,9 @@ pub struct DropForeignTableQuery {
 /// Row-level security policy definition.
 #[derive(Debug, Clone)]
 pub struct CreatePolicyQuery {
+    /// Original DDL, including predicate literals and identifier quoting.
+    /// The implicit tenant policy is reconstructed from its tenancy declaration.
+    pub source_sql: Option<std::sync::Arc<str>>,
     pub name: String,
     pub table: String,
     /// Which action this policy gates. `None` = `ALL` (applies to all four).
@@ -547,7 +550,7 @@ pub enum PolicyTargetKind {
 
 impl PolicyTargetKind {
     /// Lowercase identifier for UX — used in messages and the
-    /// `red_config.rls.policies.*` persistence key.
+    /// `rls.policies.*` key in red.config.
     pub fn as_ident(&self) -> &'static str {
         match self {
             Self::Table => "table",
@@ -661,6 +664,8 @@ pub struct DropSequenceQuery {
 pub enum TxnControl {
     /// `BEGIN [WORK | TRANSACTION]`, `START TRANSACTION`
     Begin(Option<IsolationLevel>),
+    /// `BEGIN ... READ ONLY`, `START TRANSACTION ... READ ONLY`
+    BeginReadOnly(Option<IsolationLevel>),
     /// `COMMIT [WORK | TRANSACTION]`, `END`
     Commit,
     /// `ROLLBACK [WORK | TRANSACTION]`
@@ -934,6 +939,7 @@ impl fmt::Display for IndexMethod {
 /// CREATE INDEX [UNIQUE] [IF NOT EXISTS] name ON table (col1, col2, ...) [USING method]
 #[derive(Debug, Clone)]
 pub struct CreateIndexQuery {
+    pub concurrently: bool,
     pub name: String,
     pub table: String,
     pub columns: Vec<String>,
@@ -965,6 +971,8 @@ pub struct AskQuery {
     pub question: String,
     /// Optional `$N` / `?` parameter slot for the question text.
     pub question_param: Option<usize>,
+    /// Opaque continuation from the previous turn, or `new` to start a conversation.
+    pub thread: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub depth: Option<usize>,
@@ -1094,6 +1102,10 @@ pub struct TableQuery {
     /// argument (`COUNT(DISTINCT x)`) is unrelated and lives on the
     /// aggregate call, not here.
     pub distinct: bool,
+    /// Expressions that identify the first output row to retain per group.
+    pub distinct_on: Vec<super::Expr>,
+    /// Explicit GROUPING SETS; an empty inner list represents the grand total.
+    pub grouping_sets: Vec<Vec<super::Expr>>,
 }
 
 /// `SESSIONIZE BY <actor_col> GAP <duration> [ORDER BY <ts_col>]`.
@@ -1138,6 +1150,30 @@ pub enum TableSource {
     Name(String),
     /// A subquery in FROM position: `FROM (SELECT …) AS alias`.
     Subquery(Box<QueryExpr>),
+    /// A relation combining the output columns of two SELECTs by position.
+    SetOperation {
+        left: Box<QueryExpr>,
+        right: Box<QueryExpr>,
+        operator: SqlSetOperator,
+    },
+    /// A relation defined by VALUES.
+    Values {
+        columns: Vec<String>,
+        rows: Vec<Vec<super::Expr>>,
+    },
+    /// A single array expression expanded into rows by UNNEST.
+    Unnest {
+        column: String,
+        array: Box<super::Expr>,
+        ordinality: Option<String>,
+    },
+    /// A recursive relation materialized before SELECT reads it.
+    Recursive {
+        name: String,
+        columns: Vec<String>,
+        anchor: Box<QueryExpr>,
+        term: Box<QueryExpr>,
+    },
     /// A table-valued function call in FROM position, e.g.
     /// `FROM components(g)` (issue #795). `name` is the function
     /// identifier; `args` are its positional identifier arguments;
@@ -1166,6 +1202,13 @@ pub enum TableSource {
         edges: Box<QueryExpr>,
         named_args: Vec<(String, f64)>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlSetOperator {
+    Union { all: bool },
+    Intersect { all: bool },
+    Except { all: bool },
 }
 
 /// Options for WITH EXPAND clause on SELECT queries.
@@ -1205,6 +1248,8 @@ impl TableQuery {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         }
     }
 
@@ -1239,6 +1284,8 @@ impl TableQuery {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         }
     }
 }
@@ -1450,6 +1497,10 @@ pub struct JoinQuery {
     pub right: Box<QueryExpr>,
     /// Join type
     pub join_type: JoinType,
+    /// The right subquery may reference the current left row.
+    pub lateral: bool,
+    /// Shared join key columns, in SQL USING-list order.
+    pub using_columns: Vec<String>,
     /// Join condition
     pub on: JoinCondition,
     /// Post-join filter condition
@@ -1462,8 +1513,10 @@ pub struct JoinQuery {
     pub order_by: Vec<OrderByClause>,
     /// Post-join limit
     pub limit: Option<u64>,
+    pub limit_param: Option<usize>,
     /// Post-join offset
     pub offset: Option<u64>,
+    pub offset_param: Option<usize>,
     /// Canonical SQL RETURN projection.
     pub return_items: Vec<SelectItem>,
     /// Post-join projection
@@ -1477,6 +1530,8 @@ impl JoinQuery {
             left: Box::new(left),
             right: Box::new(right),
             join_type: JoinType::Inner,
+            lateral: false,
+            using_columns: Vec::new(),
             on,
             filter: None,
             group_by: Vec::new(),
@@ -1484,6 +1539,8 @@ impl JoinQuery {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         }
@@ -1947,7 +2004,10 @@ pub enum OnConflictAction {
     /// columns from the proposed row through the `EXCLUDED` qualifier.
     DoUpdate {
         assignments: Vec<(String, super::Expr)>,
+        predicate: Option<super::Expr>,
     },
+    /// Return the conflicting row without updating it.
+    DoSelect,
 }
 
 /// INSERT INTO table (columns) VALUES (row1), (row2), ... [WITH TTL duration] [WITH METADATA (k=v)]
@@ -1963,6 +2023,8 @@ pub struct InsertQuery {
     pub value_exprs: Vec<Vec<super::Expr>>,
     /// Rows of values (each inner Vec is one row)
     pub values: Vec<Vec<Value>>,
+    /// SELECT that supplies values to a table INSERT.
+    pub source: Option<Box<QueryExpr>>,
     /// Optional PostgreSQL-compatible conflict action.
     pub on_conflict: Option<OnConflictClause>,
     /// Optional RETURNING clause items.
@@ -2006,6 +2068,8 @@ pub struct EventsBackfillQuery {
 pub struct UpdateQuery {
     /// Target table name
     pub table: String,
+    /// Relation read by SQL UPDATE ... FROM.
+    pub source: Option<SqlDmlSource>,
     /// Explicit item-kind target. Omitted targets default to rows.
     pub target: UpdateTarget,
     /// Canonical SQL assignments.
@@ -2049,6 +2113,8 @@ pub struct UpdateQuery {
 pub struct DeleteQuery {
     /// Target table name
     pub table: String,
+    /// Relation read by SQL DELETE ... USING.
+    pub source: Option<SqlDmlSource>,
     /// Canonical SQL WHERE clause.
     pub where_expr: Option<super::Expr>,
     /// Optional WHERE filter
@@ -2059,9 +2125,26 @@ pub struct DeleteQuery {
     pub suppress_events: bool,
 }
 
+/// Named SQL mutation source and the aliases used to bind its columns.
+#[derive(Debug, Clone)]
+pub struct SqlDmlSource {
+    pub target_alias: Option<String>,
+    pub table: String,
+    pub alias: Option<String>,
+    /// INSERT arm of MERGE INTO; absent for an ordinary joined mutation.
+    pub merge_insert: Option<SqlMergeInsert>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlMergeInsert {
+    pub columns: Vec<String>,
+    pub values: Vec<super::Expr>,
+}
+
 /// A table-level UNIQUE declaration; unnamed constraints receive a stable catalog name.
 #[derive(Debug, Clone)]
 pub struct CreateUniqueConstraint {
+    pub primary_key: bool,
     pub name: Option<String>,
     pub columns: Vec<String>,
 }
@@ -2081,6 +2164,7 @@ pub struct CreateTableQuery {
     pub columns: Vec<CreateColumnDef>,
     /// Table-level UNIQUE constraints, including composite keys.
     pub unique_constraints: Vec<CreateUniqueConstraint>,
+    pub foreign_keys: Vec<reddb_types::Constraint>,
     /// IF NOT EXISTS flag
     pub if_not_exists: bool,
     /// Optional default TTL applied to newly inserted items in this collection.
@@ -2256,6 +2340,9 @@ pub struct CreateColumnDef {
     pub not_null: bool,
     /// DEFAULT value expression
     pub default: Option<String>,
+    pub default_current_timestamp: bool,
+    /// Generate the value from a column-owned SQL identity sequence.
+    pub identity: Option<IdentityGeneration>,
     /// Persisted, deterministic expression for a stored generated field.
     pub generated: Option<crate::schema_expression::SchemaExpression>,
     /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.
@@ -2272,6 +2359,12 @@ pub struct CreateColumnDef {
     pub array_element: Option<String>,
     /// Decimal precision (for DECIMAL type)
     pub decimal_precision: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityGeneration {
+    Always,
+    ByDefault,
 }
 
 /// DROP TABLE name
@@ -2392,11 +2485,21 @@ pub enum AlterOperation {
         column: Option<String>,
         description: String,
     },
+    /// `ALTER [COLUMN] col SET NOT NULL` / `DROP NOT NULL` (PostgreSQL DDL parity).
+    SetColumnNotNull { column: String, not_null: bool },
+    /// `ALTER [COLUMN] col SET DEFAULT <expr>` (PostgreSQL DDL parity).
+    SetColumnDefault {
+        column: String,
+        default: String,
+        default_current_timestamp: bool,
+    },
+    /// `ALTER [COLUMN] col DROP DEFAULT` (PostgreSQL DDL parity).
+    DropColumnDefault { column: String },
     /// `ATTACH PARTITION child FOR VALUES ...` (Phase 2.2 PG parity).
     ///
     /// Binds an existing child table to the parent partitioned table.
     /// The `bound` string captures the raw bound expression so the
-    /// runtime can round-trip it back into `red_config` without a
+    /// runtime can round-trip it back into `red.config` without a
     /// dedicated per-kind AST.
     AttachPartition {
         child: String,
@@ -2461,7 +2564,10 @@ pub enum AlterOperation {
     /// Stores a declarative retention policy on the collection contract.
     /// Enforcement is lazy-on-scan: reads silently filter out rows older
     /// than `now - duration_ms` by the collection's timestamp column.
-    SetRetention { duration_ms: u64 },
+    SetRetention {
+        duration_ms: u64,
+        column: Option<String>,
+    },
     /// Issue #580 — `ALTER COLLECTION name UNSET RETENTION`.
     /// Removes the policy. Previously-hidden expired rows become
     /// readable again — the slice never physically dropped them.
@@ -3046,6 +3152,11 @@ pub struct HypertableDdl {
     pub chunk_interval_ns: u64,
     /// Per-chunk default TTL in nanoseconds (`None` = no TTL).
     pub default_ttl_ns: Option<u64>,
+    /// Optional 2D space-partitioning column (`SPACE_COLUMN <col>` or
+    /// `PARTITION BY HASH (<col>)`) used by sharded clusters to distribute live
+    /// `NOW()` writes horizontally across all nodes while each node maintains
+    /// local time-chunking, temporal pruning, and RDCC columnar sealing.
+    pub space_column: Option<String>,
 }
 
 /// DROP TIMESERIES [IF EXISTS] name

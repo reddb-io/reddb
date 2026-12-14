@@ -46,12 +46,36 @@ pub(in crate::runtime) fn collect_nested_read_tables(
         QueryExpr::Table(t) => {
             match &t.source {
                 Some(TableSource::Subquery(inner)) => walk_nested(inner, out),
+                Some(TableSource::SetOperation { left, right, .. }) => {
+                    walk_nested(left, out);
+                    walk_nested(right, out);
+                }
                 Some(TableSource::InlineGraphFunction { nodes, edges, .. }) => {
                     walk_nested(nodes, out);
                     walk_nested(edges, out);
                 }
+                Some(TableSource::Recursive {
+                    name, anchor, term, ..
+                }) => {
+                    walk_nested(anchor, out);
+                    let mut term_tables = Vec::new();
+                    walk_nested(term, &mut term_tables);
+                    for table in term_tables {
+                        if table != *name {
+                            push_table(&table, out);
+                        }
+                    }
+                }
                 Some(TableSource::Name(name)) => push_table(name, out),
-                Some(TableSource::Function { .. }) | None => {}
+                Some(TableSource::Function { name, args, .. })
+                    if name.eq_ignore_ascii_case("directed_path_edges") =>
+                {
+                    if let Some(graph) = args.first() {
+                        push_table(graph, out);
+                    }
+                }
+                Some(TableSource::Unnest { array, .. }) => collect_expr_subqueries(array, out),
+                Some(TableSource::Function { .. } | TableSource::Values { .. }) | None => {}
             }
             for item in &t.select_items {
                 if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
@@ -104,12 +128,23 @@ pub(in crate::runtime) fn collect_nested_read_tables(
                 walk_nested(inner, out);
             }
         }
+        QueryExpr::Insert(i) => {
+            if let Some(source) = &i.source {
+                walk_nested(source, out);
+            }
+        }
         QueryExpr::Update(u) => {
+            if let Some(source) = &u.source {
+                push_table(&source.table, out);
+            }
             if let Some(e) = &u.where_expr {
                 collect_expr_subqueries(e, out);
             }
         }
         QueryExpr::Delete(d) => {
+            if let Some(source) = &d.source {
+                push_table(&source.table, out);
+            }
             if let Some(e) = &d.where_expr {
                 collect_expr_subqueries(e, out);
             }
@@ -217,11 +252,48 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
         collection: &str,
     ) -> RedDBResult<()> {
+        // The retired `red_config` must never resolve to red.config through
+        // an API, for any caller.
+        if crate::runtime::impl_kv::is_retired_config_alias(collection) {
+            return Err(crate::runtime::impl_kv::retired_config_alias_error());
+        }
         let collection =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
+        if crate::runtime::execution_context::VisitorInsert::active()
+            && (action != reddb_rql::ast::PolicyAction::Insert
+                || !crate::runtime::execution_context::VisitorInsert::permits(collection))
+        {
+            return Err(RedDBError::Query(
+                "visitor operation denied by IAM policy".into(),
+            ));
+        }
         let Some((username, role)) = current_auth_identity() else {
+            // An anonymous request on a server with auth enabled never
+            // reaches red.config through the generic surfaces.
+            if crate::runtime::execution_context::anonymous_request_active()
+                && crate::runtime::impl_kv::is_red_config_name(collection)
+            {
+                return Err(RedDBError::Query(
+                    "permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first".into(),
+                ));
+            }
             return Ok(());
         };
+        // red.config is a system collection: generic entity, row, scan and
+        // SQL access would bypass the config gate (admin-only namespaces,
+        // login-protection bounds, redaction). Admins may read it; nobody
+        // writes it here (SET CONFIG and the config API are the way in).
+        if crate::runtime::impl_kv::is_red_config_name(collection) {
+            return match action {
+                reddb_rql::ast::PolicyAction::Select if role.can_admin() => Ok(()),
+                reddb_rql::ast::PolicyAction::Select => Err(RedDBError::Query(format!(
+                    "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
+                ))),
+                _ => Err(RedDBError::Query(format!(
+                    "permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API"
+                ))),
+            };
+        }
         let (action_name, allowed_by_role) = match action {
             reddb_rql::ast::PolicyAction::Select => ("select", role.can_read()),
             reddb_rql::ast::PolicyAction::Insert => ("insert", role.can_write()),
@@ -341,7 +413,7 @@ impl RedDBRuntime {
         }
         if tables.iter().any(|table| {
             self.inner
-                .db
+                .db.snapshot()
                 .collection_contract(table)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Vault
@@ -371,19 +443,56 @@ impl RedDBRuntime {
         // The bootstrap path itself goes through `execute_query` so this
         // is the only sensible default; once auth is wired, the gate
         // becomes active.
-        let auth_store = match self.inner.auth_store.read().clone() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-
+        let auth_store = self.inner.auth_store.read().clone();
+        let identity = current_auth_identity();
+        // Every table the statement reads, subqueries and joins included:
+        // the retired `red_config` is refused for any caller, and the
+        // red.config system collection to anyone but an admin.
+        let table_refs = super::super::impl_core_result_cache_scopes::collect_table_refs(expr);
+        if table_refs
+            .iter()
+            .any(|table| crate::runtime::impl_kv::is_retired_config_alias(table))
+        {
+            return Err(crate::runtime::impl_kv::retired_config_alias_error().to_string());
+        }
+        // Keyed `GET`/`LIST`/`PUT CONFIG red.config` is the config surface
+        // itself: it has its own gate (`config:read`/`config:write`, the
+        // admin-only namespaces and redaction), so only table reads of
+        // red.config are refused here.
+        let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
+        if auth_store.is_some()
+            && !config_surface
+            && !crate::runtime::execution_context::current_caller_is_privileged()
+            && table_refs
+                .iter()
+                .any(|table| crate::runtime::impl_kv::is_red_config_name(table))
+        {
+            let caller = match identity.as_ref() {
+                Some((username, role)) => format!("principal=`{username}` role=`{role:?}`"),
+                None => "an anonymous caller".to_string(),
+            };
+            return Err(format!(
+                "permission denied: {caller} cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
+            ));
+        }
+        if crate::runtime::execution_context::VisitorInsert::active()
+            && (identity.is_none()
+                || !auth_store
+                    .as_ref()
+                    .is_some_and(|s| s.iam_authorization_enabled())
+                || !matches!(expr, QueryExpr::Insert(q)
+                    if crate::runtime::execution_context::VisitorInsert::permits(&q.table)
+                    && q.returning.is_none()))
+        {
+            return Err("visitor operation denied by IAM policy".into());
+        }
         // Resolve principal + role from the thread-local identity.
         // Anonymous (no identity) is allowed to read the bootstrap path
         // only when auth_store says so; we treat missing identity as
         // platform-admin-equivalent here so embedded test harnesses
         // continue to work without setting an identity.
-        let (username, role) = match current_auth_identity() {
-            Some(p) => p,
-            None => return Ok(()),
+        let (Some(auth_store), Some((username, role))) = (auth_store, identity) else {
+            return Ok(());
         };
         let tenant = current_tenant();
 
@@ -441,7 +550,17 @@ impl RedDBRuntime {
             QueryExpr::Table(t) if super::super::query_exec::table_query_is_storage_free(t) => {
                 return Ok(())
             }
-            QueryExpr::Table(t) => (Action::Select, Resource::table_from_name(&t.table)),
+            QueryExpr::Table(t) => {
+                let table = match &t.source {
+                    Some(reddb_rql::ast::TableSource::Function { name, args, .. })
+                        if name.eq_ignore_ascii_case("directed_path_edges") =>
+                    {
+                        args.first().unwrap_or(&t.table)
+                    }
+                    _ => &t.table,
+                };
+                (Action::Select, Resource::table_from_name(table))
+            }
             QueryExpr::RankOf(_) | QueryExpr::ApproxRankOf(_) | QueryExpr::RankRange(_) => {
                 (Action::Select, Resource::Database)
             }
@@ -1729,6 +1848,19 @@ impl RedDBRuntime {
     /// vault secret is sent as a bearer) is admin-only. Embedded callers with
     /// no identity pass, as everywhere else in this gate.
     pub(crate) fn check_config_write_privilege(&self, key: &str) -> RedDBResult<()> {
+        self.check_config_write_privilege_on(key, key)
+    }
+
+    /// [`Self::check_config_write_privilege`] with the IAM resource named
+    /// by the calling surface: `SET CONFIG` and the HTTP config API use
+    /// `config:<key>`, the keyed `PUT CONFIG red.config <key>` surface
+    /// `config:red.config/<key>`. The admin-only namespaces and the
+    /// function-catalog guard always apply to `key`.
+    pub(crate) fn check_config_write_privilege_on(
+        &self,
+        key: &str,
+        iam_resource: &str,
+    ) -> RedDBResult<()> {
         if key == super::super::function_catalog::REGISTRY_KEY {
             return Err(RedDBError::Query(
                 "function catalog is managed through CREATE/ALTER/DROP FUNCTION".into(),
@@ -1738,13 +1870,23 @@ impl RedDBRuntime {
             return Ok(());
         };
         let Some((username, role)) = current_auth_identity() else {
+            // Embedded calls carry no identity and stay trusted; an
+            // anonymous request on a server with auth enabled writes no
+            // config at all (an authenticated reader cannot either).
+            if crate::runtime::execution_context::anonymous_request_active() {
+                return Err(RedDBError::Query(format!(
+                    "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first"
+                )));
+            }
             return Ok(());
         };
         let tenant = current_tenant();
         if auth_store.iam_authorization_enabled() {
             let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-            let mut resource =
-                crate::auth::policies::ResourceRef::new("config".to_string(), key.to_string());
+            let mut resource = crate::auth::policies::ResourceRef::new(
+                "config".to_string(),
+                iam_resource.to_string(),
+            );
             if let Some(tenant) = &tenant {
                 resource = resource.with_tenant(tenant.clone());
             }
@@ -1760,7 +1902,7 @@ impl RedDBRuntime {
             }
             return Err(RedDBError::Query(format!(
                 "permission denied: principal=`{}` action=`config:write` resource=`config:{}` denied by IAM policy",
-                principal, key
+                principal, iam_resource
             )));
         }
         // Namespaces that steer where data goes or who may read it: the AI
@@ -1770,6 +1912,9 @@ impl RedDBRuntime {
         // the backup head or switch secret decryption on.
         let lowered = key.to_ascii_lowercase();
         let admin_only = [
+            // Login protection and session lifetime: a write-role principal
+            // must not switch off brute-force protection.
+            "auth.",
             "ai.",
             "backup.",
             "wal.",
@@ -1779,7 +1924,10 @@ impl RedDBRuntime {
             "replication.",
         ]
         .iter()
-        .any(|prefix| lowered.starts_with(prefix));
+        .any(|prefix| {
+            // The namespace key itself (`backup`, `secret`, …) too.
+            lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.')
+        });
         let allowed = if admin_only {
             role.can_admin()
         } else {
@@ -2307,6 +2455,7 @@ mod collection_boundary_tests {
         runtime.set_auth_store(store);
 
         let reader = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(principal),
@@ -2360,6 +2509,7 @@ mod collection_boundary_tests {
         runtime.set_auth_store(Arc::clone(&store));
 
         let writer = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -2377,6 +2527,7 @@ mod collection_boundary_tests {
         });
 
         let reader = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),

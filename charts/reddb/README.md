@@ -169,7 +169,7 @@ cluster supervisor and range ownership runtime as those pieces mature.
 Cluster members are symmetric and *non-owner*: no member can prove it — and not
 a peer — is the single writer of global auth/vault/config/policy state. The
 chart and the runtime therefore share one fail-closed contract (ADR 0058,
-[`docs/deployment/first-boot.md`](../../docs/deployment/first-boot.md)):
+[`docs/legacy/deployment/first-boot.md`](../../docs/legacy/deployment/first-boot.md)):
 
 - **Cluster no-auth (supported today).** The default cluster values render no
   bootstrap credentials at all. Members boot anonymously and create no admin,

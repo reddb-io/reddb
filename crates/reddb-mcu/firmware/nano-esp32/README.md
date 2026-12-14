@@ -1,10 +1,23 @@
-# Nano ESP32 firmware receipt
+# RedDB for Arduino Nano ESP32
 
 This standalone ESP-IDF project links `reddb-io-mcu` for the Nano's dual-core
 ESP32-S3. It mounts a wear-levelled FAT partition and preallocates one
-contiguous `data.rdb` before the RedDB pager starts. Preallocation is board
-policy; the bytes inside the file remain the canonical RedDB 1.33.5 `.rdb`
-format.
+contiguous `data.rdb` before the RedDB pager starts. The board controls
+preallocation and stores the canonical RedDB `.rdb` format.
+
+The [Web Serial installer](https://docs.reddb.io/guide/nano-esp32/) offers
+verified stable firmware in supported desktop browsers. Stable builds attach
+`reddb-nano-esp32-<version>.tar.gz` separately when the MCU tests and build pass.
+For a manual install, verify the archive against its companion `.sha256` file.
+For v1.57.1, use the matching entry in the release's `SHA256SUMS` instead.
+It contains the merged image and ELF under `build/`, the partition table
+and this guide. The firmware prints `REDB_MCU_VERSION <version>` on boot.
+
+**Use a disposable 16 MiB flash image or a dedicated test board.** The
+merged image can overwrite existing partitions and data. This experimental
+firmware deliberately resets during a write as part of its recovery test.
+The release job checks the host storage model and cross-compiles the image.
+Hardware execution and physical power-loss testing are separate checks.
 
 The firmware creates or recovers the database, ingests 43,200 one-minute
 measurements through the shared SQL executor, and streams the full history
@@ -23,7 +36,7 @@ Install the esp-rs `esp` toolchain, `ldproxy` and `espflash`, then build from
 this directory:
 
 ```text
-cargo +esp build --release
+cargo +esp build --locked --release
 ```
 
 On Windows, a short external target and ESP-IDF tools directory avoid path
@@ -35,7 +48,7 @@ $clang = "$env:USERPROFILE\.rustup\toolchains\esp\xtensa-esp32-elf-clang\esp-cla
 $gcc = "$env:USERPROFILE\.rustup\toolchains\esp\xtensa-esp-elf\bin"
 $env:LIBCLANG_PATH = $clang
 $env:PATH = "$clang;$gcc;$env:USERPROFILE\.cargo\bin;$env:PATH"
-cargo +esp build --release --target-dir C:\rdbt
+cargo +esp build --locked --release --target-dir C:\rdbt
 
 $elf = "C:\rdbt\xtensa-esp32s3-espidf\release\reddb-mcu-nano-esp32"
 espflash save-image --chip esp32s3 --partition-table partitions.csv `
@@ -43,16 +56,15 @@ espflash save-image --chip esp32s3 --partition-table partitions.csv `
 Copy-Item $elf build\reddb-mcu-nano-esp32.elf
 ```
 
-The current preview build occupies 3,858,384 of the 4,194,304-byte app
-partition (91.99%). The remaining flash partition yields a 12,378,112-byte
+The app partition is 4,194,304 bytes. The remaining flash partition yields a 12,378,112-byte
 contiguous database file.
-The main task has a 256 KiB stack; the board exposes roughly 390 KiB of other
+The main task has a 256 KiB stack. The board exposes roughly 390 KiB of other
 internal RAM plus 8 MiB octal PSRAM to the allocator.
 
 General heap allocations prefer PSRAM
 (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0`), leaving capability-constrained
 allocations in internal memory. The firmware fails if ESP-IDF reports less than
-32 KiB of minimum internal heap or 512 KiB of minimum PSRAM. The qualified run
+32 KiB of minimum internal heap or 512 KiB of minimum PSRAM. The 1.33.5 emulator run
 observed minima of 79,824 internal bytes and 8,224,572 PSRAM bytes.
 
 ## Emulate

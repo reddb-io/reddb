@@ -226,7 +226,7 @@ impl reddb_engine::query::runtime::scalar_functions::ScalarFunctionHost
     for RuntimeScalarFunctionHost
 {
     fn current_unix_ms(&self) -> i64 {
-        reddb_engine::query::runtime::temporal::current_unix_ms()
+        crate::runtime::sql_transaction_timestamp_ms()
     }
     fn resolve_argument(&self, argument: &Projection, source: &UnifiedRecord) -> Option<Value> {
         eval_projection_value(argument, source)

@@ -74,8 +74,7 @@ impl RedDBRuntime {
             .unwrap_or_default();
         let relations = !relation_labels.is_empty();
         let explicit_scope = collections.as_ref().is_some_and(|names| !names.is_empty());
-        let collections =
-            runtime_search_collections(&self.inner.db, collections).unwrap_or_default();
+        let collections = self.search_scope(collections).unwrap_or_default();
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = super::execution_context::CurrentSnapshotGuard::install(snapshot.clone());
         self.refresh_memory_accounting();

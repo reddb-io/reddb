@@ -24,7 +24,7 @@ pub(super) fn write_physical_metadata_bytes_atomically(
         .to_os_string();
     name.push(format!(
         ".{}.{}.tmp",
-        std::process::id(),
+        crate::host::instance_id(),
         NEXT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let temp_path = path.with_file_name(name);

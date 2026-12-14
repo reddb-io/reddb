@@ -1,6 +1,6 @@
 # ADR 0055 — Cluster slot map and bounded cross-shard operations
 
-Status: proposed
+Status: accepted / implemented
 Date: 2026-06-15
 
 Extends [ADR 0037](0037-shard-range-ownership-catalog.md),
@@ -216,3 +216,25 @@ be explicit rather than a default.
   documented TTL staleness.
 - Placement and rebalancing should plan moves over slot spans/ranges, preserving
   the range file layout from ADR 0045.
+
+## Implementation Status
+
+Implemented in `crates/reddb-server/src/cluster/slot.rs`,
+`crates/reddb-server/src/cluster/routing.rs`,
+`crates/reddb-server/src/cluster/cross_range.rs`,
+`crates/reddb-server/src/cluster/live_coordinator.rs`, and
+`crates/reddb-client`:
+
+- Production 16,384 BLAKE3 hash-slot map (`PRODUCTION_HASH_SLOT_COUNT`) wired
+  into SQL (`PARTITION BY HASH (<col>)` and 2D Space×Time Hypertables), KV, and
+  binary bulk insert routing (`ForwardQuery`, `ForwardBulkInsert`).
+- Any-node forwarding (`ForwardCoordinator`, max 1 hop) and `MOVED` redirects
+  (HTTP `421` + `X-RedDB-Moved`, RedWire `0x31`), consumed by topology-aware
+  `ClusterClient` and `ClusterRedWireClient`.
+- Bounded scatter-gather reads and two-phase partial-state distributed
+  aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`,
+  `OFFSET`, `LIMIT`) with zero RF=3 mirror double-counting.
+- Cross-writer write transactions are rejected with
+  `WriteTransactionReject::CrossRange`.
+- Remaining incremental items: dedicated `SHARD BY` SQL alias (today declared
+  via `PARTITION BY HASH (<col>)`) and cluster-wide result cache invalidation.

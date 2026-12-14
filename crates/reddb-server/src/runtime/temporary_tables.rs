@@ -19,12 +19,32 @@ pub(crate) struct TemporaryTables {
 }
 
 impl TemporaryTables {
-    pub(crate) fn may_handle(&self, sql: &str) -> bool {
+    pub(crate) fn mentions(&self, sql: &str) -> bool {
+        use reddb_rql::{Lexer, Token};
+        if self.names.is_empty() {
+            return false;
+        }
+        let mut lexer = Lexer::new(sql);
+        loop {
+            let Ok(token) = lexer.next_token() else {
+                return true;
+            };
+            match token.token {
+                Token::Eof => return false,
+                Token::Ident(word) if self.names.contains(&word.to_ascii_lowercase()) => {
+                    return true
+                }
+                Token::QuotedIdent(word) if self.names.contains(&word) => return true,
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn may_create(sql: &str) -> bool {
         let start = sql.trim_start();
-        !self.names.is_empty()
-            || start
-                .get(..6)
-                .is_some_and(|verb| verb.eq_ignore_ascii_case("CREATE"))
+        start
+            .get(..6)
+            .is_some_and(|verb| verb.eq_ignore_ascii_case("CREATE"))
             || start.starts_with("--")
             || start.starts_with("/*")
     }
@@ -35,9 +55,13 @@ impl TemporaryTables {
         sql: &str,
         parameters: &[Value],
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
-        let Ok(Some(parsed)) =
-            reddb_rql::parser::parse_pg_temporary_sql(sql, !self.names.is_empty())
-        else {
+        // COPY, cursors and locking reads have separate PG execution paths.
+        // A statement we cannot route must never fall through to a shadowed table.
+        let parsed = reddb_rql::parser::parse_pg_temporary_sql(sql, !self.names.is_empty());
+        let Ok(Some(parsed)) = parsed else {
+            if self.mentions(sql) {
+                return Err(unsupported("this statement on a temporary table"));
+            }
             return Ok(None);
         };
         let mut expr = parsed.query;

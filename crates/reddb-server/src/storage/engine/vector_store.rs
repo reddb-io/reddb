@@ -21,8 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::distance::{distance_simd, DistanceMetric};
+use super::distance::DistanceMetric;
 use super::hnsw::{HnswConfig, HnswIndex, NodeId};
+use super::simd_distance::PreparedQuery;
 use super::vector_metadata::{MetadataEntry, MetadataFilter, MetadataStore};
 use crate::storage::index::{BloomSegment, HasBloom};
 
@@ -265,27 +266,25 @@ impl VectorSegment {
         // Get allowed IDs from filter
         let allowed: Option<HashSet<VectorId>> = filter.map(|f| self.metadata.filter(f));
 
-        // Compute distances for all vectors
-        let mut results: Vec<SearchResult> = self
+        // Keep only scores and IDs during the scan. Clone vectors and metadata
+        // only for the rows returned to the caller.
+        let candidates = self
             .vectors
             .iter()
             .filter(|(id, _)| allowed.as_ref().map(|a| a.contains(id)).unwrap_or(true))
-            .map(|(&id, vector)| {
-                let dist = distance_simd(query, vector, self.metric);
-                SearchResult {
-                    id,
-                    distance: dist,
-                    vector: Some(vector.clone()),
-                    metadata: self.metadata.get(id).cloned(),
-                }
+            .map(|(&id, vector)| (id, vector.as_slice()));
+        let mut scores = PreparedQuery::new(query, self.metric).score_candidates(candidates);
+        scores.sort_by(|a, b| cmp_distance(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+        scores
+            .into_iter()
+            .take(k)
+            .map(|(id, distance)| SearchResult {
+                id,
+                distance,
+                vector: self.vectors.get(&id).cloned(),
+                metadata: self.metadata.get(id).cloned(),
             })
-            .collect();
-
-        // Sort by distance and take top k
-        results.sort_by(|a, b| cmp_distance(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
-        results.truncate(k);
-
-        results
+            .collect()
     }
 
     fn hnsw_search(
@@ -721,6 +720,34 @@ mod tests {
         for result in &results {
             let meta = result.metadata.as_ref().unwrap();
             assert_eq!(meta.get("even"), Some(MetadataValue::Bool(true)));
+        }
+    }
+
+    #[test]
+    fn growing_cosine_search_preserves_filtered_ties_and_payloads() {
+        let mut segment = VectorSegment::new(0, 2, DistanceMetric::Cosine);
+        for id in (1..=10).rev() {
+            let mut metadata = MetadataEntry::new();
+            metadata.insert("even", MetadataValue::Bool(id % 2 == 0));
+            metadata.insert("rank", MetadataValue::Integer(id));
+            segment
+                .insert(id as u64, vec![id as f32, 0.0], metadata)
+                .expect("insert");
+        }
+        let filter = MetadataFilter::eq("even", true);
+        let query = &[1.0, 0.0];
+        assert!(segment.search(query, 0, Some(&filter)).is_empty());
+        let results = segment.search(query, 3, Some(&filter));
+        assert_eq!(results.len(), 3);
+        for (hit, id) in results.iter().zip([2, 4, 6]) {
+            assert_eq!(hit.id, id);
+            assert_eq!(hit.distance, 0.0);
+            assert_eq!(hit.vector.as_deref(), Some([id as f32, 0.0].as_slice()));
+            let metadata = hit.metadata.as_ref().expect("metadata");
+            assert_eq!(
+                metadata.get("rank"),
+                Some(MetadataValue::Integer(id as i64))
+            );
         }
     }
 

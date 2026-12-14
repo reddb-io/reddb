@@ -238,6 +238,12 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
             )),
         }
     }
+
+    fn reject_non_boolean_predicate(&self) -> crate::RedDBResult<Option<bool>> {
+        Err(crate::RedDBError::Query(
+            "WHERE requires a boolean expression".into(),
+        ))
+    }
 }
 
 pub(in crate::runtime) use reddb_engine::query::runtime::filter::{

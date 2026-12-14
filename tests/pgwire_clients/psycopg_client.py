@@ -9,6 +9,7 @@ conn = psycopg.connect(
     autocommit=True,
 )
 cur = conn.cursor()
+cur.execute("/* pool health check */", prepare=True)
 cur.execute("CREATE TABLE psy_items (id INT, name TEXT)")
 cur.execute(
     "INSERT INTO psy_items (id, name) VALUES (%s::int, %s::text)",
@@ -21,6 +22,13 @@ cur.execute(
     prepare=True,
 )
 assert cur.fetchone() == ("alice",)
+for values, expected in [(["missing", "alice", None], [("alice",)]), ([], []), (None, [])]:
+    cur.execute(
+        "SELECT name FROM psy_items WHERE name = ANY(%s::text[])",
+        (values,),
+        prepare=True,
+    )
+    assert cur.fetchall() == expected
 cur.execute("INSERT INTO psy_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway')")
 cur.execute("INSERT INTO psy_vec VECTOR (dense, content) VALUES ([0.0, 1.0], 'database')")
 cur.execute(

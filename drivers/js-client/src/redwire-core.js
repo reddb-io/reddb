@@ -16,7 +16,7 @@
  * mTLS / OAuth land in subsequent PRs.
  */
 
-import { RedDBError } from './protocol.js'
+import { RedDBError } from './core/errors.js'
 import { normalizeQueryResult } from './core/result.js'
 import { decodeTopology } from './core/topology.js'
 
@@ -713,14 +713,18 @@ export function decodeFrame(buf) {
     throw new RedDBError('FRAME_INVALID_LENGTH', `length=${length}`)
   }
   if (buf.length < length) return null
-  const kind = buf[4]
-  const flags = buf[5]
+  return decodeCompleteFrame(buf, view, length)
+}
+
+function decodeCompleteFrame(header, view, length, payload) {
+  const kind = header[4]
+  const flags = header[5]
   if (flags & ~KNOWN_FLAGS) {
     throw new RedDBError('FRAME_UNKNOWN_FLAGS', `flags=0x${flags.toString(16)}`)
   }
   const streamId = view.getUint16(6, true)
   const correlationId = view.getBigUint64(8, true)
-  let payload = buf.slice(FRAME_HEADER_SIZE, length)
+  payload ??= header.slice(FRAME_HEADER_SIZE, length)
   if (flags & Flags.COMPRESSED) {
     if (!_zstdMod || typeof _zstdMod.zstdDecompressSync !== 'function') {
       throw new RedDBError(
@@ -787,8 +791,13 @@ class FrameReader {
       try {
         if (this.frameLength === 0) this.frameLength = this.#readLength()
         if (this.totalLen < this.frameLength) break
-        frame = decodeFrame(this.#take(this.frameLength))
+        frame = this.#takeFrame(this.frameLength)
         this.frameLength = 0
+        // Compact the queue once per frame, never once per fragment.
+        if (this.chunkIndex * 2 >= this.chunks.length) {
+          this.chunks = this.chunks.slice(this.chunkIndex)
+          this.chunkIndex = 0
+        }
       } catch (err) {
         this.#fail(err)
         return
@@ -829,32 +838,40 @@ class FrameReader {
     }
   }
 
-  #take(length) {
+  #takeFrame(length) {
     const first = this.chunks[this.chunkIndex]
-    const contiguous = first.length - this.chunkOffset >= length
-    // A plain Uint8Array keeps decodeFrame's payload slice owned, even for Buffer input.
-    const bytes = contiguous
-      ? new Uint8Array(first.buffer, first.byteOffset + this.chunkOffset, length)
-      : new Uint8Array(length)
+    if (first.length - this.chunkOffset >= length) {
+      // Keep the payload independent even when the socket supplies a pooled Buffer.
+      const bytes = new Uint8Array(first.buffer, first.byteOffset + this.chunkOffset, length)
+      this.#advance(length)
+      return decodeFrame(bytes)
+    }
+    // Assemble directly into the returned payload, never a second full frame.
+    const header = this.#copy(FRAME_HEADER_SIZE)
+    const payload = this.#copy(length - FRAME_HEADER_SIZE)
+    return decodeCompleteFrame(header, new DataView(header.buffer), length, payload)
+  }
+
+  #copy(length) {
+    const bytes = new Uint8Array(length)
     let written = 0
     while (written < length) {
       const chunk = this.chunks[this.chunkIndex]
       const count = Math.min(length - written, chunk.length - this.chunkOffset)
-      if (!contiguous) bytes.set(chunk.subarray(this.chunkOffset, this.chunkOffset + count), written)
+      const part = count === chunk.length ? chunk : chunk.subarray(this.chunkOffset, this.chunkOffset + count)
+      bytes.set(part, written)
       written += count
-      this.chunkOffset += count
-      if (this.chunkOffset === chunk.length) {
-        this.chunks[this.chunkIndex++] = null
-        this.chunkOffset = 0
-      }
-    }
-    this.totalLen -= length
-    // Release consumed buffers immediately; compact references only after half are consumed.
-    if (this.chunkIndex * 2 >= this.chunks.length) {
-      this.chunks = this.chunks.slice(this.chunkIndex)
-      this.chunkIndex = 0
+      this.#advance(count)
     }
     return bytes
+  }
+
+  #advance(length) {
+    this.totalLen -= length
+    this.chunkOffset += length
+    if (this.chunkOffset < this.chunks[this.chunkIndex].length) return
+    this.chunks[this.chunkIndex++] = null
+    this.chunkOffset = 0
   }
 }
 

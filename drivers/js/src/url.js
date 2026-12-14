@@ -140,6 +140,9 @@ export function parseLegacyUrl(uri) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
   }
+  if (uri === 'tmp://' || uri === 'tmp:') {
+    return { kind: 'embedded', path: 'tmp://', originalUri: uri }
+  }
   if (uri.startsWith('file://')) {
     const path = uri.slice('file://'.length)
     if (!path) {
@@ -203,7 +206,7 @@ export function parseLegacyUrl(uri) {
   }
   throw new RedDBError(
     'UNSUPPORTED_SCHEME',
-    `unsupported URI: '${uri}'. Use 'red://...' or one of memory://, file://, grpc://, http(s)://`,
+    `unsupported URI: '${uri}'. Use 'red://...' or one of memory://, tmp://, file://, grpc://, http(s)://`,
   )
 }
 

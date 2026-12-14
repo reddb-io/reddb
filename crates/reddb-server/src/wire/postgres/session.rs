@@ -1,0 +1,251 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::protocol::{PgWireError, TransactionStatus, PG_PROTOCOL_V3_2};
+use crate::crypto::{const_time::constant_time_eq, os_random};
+use crate::runtime::query_budget::RequestCancellation;
+use crate::runtime::{execution_context, RedDBRuntime};
+
+#[derive(Default)]
+pub(super) struct Sessions {
+    next_id: u32,
+    backends: HashMap<u32, Arc<Backend>>,
+}
+
+#[derive(Default)]
+struct Backend {
+    key: Vec<u8>,
+    running: Mutex<Option<RequestCancellation>>,
+    tenant: Option<String>,
+    listening: Mutex<Listening>,
+    signal: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Default)]
+struct Listening {
+    channels: HashSet<String>,
+    pending: VecDeque<Notification>,
+}
+
+#[derive(Clone)]
+pub(super) struct Notification {
+    pub pid: u32,
+    pub channel: String,
+    pub payload: String,
+}
+
+const MAX_CHANNELS: usize = 64;
+const MAX_PENDING_NOTIFICATIONS: usize = 64;
+
+pub(super) struct Session {
+    sessions: Arc<Mutex<Sessions>>,
+    backend: Arc<Backend>,
+    runtime: Arc<RedDBRuntime>,
+    pub failed: AtomicBool,
+    connection_id: u64,
+    pub pid: u32,
+    initial_application_name: String,
+    application_name: Mutex<String>,
+    pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
+    pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
+}
+
+tokio::task_local! { pub(super) static SESSION: Session; }
+
+impl Sessions {
+    pub fn cancel(&self, pid: u32, key: &[u8]) {
+        if let Some(backend) = self.backends.get(&pid) {
+            if constant_time_eq(&backend.key, key) {
+                if let Some(request) = &*backend.running.lock().expect("PG query state") {
+                    request.cancel();
+                }
+            }
+        }
+    }
+}
+
+impl Session {
+    pub fn register(
+        sessions: Arc<Mutex<Sessions>>,
+        version: u32,
+        runtime: Arc<RedDBRuntime>,
+        application_name: &str,
+        tenant: Option<String>,
+    ) -> Result<Self, PgWireError> {
+        // Runtime transaction IDs are process-wide. Backend PIDs are listener-local.
+        static NEXT_PG_CONNECTION: AtomicU64 = AtomicU64::new(0x5047_0000_0000_0000);
+        let mut key = vec![0; if version >= PG_PROTOCOL_V3_2 { 32 } else { 4 }];
+        os_random::fill_bytes(&mut key).map_err(|e| PgWireError::Io(std::io::Error::other(e)))?;
+        let backend = Arc::new(Backend {
+            key,
+            tenant,
+            ..Backend::default()
+        });
+        let mut state = sessions.lock().expect("PG session registry");
+        let pid = loop {
+            state.next_id = (state.next_id % i32::MAX as u32) + 1;
+            if !state.backends.contains_key(&state.next_id) {
+                break state.next_id;
+            }
+        };
+        state.backends.insert(pid, Arc::clone(&backend));
+        drop(state);
+        Ok(Self {
+            sessions,
+            backend,
+            pid,
+            runtime,
+            failed: AtomicBool::new(false),
+            connection_id: NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            initial_application_name: application_name.to_owned(),
+            application_name: Mutex::new(application_name.to_owned()),
+            temporary: Default::default(),
+            cursors: Mutex::default(),
+        })
+    }
+
+    pub fn status(&self) -> TransactionStatus {
+        if !self.runtime.connection_in_transaction(self.connection_id) {
+            TransactionStatus::Idle
+        } else if self.failed.load(Ordering::Relaxed) {
+            TransactionStatus::Failed
+        } else {
+            TransactionStatus::InTransaction
+        }
+    }
+
+    /// Engine transaction context is thread-local. Install it for one poll,
+    /// restoring the worker's prior context even when the future yields or unwinds.
+    pub fn enter(&self) -> ConnectionScope {
+        let previous = execution_context::current_connection_id();
+        execution_context::set_current_connection_id(self.connection_id);
+        ConnectionScope(previous)
+    }
+
+    pub fn application_name(&self, change: Option<Option<&str>>) -> String {
+        let mut name = self.application_name.lock().expect("PG session settings");
+        if let Some(change) = change {
+            *name = change.unwrap_or(&self.initial_application_name).to_owned();
+        }
+        name.clone()
+    }
+
+    pub fn listen(&self, channel: String) -> bool {
+        let mut state = self
+            .backend
+            .listening
+            .lock()
+            .expect("PG notification state");
+        if state.channels.len() >= MAX_CHANNELS && !state.channels.contains(&channel) {
+            return false;
+        }
+        state.channels.insert(channel);
+        true
+    }
+
+    pub fn unlisten(&self, channel: Option<&str>) {
+        let mut state = self
+            .backend
+            .listening
+            .lock()
+            .expect("PG notification state");
+        if let Some(channel) = channel {
+            state.channels.remove(channel);
+        } else {
+            state.channels.clear();
+        }
+    }
+
+    pub fn publish(&self, channel: &str, payload: &str) -> bool {
+        // Serialize publishers across the preflight and enqueue steps so a
+        // queue limit can reject a notification before anyone receives it.
+        let sessions = self.sessions.lock().expect("PG session registry");
+        let mut targets = Vec::new();
+        for backend in sessions
+            .backends
+            .values()
+            .filter(|b| b.tenant == self.backend.tenant)
+        {
+            let state = backend.listening.lock().expect("PG notification state");
+            if state.channels.contains(channel) {
+                if state.pending.len() >= MAX_PENDING_NOTIFICATIONS {
+                    return false;
+                }
+                targets.push((backend, state));
+            }
+        }
+        for (backend, mut state) in targets {
+            state.pending.push_back(Notification {
+                pid: self.pid,
+                channel: channel.into(),
+                payload: payload.into(),
+            });
+            backend.signal.notify_one();
+        }
+        true
+    }
+
+    pub fn take_notifications(&self) -> VecDeque<Notification> {
+        std::mem::take(
+            &mut self
+                .backend
+                .listening
+                .lock()
+                .expect("PG notification state")
+                .pending,
+        )
+    }
+
+    pub fn notification_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.backend.signal)
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.backend.key
+    }
+
+    pub fn begin(&self) -> RunningQuery {
+        let token = RequestCancellation::new();
+        *self.backend.running.lock().expect("PG query state") = Some(token.clone());
+        RunningQuery {
+            backend: Arc::clone(&self.backend),
+            token,
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.runtime.connection_in_transaction(self.connection_id) {
+            let _scope = self.enter();
+            if let Err(error) = self.runtime.rollback_connection(self.connection_id) {
+                tracing::error!(%error, "could not roll back disconnected PG session");
+            }
+        }
+        self.sessions
+            .lock()
+            .expect("PG session registry")
+            .backends
+            .remove(&self.pid);
+    }
+}
+
+pub(super) struct ConnectionScope(u64);
+
+impl Drop for ConnectionScope {
+    fn drop(&mut self) {
+        execution_context::set_current_connection_id(self.0);
+    }
+}
+
+pub(super) struct RunningQuery {
+    backend: Arc<Backend>,
+    pub token: RequestCancellation,
+}
+
+impl Drop for RunningQuery {
+    fn drop(&mut self) {
+        self.backend.running.lock().expect("PG query state").take();
+    }
+}

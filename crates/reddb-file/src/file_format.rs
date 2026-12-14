@@ -45,6 +45,14 @@ pub const FILE_CAPABILITY_TREE_PROOFS: u64 = 1 << 4;
 pub const FILE_CAPABILITY_DWB_PUBLICATION: u64 = 1 << 5;
 /// Native cron rules may appear in schema and entity payloads.
 pub const FILE_CAPABILITY_CRON: u64 = 1 << 6;
+/// Packed integer arrays and leaf-local reference vocabularies in paged records.
+pub const FILE_CAPABILITY_COMPACT_VALUES: u64 = 1 << 7;
+/// Schema constraints require a writer that enforces foreign keys.
+pub const FILE_CAPABILITY_FOREIGN_KEYS: u64 = 1 << 8;
+/// Entity values can share a compressed series block within their checkpoint leaf.
+pub const FILE_CAPABILITY_SEALED_SERIES: u64 = 1 << 9;
+/// Packed checkpoint blocks may carry timestamp bounds before their codec stream.
+pub const FILE_CAPABILITY_SEALED_TIME_BOUNDS: u64 = 1 << 10;
 // Freeze the old entry point's reader contract. An older engine may link a
 // newer compatible codec crate without implementing its new recovery rules.
 const FILE_CAPABILITIES_LEGACY_HEADER: u64 =
@@ -56,7 +64,11 @@ pub const FILE_CAPABILITIES_SUPPORTED: u64 = FILE_CAPABILITY_TEMPERATURE
     | FILE_CAPABILITY_RECOVERY_READ_ONLY
     | FILE_CAPABILITY_TREE_PROOFS
     | FILE_CAPABILITY_DWB_PUBLICATION
-    | FILE_CAPABILITY_CRON;
+    | FILE_CAPABILITY_CRON
+    | FILE_CAPABILITY_COMPACT_VALUES
+    | FILE_CAPABILITY_FOREIGN_KEYS
+    | FILE_CAPABILITY_SEALED_SERIES
+    | FILE_CAPABILITY_SEALED_TIME_BOUNDS;
 
 /// Whether a pre-capability format version implies disk residency.
 /// Capability-aware callers must use [`DatabaseHeader::requires_disk_residency`].

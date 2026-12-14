@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Protocol version constant: 3.0 → 196608 (major<<16 | minor).
 pub const PG_PROTOCOL_V3: u32 = 3 << 16;
+pub const PG_PROTOCOL_V3_2: u32 = PG_PROTOCOL_V3 | 2;
 
 /// Special startup-phase requests that share the StartupMessage length
 /// header. The PG reference calls out three: SSLRequest (80877103),
@@ -72,6 +73,11 @@ pub enum FrontendMessage {
     SslRequest,
     /// GSSAPI encryption request — we reject with 'N'.
     GssEncRequest,
+    CancelRequest {
+        pid: u32,
+        key: Vec<u8>,
+    },
+    UnsupportedVersion(u32),
     /// `Q` — simple query.
     Query(String),
     /// `P` — Parse: name a prepared statement and its SQL text.
@@ -82,6 +88,12 @@ pub enum FrontendMessage {
     Describe(DescribeMessage),
     /// `E` — Execute a bound portal.
     Execute(ExecuteMessage),
+    /// `d` — CopyData chunk during `COPY ... FROM STDIN` or streaming replication.
+    CopyData(Vec<u8>),
+    /// `c` — CopyDone terminating a `COPY` stream.
+    CopyDone,
+    /// `f` — CopyFail aborting `COPY ... FROM STDIN` with a client reason.
+    CopyFail(String),
     /// `C` — Close a prepared statement or portal.
     Close(CloseMessage),
     /// `p` — password / SASL response. Payload is the cleartext password
@@ -95,7 +107,10 @@ pub enum FrontendMessage {
     Sync,
     /// Any other frame we don't implement yet; carries the raw tag for
     /// logging / ErrorResponse reply.
-    Unknown { tag: u8, payload: Vec<u8> },
+    Unknown {
+        tag: u8,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -138,8 +153,9 @@ pub struct CloseMessage {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StartupParams {
+    pub version: u32,
     /// Key/value pairs from the startup message (user, database, etc.).
     pub params: Vec<(String, String)>,
 }
@@ -156,16 +172,41 @@ impl StartupParams {
 /// Backend (server → client) messages we emit.
 #[derive(Debug, Clone)]
 pub enum BackendMessage {
+    NotificationResponse {
+        pid: u32,
+        channel: String,
+        payload: String,
+    },
+    CopyOut(u16),
+    CopyIn(u16),
+    CopyBoth,
+    CopyData(Vec<u8>),
+    CopyDone,
     /// `R` — AuthenticationOk (subtype 0).
     AuthenticationOk,
     /// `R` — AuthenticationCleartextPassword (subtype 3). Prompts the
     /// client to reply with a `PasswordMessage` carrying the cleartext
     /// password to verify against the auth store.
     AuthenticationCleartextPassword,
+    AuthenticationSasl {
+        channel_binding: bool,
+    },
+    AuthenticationSaslContinue(String),
+    AuthenticationSaslFinal(String),
     /// `S` — ParameterStatus (server_version, client_encoding, ...).
-    ParameterStatus { name: String, value: String },
+    ParameterStatus {
+        name: String,
+        value: String,
+    },
     /// `K` — BackendKeyData (cancel key).
-    BackendKeyData { pid: u32, key: u32 },
+    BackendKeyData {
+        pid: u32,
+        key: Vec<u8>,
+    },
+    NegotiateProtocolVersion {
+        version: u32,
+        options: Vec<String>,
+    },
     /// `Z` — ReadyForQuery. Status: 'I' idle, 'T' in-txn, 'E' failed-txn.
     ReadyForQuery(TransactionStatus),
     /// `T` — RowDescription.
@@ -193,7 +234,9 @@ pub enum BackendMessage {
         message: String,
     },
     /// `N` — NoticeResponse (non-fatal).
-    NoticeResponse { message: String },
+    NoticeResponse {
+        message: String,
+    },
     /// `I` — EmptyQueryResponse.
     EmptyQueryResponse,
 }
@@ -264,7 +307,7 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
     match version {
         PG_SSL_REQUEST => Ok(FrontendMessage::SslRequest),
         PG_GSSENC_REQUEST => Ok(FrontendMessage::GssEncRequest),
-        PG_PROTOCOL_V3 => {
+        version if version >> 16 == 3 => {
             // Parameter map is a run of null-terminated strings terminated
             // by an empty string.
             let mut params: Vec<(String, String)> = Vec::new();
@@ -282,17 +325,17 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
                 let value = read_cstring(&body, &mut pos)?;
                 params.push((key, value));
             }
-            Ok(FrontendMessage::Startup(StartupParams { params }))
+            if pos + 1 != body_len {
+                return Err(PgWireError::Protocol("invalid startup terminator".into()));
+            }
+            Ok(FrontendMessage::Startup(StartupParams { version, params }))
         }
-        // CancelRequest is sent on a fresh connection and doesn't produce
-        // a response — surface as Unknown so caller can close.
-        PG_CANCEL_REQUEST => Ok(FrontendMessage::Unknown {
-            tag: b'K',
-            payload: body,
+        PG_CANCEL_REQUEST if (12..=264).contains(&body_len) => Ok(FrontendMessage::CancelRequest {
+            pid: u32::from_be_bytes(body[4..8].try_into().expect("checked cancel header")),
+            key: body[8..].to_vec(),
         }),
-        _ => Err(PgWireError::Protocol(format!(
-            "unsupported protocol version {version}"
-        ))),
+        PG_CANCEL_REQUEST => Err(PgWireError::Protocol("invalid cancel key length".into())),
+        _ => Ok(FrontendMessage::UnsupportedVersion(version)),
     }
 }
 
@@ -306,40 +349,155 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(PgWireError::Eof),
         Err(e) => return Err(PgWireError::Io(e)),
     }
-    let tag = tag_buf[0];
+    read_frame_after_tag(stream, tag_buf[0]).await
+}
 
+/// Continue a frame after the caller read its tag with a cancel-safe read.
+pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    tag: u8,
+) -> Result<FrontendMessage, PgWireError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
-    if !(4..=1_048_576).contains(&len) {
+    let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
+    if !(4..=max_frame_len).contains(&len) {
         return Err(PgWireError::Protocol(format!(
             "frame length {len} out of bounds"
         )));
     }
     let payload_len = (len as usize) - 4;
-    let mut payload = vec![0u8; payload_len];
-    stream.read_exact(&mut payload).await?;
+    if tag == b'd' {
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        return Ok(FrontendMessage::CopyData(payload));
+    }
+    if tag == b'p' {
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        return Ok(FrontendMessage::PasswordMessage(payload));
+    }
+    let mut stack_buf = [0u8; 512];
+    let mut heap_buf = Vec::new();
+    let payload: &[u8] = if payload_len <= stack_buf.len() {
+        let slice = &mut stack_buf[..payload_len];
+        stream.read_exact(slice).await?;
+        slice
+    } else {
+        heap_buf.resize(payload_len, 0);
+        stream.read_exact(&mut heap_buf).await?;
+        &heap_buf
+    };
 
     Ok(match tag {
         b'Q' => {
             // Null-terminated SQL string.
             let mut pos = 0;
-            let query = read_cstring(&payload, &mut pos)?;
+            let query = read_cstring(payload, &mut pos)?;
             FrontendMessage::Query(query)
         }
-        b'P' => FrontendMessage::Parse(parse_parse_message(&payload)?),
-        b'B' => FrontendMessage::Bind(parse_bind_message(&payload)?),
-        b'D' => FrontendMessage::Describe(parse_describe_message(&payload)?),
-        b'E' => FrontendMessage::Execute(parse_execute_message(&payload)?),
-        b'C' => FrontendMessage::Close(parse_close_message(&payload)?),
-        b'p' => FrontendMessage::PasswordMessage(payload),
+        b'P' => FrontendMessage::Parse(parse_parse_message(payload)?),
+        b'B' => FrontendMessage::Bind(parse_bind_message(payload)?),
+        b'D' => FrontendMessage::Describe(parse_describe_message(payload)?),
+        b'E' => FrontendMessage::Execute(parse_execute_message(payload)?),
+        b'C' => FrontendMessage::Close(parse_close_message(payload)?),
+        b'c' => {
+            if !payload.is_empty() {
+                return Err(PgWireError::Protocol(
+                    "CopyDone message must have an empty payload".into(),
+                ));
+            }
+            FrontendMessage::CopyDone
+        }
+        b'f' => {
+            let mut pos = 0;
+            let reason = if payload.is_empty() {
+                String::new()
+            } else {
+                read_cstring(payload, &mut pos)?
+            };
+            FrontendMessage::CopyFail(reason)
+        }
         b'X' => FrontendMessage::Terminate,
         b'H' => FrontendMessage::Flush,
         b'S' => FrontendMessage::Sync,
         other => FrontendMessage::Unknown {
             tag: other,
-            payload,
+            payload: payload.to_vec(),
         },
+    })
+}
+
+/// Classification of the next PGWire frontend frame read directly into a
+/// caller-owned buffer during `COPY ... FROM STDIN`.
+pub(super) enum CopyFrameKind {
+    CopyData,
+    CopyDone,
+    CopyFail(String),
+    Flush,
+    Sync,
+    Other(u8),
+}
+
+/// Read the next `COPY` frontend frame directly into `dst`, avoiding a fresh
+/// `64 KiB` heap allocation and extra `memcpy` on every `CopyData` message.
+pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    dst: &mut Vec<u8>,
+) -> Result<CopyFrameKind, PgWireError> {
+    let mut hdr = [0u8; 5];
+    match stream.read_exact(&mut hdr).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(PgWireError::Eof),
+        Err(e) => return Err(PgWireError::Io(e)),
+    }
+    let tag = hdr[0];
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
+    if !(4..=max_frame_len).contains(&len) {
+        return Err(PgWireError::Protocol(format!(
+            "frame length {len} out of bounds"
+        )));
+    }
+    let payload_len = (len as usize) - 4;
+    if tag == b'd' {
+        let start = dst.len();
+        dst.resize(start + payload_len, 0);
+        stream.read_exact(&mut dst[start..]).await?;
+        return Ok(CopyFrameKind::CopyData);
+    }
+    let mut stack_buf = [0u8; 512];
+    let mut heap_buf = Vec::new();
+    let payload: &[u8] = if payload_len <= stack_buf.len() {
+        let slice = &mut stack_buf[..payload_len];
+        stream.read_exact(slice).await?;
+        slice
+    } else {
+        heap_buf.resize(payload_len, 0);
+        stream.read_exact(&mut heap_buf).await?;
+        &heap_buf
+    };
+    Ok(match tag {
+        b'c' => {
+            if !payload.is_empty() {
+                return Err(PgWireError::Protocol(
+                    "CopyDone message must have an empty payload".into(),
+                ));
+            }
+            CopyFrameKind::CopyDone
+        }
+        b'f' => {
+            let mut pos = 0;
+            let reason = if payload.is_empty() {
+                String::new()
+            } else {
+                read_cstring(payload, &mut pos)?
+            };
+            CopyFrameKind::CopyFail(reason)
+        }
+        b'H' => CopyFrameKind::Flush,
+        b'S' => CopyFrameKind::Sync,
+        other => CopyFrameKind::Other(other),
     })
 }
 
@@ -362,12 +520,62 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     msg: &BackendMessage,
 ) -> Result<(), PgWireError> {
+    // Zero-allocation single-write fast path for fixed/small control frames
+    // on the hot OLTP loop (ReadyForQuery, ParseComplete, BindComplete,
+    // CommandComplete, NoData, etc.).
+    match msg {
+        BackendMessage::ReadyForQuery(status) => {
+            let frame = [b'Z', 0, 0, 0, 5, status.as_byte()];
+            stream.write_all(&frame).await?;
+            return Ok(());
+        }
+        BackendMessage::ParseComplete => {
+            stream.write_all(&[b'1', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::BindComplete => {
+            stream.write_all(&[b'2', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::CloseComplete => {
+            stream.write_all(&[b'3', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::NoData => {
+            stream.write_all(&[b'n', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::EmptyQueryResponse => {
+            stream.write_all(&[b'I', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::CopyDone => {
+            stream.write_all(&[b'c', 0, 0, 0, 4]).await?;
+            return Ok(());
+        }
+        BackendMessage::CommandComplete(tag)
+            if tag.len() <= 240 && !tag.as_bytes().contains(&0) =>
+        {
+            let payload_len = tag.len() + 1;
+            let len_bytes = ((payload_len + 4) as u32).to_be_bytes();
+            let mut stack = [0u8; 256];
+            stack[0] = b'C';
+            stack[1..5].copy_from_slice(&len_bytes);
+            stack[5..5 + tag.len()].copy_from_slice(tag.as_bytes());
+            stack[5 + tag.len()] = 0;
+            stream.write_all(&stack[..6 + tag.len()]).await?;
+            return Ok(());
+        }
+        _ => {}
+    }
     let (tag, payload) = encode_backend(msg);
     // Length includes the length field itself (4 bytes) + payload.
-    let length = (payload.len() + 4) as u32;
-    stream.write_all(&[tag]).await?;
-    stream.write_all(&length.to_be_bytes()).await?;
-    stream.write_all(&payload).await?;
+    let len_bytes = ((payload.len() + 4) as u32).to_be_bytes();
+    let header = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
+    stream.write_all(&header).await?;
+    if !payload.is_empty() {
+        stream.write_all(&payload).await?;
+    }
     Ok(())
 }
 
@@ -386,9 +594,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// path to inject a synthetic protocol field. Emitting `U+FFFD` is
 /// safe for the PG client side: every PG client we know of reports
 /// errors as opaque strings rather than parsing them.
-fn sanitize_cstring_bytes(input: &[u8]) -> Vec<u8> {
+fn sanitize_cstring_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !input.contains(&0) {
-        return input.to_vec();
+        return std::borrow::Cow::Borrowed(input);
     }
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
@@ -399,7 +607,7 @@ fn sanitize_cstring_bytes(input: &[u8]) -> Vec<u8> {
             out.push(b);
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 #[inline]
@@ -418,6 +626,26 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             // Subtype 3 = AuthenticationCleartextPassword.
             (b'R', vec![0, 0, 0, 3])
         }
+        BackendMessage::AuthenticationSasl { channel_binding } => {
+            let mut buf = 10u32.to_be_bytes().to_vec();
+            if *channel_binding {
+                push_cstring(&mut buf, "SCRAM-SHA-256-PLUS");
+            }
+            push_cstring(&mut buf, "SCRAM-SHA-256");
+            buf.push(0);
+            (b'R', buf)
+        }
+        BackendMessage::AuthenticationSaslContinue(message)
+        | BackendMessage::AuthenticationSaslFinal(message) => {
+            let code = if matches!(msg, BackendMessage::AuthenticationSaslFinal(_)) {
+                12u32
+            } else {
+                11u32
+            };
+            let mut buf = code.to_be_bytes().to_vec();
+            buf.extend_from_slice(message.as_bytes());
+            (b'R', buf)
+        }
         BackendMessage::ParameterStatus { name, value } => {
             let mut buf = Vec::with_capacity(name.len() + value.len() + 2);
             // F-02: name + value are user-controlled in some pathways.
@@ -426,14 +654,24 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             (b'S', buf)
         }
         BackendMessage::BackendKeyData { pid, key } => {
-            let mut buf = Vec::with_capacity(8);
+            let mut buf = Vec::with_capacity(4 + key.len());
             buf.extend_from_slice(&pid.to_be_bytes());
-            buf.extend_from_slice(&key.to_be_bytes());
+            buf.extend_from_slice(key);
             (b'K', buf)
+        }
+        BackendMessage::NegotiateProtocolVersion { version, options } => {
+            let mut buf = version.to_be_bytes().to_vec();
+            buf.extend_from_slice(&(options.len() as u32).to_be_bytes());
+            for name in options {
+                push_cstring(&mut buf, name);
+            }
+            (b'v', buf)
         }
         BackendMessage::ReadyForQuery(status) => (b'Z', vec![status.as_byte()]),
         BackendMessage::RowDescription(cols) => {
-            let mut buf = Vec::new();
+            // Each column has a terminated label and 18 bytes of metadata.
+            let capacity = 2 + cols.iter().map(|col| col.name.len() + 19).sum::<usize>();
+            let mut buf = Vec::with_capacity(capacity);
             buf.extend_from_slice(&(cols.len() as i16).to_be_bytes());
             for col in cols {
                 // F-02: column name is user-derived (SELECT ... AS "x\0y").
@@ -448,7 +686,11 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             (b'T', buf)
         }
         BackendMessage::DataRow(fields) => {
-            let mut buf = Vec::new();
+            let cap = 2 + fields
+                .iter()
+                .map(|f| 4 + f.as_ref().map_or(0, Vec::len))
+                .sum::<usize>();
+            let mut buf = Vec::with_capacity(cap);
             buf.extend_from_slice(&(fields.len() as i16).to_be_bytes());
             for field in fields {
                 match field {
@@ -520,6 +762,30 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             buf.push(0);
             (b'N', buf)
         }
+        BackendMessage::NotificationResponse {
+            pid,
+            channel,
+            payload,
+        } => {
+            let mut data = pid.to_be_bytes().to_vec();
+            push_cstring(&mut data, channel);
+            push_cstring(&mut data, payload);
+            (b'A', data)
+        }
+        BackendMessage::CopyOut(columns) | BackendMessage::CopyIn(columns) => {
+            let mut data = vec![0];
+            data.extend(columns.to_be_bytes());
+            data.resize(3 + 2 * usize::from(*columns), 0);
+            let tag = if matches!(msg, BackendMessage::CopyIn(_)) {
+                b'G'
+            } else {
+                b'H'
+            };
+            (tag, data)
+        }
+        BackendMessage::CopyBoth => (b'W', vec![0, 0, 0]),
+        BackendMessage::CopyData(data) => (b'd', data.clone()),
+        BackendMessage::CopyDone => (b'c', vec![]),
         BackendMessage::EmptyQueryResponse => (b'I', Vec::new()),
     }
 }
@@ -991,6 +1257,7 @@ mod tests {
     fn sanitize_cstring_fastpath_no_nul() {
         let s = "no nuls here";
         let out = sanitize_cstring_bytes(s.as_bytes());
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(out, s.as_bytes());
     }
 

@@ -215,7 +215,7 @@ fn unix_ms_now() -> u64 {
 }
 
 fn current_pid() -> u32 {
-    std::process::id()
+    reddb_file::host::instance_id()
 }
 
 #[cfg(unix)]

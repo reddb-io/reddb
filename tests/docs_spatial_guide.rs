@@ -1,4 +1,4 @@
-//! `docs/guides/spatial-search.md` is executable documentation (issue #1938).
+//! `docs/legacy/guides/spatial-search.md` is executable documentation (issue #1938).
 //!
 //! The guide is the single authoritative page for the H3 spatial surface, so it
 //! carries three kinds of claim that can rot independently:
@@ -28,7 +28,7 @@ const SKIP_MARKER: &str = "-- doctest:skip";
 fn guide_path() -> PathBuf {
     // CARGO_MANIFEST_DIR is the umbrella crate root == repo root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
+        .join("docs/legacy")
         .join("guides")
         .join("spatial-search.md")
 }
@@ -109,7 +109,7 @@ fn assert_guide_quotes(text: &str) {
     let markdown = guide();
     assert!(
         markdown.contains(text),
-        "docs/guides/spatial-search.md does not quote the engine's own string:\n  {text}\n\
+        "docs/legacy/guides/spatial-search.md does not quote the engine's own string:\n  {text}\n\
          The engine changed and the guide did not. Update the guide."
     );
 }
@@ -387,13 +387,13 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
 
 #[test]
 fn guide_is_cross_linked_both_ways() {
-    let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/legacy");
     let link = "/guides/spatial-search.md";
 
     let sidebar = fs::read_to_string(docs.join("_sidebar.md")).expect("read _sidebar.md");
     assert!(
         sidebar.contains(link),
-        "docs/_sidebar.md must link the spatial guide"
+        "docs/legacy/_sidebar.md must link the spatial guide"
     );
 
     // The guide is reachable from the Documents walkthrough and the index/DDL

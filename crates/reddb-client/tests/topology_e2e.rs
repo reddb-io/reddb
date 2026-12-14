@@ -202,6 +202,13 @@ impl RedDb for MockServer {
         }))
     }
 
+    async fn query_causal(
+        &self,
+        _request: Request<CausalQueryRequest>,
+    ) -> Result<Response<CausalQueryReply>, Status> {
+        Err(Status::unimplemented("mock legacy gRPC server"))
+    }
+
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
@@ -378,6 +385,7 @@ impl RedDb for MockServer {
     stub_rpc!(delete_entity, DeleteEntityRequest, OperationReply);
     stub_rpc!(checkpoint, Empty, OperationReply);
     stub_rpc!(replication_status, Empty, PayloadReply);
+    stub_rpc!(exchange_replica_volumes, ReplicaVolume, ReplicaVolumes);
     stub_rpc!(pull_wal_records, JsonPayloadRequest, PayloadReply);
     stub_rpc!(replication_snapshot, Empty, PayloadReply);
     stub_rpc!(ack_replica_lsn, JsonPayloadRequest, PayloadReply);
@@ -402,6 +410,26 @@ async fn spawn_mock(
     topology_bytes: TopologyBytes,
 ) -> (SocketAddr, Arc<Counters>, oneshot::Sender<()>) {
     spawn_mock_with_tls(role, topology_bytes, None).await
+}
+
+#[tokio::test]
+async fn legacy_grpc_server_rejects_causal_queries_without_executing_plain_sql() {
+    let topology = Arc::new(Mutex::new(Vec::new()));
+    let (address, counters, shutdown) = spawn_mock(Role::Primary, topology).await;
+    let client = GrpcClient::connect(format!("http://{address}"))
+        .await
+        .expect("legacy mock");
+    let error = client
+        .query_causal(
+            "SELECT 1",
+            reddb_wire::replication::CausalBookmark::new(7, 1),
+            reddb_client::CausalReadOptions::with_deadline(Duration::ZERO),
+        )
+        .await
+        .expect_err("legacy server cannot verify the bookmark");
+    assert_eq!(error.code, reddb_client::ErrorCode::ConsistencyUnsupported);
+    assert_eq!(counters.query.load(Ordering::Relaxed), 0);
+    let _ = shutdown.send(());
 }
 
 async fn spawn_mock_with_tls(

@@ -1,7 +1,7 @@
-//! Runs `docs/examples/snowplow-adapter.mjs` against a real
+//! Runs `docs/legacy/examples/snowplow-adapter.mjs` against a real
 //! RedDB HTTP server and asserts the resulting `events`
 //! collection contains the expected rows. Keeps the example
-//! from going stale — referenced by `docs/migrating-from-snowplow.md`.
+//! from going stale — referenced by `docs/legacy/migrating-from-snowplow.md`.
 
 #[path = "../../support/mod.rs"]
 mod support;
@@ -69,7 +69,7 @@ fn snowplow_adapter_example_ingests_events_end_to_end() {
     assert_eq!(create["ok"].as_bool(), Some(true));
 
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let example_path = format!("{}/docs/examples/snowplow-adapter.mjs", manifest_dir);
+    let example_path = format!("{}/docs/legacy/examples/snowplow-adapter.mjs", manifest_dir);
 
     let output = Command::new("node")
         .arg(&example_path)

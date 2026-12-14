@@ -1,7 +1,7 @@
 <script lang="ts">
   import { portalAppearance } from "./portal-appearance.svelte";
   import type { Snippet } from "svelte";
-  import { DropdownMenu as Bits } from "bits-ui";
+  import { DropdownMenu as Bits, Toolbar } from "bits-ui";
   import Button from "./Button.svelte";
   import Icon from "./Icon.svelte";
   import Kbd from "./Kbd.svelte";
@@ -56,6 +56,8 @@
      * ideally first (WCAG 2.5.3, Label in Name).
      */
     trigger?: Snippet;
+    /** Includes the menu trigger in an enclosing toolbar’s arrow-key navigation. */
+    toolbarItem?: boolean;
     /** Extra classes merged onto the menu surface, not the trigger Button. */
     class?: string;
   }
@@ -73,6 +75,7 @@
     sideOffset = 8,
     collisionPadding = 8,
     trigger,
+    toolbarItem = false,
     class: className,
   }: Props = $props();
 
@@ -91,7 +94,7 @@
 {#snippet row(item: DropdownMenuItem)}
   {#if hasIcons}
     <span data-menu-item-icon aria-hidden="true" class={slots.icon()}>
-      {#if item.icon !== undefined}<Icon icon={item.icon} {size} aria-hidden="true" />{/if}
+      {#if item.icon !== undefined}<Icon icon={item.icon} size="text" aria-hidden="true" />{/if}
     </span>
   {/if}
   <span class={slots.label()}>{item.label}</span>
@@ -100,19 +103,29 @@
   {/if}
 {/snippet}
 
+{#snippet triggerButton(props: Record<string, unknown>)}
+  <Button
+    {...props}
+    {...portal.anchor}
+    data-dropdown-menu-trigger
+    aria-label={triggerLabel}
+    {variant}
+    {size}
+  >
+    {#if trigger}{@render trigger()}{:else}{triggerLabel}{/if}
+  </Button>
+{/snippet}
+
 <Bits.Root bind:open onOpenChange={onopenchange}>
   <Bits.Trigger>
     {#snippet child({ props })}
-      <Button
-        {...props}
-        {...portal.anchor}
-        data-dropdown-menu-trigger
-        aria-label={triggerLabel}
-        {variant}
-        {size}
-      >
-        {#if trigger}{@render trigger()}{:else}{triggerLabel}{/if}
-      </Button>
+      {#if toolbarItem}
+        <Toolbar.Button {...props}>
+          {#snippet child({ props: toolbarProps })}{@render triggerButton(toolbarProps)}{/snippet}
+        </Toolbar.Button>
+      {:else}
+        {@render triggerButton(props)}
+      {/if}
     {/snippet}
   </Bits.Trigger>
 

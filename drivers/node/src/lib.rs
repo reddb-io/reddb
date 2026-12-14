@@ -105,12 +105,14 @@ impl Engine {
     #[napi(factory)]
     pub fn open(path: Option<String>) -> Result<Engine> {
         let runtime = match path.filter(|p| !p.is_empty()) {
+            Some(path) if path == "tmp://" => RedDBRuntime::with_options(RedDBOptions::temporary())
+                .map_err(|e| Error::from_reason(e.to_string()))?,
             Some(path) => {
                 let options = persistent_options(&path).map_err(Error::from_reason)?;
                 RedDBRuntime::with_options(options)
                     .map_err(|e| Error::from_reason(format!("open {path}: {e}")))?
             }
-            None => RedDBRuntime::in_memory().map_err(|e| Error::from_reason(e.to_string()))?,
+            None => RedDBRuntime::memory_only().map_err(|e| Error::from_reason(e.to_string()))?,
         };
         let runtime = Arc::new(runtime);
         let session = EmbeddedRpcSession::new(runtime.clone());

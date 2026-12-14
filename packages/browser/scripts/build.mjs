@@ -12,7 +12,9 @@ const out = resolve(root, 'packages/browser/src/wasm')
 mkdirSync(out, { recursive: true })
 execFileSync(process.env.WASM_BINDGEN || 'wasm-bindgen', [
   resolve(metadata.target_directory, 'wasm32-unknown-unknown/release/reddb_wasm.wasm'),
-  '--target', 'web', '--out-dir', out, '--out-name', 'reddb_wasm',
+  '--target', 'web', '--out-dir', out, '--out-name', 'reddb_wasm', '--remove-name-section',
 ], { cwd: root, stdio: 'inherit' })
 
 copyFileSync(resolve(root, 'LICENSE'), resolve(root, 'packages/browser/LICENSE'))
+
+await import('./build-embedded.mjs')

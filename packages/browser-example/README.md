@@ -2,10 +2,9 @@
 
 [Open the deployed example](https://reddb-io.github.io/reddb/browser/).
 
-This is a real Svelte 5/TypeScript/Vite application using the **published**
-`@reddb-io/browser@0.8.0` package, including its Worker and WASM.
+This Svelte 5/TypeScript/Vite application bundles the workspace build of
+`@reddb-io/browser`, including its Worker and both WASM engines.
 No Rust build, RedDB server, CDN, account or external API is required at runtime.
-The build pins the registry distribution, not a link to unpublished workspace source.
 
 The interface opens a local SQL database with `openDatabase`, creates an empty
 `notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)` table if missing, and executes
@@ -31,15 +30,17 @@ reloading, closing or updating the application discards changes without COMMIT.
 The SQL database uses `reddb-browser-sql-playground-v1`, exclusively owned by one
 tab. The previous example's `reddb-browser-playground-v1` marker file is preserved
 and is not converted or overwritten. See the
-[JS/TS guide](https://github.com/reddb-io/reddb/blob/main/docs/clients/browser.md)
+[JS/TS guide](https://github.com/reddb-io/reddb/blob/main/docs/legacy/clients/browser.md)
 for integration, supported table SQL and current engine limits.
 
 ## Run locally
 
-From the repository root:
+Install the [Browser build prerequisites](../browser/README.md#build-and-verify)
+and run these commands from the repository root.
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser-example...
+pnpm --filter @reddb-io/browser build
 pnpm --filter @reddb-io/browser-example dev
 ```
 
@@ -137,12 +138,12 @@ separate from the active application cache until activation.
 ## Vendored Design System
 
 The UI composes the official Svelte Base, App and Data Kits through canonical
-`@reddb-io/design-system/base`, `/app`, `/data/CodeField` and `/data/Table` imports.
-The root `design-system.manifest.json` pins `v2026.10.30`. Official Sync lands the
+`@reddb-io/design-system/base`, `/app`, `/data/CodeField` and `/data/DataTable` imports.
+The root `design-system.manifest.json` pins the same release as the docs site. Official Sync lands the
 Kits and Application styles in `vendor/ds` with `design-system.receipt.json`;
 do not hand-edit those files.
 
-The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/c43cc0341a26418135d83c20435908ea2e8ba2d3/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
+The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/v2026.12.21/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
 a compact application frame, local artifact panel, line-numbered CodeField,
 results under the editor, and a runtime status bar. ApplicationShell owns the main
 landmark and skip navigation; Navbar owns product navigation. On narrow containers,
