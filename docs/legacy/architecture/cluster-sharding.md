@@ -416,6 +416,14 @@ seconds. Managed shard probes expire after five seconds. These samples neither
 acknowledge WAL nor authorize writes. Continue checking the replication link
 and the target's own readiness before use.
 
+For manual promotion in a Primary/Replica deployment, leave
+`REDDB_SUPERVISOR_PEERS` unset on all members. Configuring that variable
+activates the existing HA supervisor, which can elect a new primary. A lost
+connection alone cannot establish that the former primary stopped accepting
+writes. Fence the former primary and verify the intended replica's committed
+position before issuing a manual promotion. Topology polling and changing a
+client's entry point never issue a promotion.
+
 In red-ui, **Cluster → Live topology → Entry failover** accepts trusted external
 HTTP origins for the current session, including Docker port mappings. An
 explicitly trusted origin may receive the current bearer token. Anonymous
