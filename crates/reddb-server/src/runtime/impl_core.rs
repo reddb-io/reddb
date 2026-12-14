@@ -123,12 +123,18 @@ fn recursive_cte_values(
         .collect())
 }
 
-pub(super) fn has_with_prefix(sql: &str) -> bool {
-    let trimmed = sql.trim_start();
-    let head_end = trimmed
-        .find(|c: char| c.is_whitespace() || c == '(')
-        .unwrap_or(trimmed.len());
-    trimmed[..head_end].eq_ignore_ascii_case("WITH")
+pub(super) use reddb_rql::modes::detect::has_with_prefix;
+
+/// Preserve the CTE definitions when preparing a statement for binding.
+pub(super) fn parse_for_binding(sql: &str) -> RedDBResult<QueryExpr> {
+    if has_with_prefix(sql) {
+        let parsed =
+            reddb_rql::parser::parse(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        crate::storage::query::executors::inline_ctes(parsed)
+            .map_err(|error| RedDBError::Query(error.to_string()))
+    } else {
+        parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))
+    }
 }
 
 /// Same as `peek_top_level_as_of` but also returns the table name
@@ -540,7 +546,7 @@ impl RedDBRuntime {
         {
             return Ok(parsed);
         }
-        let parsed = parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
+        let parsed = parse_for_binding(query)?;
         let plan = QueryPlan::new(parsed.clone(), parsed.clone(), Default::default());
         self.inner
             .query_cache

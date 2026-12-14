@@ -79,6 +79,33 @@ after(async () => {
 })
 
 const providerBrowsers = { chromium, firefox, webkit }
+for (const name of selected) test(`${name}: SQL comments and whitespace preserve statement results in WASM`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const results = await page.evaluate(async () => {
+      const { connect } = await import('/src/index.js')
+      const db = await connect('memory://')
+      try {
+        await db.query('CREATE TABLE users (id INTEGER PRIMARY KEY)')
+        await db.query('INSERT INTO users (id) VALUES (1)')
+        const ids = async sql => (await db.query(sql)).rows.map(row => row.id)
+        const block = await ids('/* report */ SELECT id FROM users')
+        const line = await ids('-- report\r\nSELECT id FROM users')
+        const cte = await ids('/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t')
+        await db.query('INSERT\tINTO users (id) VALUES (2)')
+        const after = await ids('SELECT /* ?s WHERE { */ id FROM users ORDER BY id')
+        const sql = '-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1'
+        const bound = []
+        for (const id of [2, 1]) bound.push((await db.query(sql, [id])).rows.map(row => row.id))
+        return { block, line, cte, after, bound }
+      } finally { await db.close() }
+    })
+    assert.deepEqual(results, { block: [1], line: [1], cte: [1], after: [1, 2], bound: [[2], [1]] })
+  } finally { await browser.close() }
+})
+
 for (const name of selected) test(`${name}: pending offline draft survives an OPFS reopen`, async () => {
   const browser = await browsers[name].launch()
   try {

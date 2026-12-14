@@ -1546,6 +1546,36 @@ mod tests {
     }
 
     #[test]
+    fn sql_comments_and_whitespace_preserve_results() {
+        reset_thread_locals();
+        let rt = fresh_runtime();
+        rt.execute_query("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+            .expect("create users");
+        rt.execute_query("INSERT INTO users (id) VALUES (1)")
+            .expect("seed users");
+        for sql in [
+            "/* report */ SELECT id FROM users",
+            "-- report\r\nSELECT id FROM users",
+            "/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t",
+        ] {
+            let rows = rt.execute_query(sql).expect("read users").result.records;
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(1)));
+        }
+        rt.execute_query("INSERT\tINTO users (id) VALUES (2)")
+            .expect("insert with tab separator");
+        let sql = "-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1";
+        for id in [2, 1] {
+            let value = reddb_types::Value::Integer(id);
+            let result = rt
+                .execute_query_with_params(sql, std::slice::from_ref(&value))
+                .expect("bind CTE query");
+            assert_eq!(result.result.records.len(), 1);
+            assert_eq!(result.result.records[0].get("id"), Some(&value));
+        }
+    }
+
+    #[test]
     fn autocommit_select_takes_live_snapshot() {
         reset_thread_locals();
         let rt = fresh_runtime();

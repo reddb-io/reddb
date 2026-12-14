@@ -2,6 +2,8 @@
 //!
 //! Automatically detects the query language based on syntax patterns.
 
+use crate::lexer::Lexer;
+
 /// Supported query modes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryMode {
@@ -21,9 +23,23 @@ pub enum QueryMode {
     Unknown,
 }
 
+fn split_head(input: &str) -> (&str, &str) {
+    let end = input
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(input.len());
+    (&input[..end], Lexer::after_trivia(&input[end..]))
+}
+
+/// The runtime must retain the WITH prelude instead of dispatching just its body.
+pub fn has_with_prefix(input: &str) -> bool {
+    split_head(Lexer::after_trivia(input))
+        .0
+        .eq_ignore_ascii_case("with")
+}
+
 /// Detect the query mode from input string
 pub fn detect_mode(input: &str) -> QueryMode {
-    let trimmed = input.trim();
+    let trimmed = Lexer::after_trivia(input).trim_end();
     let lower = trimmed.to_lowercase();
 
     // Check for quoted natural language (starts with quote)
@@ -36,29 +52,53 @@ pub fn detect_mode(input: &str) -> QueryMode {
         return QueryMode::Gremlin;
     }
 
-    // Path: PATH or PATHS keyword at start
-    if lower.starts_with("path ") || lower.starts_with("paths ") {
+    // Split only the command words. The SQL parser still receives the original
+    // source, including comments, literals and offsets.
+    let (head, rest) = split_head(&lower);
+    if matches!(head, "path" | "paths") && !rest.is_empty() {
         return QueryMode::Path;
     }
 
     // SPARQL: has ?variable pattern or PREFIX keyword
-    if lower.starts_with("prefix ") || has_sparql_pattern(&lower) {
+    if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(&lower) {
         return QueryMode::Sparql;
     }
 
     // Cypher: MATCH keyword at start
-    if lower.starts_with("match ") || lower.starts_with("match(") {
+    if head == "match" && !rest.is_empty() {
         return QueryMode::Cypher;
     }
 
-    // SQL: SELECT, FROM, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, GRAPH, SEARCH at start
-    // Plus transaction / admin one-word commands that have no trailing
-    // clause (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/VACUUM/ANALYZE/
-    // RESET/TENANT/etc.) — matched by equality on the trimmed token.
-    let first_token = lower.split_whitespace().next().unwrap_or("");
-    if (first_token == "select" && lower.len() > first_token.len())
+    if (!rest.is_empty()
+        && matches!(
+            head,
+            "select"
+                | "with"
+                | "from"
+                | "insert"
+                | "update"
+                | "delete"
+                | "truncate"
+                | "create"
+                | "drop"
+                | "alter"
+                | "vector"
+                | "hybrid"
+                | "graph"
+                | "queue"
+                | "tree"
+                | "hll"
+                | "sketch"
+                | "filter"
+                | "vault"
+                | "search"
+                | "ask"
+                | "kv"
+                | "zrank"
+                | "zrange"
+        ))
         || matches!(
-            first_token,
+            head,
             "call"
                 | "begin"
                 | "start"
@@ -97,83 +137,49 @@ pub fn detect_mode(input: &str) -> QueryMode {
     {
         return QueryMode::Sql;
     }
-    if lower.starts_with("from ")
-        || lower.starts_with("insert ")
-        || lower.starts_with("update ")
-        || lower.starts_with("delete ")
-        || lower.starts_with("truncate ")
-        || lower.starts_with("create ")
-        || lower.starts_with("drop ")
-        || lower.starts_with("alter ")
-        || lower.starts_with("vector ")
-        || lower.starts_with("hybrid ")
-        || lower.starts_with("graph ")
-        || lower.starts_with("queue ")
-        || lower.starts_with("events ")
-        || lower.starts_with("tree ")
-        || lower.starts_with("hll ")
-        || lower.starts_with("sketch ")
-        || lower.starts_with("filter ")
-        || lower.starts_with("vault ")
-        || lower.starts_with("unseal vault ")
-        || lower.starts_with("rotate vault ")
-        || lower.starts_with("history vault ")
-        || lower.starts_with("list vault ")
-        || lower.starts_with("list kv ")
-        || lower.starts_with("watch vault ")
-        || lower.starts_with("delete vault ")
-        || lower.starts_with("purge vault ")
-        || lower.starts_with("search ")
-        || lower.starts_with("ask ")
-        || lower.starts_with("put config ")
-        || lower.starts_with("get config ")
-        || lower.starts_with("resolve config ")
-        || lower.starts_with("rotate config ")
-        || lower.starts_with("delete config ")
-        || lower.starts_with("history config ")
-        || lower.starts_with("list config ")
-        || lower.starts_with("watch config ")
-        || lower.starts_with("incr config ")
-        || lower.starts_with("decr config ")
-        || lower.starts_with("add config ")
-        || lower.starts_with("invalidate config ")
-        || lower.starts_with("invalidate tags ")
-        || lower.starts_with("set config ")
-        || lower.starts_with("set secret ")
-        || lower.starts_with("set kv ")
-        || lower.starts_with("set tenant")
-        || lower.starts_with("show create ")
-        || lower.starts_with("show function")
-        || lower.starts_with("show config")
-        || lower.starts_with("show collections")
-        || lower.starts_with("show tables")
-        || lower.starts_with("show queues")
-        || lower.starts_with("show vectors")
-        || lower.starts_with("show documents")
-        || lower.starts_with("show timeseries")
-        || lower.starts_with("show graphs")
-        || lower.starts_with("kv ")
-        || lower.starts_with("show kv")
-        || lower.starts_with("show configs")
-        || lower.starts_with("show vaults")
-        || lower.starts_with("show schema")
-        || lower.starts_with("show indices")
-        || lower.starts_with("show indexes")
-        || lower.starts_with("show sample ")
-        || lower.starts_with("show secret")
-        || lower.starts_with("show stats")
-        || lower.starts_with("show tenant")
-        || lower.starts_with("show policies")
-        || lower.starts_with("show effective ")
-        || lower.starts_with("rank of ")
-        || lower.starts_with("rank range ")
-        || lower.starts_with("approx rank of ")
-        || lower.starts_with("approximate rank of ")
-        || lower.starts_with("zrank ")
-        || lower.starts_with("zrange ")
-        || lower.starts_with("describe ")
-        || lower.starts_with("desc ")
-    {
+
+    // Some command verbs also start natural-language queries (e.g. "show me").
+    let (second, tail) = split_head(rest);
+    let sql = match head {
+        "show" => matches!(
+            second,
+            "create"
+                | "function"
+                | "functions"
+                | "config"
+                | "configs"
+                | "collections"
+                | "tables"
+                | "queues"
+                | "vectors"
+                | "documents"
+                | "timeseries"
+                | "graphs"
+                | "kv"
+                | "kvs"
+                | "vaults"
+                | "schema"
+                | "indices"
+                | "indexes"
+                | "sample"
+                | "secret"
+                | "secrets"
+                | "stats"
+                | "tenant"
+                | "policies"
+                | "effective"
+        ),
+        "set" => matches!(second, "config" | "secret" | "kv" | "tenant"),
+        "list" => matches!(second, "vault" | "kv" | "config"),
+        "unseal" | "purge" => second == "vault",
+        "rotate" | "history" | "watch" => matches!(second, "vault" | "config"),
+        "put" | "get" | "incr" | "decr" | "add" => second == "config",
+        "invalidate" => matches!(second, "config" | "tags"),
+        "rank" => matches!(second, "of" | "range"),
+        "approx" | "approximate" => second == "rank" && split_head(tail).0 == "of",
+        _ => false,
+    };
+    if sql {
         return QueryMode::Sql;
     }
 
@@ -187,6 +193,9 @@ pub fn detect_mode(input: &str) -> QueryMode {
 
 /// Check for SPARQL-specific patterns
 fn has_sparql_pattern(lower: &str) -> bool {
+    if !lower.contains(['?', '{', ':']) {
+        return false;
+    }
     let mut has_question_mark = false;
     let mut has_prefixed_name = false;
     for chunk in unquoted_chunks(lower) {
@@ -211,11 +220,20 @@ fn unquoted_chunks(mut query: &str) -> impl Iterator<Item = &str> {
         if query.is_empty() {
             return None;
         }
-        let Some(open) = query.find(['\'', '"']) else {
+        let Some(open) = query.find(['\'', '"', '-', '/']) else {
             return Some(std::mem::take(&mut query));
         };
         let plain = &query[..open];
+        let rest = &query[open..];
+        if rest.starts_with("--") || rest.starts_with("/*") {
+            query = Lexer::after_trivia(rest);
+            return Some(plain);
+        }
         let quote = char::from(query.as_bytes()[open]);
+        if matches!(quote, '-' | '/') {
+            query = &rest[1..];
+            return Some(plain);
+        }
         let quoted = &query[open + 1..];
         let mut chars = quoted.char_indices().peekable();
         query = "";
