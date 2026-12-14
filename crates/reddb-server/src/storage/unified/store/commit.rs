@@ -1507,7 +1507,15 @@ impl StoreCommitCoordinator {
             self.runtime_wal_state
                 .store(if has_runtime { 2 } else { 1 }, Ordering::Release);
         } else {
-            wal.truncate()?;
+            if let Err(err) = wal.truncate() {
+                // Async writers acknowledge at enqueue. Fence them before
+                // releasing the epoch if the WAL can no longer be appended.
+                drop(wal);
+                let (state_lock, cond) = &*self.state;
+                state_lock.lock().last_error = Some(format!("WAL failed; reopen required: {err}"));
+                cond.notify_all();
+                return Err(err);
+            }
             self.runtime_wal_state.store(1, Ordering::Release);
             let new_gen = self.wal_generation.load(Ordering::Acquire);
             *self.ownership_validated.lock() = Some((new_gen, wal.current_lsn(), 0));
@@ -3451,6 +3459,31 @@ mod tests {
         assert!(coordinator.sync_wal(Some(third)).is_err());
         assert_eq!(coordinator.state.0.lock().durable_lsn, third);
         assert_eq!(coordinator.fsync_count(), 3);
+    }
+
+    #[test]
+    fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
+        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let path = directory.path().join("data.wal");
+        // The legacy header rewrite lets us inject a failure inside truncate
+        // itself, after the coordinator's pre-checkpoint sync succeeded.
+        std::fs::write(&path, reddb_file::encode_wal_file_header()).expect("legacy WAL");
+        let coordinator = StoreCommitCoordinator::open(
+            &path,
+            DurabilityMode::Async,
+            GroupCommitOptions::default(),
+        )
+        .expect("async coordinator");
+        coordinator.wal.lock().test_fail_flush_after(1);
+        assert_eq!(
+            coordinator.truncate().expect_err("torn header").kind(),
+            io::ErrorKind::StorageFull
+        );
+        let error = coordinator
+            .append_single_record(WalRecord::Commit { tx_id: 1 })
+            .expect_err("a failed WAL cannot accept another async commit");
+        assert!(error.to_string().contains("reopen required"));
+        assert!(!coordinator.queue.has_pending());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use reddb_file::{OpenMode, Vfs, VfsDirEntry, VfsFile};
-use reddb_server::storage::wal::{WalRecord, WalWriter};
+use reddb_server::storage::wal::{WalReader, WalRecord, WalWriter};
 use std::io::{self, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -221,6 +221,69 @@ fn wal_append_and_sync_use_the_injected_vfs_in_order() {
             Event::Sync,
         ]
     );
+}
+
+#[test]
+fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
+    for budget in [None, Some(1), Some(4096)] {
+        let vfs = RecordingVfs::default();
+        let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+        for tx_id in 1..=1024 {
+            writer.append(&WalRecord::Commit { tx_id }).unwrap();
+        }
+        writer.sync().unwrap();
+        assert!(writer.current_lsn() > 4096 + reddb_file::WAL_FILE_HEADER_BYTES as u64);
+
+        // Interrupt at the first sync or after a partial zero fill. Previously
+        // the leading zero page hid the rest of the old checkpointed records.
+        {
+            let mut state = vfs.state.lock().unwrap();
+            state.sync_full = budget.is_none();
+            state.write_budget = budget;
+        }
+        assert_eq!(
+            writer.truncate().unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        let image = vfs.state.lock().unwrap().bytes.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+        std::fs::write(&path, &image).unwrap();
+        let records = WalReader::open(&path)
+            .unwrap()
+            .iter()
+            .collect::<io::Result<Vec<_>>>()
+            .expect("checkpoint interruption must not leave records past a zero sentinel");
+        assert!(records.is_empty());
+
+        // A failed reset leaves the writer position uncertain until reopen.
+        {
+            let mut state = vfs.state.lock().unwrap();
+            state.sync_full = false;
+            state.write_budget = None;
+        }
+        assert!(writer.append(&WalRecord::Commit { tx_id: 1025 }).is_err());
+        drop(writer);
+        assert_eq!(vfs.state.lock().unwrap().bytes, image);
+    }
+}
+
+#[test]
+fn v4_zero_gap_before_records_still_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    let mut image = reddb_file::encode_wal_file_header_v4().to_vec();
+    image.extend([0; 4096]);
+    image.extend(WalRecord::Commit { tx_id: 1 }.encode());
+    std::fs::write(&path, &image).unwrap();
+    let error = WalReader::open(&path)
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(path).unwrap(), image);
 }
 
 #[test]
