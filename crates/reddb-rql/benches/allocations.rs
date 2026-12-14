@@ -123,19 +123,16 @@ fn main() {
             }
         }
         if stage == "parse_reuse" {
-            // Four AST names, column list and at most one shared text per row.
-            assert!(allocs <= 4 + 1 + 100 && reallocs == 0, "{counts:?}");
+            // This batch fits the short-text cache after warmup. All header
+            // and row storage must come from the previous owned INSERT.
+            assert_eq!(counts, [0; 3], "warmed INSERT");
             // No text cache hits needed to prove all 200 row buffers are reused.
             let numbers = format!(
                 "INSERT INTO products VALUES (1, 2, 3){}",
                 ",(1, 2, 3)".repeat(99)
             );
             run(&numbers);
-            let [allocs, reallocs, _] = measure(&numbers, run);
-            assert!(
-                allocs <= 1 && reallocs == 0,
-                "only the table name may allocate"
-            );
+            assert_eq!(measure(&numbers, run), [0; 3], "numeric INSERT");
         }
         if case == "insert100" && matches!(stage, "parse" | "parse_multi" | "parse_frontend") {
             // Four AST names, 3 outer Vecs and, per row, 2 Vecs and at

@@ -80,15 +80,17 @@ use reddb_types::types::Value;
 /// `recycle` only after the caller has finished using an INSERT.
 #[derive(Default)]
 pub struct InsertRowBuffers {
+    table: String,
+    columns: Vec<String>,
     exprs: Vec<Vec<Expr>>,
     values: Vec<Vec<Value>>,
 }
 
 impl InsertRowBuffers {
-    fn parser<'a>(&mut self, input: &'a str) -> Result<Parser<'a>, ParseError> {
+    fn parser<'a>(&'a mut self, input: &'a str) -> Result<Parser<'a>, ParseError> {
         let mut parser = Parser::new(input)?;
         if parser.check(&Token::Insert) {
-            parser.insert_rows = std::mem::take(self);
+            parser.insert_rows = Some(self);
         }
         Ok(parser)
     }
@@ -103,8 +105,8 @@ impl InsertRowBuffers {
         crate::sql::finish_frontend(self.parser(input)?)
     }
 
-    /// Drop all row contents. Keep at most 128 KiB of vector storage per
-    /// instance, including unused capacity, even after an unusually wide batch.
+    /// Clear names and drop all row contents. Keep at most 128 KiB of string
+    /// and vector storage per instance, including unused capacity.
     pub fn recycle(&mut self, mut insert: InsertQuery) {
         fn clear_rows<T>(rows: &mut Vec<Vec<T>>) -> usize {
             let mut bytes = rows.capacity() * size_of::<Vec<T>>();
@@ -115,7 +117,16 @@ impl InsertRowBuffers {
             bytes
         }
 
-        if clear_rows(&mut insert.value_exprs) + clear_rows(&mut insert.values) <= 128 * 1024 {
+        insert.table.clear();
+        let mut bytes = insert.table.capacity() + insert.columns.capacity() * size_of::<String>();
+        for column in &mut insert.columns {
+            column.clear();
+            bytes += column.capacity();
+        }
+        bytes += clear_rows(&mut insert.value_exprs) + clear_rows(&mut insert.values);
+        if bytes <= 128 * 1024 {
+            self.table = insert.table;
+            self.columns = insert.columns;
             self.exprs = insert.value_exprs;
             self.values = insert.values;
         }
@@ -125,7 +136,7 @@ impl InsertRowBuffers {
 /// RQL Parser
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
-    insert_rows: InsertRowBuffers,
+    insert_rows: Option<&'a mut InsertRowBuffers>,
     /// Current token
     pub(crate) current: Spanned,
     /// Recursion-depth tracker. Each enter/exit of a recursive
@@ -182,7 +193,7 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             lexer,
-            insert_rows: InsertRowBuffers::default(),
+            insert_rows: None,
             current,
             depth: DepthCounter::new(limits.max_depth),
             placeholder_mode: PlaceholderMode::None,
