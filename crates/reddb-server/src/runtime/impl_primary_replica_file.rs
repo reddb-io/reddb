@@ -172,7 +172,14 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             return Ok(Some(manifest));
         }
-        let snapshot = store.to_binary_dump_bytes();
+        if store.is_paged() && self.primary_replication().is_some() {
+            use crate::replication::metadata::{read, write, SOURCE_CODEC};
+            let codec = store.format_version().to_le_bytes();
+            if read(&store, SOURCE_CODEC)?.as_deref() != Some(codec.as_slice()) {
+                write(&store, SOURCE_CODEC, &codec)?;
+            }
+        }
+        let snapshot = store.basebackup_dump_bytes();
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -949,5 +956,189 @@ impl RedDBRuntime {
         remove_pruned_relay_segments(&pruned_segment_paths);
         crate::replication::metadata::retire_legacy(&path)
             .map_err(|err| RedDBError::Internal(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthConfig, AuthStore};
+    use crate::replication::ReplicationConfig;
+    use crate::storage::StorageDeployPreset;
+    use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions};
+    use std::time::Duration;
+
+    #[test]
+    fn basebackup_preserves_existing_v11_primary_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("primary.rdb");
+        let store = UnifiedStore::open(&path).expect("legacy store");
+        let row = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![Value::Integer(7)]);
+        let id = store.insert_auto("items", row).expect("seed row");
+        store.persist().expect("persist legacy data");
+        let legacy = reddb_file::STORE_VERSION_V11;
+        assert_eq!(store.format_version(), legacy);
+        drop(store);
+
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+            .expect("primary/replica profile")
+            .with_replication(ReplicationConfig::primary());
+        let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+        assert_eq!(primary.db().store().format_version(), legacy);
+        let backup = primary
+            .create_primary_replica_basebackup(64 * 1024)
+            .expect("basebackup")
+            .expect("manifest");
+        let plan = primary.primary_replica_file_plan().expect("plan");
+        let bytes = backup
+            .read_snapshot_parts(plan.basebackup_dir())
+            .expect("dump");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("load dump");
+        assert_eq!(restored.format_version(), reddb_file::STORE_VERSION_CURRENT);
+        assert!(restored.get("items", id).is_some());
+        assert_eq!(primary.db().store().format_version(), legacy);
+        primary.checkpoint().expect("checkpoint");
+        drop(primary);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(reopened.db().store().format_version(), legacy);
+        assert!(reopened.db().store().get("items", id).is_some());
+    }
+
+    #[test]
+    fn paged_basebackup_restore_preserves_timeseries_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = |name: &str| {
+            RedDBOptions::persistent(dir.path().join(name))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .unwrap()
+        };
+        let primary = RedDBRuntime::with_options(
+            options("primary.rdb").with_replication(ReplicationConfig::primary()),
+        )
+        .unwrap();
+        primary.execute_query("CREATE TIMESERIES latency").unwrap();
+        let id = primary
+            .insert_timeseries_point(
+                "latency",
+                vec![
+                    ("metric".into(), Value::text("sale_ms")),
+                    ("value".into(), Value::Integer(21)),
+                    ("region".into(), Value::text("south")),
+                ],
+                vec![],
+            )
+            .unwrap();
+        let backup = primary
+            .create_primary_replica_basebackup(64 * 1024)
+            .unwrap()
+            .unwrap();
+        let plan = primary.primary_replica_file_plan().unwrap();
+        primary
+            .materialize_primary_replica_basebackup_snapshot(
+                &backup,
+                plan.basebackup_dir(),
+                dir.path().join("restored.rdb"),
+            )
+            .unwrap();
+        let restored = RedDBRuntime::with_options(
+            options("restored.rdb")
+                .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"))
+                .with_replica_loop_enabled(false),
+        )
+        .unwrap();
+        let point = restored.db().store().get("latency", id).unwrap();
+        let EntityData::TimeSeries(data) = &point.data else {
+            panic!("expected a time-series point");
+        };
+        assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
+        assert_eq!(
+            restored.db().store().format_version(),
+            primary.db().store().format_version()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paged_replica_bootstrap_preserves_timeseries_fields_on_both_followers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = |name: &str| {
+            RedDBOptions::persistent(dir.path().join(name))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary/replica profile")
+        };
+        let primary = RedDBRuntime::with_options(
+            options("primary.rdb").with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        primary
+            .execute_query("CREATE TIMESERIES latency")
+            .expect("series");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+        // The first snapshot creates a basebackup. The second reuses its manifest.
+        let mut replicas = Vec::new();
+        for name in ["first.rdb", "second.rdb"] {
+            let config = ReplicationConfig::replica(format!("http://{address}"));
+            let opts = options(name).with_replication(config);
+            let replica = tokio::task::spawn_blocking(move || {
+                RedDBRuntime::with_options(opts).expect("bootstrap replica")
+            })
+            .await
+            .expect("bootstrap task");
+            replicas.push(replica);
+        }
+        let id = primary
+            .insert_timeseries_point(
+                "latency",
+                vec![
+                    ("metric".into(), Value::text("sale_ms")),
+                    ("value".into(), Value::Integer(21)),
+                    ("region".into(), Value::text("south")),
+                ],
+                vec![],
+            )
+            .expect("insert point");
+        let head = primary.primary_logical_head_lsn();
+        assert!(head > 0);
+        for replica in &replicas {
+            let ready = tokio::time::timeout(Duration::from_secs(10), async {
+                while replica.config_u64("replication.last_applied_lsn", 0) < head {
+                    if replica.config_string("replication.state", "") == "apply_error" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(
+                ready.is_ok() && replica.config_u64("replication.last_applied_lsn", 0) == head,
+                "primary v{}, replica v{}: {}",
+                primary.db().store().format_version(),
+                replica.db().store().format_version(),
+                replica.config_string("replication.last_error", "")
+            );
+            let point = replica.db().store().get("latency", id).expect("point");
+            let EntityData::TimeSeries(data) = &point.data else {
+                panic!("expected a time-series point");
+            };
+            assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
+        }
+        task.abort();
     }
 }
