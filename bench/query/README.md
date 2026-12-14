@@ -1,5 +1,47 @@
 # Checked RQL and SQL read paths
 
+## Parser timings and allocations
+
+Run from a clean checkout with the pinned Rust toolchain and Node 22. The
+native measurements need no npm packages. For browsers, install the workspace
+dependencies and the Playwright browsers. The runner uses the embedded
+browser package's WASI SDK helper and its pinned WASI shim.
+
+```sh
+node packages/browser/scripts/bench-rql.mjs --target native --out native.json
+rustup target add wasm32-wasip1
+pnpm install --frozen-lockfile
+pnpm --filter @reddb-io/browser exec playwright install chromium firefox
+node packages/browser/scripts/bench-rql.mjs --check --out check.json
+node packages/browser/scripts/bench-rql.mjs --out rql.json
+```
+
+The default runs native, Chromium and Firefox sequentially. Use
+`--target wasm` for browsers only or set `REDDB_BROWSER_BROWSERS` to a
+comma-separated subset of `chromium,firefox,webkit`. To run either native
+binary directly, use `cargo bench --locked -p reddb-io-rql --bench parsing`
+or `--bench allocations`.
+
+Both binaries validate SQL routing and AST shape against the same ten inputs.
+Each stage starts with SQL text. The lexer consumes tokens through EOF.
+`parse` retains the WITH clause, `parse_multi` returns its body, and
+`parse_frontend` does not support this prelude, giving 49 case/stage pairs.
+Each measurement includes dropping its output. The benchmarks isolate the Rust
+front end from JS argument conversion, planning, storage and query execution.
+
+* `--check` exercises all cases and the allocation checks without timing.
+* The timing binary warms up and calibrates each batch to amortize clock
+  resolution. `batch_ns` holds 13 raw batch durations. Divide by `iterations`
+  for per-call means. `p25_ns`, `median_ns` and `p75_ns` summarize those means.
+  Compare repeated runs on an idle host. No speed threshold gates tests.
+* A separate binary counts Rust allocator requests per call, checking five
+  consecutive calls after warmup. `allocs` includes zeroed allocations.
+  `requested_bytes` sums allocated sizes and the full new size of each
+  `realloc`. It does not measure peak memory, RSS or the browser's JS heap.
+  Byte counts can differ between 32-bit WASM and 64-bit native builds.
+
+## Persistent HTTP read paths
+
 `read_paths.py` measures persistent HTTP `/query` requests with result caching
 disabled. It validates every returned value, row count and ordering before
 counting a completed request. SQL point reads use a hash index; setup retains
