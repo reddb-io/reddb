@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.58.0
+
+### Minor Changes
+
+- [#3367](https://github.com/reddb-io/reddb/pull/3367) [`d16079b`](https://github.com/reddb-io/reddb/commit/d16079b55ddea94a19d743d7776ac3260b373b81) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep hot mirrors caught up across repeated owner changes. Set REDDB_CLUSTER_FAILURE_DOMAINS consistently across members to prefer separate physical hosts during hash placement, repair and mirror rebalancing.
+
+  Combine adjacent checkpoint writes covered by WAL reservations or before-images, preserving publication barriers and recovery checks.
+
+  Opt in to managed sharded clusters with REDDB_CLUSTER_VOTERS. Discover configured workers with a fixed voting majority, expose membership and physical placement over HTTP, and rebalance after members stabilize.
+
+  Inspect member health and per-node volume capacity with `GET /cluster/status?members=1` in standalone, Primary/Replica and sharded deployments. Observing topology never promotes a replica. For operator-controlled promotion in Primary/Replica deployments, leave `REDDB_SUPERVISOR_PEERS` unset.
+
+### Patch Changes
+
+- [#3374](https://github.com/reddb-io/reddb/pull/3374) [`919fefc`](https://github.com/reddb-io/reddb/commit/919fefc33b9df42f5c71cbc21f4b1db749454a22) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Avoid allocating a lowercase copy of each query during language detection in native and WebAssembly builds.
+
+- [#3376](https://github.com/reddb-io/reddb/pull/3376) [`98d23ac`](https://github.com/reddb-io/reddb/commit/98d23aca31b01ebd7a3107bc7ff83098679d97e2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce allocations when parsing SQL identifiers, text literals, and multi-row INSERT statements in native and WebAssembly builds.
+
+- [#3375](https://github.com/reddb-io/reddb/pull/3375) [`7f5e60b`](https://github.com/reddb-io/reddb/commit/7f5e60b6f60a26ad9394f1147575444563dd1331) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce memory allocations when tokenizing numbers, string literals, and identifiers in native and WebAssembly builds.
+
+- [#3372](https://github.com/reddb-io/reddb/pull/3372) [`8525761`](https://github.com/reddb-io/reddb/commit/8525761cc95b9cb5e70ec04972e1f5b1a8035cc4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep SQL queries on the SQL path when comments or whitespace precede or separate keywords.
+  Preserve WITH clauses when binding parameters on native and WebAssembly runtimes.
+
+- [#3377](https://github.com/reddb-io/reddb/pull/3377) [`3854ec4`](https://github.com/reddb-io/reddb/commit/3854ec4210af758639d459ad1cce7481f4da7bc0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse empty INSERT row buffers across local SQL calls on native and WebAssembly builds while preserving owned query results.
+
 ## 1.57.1
 
 ## 1.57.0
