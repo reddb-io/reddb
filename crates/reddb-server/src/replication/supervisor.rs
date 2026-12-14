@@ -2165,6 +2165,17 @@ impl SupervisorNode {
         .unwrap_or(ElectionOutcome::NotElectable)
     }
 
+    // A dead owner's TCP handshake must not occupy every forwarding worker
+    // past a range promotion. This bound also applies to tonic reconnects.
+    // Keep the caller's full reply deadline once a request may have run.
+    fn peer_connect_timeout(&self, requested: Duration) -> Duration {
+        if self.inventory_id.is_none() {
+            return requested;
+        }
+        let heartbeat = Duration::from_millis(self.config.heartbeat_interval_ms);
+        requested.min(heartbeat * 2)
+    }
+
     async fn peer_channel(
         &self,
         addr: &str,
@@ -2174,6 +2185,7 @@ impl SupervisorNode {
         if let Some(existing) = self.peer_channels.lock().get(&normalized).cloned() {
             return Ok(existing);
         }
+        let connect_timeout = self.peer_connect_timeout(connect_timeout);
         let endpoint = Endpoint::from_shared(normalized.clone())
             .map_err(|err| err.to_string())?
             .connect_timeout(connect_timeout)
@@ -2986,6 +2998,12 @@ mod tests {
             )
             .with_mode(SupervisorMode::ShardedCluster);
             let node = SupervisorNode::new_data_with_inventory(runtime, config, Some("abc".into()));
+            assert_eq!(
+                node.peer_connect_timeout(Duration::from_secs(5)),
+                Duration::from_millis(2 * node.config.heartbeat_interval_ms)
+            );
+            let shorter = Duration::from_millis(10);
+            assert_eq!(node.peer_connect_timeout(shorter), shorter);
             assert!(!node.has_valid_cluster_lease());
             assert!(!node.is_control_leader());
             assert!(node.verify_inbound_auth(&Default::default()).is_err());
@@ -3017,6 +3035,7 @@ mod tests {
         cfg.mode = SupervisorMode::ShardedCluster;
         let sup = SupervisorNode::new_data(runtime, cfg);
         let window = Duration::from_secs(10);
+        assert_eq!(sup.peer_connect_timeout(window), window);
         sup.tracker
             .lock()
             .peer_last_seen
