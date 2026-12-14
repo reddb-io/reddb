@@ -7,7 +7,7 @@ use crate::ast::{
     InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem, Span,
     SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
-use crate::lexer::{Token, TokenRef};
+use crate::lexer::{Spanned, Token, TokenRef};
 use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
 use reddb_types::types::Value;
 
@@ -59,7 +59,18 @@ impl<'a> Parser<'a> {
     /// Parse: INSERT INTO table [NODE|EDGE|VECTOR|DOCUMENT|KV] (col1, col2) VALUES (val1, val2), (val3, val4) [RETURNING]
     pub fn parse_insert_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Insert)?;
-        self.expect(Token::Into)?;
+        self.require(&Token::Into)?;
+        let super::InsertRowBuffers {
+            mut table,
+            mut columns,
+            exprs: mut all_value_exprs,
+            values: mut all_values,
+        } = self
+            .insert_rows
+            .take()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        self.advance_to_name(Some(&mut table))?;
         // Issue #789 — Analytics v0 explicitly excludes `INSERT INTO
         // METRIC <path>` as a raw write path (PRD #782 non-goal). Raw
         // samples land in ordinary RedDB collections; the metric
@@ -125,8 +136,9 @@ impl<'a> Parser<'a> {
             // list uses positional columns from the declared table.
             Vec::new()
         } else {
-            self.expect(Token::LParen)?;
-            let columns = self.parse_ident_list()?;
+            self.require(&Token::LParen)?;
+            self.advance_to_name(columns.first_mut())?;
+            let columns = self.parse_ident_list_into(columns)?;
             self.expect(Token::RParen)?;
             columns
         };
@@ -137,10 +149,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::Values)?;
             None
         };
-        let super::InsertRowBuffers {
-            exprs: mut all_value_exprs,
-            values: mut all_values,
-        } = std::mem::take(&mut self.insert_rows);
         let mut row = 0;
         while source.is_none() {
             self.require(&Token::LParen)?;
@@ -1094,15 +1102,53 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// Consume a checked separator. Only change how a borrowed name becomes
+    /// owned, leaving keyword handling and identifier validation to the caller.
+    fn advance_to_name(&mut self, spare: Option<&mut String>) -> Result<(), ParseError> {
+        let Some(buffer) = spare.filter(|s| s.capacity() != 0) else {
+            self.advance()?;
+            return Ok(());
+        };
+        self.count_token()?;
+        let next = self.lexer.next_token_ref()?;
+        let mut reuse = |text: &str| {
+            debug_assert!(buffer.is_empty());
+            buffer.push_str(text);
+            std::mem::take(buffer)
+        };
+        let token = match next.token {
+            TokenRef::Ident(s) => Token::Ident(reuse(s)),
+            TokenRef::QuotedIdent(s) => Token::QuotedIdent(reuse(s)),
+            other => other.into_owned(),
+        };
+        self.current = Spanned::new(token, next.start, next.end);
+        Ok(())
+    }
+
     /// Parse comma-separated identifiers (accepts keywords as column names in DML context)
     pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
-        let mut idents = Vec::new();
+        self.parse_ident_list_into(Vec::new())
+    }
+
+    fn parse_ident_list_into(
+        &mut self,
+        mut idents: Vec<String>,
+    ) -> Result<Vec<String>, ParseError> {
+        let mut count = 0;
         loop {
-            idents.push(self.expect_ident_or_keyword()?);
-            if !self.consume(&Token::Comma)? {
+            let name = self.expect_ident_or_keyword()?;
+            if let Some(slot) = idents.get_mut(count) {
+                *slot = name;
+            } else {
+                idents.push(name);
+            }
+            count += 1;
+            if !self.check(&Token::Comma) {
                 break;
             }
+            self.advance_to_name(idents.get_mut(count))?;
         }
+        idents.truncate(count);
         Ok(idents)
     }
 
@@ -1620,6 +1666,14 @@ mod tests {
     fn recycled_rows_match_owned_inserts_across_batch_shapes_and_errors() {
         let mut buffers = crate::InsertRowBuffers::default();
         for sql in [
+            "INSERT INTO products (id, title, price) VALUES (1, 'one', 2)",
+            "INSERT INTO \"db.items\" (\"ação\", count) VALUES (1, 2)",
+            "INSERT INTO t (x, y, z, w) VALUES (1, 2, 3, 4)",
+            "INSERT INTO db.t (\"a.b\") VALUES (1)",
+            "INSERT INTO t (a, b) VALUES (1, 2)",
+            "INSERT INTO \"bad..name\" (a) VALUES (1)",
+            "INSERT INTO t (id) VALUES (1)",
+            "INSERT INTO \"a\"\"b\" (\"x\"\"y\") SELECT id FROM s",
             "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')",
             "INSERT INTO t VALUES ($1)",
             "INSERT INTO t VALUES (1), (2, 3, 4, 5), (6, ''), (7, 'á')",
@@ -1647,6 +1701,24 @@ mod tests {
                 buffers.recycle(query);
             }
         }
+    }
+
+    #[test]
+    fn recycling_clears_names_and_counts_their_spare_capacity() {
+        let mut buffers = crate::InsertRowBuffers::default();
+        let sql = "INSERT INTO products (title, price) VALUES ('a', 1)";
+        buffers.recycle(insert(sql));
+        assert!(buffers.table.is_empty());
+        assert_eq!(buffers.columns.len(), 2);
+        assert!(buffers.columns.iter().all(String::is_empty));
+
+        let QueryExpr::Insert(mut query) = buffers.parse(sql).unwrap().query else {
+            panic!("expected INSERT");
+        };
+        query.columns[0].reserve(128 * 1024);
+        buffers.recycle(query);
+        assert!(buffers.columns.is_empty() && buffers.exprs.is_empty());
+        assert_eq!(buffers.table.capacity(), 0);
     }
 
     #[test]

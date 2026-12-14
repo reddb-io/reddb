@@ -1058,16 +1058,16 @@ impl std::hash::Hash for Value {
     }
 }
 
-/// Maximum byte length of strings eligible for the bounded thread-local
-/// direct-mapped deduplication cache (`128` slots × `16 B` ≈ 2 KiB/thread,
-/// zero unbounded growth). Deduplicates repeating short enum/status/tag/region
-/// values across rows without changing `Value::Text(Arc<str>)`.
+/// Four entries per bucket let colliding short values coexist without
+/// increasing the 128-slot thread-local cache or probing unboundedly.
 const SHORT_TEXT_INTERN_MAX_LEN: usize = 16;
-const SHORT_TEXT_CACHE_SLOTS: usize = 128;
+const SHORT_TEXT_BUCKETS: usize = 32;
+const SHORT_TEXT_WAYS: usize = 4;
+type ShortTextBucket = [Option<std::sync::Arc<str>>; SHORT_TEXT_WAYS];
 
 thread_local! {
-    static SHORT_TEXT_CACHE: std::cell::RefCell<[Option<std::sync::Arc<str>>; SHORT_TEXT_CACHE_SLOTS]> =
-        const { std::cell::RefCell::new([const { None }; SHORT_TEXT_CACHE_SLOTS]) };
+    static SHORT_TEXT_CACHE: std::cell::RefCell<[ShortTextBucket; SHORT_TEXT_BUCKETS]> =
+        const { std::cell::RefCell::new([const { [const { None }; SHORT_TEXT_WAYS] }; SHORT_TEXT_BUCKETS]) };
 }
 
 #[inline]
@@ -1077,37 +1077,25 @@ fn short_text_slot(bytes: &[u8]) -> usize {
         h ^= u32::from(b);
         h = h.wrapping_mul(16777619);
     }
-    (h as usize) & (SHORT_TEXT_CACHE_SLOTS - 1)
+    (h as usize) & (SHORT_TEXT_BUCKETS - 1)
 }
 
 #[inline]
-fn intern_short_str(s: &str) -> std::sync::Arc<str> {
-    let slot = short_text_slot(s.as_bytes());
+fn intern_short_text(text: impl AsRef<str> + Into<std::sync::Arc<str>>) -> std::sync::Arc<str> {
+    let slot = short_text_slot(text.as_ref().as_bytes());
     SHORT_TEXT_CACHE.with(|cache| {
         let mut table = cache.borrow_mut();
-        if let Some(existing) = &table[slot] {
-            if existing.as_ref() == s {
+        let bucket = &mut table[slot];
+        for existing in bucket.iter().flatten() {
+            if existing.as_ref() == text.as_ref() {
                 return std::sync::Arc::clone(existing);
             }
         }
-        let shared: std::sync::Arc<str> = std::sync::Arc::from(s);
-        table[slot] = Some(std::sync::Arc::clone(&shared));
+        // FIFO within this bucket. Hits never move or reallocate entries.
+        let shared = text.into();
+        bucket.rotate_right(1);
+        bucket[0] = Some(std::sync::Arc::clone(&shared));
         shared
-    })
-}
-
-#[inline]
-fn intern_short_arc(arc: std::sync::Arc<str>) -> std::sync::Arc<str> {
-    let slot = short_text_slot(arc.as_bytes());
-    SHORT_TEXT_CACHE.with(|cache| {
-        let mut table = cache.borrow_mut();
-        if let Some(existing) = &table[slot] {
-            if existing.as_ref() == arc.as_ref() {
-                return std::sync::Arc::clone(existing);
-            }
-        }
-        table[slot] = Some(std::sync::Arc::clone(&arc));
-        arc
     })
 }
 
@@ -1121,7 +1109,7 @@ impl Value {
     pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
         let arc: std::sync::Arc<str> = s.into();
         if arc.len() <= SHORT_TEXT_INTERN_MAX_LEN {
-            Value::Text(intern_short_arc(arc))
+            Value::Text(intern_short_text(arc))
         } else {
             Value::Text(arc)
         }
@@ -1132,7 +1120,7 @@ impl Value {
     #[inline]
     pub fn text_str(s: &str) -> Self {
         if s.len() <= SHORT_TEXT_INTERN_MAX_LEN {
-            Value::Text(intern_short_str(s))
+            Value::Text(intern_short_text(s))
         } else {
             Value::Text(std::sync::Arc::from(s))
         }
@@ -1956,6 +1944,29 @@ mod tests {
         let (recovered, size) = Value::from_bytes(&bytes).unwrap();
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
+    }
+
+    #[test]
+    fn short_text_collisions_share_storage_until_eviction() {
+        use std::sync::Arc;
+
+        // All five keys collide even with the original seven-bit hash index.
+        let keys = ["tag81", "tag146", "tag252", "tag533", "tag829"];
+        let shared = keys[..4]
+            .iter()
+            .map(|s| intern_short_text(*s))
+            .collect::<Vec<_>>();
+        for (key, original) in keys.iter().zip(&shared) {
+            let Value::Text(hit) = Value::text(*key) else {
+                panic!("expected text");
+            };
+            assert_eq!(hit.as_ref(), *key);
+            assert!(Arc::ptr_eq(&hit, original));
+        }
+        assert_eq!(Value::text_str(keys[4]).as_text(), Some(keys[4]));
+        assert!(Arc::ptr_eq(&intern_short_text(keys[1]), &shared[1]));
+        assert!(!Arc::ptr_eq(&intern_short_text(keys[0]), &shared[0]));
+        assert_eq!(shared[0].as_ref(), keys[0]);
     }
 
     #[test]
