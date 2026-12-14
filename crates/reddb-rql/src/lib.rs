@@ -61,7 +61,7 @@ pub mod sql_lowering;
 pub mod stored_function;
 
 pub use conformance::{render_cell, CellType};
-pub use lexer::{Lexer, LexerError, Position, Spanned, Token};
+pub use lexer::{Lexer, LexerError, Position, Spanned, SpannedRef, Token, TokenRef};
 pub use limits::ParserLimits;
 pub use parser::{parse, InsertRowBuffers, ParseError, ParseErrorKind, Parser, SafeTokenDisplay};
 pub use sql::{parse_frontend, FrontendStatement, SqlCommand, SqlStatement};

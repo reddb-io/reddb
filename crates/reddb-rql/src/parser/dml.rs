@@ -4,10 +4,10 @@ use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
     AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType,
-    InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem,
+    InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem, Span,
     SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
-use crate::lexer::Token;
+use crate::lexer::{Token, TokenRef};
 use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
 use reddb_types::types::Value;
 
@@ -143,13 +143,18 @@ impl<'a> Parser<'a> {
         } = std::mem::take(&mut self.insert_rows);
         let mut row = 0;
         while source.is_none() {
-            self.expect(Token::LParen)?;
+            self.require(&Token::LParen)?;
             if row == all_value_exprs.len() {
                 let width = all_value_exprs.last().map_or(0, Vec::len);
                 all_value_exprs.push(Vec::with_capacity(width));
             }
             let row_exprs = &mut all_value_exprs[row];
-            self.parse_dml_expr_list_into(row_exprs)?;
+            loop {
+                self.parse_insert_value(row_exprs)?;
+                if !self.check(&Token::Comma) {
+                    break;
+                }
+            }
             self.expect(Token::RParen)?;
             if row == all_values.len() {
                 all_values.push(Vec::with_capacity(row_exprs.len()));
@@ -1112,17 +1117,48 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut values = Vec::new();
-        self.parse_dml_expr_list_into(&mut values)?;
-        Ok(values)
-    }
-
-    fn parse_dml_expr_list_into(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
         loop {
             values.push(self.parse_expr()?);
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
+        Ok(values)
+    }
+
+    /// Consume the opening parenthesis or comma and parse the next VALUES
+    /// expression. Plain string atoms can go straight from SQL to Value.
+    fn parse_insert_value(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
+        self.count_token()?;
+        let next = self.lexer.next_token_ref()?;
+        // Let the normal cursor report limit errors at the literal itself.
+        let text = match next.token {
+            TokenRef::String(text)
+                if self.tokens_consumed < self.max_tokens
+                    && self.depth.depth < self.depth.max_depth =>
+            {
+                text
+            }
+            _ => {
+                self.current = next.into_owned();
+                values.push(self.parse_expr()?);
+                return Ok(());
+            }
+        };
+        let value = Value::text_str(text);
+        // On a lexer error, peek() must still see the literal we just read.
+        if let Err(error) = self.advance() {
+            self.current = next.into_owned();
+            return Err(error);
+        }
+        let atom = Expr::Literal {
+            value,
+            span: Span::new(next.start, self.position()),
+        };
+        self.enter_depth()?;
+        let result = self.continue_expr(atom, 0);
+        self.exit_depth();
+        values.push(result?);
         Ok(())
     }
 
@@ -1153,6 +1189,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_literal_value_inner(&mut self) -> Result<Value, ParseError> {
+        if let Token::String(text) = self.peek() {
+            let value = Value::text_str(text);
+            self.advance()?;
+            return Ok(value);
+        }
+
         // Recognize PASSWORD('plaintext') and SECRET('plaintext') as
         // typed literal constructors. The parser stores them as
         // sentinel-prefixed values so that the INSERT executor can
@@ -1192,11 +1234,6 @@ impl<'a> Parser<'a> {
         }
 
         match self.peek().clone() {
-            Token::String(s) => {
-                let s = s.clone();
-                self.advance()?;
-                Ok(Value::text(s))
-            }
             Token::JsonLiteral(raw) => {
                 // The lexer already validated brace balance and the
                 // 16 MiB payload ceiling. Parse the raw text into a
@@ -1524,6 +1561,59 @@ mod tests {
             panic!("expected ask query");
         };
         query
+    }
+
+    #[test]
+    fn borrowed_text_preserves_owned_peek_and_advance() {
+        let mut parser = make_parser("alpha 'one' 'two' 'it''s' \"beta\"");
+        for expected in [
+            Token::Ident("alpha".into()),
+            Token::String("one".into()),
+            Token::String("two".into()),
+            Token::String("it's".into()),
+            Token::QuotedIdent("beta".into()),
+        ] {
+            assert!(parser.check(&expected));
+            assert_eq!(parser.peek(), &expected);
+            assert_eq!(parser.peek(), &expected);
+            assert_eq!(parser.advance().unwrap(), expected);
+        }
+        assert_eq!(parser.peek(), &Token::Eof);
+    }
+
+    #[test]
+    fn insert_value_matches_regular_expression_including_limits_and_cursor_on_error() {
+        for sql in [
+            "('São Paulo' || 'x')",
+            ", /* note */ 'a'::TEXT,",
+            "('first' 'bad",
+            "('it''s',",
+            "('',",
+            "('a' || ($1 || 'b'))",
+            "($1,",
+        ] {
+            for max_depth in 0..=3 {
+                for max_tokens in 0..=10 {
+                    let limits = crate::ParserLimits {
+                        max_depth,
+                        max_tokens,
+                        ..Default::default()
+                    };
+                    let mut regular = Parser::with_limits(sql, limits).unwrap();
+                    let mut insert = Parser::with_limits(sql, limits).unwrap();
+                    let expected = regular.advance().and_then(|_| regular.parse_expr());
+                    let mut values = Vec::new();
+                    let actual = insert
+                        .parse_insert_value(&mut values)
+                        .map(|()| values.pop().unwrap());
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+                    assert_eq!(insert.peek(), regular.peek());
+                    assert_eq!(insert.position(), regular.position());
+                    assert_eq!(insert.tokens_consumed, regular.tokens_consumed);
+                    assert_eq!(insert.depth.depth, regular.depth.depth);
+                }
+            }
+        }
     }
 
     #[test]

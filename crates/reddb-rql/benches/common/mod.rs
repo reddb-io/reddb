@@ -3,7 +3,7 @@ use std::hint::black_box;
 use reddb_rql::{
     ast::QueryExpr,
     modes::{detect_mode, parse_multi, QueryMode},
-    parse, parse_frontend, FrontendStatement, InsertRowBuffers, Lexer, Token,
+    parse, parse_frontend, FrontendStatement, InsertRowBuffers, Lexer, Token, TokenRef,
 };
 
 pub fn lex(sql: &str) {
@@ -11,6 +11,17 @@ pub fn lex(sql: &str) {
     loop {
         let token = lexer.next_token().expect("valid SQL token");
         if matches!(token.token, Token::Eof) {
+            break;
+        }
+        black_box(token);
+    }
+}
+
+pub fn lex_borrowed(sql: &str) {
+    let mut lexer = Lexer::new(sql);
+    loop {
+        let token = lexer.next_token_ref().expect("valid SQL token");
+        if matches!(token.token, TokenRef::Owned(Token::Eof)) {
             break;
         }
         black_box(token);
@@ -87,6 +98,7 @@ fn run_cases(measure: Measure) {
             black_box(detect_mode(s));
         });
         measure(name, sql, "lexer", &mut lex);
+        measure(name, sql, "lexer_borrowed", &mut lex_borrowed);
         measure(name, sql, "parse", &mut |s| {
             black_box(parse(s).expect("parse"));
         });

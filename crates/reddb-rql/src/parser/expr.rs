@@ -182,13 +182,10 @@ fn is_window_eligible_function(name: &str) -> bool {
     )
 }
 
-fn bare_zero_arg_function_name(name: &str) -> Option<&'static str> {
-    match name.to_ascii_uppercase().as_str() {
-        "CURRENT_TIMESTAMP" => Some("CURRENT_TIMESTAMP"),
-        "CURRENT_DATE" => Some("CURRENT_DATE"),
-        "CURRENT_TIME" => Some("CURRENT_TIME"),
-        _ => None,
-    }
+pub(super) fn bare_zero_arg_function_name(name: &str) -> Option<&'static str> {
+    ["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"]
+        .into_iter()
+        .find(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 fn sql_local_timestamp_result(expression: &Expr) -> bool {
@@ -238,7 +235,16 @@ impl<'a> Parser<'a> {
 
     /// Continue parsing an expression after the caller has already
     /// materialized the left-hand side atom.
+    #[inline]
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
+        // A complete atom at a list, projection or statement boundary
+        // needs no suffix parsing. Keep this check at the caller.
+        if matches!(
+            self.peek(),
+            Token::Comma | Token::RParen | Token::From | Token::Semi | Token::Eof
+        ) {
+            return Ok(left);
+        }
         self.parse_expr_suffix(left, min_prec)
     }
 
@@ -252,7 +258,7 @@ impl<'a> Parser<'a> {
         self.enter_depth()?;
         let result = (|| {
             let left = self.parse_expr_unary()?;
-            self.parse_expr_suffix(left, min_prec)
+            self.continue_expr(left, min_prec)
         })();
         self.exit_depth();
         result
@@ -685,37 +691,30 @@ impl<'a> Parser<'a> {
         // otherwise it's a bare column ref.
         if let Token::Ident(ref name) | Token::QuotedIdent(ref name) = *self.peek() {
             let quoted = matches!(self.peek(), Token::QuotedIdent(_));
-            let name_upper = name.to_uppercase();
-
-            // CAST(expr AS type) — must test before consuming because
-            // CAST is not a reserved keyword; users could legitimately
-            // have a column literally named `cast`. Distinguish by
-            // looking at whether the identifier equals CAST AND is
-            // immediately followed by `(`. Since we can't two-step
-            // lookahead, handle CAST by parsing the ident, then if the
-            // uppercased name is CAST and the next token is `(`,
-            // switch to the CAST form; otherwise the saved name
-            // becomes the first segment of a column ref.
-            if !quoted && name_upper == "CASE" {
+            // Preserve Unicode case mappings for unquoted keywords without
+            // allocating uppercase copies of ordinary ASCII column names.
+            let folded = (!quoted && !name.is_ascii()).then(|| name.to_uppercase());
+            let keyword = folded.as_deref().unwrap_or(name);
+            if !quoted && keyword.eq_ignore_ascii_case("CASE") {
                 return self.parse_case_expr(start);
             }
 
             let saved_name = self.expect_ident()?;
 
-            if !quoted
-                && matches!(
-                    name_upper.as_str(),
-                    "TIMESTAMP" | "TIMESTAMPTZ" | "INTERVAL"
-                )
-            {
-                if let Token::String(text) = self.peek() {
-                    let literal = Expr::lit(Value::text(text.clone()));
+            if let Token::String(text) = self.peek() {
+                let keyword = folded.as_deref().unwrap_or(&saved_name);
+                if !quoted
+                    && (keyword.eq_ignore_ascii_case("TIMESTAMP")
+                        || keyword.eq_ignore_ascii_case("TIMESTAMPTZ")
+                        || keyword.eq_ignore_ascii_case("INTERVAL"))
+                {
+                    let literal = Expr::lit(Value::text_str(text));
                     self.advance()?;
-                    if name_upper == "TIMESTAMPTZ" {
+                    if keyword.eq_ignore_ascii_case("TIMESTAMPTZ") {
                         return Ok(self.cast_expr(start, literal, DataType::TimestampMs));
                     }
                     return Ok(Expr::FunctionCall {
-                        name: if name_upper == "INTERVAL" {
+                        name: if keyword.eq_ignore_ascii_case("INTERVAL") {
                             "__SQL_FIXED_INTERVAL"
                         } else {
                             "__SQL_LOCAL_TIMESTAMP"
@@ -745,17 +744,17 @@ impl<'a> Parser<'a> {
             }
 
             // Qualified column or dotted function: IDENT.IDENT[.IDENT …]
-            if matches!(self.peek(), Token::Dot) {
-                let mut segments = vec![saved_name];
-                while self.consume(&Token::Dot)? {
-                    segments.push(self.parse_field_ref_segment()?);
-                }
+            if self.consume(&Token::Dot)? {
+                let column = self.parse_field_ref_tail()?;
                 if matches!(self.peek(), Token::LParen) {
-                    return self.parse_function_call_expr_with_name(start, segments.join("."));
+                    return self.parse_function_call_expr_with_name(
+                        start,
+                        format!("{saved_name}.{column}"),
+                    );
                 }
                 let field = FieldRef::TableColumn {
-                    table: segments.remove(0),
-                    column: segments.join("."),
+                    table: saved_name,
+                    column,
                 };
                 let end = self.position();
                 return Ok(Expr::Column {
@@ -2459,11 +2458,57 @@ mod tests {
     }
 
     #[test]
+    fn qualified_columns_keep_the_first_segment_and_preserve_case() {
+        for (input, table, column) in [
+            (r#""CURRENT_DATE""#, "", "CURRENT_DATE"),
+            (r#""Case""#, "", "Case"),
+            ("Orders.Total", "Orders", "Total"),
+            (r#"o."preço".Bruto"#, "o", "preço.Bruto"),
+        ] {
+            let mut parser = Parser::new(input).unwrap();
+            let Expr::Column { field, .. } = parser.parse_expr().unwrap() else {
+                panic!("expected column for {input}");
+            };
+            assert_eq!(
+                field,
+                FieldRef::TableColumn {
+                    table: table.into(),
+                    column: column.into()
+                }
+            );
+            assert_eq!(parser.peek(), &Token::Eof);
+            assert_eq!(
+                Parser::new(input).unwrap().parse_field_ref().unwrap(),
+                field
+            );
+        }
+        assert!(matches!(parse("pg_catalog.lower(name)"),
+            Expr::FunctionCall { name, .. } if name == "pg_catalog.lower"));
+        for invalid in ["a.", "a..b", "a.b.", r#"a."b.c""#] {
+            assert!(
+                crate::parse(&format!("SELECT {invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_keywords_keep_unicode_uppercase_mappings() {
+        assert!(matches!(
+            parse("caſe WHEN true THEN 1 END"),
+            Expr::Case { .. }
+        ));
+        assert!(matches!(parse("timeſtamp '2026-01-01'"),
+            Expr::FunctionCall { name, .. } if name == "__SQL_LOCAL_TIMESTAMP"));
+    }
+
+    #[test]
     fn bare_zero_arg_current_functions_parse_as_calls() {
         for (input, expected) in [
             ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
             ("CURRENT_DATE", "CURRENT_DATE"),
             ("CURRENT_TIME", "CURRENT_TIME"),
+            ("Current_tIMe", "CURRENT_TIME"),
         ] {
             let e = parse(input);
             let Expr::FunctionCall { name, args, .. } = e else {

@@ -92,8 +92,9 @@ fn main() {
     common::for_each(|case, sql, stage, run| {
         run(sql);
         let counts = measure(sql, run);
-        if stage == "detect_mode" {
-            assert_eq!(counts, [0; 3], "detect_mode allocated for {case}");
+        if matches!(stage, "detect_mode" | "lexer_borrowed") {
+            // The benchmark corpus has no escapes that need decoding.
+            assert_eq!(counts, [0; 3], "{stage} allocated for {case}");
         }
         for _ in 0..4 {
             assert_eq!(
@@ -103,9 +104,27 @@ fn main() {
             );
         }
         let [allocs, reallocs, requested_bytes] = counts;
+        if stage == "parse" {
+            // Bound temporary copies in SELECT without using timing thresholds.
+            // Allow a short-text cache miss for the UTF-8 predicate.
+            let budget = match case {
+                "literal" => Some((4, 0)),
+                "lookup" => Some((9, 0)),
+                "utf8" => Some((12, 0)),
+                "filter" | "join" => Some((25, 0)),
+                "wide32" => Some((71, 6)),
+                _ => None,
+            };
+            if let Some((max_allocs, max_reallocs)) = budget {
+                assert!(
+                    allocs <= max_allocs && reallocs <= max_reallocs,
+                    "{case}: {counts:?}"
+                );
+            }
+        }
         if stage == "parse_reuse" {
-            // Lexer strings, column list and at most one shared text per row.
-            assert!(allocs <= 104 + 1 + 100 && reallocs == 0, "{counts:?}");
+            // Four AST names, column list and at most one shared text per row.
+            assert!(allocs <= 4 + 1 + 100 && reallocs == 0, "{counts:?}");
             // No text cache hits needed to prove all 200 row buffers are reused.
             let numbers = format!(
                 "INSERT INTO products VALUES (1, 2, 3){}",
@@ -119,20 +138,20 @@ fn main() {
             );
         }
         if case == "insert100" && matches!(stage, "parse" | "parse_multi" | "parse_frontend") {
-            // 104 lexer strings, 3 outer Vecs and, per row, 2 Vecs and at
+            // Four AST names, 3 outer Vecs and, per row, 2 Vecs and at
             // most one Arc<str>. Allow every short-text cache lookup to miss.
             assert!(
-                allocs <= 104 + 3 + 100 * 3,
+                allocs <= 4 + 3 + 100 * 3,
                 "{stage} allocated {allocs} times"
             );
-            // Warm a single short string. Only six lexer strings, three outer
+            // Warm a single short string. Only four AST names, three outer
             // Vecs and two Vecs per row should allocate, even with placeholders.
             let template =
                 "INSERT INTO products (id, title, price) VALUES ($1, 'item', $2), ($3, 'item', $4)";
             run(template);
             let [template_allocs, _, _] = measure(template, run);
             assert!(
-                template_allocs <= 6 + 3 + 2 * 2,
+                template_allocs <= 4 + 3 + 2 * 2,
                 "{stage} allocated {template_allocs} times for parameterized INSERT"
             );
         }
