@@ -227,7 +227,7 @@ impl ClusterHttpClient {
             attempts += 1;
             match self.send_query_to(&target, sql, commit_policy) {
                 Ok(QueryAttempt::Ok(json)) => return Ok(json),
-                Ok(QueryAttempt::Uncertain(err)) => return Err(err),
+                Ok(QueryAttempt::RequiresIdempotency(err)) => return Err(err),
                 Ok(QueryAttempt::Moved(moved)) => {
                     let retry_addr = {
                         let mut cache = self.cache.write().expect("routing cache lock");
@@ -318,8 +318,8 @@ impl ClusterHttpClient {
             };
             let err = match result {
                 Ok(QueryAttempt::Ok(json)) => return Ok(json),
-                Ok(QueryAttempt::Uncertain(err)) if !replay => return Err(err),
-                Ok(QueryAttempt::Uncertain(err)) => err,
+                Ok(QueryAttempt::RequiresIdempotency(err)) if !replay => return Err(err),
+                Ok(QueryAttempt::RequiresIdempotency(err)) => err,
                 Ok(QueryAttempt::Moved(_)) => ClientError::new(ErrorCode::Protocol, "MOVED twice"),
                 Err(err) if err.code == ErrorCode::Network => err,
                 Err(err) => return Err(err),
@@ -376,7 +376,7 @@ impl ClusterHttpClient {
                 {
                     return Err(err);
                 }
-                return Ok(QueryAttempt::Uncertain(err));
+                return Ok(QueryAttempt::RequiresIdempotency(err));
             }
         };
         let status = resp.status().as_u16();
@@ -388,7 +388,7 @@ impl ClusterHttpClient {
         let text = match resp.body_mut().read_to_string() {
             Ok(text) => text,
             Err(e) => {
-                return Ok(QueryAttempt::Uncertain(ClientError::new(
+                return Ok(QueryAttempt::RequiresIdempotency(ClientError::new(
                     ErrorCode::Network,
                     format!("read reply: {e}"),
                 )))
@@ -418,10 +418,23 @@ impl ClusterHttpClient {
 
         // A forwarded pre-execution admission refusal is wrapped as a query
         // error by the owner. Do not classify arbitrary 400/403s as failover.
-        if status == 400 && serde_json::from_str::<SerdeValue>(&text).is_ok_and(|body| {
-            body["error"] == "query error: read-only violation: waiting for cluster admission and a valid lease"
-        }) {
-            return Err(ClientError::new(ErrorCode::Network, "cluster not admitted"));
+        if status == 400 {
+            if let Ok(body) = serde_json::from_str::<SerdeValue>(&text) {
+                let msg = body["error"].as_str().unwrap_or_default();
+                if msg == "query error: read-only violation: waiting for cluster admission and a valid lease" {
+                    return Err(ClientError::new(ErrorCode::Network, "cluster not admitted"));
+                }
+                // A fenced owner must remain unavailable until quorum returns.
+                if msg.starts_with(
+                    "query error: read-only violation: cluster owner lease expired for ",
+                ) && msg.ends_with(" — self-fenced until quorum is restored")
+                {
+                    return Ok(QueryAttempt::RequiresIdempotency(ClientError::new(
+                        ErrorCode::QueryError,
+                        format!("HTTP {status} from {url}: {text}"),
+                    )));
+                }
+            }
         }
         if status == 401 || status == 403 {
             return Err(ClientError::new(
@@ -454,7 +467,7 @@ impl ClusterHttpClient {
             {
                 return Err(err);
             }
-            return Ok(QueryAttempt::Uncertain(err));
+            return Ok(QueryAttempt::RequiresIdempotency(err));
         }
         if status != 200 {
             return Err(ClientError::new(
@@ -472,7 +485,7 @@ impl ClusterHttpClient {
 enum QueryAttempt {
     Ok(SerdeValue),
     Moved(MovedRedirect),
-    Uncertain(ClientError),
+    RequiresIdempotency(ClientError),
 }
 
 fn is_retryable_http_failover_error(err: &ClientError) -> bool {
@@ -565,6 +578,8 @@ mod tests {
         let topo_polls = Arc::new(AtomicUsize::new(0));
         let bad_queries = Arc::new(AtomicUsize::new(0));
         let uncertain = Arc::new(AtomicUsize::new(0));
+        let fenced = Arc::new(AtomicUsize::new(0));
+        let fenced_srv = Arc::clone(&fenced);
         let uncertain_srv = Arc::clone(&uncertain);
         let topo_polls_srv = Arc::clone(&topo_polls);
         let bad_queries_srv = Arc::clone(&bad_queries);
@@ -623,6 +638,10 @@ mod tests {
                     && bad_queries_srv.fetch_add(1, Ordering::SeqCst) == 3
                 {
                     ("400 Bad Request", r#"{"ok":false,"error":"query error: read-only violation: waiting for cluster admission and a valid lease"}"#.into())
+                } else if req.contains("OWNER_FENCED")
+                    && fenced_srv.fetch_add(1, Ordering::SeqCst) < 2
+                {
+                    ("400 Bad Request", r#"{"ok":false,"error":"query error: read-only violation: cluster owner lease expired for clientes/10 — self-fenced until quorum is restored"}"#.into())
                 } else if req.contains("QUORUM_UNKNOWN") {
                     bad_queries_srv.fetch_add(1, Ordering::SeqCst);
                     (
@@ -692,6 +711,10 @@ mod tests {
         assert_eq!(bad_queries.load(Ordering::SeqCst), 3);
         seeds.query_any_idempotent("LEASE_PENDING", None).unwrap();
         assert_eq!(bad_queries.load(Ordering::SeqCst), 5);
+        seeds.query_any("OWNER_FENCED", None).unwrap_err();
+        assert_eq!(fenced.load(Ordering::SeqCst), 1);
+        seeds.query_any_idempotent("OWNER_FENCED", None).unwrap();
+        assert_eq!(fenced.load(Ordering::SeqCst), 3);
 
         drop(server);
     }
