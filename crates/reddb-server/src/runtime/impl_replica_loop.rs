@@ -1275,7 +1275,7 @@ impl RedDBRuntime {
             );
             // Register the replica and publish a healthy link state before
             // entering the 30-second tail-follow wait on an empty primary.
-            // Every subsequent pull keeps the efficient await-data behavior.
+            // Resume the long wait only after a successful pull, including on reconnect.
             let mut await_data = false;
             let mut binary_stream_supported = None;
             let mut active_stream: Option<
@@ -1334,6 +1334,7 @@ impl RedDBRuntime {
                 };
                 if let Err(error) = &pull_result {
                     active_stream = None;
+                    await_data = false;
                     persist_health(
                         "connecting",
                         &format!("primary WAL stream request failed: {error}"),
