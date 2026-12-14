@@ -185,6 +185,39 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_wal_archive_lag_records gauge");
         let _ = writeln!(body, "reddb_wal_archive_lag_records {}", lag);
+        // Checkpoints that left a large table a scan held unpublished keep
+        // the WAL for it instead of copying the table with writers waiting.
+        let deferrals = self.runtime.db().store().checkpoint_deferral_stats();
+        for (name, kind, help, value) in [
+            (
+                "reddb_checkpoint_reader_deferrals_total",
+                "counter",
+                "Collections a checkpoint left unpublished because a reader held them.",
+                deferrals.deferrals_total,
+            ),
+            (
+                "reddb_checkpoint_forced_publications_total",
+                "counter",
+                "Collections a deferring checkpoint copied whole because the WAL kept for deferrals was at its bound.",
+                deferrals.forced_publications_total,
+            ),
+            (
+                "reddb_checkpoint_deferred_collections",
+                "gauge",
+                "Collections the last checkpoint left unpublished for a reader.",
+                deferrals.deferred_collections,
+            ),
+            (
+                "reddb_checkpoint_deferred_wal_bytes",
+                "gauge",
+                "WAL bytes the last checkpoint kept, instead of cutting, for deferred collections.",
+                deferrals.retained_wal_bytes,
+            ),
+        ] {
+            let _ = writeln!(body, "# HELP {name} {help}");
+            let _ = writeln!(body, "# TYPE {name} {kind}");
+            let _ = writeln!(body, "{name} {value}");
+        }
         if let Some(archive) = self.runtime.serverless_wal_archive() {
             write_serverless_archive_metrics(&mut body, archive);
         }
@@ -425,19 +458,6 @@ impl RedDBServer {
             }
             let _ = writeln!(
                 body,
-                "# HELP reddb_replica_apply_errors_total Replica-reported WAL apply errors since process start."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_apply_errors_total counter");
-            for r in &replicas {
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_apply_errors_total{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.apply_error_count
-                );
-            }
-            let _ = writeln!(
-                body,
                 "# HELP reddb_replica_divergence_total Replica-reported WAL divergence errors since process start."
             );
             let _ = writeln!(body, "# TYPE reddb_replica_divergence_total counter");
@@ -588,9 +608,17 @@ impl RedDBServer {
         // `divergence`, `apply_error`, `stalled_gap`).
         let _ = writeln!(
             body,
-            "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by kind."
+            "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by replica or local error kind."
         );
         let _ = writeln!(body, "# TYPE reddb_replica_apply_errors_total counter");
+        for r in &replicas {
+            let _ = writeln!(
+                body,
+                "reddb_replica_apply_errors_total{{replica_id=\"{}\"}} {}",
+                sanitize_label(&r.id),
+                r.apply_error_count
+            );
+        }
         for (kind, count) in self.runtime.replica_apply_error_counts() {
             let _ = writeln!(
                 body,
@@ -653,6 +681,154 @@ impl RedDBServer {
                     count
                 );
             }
+        }
+
+        // Password logins refused by the login token buckets, before any
+        // Argon2 verification or ledger append.
+        if let Some(auth_store) = self.auth_store.as_ref() {
+            use crate::auth::login_rate_limit::LoginRateScope;
+            let limiter = auth_store.login_rate_limiter();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_rate_limited_total Password logins refused by the login rate limit, by bucket scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_rate_limited_total counter");
+            for scope in [LoginRateScope::Principal, LoginRateScope::Source] {
+                let _ = writeln!(
+                    body,
+                    "reddb_auth_login_rate_limited_total{{scope=\"{}\"}} {}",
+                    scope.as_str(),
+                    limiter.rejected_total(scope)
+                );
+            }
+
+            // Failed-login guard: refusals, failures, bans started and
+            // in force. See `crate::auth::login_guard`.
+            use crate::auth::login_guard::LoginGuardCounter as C;
+            let guard = auth_store.login_guard();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_guard_refused_total Logins refused by the failed-login guard before any credential check, by scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_guard_refused_total counter");
+            for (scope, counter) in [
+                ("source_ban", C::RefusedSourceBan),
+                ("account_delay", C::RefusedAccountDelay),
+                ("account_lock", C::RefusedAccountLock),
+            ] {
+                let _ = writeln!(
+                    body,
+                    "reddb_auth_login_guard_refused_total{{scope=\"{scope}\"}} {}",
+                    guard.counter(counter)
+                );
+            }
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_failures_total Failed password and SCRAM logins recorded by the failed-login guard."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_failures_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_failures_total {}",
+                guard.counter(C::Failures)
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_bans_total Bans started by repeated failed logins, by kind."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_bans_total counter");
+            let source_bans = guard.counter(C::SourceBans);
+            let recidive_bans = guard.counter(C::RecidiveBans);
+            for (kind, value) in [
+                ("source", source_bans.saturating_sub(recidive_bans)),
+                ("source_recidive", recidive_bans),
+                ("account_lock", guard.counter(C::AccountLocks)),
+            ] {
+                let _ = writeln!(
+                    body,
+                    "reddb_auth_login_bans_total{{kind=\"{kind}\"}} {value}"
+                );
+            }
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_ban_audits_suppressed_total Bans not written to the control-event ledger because of the ban audit rate limit."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_auth_login_ban_audits_suppressed_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_ban_audits_suppressed_total {}",
+                guard.counter(C::BanAuditsSuppressed)
+            );
+            let (banned_sources, locked_accounts) = guard.active_bans();
+            let (tracked_sources, tracked_accounts) = guard.tracked_keys();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_bans_active Bans in force now, by scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_bans_active gauge");
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_bans_active{{scope=\"source\"}} {banned_sources}"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_bans_active{{scope=\"account\"}} {locked_accounts}"
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_guard_tracked_keys Entries held by the failed-login guard, by scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_guard_tracked_keys gauge");
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_guard_tracked_keys{{scope=\"source\"}} {tracked_sources}"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_guard_tracked_keys{{scope=\"account\"}} {tracked_accounts}"
+            );
+
+            // Login-protection environment variables set to an invalid
+            // value: the key is locked at its default, and an operator
+            // should know their lock is not what they wrote.
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_settings_invalid_env Login-protection environment variables with an invalid value (key locked at its default), by key."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_settings_invalid_env gauge");
+            for setting in auth_store.login_settings().iter() {
+                if setting.source == crate::auth::login_config::SettingSource::EnvInvalid {
+                    let _ = writeln!(
+                        body,
+                        "reddb_auth_login_settings_invalid_env{{key=\"{}\"}} 1",
+                        setting.key
+                    );
+                }
+            }
+        }
+
+        // A physical collection under a retired spelling (e.g. `red_config`
+        // from before the red.config rename) is no longer migrated. Boot logs
+        // an error; this gauge lets an operator alert on it.
+        let _ = writeln!(
+            body,
+            "# HELP reddb_storage_retired_collection_present Physical collections under a retired name that this release no longer migrates (1 = present; upgrade through the last migrating release)."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_storage_retired_collection_present gauge"
+        );
+        let present = self.runtime.db().store().retired_collections_present();
+        for &(retired, _, _) in reddb_engine::storage::system_collection_names::RETIRED_NAMES {
+            let _ = writeln!(
+                body,
+                "reddb_storage_retired_collection_present{{collection=\"{}\"}} {}",
+                retired,
+                u8::from(present.contains(&retired))
+            );
         }
 
         // PLAN.md Phase 11.4 — commit waiter outcome counters and
@@ -1369,6 +1545,10 @@ impl RedDBServer {
                 load.disconnects_total
             );
         }
+
+        self.runtime
+            .node_load_telemetry()
+            .render_ingress_metrics(&mut body);
 
         // Events outbox metrics — issue #299
         {

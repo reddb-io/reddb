@@ -12,7 +12,9 @@
 use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
-use crate::runtime::record_search::{JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS};
+use crate::runtime::record_search::{
+    JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
+};
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
@@ -38,8 +40,58 @@ pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<UnifiedResult> {
+    let using_layout = join_using_layout(&runtime.inner.db.snapshot(), query)?;
     let records = execute_runtime_canonical_join_query(runtime, query)?;
     let effective_projections = effective_join_projections(query);
+    if let Some(layout) = using_layout {
+        if effective_projections.is_empty()
+            || matches!(effective_projections.as_slice(), [Projection::All])
+        {
+            let (left_name, left_alias, right_name, right_alias) =
+                runtime_join_table_context(query);
+            let columns: Vec<_> = layout.iter().map(|(_, column)| column.clone()).collect();
+            let schema = std::sync::Arc::new(
+                columns
+                    .iter()
+                    .map(|column| std::sync::Arc::from(column.as_str()))
+                    .collect(),
+            );
+            let records = records
+                .into_iter()
+                .map(|row| {
+                    let values = layout
+                        .iter()
+                        .map(|(relation, column)| {
+                            resolve_runtime_join_field(
+                                &row,
+                                &FieldRef::column(relation, column),
+                                left_name,
+                                left_alias,
+                                right_name,
+                                right_alias,
+                            )
+                            .unwrap_or(Value::Null)
+                        })
+                        .collect();
+                    UnifiedRecord::with_schema(std::sync::Arc::clone(&schema), values)
+                })
+                .collect();
+            return Ok(UnifiedResult {
+                columns,
+                records,
+                stats: Default::default(),
+                pre_serialized_json: None,
+            });
+        }
+        if effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::All))
+        {
+            return Err(RedDBError::Query(
+                "JOIN USING wildcard must be the only projection".into(),
+            ));
+        }
+    }
     let columns = projected_columns(&records, &effective_projections);
 
     Ok(UnifiedResult {
@@ -50,14 +102,122 @@ pub(crate) fn execute_runtime_join_query(
     })
 }
 
+fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(String, String)>>> {
+    if join.using_columns.is_empty() {
+        return Ok(None);
+    }
+    let (QueryExpr::Table(left), QueryExpr::Table(right)) =
+        (join.left.as_ref(), join.right.as_ref())
+    else {
+        return Err(RedDBError::Query(
+            "JOIN USING requires two table relations".into(),
+        ));
+    };
+    let mut layout = Vec::new();
+    for (side, input) in [left, right].into_iter().enumerate() {
+        let name = input.alias.as_deref().unwrap_or(&input.table);
+        let declared = match &input.source {
+            Some(reddb_rql::ast::TableSource::Values { columns, .. }) => columns.clone(),
+            None | Some(reddb_rql::ast::TableSource::Name(_)) => db
+                .collection_contract_arc(&input.table)
+                .ok_or_else(|| RedDBError::NotFound(input.table.clone()))?
+                .declared_columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            _ => {
+                return Err(RedDBError::Query(
+                    "JOIN USING requires declared or VALUES input columns".into(),
+                ))
+            }
+        };
+        for column in &join.using_columns {
+            if !declared.contains(column) {
+                return Err(RedDBError::Query(format!(
+                    "column {name}.{column} is missing from JOIN USING input"
+                )));
+            }
+        }
+        if side == 0 {
+            layout.extend(
+                join.using_columns
+                    .iter()
+                    .cloned()
+                    .map(|column| (name.to_owned(), column)),
+            );
+        }
+        layout.extend(
+            declared
+                .into_iter()
+                .filter(|column| !join.using_columns.contains(column))
+                .map(|column| (name.to_owned(), column)),
+        );
+    }
+    Ok(Some(layout))
+}
+
 pub(crate) fn execute_runtime_canonical_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
-    let db = &runtime.inner.db;
-    let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(query.clone()));
-    execute_runtime_canonical_join_node(runtime, &plan.root, query)
+    if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
+        return Ok(fast);
+    }
+    if let Some(fast) = try_execute_direct_table_join_aggregate(runtime, query)? {
+        return Ok(fast);
+    }
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
+    let mut bound = query.clone();
+    if !bound.group_by.is_empty() {
+        // Every column of a base relation is determined by its full primary
+        // key. Adding those projected columns leaves group membership intact.
+        let projections = effective_join_projections(query);
+        for relation in [query.left.as_ref(), query.right.as_ref()] {
+            let QueryExpr::Table(source) = relation else {
+                continue;
+            };
+            if !matches!(
+                source.source,
+                None | Some(reddb_rql::ast::TableSource::Name(_))
+            ) {
+                continue;
+            }
+            let Some(contract) = db.collection_contract_arc(&source.table) else {
+                continue;
+            };
+            let name = source.alias.as_deref().unwrap_or(&source.table);
+            let determines_row = contract
+                .table_def
+                .iter()
+                .flat_map(|table| &table.constraints)
+                .any(|key| {
+                    key.constraint_type == reddb_types::ConstraintType::PrimaryKey
+                        && !key.columns.is_empty()
+                        && key
+                            .columns
+                            .iter()
+                            .all(|column| query.group_by.contains(&FieldRef::column(name, column)))
+                });
+            if determines_row {
+                for projection in &projections {
+                    if let Projection::Field(field @ FieldRef::TableColumn { table, column }, _) =
+                        projection
+                    {
+                        if table == name
+                            && contract.declared_columns.iter().any(|c| &c.name == column)
+                            && !bound.group_by.contains(field)
+                        {
+                            bound.group_by.push(field.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(bound.clone()));
+    execute_runtime_canonical_join_node(runtime, &plan.root, &bound)
 }
 
 pub(crate) fn execute_runtime_canonical_join_node(
@@ -65,7 +225,8 @@ pub(crate) fn execute_runtime_canonical_join_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let (left_table_name, left_table_alias, right_table_name, right_table_alias) =
         runtime_join_table_context(query);
 
@@ -73,8 +234,12 @@ pub(crate) fn execute_runtime_canonical_join_node(
         "filter" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
             if let Some(filter) = effective_join_filter(query).as_ref() {
+                let mut result = Ok(());
                 records.retain(|record| {
-                    evaluate_runtime_join_filter_with_db(
+                    if result.is_err() {
+                        return false;
+                    }
+                    match try_evaluate_runtime_join_filter_with_db(
                         Some(db),
                         record,
                         filter,
@@ -82,8 +247,15 @@ pub(crate) fn execute_runtime_canonical_join_node(
                         left_table_alias,
                         right_table_name,
                         right_table_alias,
-                    )
+                    ) {
+                        Ok(accepts) => accepts,
+                        Err(error) => {
+                            result = Err(error);
+                            false
+                        }
+                    }
                 });
+                result?;
             }
             Ok(records)
         }
@@ -130,6 +302,16 @@ pub(crate) fn execute_runtime_canonical_join_node(
         "projection" => {
             let records = execute_runtime_canonical_join_child(runtime, node, query)?;
             let effective_projections = effective_join_projections(query);
+            if let Some(fast) = try_project_join_records_columnar(
+                &records,
+                &effective_projections,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            ) {
+                return Ok(fast);
+            }
             records
                 .iter()
                 .map(|record| {
@@ -221,10 +403,7 @@ fn join_aggregate_argument(
                     filter,
                 })
             }
-            (_, [argument])
-                if matches!(name, "SUM" | "AVG" | "SUM_DISTINCT")
-                    || (name == "COUNT" && filter.is_some()) =>
-            {
+            ("COUNT" | "SUM" | "AVG" | "SUM_DISTINCT", [argument]) => {
                 let expression = expression
                     .cloned()
                     .or_else(|| projection_to_expr(argument).map(|(expr, _)| expr));
@@ -239,7 +418,7 @@ fn join_aggregate_argument(
         }
     }
     Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) and SUM, SUM(DISTINCT) or AVG of a numeric expression"
+        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), and SUM, SUM(DISTINCT) or AVG of a numeric expression"
             .into(),
     ))
 }
@@ -316,6 +495,7 @@ struct JoinGroupOutput<'a> {
     keys: Vec<Option<JoinGroupColumn<'a>>>,
     order: Vec<JoinGroupOrder<'a>>,
     having: Option<JoinHaving<'a>>,
+    order_aggregates: Vec<(Projection, JoinAggregateInput)>,
 }
 
 impl<'a> JoinGroupOutput<'a> {
@@ -324,6 +504,7 @@ impl<'a> JoinGroupOutput<'a> {
             keys: Vec::new(),
             order: Vec::new(),
             having: None,
+            order_aggregates: Vec::new(),
         };
         if query.group_by.is_empty() {
             if query.having.is_some() {
@@ -433,6 +614,20 @@ impl<'a> JoinGroupOutput<'a> {
                         JoinGroupOrder::Key(group_column(&clause.field)?)
                     }
                 }
+                Some(expr @ Expr::FunctionCall { name, args, .. })
+                    if reddb_engine::query::runtime::aggregation::is_aggregate_function(name) =>
+                {
+                    let projection =
+                        reddb_rql::sql_lowering::expr_to_projection(expr).ok_or_else(|| {
+                            RedDBError::Query("unsupported join ORDER BY aggregate".into())
+                        })?;
+                    let input = join_aggregate_argument(&projection, args.first())?;
+                    let index = projections.len()
+                        + output.having.as_ref().map_or(0, |h| h.aggregates.len())
+                        + output.order_aggregates.len();
+                    output.order_aggregates.push((projection, input));
+                    JoinGroupOrder::Projection(index)
+                }
                 _ => return Err(RedDBError::Query(
                     "ORDER BY on grouped joins requires a group column, SELECT alias, or position"
                         .into(),
@@ -461,6 +656,7 @@ impl<'a> JoinGroupOutput<'a> {
         visible
             .iter()
             .chain(self.having.iter().flat_map(|having| &having.arguments))
+            .chain(self.order_aggregates.iter().map(|(_, argument)| argument))
     }
 }
 
@@ -586,6 +782,12 @@ fn aggregate_join_records(
     let typed_projections: Vec<_> = projections
         .iter()
         .chain(output.having.iter().flat_map(|having| &having.aggregates))
+        .chain(
+            output
+                .order_aggregates
+                .iter()
+                .map(|(projection, _)| projection),
+        )
         .zip(output.arguments(arguments))
         .map(|(projection, input)| match (projection, &input.value) {
             (Projection::Function(name, args), Some(value)) => {
@@ -963,6 +1165,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
         ));
     }
 
+    if query.lateral {
+        return super::lateral::execute_lateral_join(runtime, &node.children[0], query);
+    }
+
     let join_type = canonical_join_type(node)?;
     let left_join_field = canonical_join_field(node, "left_field")?;
     let right_join_field = canonical_join_field(node, "right_field")?;
@@ -971,6 +1177,13 @@ pub(crate) fn execute_runtime_canonical_join_base(
     let synthetic_left_query;
     let left_query = match query.left.as_ref() {
         QueryExpr::Table(table) => table,
+        QueryExpr::Vector(vector) => {
+            synthetic_left_query = TableQuery {
+                alias: vector.alias.clone(),
+                ..TableQuery::new("vector")
+            };
+            &synthetic_left_query
+        }
         QueryExpr::Join(_) => {
             synthetic_left_query = TableQuery::new("");
             &synthetic_left_query
@@ -982,6 +1195,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
         }
     };
 
+    let phase_start = tracing::enabled!(target: "reddb::runtime::join", tracing::Level::TRACE)
+        .then(std::time::Instant::now);
     let pruned_inputs = match join_strategy {
         CanonicalJoinStrategy::IndexedNestedLoop => paged_documents::try_inputs(
             runtime,
@@ -1028,12 +1243,54 @@ pub(crate) fn execute_runtime_canonical_join_base(
                 &join_aggregate_fields(&arguments, &query.group_by, &output),
                 &query.group_by,
                 &output,
-                &runtime.inner.db,
+                &runtime.inner.db.snapshot(),
                 [
                     (&mut left_records, left_table_name, left_table_alias),
                     (&mut right_records, right_table_name, right_table_alias),
                 ],
             )?;
+        }
+    }
+    // A SQL equality key that is NULL can never match. A full join still
+    // returns each of these input rows once, with its opposite side absent.
+    let mut unmatched = Vec::new();
+    if matches!(join_type, JoinType::FullOuter)
+        && matches!(query.left.as_ref(), QueryExpr::Table(_))
+        && matches!(query.right.as_ref(), QueryExpr::Table(_))
+    {
+        let right_prefix = right_table_alias.or(right_table_name);
+        for (side, records, key, table, alias) in [
+            (
+                0,
+                &mut left_records,
+                &left_join_field,
+                left_table_name,
+                left_table_alias,
+            ),
+            (
+                1,
+                &mut right_records,
+                &right_join_field,
+                right_table_name,
+                right_table_alias,
+            ),
+        ] {
+            for record in records.extract_if(.., |record| {
+                resolve_runtime_field(record, key, table, alias).is_none_or(|value| value.is_null())
+            }) {
+                super::super::function_budget::charge(1)?;
+                let (left, right) = if side == 0 {
+                    (Some(&record), None)
+                } else {
+                    (None, Some(&record))
+                };
+                unmatched.push(super::super::record_search::merge_join_records(
+                    left,
+                    right,
+                    left_query,
+                    right_prefix,
+                ));
+            }
         }
     }
     // Auto-upgrade to hash join for large datasets
@@ -1045,7 +1302,12 @@ pub(crate) fn execute_runtime_canonical_join_base(
         join_strategy
     };
 
-    match join_strategy {
+    if let Some(start) = phase_start {
+        tracing::trace!(target: "reddb::runtime::join", ?join_strategy,
+            left = left_records.len(), right = right_records.len(),
+            input_us = start.elapsed().as_micros(), "join inputs ready");
+    }
+    let mut joined = match join_strategy {
         CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join(
             left_query,
             &left_records,
@@ -1094,7 +1356,9 @@ pub(crate) fn execute_runtime_canonical_join_base(
             &right_join_field,
             join_type,
         ),
-    }
+    }?;
+    joined.extend(unmatched);
+    Ok(joined)
 }
 
 pub(crate) fn execute_runtime_canonical_join_child(
@@ -1119,6 +1383,7 @@ pub(crate) fn runtime_join_table_context(
             Some(table.table.as_str()),
             Some(table.alias.as_deref().unwrap_or(table.table.as_str())),
         ),
+        QueryExpr::Vector(vector) => (Some("vector"), vector.alias.as_deref().or(Some("vector"))),
         _ => (None, None),
     };
     let (right_table_name, right_table_alias) = match query.right.as_ref() {
@@ -1253,6 +1518,19 @@ pub(crate) fn resolve_runtime_join_field(
             if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
                 return Some(value.clone());
             }
+            let source = if matches_left {
+                left_table_alias.or(left_table_name)
+            } else if matches_right {
+                right_table_alias.or(right_table_name)
+            } else {
+                None
+            };
+            if record.contains_column(&format!(
+                "{JOIN_ABSENT_RELATION}{}",
+                source.unwrap_or(table)
+            )) {
+                return None;
+            }
 
             if !(matches_left || matches_right) {
                 if left_table_name.is_none() && left_table_alias.is_none() {
@@ -1345,7 +1623,15 @@ pub(crate) fn project_runtime_join_record_with_db(
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
                 .cloned()
-                .or_else(|| resolve_runtime_document_path(source, column)),
+                .or_else(|| resolve_runtime_document_path(source, column))
+                .or_else(|| match projection {
+                    Projection::Alias(_, _) if !sensitive => {
+                        reddb_engine::query::runtime::projection_value::decode_projection_literal(
+                            column,
+                        )
+                    }
+                    _ => None,
+                }),
             Projection::Field(field, _) => resolve_runtime_join_field(
                 source,
                 field,
@@ -1384,6 +1670,1566 @@ pub(crate) fn project_runtime_join_record_with_db(
     Ok(record)
 }
 
+/// Fused direct-scan L1/L2 cache-resident radix-partitioned integer hash join
+/// for plain `Table INNER/LEFT JOIN Table ON l.col = r.col` queries.
+///
+/// Bypasses intermediate full-row `UnifiedRecord` materialization (50k × 14 cols),
+/// full-row join merging (25k × 27 cols), and per-row HashMap re-projection by
+/// scanning both resident `SegmentManager`s directly for ONLY the join key and
+/// projected columns, partitioning into 128 L1-hot (~4–16 KiB) buckets, and
+/// probing + materializing columnar `UnifiedRecord::with_schema` outputs in
+/// parallel across CPU cores.
+fn try_execute_direct_table_radix_join(
+    runtime: &RedDBRuntime,
+    query: &JoinQuery,
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    // Even a single radix partition worker spawns an OS thread.
+    if cfg!(target_family = "wasm")
+        || query.lateral
+        || !query.using_columns.is_empty()
+        || !matches!(query.join_type, JoinType::Inner | JoinType::LeftOuter)
+        || query.filter.is_some()
+        || effective_join_filter(query).is_some()
+        || !query.group_by.is_empty()
+        || query.having.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || crate::runtime::function_budget::stored_function_active()
+    {
+        return Ok(None);
+    }
+
+    let (QueryExpr::Table(left_tq), QueryExpr::Table(right_tq)) =
+        (query.left.as_ref(), query.right.as_ref())
+    else {
+        return Ok(None);
+    };
+
+    let is_plain_table = |t: &TableQuery| -> bool {
+        matches!(t.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+            && !t.table.is_empty()
+            && !t.table.starts_with("red.")
+            && t.filter.is_none()
+            && t.where_expr.is_none()
+            && t.limit.is_none()
+            && t.offset.is_none()
+            && t.order_by.is_empty()
+            && t.group_by.is_empty()
+            && t.group_by_exprs.is_empty()
+            && t.having.is_none()
+            && t.having_expr.is_none()
+            && t.expand.is_none()
+            && t.as_of.is_none()
+            && t.sessionize.is_none()
+            && !t.distinct
+            && t.distinct_on.is_empty()
+            && t.grouping_sets.is_empty()
+    };
+    if !is_plain_table(left_tq) || !is_plain_table(right_tq) {
+        return Ok(None);
+    }
+
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
+    {
+        let rls = runtime.inner.rls_enabled_tables.read();
+        if rls.contains(&left_tq.table) || rls.contains(&right_tq.table) {
+            return Ok(None);
+        }
+    }
+    if runtime.vcs_is_versioned(&left_tq.table)?
+        || runtime.vcs_is_versioned(&right_tq.table)?
+        || db.collection_has_timed_visibility(&left_tq.table)
+        || db.collection_has_timed_visibility(&right_tq.table)
+    {
+        return Ok(None);
+    }
+
+    let Some(left_contract) = db.collection_contract_arc(&left_tq.table) else {
+        return Ok(None);
+    };
+    let Some(right_contract) = db.collection_contract_arc(&right_tq.table) else {
+        return Ok(None);
+    };
+    let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
+        c.declared_model == crate::catalog::CollectionModel::Table
+            && !c.declared_columns.is_empty()
+            && !c
+                .declared_columns
+                .iter()
+                .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+    };
+    if !contract_clean(&left_contract) || !contract_clean(&right_contract) {
+        return Ok(None);
+    }
+
+    let store = db.store();
+    let Some(left_mgr) = store.get_collection(&left_tq.table) else {
+        return Ok(None);
+    };
+    let Some(right_mgr) = store.get_collection(&right_tq.table) else {
+        return Ok(None);
+    };
+    if left_mgr.has_backing() || right_mgr.has_backing() {
+        return Ok(None);
+    }
+    let (Some(left_schema), Some(right_schema)) =
+        (left_mgr.column_schema(), right_mgr.column_schema())
+    else {
+        return Ok(None);
+    };
+
+    let left_name = left_tq.table.as_str();
+    let left_alias = left_tq.alias.as_deref();
+    let right_name = right_tq.table.as_str();
+    let right_alias = right_tq.alias.as_deref();
+
+    let matches_side = |qualifier: &str, name: &str, alias: Option<&str>| -> bool {
+        !qualifier.is_empty() && (qualifier == name || alias == Some(qualifier))
+    };
+
+    let resolve_side_col = |field: &FieldRef| -> Option<(bool, usize)> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if column.contains('.') {
+            return None;
+        }
+        let in_left = left_schema.iter().position(|c| c == column);
+        let in_right = right_schema.iter().position(|c| c == column);
+        if !table.is_empty() {
+            let is_l = matches_side(table, left_name, left_alias);
+            let is_r = matches_side(table, right_name, right_alias);
+            if is_l && !is_r {
+                return in_left.map(|idx| (false, idx));
+            }
+            if is_r && !is_l {
+                return in_right.map(|idx| (true, idx));
+            }
+            return None;
+        }
+        match (in_left, in_right) {
+            (Some(l), None) => Some((false, l)),
+            (None, Some(r)) => Some((true, r)),
+            _ => None,
+        }
+    };
+
+    let Some((lk_side, lk_idx)) = resolve_side_col(&query.on.left_field) else {
+        return Ok(None);
+    };
+    let Some((rk_side, rk_idx)) = resolve_side_col(&query.on.right_field) else {
+        return Ok(None);
+    };
+    let (left_key_idx, right_key_idx) = match (lk_side, rk_side) {
+        (false, true) => (lk_idx, rk_idx),
+        (true, false) => (rk_idx, lk_idx),
+        _ => return Ok(None),
+    };
+
+    let projections = effective_join_projections(query);
+    if projections.is_empty()
+        || projections
+            .iter()
+            .any(|p| matches!(p, Projection::All))
+    {
+        return Ok(None);
+    }
+
+    #[derive(Clone, Copy)]
+    enum OutSrc {
+        Left(usize),
+        Right(usize),
+    }
+
+    let mut left_needed: Vec<usize> = Vec::new();
+    let mut right_needed: Vec<usize> = Vec::new();
+    let mut out_sources: Vec<OutSrc> = Vec::with_capacity(projections.len());
+    let mut out_labels: Vec<std::sync::Arc<str>> = Vec::with_capacity(projections.len());
+
+    for proj in &projections {
+        let label = projection_name(proj);
+        let Some((is_right, col_idx)) = (match proj {
+            Projection::Field(field, _) => resolve_side_col(field),
+            Projection::Column(col) | Projection::Alias(col, _)
+                if !col.contains('.') && !col.starts_with("LIT:") =>
+            {
+                let field = FieldRef::TableColumn {
+                    table: String::new(),
+                    column: col.clone(),
+                };
+                resolve_side_col(&field)
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let src = if is_right {
+            let pos = match right_needed.iter().position(|&c| c == col_idx) {
+                Some(p) => p,
+                None => {
+                    let p = right_needed.len();
+                    right_needed.push(col_idx);
+                    p
+                }
+            };
+            OutSrc::Right(pos)
+        } else {
+            let pos = match left_needed.iter().position(|&c| c == col_idx) {
+                Some(p) => p,
+                None => {
+                    let p = left_needed.len();
+                    left_needed.push(col_idx);
+                    p
+                }
+            };
+            OutSrc::Left(pos)
+        };
+        if let Some(existing) = out_labels.iter().position(|n| n.as_ref() == label.as_str()) {
+            out_sources[existing] = src;
+        } else {
+            out_labels.push(std::sync::Arc::from(label.as_str()));
+            out_sources.push(src);
+        }
+    }
+
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+
+    const RADIX_BITS: u32 = 7;
+    const PARTITIONS: usize = 1 << RADIX_BITS;
+    const CHAIN_END: u32 = u32::MAX;
+
+    let right_count_est = right_mgr.count();
+    let left_count_est = left_mgr.count();
+    if right_count_est >= u32::MAX as usize || left_count_est >= u32::MAX as usize {
+        return Ok(None);
+    }
+
+    let right_stride = right_needed.len();
+    let mut right_vals: Vec<Value> = Vec::with_capacity(right_count_est * right_stride);
+    let r_part_cap = (right_count_est / PARTITIONS).max(16);
+    let mut right_parts: Vec<Vec<(i64, u32)>> = (0..PARTITIONS)
+        .map(|_| Vec::with_capacity(r_part_cap))
+        .collect();
+    let mut right_row_count = 0u32;
+    let mut bail = false;
+    let mut cancel_err: Option<RedDBError> = None;
+    let r_schema_len = right_schema.len();
+
+    right_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+        if cancel.is_active() && (right_row_count & 255) == 0 {
+            if let Err(err) = cancel.check() {
+                cancel_err = Some(err);
+                return false;
+            }
+        }
+        let Some(row) = entity.data.as_row() else {
+            bail = true;
+            return false;
+        };
+        if row.named.is_some()
+            || row.columns.len() != r_schema_len
+            || !row
+                .schema
+                .as_ref()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(s, &right_schema))
+        {
+            bail = true;
+            return false;
+        }
+        let key = match &row.columns[right_key_idx] {
+            Value::Integer(n) | Value::BigInt(n) => *n,
+            Value::UnsignedInteger(u) => match i64::try_from(*u) {
+                Ok(n) => n,
+                Err(_) => {
+                    bail = true;
+                    return false;
+                }
+            },
+            _ => {
+                bail = true;
+                return false;
+            }
+        };
+        for &col in &right_needed {
+            let v = &row.columns[col];
+            if matches!(v, Value::Secret(_)) {
+                bail = true;
+                return false;
+            }
+            right_vals.push(v.clone());
+        }
+        let p = (hasher.hash_i64(key) >> (64 - RADIX_BITS)) as usize;
+        right_parts[p].push((key, right_row_count));
+        right_row_count += 1;
+        true
+    });
+    if let Some(err) = cancel_err {
+        return Err(err);
+    }
+    if bail {
+        return Ok(None);
+    }
+
+    let left_stride = left_needed.len();
+    let mut left_vals: Vec<Value> = Vec::with_capacity(left_count_est * left_stride);
+    let l_part_cap = (left_count_est / PARTITIONS).max(16);
+    let mut left_parts: Vec<Vec<(i64, u32)>> = (0..PARTITIONS)
+        .map(|_| Vec::with_capacity(l_part_cap))
+        .collect();
+    let mut left_row_count = 0u32;
+    let l_schema_len = left_schema.len();
+
+    left_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+        if cancel.is_active() && (left_row_count & 255) == 0 {
+            if let Err(err) = cancel.check() {
+                cancel_err = Some(err);
+                return false;
+            }
+        }
+        let Some(row) = entity.data.as_row() else {
+            bail = true;
+            return false;
+        };
+        if row.named.is_some()
+            || row.columns.len() != l_schema_len
+            || !row
+                .schema
+                .as_ref()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(s, &left_schema))
+        {
+            bail = true;
+            return false;
+        }
+        let key = match &row.columns[left_key_idx] {
+            Value::Integer(n) | Value::BigInt(n) => *n,
+            Value::UnsignedInteger(u) => match i64::try_from(*u) {
+                Ok(n) => n,
+                Err(_) => {
+                    bail = true;
+                    return false;
+                }
+            },
+            _ => {
+                bail = true;
+                return false;
+            }
+        };
+        for &col in &left_needed {
+            let v = &row.columns[col];
+            if matches!(v, Value::Secret(_)) {
+                bail = true;
+                return false;
+            }
+            left_vals.push(v.clone());
+        }
+        let p = (hasher.hash_i64(key) >> (64 - RADIX_BITS)) as usize;
+        left_parts[p].push((key, left_row_count));
+        left_row_count += 1;
+        true
+    });
+    if let Some(err) = cancel_err {
+        return Err(err);
+    }
+    if bail {
+        return Ok(None);
+    }
+
+    let out_schema = std::sync::Arc::new(out_labels);
+    let out_len = out_sources.len();
+    let is_left_outer = matches!(query.join_type, JoinType::LeftOuter);
+
+    let workers = if left_row_count >= 4_096 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    let chunk_size = PARTITIONS.div_ceil(workers);
+    let left_vals_ref = left_vals.as_slice();
+    let right_vals_ref = right_vals.as_slice();
+    let out_sources_ref = out_sources.as_slice();
+    let out_schema_ref = &out_schema;
+    let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+    let cancel_ref = &cancel;
+    let cancelled_ref = &cancelled_flag;
+
+    let mut worker_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
+    let mut total_emitted = 0usize;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for (l_chunk, r_chunk) in left_parts
+            .chunks(chunk_size)
+            .zip(right_parts.chunks(chunk_size))
+        {
+            let handle = scope.spawn(move || {
+                let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
+                    crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                        r_part_cap * 2,
+                        hasher,
+                    );
+                let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
+                let est: usize = l_chunk.iter().map(Vec::len).sum();
+                let mut out = Vec::with_capacity(est);
+
+                for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
+                    if cancel_ref.is_active()
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        return out;
+                    }
+                    if l_part.is_empty() {
+                        continue;
+                    }
+                    if r_part.is_empty() {
+                        if is_left_outer {
+                            for &(_, l_idx) in l_part {
+                                let l_base = l_idx as usize * left_stride;
+                                let mut row_vals = Vec::with_capacity(out_len);
+                                for src in out_sources_ref {
+                                    row_vals.push(match *src {
+                                        OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                                        OutSrc::Right(_) => Value::Null,
+                                    });
+                                }
+                                out.push(UnifiedRecord::with_schema(
+                                    std::sync::Arc::clone(out_schema_ref),
+                                    row_vals,
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+
+                    heads.clear();
+                    next.clear();
+                    next.resize(r_part.len(), CHAIN_END);
+                    for (pos, &(k, _)) in r_part.iter().enumerate().rev() {
+                        let pos_u32 = pos as u32;
+                        if let Some(head) = heads.get_mut(&k) {
+                            next[pos] = *head;
+                            *head = pos_u32;
+                        } else {
+                            heads.insert(k, pos_u32);
+                        }
+                    }
+
+                    for &(k, l_idx) in l_part {
+                        let l_base = l_idx as usize * left_stride;
+                        if let Some(&head) = heads.get(&k) {
+                            let mut cur = head;
+                            while cur != CHAIN_END {
+                                let pos = cur as usize;
+                                let r_base = r_part[pos].1 as usize * right_stride;
+                                let mut row_vals = Vec::with_capacity(out_len);
+                                for src in out_sources_ref {
+                                    row_vals.push(match *src {
+                                        OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                                        OutSrc::Right(off) => right_vals_ref[r_base + off].clone(),
+                                    });
+                                }
+                                out.push(UnifiedRecord::with_schema(
+                                    std::sync::Arc::clone(out_schema_ref),
+                                    row_vals,
+                                ));
+                                cur = next[pos];
+                            }
+                        } else if is_left_outer {
+                            let mut row_vals = Vec::with_capacity(out_len);
+                            for src in out_sources_ref {
+                                row_vals.push(match *src {
+                                    OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                                    OutSrc::Right(_) => Value::Null,
+                                });
+                            }
+                            out.push(UnifiedRecord::with_schema(
+                                std::sync::Arc::clone(out_schema_ref),
+                                row_vals,
+                            ));
+                        }
+                    }
+                }
+                out
+            });
+            handles.push(handle);
+        }
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                total_emitted += batch.len();
+                worker_batches.push(batch);
+            }
+        }
+    });
+    if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+        cancel.check()?;
+    }
+
+    crate::runtime::materialization_limit::guard(db, "join", total_emitted)?;
+    let mut records = Vec::with_capacity(total_emitted);
+    for mut batch in worker_batches {
+        records.append(&mut batch);
+    }
+    Ok(Some(records))
+}
+
+/// Fused direct-scan integer hash-join + pushed single-side filter + streaming
+/// hash aggregation for `INNER JOIN` queries with `GROUP BY` and/or aggregates
+/// (`COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`).
+///
+/// Eliminates full-row `UnifiedRecord` materialization, `attach_join_aggregate_columns`,
+/// intermediate joined-row HashMaps, and post-join filter scans by pushing
+/// single-side filters directly into the resident `SegmentManager` scans and
+/// updating per-group aggregate accumulators inline on every hash match.
+fn try_execute_direct_table_join_aggregate(
+    runtime: &RedDBRuntime,
+    query: &JoinQuery,
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    if query.lateral
+        || !query.using_columns.is_empty()
+        || !matches!(query.join_type, JoinType::Inner)
+        || query.having.is_some()
+        || crate::runtime::function_budget::stored_function_active()
+    {
+        return Ok(None);
+    }
+
+    let projections = effective_join_projections(query);
+    if projections.is_empty()
+        || projections.iter().any(|p| matches!(p, Projection::All))
+        || (query.group_by.is_empty() && !has_aggregate_projections(&projections))
+    {
+        return Ok(None);
+    }
+
+    let (QueryExpr::Table(left_tq), QueryExpr::Table(right_tq)) =
+        (query.left.as_ref(), query.right.as_ref())
+    else {
+        return Ok(None);
+    };
+
+    let is_plain_table = |t: &TableQuery| -> bool {
+        matches!(t.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+            && !t.table.is_empty()
+            && !t.table.starts_with("red.")
+            && t.filter.is_none()
+            && t.where_expr.is_none()
+            && t.limit.is_none()
+            && t.offset.is_none()
+            && t.order_by.is_empty()
+            && t.group_by.is_empty()
+            && t.group_by_exprs.is_empty()
+            && t.having.is_none()
+            && t.having_expr.is_none()
+            && t.expand.is_none()
+            && t.as_of.is_none()
+            && t.sessionize.is_none()
+            && !t.distinct
+            && t.distinct_on.is_empty()
+            && t.grouping_sets.is_empty()
+    };
+    if !is_plain_table(left_tq) || !is_plain_table(right_tq) {
+        return Ok(None);
+    }
+
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
+    {
+        let rls = runtime.inner.rls_enabled_tables.read();
+        if rls.contains(&left_tq.table) || rls.contains(&right_tq.table) {
+            return Ok(None);
+        }
+    }
+    if runtime.vcs_is_versioned(&left_tq.table)?
+        || runtime.vcs_is_versioned(&right_tq.table)?
+        || db.collection_has_timed_visibility(&left_tq.table)
+        || db.collection_has_timed_visibility(&right_tq.table)
+    {
+        return Ok(None);
+    }
+
+    let Some(left_contract) = db.collection_contract_arc(&left_tq.table) else {
+        return Ok(None);
+    };
+    let Some(right_contract) = db.collection_contract_arc(&right_tq.table) else {
+        return Ok(None);
+    };
+    let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
+        c.declared_model == crate::catalog::CollectionModel::Table
+            && !c.declared_columns.is_empty()
+            && !c
+                .declared_columns
+                .iter()
+                .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+    };
+    if !contract_clean(&left_contract) || !contract_clean(&right_contract) {
+        return Ok(None);
+    }
+
+    let store = db.store();
+    let Some(left_mgr) = store.get_collection(&left_tq.table) else {
+        return Ok(None);
+    };
+    let Some(right_mgr) = store.get_collection(&right_tq.table) else {
+        return Ok(None);
+    };
+    if left_mgr.has_backing() || right_mgr.has_backing() {
+        return Ok(None);
+    }
+    let (Some(left_schema), Some(right_schema)) =
+        (left_mgr.column_schema(), right_mgr.column_schema())
+    else {
+        return Ok(None);
+    };
+    if right_mgr.count() >= u32::MAX as usize {
+        return Ok(None);
+    }
+
+    let left_name = left_tq.table.as_str();
+    let left_alias = left_tq.alias.as_deref();
+    let right_name = right_tq.table.as_str();
+    let right_alias = right_tq.alias.as_deref();
+
+    let matches_side = |qualifier: &str, name: &str, alias: Option<&str>| -> bool {
+        !qualifier.is_empty() && (qualifier == name || alias == Some(qualifier))
+    };
+
+    let resolve_side_col = |field: &FieldRef| -> Option<(bool, usize)> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if column.contains('.') || column.starts_with('_') {
+            return None;
+        }
+        let in_left = left_schema.iter().position(|c| c == column);
+        let in_right = right_schema.iter().position(|c| c == column);
+        if !table.is_empty() {
+            let is_l = matches_side(table, left_name, left_alias);
+            let is_r = matches_side(table, right_name, right_alias);
+            if is_l && !is_r {
+                return in_left.map(|idx| (false, idx));
+            }
+            if is_r && !is_l {
+                return in_right.map(|idx| (true, idx));
+            }
+            return None;
+        }
+        match (in_left, in_right) {
+            (Some(l), None) => Some((false, l)),
+            (None, Some(r)) => Some((true, r)),
+            _ => None,
+        }
+    };
+
+    let Some((lk_side, lk_idx)) = resolve_side_col(&query.on.left_field) else {
+        return Ok(None);
+    };
+    let Some((rk_side, rk_idx)) = resolve_side_col(&query.on.right_field) else {
+        return Ok(None);
+    };
+    let (left_key_idx, right_key_idx) = match (lk_side, rk_side) {
+        (false, true) => (lk_idx, rk_idx),
+        (true, false) => (rk_idx, lk_idx),
+        _ => return Ok(None),
+    };
+
+    // Push simple conjunctive single-column filters directly to left or right scans.
+    enum DirectPred {
+        Compare {
+            col_idx: usize,
+            op: CompareOp,
+            value: Value,
+        },
+        Between {
+            col_idx: usize,
+            low: Value,
+            high: Value,
+        },
+        IsNull(usize),
+        IsNotNull(usize),
+    }
+
+    impl DirectPred {
+        #[inline]
+        fn matches(&self, columns: &[Value]) -> bool {
+            match self {
+                Self::Compare { col_idx, op, value } => {
+                    compare_runtime_values(&columns[*col_idx], value, *op)
+                }
+                Self::Between { col_idx, low, high } => {
+                    let v = &columns[*col_idx];
+                    compare_runtime_values(v, low, CompareOp::Ge)
+                        && compare_runtime_values(v, high, CompareOp::Le)
+                }
+                Self::IsNull(col_idx) => columns[*col_idx] == Value::Null,
+                Self::IsNotNull(col_idx) => columns[*col_idx] != Value::Null,
+            }
+        }
+    }
+
+    fn collect_direct_preds(
+        filter: &Filter,
+        resolve: &impl Fn(&FieldRef) -> Option<(bool, usize)>,
+        left_preds: &mut Vec<DirectPred>,
+        right_preds: &mut Vec<DirectPred>,
+    ) -> bool {
+        if reddb_rql::sql_lowering::boolean_column_test(filter).is_some() {
+            return false;
+        }
+        match filter {
+            Filter::And(l, r) => {
+                collect_direct_preds(l, resolve, left_preds, right_preds)
+                    && collect_direct_preds(r, resolve, left_preds, right_preds)
+            }
+            Filter::Compare { field, op, value } => {
+                let Some((is_right, col_idx)) = resolve(field) else {
+                    return false;
+                };
+                if matches!(value, Value::Secret(_)) {
+                    return false;
+                }
+                let pred = DirectPred::Compare {
+                    col_idx,
+                    op: *op,
+                    value: value.clone(),
+                };
+                if is_right {
+                    right_preds.push(pred);
+                } else {
+                    left_preds.push(pred);
+                }
+                true
+            }
+            Filter::Between { field, low, high } => {
+                let Some((is_right, col_idx)) = resolve(field) else {
+                    return false;
+                };
+                if matches!(low, Value::Secret(_)) || matches!(high, Value::Secret(_)) {
+                    return false;
+                }
+                let pred = DirectPred::Between {
+                    col_idx,
+                    low: low.clone(),
+                    high: high.clone(),
+                };
+                if is_right {
+                    right_preds.push(pred);
+                } else {
+                    left_preds.push(pred);
+                }
+                true
+            }
+            Filter::IsNull(field) => {
+                let Some((is_right, col_idx)) = resolve(field) else {
+                    return false;
+                };
+                if is_right {
+                    right_preds.push(DirectPred::IsNull(col_idx));
+                } else {
+                    left_preds.push(DirectPred::IsNull(col_idx));
+                }
+                true
+            }
+            Filter::IsNotNull(field) => {
+                let Some((is_right, col_idx)) = resolve(field) else {
+                    return false;
+                };
+                if is_right {
+                    right_preds.push(DirectPred::IsNotNull(col_idx));
+                } else {
+                    left_preds.push(DirectPred::IsNotNull(col_idx));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut left_preds = Vec::new();
+    let mut right_preds = Vec::new();
+    if let Some(filter) = effective_join_filter(query).as_ref() {
+        if !collect_direct_preds(filter, &resolve_side_col, &mut left_preds, &mut right_preds) {
+            return Ok(None);
+        }
+    }
+
+    // Resolve GROUP BY columns.
+    let mut group_cols: Vec<(bool, usize)> = Vec::with_capacity(query.group_by.len());
+    for field in &query.group_by {
+        let Some(side_col) = resolve_side_col(field) else {
+            return Ok(None);
+        };
+        group_cols.push(side_col);
+    }
+
+    // Track only the right-side columns actually referenced by GROUP BY or aggregates.
+    let mut right_needed: Vec<usize> = Vec::new();
+    let mut intern_right = |col_idx: usize| -> usize {
+        if let Some(pos) = right_needed.iter().position(|&c| c == col_idx) {
+            pos
+        } else {
+            let pos = right_needed.len();
+            right_needed.push(col_idx);
+            pos
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    enum ValSrc {
+        Left(usize),
+        Right(usize),
+    }
+
+    let mut group_srcs: Vec<ValSrc> = Vec::with_capacity(group_cols.len());
+    for &(is_right, col_idx) in &group_cols {
+        group_srcs.push(if is_right {
+            ValSrc::Right(intern_right(col_idx))
+        } else {
+            ValSrc::Left(col_idx)
+        });
+    }
+
+    // Verify return_items don't carry expressions/FILTER clauses that alter simple arg semantics.
+    let mut select_items = query
+        .return_items
+        .iter()
+        .filter(|item| select_item_to_projection(item).is_some());
+
+    #[derive(Clone, Copy)]
+    enum FastAggKind {
+        CountStar,
+        CountCol(ValSrc),
+        Sum(ValSrc),
+        Avg(ValSrc),
+        Min(ValSrc),
+        Max(ValSrc),
+    }
+
+    enum FastProj {
+        GroupKey(usize),
+        Agg(usize),
+    }
+
+    let mut agg_specs: Vec<FastAggKind> = Vec::new();
+    let mut out_projs: Vec<FastProj> = Vec::with_capacity(projections.len());
+    let mut out_labels: Vec<std::sync::Arc<str>> = Vec::with_capacity(projections.len());
+
+    let resolve_proj_col = |proj: &Projection| -> Option<(bool, usize)> {
+        match proj {
+            Projection::Field(field, _) => resolve_side_col(field),
+            Projection::Column(col) | Projection::Alias(col, _)
+                if !col.contains('.') && !col.starts_with("LIT:") && col != "*" =>
+            {
+                let field = FieldRef::TableColumn {
+                    table: String::new(),
+                    column: col.clone(),
+                };
+                resolve_side_col(&field)
+            }
+            _ => None,
+        }
+    };
+
+    for proj in &projections {
+        let item = select_items.next();
+        let label = projection_name(proj);
+        match proj {
+            Projection::Field(_, _) | Projection::Column(_) | Projection::Alias(_, _) => {
+                let Some(side_col) = resolve_proj_col(proj) else {
+                    return Ok(None);
+                };
+                let Some(group_idx) = group_cols.iter().position(|&g| g == side_col) else {
+                    return Ok(None);
+                };
+                out_projs.push(FastProj::GroupKey(group_idx));
+                out_labels.push(std::sync::Arc::from(label.as_str()));
+            }
+            Projection::Function(name, args) => {
+                if aggregate_filter_projection(args).is_some() {
+                    return Ok(None);
+                }
+                let func = base_function_name(name);
+                // Guard against complex expressions in return_items (e.g. SUM(a + b)).
+                if let Some(SelectItem::Expr {
+                    expr: Expr::FunctionCall { args: expr_args, .. },
+                    ..
+                }) = item
+                {
+                    if let Some(first_expr) = expr_args.first() {
+                        if !matches!(first_expr, Expr::Column { .. })
+                            && !(func == "COUNT" && matches!(args.as_slice(), [Projection::All]))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+                let spec = match (func, args.as_slice()) {
+                    ("COUNT", [Projection::All]) => FastAggKind::CountStar,
+                    ("COUNT" | "SUM" | "AVG" | "MIN" | "MAX", [arg]) => {
+                        let Some((is_right, col_idx)) = resolve_proj_col(arg) else {
+                            return Ok(None);
+                        };
+                        let src = if is_right {
+                            ValSrc::Right(intern_right(col_idx))
+                        } else {
+                            ValSrc::Left(col_idx)
+                        };
+                        match func {
+                            "COUNT" => FastAggKind::CountCol(src),
+                            "SUM" => FastAggKind::Sum(src),
+                            "AVG" => FastAggKind::Avg(src),
+                            "MIN" => FastAggKind::Min(src),
+                            "MAX" => FastAggKind::Max(src),
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                let agg_idx = agg_specs.len();
+                agg_specs.push(spec);
+                out_projs.push(FastProj::Agg(agg_idx));
+                out_labels.push(std::sync::Arc::from(label.as_str()));
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    // Resolve optional ORDER BY over output labels or grouped columns.
+    #[derive(Clone, Copy)]
+    enum FastOrderSrc {
+        OutSlot(usize),
+    }
+    let mut order_srcs: Vec<(FastOrderSrc, bool, bool)> = Vec::with_capacity(query.order_by.len());
+    for clause in &query.order_by {
+        if clause.expr.is_some() {
+            return Ok(None);
+        }
+        let found = if let Some(side_col) = resolve_side_col(&clause.field) {
+            group_cols
+                .iter()
+                .position(|&g| g == side_col)
+                .and_then(|g_idx| {
+                    out_projs
+                        .iter()
+                        .position(|p| matches!(p, FastProj::GroupKey(i) if *i == g_idx))
+                })
+        } else {
+            None
+        }
+        .or_else(|| {
+            let col_name = match &clause.field {
+                FieldRef::TableColumn { table, column } if table.is_empty() => column.as_str(),
+                _ => return None,
+            };
+            out_labels.iter().position(|l| l.as_ref() == col_name)
+        });
+        let Some(slot) = found else {
+            return Ok(None);
+        };
+        order_srcs.push((
+            FastOrderSrc::OutSlot(slot),
+            clause.ascending,
+            clause.nulls_first,
+        ));
+    }
+
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+    let group_limit = if !group_cols.is_empty() {
+        crate::runtime::materialization_limit::max_materialized_rows(db)?
+    } else {
+        usize::MAX
+    };
+
+    const CHAIN_END: u32 = u32::MAX;
+    let right_stride = right_needed.len();
+    let right_est = right_mgr.count();
+    let mut right_vals: Vec<Value> = Vec::with_capacity(right_est * right_stride);
+    let mut right_keys: Vec<i64> = Vec::with_capacity(right_est);
+    let mut bail = false;
+    let mut cancel_err: Option<RedDBError> = None;
+    let mut scanned_r = 0u32;
+    let r_schema_len = right_schema.len();
+
+    right_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+        if cancel.is_active() && (scanned_r & 255) == 0 {
+            if let Err(err) = cancel.check() {
+                cancel_err = Some(err);
+                return false;
+            }
+        }
+        scanned_r = scanned_r.wrapping_add(1);
+        let Some(row) = entity.data.as_row() else {
+            bail = true;
+            return false;
+        };
+        if row.named.is_some()
+            || row.columns.len() != r_schema_len
+            || !row
+                .schema
+                .as_ref()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(s, &right_schema))
+        {
+            bail = true;
+            return false;
+        }
+        for pred in &right_preds {
+            if !pred.matches(&row.columns) {
+                return true;
+            }
+        }
+        let key = match &row.columns[right_key_idx] {
+            Value::Null => return true, // SQL INNER JOIN: NULL never matches
+            Value::Integer(n) | Value::BigInt(n) => *n,
+            Value::UnsignedInteger(u) => match i64::try_from(*u) {
+                Ok(n) => n,
+                Err(_) => {
+                    bail = true;
+                    return false;
+                }
+            },
+            _ => {
+                bail = true;
+                return false;
+            }
+        };
+        for &col in &right_needed {
+            let v = &row.columns[col];
+            if matches!(v, Value::Secret(_)) {
+                bail = true;
+                return false;
+            }
+            right_vals.push(v.clone());
+        }
+        right_keys.push(key);
+        true
+    });
+    if let Some(err) = cancel_err {
+        return Err(err);
+    }
+    if bail {
+        return Ok(None);
+    }
+
+    // Build flat L1-hot hash table over right keys.
+    let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
+        crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(right_keys.len(), hasher);
+    let mut next: Vec<u32> = vec![CHAIN_END; right_keys.len()];
+    for (pos, &k) in right_keys.iter().enumerate().rev() {
+        let pos_u32 = pos as u32;
+        if let Some(head) = heads.get_mut(&k) {
+            next[pos] = *head;
+            *head = pos_u32;
+        } else {
+            heads.insert(k, pos_u32);
+        }
+    }
+
+    #[derive(Clone)]
+    enum FastAggAcc {
+        Count(u64),
+        SumAvg {
+            int_sum: Option<i128>,
+            float_sum: f64,
+            count: u64,
+            is_avg: bool,
+        },
+        Min(Option<Value>),
+        Max(Option<Value>),
+    }
+
+    impl FastAggAcc {
+        fn new(kind: FastAggKind) -> Self {
+            match kind {
+                FastAggKind::CountStar | FastAggKind::CountCol(_) => Self::Count(0),
+                FastAggKind::Sum(_) => Self::SumAvg {
+                    int_sum: Some(0),
+                    float_sum: 0.0,
+                    count: 0,
+                    is_avg: false,
+                },
+                FastAggKind::Avg(_) => Self::SumAvg {
+                    int_sum: Some(0),
+                    float_sum: 0.0,
+                    count: 0,
+                    is_avg: true,
+                },
+                FastAggKind::Min(_) => Self::Min(None),
+                FastAggKind::Max(_) => Self::Max(None),
+            }
+        }
+
+        #[inline]
+        fn update(&mut self, val: &Value) {
+            match self {
+                Self::Count(c) => {
+                    if !val.is_null() {
+                        *c += 1;
+                    }
+                }
+                Self::SumAvg {
+                    int_sum,
+                    float_sum,
+                    count,
+                    ..
+                } => match val {
+                    Value::Null => {}
+                    Value::Integer(n) | Value::BigInt(n) => {
+                        if let Some(total) = int_sum {
+                            *total += i128::from(*n);
+                        }
+                        *float_sum += *n as f64;
+                        *count += 1;
+                    }
+                    Value::UnsignedInteger(u) => {
+                        if let Some(total) = int_sum {
+                            *total += i128::from(*u);
+                        }
+                        *float_sum += *u as f64;
+                        *count += 1;
+                    }
+                    other => {
+                        if let Some(f) = aggregate_value_to_f64(other) {
+                            *int_sum = None;
+                            *float_sum += f;
+                            *count += 1;
+                        }
+                    }
+                },
+                Self::Min(slot) => {
+                    if !val.is_null()
+                        && slot
+                            .as_ref()
+                            .is_none_or(|cur| compare_runtime_values(val, cur, CompareOp::Lt))
+                    {
+                        *slot = Some(val.clone());
+                    }
+                }
+                Self::Max(slot) => {
+                    if !val.is_null()
+                        && slot
+                            .as_ref()
+                            .is_none_or(|cur| compare_runtime_values(val, cur, CompareOp::Gt))
+                    {
+                        *slot = Some(val.clone());
+                    }
+                }
+            }
+        }
+
+        fn finish(self) -> Value {
+            match self {
+                Self::Count(c) => Value::Integer(c as i64),
+                Self::SumAvg {
+                    int_sum,
+                    float_sum,
+                    count,
+                    is_avg,
+                } => {
+                    if count == 0 {
+                        return Value::Null;
+                    }
+                    if is_avg {
+                        match int_sum {
+                            Some(total) => join_integer_average(total, count),
+                            None => Value::Float(float_sum / count as f64),
+                        }
+                    } else {
+                        match int_sum {
+                            Some(total) => i64::try_from(total)
+                                .map(Value::Integer)
+                                .unwrap_or_else(|_| Value::DecimalText(total.to_string())),
+                            None => Value::Float(float_sum),
+                        }
+                    }
+                }
+                Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
+            }
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum FastGroupKey {
+        SingleNull,
+        SingleBool(bool),
+        SingleInt(i64),
+        SingleUInt(u64),
+        SingleUuid([u8; 16]),
+        SingleText(std::sync::Arc<str>),
+        Multi(reddb_engine::query::runtime::aggregation::AggregateGroupKey),
+    }
+
+    impl FastGroupKey {
+        #[inline]
+        fn from_single(val: &Value) -> Option<Self> {
+            match val {
+                Value::Null => Some(Self::SingleNull),
+                Value::Boolean(b) => Some(Self::SingleBool(*b)),
+                Value::Integer(n) | Value::BigInt(n) => Some(Self::SingleInt(*n)),
+                Value::UnsignedInteger(u) => Some(Self::SingleUInt(*u)),
+                Value::Uuid(bytes) => Some(Self::SingleUuid(*bytes)),
+                Value::Text(s) => Some(Self::SingleText(std::sync::Arc::clone(s))),
+                _ => None,
+            }
+        }
+    }
+
+    struct FastGroupState {
+        keys: Vec<Value>,
+        accs: Vec<FastAggAcc>,
+    }
+
+    let grouped = !group_srcs.is_empty();
+    let single_group = group_srcs.len() == 1;
+    let make_accs = || {
+        agg_specs
+            .iter()
+            .copied()
+            .map(FastAggAcc::new)
+            .collect::<Vec<_>>()
+    };
+    let mut scalar_accs = make_accs();
+    let mut groups: crate::runtime::fast_hash::FastHashMap<FastGroupKey, FastGroupState> =
+        crate::runtime::fast_hash::FastHashMap::with_hasher(hasher);
+    let mut limit_err: Option<RedDBError> = None;
+    let mut scanned_l = 0u32;
+    let l_schema_len = left_schema.len();
+
+    if !right_keys.is_empty() {
+        left_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+            if cancel.is_active() && (scanned_l & 255) == 0 {
+                if let Err(err) = cancel.check() {
+                    cancel_err = Some(err);
+                    return false;
+                }
+            }
+            scanned_l = scanned_l.wrapping_add(1);
+            let Some(row) = entity.data.as_row() else {
+                bail = true;
+                return false;
+            };
+            if row.named.is_some()
+                || row.columns.len() != l_schema_len
+                || !row
+                    .schema
+                    .as_ref()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, &left_schema))
+            {
+                bail = true;
+                return false;
+            }
+            for pred in &left_preds {
+                if !pred.matches(&row.columns) {
+                    return true;
+                }
+            }
+            let key = match &row.columns[left_key_idx] {
+                Value::Null => return true, // SQL INNER JOIN: NULL never matches
+                Value::Integer(n) | Value::BigInt(n) => *n,
+                Value::UnsignedInteger(u) => match i64::try_from(*u) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        bail = true;
+                        return false;
+                    }
+                },
+                _ => {
+                    bail = true;
+                    return false;
+                }
+            };
+            let Some(&head) = heads.get(&key) else {
+                return true;
+            };
+            let mut cur = head;
+            while cur != CHAIN_END {
+                let pos = cur as usize;
+                let r_base = pos * right_stride;
+                let accs: &mut [FastAggAcc] = if grouped {
+                    let gkey = if single_group {
+                        let v = match group_srcs[0] {
+                            ValSrc::Left(idx) => &row.columns[idx],
+                            ValSrc::Right(off) => &right_vals[r_base + off],
+                        };
+                        if matches!(v, Value::Secret(_)) {
+                            bail = true;
+                            return false;
+                        }
+                        match FastGroupKey::from_single(v) {
+                            Some(k) => k,
+                            None => FastGroupKey::Multi(build_aggregate_group_key(
+                                std::slice::from_ref(v),
+                            )),
+                        }
+                    } else {
+                        let mut kvals = Vec::with_capacity(group_srcs.len());
+                        for src in &group_srcs {
+                            let v = match *src {
+                                ValSrc::Left(idx) => &row.columns[idx],
+                                ValSrc::Right(off) => &right_vals[r_base + off],
+                            };
+                            if matches!(v, Value::Secret(_)) {
+                                bail = true;
+                                return false;
+                            }
+                            kvals.push(v.clone());
+                        }
+                        FastGroupKey::Multi(build_aggregate_group_key(&kvals))
+                    };
+                    if let Some(existing) = groups.get_mut(&gkey) {
+                        &mut existing.accs
+                    } else {
+                        let next_count = groups.len() + 1;
+                        if let Err(err) = crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            next_count,
+                            group_limit,
+                        ) {
+                            limit_err = Some(err);
+                            return false;
+                        }
+                        let mut kvals = Vec::with_capacity(group_srcs.len());
+                        for src in &group_srcs {
+                            let v = match *src {
+                                ValSrc::Left(idx) => &row.columns[idx],
+                                ValSrc::Right(off) => &right_vals[r_base + off],
+                            };
+                            kvals.push(v.clone());
+                        }
+                        &mut groups
+                            .entry(gkey)
+                            .or_insert_with(|| FastGroupState {
+                                keys: kvals,
+                                accs: make_accs(),
+                            })
+                            .accs
+                    }
+                } else {
+                    &mut scalar_accs
+                };
+
+                for (spec, acc) in agg_specs.iter().zip(accs.iter_mut()) {
+                    match *spec {
+                        FastAggKind::CountStar => {
+                            if let FastAggAcc::Count(c) = acc {
+                                *c += 1;
+                            }
+                        }
+                        FastAggKind::CountCol(src)
+                        | FastAggKind::Sum(src)
+                        | FastAggKind::Avg(src)
+                        | FastAggKind::Min(src)
+                        | FastAggKind::Max(src) => {
+                            let v = match src {
+                                ValSrc::Left(idx) => &row.columns[idx],
+                                ValSrc::Right(off) => &right_vals[r_base + off],
+                            };
+                            if matches!(v, Value::Secret(_)) {
+                                bail = true;
+                                return false;
+                            }
+                            acc.update(v);
+                        }
+                    }
+                }
+                cur = next[pos];
+            }
+            true
+        });
+    }
+    if let Some(err) = cancel_err {
+        return Err(err);
+    }
+    if let Some(err) = limit_err {
+        return Err(err);
+    }
+    if bail {
+        return Ok(None);
+    }
+
+    let out_schema = std::sync::Arc::new(out_labels);
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(if grouped { groups.len() } else { 1 });
+
+    if grouped {
+        for group in groups.into_values() {
+            let finished_aggs: Vec<Value> =
+                group.accs.into_iter().map(FastAggAcc::finish).collect();
+            let mut vals = Vec::with_capacity(out_projs.len());
+            for p in &out_projs {
+                vals.push(match *p {
+                    FastProj::GroupKey(i) => group.keys[i].clone(),
+                    FastProj::Agg(i) => finished_aggs[i].clone(),
+                });
+            }
+            rows.push(vals);
+        }
+    } else {
+        let finished_aggs: Vec<Value> = scalar_accs.into_iter().map(FastAggAcc::finish).collect();
+        let mut vals = Vec::with_capacity(out_projs.len());
+        for p in &out_projs {
+            vals.push(match *p {
+                FastProj::GroupKey(_) => Value::Null,
+                FastProj::Agg(i) => finished_aggs[i].clone(),
+            });
+        }
+        rows.push(vals);
+    }
+
+    if !order_srcs.is_empty() {
+        rows.sort_by(|left, right| {
+            for &(FastOrderSrc::OutSlot(slot), ascending, nulls_first) in &order_srcs {
+                let ord = compare_runtime_optional_values(
+                    Some(&left[slot]),
+                    Some(&right[slot]),
+                    nulls_first == ascending,
+                );
+                if ord != Ordering::Equal {
+                    return if ascending { ord } else { ord.reverse() };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let mut records: Vec<UnifiedRecord> = rows
+        .into_iter()
+        .map(|vals| UnifiedRecord::with_schema(std::sync::Arc::clone(&out_schema), vals))
+        .collect();
+
+    if let Some(offset) = query.offset {
+        let offset = offset as usize;
+        if offset < records.len() {
+            records = records.into_iter().skip(offset).collect();
+        } else {
+            records.clear();
+        }
+    }
+    if let Some(limit) = query.limit {
+        records.truncate(limit as usize);
+    }
+
+    Ok(Some(records))
+}
+
+/// Columnar O(1) projection fast path for general join outputs whose rows share
+/// a uniform columnar schema with no overflow map or secrets.
+fn try_project_join_records_columnar(
+    records: &[UnifiedRecord],
+    projections: &[Projection],
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+    right_table_name: Option<&str>,
+    right_table_alias: Option<&str>,
+) -> Option<Vec<UnifiedRecord>> {
+    if records.is_empty()
+        || projections.is_empty()
+        || projections.iter().any(|p| matches!(p, Projection::All))
+    {
+        return None;
+    }
+    let first_cols = records[0].columns();
+    if first_cols.is_empty()
+        || records[0].overflow().is_some()
+        || !records.iter().all(|r| {
+            r.overflow().is_none()
+                && std::ptr::eq(r.columns().as_ptr(), first_cols.as_ptr())
+                && r.columns().len() == first_cols.len()
+                && r.nodes.is_empty()
+                && r.edges.is_empty()
+                && r.paths.is_empty()
+                && r.vector_results.is_empty()
+        })
+    {
+        return None;
+    }
+
+    let find_col = |name: &str| first_cols.iter().position(|c| c.as_ref() == name);
+    let mut out_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(projections.len());
+    let mut src_indices: Vec<Option<usize>> = Vec::with_capacity(projections.len());
+
+    for proj in projections {
+        let label = projection_name(proj);
+        let src_idx = match proj {
+            Projection::Column(col) | Projection::Alias(col, _)
+                if !col.contains('.') && !col.starts_with("LIT:") =>
+            {
+                Some(find_col(col.as_str())?)
+            }
+            Projection::Field(FieldRef::TableColumn { table, column }, _)
+                if !column.contains('.') =>
+            {
+                if !table.is_empty() {
+                    let qualified = format!("{table}.{column}");
+                    let mut found = find_col(&qualified);
+                    if found.is_none()
+                        && (left_table_name == Some(table.as_str())
+                            || left_table_alias == Some(table.as_str()))
+                    {
+                        if let Some(alt) = left_table_alias.or(left_table_name) {
+                            found = find_col(&format!("{alt}.{column}"));
+                        }
+                        if found.is_none() {
+                            found = find_col(column.as_str());
+                        }
+                    } else if found.is_none()
+                        && (right_table_name == Some(table.as_str())
+                            || right_table_alias == Some(table.as_str()))
+                    {
+                        if let Some(alt) = right_table_alias.or(right_table_name) {
+                            found = find_col(&format!("{alt}.{column}"));
+                        }
+                        if found.is_none() {
+                            found = find_col(column.as_str());
+                        }
+                    }
+                    found
+                } else {
+                    find_col(column.as_str())
+                }
+            }
+            _ => return None,
+        };
+        if let Some(existing) = out_names.iter().position(|n| n.as_ref() == label.as_str()) {
+            src_indices[existing] = src_idx;
+        } else {
+            out_names.push(std::sync::Arc::from(label.as_str()));
+            src_indices.push(src_idx);
+        }
+    }
+
+    let out_schema = std::sync::Arc::new(out_names);
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let src_vals = rec.schema_values();
+        let mut vals = Vec::with_capacity(src_indices.len());
+        for slot in &src_indices {
+            let v = slot
+                .and_then(|idx| src_vals.get(idx))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if matches!(v, Value::Secret(_)) {
+                return None;
+            }
+            vals.push(v);
+        }
+        out.push(UnifiedRecord::with_schema(
+            std::sync::Arc::clone(&out_schema),
+            vals,
+        ));
+    }
+    Some(out)
+}
+
 pub(crate) fn evaluate_runtime_join_filter(
     record: &UnifiedRecord,
     filter: &Filter,
@@ -1404,6 +3250,79 @@ pub(crate) fn evaluate_runtime_join_filter(
 }
 
 pub(crate) fn evaluate_runtime_join_filter_with_db(
+    db: Option<&RedDB>,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+    right_table_name: Option<&str>,
+    right_table_alias: Option<&str>,
+) -> bool {
+    try_evaluate_runtime_join_filter_with_db(
+        db,
+        record,
+        filter,
+        left_table_name,
+        left_table_alias,
+        right_table_name,
+        right_table_alias,
+    )
+    .unwrap_or(false)
+}
+
+fn try_evaluate_runtime_join_filter_with_db(
+    db: Option<&RedDB>,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+    right_table_name: Option<&str>,
+    right_table_alias: Option<&str>,
+) -> RedDBResult<bool> {
+    reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
+        if let Some((operand, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
+            let value = match operand {
+                Expr::Column { field, .. } => resolve_runtime_join_field(
+                    record,
+                    field,
+                    left_table_name,
+                    left_table_alias,
+                    right_table_name,
+                    right_table_alias,
+                )
+                .map(super::super::join_filter::try_secret_runtime_input)
+                .transpose()?
+                .flatten(),
+                expression => super::super::expr_eval::try_evaluate_runtime_expr_with_db(
+                    db,
+                    expression,
+                    record,
+                    left_table_name,
+                    left_table_alias,
+                )?,
+            };
+            return match value {
+                Some(Value::Boolean(value)) => Ok(Some(value == expected)),
+                Some(Value::Null) | None => Ok(None),
+                Some(_) => Err(RedDBError::Query(
+                    "WHERE requires a boolean expression".into(),
+                )),
+            };
+        }
+        Ok(Some(evaluate_runtime_join_filter_leaf(
+            db,
+            record,
+            filter,
+            left_table_name,
+            left_table_alias,
+            right_table_name,
+            right_table_alias,
+        )))
+    })
+    .map(|truth| truth == Some(true))
+}
+
+fn evaluate_runtime_join_filter_leaf(
     db: Option<&RedDB>,
     record: &UnifiedRecord,
     filter: &Filter,
@@ -1483,53 +3402,9 @@ pub(crate) fn evaluate_runtime_join_filter_with_db(
                 _ => false,
             }
         }
-        Filter::And(left, right) => {
-            evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                left,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            ) && evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                right,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            )
+        Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
+            unreachable!("boolean filter is handled before leaf evaluation")
         }
-        Filter::Or(left, right) => {
-            evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                left,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            ) || evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                right,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            )
-        }
-        Filter::Not(inner) => !evaluate_runtime_join_filter_with_db(
-            db,
-            record,
-            inner,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        ),
         Filter::IsNull(field) => resolve_runtime_join_field(
             record,
             field,

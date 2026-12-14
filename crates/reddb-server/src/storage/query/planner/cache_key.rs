@@ -172,12 +172,19 @@ pub fn normalize_cache_key(sql: &str) -> String {
             continue;
         }
 
-        // Everything else (punctuation, operators, parens).
-        // Emit verbatim.
-        out.push(b as char);
+        // Everything else (punctuation, operators, parens, or non-ASCII text).
+        // Emit verbatim as valid UTF-8 scalar values (never cast raw UTF-8
+        // continuation bytes via `b as char`).
+        if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = sql[i..].chars().next().expect("valid UTF-8 char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
         preserve_numeric_literal = false;
         last_was_space = false;
-        i += 1;
     }
 
     // Trim a single trailing space so `SELECT 1 ` and
@@ -227,31 +234,31 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
 
         if b == b'\'' {
             // Walk the string body, honouring the SQL '' escape.
-            // Handle the escape-free fast path as a single span copy.
+            // Copy contiguous UTF-8 slices between escapes so multi-byte
+            // UTF-8 characters after '' are never split or widened via `as char`.
             i += 1;
-            let body_start = i;
+            let mut chunk_start = i;
             let mut literal: Option<String> = None;
             while i < bytes.len() {
                 if bytes[i] == b'\'' {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        // Escaped single quote — switch to the
-                        // owned-accumulator mode if we haven't
-                        // already, copying what we've seen so far.
-                        let acc = literal.get_or_insert_with(|| sql[body_start..i].to_string());
+                        let acc = literal.get_or_insert_with(String::new);
+                        acc.push_str(&sql[chunk_start..i]);
                         acc.push('\'');
                         i += 2;
+                        chunk_start = i;
                         continue;
                     }
                     break;
                 }
-                if let Some(ref mut acc) = literal {
-                    acc.push(bytes[i] as char);
-                }
                 i += 1;
             }
             let value = match literal {
-                Some(s) => s,
-                None => sql[body_start..i].to_string(),
+                Some(mut s) => {
+                    s.push_str(&sql[chunk_start..i]);
+                    s
+                }
+                None => sql[chunk_start..i].to_string(),
             };
             if i < bytes.len() && bytes[i] == b'\'' {
                 i += 1;
@@ -338,10 +345,16 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
             continue;
         }
 
-        out.push(b as char);
+        if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = sql[i..].chars().next().expect("valid UTF-8 char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
         preserve_numeric_literal = false;
         last_was_space = false;
-        i += 1;
     }
 
     if out.ends_with(' ') {
@@ -593,6 +606,24 @@ mod tests {
             extract_literal_bindings("SELECT * FROM t WHERE age = 18 AND active = true LIMIT 10")
                 .unwrap();
         assert_eq!(binds, vec![Value::Integer(18), Value::Boolean(true)]);
+    }
+
+    #[test]
+    fn normalize_and_extract_preserves_utf8_after_escaped_apostrophe_and_outside_quotes() {
+        let queries = [
+            "UPDATE docs SET name = 'd''água' WHERE id = 1",
+            "UPDATE docs SET name = 'São Paulo''s café''s ação 🚀' WHERE id = 2",
+            "SELECT preço, 'olá''mundo''çãõ' FROM produtos WHERE título = 'copo d''água'",
+            "DELETE FROM itens WHERE nome = '''água'''",
+        ];
+        for q in queries {
+            let (fk, fb) = normalize_and_extract(q);
+            assert_eq!(fk, normalize_cache_key(q), "cache_key mismatch for: {q}");
+            let sep = extract_literal_bindings(q).expect("lexer bindings");
+            assert_eq!(fb, sep, "UTF-8 binding mismatch for: {q}");
+        }
+        let (_, binds) = normalize_and_extract("UPDATE docs SET name = 'd''água' WHERE id = 7");
+        assert_eq!(binds, vec![Value::text("d'água"), Value::Integer(7)]);
     }
 }
 

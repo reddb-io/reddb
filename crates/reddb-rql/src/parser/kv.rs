@@ -582,8 +582,14 @@ impl<'a> Parser<'a> {
 
         loop {
             if self.consume(&Token::By)? || self.consume_ident_ci("BY")? {
-                let n = self.parse_float()?;
-                by = sign * (n.round() as i64).max(1);
+                // Integer literals already carry an exact i64. Keep the legacy
+                // rounding rule for fractional steps and the minimum step of one.
+                let magnitude = if matches!(self.peek(), Token::Integer(_)) {
+                    self.parse_integer()?
+                } else {
+                    self.parse_float()?.round() as i64
+                };
+                by = sign * magnitude.max(1);
             } else if self.consume_ident_ci("EXPIRE")? {
                 let n = self.parse_float()?;
                 let unit = self.parse_kv_duration_unit()?;

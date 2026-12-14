@@ -454,7 +454,7 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
             UnifiedEntity::table_row(EntityId::new(1_000_000 + id), "wire_rows", id, vec![]);
         entity.data = EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(fields),
+            named: Some(Box::new(fields)),
             schema: None,
         });
         base.insert(
@@ -489,10 +489,10 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
             UnifiedEntity::table_row(EntityId::new(1_000_004), "wire_rows", 4, vec![]);
         overlay.data = EntityData::Row(RowData {
             columns: Vec::new(),
-            named: Some(HashMap::from([
+            named: Some(Box::new(HashMap::from([
                 ("id".into(), Value::Integer(4)),
                 ("payload".into(), Value::text("live")),
-            ])),
+            ]))),
             schema: None,
         });
         runtime

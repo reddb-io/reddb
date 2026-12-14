@@ -7,8 +7,10 @@
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_family = "wasm"))]
 use std::thread::{self, JoinHandle};
 
 use reddb_server::api::RedDBOptions;
@@ -17,6 +19,7 @@ use reddb_server::rpc_stdio::EmbeddedRpcSession;
 use reddb_server::RedDBRuntime;
 
 const ABI_VERSION: u32 = 1;
+#[cfg(not(target_family = "wasm"))]
 const EMBEDDED_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 #[repr(i32)]
@@ -34,6 +37,7 @@ struct SessionState {
     runtime: Arc<RedDBRuntime>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 enum WorkerCommand {
     Call {
         request: String,
@@ -44,11 +48,13 @@ enum WorkerCommand {
     },
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct CallReply {
     response: Result<String, String>,
     closed: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Worker {
     sender: SyncSender<WorkerCommand>,
     join: Option<JoinHandle<()>>,
@@ -56,9 +62,13 @@ struct Worker {
 
 #[repr(C)]
 pub struct ReddbHandle {
+    #[cfg(not(target_family = "wasm"))]
     worker: Mutex<Option<Worker>>,
+    #[cfg(target_family = "wasm")]
+    session: Mutex<Option<SessionState>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl ReddbHandle {
     fn shutdown(&self) -> Result<(), String> {
         let mut slot = self
@@ -87,6 +97,37 @@ impl ReddbHandle {
     }
 }
 
+// The browser already owns a dedicated Worker. Dispatch on its thread so that
+// connection-local transactions and shutdown use the same native session.
+#[cfg(target_family = "wasm")]
+impl ReddbHandle {
+    fn shutdown(&self) -> Result<(), String> {
+        let mut state = self
+            .session
+            .lock()
+            .map_err(|_| "embedded session lock is poisoned".to_owned())?;
+        shutdown_locked(&mut state)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn call_session(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
+    let mut slot = handle.session.lock().map_err(|_| {
+        (
+            ReddbStatus::InternalError,
+            "embedded session lock is poisoned".into(),
+        )
+    })?;
+    let state = slot
+        .as_mut()
+        .ok_or_else(|| (ReddbStatus::CallError, "embedded database is closed".into()))?;
+    let (response, closed) = state.session.handle(request);
+    if closed {
+        shutdown_locked(&mut slot).map_err(|error| (ReddbStatus::CallError, error))?;
+    }
+    Ok(response)
+}
+
 impl Drop for ReddbHandle {
     fn drop(&mut self) {
         let _ = self.shutdown();
@@ -97,8 +138,14 @@ fn open_session(path: Option<&str>) -> Result<SessionState, String> {
     let runtime = match path {
         Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
             .map_err(|error| error.to_string())?,
-        Some(path) => RedDBRuntime::with_options(RedDBOptions::persistent(path))
-            .map_err(|error| format!("open {path}: {error}"))?,
+        Some(path) => {
+            let options = RedDBOptions::persistent(path);
+            // A browser worker is the sole writer. Strict uses the same WAL
+            // and syncs it inline without spawning a group-commit thread.
+            #[cfg(target_os = "wasi")]
+            let options = options.with_durability_mode(reddb_server::api::DurabilityMode::Strict);
+            RedDBRuntime::with_options(options).map_err(|error| format!("open {path}: {error}"))?
+        }
         None => RedDBRuntime::memory_only().map_err(|error| error.to_string())?,
     };
     let runtime = Arc::new(runtime);
@@ -108,6 +155,7 @@ fn open_session(path: Option<&str>) -> Result<SessionState, String> {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn spawn_worker(path: Option<String>) -> Result<Worker, String> {
     let (sender, receiver) = sync_channel(0);
     let (ready_tx, ready_rx) = sync_channel(0);
@@ -176,6 +224,7 @@ fn spawn_worker(path: Option<String>) -> Result<Worker, String> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn join_worker(worker: &mut Worker) -> Result<(), String> {
     let Some(join) = worker.join.take() else {
         return Ok(());
@@ -232,6 +281,7 @@ fn ffi_status(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn call_session(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
     let mut slot = handle.worker.lock().map_err(|_| {
         (
@@ -330,11 +380,21 @@ pub unsafe extern "C" fn reddb_open(
             (!value.is_empty()).then_some(value)
         };
 
-        let worker = spawn_worker(path.map(str::to_string))
-            .map_err(|error| (ReddbStatus::OpenError, error))?;
-        let handle = Box::new(ReddbHandle {
-            worker: Mutex::new(Some(worker)),
-        });
+        #[cfg(not(target_family = "wasm"))]
+        let handle = {
+            let worker = spawn_worker(path.map(str::to_owned))
+                .map_err(|error| (ReddbStatus::OpenError, error))?;
+            Box::new(ReddbHandle {
+                worker: Mutex::new(Some(worker)),
+            })
+        };
+        #[cfg(target_family = "wasm")]
+        let handle = {
+            let state = open_session(path).map_err(|error| (ReddbStatus::OpenError, error))?;
+            Box::new(ReddbHandle {
+                session: Mutex::new(Some(state)),
+            })
+        };
         // SAFETY: `out_handle` was checked above. Ownership transfers to the
         // caller until exactly one `reddb_close`.
         unsafe { ptr::write(out_handle, Box::into_raw(handle)) };

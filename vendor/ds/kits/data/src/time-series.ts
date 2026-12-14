@@ -1,4 +1,5 @@
-import type { ChartSeries } from "./chart";
+import { automaticChartPalette, chartColor, type ChartPalette, type ColorToken } from "./core/chart-color";
+import { axisLabelWidth, valueAxisGutter, CATEGORY_AXIS_GUTTER_PX, type ChartSeries } from "./chart";
 
 export interface TimeSeriesPoint {
   x: number | Date;
@@ -13,8 +14,10 @@ export interface TimeSeriesDataset {
   label: string;
   /** Points in this measurement; missing timestamps are not interpolated in the readout. */
   data: readonly TimeSeriesPoint[];
-  /** DS Series Role. Defaults to the dataset's position, cycling through the six roles. */
+  /** DS Series Role. Explicit role; omitted roles use the automatic 10/40 palette. */
   series?: ChartSeries;
+  /** Explicit color custom-property name, overriding a palette entry. */
+  color?: ColorToken;
 }
 
 export interface ResolvedTimeSeries extends TimeSeriesDataset {
@@ -26,21 +29,22 @@ export function timeSeriesDatasets(
   data: readonly TimeSeriesPoint[] | readonly TimeSeriesDataset[],
   label: string,
   series: ChartSeries,
+  palette?: ChartPalette,
 ): ResolvedTimeSeries[] {
   const multiple = data.length > 0 && "data" in data[0]!;
   const datasets: readonly TimeSeriesDataset[] = multiple
     ? data as readonly TimeSeriesDataset[]
     : [{ id: "series", label, data: data as readonly TimeSeriesPoint[], series }];
   const ids = new Set<string>();
+  const automatic = automaticChartPalette(datasets);
   return datasets.map((dataset, index) => {
     if (ids.has(dataset.id)) throw new Error(`TimeSeries: duplicate dataset id "${dataset.id}"`);
     ids.add(dataset.id);
-    const role = dataset.series ?? ((index % 6) + 1) as ChartSeries;
     return {
       ...dataset,
       samples: new Map(dataset.data.filter((point) => Number.isFinite(+point.x) && Number.isFinite(point.y)).map((point) => [+point.x, point.y])),
       // Single-series charts retain the inherited paint bridge (e.g. KpiCard).
-      paint: multiple ? `var(--reddb-color-series-${role})` : "var(--color-primary)",
+      paint: multiple || dataset.color || palette?.[dataset.id] ? chartColor(dataset, palette, automatic) : "var(--color-primary)",
       data: dataset.data.filter((point) => Number.isFinite(+point.x) && Number.isFinite(point.y))
         .sort((a, b) => +a.x - +b.x),
     };
@@ -147,3 +151,14 @@ export function timeSeriesAreas(datasets: readonly ResolvedTimeSeries[], timesta
 
 /** Shared temporal mark vocabulary. */
 export type TimeSeriesVariant = "line" | "area" | "stacked-area" | "bar";
+
+/** Reserve typography space at both timeline edges, including exact caller-owned bounds. */
+export function timeSeriesPadding(samples: readonly (number | Date)[], domain: readonly [number, number], valueLabels: readonly string[], formatX: ((value: number | Date) => string) | undefined, inset: number, minimal: boolean) {
+  if (minimal) return { top: inset, right: inset, bottom: 0, left: 0 };
+  const dateAxis = samples.some(sample => sample instanceof Date);
+  const boundary = (value: number) => dateAxis ? new Date(value) : value;
+  const candidates = formatX ? [boundary(domain[0]), ...samples, boundary(domain[1])] : [boundary(domain[0]), boundary(domain[1])];
+  const labels = candidates.map(value => formatX ? formatX(value) : dateAxis ? formatTimeTick(value, samples) : String(Number((+value).toPrecision(6))));
+  const edge = Math.ceil(axisLabelWidth(labels) / 2) + 6;
+  return { top: Math.max(inset, CATEGORY_AXIS_GUTTER_PX / 2), right: Math.max(inset, edge), bottom: CATEGORY_AXIS_GUTTER_PX, left: Math.max(valueAxisGutter(valueLabels) + 6, edge) };
+}

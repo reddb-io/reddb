@@ -17,6 +17,11 @@ pub struct OpenMode {
     pub create: bool,
     pub truncate: bool,
     pub create_new: bool,
+    /// Open with OS write-through / data-sync flags (`FILE_FLAG_WRITE_THROUGH`
+    /// on Windows, `O_DSYNC` on Linux) so non-extending writes into
+    /// preallocated zeroed files reach non-volatile media without a separate
+    /// volume-wide flush syscall.
+    pub write_through: bool,
 }
 
 impl OpenMode {
@@ -28,6 +33,7 @@ impl OpenMode {
             create: true,
             truncate: true,
             create_new: false,
+            write_through: false,
         }
     }
 
@@ -40,6 +46,20 @@ impl OpenMode {
             create: true,
             truncate: false,
             create_new: false,
+            write_through: false,
+        }
+    }
+
+    /// Create or open a preallocated WAL file with OS write-through semantics
+    /// (`FILE_FLAG_WRITE_THROUGH` on Windows, `O_DSYNC` on Linux).
+    pub fn wal_write_through() -> Self {
+        Self {
+            read: true,
+            write: true,
+            create: true,
+            truncate: false,
+            create_new: false,
+            write_through: true,
         }
     }
 
@@ -51,6 +71,7 @@ impl OpenMode {
             create: false,
             truncate: false,
             create_new: false,
+            write_through: false,
         }
     }
 
@@ -62,6 +83,7 @@ impl OpenMode {
             create: false,
             truncate: false,
             create_new: true,
+            write_through: false,
         }
     }
 
@@ -73,6 +95,7 @@ impl OpenMode {
             create: true,
             truncate: false,
             create_new: false,
+            write_through: false,
         }
     }
 }
@@ -131,6 +154,17 @@ pub trait VfsFile: Sized {
     fn sync_data(&self) -> io::Result<()> {
         self.sync_all()
     }
+    /// Whether this handle was opened with OS write-through / `O_DSYNC` so
+    /// non-extending overwrites within a synced preallocated file are durable
+    /// on non-volatile media as soon as `write_all` returns.
+    fn is_write_through(&self) -> bool {
+        false
+    }
+    /// Best-effort request to disable Copy-on-Write (`FS_NOCOW_FL` on Linux
+    /// Btrfs) on a brand-new empty WAL file before writing its first bytes.
+    fn try_disable_cow(&self) -> bool {
+        false
+    }
     /// Best-effort block reservation that does not grow logical length.
     /// Flash backends must implement this when `set_len` alone does not prove
     /// that later writes in the range cannot fail solely for lack of capacity.
@@ -165,6 +199,12 @@ pub trait Vfs: Clone {
     fn exists(&self, path: &Path) -> bool;
     /// Return whether a path names a regular file.
     fn is_file(&self, path: &Path) -> bool;
+    /// Probe the filesystem hosting `path` so storage layers can adapt
+    /// preallocation, write-through FUA, CoW handling, and group-commit
+    /// coalescing to the real storage medium.
+    fn fs_profile(&self, _path: &Path) -> crate::fs_probe::FsProfile {
+        crate::fs_probe::FsProfile::unknown()
+    }
 }
 
 /// The production filesystem backend.
@@ -173,16 +213,63 @@ pub struct StdVfs;
 
 /// A real `std::fs::File` implementing [`VfsFile`].
 #[derive(Debug)]
-pub struct StdFile(std::fs::File);
+pub struct StdFile {
+    #[cfg(not(target_os = "wasi"))]
+    file: std::fs::File,
+    #[cfg(target_os = "wasi")]
+    file: std::sync::Arc<std::fs::File>,
+    write_through: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: `file` owns a live handle and `info` is a correctly
+    // sized, writable FILE_ID_INFO buffer for the duration of the call.
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file identity is not stable",
+        ));
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
 
 impl VfsFile for StdFile {
     fn try_clone(&self) -> io::Result<Self> {
-        self.0.try_clone().map(Self)
+        // WASI preview 1 cannot duplicate a descriptor. Sharing it retains
+        // the file identity, cursor and lock until its last owner closes.
+        #[cfg(target_os = "wasi")]
+        return Ok(Self {
+            file: std::sync::Arc::clone(&self.file),
+            write_through: self.write_through,
+        });
+        #[cfg(not(target_os = "wasi"))]
+        self.file.try_clone().map(|file| Self {
+            file,
+            write_through: self.write_through,
+        })
     }
 
     fn same_file(&self, other: &Self) -> io::Result<bool> {
-        let left = self.0.metadata()?;
-        let right = other.0.metadata()?;
+        let left = self.file.metadata()?;
+        let right = other.file.metadata()?;
         if !left.is_file() || !right.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -196,38 +283,7 @@ impl VfsFile for StdFile {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
-            };
-
-            fn identity(file: &std::fs::File) -> io::Result<FILE_ID_INFO> {
-                let mut info = FILE_ID_INFO::default();
-                // SAFETY: `file` owns a live handle and `info` is a correctly
-                // sized, writable FILE_ID_INFO buffer for the duration of the call.
-                let result = unsafe {
-                    GetFileInformationByHandleEx(
-                        file.as_raw_handle() as _,
-                        FileIdInfo,
-                        (&mut info as *mut FILE_ID_INFO).cast(),
-                        std::mem::size_of::<FILE_ID_INFO>() as u32,
-                    )
-                };
-                if result == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(info)
-            }
-            let a = identity(&self.0)?;
-            let b = identity(&other.0)?;
-            if a.FileId.Identifier == [0; 16] || b.FileId.Identifier == [0; 16] {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "file identity is not stable",
-                ));
-            }
-            Ok(a.VolumeSerialNumber == b.VolumeSerialNumber
-                && a.FileId.Identifier == b.FileId.Identifier)
+            Ok(windows_file_id(&self.file)? == windows_file_id(&other.file)?)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -239,31 +295,39 @@ impl VfsFile for StdFile {
     }
 
     fn file_len(&self) -> io::Result<u64> {
-        self.0.metadata().map(|metadata| metadata.len())
+        self.file.metadata().map(|metadata| metadata.len())
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.0.set_len(len)
+        self.file.set_len(len)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.0.write_all(buf)
+        self.file.write_all(buf)
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        io::Read::read(&mut self.0, buf)
+        io::Read::read(&mut self.file, buf)
     }
 
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
+        self.file.seek(pos)
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        self.0.sync_all()
+        self.file.sync_all()
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        self.0.sync_data()
+        self.file.sync_data()
+    }
+
+    fn is_write_through(&self) -> bool {
+        self.write_through
+    }
+
+    fn try_disable_cow(&self) -> bool {
+        crate::fs_probe::try_disable_cow_on_file(&self.file)
     }
 
     #[cfg(target_os = "linux")]
@@ -273,11 +337,11 @@ impl VfsFile for StdFile {
         if len == 0 {
             return Ok(());
         }
-        // SAFETY: `self.0` owns a valid fd for this call; fallocate only
+        // SAFETY: `self.file` owns a valid fd for this call; fallocate only
         // changes block reservations for that fd, never process memory.
         let result = unsafe {
             libc::fallocate(
-                self.0.as_raw_fd(),
+                self.file.as_raw_fd(),
                 libc::FALLOC_FL_KEEP_SIZE,
                 offset as libc::off_t,
                 len as libc::off_t,
@@ -326,14 +390,40 @@ impl Vfs for StdVfs {
     type File = StdFile;
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<StdFile> {
-        std::fs::OpenOptions::new()
-            .read(mode.read)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(mode.read)
             .write(mode.write)
             .create(mode.create)
             .create_new(mode.create_new)
-            .truncate(mode.truncate)
-            .open(path)
-            .map(StdFile)
+            .truncate(mode.truncate);
+        let write_through = if mode.write_through {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+                opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+                true
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_DSYNC);
+                true
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                false
+            }
+        } else {
+            false
+        };
+        let file = opts.open(path)?;
+        #[cfg(target_os = "wasi")]
+        let file = std::sync::Arc::new(file);
+        Ok(StdFile {
+            file,
+            write_through,
+        })
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -357,6 +447,9 @@ impl Vfs for StdVfs {
         }
         #[cfg(not(windows))]
         {
+            if !crate::fs_probe::FsProfile::probe_path(dir).supports_dir_sync {
+                return Ok(());
+            }
             std::fs::File::open(dir).and_then(|directory| directory.sync_all())
         }
     }
@@ -394,5 +487,9 @@ impl Vfs for StdVfs {
 
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
+    }
+
+    fn fs_profile(&self, path: &Path) -> crate::fs_probe::FsProfile {
+        crate::fs_probe::FsProfile::probe_path(path)
     }
 }

@@ -1,5 +1,119 @@
 # @reddb-io/client
 
+## 1.59.1
+
+## 1.59.0
+
+### Patch Changes
+
+- [#3368](https://github.com/reddb-io/reddb/pull/3368) [`ac5d38d`](https://github.com/reddb-io/reddb/commit/ac5d38dc2aab05d1ef0ed54eadd0dcf497b8f093) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Assemble fragmented RedWire responses directly into the client's owned payload.
+  The legacy SDK reader also avoids repeatedly joining incomplete frames and
+  rejects truncated reads when the connection closes. Wire bytes are unchanged.
+
+## 1.58.0
+
+## 1.57.1
+
+## 1.57.0
+
+### Patch Changes
+
+- [#3356](https://github.com/reddb-io/reddb/pull/3356) [`0e83840`](https://github.com/reddb-io/reddb/commit/0e83840ea055f79da7f7e5843989e76f012e0dc6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix the remote driver's scoped cache result types and the embedded URI error type so strict TypeScript applications can use the client with the offline Browser SDK.
+
+## 1.56.1
+
+## 1.56.0
+
+## 1.55.0
+
+## 1.54.0
+
+## 1.53.1
+
+## 1.53.0
+
+## 1.52.0
+
+## 1.51.5
+
+## 1.51.4
+
+### Patch Changes
+
+- [#3274](https://github.com/reddb-io/reddb/pull/3274) [`defaaa8`](https://github.com/reddb-io/reddb/commit/defaaa80a38692945e04409f2f0a2f04e2a0189e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Back off when the server rejects a session token right after issuing it: the first rejection still logs in again at once, but a replacement rejected before it was ever accepted now waits with exponential backoff and jitter instead of logging in on every operation (50 operations previously cost 51 logins). The session lifetime is measured against the server's `Date` header when it is readable, so a skewed client clock no longer shortens or stretches it; `login()` returns it as `serverDateMs`.
+
+## 1.51.3
+
+### Patch Changes
+
+- [#3269](https://github.com/reddb-io/reddb/pull/3269) [`f066e61`](https://github.com/reddb-io/reddb/commit/f066e61079589d46477a06ac78a25f259396df48) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Stop routed connections from repeating password logins. A connection now exchanges `username`/`password` for a session token once and reuses it for topology discovery, endpoints, replicas and streams until shortly before it expires (renewal is single-flight, and an auth rejection triggers at most one re-login). Discovery reuses the open connection instead of dialing a new authenticated one every 30 seconds, and failed refreshes back off exponentially with jitter. `login()` maps HTTP 429 to `AUTH_LOGIN_RATE_LIMITED` with `status` and `retryAfterMs` (from `Retry-After`), and no new login is attempted before that window ends.
+
+## 1.51.2
+
+## 1.51.1
+
+## 1.51.0
+
+## 1.50.2
+
+## 1.50.1
+
+## 1.50.0
+
+## 1.49.4
+
+## 1.49.3
+
+## 1.49.2
+
+## 1.49.1
+
+## 1.49.0
+
+### Minor Changes
+
+- [#3173](https://github.com/reddb-io/reddb/pull/3173) [`64b044e`](https://github.com/reddb-io/reddb/commit/64b044eaeafa98ba8518672a460272b6fd1af631) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Require Node.js 22 or newer for the RedDB npm packages.
+
+## 1.48.10
+
+## 1.48.9
+
+## 1.48.8
+
+## 1.48.7
+
+## 1.48.6
+
+## 1.48.5
+
+## 1.48.4
+
+## 1.48.3
+
+## 1.48.2
+
+## 1.48.1
+
+## 1.48.0
+
+## 1.47.0
+
+## 1.46.4
+
+## 1.46.3
+
+## 1.46.2
+
+## 1.46.1
+
+## 1.46.0
+
+### Minor Changes
+
+- [#3099](https://github.com/reddb-io/reddb/pull/3099) [`bd491f6`](https://github.com/reddb-io/reddb/commit/bd491f673005102f59eb0be10651da8a64f9adb7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Expose atomic KV increments with optional expiry in the JavaScript and TypeScript embedded SDK and remote client.
+
+## 1.45.0
+
 ## 1.44.0
 
 ## 1.43.21

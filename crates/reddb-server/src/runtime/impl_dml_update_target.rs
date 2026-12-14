@@ -105,7 +105,7 @@ pub(super) fn ensure_update_target_contract(
     collection: &str,
     target: UpdateTarget,
 ) -> RedDBResult<()> {
-    let Some(contract) = runtime.db().collection_contract(collection) else {
+    let Some(contract) = runtime.db().collection_contract_arc(collection) else {
         return Ok(());
     };
     if update_target_contract_is_advisory(&contract)
@@ -173,7 +173,7 @@ pub(super) fn ensure_graph_insert_contract(
     collection: &str,
 ) -> RedDBResult<()> {
     let db = runtime.db();
-    if let Some(contract) = db.collection_contract(collection) {
+    if let Some(contract) = db.collection_contract_arc(collection) {
         let advisory_implicit_dynamic = matches!(
             (&contract.origin, &contract.schema_mode),
             (
@@ -219,6 +219,7 @@ pub(super) fn ensure_graph_insert_contract(
         timestamps_enabled: false,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
+        pg_publications: Vec::new(),
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
@@ -228,6 +229,7 @@ pub(super) fn ensure_graph_insert_contract(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,

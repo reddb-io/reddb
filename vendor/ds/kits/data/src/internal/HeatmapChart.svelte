@@ -1,6 +1,6 @@
 <!-- Internal: the Heatmap drawing, loaded lazily by Heatmap.svelte (wave 5D). -->
 <script lang="ts">
-  import { Calendar, Chart, Rect, Svg } from "layerchart/svg";
+  import { Calendar, ChartCore as Chart, Rect, Svg } from "layerchart/svg";
   import { HEATMAP_FILLS } from "../chart";
 
   interface Props {

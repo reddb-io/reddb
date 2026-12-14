@@ -561,7 +561,9 @@ pub(crate) fn index_lifecycle_warning(
 pub(crate) fn join_strategy_hint(query: &JoinQuery) -> &'static str {
     match (&*query.left, &*query.right) {
         (QueryExpr::Table(_), QueryExpr::Table(_)) => "indexed_nested_loop",
-        (QueryExpr::Table(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => "graph_lookup_join",
+        (QueryExpr::Table(_) | QueryExpr::Vector(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => {
+            "graph_lookup_join"
+        }
         _ => "nested_loop",
     }
 }
@@ -571,13 +573,35 @@ pub(crate) fn join_strategy_reason(query: &JoinQuery) -> &'static str {
         (QueryExpr::Table(_), QueryExpr::Table(_)) => {
             "both sides are structured sources, so the planner prefers the indexed nested-loop family"
         }
-        (QueryExpr::Table(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => {
+        (QueryExpr::Table(_) | QueryExpr::Vector(_), QueryExpr::Graph(_) | QueryExpr::Path(_)) => {
             "the right side expands graph/path state, so the planner keeps a graph lookup join shape"
         }
         _ => {
             "the current canonical runtime only supports the nested-loop family for this join expression pair"
         }
     }
+}
+
+pub(super) fn canonical_join_fields(query: &JoinQuery) -> (&FieldRef, &FieldRef) {
+    let left = &query.on.left_field;
+    let right = &query.on.right_field;
+    if let (
+        QueryExpr::Table(source),
+        FieldRef::TableColumn { table: first, .. },
+        FieldRef::TableColumn { table: second, .. },
+    ) = (query.right.as_ref(), left, right)
+    {
+        let right_name = source.alias.as_deref().unwrap_or(&source.table);
+        // Equality is symmetric. The plan's keys must follow its input order, even
+        // when an earlier join produces the entire left input.
+        if first == right_name
+            && second != right_name
+            && join_expr_exposes_field_table(query.left.as_ref(), second)
+        {
+            return (right, left);
+        }
+    }
+    (left, right)
 }
 
 pub(crate) fn field_ref_canonical_string(field: &FieldRef) -> String {
@@ -719,6 +743,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         })
     }
 

@@ -8,4 +8,4 @@ Stored fields use `GENERATED ALWAYS AS (...) STORED`; column validations use
 `CHECK (...)`. Generated inputs are recomputed from the final row. CHECK accepts
 NULL, so use NOT NULL where a value is mandatory. Functions and virtual generated
 fields are not supported by this first slice. See the implementation ledger in
-`docs/architecture/multimodel-building-block-program.md` for outstanding work.
+`docs/legacy/architecture/multimodel-building-block-program.md` for outstanding work.

@@ -7,7 +7,7 @@
 
 use super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
 use super::error::StoreError;
-use super::manager::ManagerConfig;
+use super::manager::{ManagerConfig, SegmentManager};
 use super::metadata::Metadata;
 use super::resident_store::ResidentStore;
 use super::snapshot::{visit_snapshot, SnapshotVisitor};
@@ -53,6 +53,7 @@ impl ResidentStore {
             auto_index_refs: bool,
             max_cross_refs: usize,
             source_names: HashMap<String, (String, bool)>,
+            manager: Option<std::sync::Arc<SegmentManager>>,
         }
         impl SnapshotVisitor for Restore<'_> {
             fn collection(&mut self, name: &str) -> Result<(), String> {
@@ -79,30 +80,29 @@ impl ResidentStore {
                     self.source_names
                         .insert(canonical.to_owned(), (name.to_owned(), entity_count > 0));
                 }
-                self.store
-                    .get_or_create_collection(canonical, self.manager_config);
+                self.manager = Some(
+                    self.store
+                        .get_or_create_collection(canonical, self.manager_config),
+                );
                 Ok(())
             }
 
             fn entity(
                 &mut self,
-                collection: &str,
+                _collection: &str,
                 entity: UnifiedEntity,
                 metadata: Option<Metadata>,
             ) -> Result<(), String> {
+                let manager = self
+                    .manager
+                    .as_ref()
+                    .expect("collection header precedes entities");
                 let id = entity.id;
                 self.store
-                    .restore_snapshot_entity(
-                        collection,
-                        entity,
-                        self.manager_config,
-                        self.auto_index_refs,
-                    )
+                    .restore_snapshot_entity(manager, entity, self.auto_index_refs)
                     .map_err(|err| err.to_string())?;
                 if let Some(metadata) = metadata {
-                    if let Some(manager) = self.store.get_collection(collection) {
-                        let _ = manager.set_metadata(id, metadata);
-                    }
+                    let _ = manager.set_metadata(id, metadata);
                 }
                 Ok(())
             }
@@ -152,8 +152,13 @@ impl ResidentStore {
                 auto_index_refs,
                 max_cross_refs,
                 source_names: HashMap::new(),
+                manager: None,
             },
         )?;
+        store.foreign_keys_required.store(
+            version == reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION,
+            std::sync::atomic::Ordering::Release,
+        );
         Ok((store, version))
     }
 
@@ -161,14 +166,12 @@ impl ResidentStore {
     /// stored sequence instead of assigning one from snapshot iteration order.
     fn restore_snapshot_entity(
         &self,
-        collection: &str,
+        manager: &SegmentManager,
         mut entity: UnifiedEntity,
-        manager_config: &ManagerConfig,
         auto_index_refs: bool,
     ) -> Result<EntityId, StoreError> {
-        let collection = super::system_collection_names::canonical_or_self(collection);
+        let collection = manager.collection();
         entity.canonicalize_system_collection_names();
-        let manager = self.get_or_create_collection(collection, manager_config);
         if entity.id.raw() == 0 {
             entity.id = self.next_entity_id();
         } else {
@@ -190,7 +193,7 @@ impl ResidentStore {
             EntityKind::GraphNode(node) => Some(node.label.clone()),
             _ => None,
         };
-        let id = manager.restore_snapshot_entity(entity)?;
+        let id = manager.restore_private_snapshot_entity(entity)?;
         if let Some(label) = graph_label {
             self.update_graph_label_index(collection, &label, id);
         }
@@ -203,11 +206,27 @@ impl ResidentStore {
     /// publication fence and supplies pending/aborted xid exclusions. The
     /// format-publication hook retains the native position before the footer,
     /// while collection/reference read guards still protect the captured image.
-    #[allow(clippy::cast_possible_truncation)] // Preserve native count encoding.
     pub fn snapshot_bytes(
         &self,
         pending_versions: &HashSet<EntityId>,
         excluded_xids: &HashSet<u64>,
+        before_footer: impl FnOnce(),
+    ) -> Vec<u8> {
+        self.snapshot_bytes_with_compression(
+            pending_versions,
+            excluded_xids,
+            |_| None,
+            before_footer,
+        )
+    }
+
+    /// Resolve optional compression once per collection, before scanning rows.
+    #[allow(clippy::cast_possible_truncation)] // Preserve native count encoding.
+    pub fn snapshot_bytes_with_compression(
+        &self,
+        pending_versions: &HashSet<EntityId>,
+        excluded_xids: &HashSet<u64>,
+        select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
         before_footer: impl FnOnce(),
     ) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -224,40 +243,66 @@ impl ResidentStore {
         reddb_file::encode_native_dump_count(&mut buf, collections.len() as u32);
 
         let fv = reddb_file::STORE_VERSION_CURRENT;
-        for (name, manager) in collections.iter() {
+        let mut compact = false;
+        let mut ordered: Vec<_> = collections.iter().collect();
+        ordered.sort_unstable_by_key(|(name, _)| *name);
+        for (name, manager) in ordered {
             let name = super::system_collection_names::canonical_or_self(name);
-            // Get all entities from this collection
-            let entities = manager.query_all(|entity| {
-                if pending_versions.contains(&entity.id) {
-                    return false;
+            let dense_rows = select(name);
+            // Keep the first-use dictionary and record order stable across reconstruction.
+            let mut names = reddb_file::native_store::SnapshotNamesWriter::default();
+            let schema = manager.column_schema();
+            let mut records = Vec::new();
+            let mut count = 0u32;
+            manager.for_each_entity_with_metadata_in_id_order(|entity, metadata| {
+                if pending_versions.contains(&entity.id) || excluded_xids.contains(&entity.xmin) {
+                    return true;
                 }
-                !excluded_xids.contains(&entity.xmin)
-            });
-            reddb_file::encode_native_dump_collection_header(&mut buf, name, entities.len() as u32);
-
-            // V7+: serialize entity+metadata as a length-prefixed record.
-            // Each record: [u32 len][serialize_entity_record bytes]
-            for mut entity in entities {
-                entity.retain_branch_deletions(|xid| !excluded_xids.contains(&xid));
-                // Unfinished and rolled-back deletions cannot become committed
-                // tombstones when recovery reconstructs the xid floor.
-                if excluded_xids.contains(&entity.xmax) {
-                    entity.xmax = 0;
+                let mut entity = std::borrow::Cow::Borrowed(entity);
+                if let Some(schema) = &schema {
+                    if entity
+                        .data
+                        .as_row()
+                        .is_some_and(|r| r.named.is_none() && r.schema.is_none())
+                    {
+                        if let EntityData::Row(row) = &mut entity.to_mut().data {
+                            row.schema = Some(schema.clone());
+                        }
+                    }
                 }
-                if entity.cross_refs().iter().any(|reference| {
-                    hidden_graph_ids.contains(&reference.source)
-                        || hidden_graph_ids.contains(&reference.target)
+                if !excluded_xids.is_empty() {
+                    entity
+                        .to_mut()
+                        .retain_branch_deletions(|xid| !excluded_xids.contains(&xid));
+                    if excluded_xids.contains(&entity.xmax) {
+                        entity.to_mut().xmax = 0;
+                    }
+                }
+                if entity.cross_refs().iter().any(|r| {
+                    hidden_graph_ids.contains(&r.source) || hidden_graph_ids.contains(&r.target)
                 }) {
-                    entity.cross_refs_mut().retain(|reference| {
-                        !hidden_graph_ids.contains(&reference.source)
-                            && !hidden_graph_ids.contains(&reference.target)
+                    entity.to_mut().cross_refs_mut().retain(|r| {
+                        !hidden_graph_ids.contains(&r.source)
+                            && !hidden_graph_ids.contains(&r.target)
                     });
                 }
-                let metadata = manager.get_metadata(entity.id);
-                let record =
-                    super::metadata_codec::serialize_entity_record(&entity, metadata.as_ref(), fv);
-                reddb_file::encode_native_dump_entity_record(&mut buf, &record);
-            }
+                let record = super::metadata_codec::serialize_paged_entity_record_with_compression(
+                    &entity,
+                    metadata.as_ref(),
+                    fv,
+                    dense_rows.as_ref().and_then(|select| select(&entity)),
+                );
+                compact = compact
+                    || record.starts_with(b"RER2")
+                    || super::entity_codec::required_file_capabilities(&entity)
+                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
+                        != 0;
+                names.write_record(&mut records, &record);
+                count += 1;
+                true
+            });
+            reddb_file::encode_native_dump_collection_header(&mut buf, name, count);
+            buf.extend_from_slice(&records);
         }
 
         // Write cross-references
@@ -276,7 +321,9 @@ impl ResidentStore {
             .sum();
         reddb_file::encode_native_dump_count(&mut buf, total_refs as u32);
 
-        for (source_id, refs) in cross_refs.iter() {
+        let mut ordered_refs: Vec<_> = cross_refs.iter().collect();
+        ordered_refs.sort_unstable_by_key(|(source, _)| source.raw());
+        for (source_id, refs) in ordered_refs {
             if hidden_graph_ids.contains(source_id) {
                 continue;
             }
@@ -304,7 +351,71 @@ impl ResidentStore {
 
         before_footer();
 
+        let envelope = if self
+            .foreign_keys_required
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
+        } else if compact {
+            reddb_file::native_store::COMPACT_SNAPSHOT_VERSION
+        } else {
+            fv
+        };
+        buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(envelope));
+        let mut buf = reddb_file::compress_native_store_snapshot_if_smaller(buf, envelope);
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reddb_types::Value;
+
+    #[test]
+    fn snapshot_is_stable_after_restoring_collections_and_sealed_rows() {
+        let store = ResidentStore::new();
+        let config = ManagerConfig::default();
+        for (name, ids) in [("z", [6, 2, 4]), ("a", [5, 1, 3])] {
+            let manager = store.get_or_create_collection(name, &config);
+            for id in ids {
+                let mut e =
+                    UnifiedEntity::table_row(EntityId::new(id), name, id, vec![Value::Integer(7)]);
+                e.ensure_table_logical_id();
+                manager.insert(e).expect("insert");
+            }
+        }
+        for id in [6, 2, 4] {
+            store
+                .add_cross_ref_in_memory(
+                    "z",
+                    EntityId::new(id),
+                    "a",
+                    EntityId::new(1),
+                    RefType::RelatedTo,
+                    1.0,
+                    8,
+                    |_| Ok(()),
+                )
+                .expect("cross-reference");
+        }
+        let encode = |s: &ResidentStore| s.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
+        let recover = |b: &[u8]| {
+            ResidentStore::from_snapshot(b, &config, true, 8)
+                .expect("restore")
+                .0
+        };
+        store
+            .get_collection("z")
+            .expect("collection")
+            .seal_current()
+            .expect("seal");
+        let canonical = encode(&store);
+        for _ in 0..3 {
+            let restored = recover(&canonical);
+            assert_eq!(restored.cross_refs.read().len(), 3);
+            assert_eq!(encode(&restored), canonical);
+        }
     }
 }

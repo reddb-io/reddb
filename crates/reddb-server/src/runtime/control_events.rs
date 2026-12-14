@@ -72,6 +72,11 @@ pub enum EventKind {
     /// A password login was refused (unknown principal, disabled account,
     /// wrong password). The reason stays generic on purpose.
     AuthLoginFailed,
+    /// Repeated failed logins started a source ban or an account lock. One
+    /// event per ban (rate-limited), never one per refused attempt.
+    AuthLoginBan,
+    /// An operator lifted login bans through the admin API.
+    AuthLoginBanRelease,
     /// The server booted with authentication disabled (`--no-auth` /
     /// `--dev`).
     AuthDisabled,
@@ -111,6 +116,8 @@ impl EventKind {
             Self::PolicyBreakGlass => "policy.break_glass",
             Self::AuthLogin => "auth.login",
             Self::AuthLoginFailed => "auth.login_failed",
+            Self::AuthLoginBan => "auth.login_ban",
+            Self::AuthLoginBanRelease => "auth.login_ban_release",
             Self::AuthDisabled => "auth.disabled",
         }
     }
@@ -300,13 +307,26 @@ impl ControlEventConfig {
 /// unified entity API. The collection is created on construction if
 /// it doesn't already exist (idempotent across re-opens).
 pub struct RuntimeLedger {
-    store: Arc<UnifiedStore>,
+    store: parking_lot::RwLock<Option<Arc<UnifiedStore>>>,
 }
 
 impl RuntimeLedger {
     pub fn new(store: Arc<UnifiedStore>) -> Self {
         let _ = store.get_or_create_collection(CONTROL_EVENTS_COLLECTION);
-        Self { store }
+        Self {
+            store: parking_lot::RwLock::new(Some(store)),
+        }
+    }
+
+    /// Release the pinned store reference before a Windows database-file swap.
+    pub fn detach_store(&self) {
+        *self.store.write() = None;
+    }
+
+    /// Rebind to a freshly swapped [`UnifiedStore`] after online rebootstrap.
+    pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
+        let _ = store.get_or_create_collection(CONTROL_EVENTS_COLLECTION);
+        *self.store.write() = Some(store);
     }
 }
 
@@ -391,11 +411,16 @@ impl ControlEventLedger for RuntimeLedger {
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(named),
+                named: Some(Box::new(named)),
                 schema: None,
             }),
         );
-        self.store
+        let store = self
+            .store
+            .read()
+            .clone()
+            .ok_or_else(|| ControlEventError::Persistence("store swapping".into()))?;
+        store
             .insert_auto(CONTROL_EVENTS_COLLECTION, entity)
             .map_err(|e| ControlEventError::Persistence(e.to_string()))?;
         Ok(EventId(id))

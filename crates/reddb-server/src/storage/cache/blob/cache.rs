@@ -675,14 +675,14 @@ impl AtomicStats {
 /// family touch L2 only on rehydrate / delete paths.
 pub struct BlobCache {
     config: BlobCacheConfig,
-    internal_store: Option<Arc<crate::storage::UnifiedStore>>,
+    internal_store: RwLock<Option<Arc<crate::storage::UnifiedStore>>>,
     shards: Vec<RwLock<Shard>>,
     namespaces: RwLock<HashSet<String>>,
     namespace_generations: RwLock<HashMap<String, u64>>,
     pending_namespace_fences: RwLock<HashSet<String>>,
     tag_index: RwLock<HashMap<ScopedLabel, HashSet<BlobCacheKey>>>,
     dependency_index: RwLock<HashMap<ScopedLabel, HashSet<BlobCacheKey>>>,
-    l2: Option<Arc<dyn BlobCacheL2Backend>>,
+    l2: RwLock<Option<Arc<dyn BlobCacheL2Backend>>>,
     bytes_in_use: AtomicUsize,
     namespace_bytes_in_use: RwLock<HashMap<String, usize>>,
     sweep_shard_cursor: AtomicUsize,
@@ -758,14 +758,14 @@ impl BlobCache {
             .collect();
         Ok(Self {
             config,
-            internal_store,
+            internal_store: RwLock::new(internal_store),
             shards,
             namespaces: RwLock::new(HashSet::new()),
             namespace_generations: RwLock::new(HashMap::new()),
             pending_namespace_fences: RwLock::new(HashSet::new()),
             tag_index: RwLock::new(HashMap::new()),
             dependency_index: RwLock::new(HashMap::new()),
-            l2,
+            l2: RwLock::new(l2),
             bytes_in_use: AtomicUsize::new(0),
             namespace_bytes_in_use: RwLock::new(HashMap::new()),
             sweep_shard_cursor: AtomicUsize::new(0),
@@ -789,6 +789,49 @@ impl BlobCache {
         self.config.l2_path.as_deref()
     }
 
+    #[inline]
+    fn l2_handle(&self) -> Option<Arc<dyn BlobCacheL2Backend>> {
+        self.l2.read().as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    fn internal_store_handle(&self) -> Option<Arc<crate::storage::UnifiedStore>> {
+        self.internal_store.read().as_ref().map(Arc::clone)
+    }
+
+    /// Detach the internal store L2 backend and clear L1 entries before an
+    /// online rebootstrap database swap so the old `UnifiedStore` can drop.
+    pub(crate) fn detach_internal_l2(&self) {
+        *self.l2.write() = None;
+        *self.internal_store.write() = None;
+        for shard in &self.shards {
+            *shard.write() = Shard::new();
+        }
+        self.bytes_in_use.store(0, Ordering::Release);
+        self.namespaces.write().clear();
+        self.namespace_generations.write().clear();
+        self.pending_namespace_fences.write().clear();
+        self.tag_index.write().clear();
+        self.dependency_index.write().clear();
+        self.namespace_bytes_in_use.write().clear();
+    }
+
+    /// Rebind the internal L2 backend to a freshly swapped `UnifiedStore` after
+    /// online rebootstrap.
+    pub(crate) fn rebind_internal_l2(
+        &self,
+        store: Arc<crate::storage::UnifiedStore>,
+    ) -> Result<(), CacheError> {
+        let l2 = (self.config.l2_bytes_max > 0)
+            .then(|| StoreBlobCacheL2::open(Arc::clone(&store), self.config.l2_bytes_max))
+            .transpose()?
+            .map(|backend| Arc::new(backend) as Arc<dyn BlobCacheL2Backend>);
+        let internal_store = l2.as_ref().map(|_| store);
+        *self.l2.write() = l2;
+        *self.internal_store.write() = internal_store;
+        Ok(())
+    }
+
     pub fn put(
         &self,
         namespace: impl Into<String>,
@@ -809,7 +852,8 @@ impl BlobCache {
         let key = BlobCacheKey::new(namespace.clone(), key);
         self.validate_blob_size(input.bytes.len(), input.policy)?;
         self.validate_metadata(&input.content_metadata)?;
-        let compressed = if self.l2.is_some() {
+        let l2_backend = self.l2_handle();
+        let compressed = if l2_backend.is_some() {
             // Compress before the store publication fence. The result is not
             // visible until the fenced publication below, so CPU-heavy zstd
             // work must not serialize unrelated database writes.
@@ -831,8 +875,8 @@ impl BlobCache {
         // store's publication fence before any Blob Cache lock so database
         // writes that invalidate the cache cannot form an AB/BA cycle with a
         // concurrent cache publication. The standalone L2 has no such fence.
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         self.ensure_namespace(&namespace)?;
@@ -841,7 +885,7 @@ impl BlobCache {
         let dependencies = input.dependencies.clone();
 
         let shard_idx = self.shard_index(&key);
-        if self.l2.is_some() {
+        if l2_backend.is_some() {
             self.check_version(
                 &self.shards[shard_idx].read(),
                 &key,
@@ -875,7 +919,7 @@ impl BlobCache {
             namespace_generation,
         )?;
         shard.clear_l2_hit_marker(&key);
-        if let Some(l2) = &self.l2 {
+        if let Some(l2) = l2_backend.as_ref() {
             let old_l2_size = l2.record_size(&key);
             let compressed = compressed.expect("L2 payload prepared before publication");
             match l2.put(&key, &entry, old_l2_size, compressed) {
@@ -955,7 +999,7 @@ impl BlobCache {
                 let cache_key = BlobCacheKey::new(namespace, key);
                 self.record_removed_entry(&cache_key, &entry);
                 drop(shard);
-                if let Some(l2) = &self.l2 {
+                if let Some(l2) = self.l2_handle() {
                     l2.delete_key(&cache_key);
                 }
                 self.stats.expirations.fetch_add(1, Ordering::Relaxed);
@@ -966,7 +1010,7 @@ impl BlobCache {
                 let cache_key = BlobCacheKey::new(namespace, key);
                 self.record_removed_entry(&cache_key, &entry);
                 drop(shard);
-                if let Some(l2) = &self.l2 {
+                if let Some(l2) = self.l2_handle() {
                     l2.delete_key(&cache_key);
                 }
                 self.stats.expirations.fetch_add(1, Ordering::Relaxed);
@@ -988,7 +1032,7 @@ impl BlobCache {
                     // Async path: do the L2 read (we owe the bytes to the
                     // caller right now) but defer the L1 install onto the
                     // worker pool. Caller does not pay promotion bookkeeping.
-                    if let Some(l2) = self.l2.as_ref() {
+                    if let Some(l2) = self.l2_handle() {
                         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
                             let hit = entry.hit();
                             if self.should_promote_l2_hit(&cache_key, shard_idx) {
@@ -1074,8 +1118,8 @@ impl BlobCache {
         expires_at_unix_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<bool, CacheError> {
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         if !self.namespace_exists(namespace) {
@@ -1086,7 +1130,7 @@ impl BlobCache {
         let shard_index = self.shard_index(&cache_key);
         let mut shard = self.shards[shard_index].write();
         let l1_live = shard.can_update_expiry(&cache_key, now_ms, namespace_generation);
-        let l2_updated = match &self.l2 {
+        let l2_updated = match self.l2_handle() {
             Some(l2) => {
                 l2.update_expiry(&cache_key, namespace_generation, now_ms, expires_at_unix_ms)?
             }
@@ -1111,7 +1155,7 @@ impl BlobCache {
                 let cache_key = BlobCacheKey::new(namespace, key);
                 self.record_removed_entry(&cache_key, &entry);
                 drop(shard);
-                if let Some(l2) = &self.l2 {
+                if let Some(l2) = self.l2_handle() {
                     l2.delete_key(&cache_key);
                 }
                 self.stats.expirations.fetch_add(1, Ordering::Relaxed);
@@ -1122,7 +1166,7 @@ impl BlobCache {
                 let cache_key = BlobCacheKey::new(namespace, key);
                 self.record_removed_entry(&cache_key, &entry);
                 drop(shard);
-                if let Some(l2) = &self.l2 {
+                if let Some(l2) = self.l2_handle() {
                     l2.delete_key(&cache_key);
                 }
                 self.stats.expirations.fetch_add(1, Ordering::Relaxed);
@@ -1139,7 +1183,7 @@ impl BlobCache {
             }
             Lookup::Miss => {
                 drop(shard);
-                let Some(l2) = self.l2.as_ref() else {
+                let Some(l2) = self.l2_handle() else {
                     self.stats.misses.fetch_add(1, Ordering::Relaxed);
                     return CachePresence::Absent;
                 };
@@ -1165,8 +1209,8 @@ impl BlobCache {
     /// future contract; callers that need cross-node coherence must rely on the
     /// underlying write reaching each node and triggering local eviction there.
     pub fn invalidate_key(&self, namespace: &str, key: &str) -> usize {
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         if !self.namespace_exists(namespace) {
@@ -1183,8 +1227,7 @@ impl BlobCache {
             1
         } else {
             drop(shard);
-            self.l2
-                .as_ref()
+            self.l2_handle()
                 .and_then(|l2| l2.delete_key(&cache_key))
                 .map(|_| {
                     self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -1196,8 +1239,8 @@ impl BlobCache {
 
     /// Node-local invalidation for keys with a namespace-local prefix.
     pub fn invalidate_prefix(&self, namespace: &str, prefix: &str) -> usize {
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         if !self.namespace_exists(namespace) {
@@ -1218,8 +1261,7 @@ impl BlobCache {
         }
 
         let l2_count = self
-            .l2
-            .as_ref()
+            .l2_handle()
             .map_or(0, |l2| l2.delete_prefix(namespace, prefix));
         if l2_count > count {
             self.stats
@@ -1294,8 +1336,13 @@ impl BlobCache {
     }
 
     pub(crate) fn try_invalidate_namespace(&self, namespace: &str) -> Result<bool, CacheError> {
-        let _publication = self
-            .internal_store
+        if !self.namespace_exists(namespace)
+            && !self.pending_namespace_fences.read().contains(namespace)
+        {
+            return Ok(false);
+        }
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         if !self.namespace_exists(namespace)
@@ -1308,7 +1355,7 @@ impl BlobCache {
         let generation = generations.entry(namespace.to_string()).or_insert(current);
         *generation = generation.saturating_add(1);
         self.namespace_flush_epoch.fetch_add(1, Ordering::Release);
-        let persisted = if let Some(l2) = &self.l2 {
+        let persisted = if let Some(l2) = self.l2_handle() {
             l2.invalidate_namespace(namespace, *generation)
         } else {
             Ok(())
@@ -1327,13 +1374,13 @@ impl BlobCache {
     pub fn ram_bytes_in_use(&self) -> u64 {
         let l1 = self.bytes_in_use.load(Ordering::Relaxed) as u64;
         let l2 = self
-            .l2
-            .as_ref()
+            .l2_handle()
             .map_or(0, |l2| l2.resident_metadata_bytes());
         l1.saturating_add(l2)
     }
 
     pub fn stats(&self) -> BlobCacheStats {
+        let l2 = self.l2_handle();
         BlobCacheStats {
             hits: self.stats.hits.load(Ordering::Relaxed),
             misses: self.stats.misses.load(Ordering::Relaxed),
@@ -1347,16 +1394,15 @@ impl BlobCache {
             bytes_in_use: self.bytes_in_use.load(Ordering::Relaxed),
             l1_bytes_max: self.config.l1_bytes_max,
             namespace_bytes_max: self.config.namespace_bytes_max,
-            l2_bytes_in_use: self.l2.as_ref().map_or(0, |l2| l2.stats_bytes_in_use()),
+            l2_bytes_in_use: l2.as_ref().map_or(0, |l2| l2.stats_bytes_in_use()),
             l2_bytes_max: self.config.l2_bytes_max,
             l2_full_rejections: self.stats.l2_full_rejections.load(Ordering::Relaxed),
-            l2_metadata_reads: self.l2.as_ref().map_or(0, |l2| l2.stats_metadata_reads()),
-            l2_negative_skips: self.l2.as_ref().map_or(0, |l2| l2.stats_negative_skips()),
-            synopsis_metadata_reads: self
-                .l2
+            l2_metadata_reads: l2.as_ref().map_or(0, |l2| l2.stats_metadata_reads()),
+            l2_negative_skips: l2.as_ref().map_or(0, |l2| l2.stats_negative_skips()),
+            synopsis_metadata_reads: l2
                 .as_ref()
                 .map_or(0, |l2| l2.stats_synopsis_metadata_reads()),
-            synopsis_bytes: self.l2.as_ref().map_or(0, |l2| l2.stats_synopsis_bytes()),
+            synopsis_bytes: l2.as_ref().map_or(0, |l2| l2.stats_synopsis_bytes()),
             namespaces: self.namespaces.read().len(),
             max_namespaces: self.config.max_namespaces,
             promotion_queued: self
@@ -1375,22 +1421,16 @@ impl BlobCache {
                 .promotion_pool
                 .get()
                 .map_or(0, |p| p.metrics().queue_depth),
-            l2_compression_original_bytes: self
-                .l2
+            l2_compression_original_bytes: l2
                 .as_ref()
                 .map_or(0, |l2| l2.stats_compression_original_bytes()),
-            l2_compression_stored_bytes: self
-                .l2
+            l2_compression_stored_bytes: l2
                 .as_ref()
                 .map_or(0, |l2| l2.stats_compression_stored_bytes()),
-            l2_compression_skipped_total: self
-                .l2
+            l2_compression_skipped_total: l2
                 .as_ref()
                 .map_or(0, |l2| l2.stats_compression_skipped_total()),
-            l2_bytes_saved_total: self
-                .l2
-                .as_ref()
-                .map_or(0, |l2| l2.stats_bytes_saved_total()),
+            l2_bytes_saved_total: l2.as_ref().map_or(0, |l2| l2.stats_bytes_saved_total()),
             l1_stale_serves_total: self.stats.l1_stale_serves.load(Ordering::Relaxed),
             l1_idle_evicts_total: self.stats.l1_idle_evicts.load(Ordering::Relaxed),
         }
@@ -1407,8 +1447,8 @@ impl BlobCache {
         entries_limit: Option<usize>,
         millis_limit: Option<u32>,
     ) -> BlobCacheSweepOutcome {
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         let started = Instant::now();
@@ -1494,11 +1534,11 @@ impl BlobCache {
         entries_limit: usize,
         millis_limit: Option<u32>,
     ) -> BlobCacheSweepOutcome {
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
-        let Some(l2) = &self.l2 else {
+        let Some(l2) = self.l2_handle() else {
             return BlobCacheSweepOutcome {
                 completed: true,
                 ..BlobCacheSweepOutcome::default()
@@ -1515,9 +1555,10 @@ impl BlobCache {
     }
 
     fn record_sweep(&self, sweep: ShardSweep, outcome: &mut BlobCacheSweepOutcome) {
+        let l2 = self.l2_handle();
         for (key, entry, _) in &sweep.removed {
             self.record_removed_entry(key, entry);
-            if let Some(l2) = &self.l2 {
+            if let Some(l2) = l2.as_ref() {
                 l2.delete_key(key);
             }
         }
@@ -1619,16 +1660,14 @@ impl BlobCache {
 
     #[cfg(test)]
     fn inject_l2_fault_after_blob_write_once(&self) {
-        self.l2
-            .as_ref()
+        self.l2_handle()
             .expect("L2 enabled")
             .inject_fault_after_blob_write_once();
     }
 
     #[cfg(test)]
     fn inject_l2_synopsis_maybe_present(&self, namespace: &str, key: &str) {
-        self.l2
-            .as_ref()
+        self.l2_handle()
             .expect("L2 enabled")
             .inject_synopsis_maybe_present(namespace, key);
     }
@@ -1643,7 +1682,7 @@ impl BlobCache {
         key: &str,
         payload: &[u8],
     ) -> Result<(), CacheError> {
-        let l2 = self.l2.as_ref().expect("L2 enabled");
+        let l2 = self.l2_handle().expect("L2 enabled");
         let cache_key = BlobCacheKey::new(namespace, key);
         l2.inject_v1_entry(&cache_key, payload)
     }
@@ -1686,12 +1725,12 @@ impl BlobCache {
         namespace_generation: u64,
         shard_idx: usize,
     ) -> Option<BlobCacheHit> {
-        let l2 = self.l2.as_ref()?;
+        let l2 = self.l2_handle()?;
         let epoch = l2.publication_epoch();
         let entry = l2.get(key, now_ms, namespace_generation)?;
         let hit = entry.hit();
         if self.should_promote_l2_hit(key, shard_idx) {
-            self.do_l1_promotion_sync(key, entry, shard_idx, epoch);
+            self.do_l1_promotion_sync(key, entry, shard_idx, &l2, epoch);
         }
         Some(hit)
     }
@@ -1706,7 +1745,14 @@ impl BlobCache {
     }
 
     /// Install a decoded L2 hit for the synchronous or worker promotion path.
-    fn do_l1_promotion_sync(&self, key: &BlobCacheKey, entry: Entry, shard_idx: usize, epoch: u64) {
+    fn do_l1_promotion_sync(
+        &self,
+        key: &BlobCacheKey,
+        entry: Entry,
+        shard_idx: usize,
+        source: &Arc<dyn BlobCacheL2Backend>,
+        epoch: u64,
+    ) {
         #[cfg(test)]
         if let Some(hook) = PROMOTION_DECODED_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -1714,15 +1760,20 @@ impl BlobCache {
         // An overlapping GET may return the old bytes, but must never install
         // them after a replacement, TTL change, or invalidation. Promotion is
         // optional; skip it if a publication is in flight.
-        let publication = if let Some(store) = &self.internal_store {
+        // Keep detach/rebind from swapping the L2 between validation and install.
+        let backend = self.l2.read();
+        if backend
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, source))
+        {
+            return;
+        }
+        let store = self.internal_store_handle();
+        let publication = if let Some(store) = &store {
             let Some(guard) = store.vault_publication_lock.try_lock() else {
                 return;
             };
-            if self
-                .l2
-                .as_ref()
-                .is_none_or(|l2| l2.publication_epoch() != epoch)
-            {
+            if source.publication_epoch() != epoch {
                 return;
             }
             Some(guard)
@@ -1746,6 +1797,7 @@ impl BlobCache {
         }
         drop(shard);
         drop(publication);
+        drop(backend);
         self.evict_namespace_until_within_budget(&key.namespace, shard_idx);
         self.evict_until_within_budget(shard_idx);
     }
@@ -1757,8 +1809,7 @@ impl BlobCache {
     /// present at L2 (silently treated as a no-op upstream).
     fn promote_from_l2(&self, req: &PromotionRequest) -> Result<(), String> {
         let l2 = self
-            .l2
-            .as_ref()
+            .l2_handle()
             .ok_or_else(|| "promotion executor invoked without L2 configured".to_string())?;
         let cache_key = BlobCacheKey::new(req.namespace.as_str(), req.key.as_str());
         let now_ms = unix_now_ms();
@@ -1766,7 +1817,7 @@ impl BlobCache {
         let epoch = l2.publication_epoch();
         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
             let shard_idx = self.shard_index(&cache_key);
-            self.do_l1_promotion_sync(&cache_key, entry, shard_idx, epoch);
+            self.do_l1_promotion_sync(&cache_key, entry, shard_idx, &l2, epoch);
         }
         Ok(())
     }
@@ -1800,11 +1851,10 @@ impl BlobCache {
         Ok(())
     }
 
-    fn namespace_exists(&self, namespace: &str) -> bool {
+    pub(crate) fn namespace_exists(&self, namespace: &str) -> bool {
         self.namespaces.read().contains(namespace)
             || self
-                .l2
-                .as_ref()
+                .l2_handle()
                 .is_some_and(|l2| l2.has_namespace(namespace))
     }
 
@@ -1813,8 +1863,7 @@ impl BlobCache {
             return generation;
         }
         let Some(generation) = self
-            .l2
-            .as_ref()
+            .l2_handle()
             .and_then(|l2| l2.namespace_generation(namespace))
         else {
             return self
@@ -1902,7 +1951,7 @@ impl BlobCache {
 
     fn record_invalidated_entry(&self, key: &BlobCacheKey, entry: &Entry) {
         self.record_removed_entry(key, entry);
-        if let Some(l2) = &self.l2 {
+        if let Some(l2) = self.l2_handle() {
             l2.delete_key(key);
         }
         self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -1914,8 +1963,8 @@ impl BlobCache {
         labels: &[&str],
         kind: IndexedKind,
     ) -> usize {
-        let _publication = self
-            .internal_store
+        let internal_store = self.internal_store_handle();
+        let _publication = internal_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         if labels.is_empty() || !self.namespace_exists(namespace) {
@@ -1979,8 +2028,7 @@ impl BlobCache {
         // resurrect. Until that format grows label indexes, conservatively
         // flush the remaining L2 namespace while retaining unrelated L1 hits.
         let l2_count = self
-            .l2
-            .as_ref()
+            .l2_handle()
             .map_or(0, |l2| l2.delete_namespace(namespace));
         if l2_count > 0 {
             self.stats

@@ -1,0 +1,252 @@
+{
+  "fixture_rows": 100000,
+  "acknowledged_updates": 1792,
+  "schedule": {
+    "checkpoint-started": {
+      "baseline": {
+        "observed_marker_before_kill": "acknowledged WAL, with no checkpoint requested",
+        "wal_bytes_after_process_kill": 527801,
+        "background_checkpoint_completed_before_kill": false,
+        "verified": "all row values, sampled RID, k1/k2/k4 equality and the k1 range",
+        "k3_probes": {
+          "after_replay": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          },
+          "after_checkpoint": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          }
+        }
+      },
+      "candidate": {
+        "observed_marker_before_kill": "background volume checkpoint started",
+        "wal_bytes_after_process_kill": 527801,
+        "background_checkpoint_completed_before_kill": false,
+        "verified": "all row values, sampled RID, k1/k2/k4 equality and the k1 range",
+        "k3_probes": {
+          "after_replay": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          },
+          "after_checkpoint": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          }
+        }
+      },
+      "k3_probes_match": true
+    },
+    "after-cold-delta": {
+      "baseline": {
+        "observed_marker_before_kill": "checkpoint applied cold delta collection=\"update_bench\"",
+        "wal_bytes_after_process_kill": 44291812,
+        "background_checkpoint_completed_before_kill": false,
+        "verified": "all row values, sampled RID, k1/k2/k4 equality and the k1 range",
+        "k3_probes": {
+          "after_replay": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          },
+          "after_checkpoint": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          }
+        }
+      },
+      "candidate": {
+        "observed_marker_before_kill": "checkpoint applied cold delta collection=\"update_bench\"",
+        "wal_bytes_after_process_kill": 44258848,
+        "background_checkpoint_completed_before_kill": false,
+        "verified": "all row values, sampled RID, k1/k2/k4 equality and the k1 range",
+        "k3_probes": {
+          "after_replay": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          },
+          "after_checkpoint": {
+            "SELECT id FROM update_bench WHERE k3 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = 0": [
+              {
+                "id": 0
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1791": [
+              {
+                "id": 1791
+              }
+            ],
+            "SELECT id FROM update_bench WHERE k3 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [],
+            "SELECT id FROM update_bench WHERE k3 = -99999": [],
+            "SELECT id FROM update_bench WHERE k3 + 0 = -99999": []
+          }
+        }
+      },
+      "k3_probes_match": true
+    }
+  }
+}

@@ -30,7 +30,24 @@
 //! preset* resolve to [`DeployProfile::Cluster`], so the deploy profile is
 //! the single signal this seam reads for "cluster-shaped".
 
+use crate::cluster::ClusterVoterIdentity;
 use crate::storage::DeployProfile;
+
+/// Proof that this node currently holds the fenced ownership lease for the
+/// reserved global system range (`system.global/0`, ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemRangeOwnerProof {
+    pub owner_id: ClusterVoterIdentity,
+    pub term: u64,
+    pub ownership_epoch: u64,
+    pub lease_valid: bool,
+}
+
+impl SystemRangeOwnerProof {
+    pub const fn is_authoritative(&self) -> bool {
+        self.lease_valid && self.term >= 1 && self.ownership_epoch >= 1
+    }
+}
 
 /// The kind of auth bootstrap a boot is requesting, as classified from the
 /// CLI/env contract. Used only to render a precise denial message; the
@@ -116,22 +133,31 @@ pub fn authorize(
     input: AuthBootstrapInput,
     already_completed: bool,
 ) -> Result<BootstrapDisposition, String> {
+    authorize_with_owner_proof(deploy_profile, no_auth, input, already_completed, None)
+}
+
+/// Decide whether a boot may perform auth bootstrap, optionally presenting a
+/// live fenced ownership proof for the reserved global system range
+/// (`system.global/0`, ADR 0058).
+///
+/// When `deploy_profile` is [`DeployProfile::Cluster`] and `no_auth` is false
+/// and `already_completed` is false:
+/// * A valid, non-expired [`SystemRangeOwnerProof`] (`term >= 1`,
+///   `ownership_epoch >= 1`, `lease_valid == true`) authorizes the owner to
+///   run first-boot global auth bootstrap ([`BootstrapDisposition::ProceedLocal`]).
+/// * Absent, expired, or zero-term/zero-epoch proofs fail closed.
+pub fn authorize_with_owner_proof(
+    deploy_profile: DeployProfile,
+    no_auth: bool,
+    input: AuthBootstrapInput,
+    already_completed: bool,
+    owner_proof: Option<&SystemRangeOwnerProof>,
+) -> Result<BootstrapDisposition, String> {
     if already_completed {
-        // The durable completion marker is the authority path's record that
-        // first boot already produced global auth state. Observing it must
-        // never recreate users, reissue the vault, or reapply mutable config
-        // over operator changes — and it must short-circuit the fail-closed
-        // gate, which only guards the *first* write of that state. Duplicate
-        // bootstrap attempts after completion therefore report the existing
-        // completed state idempotently (issue #1230).
         return Ok(BootstrapDisposition::AlreadyComplete);
     }
 
     if no_auth {
-        // `--no-auth` / `--dev` is the last word on auth for this boot
-        // (issue #663). The caller skips every preset/credential path, so
-        // no admin, vault, or bootstrap marker is created — exactly the
-        // cluster development carveout ADR 0058 keeps open.
         return Ok(BootstrapDisposition::SkipDevBypass);
     }
 
@@ -139,20 +165,29 @@ pub fn authorize(
         return Ok(BootstrapDisposition::ProceedLocal);
     }
 
-    // Cluster-shaped, credentialled boot. ADR 0058 requires the reserved
-    // global system range owner — fenced by lease/term + ownership epoch —
-    // before any member may create admins, initialize vault material,
-    // install policy, apply a manifest, or publish the bootstrap-complete
-    // marker. No owner model is implemented, so no member can prove
-    // ownership: fail closed instead of letting a symmetric member create
-    // divergent global auth state.
+    if let Some(proof) = owner_proof {
+        if proof.is_authoritative() {
+            return Ok(BootstrapDisposition::ProceedLocal);
+        }
+        return Err(format!(
+            "cluster bootstrap authority: refusing to run auth bootstrap on a \
+             cluster-shaped boot ({}) — system range owner proof for {} is not \
+             authoritative (term={}, ownership_epoch={}, lease_valid={}).",
+            input.describe(),
+            proof.owner_id,
+            proof.term,
+            proof.ownership_epoch,
+            proof.lease_valid,
+        ));
+    }
+
     Err(format!(
         "cluster bootstrap authority: refusing to run auth bootstrap on a \
          cluster-shaped boot ({}) — no concrete authority owner is available. \
-         The reserved global system range owner (ADR 0058) is not yet \
-         implemented, so no member can prove it is the single writer of \
-         global auth/vault/config/policy state. Use --no-auth / --dev for a \
-         development cluster, or run auth bootstrap on a non-cluster topology.",
+         The reserved global system range owner (ADR 0058) requires a valid \
+         supervisor lease/term proof before creating global auth/vault/config/policy \
+         state. Use --no-auth / --dev for a development cluster, or run auth \
+         bootstrap on a non-cluster topology.",
         input.describe(),
     ))
 }
@@ -225,6 +260,25 @@ pub fn authorize_vault_bootstrap(
     already_completed: bool,
 ) -> Result<VaultBootstrapPlan, String> {
     authorize(deploy_profile, no_auth, input, already_completed).map(plan_vault_bootstrap)
+}
+
+/// Authorize cluster vault first boot using a live fenced `system.global/0`
+/// ownership proof (ADR 0058).
+pub fn authorize_vault_bootstrap_with_owner_proof(
+    deploy_profile: DeployProfile,
+    no_auth: bool,
+    input: AuthBootstrapInput,
+    already_completed: bool,
+    owner_proof: Option<&SystemRangeOwnerProof>,
+) -> Result<VaultBootstrapPlan, String> {
+    authorize_with_owner_proof(
+        deploy_profile,
+        no_auth,
+        input,
+        already_completed,
+        owner_proof,
+    )
+    .map(plan_vault_bootstrap)
 }
 
 #[cfg(test)]
@@ -310,6 +364,75 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("no concrete authority owner"), "got: {err}");
+    }
+
+    #[test]
+    fn cluster_with_valid_system_range_owner_proof_proceeds() {
+        let proof = SystemRangeOwnerProof {
+            owner_id: ClusterVoterIdentity::from_certificate_subject("CN=node-1").unwrap(),
+            term: 2,
+            ownership_epoch: 1,
+            lease_valid: true,
+        };
+        let disposition = authorize_with_owner_proof(
+            DeployProfile::Cluster,
+            false,
+            AuthBootstrapInput::Env,
+            false,
+            Some(&proof),
+        )
+        .expect("valid leased system-range owner must be authorized");
+        assert_eq!(disposition, BootstrapDisposition::ProceedLocal);
+
+        let vault = authorize_vault_bootstrap_with_owner_proof(
+            DeployProfile::Cluster,
+            false,
+            AuthBootstrapInput::Env,
+            false,
+            Some(&proof),
+        )
+        .expect("valid owner vault bootstrap plan");
+        assert_eq!(
+            vault,
+            VaultBootstrapPlan::OpenClusterGlobalStore {
+                consume_secret_inputs: true
+            }
+        );
+    }
+
+    #[test]
+    fn cluster_with_expired_or_zero_epoch_owner_proof_fails_closed() {
+        let owner_id = ClusterVoterIdentity::from_certificate_subject("CN=node-1").unwrap();
+        for bad in [
+            SystemRangeOwnerProof {
+                owner_id: owner_id.clone(),
+                term: 2,
+                ownership_epoch: 1,
+                lease_valid: false,
+            },
+            SystemRangeOwnerProof {
+                owner_id: owner_id.clone(),
+                term: 0,
+                ownership_epoch: 1,
+                lease_valid: true,
+            },
+            SystemRangeOwnerProof {
+                owner_id,
+                term: 2,
+                ownership_epoch: 0,
+                lease_valid: true,
+            },
+        ] {
+            let err = authorize_with_owner_proof(
+                DeployProfile::Cluster,
+                false,
+                AuthBootstrapInput::Env,
+                false,
+                Some(&bad),
+            )
+            .expect_err("non-authoritative proof must fail closed");
+            assert!(err.contains("not authoritative"), "got: {err}");
+        }
     }
 
     #[test]

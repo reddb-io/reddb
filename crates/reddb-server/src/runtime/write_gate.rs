@@ -135,7 +135,11 @@ pub struct WriteGate {
     /// the archive-lag auto-pause path (#519) never touches this — only
     /// the operator can clear an operator-set pin.
     read_only: AtomicBool,
-    role: ReplicationRole,
+    /// Lock-free mirror of `matches!(role, ReplicationRole::Replica { .. })`
+    /// so hot-path `check_consent` / `is_read_only` stay a single atomic load
+    /// while supporting zero-restart hot promotions and demotions.
+    is_replica_role: AtomicBool,
+    role: parking_lot::RwLock<ReplicationRole>,
     lease: AtomicU8,
     lease_deadline: parking_lot::RwLock<Option<std::time::Instant>>,
     /// Issue #519 — engine-managed graceful read-only triggered by
@@ -180,9 +184,11 @@ impl WriteGate {
             }
             ReplicationRole::Standalone => None,
         };
+        let is_replica = matches!(options.replication.role, ReplicationRole::Replica { .. });
         Self {
             read_only: AtomicBool::new(options.read_only),
-            role: options.replication.role.clone(),
+            is_replica_role: AtomicBool::new(is_replica),
+            role: parking_lot::RwLock::new(options.replication.role.clone()),
             lease: AtomicU8::new(LeaseGateState::NotRequired as u8),
             lease_deadline: parking_lot::RwLock::new(None),
             auto_paused: AtomicBool::new(false),
@@ -216,7 +222,7 @@ impl WriteGate {
     /// so forgetting to consult the gate becomes a structural
     /// property — not a discipline question.
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
-        if matches!(self.role, ReplicationRole::Replica { .. }) {
+        if self.is_replica_role.load(Ordering::Acquire) {
             return Err(RedDBError::ReadOnly(format!(
                 "instance is a replica — {} rejected on public surface",
                 kind.label()
@@ -261,7 +267,7 @@ impl WriteGate {
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
             || self.auto_paused.load(Ordering::Acquire)
-            || matches!(self.role, ReplicationRole::Replica { .. })
+            || self.is_replica_role.load(Ordering::Acquire)
             || matches!(self.lease_state(), LeaseGateState::NotHeld)
             || self
                 .ownership
@@ -285,8 +291,21 @@ impl WriteGate {
         self.auto_paused.load(Ordering::Acquire)
     }
 
-    pub fn role(&self) -> &ReplicationRole {
-        &self.role
+    pub fn role(&self) -> ReplicationRole {
+        self.role.read().clone()
+    }
+
+    pub fn is_replica(&self) -> bool {
+        self.is_replica_role.load(Ordering::Acquire)
+    }
+
+    /// Atomically transition the process's live replication role during
+    /// zero-restart hot promotion or demotion.
+    pub fn set_role(&self, new_role: ReplicationRole) {
+        let is_replica = matches!(new_role, ReplicationRole::Replica { .. });
+        let mut guard = self.role.write();
+        *guard = new_role;
+        self.is_replica_role.store(is_replica, Ordering::Release);
     }
 
     /// Issue #826 — borrow the write-admission flow controller. Callers
@@ -464,6 +483,38 @@ impl WriteGate {
         gate.promote_to(new_owner, new_term)
     }
 
+    /// Grant this node durable write ownership of the reserved global system
+    /// range at `new_term` during zero-restart hot promotion (`Replica -> Primary`).
+    /// Transfers catalog ownership (bumping `OwnershipEpoch`) and re-grants
+    /// `LeasedOwner` so subsequent writes on the promoted primary are admitted.
+    pub fn assume_primary_replica_owner(
+        &self,
+        self_owner_subject: &str,
+        new_term: u64,
+    ) -> RedDBResult<()> {
+        let self_owner = node_identity(self_owner_subject)?;
+        let mut guard = self.ownership.write();
+        match guard.as_mut() {
+            Some(gate) => gate.assume_owner(self_owner, new_term),
+            None => {
+                *guard = Some(OwnershipAdmissionGate::primary_replica(
+                    self_owner_subject,
+                    new_term,
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Synchronize the ownership admission gate's term with an adopted durable
+    /// term at boot (e.g. when `FileTermStore` holds a higher term than CLI).
+    pub fn sync_primary_replica_term(&self, term: u64) {
+        let mut guard = self.ownership.write();
+        if let Some(gate) = guard.as_mut() {
+            gate.sync_term(term);
+        }
+    }
+
     pub fn register_primary_replica_hot_mirror(&self, mirror_subject: &str) -> RedDBResult<()> {
         let mirror = node_identity(mirror_subject)?;
         let mut guard = self.ownership.write();
@@ -610,6 +661,71 @@ impl OwnershipAdmissionGate {
             .map_err(|err| RedDBError::Catalog(err.to_string()))?;
         self.current_term = SupervisorTerm::new(new_term);
         Ok(())
+    }
+
+    fn assume_owner(&mut self, self_owner: NodeIdentity, new_term: u64) -> RedDBResult<()> {
+        let current = self
+            .catalog
+            .range(&self.collection, self.range_id)
+            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .clone();
+        let next_range = if current.owner() == &self_owner {
+            current.clone()
+        } else {
+            let previous_owner = current.owner().clone();
+            let replicas: Vec<NodeIdentity> = current
+                .replicas()
+                .iter()
+                .filter(|id| *id != &self_owner)
+                .cloned()
+                .chain(std::iter::once(previous_owner))
+                .collect();
+            let updated = current.transfer_to(self_owner.clone(), replicas);
+            self.catalog
+                .apply_update(updated.clone())
+                .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+            updated
+        };
+        let next_term = SupervisorTerm::new(new_term);
+        let lease = OwnershipLease::grant(
+            next_term,
+            self.collection.clone(),
+            self.range_id,
+            self_owner.clone(),
+            next_range.epoch(),
+            self.now_ms,
+            u64::MAX,
+        );
+        self.node = self_owner;
+        self.current_term = next_term;
+        self.holder = LeasedOwner::with_lease(lease);
+        Ok(())
+    }
+
+    fn sync_term(&mut self, term: u64) {
+        let next_term = SupervisorTerm::new(term);
+        if next_term <= self.current_term {
+            return;
+        }
+        let epoch = self
+            .catalog
+            .range(&self.collection, self.range_id)
+            .map(|range| range.epoch())
+            .unwrap_or_else(OwnershipEpoch::initial);
+        let was_admitted = !self.is_fenced();
+        self.current_term = next_term;
+        if was_admitted {
+            let lease = OwnershipLease::grant(
+                next_term,
+                self.collection.clone(),
+                self.range_id,
+                self.node.clone(),
+                epoch,
+                self.now_ms,
+                u64::MAX,
+            );
+            self.holder = LeasedOwner::with_lease(lease);
+        }
     }
 
     fn register_hot_mirror(&mut self, mirror: NodeIdentity) -> RedDBResult<()> {
@@ -763,9 +879,11 @@ mod tests {
     use super::*;
 
     fn gate(read_only: bool, role: ReplicationRole) -> WriteGate {
+        let is_replica = matches!(role, ReplicationRole::Replica { .. });
         WriteGate {
             read_only: AtomicBool::new(read_only),
-            role,
+            is_replica_role: AtomicBool::new(is_replica),
+            role: parking_lot::RwLock::new(role),
             lease: AtomicU8::new(LeaseGateState::NotRequired as u8),
             lease_deadline: parking_lot::RwLock::new(None),
             auto_paused: AtomicBool::new(false),
@@ -774,6 +892,39 @@ mod tests {
             flow: FlowController::disabled(),
             ownership: parking_lot::RwLock::new(None),
         }
+    }
+
+    #[test]
+    fn hot_promotion_regrants_ownership_and_opens_write_gate_while_demotion_fences() {
+        let g = gate(
+            false,
+            ReplicationRole::Replica {
+                primary_addr: "127.0.0.1:5050".into(),
+            },
+        );
+        g.install_primary_replica_ownership_gate_for_test(DEFAULT_PRIMARY_REPLICA_OWNER, 1);
+        assert!(g.is_replica());
+        assert!(g.is_read_only());
+        assert!(g.check(WriteKind::Dml).is_err());
+
+        g.assume_primary_replica_owner("CN=replica-a,O=reddb", 2)
+            .expect("assume owner");
+        g.set_role(ReplicationRole::Primary);
+        assert!(!g.is_replica());
+        assert!(!g.is_read_only());
+        assert!(g.check(WriteKind::Dml).is_ok());
+        let auth = g.primary_replica_range_authority().expect("authority");
+        assert_eq!(auth.min_term, 2);
+        assert!(auth.min_ownership_epoch >= 1);
+
+        g.set_role(ReplicationRole::Replica {
+            primary_addr: "127.0.0.1:5051".into(),
+        });
+        g.promote_primary_replica_owner("CN=replica-b,O=reddb", 3)
+            .expect("fence old primary");
+        assert!(g.is_replica());
+        assert!(g.is_read_only());
+        assert!(g.check(WriteKind::Dml).is_err());
     }
 
     #[test]
@@ -1011,7 +1162,8 @@ mod tests {
     fn gate_with_flow(soft_target: u64, quorum: crate::replication::QuorumConfig) -> WriteGate {
         WriteGate {
             read_only: AtomicBool::new(false),
-            role: ReplicationRole::Primary,
+            is_replica_role: AtomicBool::new(false),
+            role: parking_lot::RwLock::new(ReplicationRole::Primary),
             lease: AtomicU8::new(LeaseGateState::NotRequired as u8),
             lease_deadline: parking_lot::RwLock::new(None),
             auto_paused: AtomicBool::new(false),

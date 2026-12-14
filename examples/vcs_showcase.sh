@@ -10,7 +10,7 @@
 #   ./examples/vcs_showcase.sh
 #
 # The script never talks to the network — no REST server needed.
-# For the REST variant see docs/guides/git-for-data.md.
+# For the REST variant see docs/legacy/guides/git-for-data.md.
 
 set -euo pipefail
 
@@ -42,7 +42,7 @@ step "0. opt-in: mark demo_users as versioned"
 #   (b) CLI:       red vcs versioned on demo_users
 #   (c) REST:      PUT /collections/{name}/vcs {"versioned": true}
 # Working retroactively is supported — you may run this step any
-# time, even after commits already exist. See docs/vcs/overview.md.
+# time, even after commits already exist. See docs/legacy/vcs/overview.md.
 $RED vcs versioned on demo_users --path "$DB" | sed 's/^/  /'
 $RED vcs versioned list --path "$DB" | sed 's/^/  /'
 

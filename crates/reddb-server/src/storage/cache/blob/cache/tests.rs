@@ -53,8 +53,7 @@ fn slow_l2_promotion_preserves_concurrent_mutations() {
                     // must not delete this newly published row.
                     let old = cache.current_generation("race") - 1;
                     assert!(cache
-                        .l2
-                        .as_ref()
+                        .l2_handle()
                         .unwrap()
                         .get(&BlobCacheKey::new("race", key), unix_now_ms(), old)
                         .is_none());

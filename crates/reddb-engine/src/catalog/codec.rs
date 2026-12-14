@@ -51,6 +51,7 @@ pub fn collection_contract_to_persisted(
         timestamps_enabled: contract.timestamps_enabled,
         context_index_enabled: contract.context_index_enabled,
         metrics_raw_retention_ms: contract.metrics_raw_retention_ms,
+        pg_publications: contract.pg_publications.clone(),
         metrics_rollup_policies: contract.metrics_rollup_policies.clone(),
         metrics_tenant_identity: contract.metrics_tenant_identity.clone(),
         metrics_namespace: contract.metrics_namespace.clone(),
@@ -68,6 +69,7 @@ pub fn collection_contract_to_persisted(
         session_key: contract.session_key.clone(),
         session_gap_ms: contract.session_gap_ms,
         retention_duration_ms: contract.retention_duration_ms,
+        retention_column: contract.retention_column.clone(),
         analytical_storage: contract
             .analytical_storage
             .as_ref()
@@ -124,6 +126,7 @@ pub fn collection_contract_from_persisted(
         timestamps_enabled: contract.timestamps_enabled,
         context_index_enabled: contract.context_index_enabled,
         metrics_raw_retention_ms: contract.metrics_raw_retention_ms,
+        pg_publications: contract.pg_publications,
         metrics_rollup_policies: contract.metrics_rollup_policies,
         metrics_tenant_identity: contract.metrics_tenant_identity,
         metrics_namespace: contract.metrics_namespace,
@@ -141,6 +144,7 @@ pub fn collection_contract_from_persisted(
         session_key: contract.session_key,
         session_gap_ms: contract.session_gap_ms,
         retention_duration_ms: contract.retention_duration_ms,
+        retention_column: contract.retention_column.clone(),
         analytical_storage: contract
             .analytical_storage
             .map(analytical_storage_from_persisted),

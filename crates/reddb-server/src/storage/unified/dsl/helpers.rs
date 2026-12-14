@@ -190,7 +190,7 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
                     }
                 }
             } else if let Some(named) = &row.named {
-                for (k, v) in named {
+                for (k, v) in named.iter() {
                     parts.push(k.clone());
                     if let Value::Text(s) = v {
                         parts.push(s.to_string());

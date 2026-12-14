@@ -23,7 +23,6 @@ use crate::runtime::query_exec::{
 use crate::runtime::RedDBRuntime;
 use crate::storage::unified::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_rql::ast::{Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource};
-use reddb_rql::sql_lowering::effective_table_filter;
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
 use crate::runtime::memory_buffers::{BinaryQueryResponse, GrowingQueryBuffer};
@@ -187,7 +186,7 @@ pub(super) fn execute_direct_scan(
     runtime: &RedDBRuntime,
     tq: &TableQuery,
 ) -> Option<BinaryQueryResponse> {
-    let effective_filter = effective_table_filter(tq);
+    let effective_filter = crate::runtime::query_exec::bound_table_filter(&runtime.db(), tq);
 
     // Defer to execute_query's point-lookup path when WHERE reduces
     // to `rid = N` — that path handles MVCC + error shapes
@@ -198,6 +197,9 @@ pub(super) fn execute_direct_scan(
 
     let db = runtime.db();
     let store = db.store();
+    if db.collection_has_timed_visibility(&tq.table) {
+        return None;
+    }
     let manager = store.get_collection(&tq.table)?;
     let limit = tq.limit.map(|l| l as usize);
     let hard_limit = limit.unwrap_or(usize::MAX);
@@ -832,6 +834,9 @@ fn execute_simple_ordered_complex_select(
 
     let db = runtime.db();
     let store = db.store();
+    if db.collection_has_timed_visibility(&parsed.table) {
+        return None;
+    }
     let manager = store.get_collection(&parsed.table)?;
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());
@@ -989,6 +994,9 @@ where
 {
     let db = runtime.db();
     let store = db.store();
+    if db.collection_has_timed_visibility(table) {
+        return None;
+    }
     let manager = store.get_collection(table)?;
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());
@@ -1479,10 +1487,16 @@ fn entity_wire_value<'a>(
             return Cow::Owned(Value::UnsignedInteger(entity.logical_id().raw()))
         }
         WireColumnSource::CreatedAt => {
-            return Cow::Owned(Value::UnsignedInteger(entity.created_at))
+            if let Some(value) = row.get_field("created_at") {
+                return Cow::Borrowed(value);
+            }
+            return Cow::Owned(Value::UnsignedInteger(entity.created_at));
         }
         WireColumnSource::UpdatedAt => {
-            return Cow::Owned(Value::UnsignedInteger(entity.updated_at))
+            if let Some(value) = row.get_field("updated_at") {
+                return Cow::Borrowed(value);
+            }
+            return Cow::Owned(Value::UnsignedInteger(entity.updated_at));
         }
         WireColumnSource::RowIndexTrusted { index, name } => {
             if row.named.is_none()

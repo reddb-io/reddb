@@ -7,7 +7,6 @@
 -->
 <script lang="ts">
   import type { HTMLAttributes } from "svelte/elements";
-  import { warnDeprecated } from "./deprecation";
   import { statusIndicator } from "./status-indicator.variants";
   import type { Tone } from "./tone";
 
@@ -16,8 +15,6 @@
     label: string;
     /** What the status means: the shared tone vocabulary (ADR 0026). Defaults to `neutral`. */
     tone?: Tone;
-    /** @deprecated Renamed `tone` (ADR 0026); removed next release. */
-    status?: Tone;
     /** Draw the label beside the mark. Hidden labels remain screen-reader text. */
     showLabel?: boolean;
     /** Extra classes, merged over the root slot. */
@@ -27,17 +24,12 @@
   const {
     label,
     tone,
-    status,
     showLabel = true,
     class: className,
     ...rest
   }: Props = $props();
-  const resolvedTone = $derived<Tone>(tone ?? status ?? "neutral");
+  const resolvedTone = $derived<Tone>(tone ?? "neutral");
   const slots = $derived(statusIndicator({ tone: resolvedTone, labelled: showLabel }));
-
-  $effect(() => {
-    if (status !== undefined) warnDeprecated("StatusIndicator", `status="${status}"`, `tone="${status}"`);
-  });
 </script>
 
 <span

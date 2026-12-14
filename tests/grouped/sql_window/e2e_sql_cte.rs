@@ -1,8 +1,7 @@
 //! End-to-end coverage for non-recursive CTEs (#41).
 //!
 //! Verifies that `WITH x AS (...) SELECT ... FROM x` returns the same
-//! rows as the equivalent un-CTE'd query, and that `WITH RECURSIVE`
-//! errors out with a clear message rather than silently misparsing.
+//! rows as the equivalent un-CTE'd query.
 
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -160,24 +159,15 @@ fn explain_renders_cte_marker_node_per_named_cte() {
 }
 
 #[test]
-fn with_recursive_returns_clear_not_implemented_error() {
+fn with_recursive_can_also_name_non_recursive_ctes() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     seed_users(&rt);
 
-    let err = rt
-        .execute_query("WITH RECURSIVE walk AS (SELECT id FROM users) SELECT * FROM walk")
-        .expect_err("recursive CTE should error");
-
-    let msg = format!("{err}");
-    assert!(
-        msg.to_lowercase().contains("recursive"),
-        "error should mention recursive: got `{msg}`"
+    let ids = selected_ids(
+        &rt,
+        "WITH RECURSIVE walk AS (SELECT id FROM users) SELECT id FROM walk ORDER BY id",
     );
-    assert!(
-        msg.to_lowercase().contains("not yet supported")
-            || msg.to_lowercase().contains("not supported"),
-        "error should be a clear not-yet-supported message: got `{msg}`"
-    );
+    assert_eq!(ids, selected_ids(&rt, "SELECT id FROM users ORDER BY id"));
 }
 
 #[test]

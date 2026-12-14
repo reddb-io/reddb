@@ -127,10 +127,12 @@ const DEFAULT_POLICY: BudgetSharePolicy = BudgetSharePolicy {
 
 /// Serverless: boundedness is a survival contract, not a tuning preference
 /// (ADR 0038 §1). A cold function instance has a small budget and a short
-/// life, so the caches shrink and the unnamed reserve doubles to 10%.
+/// life, and live rows are already RAM-resident in `SegmentArena`, so
+/// `page_cache` only needs a modest working set for headers, freelist and
+/// cold paged lookups while the unnamed reserve absorbs slack cleanly.
 const SERVERLESS_POLICY: BudgetSharePolicy = BudgetSharePolicy {
     basis_points: [
-        1_500, // page_cache
+        250,   // page_cache (~6.4 MiB / ~409 pages at 256 MiB serverless budget)
         1_000, // blob_cache_l1
         4_000, // segment_arena
         1_000, // index_memory

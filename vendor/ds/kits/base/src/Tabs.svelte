@@ -4,19 +4,20 @@
   import { tick, type Snippet } from "svelte";
   import { Tabs as Bits } from "bits-ui";
   import Button from "./Button.svelte";
-  import { warnDeprecated } from "./deprecation";
   import { tabs, type TabItem } from "./tabs.variants";
 
   interface Props extends TabsContract {
     /** Called with the newly selected value (ADR 0026's value dialect). */
     onvaluechange?: (value: string) => void;
-    /** @deprecated Renamed `onvaluechange` (ADR 0026); removed next release. */
-    onchange?: (value: string) => void;
     /**
      * Panel content, rendered once per item inside that tab's panel; receives `{ value }`, the
      * tab's value, to choose what to show.
      */
     children?: Snippet<[{ value: string }]>;
+    /** Optional content placed before the tablist, outside its keyboard navigation. */
+    leading?: Snippet;
+    /** Optional actions placed beside the tablist. */
+    actions?: Snippet;
     /** Extra classes, merged over the root slot's own. */
     class?: string;
   }
@@ -28,16 +29,19 @@
     orientation = "horizontal",
     disabled = false,
     followHash = false,
+    size = "sm",
     onvaluechange,
-    onchange,
     children,
+    actions,
+    leading,
     class: className,
+    overflow = "wrap",
     listClass,
     triggerClass,
     contentClass,
   }: Props = $props();
 
-  const styles = tabs();
+  const styles = $derived(tabs({ size, overflow }));
   const ownerId = $props.id();
   let root = $state<HTMLElement>();
   const selected = $derived(
@@ -50,12 +54,7 @@
     if (next === selected) return;
     value = next;
     onvaluechange?.(next);
-    onchange?.(next);
   }
-
-  $effect(() => {
-    if (onchange) warnDeprecated("Tabs", "onchange", "onvaluechange");
-  });
 
   async function selectFragment(): Promise<void> {
     if (!root || !location.hash) return;
@@ -86,6 +85,18 @@
   });
 </script>
 
+{#snippet tabList()}
+  <Bits.List aria-label={label} data-overflow={overflow} class={styles.list({ class: `${actions || leading ? "min-w-0 flex-1 border-b-0" : ""} ${listClass ?? ""}` })}>
+    {#each items as item (item.value)}
+      <Bits.Trigger value={item.value} disabled={item.disabled}>
+        {#snippet child({ props })}
+          <Button {...props} variant="ghost" {size} class={styles.trigger({ class: triggerClass })}>{item.label}</Button>
+        {/snippet}
+      </Bits.Trigger>
+    {/each}
+  </Bits.List>
+{/snippet}
+
 <div
   bind:this={root}
   data-tabs
@@ -101,20 +112,11 @@
     {disabled}
     aria-label={label}
   >
-    <Bits.List aria-label={label} class={styles.list({ class: listClass })}>
-      {#each items as item (item.value)}
-        <Bits.Trigger value={item.value} disabled={item.disabled}>
-          {#snippet child({ props })}
-            <Button
-              {...props}
-              variant="ghost"
-              size="sm"
-              class={styles.trigger({ class: triggerClass })}
-            >{item.label}</Button>
-          {/snippet}
-        </Bits.Trigger>
-      {/each}
-    </Bits.List>
+    {#if actions || leading}
+      <div data-tabs-header class={styles.bar()}>{@render leading?.()}{@render tabList()}{@render actions?.()}</div>
+    {:else}
+      {@render tabList()}
+    {/if}
 
     {#each items as item (item.value)}
       <Bits.Content
