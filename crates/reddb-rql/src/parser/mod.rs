@@ -491,7 +491,7 @@ impl<'a> Parser<'a> {
 
     /// Try to consume an identifier case-insensitively (for keywords not in Token enum)
     pub fn consume_ident_ci(&mut self, expected: &str) -> Result<bool, ParseError> {
-        match self.peek().clone() {
+        match self.peek() {
             Token::Ident(name) if name.eq_ignore_ascii_case(expected) => {
                 self.advance()?;
                 Ok(true)

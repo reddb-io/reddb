@@ -174,23 +174,25 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_recursive_select_term(&mut self) -> Result<QueryExpr, ParseError> {
         self.enter_depth()?;
-        let result = self
-            .parse_select_query_inner()
-            .and_then(|query| self.bind_select_order(query));
+        let result = self.parse_select_query_inner().and_then(|mut query| {
+            self.bind_select_order(&mut query)?;
+            Ok(query)
+        });
         self.exit_depth();
         result
     }
 
     fn parse_select_set_query(&mut self) -> Result<QueryExpr, ParseError> {
-        let first = self.parse_select_query_inner()?;
+        let mut first = self.parse_select_query_inner()?;
         if self.select_set_operator().is_none() {
-            return self.bind_select_order(first);
+            self.bind_select_order(&mut first)?;
+            return Ok(first);
         }
         self.parse_select_set_tail(first)
     }
 
-    fn bind_select_order(&self, mut query: QueryExpr) -> Result<QueryExpr, ParseError> {
-        match &mut query {
+    fn bind_select_order(&self, query: &mut QueryExpr) -> Result<(), ParseError> {
+        match query {
             QueryExpr::Table(table) => {
                 self.bind_select_order_by(
                     &mut table.order_by,
@@ -203,7 +205,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        Ok(query)
+        Ok(())
     }
 
     fn select_set_operator(&self) -> Option<crate::ast::SqlSetOperator> {
@@ -807,7 +809,9 @@ impl<'a> Parser<'a> {
         }
 
         // Parse optional clauses
-        self.parse_table_clauses(&mut query)?;
+        if !self.check(&Token::Eof) {
+            self.parse_table_clauses(&mut query)?;
+        }
         if !has_from {
             lower_json_array_text_projection(&mut query);
         }
@@ -1072,10 +1076,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let select_item = SelectItem::Expr {
-            expr: expr.clone(),
-            alias: alias.clone(),
-        };
+        let select_item = SelectItem::Expr { expr, alias };
         let projection = select_item_to_projection(&select_item).ok_or_else(|| {
             ParseError::new(
                 "projection cannot yet be lowered to legacy runtime representation".to_string(),
@@ -1246,6 +1247,9 @@ impl<'a> Parser<'a> {
             let filter = filter?;
             query.where_expr = Some(filter_to_expr(&filter));
             query.filter = Some(filter);
+            if self.check(&Token::Eof) {
+                return Ok(());
+            }
         }
 
         // GROUP BY clause

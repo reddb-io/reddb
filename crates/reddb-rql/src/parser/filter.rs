@@ -45,10 +45,7 @@ fn token_can_start_field_ref(token: &Token) -> bool {
 
 fn token_is_bare_zero_arg_function(token: &Token) -> bool {
     match token {
-        Token::Ident(name) => matches!(
-            name.to_ascii_uppercase().as_str(),
-            "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME"
-        ),
+        Token::Ident(name) => super::expr::bare_zero_arg_function_name(name).is_some(),
         _ => false,
     }
 }
@@ -259,7 +256,7 @@ impl<'a> Parser<'a> {
 
         // LIKE
         if self.consume(&Token::Like)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "LIKE requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -280,7 +277,7 @@ impl<'a> Parser<'a> {
 
         // STARTS WITH
         if self.consume(&Token::Starts)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "STARTS WITH requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -293,7 +290,7 @@ impl<'a> Parser<'a> {
 
         // ENDS WITH
         if self.consume(&Token::Ends)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "ENDS WITH requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -306,7 +303,7 @@ impl<'a> Parser<'a> {
 
         // CONTAINS
         if self.consume(&Token::Contains)? {
-            let Some(field) = lhs_field.clone() else {
+            let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
                     "CONTAINS requires a column reference on the left-hand side".to_string(),
                     self.position(),
@@ -391,7 +388,11 @@ impl<'a> Parser<'a> {
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
             let value = self.parse_value()?;
-            return Ok(Filter::Compare { field, op, value });
+            return Ok(Filter::Compare {
+                field: field.clone(),
+                op,
+                value,
+            });
         }
 
         let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression()? {
@@ -572,22 +573,23 @@ impl<'a> Parser<'a> {
 
     /// Parse field reference (table.column or just column)
     pub fn parse_field_ref(&mut self) -> Result<FieldRef, ParseError> {
-        let mut segments = vec![self.parse_field_ref_segment()?];
-        while self.consume(&Token::Dot)? {
-            segments.push(self.parse_field_ref_segment()?);
-        }
+        let first = self.parse_field_ref_segment()?;
+        let (table, column) = if self.consume(&Token::Dot)? {
+            (first, self.parse_field_ref_tail()?)
+        } else {
+            (String::new(), first)
+        };
+        Ok(FieldRef::TableColumn { table, column })
+    }
 
-        match segments.len() {
-            0 => unreachable!("field reference must have at least one segment"),
-            1 => Ok(FieldRef::TableColumn {
-                table: String::new(),
-                column: segments.pop().unwrap(),
-            }),
-            _ => Ok(FieldRef::TableColumn {
-                table: segments.remove(0),
-                column: segments.join("."),
-            }),
+    pub(super) fn parse_field_ref_tail(&mut self) -> Result<String, ParseError> {
+        let mut column = self.parse_field_ref_segment()?;
+        while self.consume(&Token::Dot)? {
+            let segment = self.parse_field_ref_segment()?;
+            column.push('.');
+            column.push_str(&segment);
         }
+        Ok(column)
     }
 
     pub(super) fn parse_field_ref_segment(&mut self) -> Result<String, ParseError> {
@@ -641,9 +643,9 @@ fn negate_if(negated: bool, filter: Filter) -> Filter {
     }
 }
 
-fn expr_as_field_ref(expr: &Expr) -> Option<FieldRef> {
+fn expr_as_field_ref(expr: &Expr) -> Option<&FieldRef> {
     match expr {
-        Expr::Column { field, .. } => Some(field.clone()),
+        Expr::Column { field, .. } => Some(field),
         _ => None,
     }
 }

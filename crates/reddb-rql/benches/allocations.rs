@@ -104,6 +104,24 @@ fn main() {
             );
         }
         let [allocs, reallocs, requested_bytes] = counts;
+        if stage == "parse" {
+            // Bound temporary copies in SELECT without using timing thresholds.
+            // Allow a short-text cache miss for the UTF-8 predicate.
+            let budget = match case {
+                "literal" => Some((4, 0)),
+                "lookup" => Some((9, 0)),
+                "utf8" => Some((12, 0)),
+                "filter" | "join" => Some((25, 0)),
+                "wide32" => Some((71, 6)),
+                _ => None,
+            };
+            if let Some((max_allocs, max_reallocs)) = budget {
+                assert!(
+                    allocs <= max_allocs && reallocs <= max_reallocs,
+                    "{case}: {counts:?}"
+                );
+            }
+        }
         if stage == "parse_reuse" {
             // Four AST names, column list and at most one shared text per row.
             assert!(allocs <= 4 + 1 + 100 && reallocs == 0, "{counts:?}");

@@ -1106,6 +1106,8 @@ pub fn filter_to_expr(filter: &Filter) -> Expr {
 
 pub fn projection_from_literal(value: &Value) -> Option<Projection> {
     match value {
+        Value::Integer(n) => Some(Projection::Column(format!("LIT:{n}"))),
+        Value::Text(s) => Some(Projection::Column(format!("LIT:{s}"))),
         // Scalar subqueries return typed encrypted values. Carry the literal
         // in the existing expression payload instead of rendering it as text.
         Value::Secret(_) => Some(Projection::Function(
@@ -2579,7 +2581,9 @@ mod tests {
 
         for (value, expected) in [
             (Value::Integer(8), "LIT:8"),
+            (Value::Integer(i64::MIN), "LIT:-9223372036854775808"),
             (Value::text("ordinary"), "LIT:ordinary"),
+            (Value::text("São Paulo: d'água"), "LIT:São Paulo: d'água"),
             (Value::Null, "LIT:"),
         ] {
             assert_eq!(

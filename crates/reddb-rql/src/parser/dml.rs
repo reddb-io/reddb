@@ -1189,6 +1189,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_literal_value_inner(&mut self) -> Result<Value, ParseError> {
+        if let Token::String(text) = self.peek() {
+            let value = Value::text_str(text);
+            self.advance()?;
+            return Ok(value);
+        }
+
         // Recognize PASSWORD('plaintext') and SECRET('plaintext') as
         // typed literal constructors. The parser stores them as
         // sentinel-prefixed values so that the INSERT executor can
@@ -1228,11 +1234,6 @@ impl<'a> Parser<'a> {
         }
 
         match self.peek().clone() {
-            Token::String(s) => {
-                let s = s.clone();
-                self.advance()?;
-                Ok(Value::text(s))
-            }
             Token::JsonLiteral(raw) => {
                 // The lexer already validated brace balance and the
                 // 16 MiB payload ceiling. Parse the raw text into a
