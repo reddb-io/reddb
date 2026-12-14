@@ -44,6 +44,8 @@ struct BenchMetrics {
     sealed_count_with_time_filter_p50_ms: Option<f64>,
     http_select_1_p50_us: Option<f64>,
     http_select_indexed_p50_us: Option<f64>,
+    http_select_indexed_p95_us: Option<f64>,
+    http_select_indexed_p99_us: Option<f64>,
     where_rid_in_20k_p50_us: Option<f64>,
     insert_on_conflict_100_ops_ms: Option<f64>,
     graph_edge_insert_1k_ms: Option<f64>,
@@ -82,6 +84,8 @@ impl BenchMetrics {
                 "sealed_count_with_time_filter_p50_ms": self.sealed_count_with_time_filter_p50_ms,
                 "http_select_1_p50_us": self.http_select_1_p50_us,
                 "http_select_indexed_p50_us": self.http_select_indexed_p50_us,
+                "http_select_indexed_p95_us": self.http_select_indexed_p95_us,
+                "http_select_indexed_p99_us": self.http_select_indexed_p99_us,
                 "where_rid_in_20k_p50_us": self.where_rid_in_20k_p50_us,
                 "insert_on_conflict_100_ops_ms": self.insert_on_conflict_100_ops_ms,
                 "graph_edge_insert_1k_ms": self.graph_edge_insert_1k_ms,
@@ -329,6 +333,10 @@ fn bench_http_post_query(metrics: &mut BenchMetrics) {
     }
     let (p50, p95, mean) = stats_us(&mut samples_2);
     metrics.http_select_indexed_p50_us = Some(p50);
+    metrics.http_select_indexed_p95_us = Some(p95);
+    // stats_us sorted these same samples. Use its nearest-rank convention.
+    let p99 = samples_2[(99 * samples_2.len()).div_ceil(100) - 1];
+    metrics.http_select_indexed_p99_us = Some(p99.as_secs_f64() * 1e6);
     println!(
         "[03b_http_post_select_indexed] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
         p50,

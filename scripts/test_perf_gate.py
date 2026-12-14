@@ -16,7 +16,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import compare_hotpaths  # noqa: E402
 import perf_gate  # noqa: E402
+from unittest.mock import patch  # noqa: E402
 
 
 class PerfGateContractTests(unittest.TestCase):
@@ -25,6 +27,42 @@ class PerfGateContractTests(unittest.TestCase):
         baseline_path = REPO_ROOT / "benches/baselines/audit_hotpaths_baseline.json"
         cls.baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
         cls.ps1_text = (REPO_ROOT / "scripts/perf_gate.ps1").read_text(encoding="utf-8")
+
+    def test_paired_order_excludes_warmup(self):
+        with patch.object(compare_hotpaths, "run", side_effect=range(6)) as run:
+            self.assertEqual(list(compare_hotpaths.collect("A", "B", 2)), [(2, 3), (5, 4)])
+            self.assertEqual([c.args[0] for c in run.call_args_list], list("ABABBA"))
+
+    def paired_inputs(self):
+        sample = copy.deepcopy(self.baseline)
+        for key in compare_hotpaths.EXTRA:
+            sample["latency"][key] = 100
+        return [(copy.deepcopy(sample), copy.deepcopy(sample)) for _ in range(4)]
+
+    def test_paired_comparison_checks_every_invariant_and_uses_medians(self):
+        pairs = self.paired_inputs()
+        pairs[0][1]["structural"]["value_bytes"] += 1
+        pairs[0][1]["latency"]["cpu_s"] *= 10
+        for _, candidate in pairs:
+            candidate["latency"]["http_select_indexed_p99_us"] += 1
+            candidate["latency"]["peak_rss_mib"] += 1
+        _, failures, warnings = compare_hotpaths.compare(pairs, 0)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("pair 1", failures[0])
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("P99" in w for w in warnings))
+        self.assertTrue(any("memory" in w for w in warnings))
+
+    def test_paired_comparison_rejects_partial_or_invalid_data(self):
+        for key, bad in [("cpu_s", 0), ("peak_rss_mib", None), ("http_select_indexed_p95_us", float("nan"))]:
+            pairs = self.paired_inputs()
+            pairs[0][0]["latency"][key] = bad
+            with self.assertRaisesRegex(ValueError, key):
+                compare_hotpaths.compare(pairs, 0)
+        pairs = self.paired_inputs()
+        pairs[1][1]["structural"]["growing_segment_should_seal"] = False
+        with self.assertRaisesRegex(ValueError, "growing_segment_should_seal"):
+            compare_hotpaths.compare(pairs, 0)
 
     def test_all_python_gate_keys_exist_in_baseline(self) -> None:
         struct_keys = set(self.baseline["structural"].keys())
