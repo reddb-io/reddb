@@ -3697,4 +3697,6 @@ mod tests {
 }
 
 #[cfg(test)]
+mod pgwire_parity;
+#[cfg(test)]
 mod session_bulk_stream_tests;

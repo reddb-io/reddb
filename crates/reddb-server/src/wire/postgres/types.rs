@@ -138,11 +138,29 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
             "f" | "false" | "0" | "no" | "off" => Ok(ParamValue::Bool(false)),
             _ => Err(format!("invalid bool parameter {text:?}")),
         },
-        PgOid::Int2 | PgOid::Int4 | PgOid::Int8 | PgOid::Oid => text
-            .parse::<i64>()
-            .map(ParamValue::Int64)
-            .map_err(|e| format!("invalid integer parameter {text:?}: {e}")),
-        PgOid::Float4 | PgOid::Float8 | PgOid::Numeric => text
+        PgOid::Int2 | PgOid::Int4 | PgOid::Int8 => {
+            let value = match oid {
+                PgOid::Int2 => text.parse::<i16>().map(i64::from),
+                PgOid::Int4 => text.parse::<i32>().map(i64::from),
+                _ => text.parse::<i64>(),
+            };
+            value
+                .map(ParamValue::Int64)
+                .map_err(|e| format!("invalid integer parameter {text:?}: {e}"))
+        }
+        PgOid::Oid => {
+            // PostgreSQL accepts signed 32-bit spellings of unsigned OIDs.
+            let oid = text
+                .parse::<u32>()
+                .or_else(|_| text.parse::<i32>().map(i32::cast_unsigned))
+                .map_err(|e| format!("invalid oid parameter {text:?}: {e}"))?;
+            Ok(ParamValue::Int64(i64::from(oid)))
+        }
+        PgOid::Float4 => text
+            .parse::<f32>()
+            .map(|value| ParamValue::Float64(f64::from(value)))
+            .map_err(|e| format!("invalid float parameter {text:?}: {e}")),
+        PgOid::Float8 | PgOid::Numeric => text
             .parse::<f64>()
             .map(ParamValue::Float64)
             .map_err(|e| format!("invalid float parameter {text:?}: {e}")),
@@ -202,7 +220,10 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
                 i16::from_be_bytes([bytes[0], bytes[1]]) as i64
             ))
         }
-        PgOid::Int4 | PgOid::Oid if bytes.len() == 4 => {
+        PgOid::Oid if bytes.len() == 4 => Ok(ParamValue::Int64(i64::from(u32::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))),
+        PgOid::Int4 if bytes.len() == 4 => {
             Ok(ParamValue::Int64(
                 i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64,
             ))
@@ -280,13 +301,7 @@ fn parse_bytea_text(text: &str) -> Result<Vec<u8>, String> {
     if hex.len() % 2 != 0 {
         return Err("invalid bytea hex length".to_string());
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|idx| {
-            u8::from_str_radix(&hex[idx..idx + 2], 16)
-                .map_err(|e| format!("invalid bytea hex: {e}"))
-        })
-        .collect()
+    hex::decode(hex).map_err(|e| format!("invalid bytea hex: {e}"))
 }
 
 fn parse_vector_text(text: &str) -> Result<Vec<f32>, String> {
@@ -339,15 +354,9 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     if compact.len() != 32 {
         return Err(format!("invalid uuid parameter {text:?}"));
     }
-    let bytes = (0..compact.len())
-        .step_by(2)
-        .map(|idx| {
-            u8::from_str_radix(&compact[idx..idx + 2], 16)
-                .map_err(|e| format!("invalid uuid parameter {text:?}: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let mut out = [0u8; 16];
-    out.copy_from_slice(&bytes);
+    hex::decode_to_slice(compact, &mut out)
+        .map_err(|e| format!("invalid uuid parameter {text:?}: {e}"))?;
     Ok(out)
 }
 

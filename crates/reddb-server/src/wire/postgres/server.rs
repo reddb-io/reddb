@@ -3650,6 +3650,8 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod redwire_parity;
+
     use super::*;
     use crate::api::RedDBOptions;
     use crate::auth::{AuthConfig, AuthStore, UserAttributes, UserId};

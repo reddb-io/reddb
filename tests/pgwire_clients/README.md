@@ -20,6 +20,42 @@ cargo build --locked --bin red
 bash tests/pgwire_clients/run.sh
 ```
 
+## PGWire and RedWire parity
+
+The server unit tests compare PostgreSQL text and binary parameters with
+RedWire `QueryWithParams` at the shared executor boundary. They also start
+both protocol sessions over in-memory streams on one database, write through
+each session and read through the other. Run the focused checks without
+Docker or external ports from the repository root.
+
+```sh
+cargo test --locked -p reddb-io-server --lib -- pgwire_parity redwire_parity
+```
+
+The fixtures cover every SMALLINT, signed integer boundaries, unsigned OIDs,
+floating-point precision, UTF-8, BYTEA, UUID, JSONB, timestamps and vectors.
+The four-column Bind matrix covers all 256 combinations of input formats
+and NULL positions. The read path checks all 16 result-format combinations
+with text and binary keys, including exact field bytes. The session test
+checks that a rolled-back PGWire insert stays invisible to RedWire, then
+reuses the statement and key. The decoders must reject every truncated
+prefix of the sample Bind and QueryWithParams payloads. Protocol errors are
+followed by valid commands on the same sessions. Tests use fixed data and
+compare decoded values to explicit expectations without timing thresholds.
+
+To check the OID, REAL and byte-order fixtures independently in PostgreSQL
+17, 18 or 19, the following should return a single row with all fields true.
+
+```sql
+SELECT '-1'::oid = '4294967295'::oid,
+       encode(oidsend('4294967295'::oid), 'hex') = 'ffffffff',
+       '0.1'::real::double precision = '0.10000000149011612'::double precision,
+       encode(int4send(133), 'hex') = '00000085',
+       encode(int4send(-133), 'hex') = 'ffffff7b',
+       bool_and(int2send(i::int2) = decode(lpad(to_hex(i & 65535), 4, '0'), 'hex'))
+FROM generate_series(-32768, 32767) AS s(i);
+```
+
 ## Local round-trip benchmark
 
 Run against one or two **disposable** local RedDB PG listeners with TLS
