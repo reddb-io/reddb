@@ -15,6 +15,7 @@ use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
 use crate::storage::transaction::snapshot::{Snapshot, SnapshotRetentionGuard, Xid};
 use reddb_rql::ast::QueryExpr;
+use reddb_rql::modes::detect::split_command_word;
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 
 /// Coarse privilege classification for a statement, computed once at
@@ -198,21 +199,9 @@ pub(crate) fn statement_is_write(query: &str) -> bool {
 }
 
 fn statement_kind(query: &str) -> &'static str {
-    let trimmed = query.trim_start();
-    // Skip a leading line / block comment so the classifier doesn't
-    // misread `/* ... */ SELECT ...` as an unknown statement.
-    let trimmed = if let Some(rest) = trimmed.strip_prefix("--") {
-        rest.split_once('\n')
-            .map(|(_, r)| r)
-            .unwrap_or("")
-            .trim_start()
-    } else {
-        trimmed
-    };
-    let mut tokens = trimmed.split(|c: char| c.is_whitespace() || c == '(' || c == ';');
-    let first = tokens.next().unwrap_or("");
-    let second = tokens.next().unwrap_or("");
+    let (first, rest) = split_command_word(query);
     if first.eq_ignore_ascii_case("KV") {
+        let (second, _) = split_command_word(rest);
         if second.eq_ignore_ascii_case("GET")
             || second.eq_ignore_ascii_case("LIST")
             || second.eq_ignore_ascii_case("WATCH")
@@ -222,6 +211,7 @@ fn statement_kind(query: &str) -> &'static str {
         return "write";
     }
     if first.eq_ignore_ascii_case("VAULT") {
+        let (second, _) = split_command_word(rest);
         if second.eq_ignore_ascii_case("GET")
             || second.eq_ignore_ascii_case("REVEAL")
             || second.eq_ignore_ascii_case("UNSEAL")
@@ -781,12 +771,8 @@ impl StatementExecutionFrame {
         // statements whose shape can be normalized + rebound across varying
         // literals. Multi-row bulk INSERTs (> 2 KiB) bypass the plan cache so
         // large VALUES payloads don't churn the LRU or burn normalization time.
-        let first_word = query
-            .trim_start()
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("");
-        let is_bulk_insert = first_word.eq_ignore_ascii_case("INSERT") && query.len() > 2048;
+        let is_bulk_insert =
+            query.len() > 2048 && split_command_word(query).0.eq_ignore_ascii_case("INSERT");
         // #1370 — volatile queries ($config / $secret resolve mutable runtime
         // state at execution time) must bypass the plan cache too. A cached
         // optimized plan drops the live `$config` resolution, so a later
@@ -1553,15 +1539,18 @@ mod tests {
             .expect("create users");
         rt.execute_query("INSERT INTO users (id) VALUES (1)")
             .expect("seed users");
+        let cte = "/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t";
         for sql in [
             "/* report */ SELECT id FROM users",
             "-- report\r\nSELECT id FROM users",
-            "/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t",
+            cte,
         ] {
             let rows = rt.execute_query(sql).expect("read users").result.records;
             assert_eq!(rows.len(), 1, "{sql}");
             assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(1)));
         }
+        let plan = rt.explain_query(cte).expect("explain CTE");
+        assert_eq!(plan.cte_materializations, ["t"]);
         rt.execute_query("INSERT\tINTO users (id) VALUES (2)")
             .expect("insert with tab separator");
         let sql = "-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1";
@@ -2210,6 +2199,17 @@ mod tests {
 
         let cases = [
             ("SELECT 1", Privilege::Read, LockIntent::Shared),
+            (
+                "/* report */ -- note\nSELECT 1",
+                Privilege::Read,
+                LockIntent::Shared,
+            ),
+            ("KV /* note */ GET key", Privilege::Read, LockIntent::Shared),
+            (
+                "/* report */ INSERT\tINTO t (id) VALUES (1)",
+                Privilege::Write,
+                LockIntent::Exclusive,
+            ),
             ("LIST KV settings", Privilege::Read, LockIntent::Shared),
             (
                 "KV GET settings.feature",

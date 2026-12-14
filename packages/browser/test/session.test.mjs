@@ -93,16 +93,19 @@ for (const name of selected) test(`${name}: SQL comments and whitespace preserve
         const ids = async sql => (await db.query(sql)).rows.map(row => row.id)
         const block = await ids('/* report */ SELECT id FROM users')
         const line = await ids('-- report\r\nSELECT id FROM users')
-        const cte = await ids('/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t')
+        const withQuery = '/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t'
+        const cte = await ids(withQuery)
+        const plan = (await db.query('EXPLAIN ' + withQuery)).rows
+        const names = plan.filter(row => row.op === 'CteScan').map(row => row.source)
         await db.query('INSERT\tINTO users (id) VALUES (2)')
         const after = await ids('SELECT /* ?s WHERE { */ id FROM users ORDER BY id')
         const sql = '-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1'
         const bound = []
         for (const id of [2, 1]) bound.push((await db.query(sql, [id])).rows.map(row => row.id))
-        return { block, line, cte, after, bound }
+        return { block, line, cte, names, after, bound }
       } finally { await db.close() }
     })
-    assert.deepEqual(results, { block: [1], line: [1], cte: [1], after: [1, 2], bound: [[2], [1]] })
+    assert.deepEqual(results, { block: [1], line: [1], cte: [1], names: ['t'], after: [1, 2], bound: [[2], [1]] })
   } finally { await browser.close() }
 })
 

@@ -23,18 +23,19 @@ pub enum QueryMode {
     Unknown,
 }
 
-fn split_head(input: &str) -> (&str, &str) {
+/// Read one command word past whitespace and comments, leaving the original
+/// suffix for the next word. Stop at punctuation rather than consuming it.
+pub fn split_command_word(input: &str) -> (&str, &str) {
+    let input = Lexer::after_trivia(input);
     let end = input
         .find(|c: char| !c.is_alphanumeric() && c != '_')
         .unwrap_or(input.len());
-    (&input[..end], Lexer::after_trivia(&input[end..]))
+    input.split_at(end)
 }
 
 /// The runtime must retain the WITH prelude instead of dispatching just its body.
 pub fn has_with_prefix(input: &str) -> bool {
-    split_head(Lexer::after_trivia(input))
-        .0
-        .eq_ignore_ascii_case("with")
+    split_command_word(input).0.eq_ignore_ascii_case("with")
 }
 
 /// Detect the query mode from input string
@@ -54,7 +55,7 @@ pub fn detect_mode(input: &str) -> QueryMode {
 
     // Split only the command words. The SQL parser still receives the original
     // source, including comments, literals and offsets.
-    let (head, rest) = split_head(&lower);
+    let (head, rest) = split_command_word(&lower);
     if matches!(head, "path" | "paths") && !rest.is_empty() {
         return QueryMode::Path;
     }
@@ -139,7 +140,7 @@ pub fn detect_mode(input: &str) -> QueryMode {
     }
 
     // Some command verbs also start natural-language queries (e.g. "show me").
-    let (second, tail) = split_head(rest);
+    let (second, tail) = split_command_word(rest);
     let sql = match head {
         "show" => matches!(
             second,
@@ -176,7 +177,7 @@ pub fn detect_mode(input: &str) -> QueryMode {
         "put" | "get" | "incr" | "decr" | "add" => second == "config",
         "invalidate" => matches!(second, "config" | "tags"),
         "rank" => matches!(second, "of" | "range"),
-        "approx" | "approximate" => second == "rank" && split_head(tail).0 == "of",
+        "approx" | "approximate" => second == "rank" && split_command_word(tail).0 == "of",
         _ => false,
     };
     if sql {
