@@ -1,5 +1,16 @@
 # @reddb-io/browser
 
+## 1.59.0
+
+### Patch Changes
+
+- [#3370](https://github.com/reddb-io/reddb/pull/3370) [`fc73aa8`](https://github.com/reddb-io/reddb/commit/fc73aa8314fd3637fc9a2266e2a2d9227799a64d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse the query norm during cosine searches and index construction.
+  Growing vector segments now copy only the vectors and metadata selected for the result.
+
+- [#3379](https://github.com/reddb-io/reddb/pull/3379) [`cb6259e`](https://github.com/reddb-io/reddb/commit/cb6259e34ce0c1c0d2cabac7881490a5d5360261) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Borrow unescaped SQL text during lexing and avoid temporary string copies in INSERT VALUES on native and WebAssembly builds.
+
+- [#3380](https://github.com/reddb-io/reddb/pull/3380) [`6be91ac`](https://github.com/reddb-io/reddb/commit/6be91aca2ee4360fdbeb38aac640e78fc8f00de4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse INSERT table and column buffers and reduce short-text cache collisions in native and WebAssembly builds.
+
 ## 1.58.0
 
 ### Patch Changes
