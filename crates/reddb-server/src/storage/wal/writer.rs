@@ -412,15 +412,16 @@ impl<V: Vfs> WalWriter<V> {
             let decoded = reddb_file::decode_wal_file_header(&header)?;
             if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
                 let logical_end = Self::scan_v4_logical_end(&mut raw, existing_len)?;
-                let target = existing_len.max(Self::capped_prealloc_size(&fs_profile, logical_end));
-                if target > existing_len {
-                    Self::zero_fill_range(&mut raw, existing_len, target)?;
-                    if !fs_profile.is_volatile {
-                        raw.sync_all()?;
-                    }
+                // Reopening after a small or interrupted checkpoint must not need
+                // free space. Sync a short extent before relying on write-through
+                // overwrites and defer growth until an append actually needs it.
+                if !fs_profile.is_volatile
+                    && existing_len < Self::capped_prealloc_size(&fs_profile, logical_end)
+                {
+                    raw.sync_all()?;
                 }
                 raw.seek(SeekFrom::Start(logical_end))?;
-                (logical_end, true, target)
+                (logical_end, true, existing_len)
             } else {
                 let end = raw.seek(SeekFrom::End(0))?;
                 (end, false, end)

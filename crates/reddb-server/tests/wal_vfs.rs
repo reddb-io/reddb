@@ -232,6 +232,36 @@ fn wal_append_and_sync_use_the_injected_vfs_in_order() {
 }
 
 #[test]
+fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
+    let vfs = RecordingVfs::default();
+    let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+    writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+    writer.sync().unwrap();
+    writer.truncate().unwrap();
+    drop(writer);
+
+    let len = vfs.state.lock().unwrap().bytes.len();
+    assert!(len < reddb_file::PREALLOC_WAL_INITIAL_BYTES as usize);
+    vfs.state.lock().unwrap().write_budget = Some(0);
+    let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
+        .expect("reopening must not extend the reserve");
+    assert_eq!(
+        writer.current_lsn(),
+        reddb_file::WAL_FILE_HEADER_BYTES as u64
+    );
+    vfs.state.lock().unwrap().write_budget = None;
+    writer.append(&WalRecord::Commit { tx_id: 2 }).unwrap();
+    writer.sync().unwrap();
+    assert_eq!(vfs.state.lock().unwrap().bytes.len(), len);
+    let end = writer.current_lsn();
+    drop(writer);
+
+    vfs.state.lock().unwrap().write_budget = Some(0);
+    let writer = WalWriter::open_preallocated_with_vfs(vfs, "wal").unwrap();
+    assert_eq!(writer.current_lsn(), end);
+}
+
+#[test]
 fn v4_small_checkpoint_can_grow_past_the_reduced_reserve() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.wal");
