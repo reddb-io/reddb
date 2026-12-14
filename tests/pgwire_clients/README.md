@@ -40,6 +40,15 @@ outside the timed loop, alternates servers, discards two warmup groups and
 writes nanoseconds per operation for each group in port order. Compare the
 medians on an idle machine. Timing is informational and has no pass threshold.
 
+### Node.js binary results
+
+Keep the default text results with the JavaScript driver `pg` 8.23.1.
+In a prepared binary query, the driver returned 239 for the INTEGER 133.
+The socket carried the correct four bytes (`00 00 00 85`), which libpq also
+decoded as 133. The JavaScript driver converted the payload through UTF-8
+before decoding it. Include integers above 127 and negative values when
+rechecking this behavior with a different driver version.
+
 ## Array parameters and NetBird networks
 
 The real-client checks cover prepared `= ANY(...)` queries with Go `pgx`,
