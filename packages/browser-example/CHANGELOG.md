@@ -1,5 +1,12 @@
 # @reddb-io/browser-example
 
+## 0.0.4
+
+### Patch Changes
+
+- Updated dependencies [[`919fefc`](https://github.com/reddb-io/reddb/commit/919fefc33b9df42f5c71cbc21f4b1db749454a22), [`98d23ac`](https://github.com/reddb-io/reddb/commit/98d23aca31b01ebd7a3107bc7ff83098679d97e2), [`7f5e60b`](https://github.com/reddb-io/reddb/commit/7f5e60b6f60a26ad9394f1147575444563dd1331), [`8525761`](https://github.com/reddb-io/reddb/commit/8525761cc95b9cb5e70ec04972e1f5b1a8035cc4), [`3854ec4`](https://github.com/reddb-io/reddb/commit/3854ec4210af758639d459ad1cce7481f4da7bc0)]:
+  - @reddb-io/browser@1.58.0
+
 ## 0.0.3
 
 ### Patch Changes
