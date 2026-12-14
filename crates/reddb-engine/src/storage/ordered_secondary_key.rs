@@ -96,13 +96,13 @@ fn payload_shape_length(key: &CanonicalKey) -> (Shape, usize) {
         K::Float(_) => (Shape::Float, 8),
         K::Text(_, text) => (Shape::Text, escaped_length(text.as_bytes())),
         K::Bytes(_, bytes) => (Shape::Bytes, escaped_length(bytes)),
-        K::PairTextU64(_, text, _) => (
+        K::PairTextU64(_, pair) => (
             Shape::TextU64,
-            escaped_length(text.as_bytes()).saturating_add(8),
+            escaped_length(pair.0.as_bytes()).saturating_add(8),
         ),
-        K::PairTextText(_, left, right) => (
+        K::PairTextText(_, pair) => (
             Shape::TextText,
-            escaped_length(left.as_bytes()).saturating_add(escaped_length(right.as_bytes())),
+            escaped_length(pair.0.as_bytes()).saturating_add(escaped_length(pair.1.as_bytes())),
         ),
         K::PairU32U8(..) => (Shape::U32U8, 5),
         K::PairU32U32(..) => (Shape::U32U32, 8),
@@ -171,13 +171,13 @@ pub fn encode_ordered_key(key: &CanonicalKey, output: &mut [u8]) -> Result<usize
         }
         K::Text(_, text) => writer.escaped(text.as_bytes()),
         K::Bytes(_, bytes) => writer.escaped(bytes),
-        K::PairTextU64(_, text, value) => {
-            writer.escaped(text.as_bytes());
-            writer.bytes(&value.to_be_bytes());
+        K::PairTextU64(_, pair) => {
+            writer.escaped(pair.0.as_bytes());
+            writer.bytes(&pair.1.to_be_bytes());
         }
-        K::PairTextText(_, left, right) => {
-            writer.escaped(left.as_bytes());
-            writer.escaped(right.as_bytes());
+        K::PairTextText(_, pair) => {
+            writer.escaped(pair.0.as_bytes());
+            writer.escaped(pair.1.as_bytes());
         }
         K::PairU32U8(_, left, right) => {
             writer.bytes(&left.to_be_bytes());

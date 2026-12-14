@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 const SIZE = {
   sm: {
@@ -7,7 +8,7 @@ const SIZE = {
   },
   md: {
     root: "size-[calc(var(--reddb-spatial-control-height-md)*2)]",
-    value: "text-sm",
+    value: "text-label",
   },
   lg: {
     root: "size-[calc(var(--reddb-spatial-control-height-lg)*2.4)]",
@@ -40,7 +41,7 @@ export const radialProgress = tv({
     },
   },
   defaultVariants: { size: "md", tone: "neutral", indeterminate: false },
-});
+}, typeRoleMerge);
 
 export type RadialProgressVariants = VariantProps<typeof radialProgress>;
 export type RadialProgressSize = NonNullable<RadialProgressVariants["size"]>;

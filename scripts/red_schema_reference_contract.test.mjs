@@ -10,10 +10,10 @@ function read(relativePath) {
 }
 
 test("performance wins documentation is tied to reproducible benchmark evidence", () => {
-  const wins = read("docs/perf/wins.md");
-  const whenNot = read("docs/perf/when-not-reddb.md");
+  const wins = read("docs/legacy/perf/wins.md");
+  const whenNot = read("docs/legacy/perf/when-not-reddb.md");
   const readme = read("README.md");
-  const jsGuide = read("docs/guides/javascript-typescript-driver.md");
+  const jsGuide = read("docs/legacy/guides/javascript-typescript-driver.md");
 
   assert.match(wins, /BenchConfigSchema/);
   assert.match(wins, /OFFICIAL_PROFILE =\s+standard/);
@@ -28,13 +28,13 @@ test("performance wins documentation is tied to reproducible benchmark evidence"
   assert.match(whenNot, /#157/);
   assert.match(whenNot, /#159/);
   assert.match(whenNot, /#161/);
-  assert.match(readme, /docs\/perf\/wins\.md/);
+  assert.match(readme, /docs\/legacy\/perf\/wins\.md/);
   assert.match(jsGuide, /docs\/perf\/wins\.md/);
 });
 
 test("red schema reference is aligned with public introspection coverage", () => {
-  const reference = read("docs/reference/red-schema.md");
-  const docsIndex = read("docs/README.md");
+  const reference = read("docs/legacy/reference/red-schema.md");
+  const docsIndex = read("docs/legacy/README.md");
   const e2e = read("tests/e2e_red_schema.rs");
   const conformance = read("crates/reddb-server/tests/conformance/show_collections.toml");
 
@@ -68,5 +68,5 @@ test("red schema reference is aligned with public introspection coverage", () =>
   assert.match(e2e, /red_schema_introspection_is_stable_across_virtual_tables/);
   assert.match(e2e, /show_commands_match_red_schema_queries_for_stable_introspection/);
   assert.match(e2e, /red_schema_dml_is_read_only/);
-  assert.match(conformance, /docs\/reference\/red-schema\.md/);
+  assert.match(conformance, /docs\/legacy\/reference\/red-schema\.md/);
 });

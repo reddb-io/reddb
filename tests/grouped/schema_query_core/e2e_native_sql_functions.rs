@@ -87,7 +87,7 @@ macro_rules! exact_function_cases {
         $case!("COALESCE", "SELECT COALESCE(NULL, 'fallback') AS value", Value::text("fallback"));
         $case!("ABS", "SELECT ABS(-7) AS value", Value::Integer(7));
         $case!("TIME_BUCKET", "SELECT TIME_BUCKET('5s', 7000000000) AS value", Value::UnsignedInteger(5_000_000_000));
-        $case!("MONEY", "SELECT MONEY('USD 12.34') AS value", Value::Money { asset_code: "USD".to_string(), minor_units: 1_234, scale: 2 });
+        $case!("MONEY", "SELECT MONEY('USD 12.34') AS value", Value::money("USD", 1_234, 2));
         $case!("MONEY_ASSET", "SELECT MONEY_ASSET(MONEY('USD 12.34')) AS value", Value::AssetCode("USD".to_string()));
         $case!("MONEY_MINOR", "SELECT MONEY_MINOR(MONEY('USD 12.34')) AS value", Value::BigInt(1_234));
         $case!("MONEY_SCALE", "SELECT MONEY_SCALE(MONEY('USD 12.34')) AS value", Value::Integer(2));

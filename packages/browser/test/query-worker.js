@@ -2,30 +2,23 @@ import init, { runConformance, entityTimestamps, runtimeClockValues } from './wa
 
 try {
   await init()
-  const before = BigInt(Math.floor(Date.now() / 1000))
-  const timestamps = entityTimestamps()
-  const after = BigInt(Math.floor(Date.now() / 1000))
-  const earliest = before < after ? before : after
-  const latest = before > after ? before : after
-  if (!timestamps.every((stamp) => stamp >= earliest && stamp <= latest)) {
-    throw new Error('WASM entity timestamps must match host Unix seconds')
-  }
-  const clockBefore = BigInt(Date.now())
-  const clocks = runtimeClockValues()
-  const clockAfter = BigInt(Date.now())
-  const first = clockBefore < clockAfter ? clockBefore : clockAfter
-  const last = clockBefore > clockAfter ? clockBefore : clockAfter
-  const day = 86400000n
-  if (!clocks.slice(0, 2).every((value) => value >= first && value <= last)
-      || clocks[2] < first / day || clocks[2] > last / day) {
-    throw new Error('WASM clock scalars must match host Unix milliseconds and UTC date')
-  }
-  const firstTime = first % day
-  const lastTime = last % day
-  const timeMatches = firstTime <= lastTime
-    ? clocks[3] >= firstTime && clocks[3] <= lastTime
-    : clocks[3] >= firstTime || clocks[3] <= lastTime
-  if (!timeMatches) throw new Error('WASM CURRENT_TIME must match host UTC time')
+  const realNow = Date.now
+  const midnight = Date.UTC(2028, 1, 29)
+  try {
+    for (const now of [midnight - 1, midnight]) {
+      Date.now = () => now
+      const ms = BigInt(now)
+      const timestamps = entityTimestamps()
+      if (timestamps.length !== 4 || !timestamps.every(stamp => stamp === ms / 1000n)) {
+        throw new Error('WASM entity timestamps must match host Unix seconds at ' + now)
+      }
+      const clocks = runtimeClockValues()
+      const expected = [ms, ms, ms / 86_400_000n, ms % 86_400_000n]
+      if (clocks.length !== expected.length || !clocks.every((value, i) => value === expected[i])) {
+        throw new Error('Unexpected WASM clock scalars at ' + now + ': ' + clocks)
+      }
+    }
+  } finally { Date.now = realNow }
   self.postMessage({ passed: runConformance().split(',') })
 } catch (failure) {
   self.postMessage({ error: failure.message || String(failure) })

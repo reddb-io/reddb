@@ -12,7 +12,8 @@ pub(crate) fn execute_runtime_hybrid_query(
     runtime: &RedDBRuntime,
     query: &HybridQuery,
 ) -> RedDBResult<UnifiedResult> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let plan = CanonicalPlanner::new(db).build(&QueryExpr::Hybrid(query.clone()));
     let mut records = execute_runtime_canonical_hybrid_node(runtime, &plan.root, query)?;
     if let Some(limit) = query.limit {

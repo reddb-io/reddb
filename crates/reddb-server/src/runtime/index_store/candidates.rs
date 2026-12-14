@@ -180,9 +180,13 @@ impl IndexStore {
     ) -> RedDBResult<Option<HashCandidates>> {
         keys.sort_unstable();
         keys.dedup();
+        let key_pair = (collection.to_owned(), column.to_owned());
+        if !self.sorted.indices.read().contains_key(&key_pair) {
+            return Ok(None);
+        }
         self.hash.sample_candidate_memory().map_err(read_error)?;
         let guard = self.sorted.indices.read();
-        let Some(index) = guard.get(&(collection.to_owned(), column.to_owned())) else {
+        let Some(index) = guard.get(&key_pair) else {
             return Ok(None);
         };
         let ids = keys
@@ -203,24 +207,42 @@ impl IndexStore {
         high: CanonicalKey,
         limit: usize,
     ) -> RedDBResult<Option<HashCandidates>> {
+        let key_pair = (collection.to_owned(), columns.to_vec());
+        if !self.sorted.composite.read().contains_key(&key_pair) {
+            return Ok(None);
+        }
         self.hash.sample_candidate_memory().map_err(read_error)?;
         let guard = self.sorted.composite.read();
-        let Some(index) = guard.get(&(collection.to_owned(), columns.to_vec())) else {
+        let Some(index) = guard.get(&key_pair) else {
             return Ok(None);
         };
         if limit == 0 || low > high {
             return Ok(Some(Vec::new().into()));
         }
-        let mut lower = prefix.to_vec();
-        lower.push(low);
-        let mut upper = prefix.to_vec();
-        upper.push(high);
-        let ids = index
-            .entries
-            .range(lower..=upper)
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .take(limit);
-        self.collect_candidates_from_sample(ids).map(Some)
+        match &index.entries {
+            super::CompositeEntries::Empty => Ok(Some(Vec::new().into())),
+            super::CompositeEntries::PairScalar { f0, f1, map } => {
+                let Some((lo, hi)) =
+                    super::SortedCompositeIndex::pair_scalar_bounds(*f0, *f1, prefix, &low, &high)
+                else {
+                    return Ok(Some(Vec::new().into()));
+                };
+                let ids = map
+                    .range(lo..=hi)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .take(limit);
+                self.collect_candidates_from_sample(ids).map(Some)
+            }
+            super::CompositeEntries::Generic(map) => {
+                let lower = super::CompositeKey::from_prefix_and_tail(prefix, low);
+                let upper = super::CompositeKey::from_prefix_and_tail(prefix, high);
+                let ids = map
+                    .range(lower..=upper)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .take(limit);
+                self.collect_candidates_from_sample(ids).map(Some)
+            }
+        }
     }
 }
 

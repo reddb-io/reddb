@@ -168,13 +168,9 @@ fn nonempty_references_vectors_and_nested_values_keep_their_canonical_layout() {
         Value::VectorRef("vectors".into(), 7),
         Value::RowRef("rows".into(), 9),
         Value::DocRef("docs".into(), 3),
-        Value::KeyRef("settings".into(), "theme".into()),
+        Value::KeyRef(Box::new(("settings".into(), "theme".into()))),
         Value::TableRef("events".into()),
-        Value::Money {
-            asset_code: "USD".into(),
-            minor_units: 12345,
-            scale: 2,
-        },
+        Value::money("USD", 12345, 2),
         Value::Vector(vec![1.0, 2.0, 3.0]),
         Value::Array(vec![Value::text("nested"), Value::Secret(vec![7; 17])]),
     ]);

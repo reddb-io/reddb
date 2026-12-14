@@ -12,7 +12,7 @@ output matches the declared expectation.
 ```toml
 input = "SELECT id FROM orders WHERE status = 'open'"
 expected_kind = "Table"
-source = "docs/data-models/tables.md:22"
+source = "docs/legacy/data-models/tables.md:22"
 kind = "positive"
 ```
 

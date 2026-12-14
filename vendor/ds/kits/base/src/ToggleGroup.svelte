@@ -24,13 +24,15 @@
     disabled = false,
     help,
     error,
+    size = "md",
     class: className,
+    overflow = "scroll",
     listClass,
     optionClass,
     onvaluechange,
     ...rest
   }: Props = $props();
-  const styles = $derived(toggleGroup({ invalid: Boolean(error) }));
+  const styles = $derived(toggleGroup({ invalid: Boolean(error), size, overflow }));
   const initial = untrack(() => value ?? defaultValue);
   let local = $state(initial);
   const selected = $derived(toggleGroupValue(options, value ?? local));
@@ -56,7 +58,7 @@
 
 <Fieldset {...rest} bind:ref={element} {legend} {disabled} {help} {error} class={styles.root({ class: className })} data-toggle-group>
   {#snippet children(control)}
-    <div bind:this={list} class={styles.list({ class: listClass })} role="group" aria-label={legend}>
+    <div bind:this={list} class={styles.list({ class: listClass })} role="group" aria-label={legend} data-overflow={overflow}>
       {#each options as option, index (option.value)}
         <ToggleButton
           {...control}

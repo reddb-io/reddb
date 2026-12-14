@@ -164,8 +164,18 @@ impl SecondaryIndexProjector for VisibilityProjection {
     }
 }
 
-fn visible(snapshot: Option<&SnapshotContext>, xmin: u64, xmax: u64, hidden: bool) -> bool {
-    !hidden && snapshot.map_or(xmax == 0, |context| visibility_check(context, xmin, xmax))
+fn visible(
+    snapshot: Option<&SnapshotContext>,
+    id: EntityId,
+    xmin: u64,
+    xmax: u64,
+    hidden: bool,
+) -> bool {
+    !hidden
+        && snapshot.map_or(xmax == 0, |context| {
+            (xmax == 0 || !context.hides_contested_predecessor(id))
+                && visibility_check(context, xmin, xmax)
+        })
 }
 
 /// A private, retired tree is durably owned after each batch. It is never
@@ -615,6 +625,16 @@ impl UnifiedStore {
         Ok(())
     }
 
+    pub(crate) fn try_resident_row_count(
+        &self,
+        collection: &str,
+        snapshot: Option<&SnapshotContext>,
+    ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
+        let _publication = self.vault_publication_lock.lock();
+        self.get_collection(collection)?
+            .resident_row_count(snapshot)
+    }
+
     /// None means the ordinary entity scan is required. In particular SSI
     /// readers retain per-entity logical read tracking on that existing path.
     #[doc(hidden)]
@@ -666,7 +686,7 @@ impl UnifiedStore {
             if !manager.backing_row_is_shadowed(id) {
                 let xmin = u64::from_be_bytes(key[..8].try_into().expect("eight-byte xmin"));
                 let xmax = u64::from_be_bytes(key[8..16].try_into().expect("eight-byte xmax"));
-                count += u64::from(visible(snapshot, xmin, xmax, key[16] != 0));
+                count += u64::from(visible(snapshot, id, xmin, xmax, key[16] != 0));
             }
             Ok(())
         })?;
@@ -675,6 +695,7 @@ impl UnifiedStore {
         manager.for_each_entity(|entity| {
             count += u64::from(visible(
                 snapshot,
+                entity.id,
                 entity.xmin,
                 entity.xmax,
                 moderation_hidden(entity, schema.as_deref().map(Vec::as_slice)),

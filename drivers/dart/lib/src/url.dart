@@ -85,6 +85,9 @@ ParsedUri parseUri(String uri) {
   if (embeddedShortcuts.contains(uri)) {
     return ParsedUri(kind: 'embedded', originalUri: uri);
   }
+  if (uri == 'tmp:' || uri == 'tmp://') {
+    return ParsedUri(kind: 'embedded', path: 'tmp://', originalUri: uri);
+  }
   if (uri.startsWith('red:///')) {
     return ParsedUri(
       kind: 'embedded',

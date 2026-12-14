@@ -16,6 +16,7 @@ impl<'a> Parser<'a> {
         let unique = self.consume(&Token::Unique)?;
 
         self.expect(Token::Index)?;
+        let concurrently = self.consume_ident_ci("CONCURRENTLY")?;
 
         let if_not_exists = self.match_if_not_exists()?;
 
@@ -25,22 +26,53 @@ impl<'a> Parser<'a> {
 
         let table = self.parse_collection_name()?;
 
-        // Parse column list: (col1, col2, ...)
+        // PostgreSQL / Laravel standard placement: `ON table USING btree (cols)`
+        let method_before = if self.consume(&Token::Using)? {
+            Some(self.parse_index_method()?)
+        } else {
+            None
+        };
+
+        // Parse column list: (col1 [ASC|DESC] [NULLS FIRST|LAST], ...)
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
         loop {
             columns.push(self.parse_index_column_path()?);
+            let _ = self.consume(&Token::Asc)? || self.consume(&Token::Desc)?;
+            if self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")? {
+                if !self.consume(&Token::First)?
+                    && !self.consume(&Token::Last)?
+                    && !self.consume_ident_ci("FIRST")?
+                    && !self.consume_ident_ci("LAST")?
+                {
+                    return Err(ParseError::expected(
+                        vec!["FIRST", "LAST"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+            }
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
         self.expect(Token::RParen)?;
 
-        // Parse optional USING method
-        let method = if self.consume(&Token::Using)? {
-            self.parse_index_method()?
+        // Existing RedDB placement: `ON table (cols) USING method`
+        let method_after = if self.consume(&Token::Using)? {
+            Some(self.parse_index_method()?)
         } else {
-            IndexMethod::BTree // default
+            None
+        };
+        let method = match (method_before, method_after) {
+            (Some(_), Some(_)) => {
+                return Err(ParseError::new(
+                    "duplicate USING clause in CREATE INDEX",
+                    self.position(),
+                ));
+            }
+            (Some(m), None) | (None, Some(m)) => m,
+            (None, None) => IndexMethod::BTree,
         };
 
         if unique && !matches!(method, IndexMethod::BTree | IndexMethod::Hash) {
@@ -60,6 +92,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateIndex(CreateIndexQuery {
+            concurrently,
             name,
             table,
             columns,
@@ -226,6 +259,11 @@ mod tests {
     #[test]
     fn parse_create_index_defaults_and_options() {
         let query = parse_create_index("CREATE INDEX IF NOT EXISTS idx ON users (email, type)");
+        assert!(!query.concurrently);
+        assert!(
+            parse_create_index("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON users (email)")
+                .concurrently
+        );
         assert_eq!(query.name, "idx");
         assert_eq!(query.table, "users");
         assert_eq!(query.columns, vec!["email", "type"]);

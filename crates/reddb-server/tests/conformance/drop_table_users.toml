@@ -1,4 +1,4 @@
 input = "DROP TABLE users"
 expected_kind = "DropTable"
-source = "docs/query/ddl.md:155"
+source = "docs/legacy/query/ddl.md:155"
 kind = "positive"

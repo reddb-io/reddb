@@ -1,12 +1,180 @@
 # Base Kit
 
+## Density in a panel or section
+
+Load the synced DS stylesheet in your app's Tailwind entry. Its document
+default is `comfortable`. Inside the page, a region inherits the nearest
+ancestor's Density. Set `data-density` once on the panel to size its controls.
+
+| Panel setting | Web attribute on the panel | When the page changes from `spacious` to `compact` |
+| --- | --- | --- |
+| Use parent density | Omitted (`undefined`) | The panel changes from `spacious` to `compact` |
+| Tiny | `data-density="tiny"` | The panel stays `tiny` |
+| Comfortable | `data-density="comfortable"` | The panel stays `comfortable` |
+
+The four explicit stops are `tiny`, `compact`, `comfortable` and `spacious`.
+If you save this preference, clear the saved override for **Use parent density**.
+Saving the currently resolved stop would pin the panel to that value.
+
+### Svelte
+
+With `"framework": "svelte"`, the switch starts in inherited mode. Turn it
+off to compact the developer panel while the article keeps the page's spacing.
+
+```svelte
+<script lang="ts">
+  import { Switch } from "@reddb-io/design-system/base";
+
+  let useParent = $state(true);
+</script>
+
+<main data-density="spacious">
+  <article><h1>Query reference</h1></article>
+  <aside aria-label="Developer panel" class="sticky bottom-0"
+    data-density={useParent ? undefined : "tiny"}>
+    <Switch label="Use parent density" bind:checked={useParent} />
+  </aside>
+</main>
+```
+
+### React
+
+With `"framework": "react"`, use the same attribute and handle the switch's
+boolean change event.
+
+```tsx
+import { useState } from "react";
+import { Switch } from "@reddb-io/design-system/base";
+
+export function QueryReference() {
+  const [useParent, setUseParent] = useState(true);
+
+  return (
+    <main data-density="spacious">
+      <article><h1>Query reference</h1></article>
+      <aside aria-label="Developer panel" className="sticky bottom-0"
+        data-density={useParent ? undefined : "tiny"}>
+        <Switch label="Use parent density" checked={useParent} onCheckedChange={setUseParent} />
+      </aside>
+    </main>
+  );
+}
+```
+
+To check your integration, inspect the panel while toggling the switch.
+The attribute disappears when inheritance is active. Changing an ancestor's
+Density then updates the panel's control heights, gaps and insets.
+
+## Request state around real components
+
+`ContentState` composes `Skeleton`, `EmptyState` and `Alert` around caller-owned
+content. Pass an explicit `state`: `loading | ready | empty | error`, and a
+required region `label`. It never fetches, guesses whether a value is empty, or
+starts artificial loading timers. A KPI of zero is valid ready content.
+
+```svelte
+<ContentState state={pending ? 'loading' : error ? 'error' : rows.length ? 'ready' : 'empty'}
+  label="Query results" shape="table" rows={6} columns={columns.length}
+  height="calc(var(--reddb-spatial-control-height-md) * 12)"
+  errorMessage={error ?? undefined} emptyTitle="No matching rows">
+  <Table {columns} {rows} caption="Query results" />
+  {#snippet empty()}
+    <EmptyState title="No matching rows" description="Try a broader query." />
+  {/snippet}
+</ContentState>
+```
+
+The Table above is the Data Kit's canonical Table. Keep its own `empty` slot
+when headers and filters should stay visible; put ContentState around it when
+the whole region should change. For a metric, keep `state="ready"` for valid
+zero values. Skeleton `shape`, `rows`, `columns` and `animated` configure the
+default loading content. A `loading` snippet replaces it with a whole dashboard.
+The optional `empty` snippet replaces the default zero state. `failure(message)`
+replaces the default error alert and can supply a real retry action. React uses
+render content for loading/empty and a message callback for failure.
+
+The named region owns `aria-busy`. Its single polite live message sits outside
+that busy subtree; default errors use Alert's assertive announcement instead.
+Applications may override `announcement`, including an empty string, and own
+focus, request cancellation and error recovery. Keep controls outside a region
+that is replaced, and preserve ready content during background/realtime refresh.
+
+### Reserve the final viewport before loading
+
+For layout stability, pass `height` before the request starts: positive pixels,
+a definite CSS length or a Density token calculation. `height="fill"` fills a
+parent whose height is already bounded. The same outer box remains in loading,
+ready, empty and error, with native keyboard-accessible scrolling for content
+that exceeds it and a stable scrollbar gutter. This includes table headers,
+rows, controls and paging, or chart titles, plot, wrapped legends and readouts.
+Reserve the entire component viewport, not just its drawing.
+
+Without a declared height or a caller-owned bounded layout, ContentState follows
+its content. Matching a skeleton `shape` alone cannot predict the final height of
+unknown rows, images or wrapping text. `min-height` alone also allows growth.
+Do not measure a loaded component and set its height afterwards: the first
+response would already have moved the page. Give images intrinsic dimensions
+and keep the same responsive size contract on both sides of a request.
+
+The real catalogue reference shares the viewport sizes between skeletons and
+components, and retains its height on HTTP failure. Browser tests compare every
+individual region and the following content at phone and desktop widths in all
+appearance cells, and observe layout shifts during the actual response swap.
+
+`/examples/loading-states` reads the real `/ai/index.json` catalogue over HTTP,
+derives KPI and chart values from that response, and renders the actual Data
+Table, KpiCard, BarChart and DonutChart. It demonstrates optional illustrated
+empty slots, a real HTTP error, retry, cancellation and native Svelte/React
+composition. “Load catalogue” restarts the initial-load demonstration; the
+component itself does not impose that policy on product refreshes.
+
+## Loading silhouettes
+
+`Skeleton` reserves the outline of incoming content without fetching data or
+importing a chart engine. Existing `text`, `rectangle` and `circle` shapes retain
+their defaults. The ready-made shapes are `table`, `kpi`, `bar`, `column`, `line`,
+`area`, `combo`, `pie`, `donut`, `radial`, `candlestick`, `scatter`, `heatmap`,
+`graph`, `list`, `document` and `card`.
+
+```svelte
+<script>
+  import { Skeleton } from '@reddb-io/design-system/base';
+</script>
+
+<Skeleton shape="table" rows={6} columns={5} label="Loading query results" />
+<Skeleton shape="kpi" label="Loading throughput" />
+<Skeleton shape="area" label="Loading traffic" />
+<Skeleton shape="donut" animated={false} label="Loading usage" />
+```
+
+The same canonical imports and props apply after Sync selects React; use
+`className` in React and `class` in Svelte for local bounds. Geometry and counts
+are shared between both adapters. Bounds follow Density, while circle and
+rectangle keep their existing dimensions for compatibility. Match the final
+content's dimensions with classes to avoid layout shifts.
+
+`rows` defaults to 5 (integers 1–20), `columns` to 4 (integers 1–12). Rows apply
+to table, list and heatmap; columns to table and heatmap. Charts have fixed neutral
+silhouettes with no real values, legends or percentages. A radial skeleton is
+not a determinate progress indicator. The shapes need no external SVG or fonts.
+
+Skeletons are decorative by default and never enter the tab order. Give a single
+owner a `label`, or put decorative skeletons inside a region that owns `aria-busy`
+and its loading announcement. Do not label every cell. `animated={false}` stops
+the pulse; `prefers-reduced-motion` always stops it. Use initial-load skeletons
+only while content is pending. Preserve visible data during background/realtime
+refreshes, and replace completed loads with content, an EmptyState or an error.
+
+The native gallery at `/kit/skeleton` compares all twenty shapes, animation and
+row/column controls under every Theme, Color Scheme and Density.
+
 ## Numeric entry and rich choices
 
 `NumberField` composes Field, Input and Button. Supply a visible `label`, bind
 `value` (`number | null`), and optionally choose finite `min`, `max` and positive
 `step` constraints. Native numeric entry owns keyboard stepping, decimal alignment,
 validation and form submission. Invalid typed values stay visible. Both stepping
-buttons share Input's `controlSize`; readonly and disabled fields cannot step.
+buttons share Input's `size`; readonly and disabled fields cannot step.
 `help`, `error` and `required` use Field's canonical accessible relationships.
 Native form resets update the binding and call `onvaluechange` once. An external
 null clears the field. Applications own persistence, quotas and validation copy.
@@ -106,6 +274,34 @@ Read the <Link href="/guide">guide</Link>, then press <Kbd keys={["Ctrl", "K"]} 
 <CodeBlock language="TypeScript" code={'const ready = true;'} />
 ```
 
+### Static pages without framework hydration
+
+Render CodeBlock with either native framework on the server, then activate just
+its copy feedback and keyboard overflow region with the portable interaction seam:
+
+```ts
+import { enhanceCodeBlocks } from "@reddb-io/design-system/base/interaction";
+const dispose = enhanceCodeBlocks(document.querySelector("article")!);
+// Before removing the page, or hydrating these blocks with React/Svelte:
+dispose();
+```
+
+For selective Sync include both the server component and portable entry:
+
+```json
+{ "base": ["CodeBlock"], "base/interaction": ["enhanceCodeBlocks"] }
+```
+
+The enhancer loads no renderer and preserves the server's translated copy,
+error and region labels. Clipboard denial announces a retry; copied source keeps
+its exact whitespace. Overflow adds a named keyboard region only while needed.
+Repeated calls skip active blocks; each disposer releases only its own blocks
+and restores the original markup. Call it again for newly inserted static blocks.
+Each block has one owner: static enhancement or native framework hydration.
+Dispose the enhancer before hydrating that DOM. Reactive pages continue to use
+the regular component without this helper. HTML/CSS remain application-owned;
+this helper activates only CodeBlock, not arbitrary Kit interactions.
+
 ## Alert and Feedback Roles
 
 Alert requires one DS-owned `feedback` meaning: `info`, `success`, `warning`, or
@@ -124,10 +320,71 @@ temporary material without changing Alert's public API or behavioral tests.
   import { Alert } from "@reddb-io/design-system/base";
 </script>
 
-<Alert feedback="danger" title="Deployment failed">
+<Alert tone="danger" title="Deployment failed">
   The previous release is still serving traffic.
 </Alert>
 ```
+
+## Snackbar
+
+Use Snackbar for a short message with an optional action. The discreet
+presentation colors its status mark. Tonal also colors the surface and
+border. The host controls visibility and the timer, including pause on focus.
+
+~~~svelte
+<Snackbar message="Achievement unlocked" tone="success"
+  action={{ label: "View achievement", icon: "eye", variant: "primary", onaction: open }} />
+~~~
+
+~~~tsx
+<Snackbar message="Save failed" tone="danger" presentation="tonal"
+  action={{ label: "Retry", onaction: retry }} />
+~~~
+
+Set `position` to `top-start`, `top-center`, `top-end`, `bottom-start`,
+`bottom-center` or `bottom-end` to anchor the capsule. Omit it to keep the
+inline layout. Mount anchored capsules at the viewport or in a containing
+overlay. In right-to-left layouts, start and end follow the reading direction.
+
+`motion="auto"` enters from the vertical anchor and fades an inline capsule.
+Choose `from-top`, `from-bottom`, `from-left`, `from-right` or `fade` to
+override it independently. The entrance takes 250 ms and the exit takes 150 ms.
+Directional entrances travel one control height plus the edge inset as the capsule fades in.
+Keep the component mounted while switching `visible` off to play the exit.
+Reduced motion applies the final state immediately. In the achievement Showcase,
+**Ver animação** plays one entrance on request when reduced motion is active.
+
+In GPUI, set `.position(SnackbarPosition::TopEnd)` and
+`.motion(SnackbarMotion::FromTop)`. The parent supplies a positioned region.
+Set `.leaving(true)` and unmount after `Snackbar::TRANSITION` for a timed exit.
+`present_with` adds interaction to the capsule while retaining its placement.
+For a user-controlled preview, `entrance_frame` renders one static sample from 0 to 1.
+
+Both web adapters accept `leading` before the message and `actionVisual` inside the
+circular button. Pass a Svelte snippet or a React node containing a Base Icon,
+an image, an Avatar or short initials. The button takes its accessible name from
+`action.label`. Keep the visual decorative and put its meaning in the message
+or the action label. For a built-in glyph, pass its name in `action.icon`.
+
+~~~svelte
+<Snackbar message="Workspace updated" action={{ label: "Open workspace", onaction: open }}>
+  {#snippet actionVisual()}<Avatar name="RedDB" fallback="RD" size="sm" />{/snippet}
+</Snackbar>
+~~~
+
+~~~tsx
+<Snackbar message="Workspace updated" action={{ label: "Open workspace", onaction: open }}
+  actionVisual={<Avatar name="RedDB" fallback="RD" size="sm" />} />
+~~~
+
+In GPUI, use `.leading(element)` for the prefix and
+`Snackbar::visual_action(&appearance, id, label, variant, element, cx)` for the
+circular button. `Snackbar::view_action` supplies the eye.
+
+Build a `base::Snackbar` with `.tone(Tone::Danger)`,
+`.presentation(SnackbarPresentation::Tonal)` and an optional native
+button via `.action(button)`. Run the synchronized Base example
+`achievement_snackbar` to try both schemes, progress and retry.
 
 ## Notification and EmptyState
 
@@ -147,7 +404,7 @@ own way out without turning page-specific business content into DS content.
   import { Button, EmptyState, Notification } from "@reddb-io/design-system/base";
 </script>
 
-<Notification feedback="success" title="Deployment complete">
+<Notification tone="success" title="Deployment complete">
   The new release is serving traffic.
 </Notification>
 
@@ -234,7 +491,7 @@ the Theme mapping is composed rather than redefined.
   import { Badge, Button, Indicator, StatusIndicator } from "@reddb-io/design-system/base";
 </script>
 
-<p>The release is <Badge variant="primary">stable</Badge>.</p>
+<p>The release is <Badge tone="success" variant="filled">stable</Badge>.</p>
 
 <StatusIndicator label="Available" status="success" />
 
@@ -701,11 +958,11 @@ Input can stand alone when another accessible naming mechanism is appropriate.
 
 Textarea extends the same native contract, including `bind:value`, to multiline entry. Its `rows`,
 `cols`, wrapping, length constraints, validity, resize behavior, events, form
-value, and focus remain the browser's. Select likewise remains a native
-`<select>`: callers own its option and optgroup content, and the platform owns
-the popup, arrow-key interaction, focus management, single or multiple
-selection, validation, and submitted value. Neither component exposes an
-external catalogue's vocabulary as public API.
+value, and focus remain the browser's. Select uses a native `<select>` for
+server rendering, validation, reset and submitted values. After hydration it
+opens a searchable picker. Callers still supply flat options or option and
+optgroup children, including disabled choices and multiple values. The
+`htmlSize` setting controls the native fallback before hydration.
 
 ```svelte
 <script lang="ts">
@@ -760,8 +1017,12 @@ shows removable chips. The public types keep those two contracts distinct.
 <SearchSelect multiple label="Replica regions" options={regions} name="replicas" bind:value={replicas} />
 ```
 
-Search matches labels, descriptions and explicit keywords without accents or
-case sensitivity; all query terms must match. Disabled choices stay visible.
+Select and SearchSelect match every query term against labels, descriptions and
+keywords without case or accent sensitivity. Exact matches rank ahead of a
+one-edit match on words with at least four characters. Disabled choices stay
+visible. Pass `searchOptions(query, signal)` to use API results directly. It
+receives the trimmed query and an AbortSignal. The picker debounces typing,
+reports loading or failure, and retains selected results across searches.
 Reopening starts with the complete list, and multiple selection retains earlier
 choices across searches. `searchPlaceholder`, `emptyText`, `requiredMessage`
 and the collapsed `placeholder` are caller-owned copy seams.
@@ -771,7 +1032,7 @@ exclusion and reset even while the search popup is closed. Multiple values use
 repeated form entries under the same `name`. Selection and Escape restore the
 trigger's focus; Tab continues out of the picker. Clear and chip removal retain
 focus on the trigger and announce the remaining selection. Field carries help
-and validation relationships. `controlSize` follows Input and Button, while
+and validation relationships. `size` follows Input and Button, while
 Theme, Color Scheme and Density remain inherited.
 
 ## Combobox
@@ -1041,7 +1302,7 @@ snippet content, while page arrangement and business language remain local.
   {/snippet}
 </Tabs>
 
-<Accordion label="Release questions" items={questions} bind:expanded>
+<Accordion label="Release questions" items={questions} bind:value={openQuestions}>
   {#snippet children({ value })}
     <Answer question={value} />
   {/snippet}
@@ -1051,6 +1312,8 @@ snippet content, while page arrangement and business language remain local.
   <DeploymentDetails />
 </Disclosure>
 ```
+
+Tabs accept an optional `actions` snippet (or React node) alongside the tablist. Actions stay outside its roving-focus sequence and can compose a Toolbar.
 
 Tabs use automatic activation with roving focus: horizontal arrows, Home, and
 End move both focus and selection, skipping disabled tabs. Accordion triggers
@@ -1181,7 +1444,8 @@ announces a polite busy state. Rotation is gated by the platform motion
 preference. The Application Kit's former `LoadingState` duplicate has been
 retired; every consumer receives this Base contract instead.
 
-Skeleton offers text, rectangle, and circle placeholders while leaving their
+Skeleton offers twenty placeholder shapes for basic geometry, tables, metrics,
+charts and content (see Loading silhouettes above), while leaving their
 arrangement and final dimensions to the consumer. It is decorative by default;
 a caller may give it a label when the placeholder itself owns the polite busy
 announcement. Its pulse is motion-safe and its rectangle height remains a live
@@ -1468,7 +1732,7 @@ for example `+5511999991234`. The plus sign is retained; spaces, parentheses,
 hyphens and national trunk prefixes are removed. Draft values can be incomplete;
 native form validation blocks incomplete/unsupported numbers, and `required`
 blocks empty values. Length/structure checks do not verify number ownership.
-`help`, `error`, `disabled`, `form`, reset and `controlSize` retain native field
+`help`, `error`, `disabled`, `form`, reset and `size` retain native field
 semantics. Disabled values are omitted.
 
 Use `presentation="text"` and optional `sourceLabel` for selectable saved HTML
@@ -1496,3 +1760,171 @@ documents remove plaintext from the rendered DOM. Handle false callbacks by
 clearing the supplied value as well. The component stores no credentials and
 provides no access control; masking does not make client-held plaintext secret.
 See `/kit/secret-value` and `/examples/operations-workbench` for both flavors.
+
+`RadialProgress` also accepts relative ring `thickness`, optional pixel `diameter`,
+a token-name `color`, and a custom `center` snippet/render function receiving
+`{ value, percent, determinate }`. Its original defaults and progressbar semantics
+remain intact. `RadialContent` supplies a reusable noninteractive center with
+`avatar`, `title`, `value` and `description`; allow sufficient diameter for all
+content. Countdowns supply remaining values from the application; the component
+creates no timers. Omitted values remain indeterminate and honor reduced motion.
+
+## Interface illustrations and zero states
+
+`StateIllustration` renders transparent, passive SVG artwork. Twenty-eight scenes and twelve compact object compositions cover empty search, empty collections/projects/data, missing pages,
+restricted access, lost/restored connections, expired sessions, upload/download,
+processing, completion, capacity, maintenance and invitations. They share native
+Svelte/React geometry and use Theme colour roles without fonts, bitmap images,
+remote resources or animation.
+
+Import individual assets to retain tree shaking:
+
+```svelte
+<script lang="ts">
+  import { Button, EmptyState, StateIllustration } from "@reddb-io/design-system/base";
+  import { projectEmpty } from "@reddb-io/design-system/base/illustrations";
+</script>
+<EmptyState title="No projects yet" description="Create your first project.">
+  {#snippet media()}<StateIllustration art={projectEmpty} size="sm" />{/snippet}
+  {#snippet actions()}<Button href="/projects/new">Create project</Button>{/snippet}
+</EmptyState>
+```
+
+```tsx
+import { Button, EmptyState, StateIllustration } from "@reddb-io/design-system/base";
+import { projectEmpty } from "@reddb-io/design-system/base/illustrations";
+
+<EmptyState title="No projects yet" description="Create your first project."
+  media={<StateIllustration art={projectEmpty} size="sm" />}
+  actions={<Button href="/projects/new">Create project</Button>} />;
+```
+
+The default `size="md"`, plus `sm` and `lg`, follows Density. `size="full"`
+uses its parent's width and all sizes preserve the 480:300 aspect ratio.
+`accent` accepts a DS ColorToken, for example `"--reddb-color-feedback-success-fill"`. Artwork is decorative
+by default, appropriate beside explanatory copy. Use `decorative={false}` and a
+localized `label` only when the artwork itself conveys information.
+
+`illustrationSvg(projectEmpty)` returns standalone SVG source without a framework.
+It keeps semantic CSS variables and system-colour fallbacks; serve it inline with
+the DS styles to retain theming. For an independent image file with fixed colours,
+use the Showcase gallery's **Download SVG**, which resolves the current appearance
+into the downloaded file. Original generated files live in `src/illustrations/`.
+They are interface artwork owned by the Kit, distinct from Brand Marks and fonts.
+
+For selective Sync, include `"base": ["StateIllustration", "EmptyState", "Button"]`
+and `"base/illustrations": ["projectEmpty"]` in `distribution.include`.
+Do not import `STATE_ILLUSTRATIONS` into ordinary pages: it intentionally retains
+the complete catalogue. `pnpm --filter kit-base illustrations` regenerates the
+assets; `illustrations:check` verifies them without changing files.
+
+See `/kit/state-illustration` for the gallery and `/examples/zero-states` for
+working first-project and filtered-search states in both native implementations.
+
+### Document and workflow artwork
+
+The following exports each have a scene and an independently importable compact
+composition. Compact artwork removes surrounding marks, shadows and context,
+keeping the main object clear at smaller display sizes. It is a different
+composition; `size` continues to control Density-responsive display bounds.
+
+| Meaning | Scene export | Compact export |
+| --- | --- | --- |
+| First draft | `documentDraft` | `documentDraftCompact` |
+| Review | `documentReview` | `documentReviewCompact` |
+| Approval | `documentApproved` | `documentApprovedCompact` |
+| History and restoration | `documentHistory` | `documentHistoryCompact` |
+| First teammate | `teamEmpty` | `teamEmptyCompact` |
+| Completed inbox | `inboxClear` | `inboxClearCompact` |
+| No unread notifications | `notificationsQuiet` | `notificationsQuietCompact` |
+| First integration | `integrationEmpty` | `integrationEmptyCompact` |
+| Empty table | `tableEmpty` | `tableEmptyCompact` |
+| Empty graph | `graphEmpty` | `graphEmptyCompact` |
+| Empty queue | `queueEmpty` | `queueEmptyCompact` |
+| Empty document collection | `documentCollectionEmpty` | `documentCollectionEmptyCompact` |
+
+All exports come from `/base/illustrations`. For example,
+`<StateIllustration art={inboxClearCompact} size="sm" />` composes with EmptyState
+in either framework. Select only `inboxClearCompact` in `distribution.include`
+to omit the scene and the other artwork from source or compiled Sync.
+
+Choose the illustration by the reason for the state: first content needs a
+creation action, empty search needs a filter recovery, and completed work needs
+confirmation plus a way to review history. An inbox with a check means the work
+is complete; it should not replace an illustration for missing initial content.
+The gallery compares scene/compact compositions and downloads the selected one.
+
+`Tabs` can also place a `leading` snippet (React: `leading` node) before its
+ tablist, outside the arrow-key navigation, for controls such as a panel title.
+
+### Voice input and audio feedback
+
+`VoiceInput` is a controlled microphone button. Supply `recording` and respond to
+`onrecordingchange` (`onRecordingChange` in React); only set recording after the
+application has actually started capture. `value` is a linear level from 0 to 1.
+The compact indicator is decorative inside the accessible pressed-state button.
+
+`AudioMeter` displays the current level as a segmented scale or, with
+`mode="waveform"`, the host's oldest-to-newest signed samples in the range -1 to
+1. The host determines the sampling rate and duration, for example the last
+second; the component does not collect audio, request permission, or own a timer.
+Values are clamped and non-finite values become silence. These are linear values,
+not calibrated dB measurements. The meter exposes its current level without a
+live announcement for every frame.
+
+```svelte
+<VoiceInput {recording} value={level} onrecordingchange={requestRecordingChange} />
+<AudioMeter value={level} label="Microphone" />
+<AudioMeter value={level} mode="waveform" samples={lastSecond} label="Microphone waveform" />
+```
+
+## Slides
+
+`Deck` holds a named run of slides (`label`) in reading order. The space
+between slides follows Density. Each slide sits in a `SlideFrame`: a named 16:9
+canvas that scales with the frame's own width and keeps a safe title area under
+either Theme. The slide layouts all take `number`/`total` for the slide counter
+and a `surface`:
+
+| Component | Required | Sets |
+|---|---|---|
+| `TitleSlide` | `title` | The opening slide: eyebrow, display title, subtitle and presenter line. |
+| `SectionSlide` | `title` | A divider naming the next part, in the display role, with an optional `summary`. |
+| `BulletsSlide` | `title`, `items` | Points as a native list, one idea per line in the heading role. |
+| `FigureSlide` | `title`, `figure` | One caller-owned figure (a Data chart, a diagram, an image) in the height left under the title. |
+| `TwoColumnSlide` | `title`, `start`, `end` | Two caller-owned columns side by side, in reading order. |
+| `QuoteSlide` | `quote`, `attribution` | A pull quote as a native blockquote filling the slide. |
+
+## Reading primitives
+
+- `Eyebrow` is the uppercase micro-label above a heading. The Theme's eyebrow
+  role sets its size and tracking, in muted ink. `as` chooses the element.
+- `Prose` styles rendered CommonMark and GFM on the Theme's type roles:
+  underlined ink links, visible list markers, and a reading `measure` named by
+  the DS. It renders no markdown itself.
+- `MathExpression` frames inline or `display` mathematics for an engine the
+  consumer chooses. It is responsive, and `label` names it for assistive
+  technology.
+- `Reveal` brings content in on scroll, with a configurable `direction` and
+  `delay`. Reduced motion removes the positional travel.
+- `Icon` draws a lucide glyph (`icon`). Its size follows local Density, or the
+  adjacent label with `size="text"`. `color` names a semantic Theme role.
+
+## Navigation and notifications
+
+- `NavigationScope` is an injectable navigation seam. Every in-app link inside
+  it activates through the consumer's `navigate(href, event)` instead of the
+  browser. Without it, nothing changes.
+  - `owns(href, anchor)` decides which links the scope routes. By default it
+    takes same-origin paths and leaves fragments, other origins and non-HTTP
+    schemes to the browser.
+  - `resolve(to)` turns a destination into the href a link renders.
+- `Toaster` is the one region where queued transient notifications appear. It
+  renders a `queue` from `createToastQueue()`:
+  - at most 3 toasts show at once, and the rest wait in arrival order;
+  - danger and warning toasts are announced as alerts, the others as status;
+  - a toast with an action persists until it is dismissed;
+  - timers pause while the person is reading or acting: hover, focus, or the
+    window losing focus;
+  - inside an open modal dialog, the region moves into the dialog so it stays
+    reachable (ADR 0056).

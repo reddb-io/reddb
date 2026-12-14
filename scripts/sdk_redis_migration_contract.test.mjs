@@ -27,7 +27,7 @@ test("Python cache public API has get put invalidate behavior coverage", () => {
 });
 
 test("Redis migration CLI status is explicit and split to a follow-up", () => {
-  const guide = readRepoFile("docs/guides/migrate-redis-to-blob-cache.md");
+  const guide = readRepoFile("docs/legacy/guides/migrate-redis-to-blob-cache.md");
   const followUp = readRepoFile("issues/347-red-migrate-from-redis-cli-tool.md");
 
   assert.match(guide, /`red migrate-from-redis` is not implemented/);

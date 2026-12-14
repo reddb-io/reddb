@@ -3,7 +3,7 @@
 //! Re-runnable command:
 //!
 //! REDDB_CACHE_TOPOLOGY_COMMIT=$(git rev-parse --short HEAD) \
-//! REDDB_CACHE_TOPOLOGY_REPORT=docs/perf/cache-topology-spike-2026-07-10.md \
+//! REDDB_CACHE_TOPOLOGY_REPORT=docs/legacy/perf/cache-topology-spike-2026-07-10.md \
 //! cargo bench -p reddb-io-server --bench cache_topology_spike_bench -- --nocapture
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
@@ -655,7 +655,7 @@ fn render_report(rows: &[MetricRow], commit: &str) -> String {
     out.push_str("# Cache Topology Spike, Issue #1970\n\n");
     out.push_str(&format!("Measured commit: `{commit}`\n\n"));
     out.push_str(
-        "Command: `REDDB_CACHE_TOPOLOGY_COMMIT=$(git rev-parse --short HEAD) REDDB_CACHE_TOPOLOGY_REPORT=docs/perf/cache-topology-spike-2026-07-10.md cargo bench -p reddb-io-server --bench cache_topology_spike_bench -- --nocapture`\n\n",
+        "Command: `REDDB_CACHE_TOPOLOGY_COMMIT=$(git rev-parse --short HEAD) REDDB_CACHE_TOPOLOGY_REPORT=docs/legacy/perf/cache-topology-spike-2026-07-10.md cargo bench -p reddb-io-server --bench cache_topology_spike_bench -- --nocapture`\n\n",
     );
     out.push_str("Criterion lane rule: compare rows only within this run. The report is not a cross-run delta.\n\n");
     out.push_str("## Hypotheses\n\n");

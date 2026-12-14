@@ -156,7 +156,7 @@ fn native_values_and_casts() {
         ),
         (
             binary(BinOp::Div, integer(3), integer(2)),
-            Some(Value::Float(1.5)),
+            Some(Value::Integer(1)),
         ),
         (
             binary(BinOp::Mod, integer(7), integer(3)),

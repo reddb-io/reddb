@@ -2,7 +2,7 @@ use crate::server::route_catalog::{
     ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
     RouteMethod, RouteRegistry, RouteRequest, RouteStability,
 };
-use crate::server::routes::common::STANDARD_MIDDLEWARE;
+use crate::server::routes::common::{PUBLIC_ADMIN_SURFACES, STANDARD_MIDDLEWARE};
 use crate::server::*;
 
 const COLLECTIONS_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
@@ -33,7 +33,57 @@ macro_rules! collections_aliases {
     };
 }
 
+const PUBLICATION_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "admin.rest.describe",
+        RouteMethod::Get,
+        "/collections/:collection/rest-publication",
+        collections_aliases!(
+            RouteMethod::Get,
+            "/v1/collections/:collection/rest-publication"
+        ),
+        admin_rest,
+    ),
+    RouteEntry::with_aliases(
+        "admin.rest.publish",
+        RouteMethod::Put,
+        "/collections/:collection/rest-publication",
+        collections_aliases!(
+            RouteMethod::Put,
+            "/v1/collections/:collection/rest-publication"
+        ),
+        admin_rest,
+    ),
+    RouteEntry::with_aliases(
+        "admin.rest.allow_visitor",
+        RouteMethod::Put,
+        "/collections/:collection/rest-publication/visitor",
+        collections_aliases!(
+            RouteMethod::Put,
+            "/v1/collections/:collection/rest-publication/visitor"
+        ),
+        admin_rest,
+    ),
+    RouteEntry::with_aliases(
+        "admin.rest.revoke_visitor",
+        RouteMethod::Delete,
+        "/collections/:collection/rest-publication/visitor",
+        collections_aliases!(
+            RouteMethod::Delete,
+            "/v1/collections/:collection/rest-publication/visitor"
+        ),
+        admin_rest,
+    ),
+];
+
 const COLLECTIONS_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "collections.rest",
+        RouteMethod::Any,
+        "/rest/v1/*",
+        collections_aliases!(RouteMethod::Any, "/v1/rest/*"),
+        rest_collections,
+    ),
     // Collection-level DDL / listing.
     RouteEntry::with_aliases(
         "collections.list",
@@ -309,14 +359,33 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
 ];
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
+    registry.routes(
+        RouteGroupDefaults {
+            audience: RouteAudience::Operator,
+            surfaces: PUBLIC_ADMIN_SURFACES,
+            ..COLLECTIONS_USER
+        },
+        PUBLICATION_ROUTES,
+    );
     registry.routes(COLLECTIONS_USER, COLLECTIONS_ROUTES);
 }
 
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
+fn admin_rest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.manage_rest_publication(req.matched.params.get("collection")?, req))
+}
+
+fn rest_collections(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.rest_collections(req))
+}
+
 fn collections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let values = server.runtime.db().collections()
+    let values = server
+        .runtime
+        .db()
+        .collections()
         .into_iter()
         .map(JsonValue::String)
         .collect();

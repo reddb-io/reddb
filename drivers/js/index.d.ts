@@ -39,12 +39,12 @@ export interface QueryResult {
 }
 
 export type QueryParam =
+  | bigint
   | null
   | boolean
   | number
   | string
   | Uint8Array
-  | Buffer
   | Date
   | Float32Array
   | Float64Array
@@ -226,11 +226,8 @@ export interface CacheInvalidateResult {
 }
 
 /**
- * Cache client. Requires an HTTP or gRPC / RedWire transport — the
- * underlying `cache.*` RPC methods are not served by the embedded
- * (stdio JSON-RPC) handler. Calls on an unsupported transport throw
- * `RedDBError` with code `UNSUPPORTED_TRANSPORT` before issuing any
- * RPC.
+ * Access the native Blob Cache over an embedded session or the HTTP transport.
+ * Namespaces used by a local database owner are separate from HTTP namespaces.
  */
 export class CacheClient {
   scope(namespace: string): ScopedCacheClient
@@ -240,7 +237,7 @@ export class CacheClient {
   put(
     namespace: string,
     key: string,
-    value: Uint8Array | Buffer | string,
+    value: Uint8Array | string,
     opts?: CachePutOptions,
   ): Promise<void>
   /** Check whether a key exists. */
@@ -258,7 +255,7 @@ export class CacheClient {
 export class ScopedCacheClient {
   readonly namespace: string
   get(key: string): Promise<Uint8Array | null>
-  put(key: string, value: Uint8Array | Buffer | string, opts?: CachePutOptions): Promise<void>
+  put(key: string, value: Uint8Array | string, opts?: CachePutOptions): Promise<void>
   exists(key: string): Promise<CacheExistsStatus>
   invalidate(key: string): Promise<void>
   invalidatePrefix(prefix: string): Promise<number>
@@ -288,6 +285,8 @@ export class KvClient {
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
+  /** Atomically add a positive integer and return the updated counter. TTL is in milliseconds. */
+  incr(key: string, options?: { collection?: string; by?: number; expireMs?: number }): Promise<number | bigint>
   get(key: string, options?: { collection?: string }): Promise<unknown | null>
   getMany(keys: string[], options?: { collection?: string }): Promise<Array<unknown | null>>
   exists(key: string, options?: { collection?: string }): Promise<{ exists: boolean }>
@@ -570,7 +569,8 @@ export class RedDB {
  * Connect to a RedDB instance.
  *
  * Accepted URI schemes:
- *   - `memory://`              — ephemeral in-memory database
+ *   - `memory://`              — ephemeral RAM-backed database
+ *   - `tmp://`                 — ephemeral file-backed database
  *   - `file:///absolute/path`  — embedded, persisted to disk
  *
  * Remote URI schemes throw `EMBEDDED_ONLY`; use @reddb-io/client.
@@ -608,7 +608,7 @@ export interface ParsedUri {
   originalUri: string
 }
 
-/** Parse any URI (red://, memory://, file://, grpc://, http(s)://) into a normalised shape. */
+/** Parse any URI (red://, memory://, tmp://, file://, grpc://, http(s)://) into a normalised shape. */
 export function parseUri(uri: string): ParsedUri
 
 /** Derive the HTTP `/auth/login` URL from a parsed URI. */

@@ -8,9 +8,19 @@ enum SparseCheckpointValue {
     Projected(Vec<u8>),
 }
 
+/// Why the incremental checkpoint of a collection gave up, and whether a
+/// reader of the collection, and nothing else, was in its way: a scan holding
+/// its base, a cursor or lookup holding one of its trees. Such a delta can be
+/// written once the reader has gone.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Declined {
+    pub(super) reason: &'static str,
+    pub(super) reader: bool,
+}
+
 thread_local! {
     /// Why the incremental checkpoint of the collection at hand gave up.
-    static DECLINED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static DECLINED: std::cell::Cell<Option<Declined>> = const { std::cell::Cell::new(None) };
 }
 
 /// The incremental checkpoint gives up in many places and the collection is
@@ -28,6 +38,9 @@ pub(super) fn readers_leave(mut pinned: impl FnMut() -> bool) -> bool {
         if std::time::Instant::now() >= deadline {
             return false;
         }
+        #[cfg(windows)]
+        std::thread::yield_now();
+        #[cfg(not(windows))]
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
     true
@@ -38,13 +51,233 @@ pub(super) fn declined<T>(reason: &'static str) -> Result<Option<T>, StoreError>
     Ok(None)
 }
 
+/// A delta a reader of the collection kept from its trees; see `Declined`.
+pub(super) fn declined_by_reader<T>(reason: &'static str) -> Result<Option<T>, StoreError> {
+    refuse(Declined {
+        reason,
+        reader: true,
+    });
+    Ok(None)
+}
+
 pub(super) fn refused(reason: &'static str) -> bool {
-    DECLINED.with(|slot| slot.set(slot.get().or(Some(reason))));
+    refuse(Declined {
+        reason,
+        reader: false,
+    })
+}
+
+pub(super) fn refuse(declined: Declined) -> bool {
+    DECLINED.with(|slot| slot.set(slot.get().or(Some(declined))));
     false
 }
 
-pub(super) fn take_declined() -> Option<&'static str> {
+pub(super) fn take_declined() -> Option<Declined> {
     DECLINED.with(std::cell::Cell::take)
+}
+
+/// Checkpoints in a row, from the first that defers a collection for a reader
+/// to the last that does, that may each defer one as soon as they find a
+/// reader in its way. Every one of them leaves the WAL uncut, whichever
+/// collections it defers. Later ones wait for the readers first: up to
+/// `DEFERRING_READER_PATIENCE` before they hold the writers, and up to
+/// `DUE_READER_WAIT` with them held, during which new readers of the
+/// collection queue behind them.
+const UNCUT_CHECKPOINTS_MAX: u32 = 3;
+/// However often checkpoints come, the WAL stays uncut without those waits
+/// for no longer than this.
+const UNCUT_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// A deferral keeps the whole WAL, every collection's records, until the
+/// collection is published, and recovery replays all of it into resident
+/// memory. Past this size, or a quarter of the store's resident memory (the
+/// share at which a checkpoint by memory pressure is due), nothing is
+/// deferred: the collection is copied as before deferral existed and the
+/// checkpoint waits for its reader to install the copy.
+const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// What a deferring checkpoint waits, before it holds the writers, for the
+/// scans of the large collections it is about to write: a short scan is
+/// cheaper to wait for than to keep a WAL for. Longer ones are deferred.
+pub(crate) const DEFERRING_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+/// What a delta that may be deferred waits, with the writers held, for a
+/// reader of its collection to let go: what a lookup takes, not a scan.
+const DEFERRABLE_READER_WAIT: std::time::Duration = READER_PIN_WAIT;
+/// What a delta waits with the writers held for the readers of a collection
+/// once the WAL has stayed uncut for `UNCUT_CHECKPOINTS_MAX` checkpoints,
+/// before deferring it once more.
+const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    static READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// For the checkpoints of this thread; zero restores the default.
+#[cfg(test)]
+pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
+    READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(|max| max.set(bytes));
+}
+
+/// Whether a checkpoint may leave a collection a reader holds where the
+/// previous one published it, keeping the WAL for its changes. Only one that
+/// nothing copies the data file after: not a snapshot, a backup, a fork or an
+/// operator's checkpoint, which need every change in that file, and not one
+/// for memory pressure, which must make resident rows evictable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReaderDeferral {
+    #[default]
+    Never,
+    Allowed,
+}
+
+/// How long the collection has been left where an earlier checkpoint
+/// published it.
+#[derive(Clone, Debug)]
+pub(in crate::storage::unified) struct PublicationDeferral {
+    pub(super) checkpoints: u32,
+    pub(super) since: std::time::Instant,
+    /// When the last checkpoint deferred it.
+    pub(super) last: std::time::Instant,
+}
+
+impl PublicationDeferral {
+    pub(super) fn first() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            checkpoints: 1,
+            since: now,
+            last: now,
+        }
+    }
+
+    pub(super) fn again(&self) -> Self {
+        Self {
+            checkpoints: self.checkpoints.saturating_add(1),
+            since: self.since,
+            last: std::time::Instant::now(),
+        }
+    }
+}
+
+/// How long a collection a checkpoint deferred is not the reason for a
+/// checkpoint by volume. The reader that held it is likely still there; asked
+/// again at the next statement, the checkpoint deferred it again, before
+/// every statement, while a cursor stayed open.
+const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a checkpoint by volume may defer a collection a reader holds. Off
+/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=true` (or `REDDB_...`): only a
+/// checkpoint asked for with `{"defer_read_collections": true}` defers by
+/// default, so that a store defers only where its operator chose to.
+pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = VOLUME_DEFERRAL_FOR_TEST.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    let value = std::env::var("RED_CHECKPOINT_DEFER_BY_VOLUME")
+        .or_else(|_| std::env::var("REDDB_CHECKPOINT_DEFER_BY_VOLUME"))
+        .ok();
+    volume_deferral_setting(value.as_deref())
+}
+
+pub(crate) fn volume_deferral_setting(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static VOLUME_DEFERRAL_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// For the statements of this thread; `None` restores the setting.
+#[cfg(test)]
+pub(crate) fn set_volume_deferral_for_test(enabled: Option<bool>) {
+    VOLUME_DEFERRAL_FOR_TEST.with(|slot| slot.set(enabled));
+}
+
+/// Checkpoints in a row that left the WAL uncut, and since when.
+#[derive(Clone, Copy)]
+struct UncutStreak {
+    checkpoints: u32,
+    since: std::time::Instant,
+}
+
+/// What checkpoints deferred for readers, for the metrics endpoint.
+#[derive(Default)]
+pub(in crate::storage::unified) struct ReaderDeferrals {
+    /// Collections a checkpoint left unpublished because a reader held them.
+    deferrals_total: std::sync::atomic::AtomicU64,
+    /// Collections a checkpoint that may defer copied whole although a reader
+    /// was all that kept it from a delta, because the WAL was at its bound.
+    forced_total: std::sync::atomic::AtomicU64,
+    /// Collections the last checkpoint left unpublished.
+    collections: std::sync::atomic::AtomicU64,
+    /// Bytes of WAL the last checkpoint kept instead of cutting.
+    wal_bytes: std::sync::atomic::AtomicU64,
+    uncut: parking_lot::Mutex<Option<UncutStreak>>,
+}
+
+/// A copy of `ReaderDeferrals`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointDeferralStats {
+    pub deferrals_total: u64,
+    pub forced_publications_total: u64,
+    pub deferred_collections: u64,
+    pub retained_wal_bytes: u64,
+}
+
+/// What a deferring checkpoint waits in all, with the writers held, for the
+/// readers of the collections it writes. Each wait is cut to what is left of
+/// it; once it is spent, a collection a reader still holds is deferred
+/// without waiting. A checkpoint asked for over HTTP must answer within the
+/// handler's 30 s, after up to 20 s of waiting for scans before it holds the
+/// writers, however many collections readers hold.
+const DEFERRABLE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_millis(500);
+const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The waits for readers left to one deferring checkpoint.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReaderWaits {
+    step: std::time::Duration,
+    until: std::time::Instant,
+}
+
+impl ReaderWaits {
+    pub(super) fn new(due: bool) -> Self {
+        let total = if due {
+            DUE_READER_WAIT_TOTAL
+        } else {
+            DEFERRABLE_READER_WAIT_TOTAL
+        };
+        Self {
+            step: deferrable_backing_wait(due),
+            until: std::time::Instant::now() + total,
+        }
+    }
+
+    /// The next wait: a step, or what is left of the total (zero: one try).
+    pub(super) fn next(&self) -> std::time::Duration {
+        self.step.min(
+            self.until
+                .saturating_duration_since(std::time::Instant::now()),
+        )
+    }
+}
+
+/// How long a delta in progress may wait for the readers of its base: `None`
+/// for as long as copying the collection would be worth (the engine's own
+/// bound), otherwise a lookup's time, or `DUE_READER_WAIT` once the WAL has
+/// stayed uncut for long enough.
+pub(super) fn deferrable_backing_wait(due: bool) -> std::time::Duration {
+    if due {
+        DUE_READER_WAIT
+    } else {
+        DEFERRABLE_READER_WAIT
+    }
 }
 
 /// Index entries one incremental checkpoint may change across a collection.
@@ -82,8 +315,6 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// delta, so that a statement of a few thousand rows still fits behind it.
 pub(crate) const DELTA_CHECKPOINT_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
-pub(crate) const BACKGROUND_DELTA_CHECKPOINT_ROWS: usize =
-    DELTA_CHECKPOINT_ROWS - DELTA_CHECKPOINT_ROWS / 8;
 /// A collection up to this size is copied by a checkpoint in two or three
 /// seconds (30 to 50 microseconds a row): about what its deltas would hold
 /// writers for, and one stretch instead of several.
@@ -106,11 +337,6 @@ const ROW_REFERENCES_FLOOR_BYTES: usize =
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
 const VOLUME_WARNING_EVERY_MS: u64 = 60_000;
-
-pub(crate) enum VolumeCheckpoint {
-    Background,
-    Inline(String),
-}
 
 pub(in crate::storage::unified) struct MaintenanceSpend {
     since: std::time::Instant,
@@ -191,7 +417,7 @@ impl UnifiedStore {
     /// due in PostgreSQL (`max_wal_size`): taken while the delta still fits,
     /// it costs the changed rows instead of the table. Smaller collections are
     /// left alone; copying one costs about what a full delta does.
-    pub(crate) fn checkpoint_volume_due(&self, background: bool) -> Option<VolumeCheckpoint> {
+    pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<String> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
         let now = crate::utils::now_unix_millis();
@@ -204,18 +430,6 @@ impl UnifiedStore {
         {
             return None;
         }
-        self.checkpoint_volume(background, Some(now))
-    }
-
-    pub(crate) fn background_checkpoint_due(&self) -> bool {
-        self.checkpoint_volume(true, None).is_some()
-    }
-
-    fn checkpoint_volume(
-        &self,
-        background: bool,
-        foreground_sample: Option<u64>,
-    ) -> Option<VolumeCheckpoint> {
         let large: Vec<(String, Arc<SegmentManager>)> = self
             .resident
             .collections
@@ -234,56 +448,54 @@ impl UnifiedStore {
             .references
             .memory_bytes()
             >= self.row_references_limit() / 4 * 3;
-        let mut background_due = false;
-        for (name, manager) in large {
-            // A table no checkpoint has published has no delta to
-            // outgrow, and its first checkpoint writes all of it: 358,000
-            // rows loaded in 19 seconds held every writer for 13.6.
-            if self.config.resident_memory_bytes_max.is_some()
-                && manager.backing_root_page().unwrap_or(0) == 0
-            {
-                if foreground_sample.is_some_and(|now| self.first_publication_due(&name, now)) {
-                    return Some(VolumeCheckpoint::Inline(name));
+        let recently_deferred: std::collections::HashSet<String> = self
+            .checkpoint_versions
+            .read()
+            .iter()
+            .filter(|(_, version)| {
+                version
+                    .publication_deferral
+                    .as_ref()
+                    .is_some_and(|deferral| {
+                        deferral.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF
+                    })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        large
+            .into_iter()
+            .find(|(name, manager)| {
+                if recently_deferred.contains(name.as_str()) {
+                    return false;
                 }
-                continue;
-            }
-            // Mutations first: cheap, and an upper bound on the rows.
-            let mutations = self.checkpoint_mutations(&name, &manager);
-            let due = if references_nearly_full {
-                super::impl_pages::CHECKPOINT_BATCH_ROWS
-            } else {
-                DELTA_CHECKPOINT_ROWS
-            };
-            // A checkpoint by volume can be taken at a later statement.
-            // Taken while a scan holds the collection it cannot write a
-            // delta and copies every row instead, with the writers
-            // waiting on it and the scan waiting too: after a restart, a
-            // COUNT of 379,000 rows and the first checkpoint did that to
-            // each other for more than thirty seconds.
-            // Leave one eighth of the existing volume threshold for writes
-            // made while the worker is being scheduled. Under WAL-reference
-            // pressure the existing inline threshold applies immediately.
-            let can_schedule = background && !references_nearly_full && manager.has_backing();
-            let threshold = if can_schedule {
-                BACKGROUND_DELTA_CHECKPOINT_ROWS
-            } else {
-                due
-            };
-            if mutations < threshold as u64 {
-                continue;
-            }
-            let Some(rows) = self.checkpoint_pending_rows(&name, &manager) else {
-                continue;
-            };
-            if rows < threshold || !manager.backing_is_free() {
-                continue;
-            }
-            if rows >= due {
-                return Some(VolumeCheckpoint::Inline(name));
-            }
-            background_due = true;
-        }
-        background_due.then_some(VolumeCheckpoint::Background)
+                // A table no checkpoint has published has no delta to
+                // outgrow, and its first checkpoint writes all of it: 358,000
+                // rows loaded in 19 seconds held every writer for 13.6.
+                if self.config.resident_memory_bytes_max.is_some()
+                    && manager.backing_root_page().unwrap_or(0) == 0
+                {
+                    return self.first_publication_due(name, now);
+                }
+                // Mutations first: cheap, and an upper bound on the rows.
+                let mutations = self.checkpoint_mutations(name, manager);
+                let due = if references_nearly_full {
+                    super::impl_pages::CHECKPOINT_BATCH_ROWS
+                } else {
+                    DELTA_CHECKPOINT_ROWS
+                };
+                // A checkpoint by volume can be taken at a later statement.
+                // Taken while a scan holds the collection it cannot write a
+                // delta and copies every row instead, with the writers
+                // waiting on it and the scan waiting too: after a restart, a
+                // COUNT of 379,000 rows and the first checkpoint did that to
+                // each other for more than thirty seconds.
+                mutations >= due as u64
+                    && self
+                        .checkpoint_pending_rows(name, manager)
+                        .is_some_and(|rows| rows >= due)
+                    && manager.backing_is_free()
+            })
+            .map(|(name, _)| name)
     }
 
     /// Wait, before a checkpoint holds any writer, for the scans of the large
@@ -296,6 +508,10 @@ impl UnifiedStore {
     /// one held writers twice as long as the others. The same wait costs
     /// nobody anything here, and a scan that ends in time is not followed by
     /// a copy of its table. Returns the collection still being read, if any.
+    ///
+    /// A checkpoint that may defer a collection a reader holds passes a
+    /// shorter patience (`DEFERRING_READER_PATIENCE`), until the WAL has
+    /// stayed uncut for long enough (`deferral_due`).
     pub(crate) fn await_readers_of_changed_collections(
         &self,
         patience: std::time::Duration,
@@ -518,16 +734,10 @@ impl DurableRows {
             Err(_) => return,
         };
         let entity = frame.map_or(record.as_slice(), |frame| frame.entity);
-        let mut position = 0;
-        let Ok(id) = read_varu64(entity, &mut position) else {
+        let Ok(Some(id)) = super::checkpoint_wal::table_row_id(entity) else {
             return;
         };
-        // The existing entity codec's table-row discriminator follows its ID.
-        // Other models keep their existing inline/checkpoint paths.
-        if entity.get(position) != Some(&0) {
-            return;
-        }
-        let key = (collection.to_owned(), EntityId::new(id));
+        let key = (collection.to_owned(), id);
         let standalone_bytes = record
             .capacity()
             .saturating_add(2 * (collection.len() + 128));
@@ -605,6 +815,26 @@ impl UnifiedStore {
         (!proven).then_some("a changed row has no retained WAL record")
     }
 
+    /// Cluster mirrors apply outside foreground statement admission. Count distinct
+    /// WAL-backed rows across all ranges, including those applied by mirrors.
+    /// This is only a scheduling hint. Publication still checks every WAL image.
+    pub(crate) fn cluster_delta_due(&self, threshold: usize) -> bool {
+        let Some(retained) = self.checkpoint_durable_rows.try_read() else {
+            return false;
+        };
+        if retained.references.row_count() < threshold {
+            return false;
+        }
+        drop(retained);
+        // A deferred collection retains its references. Let the reader finish
+        // instead of rescheduling the same work on every maintenance tick.
+        !self.checkpoint_versions.read().values().any(|v| {
+            v.publication_deferral
+                .as_ref()
+                .is_some_and(|d| d.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF)
+        })
+    }
+
     /// Bytes of WAL images and references kept for the next delta.
     fn checkpoint_rows_budget(&self) -> usize {
         // A store that does not size its page cache runs the pager's default
@@ -660,6 +890,16 @@ impl UnifiedStore {
         }
         let limit = self.checkpoint_rows_budget();
         let mut removed: Vec<(String, EntityId)> = Vec::new();
+        let total_records: usize = actions
+            .iter()
+            .map(|a| match a {
+                StoreWalAction::UpsertEntityRecord { .. } => 1,
+                StoreWalAction::BulkUpsertEntityRecords { records, .. } => records.len(),
+                _ => 0,
+            })
+            .sum();
+        let skip_row_retention =
+            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
@@ -669,20 +909,32 @@ impl UnifiedStore {
             for action in actions {
                 match action {
                     StoreWalAction::UpsertEntityRecord { collection, record } => {
-                        retained.remember(&collection, record, limit)
+                        if !skip_row_retention {
+                            retained.remember(&collection, record, limit);
+                        }
                     }
                     StoreWalAction::BulkUpsertEntityRecords {
                         collection,
                         records,
                     } => {
-                        for record in records {
-                            retained.remember(&collection, record, limit);
+                        if !skip_row_retention {
+                            for record in records {
+                                retained.remember(&collection, record, limit);
+                            }
                         }
                     }
                     StoreWalAction::DeleteEntityRecord {
                         collection,
                         entity_id,
                     } => removed.push((collection, EntityId::new(entity_id))),
+                    StoreWalAction::BulkDeleteEntityRecords {
+                        collection,
+                        entity_ids,
+                    } => {
+                        for entity_id in entity_ids {
+                            removed.push((collection.clone(), EntityId::new(entity_id)));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -712,17 +964,146 @@ impl UnifiedStore {
         self.checkpoint_versions
             .read()
             .iter()
-            .filter(|(_, version)| version.has_unprojected_rows)
+            .filter(|(_, version)| {
+                version.has_unprojected_rows || version.publication_deferral.is_some()
+            })
             .map(|(name, version)| {
-                (
-                    name.clone(),
+                // A collection left unpublished for a reader published none
+                // of its changed rows: every index entry stays resident.
+                let rows = if version.publication_deferral.is_some() {
+                    None
+                } else {
                     version
                         .deferred_rows
                         .as_ref()
-                        .map(|rows| rows.iter().copied().collect()),
-                )
+                        .map(|rows| rows.iter().copied().collect())
+                };
+                (name.clone(), rows)
             })
             .collect()
+    }
+
+    /// Bytes in the WAL file now, the records not yet cut by a checkpoint.
+    pub(super) fn wal_bytes(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |commit| commit.wal_len())
+    }
+
+    /// The WAL size past which nothing is deferred; see
+    /// `READER_DEFERRAL_WAL_BYTES_MAX`.
+    pub(super) fn reader_deferral_wal_bytes_max(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let bytes = READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(std::cell::Cell::get);
+            if bytes != 0 {
+                return bytes;
+            }
+        }
+        self.config
+            .resident_memory_bytes_max
+            .map_or(READER_DEFERRAL_WAL_BYTES_MAX, |limit| {
+                READER_DEFERRAL_WAL_BYTES_MAX.min(limit / 4)
+            })
+    }
+
+    /// Whether the WAL may be kept for one more checkpoint for a collection
+    /// a reader holds.
+    pub(super) fn reader_wal_has_room(&self) -> bool {
+        self.commit.is_some() && self.wal_bytes() < self.reader_deferral_wal_bytes_max()
+    }
+
+    /// Whether the WAL has stayed uncut for as many checkpoints, or as long,
+    /// as a checkpoint may leave it without waiting for readers first.
+    pub(super) fn deferral_due(&self) -> bool {
+        self.reader_deferrals.uncut.lock().is_some_and(|streak| {
+            streak.checkpoints >= UNCUT_CHECKPOINTS_MAX || streak.since.elapsed() >= UNCUT_AGE_MAX
+        })
+    }
+
+    /// Whether a checkpoint `deferral` allows may leave a collection a reader
+    /// holds unpublished now.
+    pub(super) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
+        deferral == ReaderDeferral::Allowed && self.reader_wal_has_room()
+    }
+
+    /// Whether a checkpoint `deferral` allows may defer a collection a
+    /// reader holds without first waiting long for the reader.
+    pub(crate) fn checkpoint_may_defer_without_waiting(&self, deferral: ReaderDeferral) -> bool {
+        self.may_defer_for_reader(deferral) && !self.deferral_due()
+    }
+
+    /// The collections the last checkpoint left unpublished for a reader.
+    pub(crate) fn checkpoint_deferred_collections(&self) -> Vec<String> {
+        let mut deferred: Vec<String> = self
+            .checkpoint_versions
+            .read()
+            .iter()
+            .filter(|(_, version)| version.publication_deferral.is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+        deferred.sort();
+        deferred
+    }
+
+    pub(super) fn note_reader_deferral(&self) {
+        self.reader_deferrals
+            .deferrals_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_forced_publication(&self) {
+        self.reader_deferrals
+            .forced_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the checkpoint just published left behind: `collections` left
+    /// unpublished, and the WAL bytes kept for them (none when it was cut).
+    pub(super) fn note_deferral_state(&self, collections: usize, wal_bytes: u64) {
+        self.reader_deferrals
+            .collections
+            .store(collections as u64, Ordering::Relaxed);
+        self.reader_deferrals
+            .wal_bytes
+            .store(wal_bytes, Ordering::Relaxed);
+        let mut uncut = self.reader_deferrals.uncut.lock();
+        *uncut = (collections > 0).then(|| match *uncut {
+            Some(streak) => UncutStreak {
+                checkpoints: streak.checkpoints.saturating_add(1),
+                since: streak.since,
+            },
+            None => UncutStreak {
+                checkpoints: 1,
+                since: std::time::Instant::now(),
+            },
+        });
+    }
+
+    /// Checkpoint deferrals for readers, for the metrics endpoint.
+    pub(crate) fn checkpoint_deferral_stats(&self) -> CheckpointDeferralStats {
+        let deferrals = &self.reader_deferrals;
+        CheckpointDeferralStats {
+            deferrals_total: deferrals.deferrals_total.load(Ordering::Relaxed),
+            forced_publications_total: deferrals.forced_total.load(Ordering::Relaxed),
+            deferred_collections: deferrals.collections.load(Ordering::Relaxed),
+            retained_wal_bytes: deferrals.wal_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drop the WAL proofs of every collection but `kept`: the others were
+    /// published, and the proofs the deferred ones need must not be evicted
+    /// by them from the shared budget while the WAL is kept.
+    pub(super) fn keep_checkpoint_rows_of(&self, kept: &std::collections::HashSet<&str>) {
+        let mut retained = self.checkpoint_durable_rows.write();
+        let published: Vec<String> = retained
+            .collection_rows
+            .keys()
+            .filter(|name| !kept.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in published {
+            retained.forget_collection(&name);
+        }
+        retained.references.retain_collections(kept);
     }
 
     /// Every changed ID must be accounted for by the bounded segment journal.
@@ -737,9 +1118,17 @@ impl UnifiedStore {
         tree: &Arc<BTree>,
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
+        backing_wait: Option<std::time::Duration>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if manager.has_backing() {
-            return self.sparse_cold_row_tree(collection, manager, tree, previous, current);
+            return self.sparse_cold_row_tree(
+                collection,
+                manager,
+                tree,
+                previous,
+                current,
+                backing_wait,
+            );
         }
         // A collection with no base yet got one deferred by its previous
         // checkpoint. Its published key and secondary indexes are kept as long
@@ -747,13 +1136,16 @@ impl UnifiedStore {
         // changes that tree in place without them: the base installed after it
         // would carry indexes without the rows published here. Its copy
         // rebuilds them with the data.
-        if previous.has_unprojected_rows && self.key_indices.read().contains_key(collection) {
-            return declined(
-                "the collection has no base yet and its previous checkpoint deferred rows",
-            );
+        //
+        // The same holds for a collection whose first base was published but
+        // not installed (a checkpoint that may defer leaves it so when a
+        // reader holds the collection): its indexes are published, and only
+        // a copy keeps them in step with the data tree.
+        if self.key_indices.read().contains_key(collection) {
+            return declined("the collection has no base yet and its indexes are published");
         }
         if Arc::strong_count(tree) != 1 || tree.has_retirement_readers() {
-            return declined("a reader holds the data tree");
+            return declined_by_reader("a reader holds the data tree");
         }
         self.apply_sparse_checkpoint_tree(
             collection,
@@ -794,6 +1186,7 @@ impl UnifiedStore {
         if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
             return declined("more than 8192 changed rows");
         }
+        let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
         let mut upserts = Vec::new();
         let mut projected_bytes = 0_usize;
@@ -827,6 +1220,9 @@ impl UnifiedStore {
                         .any(|(_, xid)| current.excluded_xids.contains(xid))
                 });
                 let normalize_xmax = current.excluded_xids.contains(&entity.xmax);
+                // WAL proofs compare the canonical bytes. Only the published
+                // projection may use the replica's denser encoding.
+                let compression = dense_rows.as_ref().and_then(|select| select(entity));
                 let projected = if normalize_xmax || normalize_branch {
                     defer = true;
                     let mut normalized = entity.clone();
@@ -834,11 +1230,20 @@ impl UnifiedStore {
                         normalized.xmax = 0;
                     }
                     normalized.retain_branch_deletions(|xid| !current.excluded_xids.contains(&xid));
-                    Some(Self::serialize_entity_record(
+                    Some(serialize_paged_entity_record_with_compression(
                         &normalized,
                         metadata.as_ref(),
                         self.format_version(),
+                        compression,
                     ))
+                } else if compression.is_some() {
+                    let encoded = serialize_paged_entity_record_with_compression(
+                        entity,
+                        metadata.as_ref(),
+                        self.format_version(),
+                        compression,
+                    );
+                    (encoded != raw).then_some(encoded)
                 } else {
                     None
                 };
@@ -971,7 +1376,8 @@ impl UnifiedStore {
         drop(retained);
         #[cfg(debug_assertions)]
         if tree.root_page_id() != root_before
-            && std::env::var_os("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE").is_some()
+            && std::env::var("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE")
+                .is_ok_and(|target| target == collection)
         {
             self.pager
                 .as_ref()
@@ -983,6 +1389,10 @@ impl UnifiedStore {
         Ok(Some(tree))
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_reader_deferral_test.rs"]
+mod reader_deferral_tests;
 
 #[cfg(test)]
 mod tests {

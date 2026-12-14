@@ -92,6 +92,9 @@ public final class Url {
             || uri.equals("red://:memory") || uri.equals("red://:memory:")) {
             return new Builder().original(uri).kind(Kind.EMBEDDED_MEMORY).build();
         }
+        if (uri.equals("tmp:") || uri.equals("tmp://")) {
+            return new Builder().original(uri).kind(Kind.EMBEDDED_FILE).path("tmp://").build();
+        }
         if (uri.startsWith("red:///")) {
             String p = uri.substring("red://".length()); // keeps leading '/'
             return new Builder().original(uri).kind(Kind.EMBEDDED_FILE).path(p).build();

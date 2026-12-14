@@ -9,7 +9,8 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
-    decode_frame_parts, encode_frame, frame_len_from_header, Frame, FrameError, FRAME_HEADER_SIZE,
+    decode_frame_parts, decode_frame_parts_owned, encode_frame, frame_len_from_header, Frame,
+    FrameError, FRAME_HEADER_SIZE,
 };
 
 #[derive(Debug)]
@@ -61,7 +62,7 @@ where
     if length > FRAME_HEADER_SIZE {
         stream.read_exact(&mut payload).await?;
     }
-    Ok(decode_frame_parts(&header, &payload)?)
+    Ok(decode_frame_parts_owned(&header, payload)?)
 }
 
 pub async fn write_frame_async<S>(stream: &mut S, frame: &Frame) -> Result<(), RedWireIoError>

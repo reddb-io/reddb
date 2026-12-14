@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Doc generation / doc-check against the public-surface contract matrix.
 //
-// Issue #568: public docs (README, docs/query/*.md, driver READMEs) are
+// Issue #568: public docs (README, docs/legacy/query/*.md, driver READMEs) are
 // generated from — and checked against — the contract matrix
-// (docs/conformance/public-surface-contract-matrix.json). The matrix is the
+// (docs/legacy/conformance/public-surface-contract-matrix.json). The matrix is the
 // single source of truth (its release gate lives in
 // scripts/verify-contract-matrix.mjs). This tool projects the matrix into a
 // marker-delimited "Public-surface support" block inside each public doc, so
@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
-const MATRIX_REL = "docs/conformance/public-surface-contract-matrix.json";
+const MATRIX_REL = "docs/legacy/conformance/public-surface-contract-matrix.json";
 
 const BEGIN = "<!-- contract-matrix:begin -->";
 const END = "<!-- contract-matrix:end -->";
@@ -42,13 +42,13 @@ export function loadMatrix(absPath) {
 }
 
 // The matrix `source` strings are informal pointers: some are repo-root
-// relative ("docs/query/insert.md"), some relative to docs/conformance/
+// relative ("docs/legacy/query/insert.md"), some relative to docs/legacy/conformance/
 // ("../feedbacks.md"). Resolve to a repo-root-relative path if the file
 // exists, else null.
 export function resolveSource(source) {
   const candidates = [
     source,
-    path.posix.normalize(path.posix.join("docs/conformance", source)),
+    path.posix.normalize(path.posix.join("docs/legacy/conformance", source)),
   ];
   for (const c of candidates) {
     const abs = path.resolve(repoRoot, c);
@@ -113,8 +113,8 @@ export function extractBlock(fileText) {
 
 const GEN_NOTE =
   "> Generated from " +
-  "[`docs/conformance/public-surface-contract-matrix.json`](" +
-  "/docs/conformance/public-surface-contract-matrix.json) by " +
+  "[`docs/legacy/conformance/public-surface-contract-matrix.json`](" +
+  "/docs/legacy/conformance/public-surface-contract-matrix.json) by " +
   "`scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — " +
   "run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source " +
   "of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.";

@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
@@ -92,6 +92,11 @@ pub fn run(arguments: &[String]) -> Result<()> {
     while alive.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // Windows inherits the listener's nonblocking mode. Request
+                // reads and writes rely on the socket timeouts in read_request.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 let request = read_request(&mut stream, &token);
                 let (response, stop) = match request {
                     Ok(request) => {
@@ -108,7 +113,7 @@ pub fn run(arguments: &[String]) -> Result<()> {
                         )
                     }
                     Err(_) => {
-                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = send_forbidden(stream);
                         continue;
                     }
                 };
@@ -125,6 +130,47 @@ pub fn run(arguments: &[String]) -> Result<()> {
         }
     }
     service.database.into_inner().sync_all().map_err(error)
+}
+
+fn send_forbidden(mut stream: TcpStream) -> std::io::Result<()> {
+    stream
+        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+
+    // A body can arrive after the headers. Closing with unread bytes can reset
+    // the socket on Windows and discard the 403. Bound the whole drain so a
+    // rejected peer cannot hold the single service loop open by trickling data.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut body = stream.take(REQUEST_BYTES_MAX as u64);
+    let mut discard = Zeroizing::new([0u8; 8192]);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        body.get_ref().set_read_timeout(Some(remaining))?;
+        if body.read(&mut discard[..])? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refusal_reaches_client_with_unread_body() -> std::io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let (service, _) = listener.accept()?;
+    client.write_all(&[b'x'; 8193])?;
+    client.shutdown(std::net::Shutdown::Write)?;
+    send_forbidden(service)?;
+    let mut response = String::new();
+    client.read_to_string(&mut response)?;
+    assert_eq!(
+        response,
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    Ok(())
 }
 
 fn error(error: impl std::fmt::Display) -> String {

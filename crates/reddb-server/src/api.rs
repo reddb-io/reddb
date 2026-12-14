@@ -45,6 +45,8 @@ pub enum StorageMode {
     /// Durable, file-backed database with WAL + checkpointing.
     #[default]
     Persistent,
+    /// Process-local database backed by the engine's resident store.
+    InMemory,
 }
 
 impl StorageMode {
@@ -263,6 +265,16 @@ pub struct RedDBOptions {
     /// the file upgrades its writer format; retain an unconverted downgrade copy.
     /// This is not a guarantee that every server workspace is memory-bounded.
     pub bounded_disk_residency: bool,
+    /// Directory this runtime owns for transient files (aggregate spill,
+    /// backup and lease staging). Claimed exclusively and emptied at open.
+    /// `None` uses `REDDB_TEMP_DIR`, else the system temp dir. A server sets
+    /// it on its data volume.
+    pub scratch_dir: Option<PathBuf>,
+    /// Maximum number of change events retained in the in-memory CDC ring
+    /// buffer. `None` checks `REDDB_CDC_BUFFER_CAPACITY`, falling back to
+    /// 16,384 for `Embedded`/`Serverless` profiles and 100,000 for
+    /// `PrimaryReplica`/`Cluster`.
+    pub cdc_buffer_capacity: Option<usize>,
 }
 
 impl fmt::Debug for RedDBOptions {
@@ -304,6 +316,8 @@ impl fmt::Debug for RedDBOptions {
             .field("storage_profile", &self.storage_profile)
             .field("memory_budget_bytes", &self.memory_budget_bytes)
             .field("bounded_disk_residency", &self.bounded_disk_residency)
+            .field("scratch_dir", &self.scratch_dir)
+            .field("cdc_buffer_capacity", &self.cdc_buffer_capacity)
             .finish()
     }
 }
@@ -344,6 +358,8 @@ impl Clone for RedDBOptions {
             layout_explicit: self.layout_explicit,
             memory_budget_bytes: self.memory_budget_bytes,
             bounded_disk_residency: self.bounded_disk_residency,
+            scratch_dir: self.scratch_dir.clone(),
+            cdc_buffer_capacity: self.cdc_buffer_capacity,
         }
     }
 }
@@ -392,11 +408,29 @@ impl Default for RedDBOptions {
             layout_explicit: false,
             memory_budget_bytes: None,
             bounded_disk_residency: false,
+            scratch_dir: None,
+            cdc_buffer_capacity: None,
         }
     }
 }
 
+/// Issue #663 — metadata key set by `to_db_options` when the operator
+/// passes `--no-auth` / `--dev`. Read in `build_runtime_with_telemetry`
+/// to (a) skip `AuthStore::bootstrap_from_env` (so a stray
+/// `REDDB_USERNAME`/`REDDB_PASSWORD` cannot auto-create an admin) and
+/// (b) emit the loud "auth disabled" warning. Threaded via `metadata`
+/// — rather than a public `RedDBOptions` field — to keep the flag a
+/// CLI/boot concern with no meaning for library consumers.
+pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
+
 impl RedDBOptions {
+    /// Whether the process opted into anonymous access at boot.
+    pub(crate) fn no_auth_active(&self) -> bool {
+        self.metadata
+            .get(NO_AUTH_META)
+            .is_some_and(|value| value == "true")
+    }
+
     pub fn persistent<P: Into<PathBuf>>(path: P) -> Self {
         Self {
             mode: StorageMode::Persistent,
@@ -405,13 +439,26 @@ impl RedDBOptions {
         }
     }
 
+    /// Open options for a database whose contents only live in process memory.
+    pub fn memory_only() -> Self {
+        Self {
+            mode: StorageMode::InMemory,
+            auto_checkpoint_pages: 0,
+            ..Default::default()
+        }
+    }
+
+    /// Legacy constructor for an ephemeral, tempfile-backed database.
+    pub fn in_memory() -> Self {
+        Self::temporary()
+    }
+
     /// Ephemeral, tempfile-backed database.
     ///
     /// The underlying storage is a real persistent file placed under the system
-    /// temp directory with a unique name — there is no longer a true in-memory
-    /// execution mode. Prefer [`RedDBOptions::persistent`] when the data should
+    /// temp directory with a unique name. Prefer [`RedDBOptions::persistent`] when the data should
     /// outlive the process.
-    pub fn in_memory() -> Self {
+    pub fn temporary() -> Self {
         static NEXT_EPHEMERAL_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
 
@@ -428,9 +475,9 @@ impl RedDBOptions {
         // test in its own process, frequently under one shared `TMPDIR`)
         // then truncate/remove out from under one another. A per-instance
         // directory keeps each runtime's siblings self-contained.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = reddb_file::host::temp_dir().join(format!(
             "reddb-ephemeral-{}-{}-{}",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             now_nanos,
             unique
         ));
@@ -464,13 +511,13 @@ impl RedDBOptions {
     }
 
     pub fn with_data_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
-        // `in_memory()` eagerly creates a `reddb-ephemeral-*` dir and points
+        // `temporary()` eagerly creates a `reddb-ephemeral-*` dir and points
         // `data_path` at it. Overriding the path abandons that dir — and the
         // per-runtime cleanup keys off the FINAL `data_path`, so the orphan
         // would leak in TMPDIR (caught by scripts/check-temp-residue.sh). Remove
         // it now if the previous path was such an eagerly-created ephemeral dir.
         if let Some(old) = self.data_path.take() {
-            let tmp = std::env::temp_dir();
+            let tmp = reddb_file::host::temp_dir();
             if let Some(parent) = old.parent() {
                 let orphaned = parent
                     .file_name()
@@ -540,6 +587,11 @@ impl RedDBOptions {
 
     pub fn with_export_retention(mut self, limit: usize) -> Self {
         self.export_retention = limit.max(1);
+        self
+    }
+
+    pub fn with_cdc_buffer_capacity(mut self, capacity: usize) -> Self {
+        self.cdc_buffer_capacity = Some(capacity);
         self
     }
 
@@ -875,6 +927,11 @@ pub enum RedDBError {
         lsn: u64,
         detail: String,
     },
+    /// Stale-ownership / non-owner cluster redirect (`MOVED`). Carries the
+    /// structured [`reddb_wire::MovedRedirect`] payload so HTTP (421), RedWire
+    /// (`MessageKind::MovedRedirect` 0x31), and gRPC (`FAILED_PRECONDITION` +
+    /// `x-reddb-moved` metadata) all emit canonical typed redirects.
+    MovedRedirect(reddb_wire::MovedRedirect),
     InvalidOperation(String),
     Engine(String),
     Catalog(String),
@@ -936,6 +993,16 @@ impl fmt::Display for RedDBError {
             Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
             Self::CommitUncertain { lsn, detail } => write!(f,
                 "commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed"),
+            Self::MovedRedirect(moved) => write!(
+                f,
+                "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
+                moved.collection,
+                moved.range_id,
+                moved.owner_addr,
+                moved.ownership_epoch,
+                moved.catalog_version,
+                moved.reason
+            ),
             Self::InvalidOperation(msg) => write!(f, "INVALID_OPERATION: {msg}"),
             Self::Engine(msg) => write!(f, "engine error: {msg}"),
             Self::Catalog(msg) => write!(f, "catalog error: {msg}"),

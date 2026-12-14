@@ -37,13 +37,14 @@ Current authorities:
 
 | Contract | Authority |
 | --- | --- |
-| Public surface support matrix | `docs/conformance/public-surface-contract-matrix.json` |
-| SDK Helper Spec | `docs/spec/sdk-helpers.md` |
+| Public surface support matrix | `docs/legacy/conformance/public-surface-contract-matrix.json` |
+| SDK Helper Spec | `docs/legacy/spec/sdk-helpers.md` |
 | SDK helper reference harness | `crates/reddb-client/tests/conformance.rs` |
 | Standard RQL corpus | `crates/reddb-rql/tests/corpus` |
 | RedDB-only RQL corpus | `crates/reddb-rql/tests/reddb_corpus` |
 | RQL result rendering | `crates/reddb-rql/src/conformance.rs` |
 | RedWire param/value fixtures | `testdata/conformance/redwire/params/manifest.json` |
+| PGWire and RedWire parameter parity | `testdata/conformance/redwire/params/pgwire.json` |
 | RedWire SCRAM fixtures | `testdata/conformance/redwire/scram/exchanges.json` |
 | Topology fixtures | `testdata/conformance/topology/manifest.json` |
 | Replica SQL policy fixtures | `testdata/conformance/topology/sql-policy.json` |

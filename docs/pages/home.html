@@ -1,0 +1,26 @@
+<main id="content" tabindex="-1">
+  <div class="landing-inner">
+    {{hero}}
+    <section class="landing-intro" aria-labelledby="about-title">
+      <h2 id="about-title">What is RedDB?</h2>
+      <div>
+        <p>RedDB is a multi-model database. A single database can hold a table of products, a graph of their relationships and a vector index for similarity search.</p>
+        <p>Each named collection has a model that determines how you store and query its data. Use SQL to filter rows, graph operations to follow edges, or a nearest-neighbor query to find related items. The reference documents those operations, and the lab lets you run them in your browser.</p>
+      </div>
+    </section>
+    <section class="landing-guides" aria-labelledby="explore-title">
+      <h2 id="explore-title">Explore the docs</h2>
+      <div class="guide-cards">
+        <a href="{{page:getting-started}}">{{icon:introduction}}<strong>Introduction</strong><span>Learn how collections work and run your first query.</span></a>
+        <a href="{{page:collection-models}}">{{icon:collections}}<strong>Collections</strong><span>Compare tables, documents, graphs and key–value collections.</span></a>
+        <a href="{{page:types}}">{{icon:types}}<strong>Types</strong><span>Find SQL declarations and accepted column values.</span></a>
+        <a href="{{page:reference}}">{{icon:queries}}<strong>Queries</strong><span>Look up query signatures, return values and execution behavior.</span></a>
+        <a href="{{page:engine}}">{{icon:engine}}<strong>Engine</strong><span>Follow path selection, vector lookup and storage recovery.</span></a>
+        <a href="{{page:drivers}}">{{icon:drivers}}<strong>Drivers</strong><span>Choose a language binding and check its deployment coverage.</span></a>
+        <a href="{{page:deployment}}">{{icon:deployment}}<strong>Deployment</strong><span>Configure an embedded database, server, cluster or serverless instance.</span></a>
+        <a href="{{page:lab}}">{{icon:lab}}<strong>Lab</strong><span>Change flight routes and fares, then inspect the results in your browser.</span></a>
+      </div>
+    </section>
+    <footer>{{footerNotices}}</footer>
+  </div>
+</main>

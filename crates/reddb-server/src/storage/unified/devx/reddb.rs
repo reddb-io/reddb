@@ -191,7 +191,7 @@ fn is_ephemeral_owner_dir(dir: &Path) -> bool {
         return false;
     }
     dir.parent()
-        .map(|grandparent| grandparent == std::env::temp_dir())
+        .map(|grandparent| grandparent == reddb_file::host::temp_dir())
         .unwrap_or(false)
 }
 
@@ -256,8 +256,7 @@ impl Drop for RedDB {
         {
             if let Some(path) = &self.path {
                 let _vault_guard = self.store.vault_publication_lock.lock();
-                let snapshot = self.store.to_binary_dump_bytes();
-                let _ = crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot);
+                let _ = self.write_embedded_snapshot(path, "drop");
             }
         }
 

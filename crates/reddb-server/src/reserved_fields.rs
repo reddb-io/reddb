@@ -1,10 +1,10 @@
 pub(crate) const RESERVED_PUBLIC_ITEM_FIELDS: &[&str] = &[
     "rid",
-    "collection",
-    "kind",
-    "tenant",
-    "created_at",
-    "updated_at",
+    "rcollection",
+    "rkind",
+    "rtenant",
+    "rcreated_at",
+    "rupdated_at",
     // Moderation visibility marker (#1274, ADR 0057). The moderation gate
     // and re-moderation lane set this to hide quarantine-pending and
     // rejected-tombstone rows from normal reads; users cannot declare or
@@ -13,12 +13,17 @@ pub(crate) const RESERVED_PUBLIC_ITEM_FIELDS: &[&str] = &[
 ];
 
 const RESERVED_PUBLIC_ENVELOPE_FIELDS_MESSAGE: &str =
-    "rid, collection, kind, tenant, created_at, updated_at";
+    "rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at";
 
 pub(crate) fn is_reserved_public_item_field(field: &str) -> bool {
     RESERVED_PUBLIC_ITEM_FIELDS
         .iter()
         .any(|reserved| field.eq_ignore_ascii_case(reserved))
+}
+
+/// Declared SQL timestamp columns live in row data, independently of the item envelope.
+pub(crate) fn is_sql_timestamp_column(name: &str) -> bool {
+    name.eq_ignore_ascii_case("created_at") || name.eq_ignore_ascii_case("updated_at")
 }
 
 pub(crate) fn reserved_field_error(field: &str, context: &str) -> crate::RedDBError {
@@ -62,10 +67,7 @@ fn validate_collection_contract(
 
     let context = format!("table '{}'", contract.name);
     for column in &contract.declared_columns {
-        if contract.timestamps_enabled
-            && (column.name.eq_ignore_ascii_case("created_at")
-                || column.name.eq_ignore_ascii_case("updated_at"))
-        {
+        if is_sql_timestamp_column(&column.name) {
             continue;
         }
         if is_reserved_public_item_field(&column.name) {
@@ -75,10 +77,7 @@ fn validate_collection_contract(
 
     if let Some(table_def) = &contract.table_def {
         for column in &table_def.columns {
-            if contract.timestamps_enabled
-                && (column.name.eq_ignore_ascii_case("created_at")
-                    || column.name.eq_ignore_ascii_case("updated_at"))
-            {
+            if is_sql_timestamp_column(&column.name) {
                 continue;
             }
             if is_reserved_public_item_field(&column.name) {
