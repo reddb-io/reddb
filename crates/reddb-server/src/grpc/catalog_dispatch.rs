@@ -487,14 +487,14 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
     binding!("Checkpoint", "physical.checkpoint", GrpcAuthClass::Write),
     binding!("Topology", "client.topology", GrpcAuthClass::Open),
     binding!(
-        "ReplicationStatus",
-        "ops.replication.status",
-        GrpcAuthClass::Read
-    ),
-    binding!(
         "ExchangeReplicaVolumes",
         "ops.replication.snapshot",
         GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+    ),
+    binding!(
+        "ReplicationStatus",
+        "ops.replication.status",
+        GrpcAuthClass::Read
     ),
     binding!(
         "StreamWalRecords",
@@ -1032,8 +1032,8 @@ mod tests {
         guard!("DeleteEntity", Write),
         guard!("Checkpoint", Write),
         guard!("Topology", NoGuard),
-        guard!("ReplicationStatus", Read),
         guard!("ExchangeReplicaVolumes", ReplicationStream),
+        guard!("ReplicationStatus", Read),
         guard!("StreamWalRecords", ReplicationStream),
         guard!("PullWalRecords", ReplicationStream),
         guard!("ReplicationSnapshot", ReplicationStream),
@@ -1351,7 +1351,12 @@ mod tests {
             REPLICATION_ACK_ACTION,
         );
 
-        for rpc in ["ExchangeReplicaVolumes", "StreamWalRecords", "PullWalRecords", "ReplicationSnapshot"] {
+        for rpc in [
+            "ExchangeReplicaVolumes",
+            "StreamWalRecords",
+            "PullWalRecords",
+            "ReplicationSnapshot",
+        ] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Read),
                 Outcome::Allow,
