@@ -116,6 +116,11 @@ pub enum L2BlobFrame {
     Zstd { bytes: Vec<u8>, original_len: u32 },
 }
 
+pub enum L2BlobFrameRef<'a> {
+    Raw(&'a [u8]),
+    Zstd { bytes: &'a [u8], original_len: u32 },
+}
+
 pub fn encode_l2_v2_frame(frame: &L2BlobFrame) -> Vec<u8> {
     match frame {
         L2BlobFrame::Raw(bytes) => {
@@ -138,18 +143,32 @@ pub fn encode_l2_v2_frame(frame: &L2BlobFrame) -> Vec<u8> {
 }
 
 pub fn decode_l2_v2_frame(bytes: &[u8]) -> io::Result<L2BlobFrame> {
+    Ok(match decode_l2_v2_frame_ref(bytes)? {
+        L2BlobFrameRef::Raw(bytes) => L2BlobFrame::Raw(bytes.to_vec()),
+        L2BlobFrameRef::Zstd {
+            bytes,
+            original_len,
+        } => L2BlobFrame::Zstd {
+            bytes: bytes.to_vec(),
+            original_len,
+        },
+    })
+}
+
+/// Validate the frame header and borrow its payload from the record.
+pub fn decode_l2_v2_frame_ref(bytes: &[u8]) -> io::Result<L2BlobFrameRef<'_>> {
     if bytes.is_empty() {
         return Err(invalid_data("empty blob-cache L2 v2 frame"));
     }
     match bytes[0] {
-        L2_FRAME_TAG_RAW => Ok(L2BlobFrame::Raw(bytes[1..].to_vec())),
+        L2_FRAME_TAG_RAW => Ok(L2BlobFrameRef::Raw(&bytes[1..])),
         L2_FRAME_TAG_ZSTD => {
             if bytes.len() < 5 {
                 return Err(invalid_data("truncated blob-cache L2 zstd frame"));
             }
             let original_len = u32::from_le_bytes(bytes[1..5].try_into().expect("len checked"));
-            Ok(L2BlobFrame::Zstd {
-                bytes: bytes[5..].to_vec(),
+            Ok(L2BlobFrameRef::Zstd {
+                bytes: &bytes[5..],
                 original_len,
             })
         }
