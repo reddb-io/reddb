@@ -150,7 +150,7 @@ impl<'a> Parser<'a> {
             }
             let row_exprs = &mut all_value_exprs[row];
             loop {
-                row_exprs.push(self.parse_insert_value()?);
+                self.parse_insert_value(row_exprs)?;
                 if !self.check(&Token::Comma) {
                     break;
                 }
@@ -1128,7 +1128,7 @@ impl<'a> Parser<'a> {
 
     /// Consume the opening parenthesis or comma and parse the next VALUES
     /// expression. Plain string atoms can go straight from SQL to Value.
-    fn parse_insert_value(&mut self) -> Result<Expr, ParseError> {
+    fn parse_insert_value(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
         self.count_token()?;
         let next = self.lexer.next_token_ref()?;
         // Let the normal cursor report limit errors at the literal itself.
@@ -1141,7 +1141,8 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.current = next.into_owned();
-                return self.parse_expr();
+                values.push(self.parse_expr()?);
+                return Ok(());
             }
         };
         let value = Value::text_str(text);
@@ -1157,7 +1158,8 @@ impl<'a> Parser<'a> {
         self.enter_depth()?;
         let result = self.continue_expr(atom, 0);
         self.exit_depth();
-        result
+        values.push(result?);
+        Ok(())
     }
 
     /// Parse a single literal value (string, number, true, false, null, array)
@@ -1599,7 +1601,10 @@ mod tests {
                     let mut regular = Parser::with_limits(sql, limits).unwrap();
                     let mut insert = Parser::with_limits(sql, limits).unwrap();
                     let expected = regular.advance().and_then(|_| regular.parse_expr());
-                    let actual = insert.parse_insert_value();
+                    let mut values = Vec::new();
+                    let actual = insert
+                        .parse_insert_value(&mut values)
+                        .map(|()| values.pop().unwrap());
                     assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
                     assert_eq!(insert.peek(), regular.peek());
                     assert_eq!(insert.position(), regular.position());

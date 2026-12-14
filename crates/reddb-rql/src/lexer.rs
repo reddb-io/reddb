@@ -819,13 +819,12 @@ impl<'a> Lexer<'a> {
     /// Peek at the next token without consuming it
     pub fn peek_token(&mut self) -> Result<&Spanned, LexerError> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.next_token_internal()?.into_owned());
+            self.peeked = Some(self.next_token()?);
         }
         Ok(self.peeked.as_ref().unwrap())
     }
 
     /// Get the next token
-    #[inline]
     pub fn next_token(&mut self) -> Result<Spanned, LexerError> {
         if let Some(tok) = self.peeked.take() {
             return Ok(tok);
@@ -835,7 +834,6 @@ impl<'a> Lexer<'a> {
 
     /// Borrow unescaped text for the lifetime of the input, independent
     /// of the lexer cursor. Can be mixed with `next_token` and `peek_token`.
-    #[inline]
     pub fn next_token_ref(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         if let Some(Spanned { token, start, end }) = self.peeked.take() {
             return Ok(SpannedRef {
@@ -847,7 +845,8 @@ impl<'a> Lexer<'a> {
         self.next_token_internal()
     }
 
-    /// Internal implementation of next_token
+    // Let each entry point write directly to its own result layout.
+    #[inline(always)]
     fn next_token_internal(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         self.skip_whitespace_simple();
 
@@ -1446,8 +1445,8 @@ impl<'a> Lexer<'a> {
                 if self.peek().is_none() {
                     Ok(Token::Eof)
                 } else {
-                    let next = self.next_token_internal()?;
-                    Ok(next.token.into_owned())
+                    let next = self.next_token()?;
+                    Ok(next.token)
                 }
             }
             _ => Ok(Token::Dash),

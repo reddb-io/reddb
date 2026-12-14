@@ -238,7 +238,13 @@ impl<'a> Parser<'a> {
 
     /// Continue parsing an expression after the caller has already
     /// materialized the left-hand side atom.
+    #[inline]
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
+        // VALUES and argument lists usually end the expression at the
+        // first atom. Neither delimiter can start an expression suffix.
+        if matches!(self.peek(), Token::Comma | Token::RParen) {
+            return Ok(left);
+        }
         self.parse_expr_suffix(left, min_prec)
     }
 
@@ -252,7 +258,7 @@ impl<'a> Parser<'a> {
         self.enter_depth()?;
         let result = (|| {
             let left = self.parse_expr_unary()?;
-            self.parse_expr_suffix(left, min_prec)
+            self.continue_expr(left, min_prec)
         })();
         self.exit_depth();
         result
