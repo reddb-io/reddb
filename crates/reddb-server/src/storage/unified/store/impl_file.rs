@@ -99,6 +99,16 @@ impl UnifiedStore {
     }
 
     pub(crate) fn to_binary_dump_bytes(&self) -> Vec<u8> {
+        self.encode_binary_dump(|| self.set_format_version(STORE_VERSION_CURRENT))
+    }
+
+    pub(crate) fn basebackup_dump_bytes(&self) -> Vec<u8> {
+        // A backup has its own format header. Exporting it must not change the
+        // codec of the live pager or the stream already sent to other replicas.
+        self.encode_binary_dump(|| {})
+    }
+
+    fn encode_binary_dump(&self, before_footer: impl FnOnce()) -> Vec<u8> {
         let _vault_guard = self.vault_publication_lock.lock();
         let pending_vault_versions = self.pending_vault_versions.read();
         let (_, excluded) = self.snapshot_manager.get().map_or_else(
@@ -109,9 +119,7 @@ impl UnifiedStore {
             &pending_vault_versions,
             &excluded,
             |name| self.dense_checkpoint_rows(name),
-            || {
-                self.set_format_version(STORE_VERSION_CURRENT);
-            },
+            before_footer,
         )
     }
 

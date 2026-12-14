@@ -102,12 +102,15 @@ use crate::storage::{EntityId, UnifiedStore};
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
+mod snapshot_batches;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
+pub(crate) const SCATTER_UNAVAILABLE: &str = "range ownership changed during distributed read";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
+pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
 pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
 
@@ -809,11 +812,23 @@ pub enum ClusterCatalogEvent {
     },
 }
 
+enum SnapshotInstall {
+    Idle,
+    /// The base may be partially evicted or applied. Only a fresh reset is safe.
+    NeedsReset,
+    Receiving {
+        watermark: u64,
+        rows: u64,
+        owner: String,
+    },
+}
+
 struct RangeMirrorState {
     applier: LogicalChangeApplier,
     /// Reorder buffer for pipelined concurrent range writes so out-of-order
     /// HTTP/2 arrival drains sequentially into `LogicalChangeApplier::apply_fenced`.
     pending: BTreeMap<u64, ChangeRecord>,
+    snapshot: SnapshotInstall,
     /// Small, already applied suffix available if this mirror becomes owner.
     applied_tail: VecDeque<ChangeRecord>,
     last_epoch: u64,
@@ -886,6 +901,7 @@ impl RangeMirrorState {
         Self {
             applier: LogicalChangeApplier::new(0),
             pending: BTreeMap::new(),
+            snapshot: SnapshotInstall::Idle,
             applied_tail: VecDeque::new(),
             last_epoch: 0,
             last_term: 0,
@@ -2339,16 +2355,19 @@ impl LiveClusterCoordinator {
     /// Evict all local entities in `[slot_start, slot_end)` of `collection`
     /// prior to installing a fenced full-range snapshot so keys deleted while
     /// this replica was offline never resurrect.
-    fn evict_range_slot_rows(&self, collection: &str, slot_start: u16, slot_end: u16) -> usize {
-        let Ok(runtime) = self.runtime_ref() else {
-            return 0;
-        };
+    fn evict_range_slot_rows(
+        &self,
+        collection: &str,
+        slot_start: u16,
+        slot_end: u16,
+    ) -> RedDBResult<usize> {
+        let runtime = self.runtime_ref()?;
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
         let db = runtime.db();
         let store = db.store();
         let Some(coll) = store.get_collection(collection) else {
-            return 0;
+            return Ok(0);
         };
         let mut to_delete = Vec::new();
         coll.scan_for_each(None, |entity| {
@@ -2363,13 +2382,13 @@ impl LiveClusterCoordinator {
             true
         });
         if to_delete.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let _guard = LocalExecGuard::enter();
-        match store.delete_batch(collection, &to_delete) {
-            Ok(deleted) => deleted.len(),
-            Err(_) => 0,
-        }
+        store
+            .delete_batch(collection, &to_delete)
+            .map(|deleted| deleted.len())
+            .map_err(|err| RedDBError::Internal(format!("reset {collection} range: {err}")))
     }
 
     /// Scan all placed collections and evict any local rows belonging to ranges
@@ -2412,9 +2431,9 @@ impl LiveClusterCoordinator {
                 })
         };
         match bounds {
-            Some((slot_start, slot_end)) => {
-                self.evict_range_slot_rows(collection, slot_start, slot_end)
-            }
+            Some((slot_start, slot_end)) => self
+                .evict_range_slot_rows(collection, slot_start, slot_end)
+                .unwrap_or(0),
             None => 0,
         }
     }
@@ -2501,6 +2520,15 @@ impl LiveClusterCoordinator {
                     "placement changed before backfill of {collection}/{range_id}"
                 )));
             }
+            // A mirror may also be a backfill source. Serialize its scan with
+            // incoming chunks so it cannot export a partial base.
+            let mirror = self.range_mirror_state(collection, range_id);
+            let state = mirror.state.lock();
+            if !matches!(state.snapshot, SnapshotInstall::Idle) {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "snapshot incomplete for {collection}/{range_id}"
+                )));
+            }
             let snap_lsn = self.local_range_applied_lsn(collection, range_id);
             let db = runtime.db();
             let store = db.store();
@@ -2551,55 +2579,21 @@ impl LiveClusterCoordinator {
         };
 
         let total_sent = snapshot_records.len() as u64;
-        if snapshot_records.is_empty() {
-            let req = ClusterRangeBatchRequest {
+        let batches = snapshot_batches::prepare(
+            snapshot_records,
+            ClusterRangeBatchRequest {
                 collection: collection.to_string(),
                 range_id,
                 term,
                 ownership_epoch: cur_epoch,
                 owner_id,
-                change_records_json: Vec::new(),
-                change_records_binary: Vec::new(),
-                is_range_snapshot: true,
-                reset_range_before_apply: true,
-                snapshot_final: true,
                 snapshot_watermark_lsn: snapshot_lsn,
-            };
-            let reply = self
-                .supervisor
-                .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
-                .await
-                .map_err(|err| {
-                    RedDBError::Internal(format!(
-                        "backfill empty snapshot {collection}/{range_id} to {target_node_id}: {err}"
-                    ))
-                })?;
-            if !reply.accepted || reply.range_applied_lsn < snapshot_lsn {
-                return Err(RedDBError::Internal(format!(
-                    "empty backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
-                    reply.range_applied_lsn, reply.error
-                )));
-            }
-            return Ok((0, snapshot_lsn));
-        }
-
-        let chunks: Vec<&[ChangeRecord]> = snapshot_records.chunks(512).collect();
-        let total_chunks = chunks.len();
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let binary = encode_change_batch_binary(chunk);
-            let req = ClusterRangeBatchRequest {
-                collection: collection.to_string(),
-                range_id,
-                term,
-                ownership_epoch: cur_epoch,
-                owner_id: owner_id.clone(),
-                change_records_json: Vec::new(),
-                change_records_binary: binary,
-                is_range_snapshot: true,
-                reset_range_before_apply: idx == 0,
-                snapshot_final: idx + 1 == total_chunks,
-                snapshot_watermark_lsn: snapshot_lsn,
-            };
+                ..Default::default()
+            },
+            crate::transport::grpc_max_message_bytes(),
+        )?;
+        for (idx, req) in batches.into_iter().enumerate() {
+            let is_final = req.snapshot_final;
             let reply = self
                 .supervisor
                 .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
@@ -2609,9 +2603,7 @@ impl LiveClusterCoordinator {
                         "backfill {collection}/{range_id} chunk {idx} to {target_node_id}: {err}"
                     ))
                 })?;
-            if !reply.accepted
-                || (idx + 1 == total_chunks && reply.range_applied_lsn < snapshot_lsn)
-            {
+            if !reply.accepted || (is_final && reply.range_applied_lsn < snapshot_lsn) {
                 return Err(RedDBError::Internal(format!(
                     "backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
                     reply.range_applied_lsn, reply.error
@@ -4513,6 +4505,25 @@ impl LiveClusterCoordinator {
             rec.ownership_epoch = Some(new_ownership_epoch);
         }
 
+        // A local-only restore does not cross the gRPC transport.
+        let message_limit = if targets.iter().any(|id| id != &self.config.node_id) {
+            crate::transport::grpc_max_message_bytes()
+        } else {
+            usize::MAX
+        };
+        let batches = snapshot_batches::prepare(
+            decoded_records,
+            ClusterRangeBatchRequest {
+                collection: collection.to_string(),
+                range_id,
+                term: apply_term,
+                ownership_epoch: new_ownership_epoch,
+                owner_id: primary_target_id,
+                snapshot_watermark_lsn: effective_watermark_lsn,
+                ..Default::default()
+            },
+            message_limit,
+        )?;
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
         let mut repaired_nodes = Vec::new();
         for node_id in targets {
@@ -4534,43 +4545,7 @@ impl LiveClusterCoordinator {
                 }
             }
 
-            let batches: Vec<ClusterRangeBatchRequest> = if decoded_records.is_empty() {
-                vec![ClusterRangeBatchRequest {
-                    collection: collection.to_string(),
-                    range_id,
-                    term: apply_term,
-                    ownership_epoch: new_ownership_epoch,
-                    owner_id: primary_target_id.clone(),
-                    change_records_json: Vec::new(),
-                    change_records_binary: Vec::new(),
-                    is_range_snapshot: true,
-                    reset_range_before_apply: true,
-                    snapshot_final: true,
-                    snapshot_watermark_lsn: effective_watermark_lsn,
-                }]
-            } else {
-                let chunks: Vec<&[ChangeRecord]> = decoded_records.chunks(512).collect();
-                let total_chunks = chunks.len();
-                chunks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, chunk)| ClusterRangeBatchRequest {
-                        collection: collection.to_string(),
-                        range_id,
-                        term: apply_term,
-                        ownership_epoch: new_ownership_epoch,
-                        owner_id: primary_target_id.clone(),
-                        change_records_json: Vec::new(),
-                        change_records_binary: encode_change_batch_binary(chunk),
-                        is_range_snapshot: true,
-                        reset_range_before_apply: idx == 0,
-                        snapshot_final: idx + 1 == total_chunks,
-                        snapshot_watermark_lsn: effective_watermark_lsn,
-                    })
-                    .collect()
-            };
-
-            for batch_req in batches {
+            for batch_req in batches.iter().cloned() {
                 let reply = if node_id == self.config.node_id {
                     self.handle_replicate_range_batch(batch_req)
                 } else {
@@ -5432,7 +5407,12 @@ impl LiveClusterCoordinator {
                                     Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
                                 )
                                 .await
-                                .map_err(RedDBError::Internal)?;
+                                .map_err(|error| {
+                                    // Sibling ranges can already be durable, even if
+                                    // this owner never accepted its connection.
+                                    tracing::warn!(%owner_id, %error, "range batch forward failed");
+                                    RedDBError::Query(FORWARD_UNCERTAIN.into())
+                                })?;
                             if !reply.ok {
                                 return Err(RedDBError::Query(reply.error));
                             }
@@ -5587,7 +5567,7 @@ impl LiveClusterCoordinator {
                 }
                 _ => PRODUCTION_HASH_SLOT_COUNT,
             };
-            let (addrs, needed) = write_state.targets(self, range, effective_policy);
+            let (addrs, needed) = write_state.targets(self, range, effective_policy)?;
             (addrs, needed, slot_start, slot_end)
         };
 
@@ -5941,8 +5921,7 @@ impl LiveClusterCoordinator {
         }
 
         let params_json = encode_values_json(params);
-        let mut final_local_result: Option<RuntimeQueryResult> = None;
-        let mut final_remote_replies: Vec<ClusterForwardReply> = Vec::new();
+        let mut completed = None;
 
         for scatter_round in 0..8usize {
             if scatter_round > 0 {
@@ -5994,7 +5973,7 @@ impl LiveClusterCoordinator {
                     ids.sort_unstable();
                     ids
                 };
-                if local_after != local_expected && scatter_round + 1 < 8 {
+                if local_after != local_expected || local_expected.is_empty() {
                     continue;
                 }
                 if let Some(ref spec) = agg_spec {
@@ -6032,7 +6011,6 @@ impl LiveClusterCoordinator {
                         let peer = coord.peer_info(&owner_id).ok_or_else(|| {
                             RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
                         })?;
-                        let mut last_reply: Option<ClusterForwardReply> = None;
                         for attempt in 0..4usize {
                             let reply = coord
                                 .supervisor
@@ -6059,36 +6037,33 @@ impl LiveClusterCoordinator {
                                     ))
                                 })?;
                             if !reply.ok {
+                                if reply.error == SCATTER_UNAVAILABLE {
+                                    break;
+                                }
                                 return Err(RedDBError::Query(reply.error));
                             }
-                            let mut served_sorted = reply.served_ranges.clone();
-                            served_sorted.sort_unstable();
-                            if served_sorted == expected_ranges || attempt + 1 == 4 {
-                                last_reply = Some(reply);
-                                break;
+                            let mut served = reply.served_ranges.clone();
+                            served.sort_unstable();
+                            if served == expected_ranges {
+                                return Ok::<_, RedDBError>(Some(reply));
                             }
-                            // If the remote peer holds a strict superset or
-                            // unseen range ID, the coordinator's catalog is
-                            // stale — break immediately to refresh outer round.
-                            if served_sorted
-                                .iter()
-                                .any(|rid| !expected_ranges.contains(rid))
+                            // An unexpected range needs a fresh coordinator snapshot.
+                            if attempt == 3
+                                || served.iter().any(|rid| !expected_ranges.contains(rid))
                             {
-                                last_reply = Some(reply);
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(40)).await;
                         }
-                        Ok::<ClusterForwardReply, RedDBError>(
-                            last_reply.expect("scatter loop executed at least once"),
-                        )
+                        Ok(None)
                     });
                 }
                 let local_res = execute_local_leg()?;
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
-                    let reply = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
-                    replies.push(reply);
+                    if let Some(reply) = joined.map_err(|e| RedDBError::Internal(e.to_string()))?? {
+                        replies.push(reply);
+                    }
                 }
                 Ok::<(RuntimeQueryResult, Vec<ClusterForwardReply>), RedDBError>((
                     local_res, replies,
@@ -6106,7 +6081,7 @@ impl LiveClusterCoordinator {
                 ids.sort_unstable();
                 ids
             };
-            if local_after != local_expected && scatter_round + 1 < 8 {
+            if local_after != local_expected {
                 continue;
             }
 
@@ -6122,14 +6097,14 @@ impl LiveClusterCoordinator {
                 &remote_served_refs,
                 &expected_all,
             );
-            if exact || scatter_round + 1 == 8 {
-                final_local_result = Some(local_result);
-                final_remote_replies = remote_replies;
+            if exact {
+                completed = Some((local_result, remote_replies));
                 break;
             }
         }
-        let local_result = final_local_result.expect("scatter round executed at least once");
-        let remote_replies = final_remote_replies;
+        // Exhausting retries cannot make a missing or overlapping range safe.
+        let (local_result, remote_replies) =
+            completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
 
         if is_count_star {
             let mut total = extract_count_star(&local_result).unwrap_or(0);
@@ -7246,7 +7221,7 @@ impl LiveClusterCoordinator {
                     _ => PRODUCTION_HASH_SLOT_COUNT,
                 };
                 let (replica_addrs, needed_remote_acks) =
-                    state.targets(self, range, effective_policy);
+                    state.targets(self, range, effective_policy)?;
                 admitted.push(AdmittedRange {
                     range_id,
                     epoch,
@@ -7562,7 +7537,7 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             },
             Err(err) => ClusterBulkForwardReply {
-                error: err.to_string(),
+                error: forward_error(&err),
                 invalid_request: matches!(err, RedDBError::Query(_)),
                 ..Default::default()
             },
@@ -7639,8 +7614,8 @@ impl LiveClusterCoordinator {
         };
 
         let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
-        let mut local_served_ranges = owned_ranges_now(&req.collection);
-        let mut exec = match self.intercept_query(
+        let local_served_ranges = owned_ranges_now(&req.collection);
+        let exec = match self.intercept_query(
             &req.sql,
             &params,
             commit_policy,
@@ -7657,30 +7632,15 @@ impl LiveClusterCoordinator {
             },
             Err(err) => Err(err),
         };
-        if req.local_only && !req.collection.is_empty() {
-            let after_ranges = owned_ranges_now(&req.collection);
-            if after_ranges != local_served_ranges {
-                // Local ownership changed mid-scan; re-run once so
-                // `served_ranges` matches the scanned rows atomically.
-                local_served_ranges = after_ranges;
-                exec = match self.intercept_query(
-                    &req.sql,
-                    &params,
-                    commit_policy,
-                    hop_u8,
-                    req.local_only,
-                ) {
-                    Ok(Some(res)) => Ok(res),
-                    Ok(None) => match self.runtime_ref() {
-                        Ok(rt) => {
-                            let _guard = LocalExecGuard::enter();
-                            rt.execute_query_with_params(&req.sql, &params)
-                        }
-                        Err(err) => Err(err),
-                    },
-                    Err(err) => Err(err),
-                };
-            }
+        // Let the coordinator retry the entire read against one fresh placement.
+        if exec.is_ok()
+            && req.local_only
+            && owned_ranges_now(&req.collection) != local_served_ranges
+        {
+            return ClusterForwardReply {
+                error: SCATTER_UNAVAILABLE.into(),
+                ..Default::default()
+            };
         }
 
         match exec {
@@ -7705,7 +7665,7 @@ impl LiveClusterCoordinator {
                 affected: 0,
                 rows_json: Vec::new(),
                 bookmark: String::new(),
-                error: err.to_string(),
+                error: forward_error(&err),
                 moved_json: Vec::new(),
                 served_ranges: Vec::new(),
             },
@@ -7743,7 +7703,8 @@ impl LiveClusterCoordinator {
                     if req.ownership_epoch < catalog_epoch {
                         return ClusterRangeBatchReply {
                             accepted: false,
-                            range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                            range_applied_lsn: self
+                                .local_range_applied_lsn(&req.collection, req.range_id),
                             fenced: true,
                             error: format!(
                                 "stale ownership epoch {} < catalog epoch {} for {}/{}",
@@ -7772,7 +7733,8 @@ impl LiveClusterCoordinator {
                 Err(err) => {
                     return ClusterRangeBatchReply {
                         accepted: false,
-                        range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                        range_applied_lsn: self
+                            .local_range_applied_lsn(&req.collection, req.range_id),
                         fenced: false,
                         error: format!("decode binary ChangeRecord batch: {err}"),
                     };
@@ -7785,7 +7747,8 @@ impl LiveClusterCoordinator {
                 Err(err) => {
                     return ClusterRangeBatchReply {
                         accepted: false,
-                        range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                        range_applied_lsn: self
+                            .local_range_applied_lsn(&req.collection, req.range_id),
                         fenced: false,
                         error: format!("decode ChangeRecord: {err}"),
                     };
@@ -7795,19 +7758,32 @@ impl LiveClusterCoordinator {
 
         let mirror = self.range_mirror_state(&req.collection, req.range_id);
         let mut state = mirror.state.lock();
-        if req.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
-            // A higher-epoch owner took over (rebalance or failover): discard
-            // any stalled pending records from the superseded lower epoch.
-            state.pending.clear();
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        // An interrupted reset has no complete base for live WAL. Bound the wait
+        // without growing the reorder buffer while a replacement is offline.
+        while !req.is_range_snapshot && !matches!(state.snapshot, SnapshotInstall::Idle) {
+            if mirror
+                .applied_cv
+                .wait_until(&mut state, wait_deadline)
+                .timed_out()
+            {
+                return ClusterRangeBatchReply {
+                    error: "waiting for range snapshot to finish".into(),
+                    ..Default::default()
+                };
+            }
         }
         let effective_min_epoch = min_epoch.max(state.last_epoch);
         let effective_min_term = min_term.max(state.last_term);
-        let authority = RangeAuthority {
+        let mut authority = RangeAuthority {
             range_id: req.range_id,
             min_term: effective_min_term,
             min_ownership_epoch: effective_min_epoch,
         };
 
+        let mut target_lsn = 0u64;
+        let db = runtime.db();
+        let _guard = LocalExecGuard::enter();
         if req.is_range_snapshot {
             if req.ownership_epoch < effective_min_epoch || req.term < effective_min_term {
                 return ClusterRangeBatchReply {
@@ -7820,17 +7796,105 @@ impl LiveClusterCoordinator {
                     ),
                 };
             }
-            if req.reset_range_before_apply {
-                state.applied_tail.clear();
-                if let Some((slot_start, slot_end)) = range_slots {
-                    let _ = self.evict_range_slot_rows(&req.collection, slot_start, slot_end);
-                }
-                state
-                    .pending
-                    .retain(|&lsn, _| lsn > req.snapshot_watermark_lsn);
+            authority = RangeAuthority {
+                range_id: req.range_id,
+                min_term: req.term,
+                min_ownership_epoch: req.ownership_epoch,
+            };
+            if decoded.iter().any(|rec| {
+                rec.range_id != Some(req.range_id)
+                    || rec.ownership_epoch != Some(req.ownership_epoch)
+                    || rec.term != req.term
+            }) {
+                return ClusterRangeBatchReply {
+                    range_applied_lsn: state.applier.last_applied_lsn(),
+                    fenced: true,
+                    error: "snapshot authority does not match request".into(),
+                    ..Default::default()
+                };
             }
-            let db = runtime.db();
-            let _guard = LocalExecGuard::enter();
+            let applied = state.applier.last_applied_lsn();
+            let watermark = req.snapshot_watermark_lsn;
+            let offset = if req.reset_range_before_apply {
+                if req.ownership_epoch == state.last_epoch && watermark < applied {
+                    return ClusterRangeBatchReply {
+                        range_applied_lsn: applied,
+                        error: format!("snapshot LSN {watermark} precedes applied LSN {applied}"),
+                        ..Default::default()
+                    };
+                }
+                0
+            } else {
+                match &state.snapshot {
+                    SnapshotInstall::Receiving {
+                        watermark: lsn,
+                        rows,
+                        owner,
+                    } if *lsn == watermark
+                        && owner == &req.owner_id
+                        && req.term == state.last_term
+                        && req.ownership_epoch == state.last_epoch =>
+                    {
+                        *rows
+                    }
+                    _ => {
+                        return ClusterRangeBatchReply {
+                            error: "snapshot continuation without matching reset".into(),
+                            ..Default::default()
+                        }
+                    }
+                }
+            };
+            // Both backfill and restore number snapshot rows from one. Validate
+            // before eviction so a delayed or skipped chunk cannot seal a gap.
+            if (decoded.is_empty() && !(req.reset_range_before_apply && req.snapshot_final))
+                || decoded.iter().enumerate().any(|(i, rec)| {
+                    rec.lsn != offset + i as u64 + 1 || rec.collection != req.collection
+                })
+            {
+                return ClusterRangeBatchReply {
+                    error: "non-contiguous or mismatched range snapshot".into(),
+                    ..Default::default()
+                };
+            }
+            // A split can change the bounds while we decode a large chunk.
+            let current = CollectionId::new(&req.collection).ok().and_then(|id| {
+                let catalog = self.catalog.read();
+                let range = catalog.range(&id, RangeId::new(req.range_id))?;
+                let wire = WireRangeOwnership::from_range(range);
+                Some((range.epoch().value(), (wire.slot_start, wire.slot_end)))
+            });
+            if current.is_none() || current != range_slots.map(|slots| (min_epoch, slots)) {
+                return ClusterRangeBatchReply {
+                    error: "range placement unavailable or changed during snapshot".into(),
+                    ..Default::default()
+                };
+            }
+            // Storage errors can follow a partial delete or write. Require a
+            // reset until this whole chunk has applied, including on error.
+            state.snapshot = SnapshotInstall::NeedsReset;
+            if req.reset_range_before_apply {
+                self.range_watermarks
+                    .write()
+                    .remove(&(req.collection.clone(), req.range_id));
+                state.applied_tail.clear();
+                if req.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
+                    state.pending.clear();
+                }
+                state.pending.retain(|&lsn, _| lsn > watermark);
+                state.last_epoch = req.ownership_epoch;
+                state.last_term = req.term;
+                if let Some((slot_start, slot_end)) = range_slots {
+                    if let Err(err) =
+                        self.evict_range_slot_rows(&req.collection, slot_start, slot_end)
+                    {
+                        return ClusterRangeBatchReply {
+                            error: err.to_string(),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
             if !decoded.is_empty() {
                 let snap_applier = LogicalChangeApplier::new(0);
                 if let Err(err) = snap_applier.apply_fenced_batch(
@@ -7852,85 +7916,42 @@ impl LiveClusterCoordinator {
                     };
                 }
             }
-            state.last_epoch = state.last_epoch.max(req.ownership_epoch);
-            state.last_term = state.last_term.max(req.term);
-            if req.snapshot_final {
-                state
-                    .applier
-                    .set_snapshot_watermark(state.last_term, req.snapshot_watermark_lsn);
-                // Drain any live writes that arrived concurrently with LSN > snapshot_watermark_lsn.
-                let mut ready_batch = Vec::new();
-                let mut cursor_lsn = state.applier.last_applied_lsn();
-                while let Some((&next_lsn, _)) = state.pending.iter().next() {
-                    if next_lsn > cursor_lsn + 1 {
-                        break;
-                    }
-                    let rec = state.pending.remove(&next_lsn).expect("checked");
-                    cursor_lsn = cursor_lsn.max(rec.lsn);
-                    ready_batch.push(rec);
-                }
-                if !ready_batch.is_empty() {
-                    let _ = state.applier.apply_fenced_batch(
-                        &db,
-                        &ready_batch,
-                        ApplyMode::Replica,
-                        Some(&authority),
-                    );
-                }
-                mirror.applied_cv.notify_all();
-                let applied = state.applier.last_applied_lsn();
-                let term_seen = state.last_term;
-                let epoch_seen = state.last_epoch;
-                drop(state);
-                self.record_local_range_watermark(
-                    &req.collection,
-                    req.range_id,
-                    term_seen,
-                    applied,
-                    epoch_seen,
-                );
-                {
-                    let mut counters = self.range_lsn_counters.lock();
-                    let entry = counters
-                        .entry((req.collection.clone(), req.range_id))
-                        .or_insert(0);
-                    *entry = (*entry).max(applied);
-                }
+            if !req.snapshot_final {
+                state.snapshot = SnapshotInstall::Receiving {
+                    watermark,
+                    rows: offset + decoded.len() as u64,
+                    owner: req.owner_id,
+                };
                 return ClusterRangeBatchReply {
                     accepted: true,
-                    range_applied_lsn: applied,
-                    fenced: false,
-                    error: String::new(),
+                    ..Default::default()
                 };
             }
-            let applied = state.applier.last_applied_lsn();
-            return ClusterRangeBatchReply {
-                accepted: true,
-                range_applied_lsn: applied,
-                fenced: false,
-                error: String::new(),
-            };
+            state.snapshot = SnapshotInstall::Idle;
+            state
+                .applier
+                .set_snapshot_watermark(state.last_term, watermark);
+            mirror.applied_cv.notify_all();
+        } else {
+            if req.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
+                state.pending.clear();
+            }
+            for rec in decoded {
+                if let Err(reason) = authority.admit(&rec) {
+                    return ClusterRangeBatchReply {
+                        accepted: false,
+                        range_applied_lsn: state.applier.last_applied_lsn(),
+                        fenced: true,
+                        error: format!("range authority fence rejected record: {reason:?}"),
+                    };
+                }
+                target_lsn = target_lsn.max(rec.lsn);
+                if rec.lsn > state.applier.last_applied_lsn() {
+                    state.pending.insert(rec.lsn, rec);
+                }
+            }
         }
 
-        let mut target_lsn = 0u64;
-        for rec in decoded {
-            if let Err(reason) = authority.admit(&rec) {
-                return ClusterRangeBatchReply {
-                    accepted: false,
-                    range_applied_lsn: state.applier.last_applied_lsn(),
-                    fenced: true,
-                    error: format!("range authority fence rejected record: {reason:?}"),
-                };
-            }
-            target_lsn = target_lsn.max(rec.lsn);
-            if rec.lsn > state.applier.last_applied_lsn() {
-                state.pending.insert(rec.lsn, rec);
-            }
-        }
-
-        let db = runtime.db();
-        let _guard = LocalExecGuard::enter();
-        let wait_deadline = Instant::now() + Duration::from_millis(500);
         loop {
             // Drain ALL contiguous ready records into one durable WAL batch so
             // multi-row batches and coalesced writers pay ONE group-commit fsync!
@@ -7940,7 +7961,7 @@ impl LiveClusterCoordinator {
                 // Strictly require contiguous LSNs from `cursor_lsn + 1` (even when
                 // `cursor_lsn == 0` after a restart!) so a restarted mirror never
                 // jumps over missed LSNs and always triggers snapshot catch-up.
-                if next_lsn > cursor_lsn + 1 {
+                if next_lsn > cursor_lsn.saturating_add(1) {
                     break;
                 }
                 let rec = state.pending.remove(&next_lsn).expect("checked");
@@ -7964,27 +7985,25 @@ impl LiveClusterCoordinator {
                         state.last_term = state.last_term.max(max_rec_term);
                         true
                     }
-                    Err(LogicalApplyError::RangeFenced { reason, .. }) => {
-                        return ClusterRangeBatchReply {
-                            accepted: false,
-                            range_applied_lsn: state.applier.last_applied_lsn(),
-                            fenced: true,
-                            error: format!("apply_fenced_batch rejected stale record: {reason:?}"),
-                        };
-                    }
-                    Err(LogicalApplyError::StaleTermFenced { .. }) => {
-                        return ClusterRangeBatchReply {
-                            accepted: false,
-                            range_applied_lsn: state.applier.last_applied_lsn(),
-                            fenced: true,
-                            error: "stale term fenced at apply boundary".to_string(),
-                        };
-                    }
                     Err(err) => {
+                        let applied = state.applier.last_applied_lsn();
+                        // A retry may replace a bad record. Keep any later records
+                        // that have not committed, including post-snapshot writes.
+                        state.pending.extend(
+                            ready_batch
+                                .into_iter()
+                                .filter(|r| r.lsn > applied)
+                                .map(|r| (r.lsn, r)),
+                        );
+                        let fenced = matches!(
+                            err,
+                            LogicalApplyError::RangeFenced { .. }
+                                | LogicalApplyError::StaleTermFenced { .. }
+                        );
                         return ClusterRangeBatchReply {
                             accepted: false,
-                            range_applied_lsn: state.applier.last_applied_lsn(),
-                            fenced: false,
+                            range_applied_lsn: applied,
+                            fenced,
                             error: err.to_string(),
                         };
                     }
@@ -8012,17 +8031,25 @@ impl LiveClusterCoordinator {
                     ),
                 };
             }
-            mirror
-                .applied_cv
-                .wait_until(&mut state, wait_deadline);
+            mirror.applied_cv.wait_until(&mut state, wait_deadline);
         }
 
         let applied = state.applier.last_applied_lsn();
         let term_seen = state.last_term.max(req.term);
         let epoch_seen = state.last_epoch.max(req.ownership_epoch);
+        self.record_local_range_watermark(
+            &req.collection,
+            req.range_id,
+            term_seen,
+            applied,
+            epoch_seen,
+        );
         drop(state);
-
-        self.record_local_range_watermark(&req.collection, req.range_id, term_seen, applied, epoch_seen);
+        if req.is_range_snapshot {
+            let mut counters = self.range_lsn_counters.lock();
+            let entry = counters.entry((req.collection, req.range_id)).or_insert(0);
+            *entry = (*entry).max(applied);
+        }
 
         ClusterRangeBatchReply {
             accepted: true,
@@ -9319,6 +9346,18 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
         serde_json::Value::Object(map) => {
             Value::Json(serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_default())
         }
+    }
+}
+
+// The ingress wraps a forwarded error in Query. Preserve the exact availability
+// signal used by the HTTP handler without changing the wire format.
+fn forward_error(err: &RedDBError) -> String {
+    match err {
+        RedDBError::Query(msg) if msg == MIRROR_QUORUM_UNAVAILABLE || msg == FORWARD_UNCERTAIN => {
+            msg.clone()
+        }
+        RedDBError::CommitUncertain { .. } => FORWARD_UNCERTAIN.into(),
+        _ => err.to_string(),
     }
 }
 
@@ -10905,6 +10944,88 @@ mod tests {
         )));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scatter_never_returns_a_mismatched_partition_after_retries() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::SupervisorConfig;
+        use crate::replication::FailoverProfile;
+
+        // Two stable but incompatible catalogs. The peer reports range 2
+        // while ingress needs range 1, even on the very last RPC.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let url = format!("http://{addr}");
+        let coll = CollectionId::new("orders").unwrap();
+        let node = |name: &str, id: u64| {
+            let rt = RedDBRuntime::in_memory().unwrap();
+            rt.execute_query("CREATE TABLE orders (id BIGINT PRIMARY KEY)")
+                .unwrap();
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    name,
+                    &url,
+                    vec![],
+                    FailoverProfile::AGGRESSIVE,
+                ),
+            );
+            let peers = vec![ClusterPeerInfo::data("b", &url, "", "")];
+            let config = ClusterConfig::new("cluster", name, &url, "", "", peers);
+            let coord = LiveClusterCoordinator::new(config, sup);
+            coord.attach_runtime(rt, tokio::runtime::Handle::current());
+            coord
+                .catalog
+                .write()
+                .apply_update(RangeOwnership::establish(
+                    coll.clone(),
+                    RangeId::new(id),
+                    ShardKeyMode::Hash,
+                    RangeBounds::full(),
+                    node_identity_for_id("b"),
+                    [],
+                    PlacementMetadata::with_replication_factor(1),
+                ))
+                .unwrap();
+            coord
+        };
+        let ingress = node("a", 1);
+        let peer = node("b", 2);
+        let server = RedDBGrpcServer::with_options(
+            peer.runtime_ref().unwrap().clone(),
+            GrpcServerOptions {
+                bind_addr: addr,
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        )
+        .with_supervisor(Arc::clone(peer.supervisor()));
+        let task = tokio::spawn(async move { server.serve_on(listener).await.unwrap() });
+        let count = || {
+            ingress.execute_scatter_read(
+                &coll,
+                "SELECT COUNT(*) FROM orders",
+                &[],
+                None,
+                true,
+                false,
+                None,
+                false,
+            )
+        };
+        let result = count();
+        assert!(
+            matches!(result, Err(RedDBError::Query(ref msg)) if msg == SCATTER_UNAVAILABLE),
+            "expected a retryable read failure, got {result:?}"
+        );
+        *peer.catalog.write() = ingress.catalog_snapshot();
+        assert_eq!(extract_count_star(&count().unwrap()), Some(0));
+        task.abort();
+    }
+
     #[test]
     fn scatter_partition_is_exact_rejects_overlap_double_count_and_missing_ranges() {
         let all: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
@@ -11060,47 +11181,46 @@ mod tests {
         (coord, r0, r1)
     }
 
-    #[test]
-    fn promoted_mirror_repairs_missing_predecessor_before_acknowledging_new_write() {
+    fn mirror_replica() -> Arc<LiveClusterCoordinator> {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        let (coord, _, _) = two_mirrored_ranges(rt.clone());
+        assert!(coord.runtime.set(rt).is_ok());
+        coord
+    }
+
+    fn mirror_row(lsn: u64, epoch: u64) -> ChangeRecord {
         use crate::replication::cdc::change_record_from_entity;
         use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 
-        let replica = || {
-            let rt = RedDBRuntime::in_memory().unwrap();
-            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .unwrap();
-            let (coord, _, _) = two_mirrored_ranges(rt.clone());
-            assert!(coord.runtime.set(rt).is_ok());
-            coord
-        };
-        let owner = replica();
-        let peer = replica();
-        let row = |lsn: u64, epoch: u64| {
-            let entity = UnifiedEntity::new(
-                EntityId::new(lsn),
-                EntityKind::TableRow {
-                    table: Arc::from("kv"),
-                    row_id: lsn,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![Value::Integer(lsn as i64)],
-                    vec!["id".into()],
-                )),
-            );
-            change_record_from_entity(
-                lsn,
-                lsn,
-                ChangeOperation::Insert,
-                "kv",
-                "row",
-                &entity,
-                crate::api::REDDB_FORMAT_VERSION,
-                None,
-            )
-            .with_term(epoch)
-            .with_range_authority(0, epoch)
-        };
-        let batch = |records: &[ChangeRecord], epoch: u64| ClusterRangeBatchRequest {
+        let entity = UnifiedEntity::new(
+            EntityId::new(lsn),
+            EntityKind::TableRow {
+                table: Arc::from("kv"),
+                row_id: lsn,
+            },
+            EntityData::Row(RowData::with_names(
+                vec![Value::Integer(lsn as i64)],
+                vec!["id".into()],
+            )),
+        );
+        change_record_from_entity(
+            lsn,
+            lsn,
+            ChangeOperation::Insert,
+            "kv",
+            "row",
+            &entity,
+            crate::api::REDDB_FORMAT_VERSION,
+            None,
+        )
+        .with_term(epoch)
+        .with_range_authority(0, epoch)
+    }
+
+    fn mirror_batch(records: &[ChangeRecord], epoch: u64) -> ClusterRangeBatchRequest {
+        ClusterRangeBatchRequest {
             collection: "kv".into(),
             range_id: 0,
             term: epoch,
@@ -11108,31 +11228,184 @@ mod tests {
             owner_id: if epoch == 1 { "node-2" } else { "node-1" }.into(),
             change_records_binary: encode_change_batch_binary(records),
             ..Default::default()
-        };
+        }
+    }
 
-        let first: Vec<_> = (1..=33).map(|lsn| row(lsn, 1)).collect();
+    #[test]
+    fn range_snapshot_must_not_erase_newer_writes() {
+        let peer = mirror_replica();
+        let rows = (1..=3).map(|lsn| mirror_row(lsn, 1)).collect::<Vec<_>>();
+        let reply = peer.handle_replicate_range_batch(mirror_batch(&rows, 1));
+        assert!(reply.accepted, "{}", reply.error);
+        let stale = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[], 1)
+        });
+        assert!(!stale.accepted, "stale reset was acknowledged");
+        assert_eq!(stale.range_applied_lsn, 3);
+        let store = peer.runtime_ref().unwrap().db().store();
+        assert!(store.get("kv", EntityId::new(3)).is_some());
+    }
+
+    #[test]
+    fn range_snapshot_reports_pending_failure_and_preserves_the_suffix() {
+        let peer = mirror_replica();
+        let mut bad = mirror_row(2, 1);
+        bad.entity_bytes = Some(vec![0xff]);
+        let pending = mirror_batch(&[bad, mirror_row(3, 1)], 1);
+        assert!(!peer.handle_replicate_range_batch(pending).accepted);
+        let reply = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 1,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        });
+        assert!(!reply.accepted && !reply.fenced, "unexpected ACK {reply:?}");
+        assert_eq!(reply.range_applied_lsn, 1);
+        let retry = peer.handle_replicate_range_batch(mirror_batch(&[mirror_row(2, 1)], 1));
+        assert!(retry.accepted, "{}", retry.error);
+        assert_eq!(retry.range_applied_lsn, 3);
+        let store = peer.runtime_ref().unwrap().db().store();
+        for id in 1..=3 {
+            assert!(store.get("kv", EntityId::new(id)).is_some());
+        }
+    }
+
+    #[test]
+    fn range_snapshot_checks_authority_before_reset_and_restarts_after_failed_apply() {
+        let peer = mirror_replica();
+        let row = mirror_row(1, 1);
+        assert!(
+            peer.handle_replicate_range_batch(mirror_batch(&[row.clone()], 1))
+                .accepted
+        );
+        let snapshot = |row: ChangeRecord| ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 1,
+            ..mirror_batch(&[row], 1)
+        };
+        let mut wrong = row.clone();
+        wrong.range_id = Some(1);
+        assert!(peer.handle_replicate_range_batch(snapshot(wrong)).fenced);
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 1);
+        let mut invalid = row.clone();
+        invalid.entity_bytes = Some(vec![0xff]);
+        assert!(
+            !peer
+                .handle_replicate_range_batch(snapshot(invalid))
+                .accepted
+        );
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+        let continuation = ClusterRangeBatchRequest {
+            reset_range_before_apply: false,
+            ..snapshot(row.clone())
+        };
+        assert!(!peer.handle_replicate_range_batch(continuation).accepted);
+        assert!(peer.handle_replicate_range_batch(snapshot(row)).accepted);
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_snapshot_cannot_become_a_backfill_source() {
+        let peer = mirror_replica();
+        let reset = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        };
+        assert!(peer.handle_replicate_range_batch(reset).accepted);
+        let error = peer
+            .stream_range_snapshot_to_peer("kv", 0, "node-3", "127.0.0.1:0")
+            .await
+            .expect_err("incomplete source");
+        assert!(error.to_string().contains("snapshot incomplete"));
+    }
+
+    #[test]
+    fn range_snapshot_defers_live_writes_until_matching_final() {
+        let peer = mirror_replica();
+        let snapshot = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        };
+        assert!(peer.handle_replicate_range_batch(snapshot.clone()).accepted);
+        let live = mirror_batch(&[mirror_row(1, 1)], 1);
+        let blocked = peer.handle_replicate_range_batch(live.clone());
+        assert!(
+            !blocked.accepted,
+            "live write acknowledged on partial snapshot"
+        );
+        let finish = ClusterRangeBatchRequest {
+            reset_range_before_apply: false,
+            snapshot_final: true,
+            change_records_binary: encode_change_batch_binary(&[mirror_row(2, 1)]),
+            ..snapshot
+        };
+        let other = ClusterRangeBatchRequest {
+            snapshot_watermark_lsn: 5,
+            ..finish.clone()
+        };
+        assert!(!peer.handle_replicate_range_batch(other).accepted);
+        let empty = ClusterRangeBatchRequest {
+            change_records_binary: Vec::new(),
+            ..finish.clone()
+        };
+        assert!(!peer.handle_replicate_range_batch(empty).accepted);
+        let gap = ClusterRangeBatchRequest {
+            change_records_binary: encode_change_batch_binary(&[mirror_row(3, 1)]),
+            ..finish.clone()
+        };
+        assert!(!peer.handle_replicate_range_batch(gap).accepted);
+        let reply = peer.handle_replicate_range_batch(finish.clone());
+        assert!(reply.accepted, "{}", reply.error);
+        assert_eq!(reply.range_applied_lsn, 2);
+        assert!(!peer.handle_replicate_range_batch(finish).accepted);
+        assert!(peer.handle_replicate_range_batch(live).accepted);
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 2);
+    }
+
+    #[test]
+    fn promoted_mirror_repairs_missing_predecessor_before_acknowledging_new_write() {
+        let owner = mirror_replica();
+        let peer = mirror_replica();
+        let first: Vec<_> = (1..=33).map(|lsn| mirror_row(lsn, 1)).collect();
         assert!(
             owner
-                .handle_replicate_range_batch(batch(&first, 1))
+                .handle_replicate_range_batch(mirror_batch(&first, 1))
                 .accepted
         );
         assert!(
-            peer.handle_replicate_range_batch(batch(&first[..32], 1))
+            peer.handle_replicate_range_batch(mirror_batch(&first[..32], 1))
                 .accepted
         );
-        let mut next = vec![row(34, 2)];
+        let mut next = vec![mirror_row(34, 2)];
         // The same batch without the applied suffix reproduces the original gap.
-        let stalled = peer.handle_replicate_range_batch(batch(&next, 2));
+        let stalled = peer.handle_replicate_range_batch(mirror_batch(&next, 2));
         assert!(!stalled.accepted && !stalled.fenced);
         assert_eq!(stalled.range_applied_lsn, 32);
         assert!(stalled.error.contains("preceding range LSN before 34"));
         owner.record_owner_commit("kv", 0, 2, 34, 2, &mut next);
         assert_eq!(next.len(), 17);
-        let reply = peer.handle_replicate_range_batch(batch(&next, 2));
+        let reply = peer.handle_replicate_range_batch(mirror_batch(&next, 2));
         assert!(reply.accepted, "{}", reply.error);
         assert_eq!(reply.range_applied_lsn, 34);
-        assert!(peer.handle_replicate_range_batch(batch(&next, 2)).accepted);
-        assert!(peer.handle_replicate_range_batch(batch(&first, 1)).fenced);
+        assert!(
+            peer.handle_replicate_range_batch(mirror_batch(&next, 2))
+                .accepted
+        );
+        assert!(
+            peer.handle_replicate_range_batch(mirror_batch(&first, 1))
+                .fenced
+        );
         let rt = peer.runtime_ref().unwrap();
         assert_eq!(
             rt.execute_query(r#"SELECT id FROM "kv""#)
@@ -11148,19 +11421,19 @@ mod tests {
 
         // A fresh peer still needs a snapshot. A zero watermark cannot
         // authorize jumping to the start of the retained suffix.
-        let fresh = replica();
-        let gap = fresh.handle_replicate_range_batch(batch(&next, 2));
+        let fresh = mirror_replica();
+        let gap = fresh.handle_replicate_range_batch(mirror_batch(&next, 2));
         assert!(!gap.accepted && !gap.fenced);
         assert_eq!(gap.range_applied_lsn, 0);
         let empty = fresh.handle_replicate_range_batch(ClusterRangeBatchRequest {
             is_range_snapshot: true,
             reset_range_before_apply: true,
             snapshot_final: true,
-            ..batch(&[], 2)
+            ..mirror_batch(&[], 2)
         });
         assert!(empty.accepted);
         assert_eq!(empty.range_applied_lsn, 0);
-        let mut following = vec![row(35, 2)];
+        let mut following = vec![mirror_row(35, 2)];
         owner.record_owner_commit("kv", 0, 2, 35, 2, &mut following);
         assert_eq!(following.len(), 1);
     }

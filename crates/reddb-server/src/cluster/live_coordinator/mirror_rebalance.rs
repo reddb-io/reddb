@@ -1,6 +1,16 @@
 //! Online replacement of hot mirrors after primary placement has settled.
 use super::*;
 
+// ClusterPeerInfo and ClusterConfig already normalize HTTP(S) endpoints.
+// Compare the borrowed authority only. A path or trailing slash cannot vote.
+fn same_grpc_authority(left: &str, right: &str) -> bool {
+    fn authority(addr: &str) -> &str {
+        let addr = addr.split_once("://").map_or(addr, |(_, rest)| rest);
+        addr.split(['/', '?', '#']).next().unwrap_or_default()
+    }
+    authority(left).eq_ignore_ascii_case(authority(right))
+}
+
 #[derive(Default)]
 pub(super) struct RangeWriteState {
     // Keep shipping to both sets if a proposal's outcome is unknown. A
@@ -14,22 +24,36 @@ impl RangeWriteState {
         coord: &LiveClusterCoordinator,
         range: &RangeOwnership,
         policy: CommitPolicy,
-    ) -> (Vec<String>, usize) {
-        let mut addrs: Vec<_> = range
-            .hot_mirror_replicas()
-            .iter()
-            .filter_map(|id| coord.peer_info(&node_id_from_identity(id)))
-            .map(|p| p.grpc_addr)
-            .filter(|a| !a.is_empty())
-            .collect();
+    ) -> RedDBResult<(Vec<String>, usize)> {
+        let peers = coord.peers.read();
+        let mut addrs: Vec<String> = Vec::with_capacity(range.hot_mirror_replicas().len());
+        for id in range.hot_mirror_replicas() {
+            let Some(peer) = peers.get(&node_id_from_identity(id)) else {
+                continue;
+            };
+            if !peer.is_witness
+                && !peer.grpc_addr.is_empty()
+                && !addrs
+                    .iter()
+                    .any(|addr| same_grpc_authority(addr, &peer.grpc_addr))
+            {
+                addrs.push(peer.grpc_addr.clone());
+            }
+        }
+        // The owner contributes one vote. Losing a mirror during failover
+        // must not shrink the configured majority. Archives cannot vote.
         let mut needed = match policy {
             CommitPolicy::Local => 0,
-            CommitPolicy::AckN(n) => (n as usize).min(addrs.len()),
-            CommitPolicy::Quorum => ((1 + addrs.len()) / 2).max(1).min(addrs.len()),
+            CommitPolicy::AckN(n) => n as usize,
+            CommitPolicy::Quorum => range.placement().replication_factor() / 2,
             CommitPolicy::RemoteWal => addrs.len(),
         };
         self.include_pending(range.version().value(), &mut addrs, &mut needed);
-        (addrs, needed)
+        addrs.retain(|addr| !same_grpc_authority(addr, &coord.config.grpc_advertise_addr));
+        if needed > addrs.len() {
+            return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
+        }
+        Ok((addrs, needed))
     }
 
     fn include_pending(&mut self, version: u64, addrs: &mut Vec<String>, needed: &mut usize) {
@@ -37,11 +61,13 @@ impl RangeWriteState {
             if version > *previous {
                 self.pending = None;
             } else {
-                addrs.push(target.clone());
+                if !addrs.iter().any(|addr| same_grpc_authority(addr, target)) {
+                    addrs.push(target.clone());
+                }
                 // At most one reply can come from outside either replica set.
                 // One extra ack therefore satisfies both sets during cutover.
                 if *needed > 0 {
-                    *needed += 1;
+                    *needed = needed.saturating_add(1);
                 }
             }
         }
@@ -211,6 +237,18 @@ impl LiveClusterCoordinator {
         }
     }
 
+    // The first snapshot chunk resets the target. Check the owner's existing
+    // destinations before sending it, even when the new node ID is distinct.
+    fn range_uses_endpoint(&self, range: &RangeOwnership, target: &str) -> bool {
+        let peers = self.peers.read();
+        same_grpc_authority(&self.config.grpc_advertise_addr, target)
+            || range.hot_mirror_replicas().iter().any(|id| {
+                peers
+                    .get(&node_id_from_identity(id))
+                    .is_some_and(|peer| same_grpc_authority(&peer.grpc_addr, target))
+            })
+    }
+
     /// Only the owner can compare its live write watermark with the snapshot
     /// and install the joint write destinations in the same critical section.
     pub(super) async fn replace_hot_mirror(
@@ -238,6 +276,7 @@ impl LiveClusterCoordinator {
             .ok_or_else(stale)?;
         if range.owner() != &self.local_identity
             || range.version().value() != req.expected_catalog_version
+            || self.range_uses_endpoint(&range, &target.grpc_addr)
             || !self.supervisor.has_valid_cluster_lease()
         {
             return Err(stale());
@@ -299,6 +338,136 @@ impl LiveClusterCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coordinator() -> Arc<LiveClusterCoordinator> {
+        let peers = vec![
+            ClusterPeerInfo::data("b", "127.0.0.1:5002", "", ""),
+            ClusterPeerInfo::data("c", "127.0.0.1:5003", "", ""),
+            ClusterPeerInfo::data("alias", "http://127.0.0.1:5002", "", ""),
+            ClusterPeerInfo::data("slash", "http://127.0.0.1:5002/", "", ""),
+            ClusterPeerInfo::data("self-alias", "127.0.0.1:5001", "", ""),
+            ClusterPeerInfo::data("self-slash", "127.0.0.1:5001/", "", ""),
+            ClusterPeerInfo::data("empty", "", "", ""),
+            ClusterPeerInfo::witness("witness", "127.0.0.1:5004"),
+        ];
+        let config = ClusterConfig::new("cluster", "a", "127.0.0.1:5001", "", "", peers);
+        let supervisor = SupervisorNode::new_data(
+            RedDBRuntime::in_memory().expect("runtime"),
+            crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "a",
+                "127.0.0.1:5001",
+                vec![],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            ),
+        );
+        LiveClusterCoordinator::new(config, supervisor)
+    }
+
+    fn range(rf: usize, mirrors: &[&str]) -> RangeOwnership {
+        RangeOwnership::establish(
+            CollectionId::new("orders").expect("collection"),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::full(),
+            node_identity_for_id("a"),
+            mirrors.iter().copied().map(node_identity_for_id),
+            PlacementMetadata::with_replication_factor(rf),
+        )
+    }
+
+    #[test]
+    fn quorum_requires_configured_majority_after_promotion() {
+        let coord = coordinator();
+        let required = |rf, mirrors: &[&str]| {
+            RangeWriteState::default()
+                .targets(&coord, &range(rf, mirrors), CommitPolicy::Quorum)
+                .map(|(_, needed)| needed)
+        };
+        assert_eq!(required(1, &[]).expect("owner is enough"), 0);
+        for rf in [2, 3] {
+            assert!(matches!(
+                required(rf, &[]),
+                Err(RedDBError::Query(msg)) if msg == MIRROR_QUORUM_UNAVAILABLE
+            ));
+            assert_eq!(required(rf, &["b"]).expect("two copies"), 1);
+        }
+        for invalid in [
+            "missing",
+            "empty",
+            "alias",
+            "slash",
+            "self-alias",
+            "self-slash",
+            "witness",
+        ] {
+            assert!(required(4, &["b", invalid]).is_err(), "{invalid}");
+        }
+        assert_eq!(required(4, &["b", "c"]).expect("three copies"), 2);
+    }
+
+    #[test]
+    fn replacement_cannot_reset_the_owner_or_existing_mirror_through_an_alias() {
+        let coord = coordinator();
+        let range = range(2, &["b"]);
+        assert!(coord.range_uses_endpoint(&range, "http://127.0.0.1:5001/"));
+        assert!(coord.range_uses_endpoint(&range, "http://127.0.0.1:5002/"));
+        assert!(!coord.range_uses_endpoint(&range, "http://127.0.0.1:5003/"));
+    }
+
+    #[test]
+    fn a_remote_commit_with_missing_acks_stays_uncertain_across_forwarding() {
+        let err = RedDBError::CommitUncertain {
+            lsn: 19,
+            detail: "epoch changed after dispatch".into(),
+        };
+        let forwarded = forward_error(&err);
+        assert_eq!(forwarded, FORWARD_UNCERTAIN);
+        assert_eq!(
+            forward_error(&RedDBError::Query(forwarded)),
+            FORWARD_UNCERTAIN
+        );
+    }
+
+    #[test]
+    fn forwarding_preserves_the_quorum_error_as_unavailable() {
+        let err = RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into());
+        assert_eq!(forward_error(&err), MIRROR_QUORUM_UNAVAILABLE);
+        let bulk = LiveClusterCoordinator::bulk_reply(Err(err));
+        assert!(!bulk.ok);
+        assert_eq!(bulk.error, MIRROR_QUORUM_UNAVAILABLE);
+        let unrelated = RedDBError::Query("invalid column".into());
+        assert_eq!(forward_error(&unrelated), unrelated.to_string());
+    }
+
+    #[test]
+    fn archive_and_duplicate_pending_endpoint_cannot_supply_an_ack() {
+        let coord = coordinator();
+        let range = range(3, &["b"]).with_compressed_archive_replicas([node_identity_for_id("c")]);
+        let mut state = RangeWriteState::default();
+        for (policy, expected) in [
+            (CommitPolicy::Local, 0),
+            (CommitPolicy::AckN(0), 0),
+            (CommitPolicy::Quorum, 1),
+            (CommitPolicy::RemoteWal, 1),
+        ] {
+            let (addrs, needed) = state
+                .targets(&coord, &range, policy)
+                .expect("enough hot copies");
+            assert_eq!(addrs, ["http://127.0.0.1:5002"]);
+            assert_eq!(needed, expected);
+        }
+        assert!(state
+            .targets(&coord, &range, CommitPolicy::AckN(2))
+            .is_err());
+        for target in [
+            "http://127.0.0.1:5002",
+            "http://127.0.0.1:5002/",
+            "http://127.0.0.1:5001/",
+        ] {
+            state.pending = Some((range.version().value(), target.into()));
+            assert!(state.targets(&coord, &range, CommitPolicy::Quorum).is_err());
+        }
+    }
 
     #[test]
     fn pending_replica_preserves_both_ack_thresholds_until_catalog_advances() {
