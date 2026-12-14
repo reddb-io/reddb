@@ -281,7 +281,7 @@ impl RedDBServer {
     /// today are returned as a structured
     /// `{ "available": false, "reason": "..." }` envelope rather than
     /// fabricated — see the #738 thread-discussion decision.
-    pub(crate) fn handle_cluster_status(&self) -> HttpResponse {
+    pub(crate) fn handle_cluster_status(&self, members: bool) -> HttpResponse {
         use crate::presentation::cluster_status_json::{
             cluster_status_json, ClusterStatusInputs, ConnectionSnapshot, DeploymentShapeView,
             LatencySample, OccupancyView, ProcessRoleView, ReplicaView, ReplicationSnapshot,
@@ -308,6 +308,9 @@ impl RedDBServer {
             .path()
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len());
+        // Probe on operator reads only. A local cache of a remote database
+        // does not describe the capacity of its storage backend.
+        let volume_bytes = self.runtime.local_volume_bytes();
         let remote_backend = db
             .options()
             .remote_backend
@@ -450,6 +453,7 @@ impl RedDBServer {
             },
             storage: StorageSnapshot {
                 db_size_bytes,
+                volume_bytes,
                 remote_backend,
                 encryption_state: enc_state.to_string(),
                 encryption_error: enc_error,
@@ -472,6 +476,19 @@ impl RedDBServer {
             load,
         };
 
-        json_response(200, cluster_status_json(&inputs))
+        let mut status = cluster_status_json(&inputs);
+        if members {
+            if let crate::json::Value::Object(ref mut object) = status {
+                if let Some(coord) = self.runtime.cluster_coordinator() {
+                    coord.describe_members(object);
+                    coord.describe_topology(object, volume_bytes, phase.accepts_queries());
+                } else {
+                    let id = self.runtime.node_id();
+                    object.insert("node_id".into(), crate::json::Value::String(id.clone()));
+                    object.insert("topology".into(), self.runtime.volume_topology(id, volume_bytes));
+                }
+            }
+        }
+        json_response(200, status)
     }
 }

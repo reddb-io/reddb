@@ -4,6 +4,9 @@
 </script>
 
 <script lang="ts">
+  import { Skeleton } from "@reddb-io/design-system/base";
+  import { tokenColor } from "@reddb-io/design-system/base/recipes";
+
   import { type HistogramBin, histogramBins } from "./core/histogram";
   import type { HistogramContract } from "./core/contracts/histogram";
   import { onMount } from "svelte";
@@ -32,7 +35,7 @@
     bins = 10,
     label = "Histogram",
     format,
-    series = 1,
+    series = 1, color,
     width,
     height,
     size = "lg",
@@ -86,6 +89,7 @@
 <figure
   bind:this={figure}
   data-ds-chart
+  aria-busy={!chart.Engine || undefined}
   data-chart-loaded={chart.Engine ? "" : undefined}
   data-chart-kind="histogram"
   data-chart-series={series}
@@ -93,6 +97,7 @@
   bind:contentRect={box}
   role="img"
   aria-label={label}
+  style:--color-primary={tokenColor(color, `var(--reddb-color-series-${series})`)}
   class={chartFigure({ series, fluid: width === undefined, class: `w-full overflow-hidden rounded-lg ${className}` })}
 >
   <span
@@ -121,6 +126,6 @@
       aria-hidden="true"
       class="w-full"
       style:height={height === undefined ? `calc(var(--reddb-spatial-control-height-md) * ${ROWS})` : `${height}px`}
-    ></div>
+    ><Skeleton shape={"column"} class="h-full max-w-none" /></div>
   {/if}
 </figure>

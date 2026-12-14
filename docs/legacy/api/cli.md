@@ -1,0 +1,563 @@
+# CLI Reference
+
+The `red` CLI is the unified binary for running and interacting with RedDB.
+
+## Usage
+
+```bash
+red <command> [args] [flags]
+```
+
+## Commands
+
+| Command | Description |
+|:--------|:------------|
+| `server` | Start the database server (router, HTTP, gRPC, or wire) |
+| `query` | One-shot SQL with `--path` (embedded) and `--param` bindings |
+| `insert` | Insert command (currently placeholder; execution not wired) |
+| `get` | Get command (currently placeholder; execution not wired) |
+| `delete` | Delete command (currently placeholder; execution not wired) |
+| `health` | Run a health check against a server |
+| `doctor` | Probe `/metrics` + `/admin/status` against operator-tunable thresholds |
+| `replica` | Start as a read replica connected to a primary |
+| `status` | Replication status command (currently placeholder) |
+| `tick` | Run maintenance/reclaim tick operations |
+| `service` | Install or inspect a systemd service |
+| `mcp` | Start MCP server for AI agent integration |
+| `auth` | Authentication commands (bootstrap implemented) |
+| `admin` | Operator catalog and cache commands |
+| `connect` | Connect to a remote RedDB server (interactive REPL) |
+| `version` | Show version information |
+
+## Global Flags
+
+| Flag | Short | Description |
+|:-----|:------|:------------|
+| `--help` | `-h` | Show help |
+| `--json` | `-j` | Force JSON output |
+| `--output FORMAT` | `-o` | Output format: `text`, `json`, `yaml` |
+| `--verbose` | `-v` | Verbose output |
+| `--no-color` | | Accepted for compatibility; currently a no-op (command output is not colored) |
+| `--version` | | Show version |
+
+## red server
+
+Start the database server.
+
+By default, `red server` without explicit transport flags starts the routed front-door on `127.0.0.1:5050`, which accepts HTTP, gRPC, and wire traffic on one address.
+
+```bash
+red server [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--wire-bind 127.0.0.1:5050] [--path ./data/reddb.rdb]
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--path` | `-d` | `./data/reddb.rdb` | Database file path (omit for in-memory) |
+| `--bind` | `-b` | router `127.0.0.1:5050` | Routed front-door by default; also works as the legacy single-transport bind address when a transport is selected |
+| `--grpc` | | | Enable gRPC API |
+| `--http` | | | Enable HTTP API |
+| `--grpc-bind` | | | Explicit gRPC bind address |
+| `--http-bind` | | | Explicit HTTP bind address |
+| `--wire-bind` | | | Explicit wire TCP bind address |
+| `--wire-tls-bind` | | | Explicit wire TLS bind address |
+| `--wire-tls-cert` | | | TLS certificate PEM for wire TLS |
+| `--wire-tls-key` | | | TLS private key PEM for wire TLS |
+| `--role` | `-r` | `standalone` | Replication role: `standalone`, `primary`, `replica` |
+| `--primary-addr` | | | Primary gRPC address (for replica mode) |
+| `--read-only` | | | Open in read-only mode |
+| `--no-create-if-missing` | | | Refuse to start unless `--path` already holds a store; also `REDDB_NO_CREATE_IF_MISSING=true`. See [Requiring existing data](#requiring-existing-data) |
+| `--auth` | | `false` | Enable authentication |
+| `--require-auth` | | `false` | Reject anonymous requests; implies `--auth` |
+| `--vault` | | `false` | Enable encrypted auth/secret vault |
+| `--no-auth` | | `false` | Hard-disable auth and vault for local/dev boots |
+| `--bootstrap-preset` | | `simple` | First-boot preset: `simple`, `production`, `regulated`, `cloud` |
+| `--bootstrap-manifest` | | | First-boot manifest JSON path; can supply preset/admin intent with `password_file` secrets |
+| `--bootstrap-admin` | | | First admin username for production/cloud bootstrap |
+| `--bootstrap-admin-password-file` | | | File containing first admin password |
+| `--cloud-head-admin` | | | Cloud preset head/platform admin username |
+| `--cloud-head-admin-password-file` | | | File containing cloud head admin password |
+| `--customer-admin` | | | Cloud preset customer admin username |
+| `--customer-admin-password-file` | | | File containing cloud customer admin password |
+
+Examples:
+
+```bash
+# Default routed front-door for gRPC, HTTP and wire
+red server --path ./data/reddb.rdb
+
+# Local dev with both APIs
+red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0.0.1:5000
+
+# Wire-only server
+red server --path ./data/reddb.rdb --wire-bind 127.0.0.1:5050
+
+# HTTP-only server
+red server --http --bind 0.0.0.0:5000
+
+# Primary mode with vault
+red server --path ./data/primary.rdb --role primary --vault --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000
+
+# First boot from mounted files, with no secrets on argv
+red server --path /data/reddb.rdb --bootstrap-manifest /etc/reddb/bootstrap.json
+```
+
+### Requiring existing data
+
+`--no-create-if-missing` (or `REDDB_NO_CREATE_IF_MISSING=true`) makes the server refuse to start instead of creating a new, empty database. It holds on every path, including `--vault`, `--bootstrap-preset` and the first-boot self-bootstrap: with the flag set, no store, vault, certificate or support directory is initialised.
+
+There is no separate "create" flag. A platform that provisions databases passes nothing on the first boot (the default creates the store and runs the bootstrap preset) and passes the flag on every later start:
+
+```bash
+# First provisioning: creates the store, the vault and the certificate
+red server --path /data/data.rdb --vault true --bootstrap-preset cloud ...
+
+# Every later start: the store must already be there
+red server --path /data/data.rdb --vault true --bootstrap-preset cloud ... --no-create-if-missing
+```
+
+`--path` holds a store when it is a non-empty regular file whose head carries a RedDB store signature (native paged file, embedded single-file artifact, or legacy binary dump). Only the data file counts, never the files beside it. Refused: a missing file, a directory, an empty file, and a file with no store signature. A directory holding only leftovers (a lock file, an empty WAL, a support directory, a lone `cert.pem`) has no data file, so it is refused too.
+
+Hydration runs before the check: a staged replica rebootstrap, a replica snapshot from the primary, or a remote restore (`RED_BACKEND` with auto-restore) may still bring the store in. If nothing does, the server stops.
+
+A refused start exits with status `66` and writes one line to stderr that begins with the stable code `RED_DATA_MISSING`:
+
+```text
+red server: RED_DATA_MISSING: refusing to create a new database at /data/data.rdb: the data file does not exist and --no-create-if-missing (REDDB_NO_CREATE_IF_MISSING) requires existing data
+```
+
+The reason after the path is one of: `the data file does not exist`, `the data path is a directory, not a database file`, `the data path is not a regular file`, `the data file is empty`, `the data file holds no RedDB store signature`. A refused start leaves no new files behind.
+
+## red service
+
+Install or inspect a systemd unit.
+
+```bash
+red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 0.0.0.0:55055] [--http-bind 0.0.0.0:5000] [--path /var/lib/reddb/data.rdb]
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--binary` | | `/usr/local/bin/red` | Path to the `red` binary |
+| `--service-name` | | `reddb` | systemd unit name |
+| `--user` | | `reddb` | Service user |
+| `--group` | | `reddb` | Service group |
+| `--path` | `-d` | `/var/lib/reddb/data.rdb` | Persistent database file path |
+| `--bind` | `-b` | router `127.0.0.1:5050` | Routed front-door by default; also works as the legacy single-transport bind address when a transport is selected |
+| `--grpc` | | | Enable gRPC API in the service |
+| `--http` | | | Enable HTTP API in the service |
+| `--grpc-bind` | | | Explicit gRPC bind address |
+| `--http-bind` | | | Explicit HTTP bind address |
+
+Examples:
+
+```bash
+sudo red service install \
+  --binary /usr/local/bin/red \
+  --path /var/lib/reddb/data.rdb \
+  --bind 0.0.0.0:5050
+
+red service print-unit \
+  --path /var/lib/reddb/data.rdb \
+  --grpc-bind 0.0.0.0:55055 \
+  --http-bind 0.0.0.0:5000
+```
+
+## red query
+
+One-shot SQL execution against an embedded engine (`--path`) or
+in-memory database.
+
+```bash
+red query "SELECT * FROM users WHERE age > 21" --path ./data.rdb
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--path` | | (in-memory) | Open a local `.rdb` file |
+| `--param` | `-p` | | Positional parameter for `$1`, `$2`, … (repeatable) |
+| `--param-type` | | (auto) | Type override for the preceding `--param` |
+| `--format` | | `table` | Row output format: `table`, `json`, `ndjson`, `csv`, `tsv`, `toon` |
+| `--json` | | `false` | Emit a JSON envelope on stdout |
+
+### Ephemeral file queries
+
+`red query` can load one or more local CSV/TSV files into a throwaway
+in-memory store before running the SQL. Every leading data-file
+argument is loaded; the first non-file positional is the SQL.
+
+```bash
+red query users.csv orders.csv \
+  "SELECT t1.name, t2.total FROM t1 JOIN t2 ON t1.id = t2.user_id"
+```
+
+Each file is addressable by its sanitized file-stem collection name and
+by its positional alias. With one file, `t` remains the alias. With
+multiple files, aliases are `t1`, `t2`, and so on in argument order.
+
+Stem collisions are deterministic: the first file keeps the sanitized
+stem, and later collisions receive `_2`, `_3`, and later suffixes in
+argument order. For example, `items.csv` and `items!!.csv` load as
+`items` and `items_2`; `t1` and `t2` remain the guaranteed-unambiguous
+handles. The aliases and stem names are real collections in the
+ephemeral store, so they work in queries and catalog commands such as
+`SHOW STATS t1`.
+
+#### Canonical funnel demo
+
+This is the canonical copy-pasteable file-to-store funnel. The same
+sequence is pinned by
+`tests/grouped/cli_transport/e2e_issue_1786_ephemeral_query.rs`.
+
+```bash
+cat > users.csv <<'CSV'
+id,name
+1,Ada
+2,Linus
+CSV
+
+cat > orders.json <<'JSON'
+[
+  {"id":100,"user_id":1,"total":42},
+  {"id":101,"user_id":2,"total":7}
+]
+JSON
+
+red query users.csv orders.json "SHOW STATS users" --json
+red query users.csv orders.json "SHOW STATS orders" --json
+
+red query users.csv orders.json \
+  "SELECT users.name AS name, orders.total AS total \
+   FROM users JOIN orders ON users.id = orders.user_id \
+   WHERE orders.total > 20" \
+  --format csv
+
+red query users.csv orders.json \
+  "SELECT users.name AS name, orders.total AS total \
+   FROM users JOIN orders ON users.id = orders.user_id \
+   WHERE orders.total > 20" \
+  --format json \
+  --save funnel.rdb
+
+red query --path funnel.rdb \
+  "SELECT users.name AS name, orders.total AS total \
+   FROM users JOIN orders ON users.id = orders.user_id \
+   WHERE orders.total > 20" \
+  --format json
+
+red query --path funnel.rdb "SHOW STATS orders" --json
+```
+
+### Parameterized queries
+
+`--param <value>` (or `-p <value>`) binds positionally — the first
+param fills `$1`, the second `$2`, and so on. Values are auto-typed:
+anything that parses as JSON is taken as that JSON type, otherwise
+the value is bound as text.
+
+```bash
+red query "SELECT $1" -p 42
+```
+
+| Input | Bound as |
+|:------|:---------|
+| `42` | integer |
+| `2.5` | float |
+| `true` / `false` | boolean |
+| `null` | NULL |
+| `[1,2,3]` | vector |
+| `hello` | text |
+
+`@<path>` reads the file at `<path>` and uses its (JSON) content as
+the parameter — useful for large vectors:
+
+```bash
+red query "SEARCH SIMILAR $1 IN embeddings K 5" \
+  --param @query_vec.json \
+  --path ./data.rdb
+```
+
+`--param-type` overrides the auto-type for the **preceding**
+`--param`. Accepted: `text`, `int`, `float`, `bool`, `null`, `vec`,
+`json`.
+
+```bash
+# Force "42" to bind as a text literal (otherwise it would auto-type to int).
+red query "SELECT * FROM t WHERE name = $1" \
+  --param 42 --param-type text \
+  --path ./data.rdb
+
+# Two-arg INSERT.
+red query "INSERT INTO articles (title, body) VALUES ($1, $2)" \
+  --param 'AI Safety' --param @body.txt \
+  --path ./data.rdb
+```
+
+Parameter binding goes through the same `user_params` binder the
+HTTP `/query` and `POST { "query": ..., "params": [...] }` paths
+use, so semantics are identical across surfaces.
+
+### Agent output
+
+Use `--format toon` when query rows are headed into an agent or LLM
+context. TOON (Token-Oriented Object Notation) keeps a single column
+header and emits comma-delimited row values, so repeated object keys are
+not duplicated per row:
+
+```bash
+red query data.csv "SELECT id, name FROM t ORDER BY id" --format toon
+```
+
+```toon
+[2]{id,name}:
+  1,Ada
+  2,Linus
+```
+
+For that representative two-row shape, the equivalent compact JSON is
+48 bytes, while TOON is 32 bytes, a 33% reduction in the text that
+tokenizers must consume. The exact token reduction depends on row width,
+column names, and the target tokenizer; wider rowsets tend to benefit
+more because the column names are not repeated for every row.
+
+Examples:
+
+```bash
+red connect --query "SELECT * FROM users" 127.0.0.1:55055
+curl -X POST http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{"query":"FROM ANY LIMIT 10"}'
+```
+
+## red insert
+
+Insert command scaffold.
+
+> [!WARNING]
+> `red insert` is not wired yet. For inserts today, use HTTP `POST /collections/{name}/rows` or the gRPC `CreateRow` RPC.
+
+```bash
+red insert <collection> '<json>'
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--bind` | `-b` | `0.0.0.0:6380` | Reserved for future runtime wiring |
+
+Example:
+
+```bash
+curl -X POST http://127.0.0.1:5000/collections/users/rows \
+  -H 'content-type: application/json' \
+  -d '{"fields":{"name":"Alice","age":30}}'
+```
+
+## red get
+
+Get command scaffold (`not yet wired`).
+
+```bash
+red get <collection> <rid>
+```
+
+## red delete
+
+Delete command scaffold (`not yet wired`).
+
+```bash
+red delete <collection> <rid>
+```
+
+## red health
+
+Check server health.
+
+```bash
+red health [--bind host:port] [--grpc|--http]
+```
+
+| Flag | Short | Description |
+|:-----|:------|:------------|
+| `--bind` | `-b` | Server address. Defaults to `127.0.0.1:5050` when no transport is selected |
+| `--grpc` | | Probe gRPC listener |
+| `--http` | | Probe HTTP listener |
+
+## red doctor
+
+Probe the running server's `/metrics` and `/admin/status` against
+operator-tunable thresholds. Designed for CI gates, on-call runbooks,
+and Kubernetes liveness wrappers.
+
+```bash
+red doctor --bind <host>:<port> [--token <admin-token>] [--json] \
+  [--backup-age-warn-secs 600] [--backup-age-crit-secs 3600] \
+  [--wal-lag-warn 1000] [--wal-lag-crit 10000] \
+  [--replica-lag-warn 1000] [--replica-lag-crit 100000]
+```
+
+| Flag | Default | Description |
+|:-----|:--------|:------------|
+| `--bind` | `127.0.0.1:5000` | Server address (HTTP). |
+| `--token` | `$RED_ADMIN_TOKEN` | Admin bearer token. |
+| `--json` | off | Emit a structured report instead of human-readable text. |
+| `--backup-age-warn-secs` | `600` | Warn when `reddb_backup_age_seconds` exceeds this. |
+| `--backup-age-crit-secs` | `3600` | Critical when `reddb_backup_age_seconds` exceeds this. |
+| `--wal-lag-warn` | `1000` | Warn on `reddb_wal_archive_lag_records`. |
+| `--wal-lag-crit` | `10000` | Critical on `reddb_wal_archive_lag_records`. |
+| `--replica-lag-warn` | `1000` | Warn on max `reddb_replica_lag_records`. |
+| `--replica-lag-crit` | `100000` | Critical on max `reddb_replica_lag_records`. |
+
+Exit codes are stable for automation:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Healthy. No checks fired. |
+| `1` | At least one warn (backup older than warn threshold, read-only flag set, etc.). |
+| `2` | At least one critical (lease lost, divergence, server unreachable, sha256 mismatch). |
+
+Examples:
+
+```bash
+# Quick local probe
+red doctor --bind 127.0.0.1:5000
+
+# Kubernetes liveness probe
+red doctor --bind 127.0.0.1:5000 --json | jq -e '.status == "ok"'
+
+# Tighter backup SLA
+red doctor --bind 127.0.0.1:5000 \
+  --backup-age-warn-secs 120 --backup-age-crit-secs 600
+```
+
+## red tick
+
+Run maintenance operations on a running server.
+
+```bash
+red tick [--bind 127.0.0.1:5000] [--operations maintenance,retention,checkpoint] [--dry-run]
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--bind` | `-b` | `127.0.0.1:5000` | HTTP server address |
+| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations |
+| `--dry-run` | | `false` | Validate operation plan without applying |
+
+## red replica
+
+Start as a read replica.
+
+```bash
+red replica --primary-addr http://primary:55055 [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--wire-bind 127.0.0.1:5050] [--path ./data/replica.rdb]
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--primary-addr` | `-p` | | Primary gRPC address |
+| `--path` | `-d` | `./data/reddb.rdb` | Local replica path |
+| `--bind` | `-b` | gRPC `127.0.0.1:55055` | Legacy single-transport bind address |
+| `--grpc` | | | Enable gRPC |
+| `--http` | | | Enable HTTP |
+| `--grpc-bind` | | | Explicit gRPC bind address |
+| `--http-bind` | | | Explicit HTTP bind address |
+| `--wire-bind` | | | Explicit wire TCP bind address |
+| `--auth` | | `false` | Enable authentication |
+| `--require-auth` | | `false` | Reject anonymous requests; implies `--auth` |
+| `--vault` | | `false` | Enable encrypted auth/secret vault |
+| `--no-auth` | | `false` | Hard-disable auth and vault for local/dev boots |
+
+## red mcp
+
+Start the MCP server for AI agent integration.
+
+```bash
+red mcp [--uri memory://]
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--uri` | | `REDDB_MCP_URI` or `memory://` | Connection URI; `memory://` and `file://` run embedded, remote schemes are selected by URI scheme |
+| `--path` | `-d` | (in-memory) | Legacy file-backed embedded path when `--uri`/`REDDB_MCP_URI` is not set |
+
+## red acp
+
+Start the local ACP v1/v2 session adapter backed by the native ASK harness.
+An ACP-compatible host launches this command as a child process and exchanges
+JSON-RPC messages over stdio. It is not an interactive terminal: running it by
+hand leaves it waiting for protocol input rather than displaying a prompt.
+
+```bash
+red acp [--path ./data/reddb.rdb]
+```
+
+| Flag | Short | Default | Description |
+|:-----|:------|:--------|:------------|
+| `--path` | `-d` | (in-memory) | Path to a single-file embedded database |
+
+The adapter uses newline-delimited JSON-RPC over stdio and negotiates v1 or v2
+during `initialize`. ACP v2 remains draft. The adapter is embedded-only in this
+release; it does not advertise remote authentication or external MCP
+attachment. For remote databases, use authenticated MCP and its `reddb.ask`
+tool. See [ACP (ASK sessions)](/api/acp.md) for the ASK/MCP/ACP decision guide,
+provider setup, host configuration, and protocol lifecycle.
+
+## red auth
+
+Manage authentication.
+
+```bash
+red auth <subcommand>
+```
+
+Implemented today:
+
+```bash
+red auth bootstrap --password s3cret!
+```
+
+`create-user`, `list-users`, and `login` are listed in help output but are not wired in the current CLI command dispatcher.
+
+## red admin
+
+Run operator commands against the HTTP server. Catalog commands are SQL wrappers
+over the read-only `red.*` collections; see [`docs/cli/red-admin.md`](../cli/red-admin.md).
+
+```bash
+red admin collections list [--type table] [--include-internal] [--json|--csv]
+red admin collections show <name>
+red admin collections stats [<name>]
+red admin indices list [--collection <name>]
+red admin policies list [--collection <name>]
+red admin query "SELECT * FROM red.collections LIMIT 20"
+```
+
+## red connect
+
+Interactive REPL to a remote server.
+
+```bash
+red connect [--token <token>] [--query <sql>] <addr>
+```
+
+| Flag | Description |
+|:-----|:------------|
+| `--token` | Authentication token |
+| `--query` | Execute a single query (non-interactive) |
+
+Examples:
+
+```bash
+# Interactive REPL
+red connect 127.0.0.1:55055
+
+# One-shot query
+red connect --query "SELECT * FROM users" 127.0.0.1:55055
+```
+
+## Examples
+
+```bash
+# Start server, insert data, and query
+red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0.0.1:5000 &
+curl -X POST http://127.0.0.1:5000/collections/users/rows -H 'content-type: application/json' -d '{"fields":{"name":"Alice","age":30}}'
+red connect --query "SELECT * FROM users" 127.0.0.1:55055
+red health --http --bind 127.0.0.1:5000
+red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+```

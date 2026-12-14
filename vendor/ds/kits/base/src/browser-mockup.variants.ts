@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 export const DEFAULT_BROWSER_MOCKUP_RATIO = 16 / 9;
 
@@ -10,9 +11,9 @@ export const browserMockup = tv({
     controls: "flex shrink-0 gap-[var(--reddb-spatial-gap-sm)]",
     control: "size-2 rounded-full bg-muted",
     address:
-      "min-w-0 flex-1 truncate rounded-md border border-muted bg-background px-[var(--reddb-spatial-inset-sm)] text-xs text-ink-muted",
+      "min-w-0 flex-1 truncate rounded-md border border-muted bg-background px-[var(--reddb-spatial-inset-sm)] text-caption text-ink-muted",
     viewport: "bg-background",
   },
-});
+}, typeRoleMerge);
 
 export type BrowserMockupVariants = VariantProps<typeof browserMockup>;

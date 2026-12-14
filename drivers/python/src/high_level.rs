@@ -1938,7 +1938,8 @@ impl CacheClient {
 /// Open a connection to a RedDB instance.
 ///
 /// Accepted URIs:
-///   - `memory://`               ephemeral in-memory database
+///   - `memory://`              ephemeral RAM-backed database
+///   - `tmp://`                 ephemeral file-backed database
 ///   - `file:///absolute/path`   embedded engine on disk
 ///   - `grpc://host:port`        remote gRPC server (tonic backend)
 #[pyfunction]
@@ -1946,10 +1947,15 @@ pub fn connect(py: Python<'_>, uri: &str) -> PyResult<RedDb> {
     if uri.is_empty() {
         return Err(err("INVALID_URI", "empty connection string"));
     }
-    if uri == "memory://" || uri == "memory:" {
+    if matches!(uri, "memory://" | "memory:" | "tmp://" | "tmp:") {
         #[cfg(feature = "embedded")]
         {
-            let rt = EmbeddedRuntime::in_memory().map_err(|e| err("IO_ERROR", e))?;
+            let rt = if matches!(uri, "tmp://" | "tmp:") {
+                EmbeddedRuntime::temporary()
+            } else {
+                EmbeddedRuntime::in_memory()
+            }
+            .map_err(|e| err("IO_ERROR", e))?;
             return Ok(RedDb {
                 backend: Some(Backend::Embedded(rt)),
                 closed: false,

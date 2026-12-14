@@ -36,6 +36,10 @@ export { default as CardHeading } from "./composites/CardHeading.svelte";
 export { default as CategoryFilter } from "./composites/CategoryFilter.svelte";
 export { default as CategoryPreview } from "./composites/CategoryPreview.svelte";
 export { default as ChatMessage } from "./composites/ChatMessage.svelte";
+export { default as PromptComposer } from "./composites/PromptComposer.svelte";
+export { default as ToolActivity } from "./composites/ToolActivity.svelte";
+export { default as ApprovalPrompt } from "./composites/ApprovalPrompt.svelte";
+export { default as UsageMeter } from "./composites/UsageMeter.svelte";
 export { default as Filter } from "./composites/Filter.svelte";
 export { default as Incentive } from "./composites/Incentive.svelte";
 export { default as MultiColumnLayout } from "./composites/MultiColumnLayout.svelte";
@@ -76,9 +80,6 @@ export {
   listRow,
   LIST_ROW_SIZES,
   type ListRowSize,
-  DEPRECATED_LIST_ROW_DENSITIES,
-  LIST_ROW_DENSITIES,
-  type ListRowDensity,
 } from "./primitives/list-row.variants";
 export { navItem } from "./primitives/nav-item.variants";
 export {
@@ -93,8 +94,6 @@ export {
   PILL_SIZES,
   PILL_TONES,
   PILL_VARIANTS,
-  DEPRECATED_PILL_VARIANTS,
-  type DeprecatedPillVariant,
   type PillSize,
   type PillTone,
   type PillVariant,
@@ -138,6 +137,15 @@ export {
   chatMessage,
   type ChatMessageVariants,
 } from "./composites/chat-message.variants";
+export { CHAT_MESSAGE_SPEAKERS, CHAT_MESSAGE_STATUSES, type ChatMessageSpeaker, type ChatMessageStatus } from "./core/contracts/chatmessage";
+export { promptComposer, type PromptComposerVariants } from "./composites/prompt-composer.variants";
+export { toolActivity } from "./composites/tool-activity.variants";
+export { approvalPrompt } from "./composites/approval-prompt.variants";
+export { usageMeter } from "./composites/usage-meter.variants";
+export { TOOL_STEP_STATUSES, TOOL_STEP_STATUS_LABELS, toolActivityState, type ToolStep, type ToolStepStatus } from "./core/contracts/toolactivity";
+export type { ApprovalDecision } from "./core/contracts/approvalprompt";
+export { usageTone, type UsageSegment } from "./core/contracts/usagemeter";
+export { PROMPT_COMPOSER_STATUSES, shouldSubmitPrompt, type PromptComposerOption, type PromptComposerSelector, type PromptComposerStatus } from "./core/contracts/promptcomposer";
 export {
   checkoutForm,
   type CheckoutField,
@@ -214,6 +222,7 @@ export {
 } from "./composites/speed-dial.variants";
 export {
   toolbar,
+  type ToolbarOverflow,
   type ToolbarSize,
   type ToolbarVariants,
 } from "./composites/toolbar.variants";
@@ -305,11 +314,16 @@ export type PrimitiveName = (typeof PRIMITIVES)[number];
  * the Taxonomy's other half, kept for the same reason.
  */
 export const COMPOSITES = [
+  "ApplicationWorkspace",
+  "ApprovalPrompt",
+  "OutcomeScreen",
+  "PromptComposer",
+  "ToolActivity",
+  "UsageMeter",
   "WorkspaceTabs",
   "ChangeReview",
   "ErrorBoundary",
   "ShortcutHelp",
-
   "EntityInspector",
   "EntityJourney",
   "SettingsRow",
@@ -318,7 +332,6 @@ export const COMPOSITES = [
   "PropertyPanel",
   "PhaseSummary",
   "PlaybackControls",
-
   "ActionPanel",
   "ActivityFeed",
   "ApplicationShell",
@@ -367,6 +380,8 @@ export type ComponentName = PrimitiveName | CompositeName;
  * capabilities use the same shared purpose vocabulary.
  */
 export const COMPONENT_PURPOSES = {
+  ApplicationWorkspace: "Layout",
+  OutcomeScreen: "Feedback",
   WorkspaceTabs: "Navigation",
   ChangeReview: "Data display",
   ErrorBoundary: "Feedback",
@@ -393,6 +408,10 @@ export const COMPONENT_PURPOSES = {
   CategoryFilter: "Data input",
   CategoryPreview: "Navigation",
   ChatMessage: "Data display",
+  PromptComposer: "Data input",
+  ToolActivity: "Data display",
+  ApprovalPrompt: "Feedback",
+  UsageMeter: "Data display",
   CheckoutForm: "Data input",
   CommandPalette: "Navigation",
   ContextMenu: "Actions",
@@ -437,6 +456,8 @@ export type { InspectorEntity } from "./core/entity-inspector";
 export { default as EntityJourney } from "./composites/EntityJourney.svelte";
 export type { JourneyStage, JourneyState } from "./core/entity-journey";
 
+export { default as ApplicationWorkspace } from "./composites/ApplicationWorkspace.svelte";
+
 export { default as WorkspaceTabs } from "./composites/WorkspaceTabs.svelte";
 
 export { default as ChangeReview } from "./composites/ChangeReview.svelte";
@@ -448,3 +469,10 @@ export { default as ShortcutHelp } from "./composites/ShortcutHelp.svelte";
 export type { WorkspaceTab } from "./core/workspace-tabs";
 export type { ReviewChange, ReviewState } from "./core/change-review";
 export type { ShortcutGroup, ShortcutCommand } from "./core/shortcut-help";
+
+export type { SidebarRailSizing } from "./core/contracts/sidebarrail";
+
+export { createWorkspaceSession, type WorkspaceSession } from "./core/workspace-session";
+
+export { default as OutcomeScreen } from "./composites/OutcomeScreen.svelte";
+export { outcomeScreen } from "./outcome-screen.variants";

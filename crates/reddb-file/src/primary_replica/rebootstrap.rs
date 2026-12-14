@@ -118,6 +118,7 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
     }
     fs::rename(&pending_path, data_path)?;
     fsync_parent_dir(data_path);
+    let _ = fs::remove_file(crate::layout::shm_path(data_path));
     discard_ready_rebootstrap_marker(data_path)?;
     let _ = fs::remove_dir_all(crate::layout::rebootstrap_staging_root(data_path));
     Ok(())

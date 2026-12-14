@@ -367,9 +367,14 @@ pub enum ConstraintType {
     ForeignKey = 3,
     Check = 4,
     NotNull = 5,
+    ForeignKeyOnDeleteCascade = 6,
 }
 
 impl ConstraintType {
+    pub fn is_foreign_key(self) -> bool {
+        matches!(self, Self::ForeignKey | Self::ForeignKeyOnDeleteCascade)
+    }
+
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             1 => Some(Self::PrimaryKey),
@@ -377,6 +382,7 @@ impl ConstraintType {
             3 => Some(Self::ForeignKey),
             4 => Some(Self::Check),
             5 => Some(Self::NotNull),
+            6 => Some(Self::ForeignKeyOnDeleteCascade),
             _ => None,
         }
     }

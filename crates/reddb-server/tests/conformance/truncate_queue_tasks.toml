@@ -1,4 +1,4 @@
 input = "TRUNCATE QUEUE tasks"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:172"
+source = "docs/legacy/query/ddl.md:172"
 kind = "positive"

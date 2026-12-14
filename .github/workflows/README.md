@@ -34,7 +34,8 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
-checksums and the artifact-size gate still execute. Normal tag/manual releases
+checksums, driver tests, the Browser package, the site with its playground
+and the non-blocking artifact-size report still execute. Normal tag/manual releases
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 
@@ -58,7 +59,7 @@ identity and version requirements; this policy does not publish anything itself.
 | --- | --- |
 | `blacksmith-testbox.yml` | workflow_dispatch |
 | `browser-example.yml` | workflow_dispatch |
-| `browser-release.yml` | push, workflow_dispatch |
+| `browser-release.yml` | workflow_call, workflow_dispatch |
 | `browser.yml` | workflow_dispatch |
 | `changesets.yml` | workflow_dispatch |
 | `ci-docs.yml` | workflow_dispatch |
@@ -94,8 +95,22 @@ identity and version requirements; this policy does not publish anything itself.
 | `types-coverage.yml` | workflow_dispatch |
 | `wire-coverage.yml` | workflow_dispatch |
 
-Browser behavior/distribution checks run independently in `browser.yml`.
+Full CI and stable releases run `browser-release.yml` to test the packed
+Browser engines in Chromium, Firefox and WebKit and the in-memory SDK on
+Node.js, Bun and Deno. A local workerd test checks the precompiled module.
+Stable releases with Linux x64 enabled use the packed engine and three
+native members to verify offline conflict resolution. The stable release builds the playground and
+documentation with that same tarball before publishing. The Pages deployment
+on `main` verifies the site archive against `SHA256SUMS` and deploys it without
+rebuilding. The release waits for the deployment result.
+The extended browser and interoperability suites remain in `browser.yml`.
 Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
+
+Full CI and stable releases also call `nano-release.yml`. To exercise just
+the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with
+`nano_only=true`. The stable release builds firmware in parallel. The optional
+`publish-nano` job attaches the archive and its own `.sha256` file after the
+GitHub release exists. No registry publication depends on this job.
 
 ## Platform switches
 

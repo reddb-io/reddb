@@ -27,19 +27,19 @@
     {@const left=Math.min(w*0.24,Math.max(64,...rowAxis.map(r=>r.label.length*7+12)))}
     {@const cw=(w-left-8)/Math.max(1,columnAxis.length)} {@const ch=(h-54)/Math.max(1,rowAxis.length)}
     <Canvas width={w} height={h} {label}>
-      {#each columnAxis as column,i}<text x={left+(i+0.5)*cw} y={18} text-anchor="middle" fill={mutedInk} class="font-mono text-xs">{short(column.label,Math.max(4,Math.floor(cw/7)))}</text>{/each}
+      {#each columnAxis as column,i}<text x={left+(i+0.5)*cw} y={18} text-anchor="middle" fill={mutedInk} class="font-mono text-caption">{short(column.label,Math.max(4,Math.floor(cw/7)))}</text>{/each}
       {#each rowAxis as row,i}
-        <text x={left-12} y={32+(i+0.5)*ch} text-anchor="end" dominant-baseline="middle" fill={mutedInk} class="font-mono text-xs">{short(row.label,24)}</text>
+        <text x={left-12} y={32+(i+0.5)*ch} text-anchor="end" dominant-baseline="middle" fill={mutedInk} class="font-mono text-caption">{short(row.label,24)}</text>
         {#each columnAxis as column,j}
           {@const cell=cells.find(c=>c.row===row.id&&c.column===column.id)}
           {@const intensity=cell?.value==null?0:Math.max(0,Math.min(1,project(cell.value,scale,0,1)))}
           <Mark id={cell?.id??JSON.stringify([row.id,column.id])} label={`${row.label} / ${column.label}: ${cell?.value==null?"Unavailable":format(cell.value)}`} {selected} onselect={interactive&&cell?select:undefined}>
-            <rect x={left+j*cw+2} y={32+i*ch+2} width={Math.max(0,cw-4)} height={Math.max(0,ch-4)} fill={cell?.value==null?"none":tint(seriesColor(cell.series),8+intensity*48)} stroke={selected===cell?.id?ink:edge} stroke-dasharray={cell?.value==null?"3 3":undefined}/>
-            <text x={left+(j+0.5)*cw} y={32+(i+0.5)*ch} text-anchor="middle" dominant-baseline="middle" fill={ink} class="font-mono text-xs">{cell?.value==null?"—":format(cell.value)}</text>
+            <rect x={left+j*cw+2} y={32+i*ch+2} width={Math.max(0,cw-4)} height={Math.max(0,ch-4)} fill={cell?.value==null?"none":tint(seriesColor(cell.series, cell.color),8+intensity*48)} stroke={selected===cell?.id?ink:edge} stroke-dasharray={cell?.value==null?"3 3":undefined}/>
+            <text x={left+(j+0.5)*cw} y={32+(i+0.5)*ch} text-anchor="middle" dominant-baseline="middle" fill={ink} class="font-mono text-caption">{cell?.value==null?"—":format(cell.value)}</text>
           </Mark>
         {/each}
       {/each}
-      <text x={left} y={h-4} fill={mutedInk} class="text-xs">{format(scale[0])} → {format(scale[1])} · intensity</text>
+      <text x={left} y={h-4} fill={mutedInk} class="text-caption">{format(scale[0])} → {format(scale[1])} · intensity</text>
     </Canvas>
   {/snippet}
 </Frame>

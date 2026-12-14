@@ -132,6 +132,9 @@ pub(crate) struct StorageSnapshot {
     /// returned a length, `None` for remote / in-memory or when the
     /// runtime has no on-disk file at all.
     pub(crate) db_size_bytes: Option<u64>,
+    /// Total and caller-available bytes on the local volume, sampled together.
+    /// Other databases may share this volume.
+    pub(crate) volume_bytes: Option<(u64, u64)>,
     /// Remote backend identifier (`s3`, `fs`, `http`, ...) when one
     /// is configured. `None` for purely local storage.
     pub(crate) remote_backend: Option<String>,
@@ -438,6 +441,20 @@ fn storage_json(storage: &StorageSnapshot) -> JsonValue {
         },
     );
     object.insert(
+        "volume_total_bytes".to_string(),
+        match storage.volume_bytes {
+            Some((total, _)) => JsonValue::Number(total as f64),
+            None => unavailable_json("local_volume_not_measured"),
+        },
+    );
+    object.insert(
+        "volume_available_bytes".to_string(),
+        match storage.volume_bytes {
+            Some((_, available)) => JsonValue::Number(available as f64),
+            None => unavailable_json("local_volume_not_measured"),
+        },
+    );
+    object.insert(
         "remote_backend".to_string(),
         match &storage.remote_backend {
             Some(name) => JsonValue::String(name.clone()),
@@ -702,6 +719,7 @@ mod tests {
             },
             storage: StorageSnapshot {
                 db_size_bytes: Some(4096),
+                volume_bytes: Some((50_000_000_000, 0)),
                 remote_backend: None,
                 encryption_state: "off".to_string(),
                 encryption_error: None,
@@ -808,6 +826,8 @@ mod tests {
         // Storage — file-backed, encryption_at_rest object present.
         let st = obj(root.get("storage").unwrap());
         assert_eq!(n(st.get("db_size_bytes").unwrap()), 4096.0);
+        assert_eq!(n(st.get("volume_total_bytes").unwrap()), 50_000_000_000.0);
+        assert_eq!(n(st.get("volume_available_bytes").unwrap()), 0.0);
         assert!(matches!(st.get("remote_backend").unwrap(), JsonValue::Null));
         assert_eq!(
             s(obj(st.get("encryption_at_rest").unwrap())
@@ -872,6 +892,19 @@ mod tests {
             repl.get("degraded").and_then(JsonValue::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn cluster_status_distinguishes_unknown_volume_from_zero_space() {
+        let mut storage = base_inputs().storage;
+        storage.volume_bytes = None;
+        let status = storage_json(&storage);
+        for key in ["volume_total_bytes", "volume_available_bytes"] {
+            assert_eq!(
+                unavail_reason(obj(&status).get(key).unwrap()),
+                "local_volume_not_measured"
+            );
+        }
     }
 
     #[test]

@@ -216,6 +216,12 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         })());
     }
     if let Some(rest) = strip_keyword_ci(trimmed, "MERGE") {
+        if matches!(
+            reddb_rql::Lexer::new(rest).next_token(),
+            Ok(token) if token.token == reddb_rql::Token::Into
+        ) {
+            return None;
+        }
         return Some((|| {
             let (branch, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
@@ -278,16 +284,31 @@ fn peek_top_level_as_of(sql: &str) -> Option<crate::application::vcs::AsOfSpec> 
 pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
     match expr {
         QueryExpr::Table(t) => {
-            out.push(t.table.clone());
-            super::having_exists::visit_having_exists(t, |inner| walk_collections(inner, out));
+            if let Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) = &t.source {
+                walk_collections(left, out);
+                walk_collections(right, out);
+            } else {
+                out.push(t.table.clone());
+            }
+            super::having_exists::visit_table_exists(t, |inner| walk_collections(inner, out));
         }
         QueryExpr::Join(j) => {
             walk_collections(&j.left, out);
             walk_collections(&j.right, out);
         }
         QueryExpr::Insert(i) => out.push(i.table.clone()),
-        QueryExpr::Update(u) => out.push(u.table.clone()),
-        QueryExpr::Delete(d) => out.push(d.table.clone()),
+        QueryExpr::Update(u) => {
+            out.push(u.table.clone());
+            if let Some(source) = &u.source {
+                out.push(source.table.clone());
+            }
+        }
+        QueryExpr::Delete(d) => {
+            out.push(d.table.clone());
+            if let Some(source) = &d.source {
+                out.push(source.table.clone());
+            }
+        }
         QueryExpr::QueueSelect(q) => out.push(q.queue.clone()),
 
         // DDL — include the target collection so DDL takes

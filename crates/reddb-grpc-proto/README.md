@@ -48,4 +48,4 @@ interfaces. See [runtime provenance](../reddb-tonic/UPSTREAM.md).
 - [ADR 0001 — RedWire][adr-0001] — companion binary protocol
 
 [adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
-[conn-strings]: ../../docs/clients/connection-strings.md
+[conn-strings]: ../../docs/legacy/clients/connection-strings.md

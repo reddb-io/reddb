@@ -56,6 +56,14 @@ struct PostingPlan<'a> {
     payload_bytes: usize,
 }
 
+#[derive(Default)]
+struct PostingApplyTiming {
+    inserted: usize,
+    removed: usize,
+    insert: std::time::Duration,
+    remove: std::time::Duration,
+}
+
 impl<'a> PostingPlan<'a> {
     fn add(
         &mut self,
@@ -131,8 +139,10 @@ impl<'a> PostingPlan<'a> {
 
     /// Add and remove the planned entries, each tree's additions in one
     /// sorted pass instead of a descent and a leaf write for every entry.
-    fn apply(self) -> Result<(), StoreError> {
+    fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
+        let missing = || StoreError::Serialization("validated index posting disappeared".into());
+        let mut timing = PostingApplyTiming::default();
         for tree in self.trees() {
             let mut added: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut removed: Vec<&[u8]> = Vec::new();
@@ -143,17 +153,27 @@ impl<'a> PostingPlan<'a> {
                 }
             }
             added.sort_unstable();
+            let started = std::time::Instant::now();
             tree.insert_sorted(&added).map_err(failed)?;
+            timing.insert += started.elapsed();
+            timing.inserted += added.len();
             removed.sort_unstable();
-            for key in removed {
-                if !tree.delete(key).map_err(failed)? {
-                    return Err(StoreError::Serialization(
-                        "validated index posting disappeared".into(),
-                    ));
+            let started = std::time::Instant::now();
+            if batch_removals {
+                if !tree.delete_sorted_postings(&removed).map_err(failed)? {
+                    return Err(missing());
+                }
+            } else {
+                for key in &removed {
+                    if !tree.delete(key).map_err(failed)? {
+                        return Err(missing());
+                    }
                 }
             }
+            timing.remove += started.elapsed();
+            timing.removed += removed.len();
         }
-        Ok(())
+        Ok(timing)
     }
 }
 
@@ -165,6 +185,7 @@ impl UnifiedStore {
         tree: &Arc<BTree>,
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
+        backing_wait: Option<std::time::Duration>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         let started = std::time::Instant::now();
         // Postings are reconciled against the image this checkpoint publishes
@@ -237,7 +258,7 @@ impl UnifiedStore {
                 Arc::strong_count(&index.tree) != 1 || index.tree.has_retirement_readers()
             })
         }) {
-            return super::checkpoint_delta::declined("a reader holds an index tree");
+            return super::checkpoint_delta::declined_by_reader("a reader holds an index tree");
         }
         let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
             return super::checkpoint_delta::declined(
@@ -245,28 +266,53 @@ impl UnifiedStore {
             );
         };
         let root_before = tree.root_page_id();
+        // A checkpoint that can defer this collection waits for a reader of
+        // its base no longer than it chose; one that cannot waits as long as
+        // a copy of the collection would be worth.
+        let wait = backing_wait.unwrap_or(std::time::Duration::MAX);
         let outcome = manager
-            .try_with_unshared_backing_source_delta(
+            .try_with_unshared_backing_source_delta_within(
                 root_before,
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                wait,
                 |source, removed| {
                     let mut changed_xid_high_water_mark = 0;
                     let result = (|| {
                         // The store and the sole backing source are the only tree owners.
                         // Owned cursors can outlive their source: check their separate pin.
                         if Arc::strong_count(tree) != 2 || tree.has_retirement_readers() {
-                            return super::checkpoint_delta::declined(
+                            return super::checkpoint_delta::declined_by_reader(
                                 "a reader holds the data tree",
                             );
                         }
-                        let exclusive_keys = keys.indexed
-                            && Arc::strong_count(&keys.tree) == 2
-                            && !keys.tree.has_retirement_readers()
-                            && PagedCollection::with_key_index(
-                                Arc::clone(tree),
-                                Arc::clone(&keys.tree),
-                            )
-                            .shares_trees_with(source);
+                        // Why the key index cannot take this delta's changes,
+                        // if it cannot: a reader of it can leave, a collection
+                        // whose rows it does not index stays that way.
+                        let keys_refusal = if !keys.indexed {
+                            Some(super::checkpoint_delta::Declined {
+                                reason: "the collection has rows its key index does not cover",
+                                reader: false,
+                            })
+                        } else if Arc::strong_count(&keys.tree) != 2
+                            || keys.tree.has_retirement_readers()
+                        {
+                            Some(super::checkpoint_delta::Declined {
+                                reason: "the key index is shared with a reader",
+                                reader: true,
+                            })
+                        } else if !PagedCollection::with_key_index(
+                            Arc::clone(tree),
+                            Arc::clone(&keys.tree),
+                        )
+                        .shares_trees_with(source)
+                        {
+                            Some(super::checkpoint_delta::Declined {
+                                reason: "the base was not built from the published key index",
+                                reader: false,
+                            })
+                        } else {
+                            None
+                        };
                         let ids: std::collections::BTreeSet<_> = ids
                             .iter()
                             .chain(removed)
@@ -354,13 +400,16 @@ impl UnifiedStore {
                                 // The published image of the row stays as it is.
                                 after_key = before_key.clone();
                             }
-                            if before_key != after_key
-                                && (!exclusive_keys
-                                    || !postings.add(&keys.tree, before_key, after_key)?)
-                            {
-                                return super::checkpoint_delta::declined(
-                                    "the key index is shared with a reader",
-                                );
+                            if before_key != after_key {
+                                if let Some(refusal) = keys_refusal {
+                                    super::checkpoint_delta::refuse(refusal);
+                                    return Ok(None);
+                                }
+                                if !postings.add(&keys.tree, before_key, after_key)? {
+                                    return super::checkpoint_delta::declined(
+                                        "the key index refused the change",
+                                    );
+                                }
                             }
                             if let Some(specs) = specs {
                                 for (name, index) in &keys.secondary {
@@ -416,7 +465,11 @@ impl UnifiedStore {
                             }
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.changes.len();
-                            postings.apply()?;
+                            let batch_removals = std::env::var_os(
+                                "REDDB_EXPERIMENTAL_CHECKPOINT_BATCH_POSTING_DELETES",
+                            )
+                            .is_some_and(|value| value == "1");
+                            let posting_timing = postings.apply(batch_removals)?;
                             let finished = std::time::Instant::now();
                             let held_ms = finished.duration_since(started).as_millis() as u64;
                             if held_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
@@ -432,6 +485,11 @@ impl UnifiedStore {
                                         finished.duration_since(updating_indexes).as_millis()
                                             as u64,
                                     posting_changes,
+                                    posting_inserts = posting_timing.inserted,
+                                    posting_removes = posting_timing.removed,
+                                    posting_insert_us = posting_timing.insert.as_micros() as u64,
+                                    posting_remove_us = posting_timing.remove.as_micros() as u64,
+                                    batch_removals,
                                     "checkpoint applied cold delta"
                                 );
                             }
@@ -458,10 +516,15 @@ impl UnifiedStore {
                 },
             )
             .unwrap_or_else(|| {
-                super::checkpoint_delta::declined(manager.backing_delta_refusal(
+                let refusal = manager.backing_delta_refusal(
                     root_before,
                     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
-                ))
+                );
+                super::checkpoint_delta::refuse(super::checkpoint_delta::Declined {
+                    reason: refusal.reason(),
+                    reader: refusal.is_reader(),
+                });
+                Ok(None)
             });
         drop(declared);
         drop(generations);

@@ -137,31 +137,26 @@ impl GroupAccumulator {
     /// Emit the per-aggregate result row. One [`Value`] per slot,
     /// in AST order. Bumps [`MATERIALIZED_COUNT`] in tests so the
     /// "O(group count)" invariant can be asserted.
-    pub(super) fn finalize(self) -> Vec<Value> {
+    pub(super) fn finalize(self) -> impl ExactSizeIterator<Item = Value> {
         note_materialized();
-        self.slots
-            .into_iter()
-            .map(|slot| match slot {
-                Slot::CountStar { count } | Slot::CountColumn { count } => {
-                    Value::Integer(count as i64)
+        self.slots.into_iter().map(|slot| match slot {
+            Slot::CountStar { count } | Slot::CountColumn { count } => Value::Integer(count as i64),
+            Slot::Sum { sum, seen_any } => {
+                if seen_any {
+                    sum_f64_to_value(sum)
+                } else {
+                    Value::Null
                 }
-                Slot::Sum { sum, seen_any } => {
-                    if seen_any {
-                        sum_f64_to_value(sum)
-                    } else {
-                        Value::Null
-                    }
+            }
+            Slot::Avg { sum, count } => {
+                if count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(sum / count as f64)
                 }
-                Slot::Avg { sum, count } => {
-                    if count == 0 {
-                        Value::Null
-                    } else {
-                        Value::Float(sum / count as f64)
-                    }
-                }
-                Slot::Min { current } | Slot::Max { current } => current.unwrap_or(Value::Null),
-            })
-            .collect()
+            }
+            Slot::Min { current } | Slot::Max { current } => current.unwrap_or(Value::Null),
+        })
     }
 }
 

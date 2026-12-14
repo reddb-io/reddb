@@ -49,5 +49,5 @@ Top-level modules (full list in `src/lib.rs`):
 - [Workspace migration guide](../../docs/migration/workspace-split.md)
 
 [adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
-[conn-strings]: ../../docs/clients/connection-strings.md
+[conn-strings]: ../../docs/legacy/clients/connection-strings.md
 [drivers-rust]: ../../crates/reddb-client
