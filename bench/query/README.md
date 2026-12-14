@@ -37,6 +37,8 @@ front end from JS argument conversion, planning, storage and query execution.
 * A separate binary counts Rust allocator requests per call, checking five
   consecutive calls after warmup. It also asserts zero heap requests for
   `detect_mode` on the SQL corpus and examples of all seven query modes.
+  Lexer checks cover allocation-free numeric tokens and at most one allocation
+  per unescaped text or identifier token, including long and UTF-8 inputs.
   `allocs` includes zeroed allocations.
   `requested_bytes` sums allocated sizes and the full new size of each
   `realloc`. It does not measure peak memory, RSS or the browser's JS heap.

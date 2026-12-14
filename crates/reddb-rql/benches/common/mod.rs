@@ -6,7 +6,7 @@ use reddb_rql::{
     parse, parse_frontend, FrontendStatement, Lexer, Token,
 };
 
-fn lex(sql: &str) {
+pub fn lex(sql: &str) {
     let mut lexer = Lexer::new(sql);
     loop {
         let token = lexer.next_token().expect("valid SQL token");
