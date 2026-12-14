@@ -368,6 +368,9 @@ pub struct SupervisorNode {
     // Managed clusters use only the fixed bootstrap set for elections and
     // quorum. Additional data peers still receive the complete control log.
     inventory_id: Option<String>,
+    // Serialize managed self-votes and remote ballots. A freshly granted
+    // vote needs time to produce its first heartbeat, even at bootstrap.
+    managed_ballot: Mutex<Option<(u64, Instant)>>,
     profile: SupervisorProfileInner,
     tracker: Mutex<SupervisorTracker>,
     /// Optional weak reference to the attached live sharded cluster coordinator
@@ -495,6 +498,7 @@ impl SupervisorNode {
         Arc::new(Self {
             config,
             inventory_id,
+            managed_ballot: Mutex::new(None),
             profile: SupervisorProfileInner::Data {
                 runtime,
                 voter,
@@ -567,6 +571,7 @@ impl SupervisorNode {
         Ok(Arc::new(Self {
             config,
             inventory_id: None,
+            managed_ballot: Mutex::new(None),
             profile: SupervisorProfileInner::Witness {
                 witness,
                 term_store,
@@ -881,6 +886,14 @@ impl SupervisorNode {
         }
     }
 
+    fn competing_ballot(&self, previous: Option<(u64, Instant)>, term: u64) -> bool {
+        self.has_valid_cluster_lease()
+            || previous.is_some_and(|(last, when)| {
+                term > last
+                    && when.elapsed() < Duration::from_millis(self.config.election_timeout_base_ms)
+            })
+    }
+
     /// Atomically persist BOTH `FileTermStore(new_term)` AND
     /// `FileLastVoteStore(LastVote { term: new_term, voted_for: Some(self_id) })`
     /// BEFORE any real `RequestVote` RPC leaves the candidate.
@@ -888,6 +901,13 @@ impl SupervisorNode {
     /// This prevents a crashed-and-restarted candidate from forgetting its
     /// own self-vote and double-voting in `new_term`.
     pub fn persist_self_vote_and_term(&self, new_term: u64) -> Result<(), String> {
+        let ballot = self.inventory_id.as_ref().map(|_| self.managed_ballot.lock());
+        if ballot
+            .as_ref()
+            .is_some_and(|last| self.competing_ballot(**last, new_term))
+        {
+            return Err("leadership or a newer vote superseded the pre-vote".into());
+        }
         match &self.profile {
             SupervisorProfileInner::Data {
                 runtime,
@@ -921,6 +941,9 @@ impl SupervisorNode {
                 let _ = runtime
                     .adopt_replication_term(new_term)
                     .map_err(|err| err.to_string())?;
+                if let Some(mut last) = ballot {
+                    *last = Some((new_term, Instant::now()));
+                }
                 self.tracker.lock().last_leader_contact = Instant::now();
                 Ok(())
             }
@@ -1065,6 +1088,18 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
+        let ballot = self.inventory_id.as_ref().map(|_| self.managed_ballot.lock());
+        if ballot
+            .as_ref()
+            .is_some_and(|last| self.competing_ballot(**last, req.term))
+        {
+            return SupervisorVoteReply {
+                voter_id: self.config.node_id.clone(),
+                voter_term: self.current_term(),
+                refusal_reason: "leader_alive".into(),
+                ..Default::default()
+            };
+        }
         let watermark = self.current_watermark();
         // Raft §5.4.1 log up-to-date check: a data voter never grants its vote
         // to a candidate whose log is behind its own applied/committed frontier.
@@ -1174,7 +1209,12 @@ impl SupervisorNode {
                     let _ = self.adopt_term(req.term);
                     // Granting a real vote resets our own election timer so we
                     // don't immediately disrupt the candidate we just backed.
-                    self.tracker.lock().last_leader_contact = Instant::now();
+                    let mut tracker = self.tracker.lock();
+                    tracker.last_leader_contact = Instant::now();
+                    if let Some(mut last) = ballot {
+                        *last = Some((req.term, tracker.last_leader_contact));
+                        tracker.is_control_leader = false;
+                    }
                 }
                 SupervisorVoteReply {
                     granted: true,
@@ -1793,8 +1833,10 @@ impl SupervisorNode {
         let interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(10));
         let mut last_seen_applied_lsn = self.local_applied_lsn();
         let mut current_election_timeout = self.next_election_timeout();
+        let mut retry_after = Instant::now();
 
         while !self.shutdown.load(Ordering::Acquire) {
+            let started = Instant::now();
             let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
                 break;
             };
@@ -1846,7 +1888,7 @@ impl SupervisorNode {
                     }
                 } else {
                     let elapsed = self.tracker.lock().last_leader_contact.elapsed();
-                    if elapsed >= current_election_timeout {
+                    if elapsed >= current_election_timeout && started >= retry_after {
                         let outcome = self.run_election_round().await;
                         match outcome {
                             ElectionOutcome::Elected { term, .. } => {
@@ -1859,8 +1901,14 @@ impl SupervisorNode {
                                 let _ = self.broadcast_heartbeat_once().await;
                             }
                             _ => {
-                                self.tracker.lock().last_leader_contact = Instant::now();
                                 current_election_timeout = self.next_election_timeout();
+                                if self.inventory_id.is_some() {
+                                    // A failed pre-vote is not evidence that the old leader
+                                    // is alive. Back off only our own next campaign.
+                                    retry_after = Instant::now() + current_election_timeout;
+                                } else {
+                                    self.tracker.lock().last_leader_contact = Instant::now();
+                                }
                             }
                         }
                     }
@@ -1942,8 +1990,14 @@ impl SupervisorNode {
                 }
             }
 
+            // Charge work to the heartbeat period. Do not replay missed ticks.
+            let delay = if self.inventory_id.is_some() {
+                interval.saturating_sub(started.elapsed())
+            } else {
+                interval
+            };
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(delay) => {}
                 _ = self.wake.notified() => {}
             }
         }
@@ -3018,6 +3072,44 @@ mod tests {
             assert!(!vote.granted);
             assert_eq!(vote.refusal_reason, "not_voter");
         }
+    }
+
+    #[test]
+    fn managed_vote_survives_a_delayed_competing_election_until_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("vote.rdb")))
+                .unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            ["a", "b", "c"]
+                .map(|id| SupervisorPeer::data(id, format!("http://{id}:5001")))
+                .into(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_timings(120, 1600, 300, 1100, 800);
+        let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
+        let vote = |id: &str, term, dry_run| {
+            node.handle_request_vote(SupervisorVoteRequest {
+                candidate_id: id.into(),
+                term,
+                dry_run,
+                ..Default::default()
+            })
+        };
+        assert!(vote("b", 2, false).granted);
+        assert!(!vote("c", 3, true).granted);
+        assert!(!vote("c", 3, false).granted);
+        assert!(node.persist_self_vote_and_term(3).is_err());
+        assert!(!node.has_valid_cluster_lease());
+        assert_eq!(node.current_term(), 2);
+        *node.managed_ballot.lock() = Some((2, Instant::now() - Duration::from_secs(2)));
+        node.tracker.lock().cluster_lease_deadline = Some(Instant::now() + Duration::from_secs(1));
+        assert!(!vote("c", 3, false).granted);
+        node.tracker.lock().cluster_lease_deadline = None;
+        assert!(vote("c", 3, false).granted);
     }
 
     #[tokio::test]
