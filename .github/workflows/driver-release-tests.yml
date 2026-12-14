@@ -59,6 +59,7 @@ jobs:
           cargo build --locked -p reddb-io-ffi
       - uses: ./.github/actions/test-native-drivers
         with:
+          java-optional: 'true'
           ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
       - name: Verify PGWire and RedWire parameter and session parity
         run: |

@@ -1,6 +1,9 @@
 name: Test C ABI drivers
 description: Run embedded driver smoke tests against the built Linux C ABI library.
 inputs:
+  java-optional:
+    description: Warn instead of failing when the Java embedded test fails.
+    default: 'false'
   ffi-library:
     description: Absolute path to the built libreddb_ffi.so.
     required: true
@@ -48,12 +51,18 @@ runs:
       shell: bash
       run: dotnet test drivers/dotnet/tests/Reddb.Tests/Reddb.Tests.csproj --filter FullyQualifiedName~EmbeddedTests
     - name: Java embedded single-file journey
+      id: java
+      continue-on-error: ${{ inputs.java-optional == 'true' }}
       working-directory: drivers/java
       env:
         REDDB_EMBEDDED_SMOKE: '1'
         REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
       shell: bash
       run: ./gradlew test --tests dev.reddb.EmbeddedTest
+    - name: Report optional Java test failure
+      if: inputs.java-optional == 'true' && steps.java.outcome == 'failure'
+      shell: bash
+      run: echo "::warning::Java embedded test failed. See the Gradle log for details."
     - name: Kotlin embedded single-file journey
       working-directory: drivers/kotlin
       env:

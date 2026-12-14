@@ -49,16 +49,33 @@ test("CI and release both enforce the four-mode contract", () => {
   assert.match(ci, /test\/native-engine\.e2e\.test\.mjs/);
   assert.match(ci, /tests\/test_smoke\.py/);
   assert.match(ci, /cargo test --locked -p reddb-io-ffi/);
-  assert.match(ci, /Go embedded single-file journey[\s\S]*TestEmbeddedNativeABI/);
-  assert.match(ci, /\.NET embedded single-file journey[\s\S]*EmbeddedTests/);
-  assert.match(ci, /Java embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
-  assert.match(ci, /Kotlin embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
-  assert.match(ci, /Dart embedded single-file journey[\s\S]*embedded_test\.dart/);
-  assert.match(ci, /PHP embedded single-file journey[\s\S]*EmbeddedTest/);
-  assert.match(ci, /C\+\+ embedded single-file journey[\s\S]*embedded_test/);
-  assert.match(ci, /Zig connection routing contract[\s\S]*connect-contract/);
-  assert.match(ci, /Zig embedded single-file journey[\s\S]*embedded-test/);
+  const native = read(".github/actions/test-native-drivers/action.yml");
+  assert.match(ci, /uses: \.\/\.github\/actions\/test-native-drivers/);
+  assert.match(release, /uses: \.\/\.github\/workflows\/driver-release-tests\.yml/);
+  assert.match(native, /Go embedded single-file journey[\s\S]*TestEmbeddedNativeABI/);
+  assert.match(native, /\.NET embedded single-file journey[\s\S]*EmbeddedTests/);
+  assert.match(native, /Java embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
+  assert.match(native, /Kotlin embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
+  assert.match(native, /Dart embedded single-file journey[\s\S]*embedded_test\.dart/);
+  assert.match(native, /PHP embedded single-file journey[\s\S]*EmbeddedTest/);
+  assert.match(native, /C\+\+ embedded single-file journey[\s\S]*embedded_test/);
+  assert.match(native, /Zig connection routing contract[\s\S]*connect-contract/);
+  assert.match(native, /Zig embedded single-file journey[\s\S]*embedded-test/);
   assert.match(release, /Package shared embedded ABI[\s\S]*reddb_abi_version/);
+});
+
+test("only the release workflow can tolerate the Java embedded smoke failing", () => {
+  const ci = read(".github/workflows/ci.yml");
+  const drivers = read(".github/workflows/driver-release-tests.yml");
+  const native = read(".github/actions/test-native-drivers/action.yml");
+  assert.doesNotMatch(ci, /java-optional:/);
+  assert.match(drivers, /uses: \.\/\.github\/actions\/test-native-drivers\s+with:\s+java-optional: 'true'/);
+  assert.match(native, /java-optional:\s+description: .+\s+default: 'false'/);
+  const java = native.split("- name: Java embedded single-file journey")[1].split("- name:")[0];
+  assert.match(java, /continue-on-error: \$\{\{ inputs\.java-optional == 'true' \}\}/);
+  assert.match(java, /gradlew test --tests dev\.reddb\.EmbeddedTest/);
+  assert.equal(native.match(/continue-on-error:/g)?.length, 1);
+  assert.match(native, /steps\.java\.outcome == 'failure'[\s\S]*::warning::/);
 });
 
 test("the contract points at the shared native ABI", () => {
