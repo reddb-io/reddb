@@ -3291,6 +3291,7 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "update" => format!("UPDATE {}", result.affected_rows),
         "delete" => format!("DELETE {}", result.affected_rows),
         "merge" => format!("MERGE {}", result.affected_rows),
+        "create table as populated" => format!("SELECT {}", result.affected_rows),
         "rollback_to_savepoint" => "ROLLBACK".into(),
         "release_savepoint" => "RELEASE".into(),
         other => other.to_uppercase(),
@@ -3692,6 +3693,8 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         || lower.contains("filter requires a boolean expression")
     {
         "42804" // datatype_mismatch
+    } else if detail == "duplicate column in create table as" {
+        "42701" // duplicate_column
     } else if lower.contains("aggregate functions are not allowed in filter")
         || detail == "aggregate functions are not allowed in where"
         || detail.starts_with("subquery uses ungrouped column ")
@@ -3800,6 +3803,38 @@ mod tests {
         query(&mut second, "INSERT INTO shared_name VALUES (2)").await;
         assert_row(&query(&mut first, "SELECT * FROM SHARED_NAME").await, b'1');
         assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'2');
+
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE copied AS SELECT * FROM shared_name",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
+        assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE empty_copy AS SELECT n + 1 AS next_n FROM persistent_only",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 0\0".to_vec())]);
+        query(&mut first, "INSERT INTO empty_copy VALUES (4)").await;
+        assert_row(
+            &query(&mut first, "SELECT next_n + 1 FROM empty_copy").await,
+            b'5',
+        );
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE IF NOT EXISTS copied AS SELECT 1 / 0 AS n",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"CREATE TABLE AS\0".to_vec())]);
+        assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE typed_null AS SELECT NULL::INT AS n;",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
         for sql in [
             "COPY shared_name FROM STDIN WITH (FORMAT csv)",
             "SELECT a.n FROM shared_name a JOIN persistent_only b ON a.n=b.n",

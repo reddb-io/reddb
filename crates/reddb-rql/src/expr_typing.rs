@@ -230,7 +230,10 @@ pub fn type_expr(expr: &Expr, scope: &dyn Scope) -> Result<TypedExpr, TypeError>
             let inner_typed = type_expr(inner, scope)?;
             // Validate the cast against the catalog using Explicit
             // context — user wrote it, so the widest rule applies.
-            if !reddb_types::cast_catalog::can_explicit_cast(inner_typed.ty, *target) {
+            // A NULL literal takes the target type without converting a value.
+            if !matches!(&inner_typed.kind, TypedExprKind::Literal(Value::Null))
+                && !reddb_types::cast_catalog::can_explicit_cast(inner_typed.ty, *target)
+            {
                 return Err(TypeError::InvalidCast {
                     src: inner_typed.ty,
                     target: *target,

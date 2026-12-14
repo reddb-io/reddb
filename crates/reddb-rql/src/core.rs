@@ -2154,6 +2154,8 @@ pub struct CreateUniqueConstraint {
 pub struct CreateTableQuery {
     /// The table belongs to the SQL session that creates it.
     pub temporary: bool,
+    /// The SELECT whose output defines and populates the temporary table.
+    pub as_select: Option<CreateTableSelect>,
     /// Declared collection model. Defaults to Table for CREATE TABLE.
     pub collection_model: CollectionModel,
     /// Table name
@@ -2230,6 +2232,12 @@ pub struct CreateTableQuery {
     /// matrix (#1269) at DDL execution time and persists the policy in
     /// the `CollectionContract`.
     pub ai_policy: Option<reddb_types::catalog::AiPolicy>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTableSelect {
+    pub query: Box<QueryExpr>,
+    pub sql: String,
 }
 
 /// CREATE METRIC path TYPE kind ROLE role
