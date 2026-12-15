@@ -99,6 +99,8 @@ use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::{EntityId, UnifiedStore};
 
+mod batch_insert;
+pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skipped_row};
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
@@ -5140,13 +5142,16 @@ impl LiveClusterCoordinator {
             |coll| self.time_bucket_ns_for(coll),
         );
 
-        // Only a top-level point operation can wait for a new owner. Keep
+        // Only a top-level point operation or insert batch can wait for a new owner. Keep
         // forwarded calls, transactions and administrative paths fail-fast.
         let deadline = (!local_only
             && incoming_hops == 0
             && !in_transaction
             && self.supervisor.inventory_id().is_some()
-            && matches!(classified, ClusterStatement::SingleKeyOp { .. }))
+            && matches!(
+                classified,
+                ClusterStatement::SingleKeyOp { .. } | ClusterStatement::MultiRowInsert { .. }
+            ))
         .then(|| Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS));
         if !local_only {
             self.wait_for_admission(deadline)?;
@@ -5385,23 +5390,7 @@ impl LiveClusterCoordinator {
                     }
                 }
 
-                // Group rows by owning `(owner_identity, range_id, epoch)`.
-                let mut grouped: BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>> =
-                    BTreeMap::new();
-                {
-                    let catalog = self.catalog.read();
-                    for (idx, key) in shard_keys.iter().enumerate() {
-                        let Some(range) = catalog.route_shard_key(&coll_id, key) else {
-                            return Err(RedDBError::InvalidOperation(format!(
-                                "no range covers shard key for collection {collection}"
-                            )));
-                        };
-                        grouped
-                            .entry((range.owner().clone(), range.range_id(), range.epoch()))
-                            .or_default()
-                            .push(idx);
-                    }
-                }
+                let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
 
                 // Single-owner batch fast path: keep original SQL/AST untouched!
                 if grouped.len() == 1 {
@@ -5469,93 +5458,22 @@ impl LiveClusterCoordinator {
                     return Err(RedDBError::InvalidOperation(err.to_string()));
                 }
 
-                // Fan out ALL local-owned range sub-batches AND ALL remote-owned
-                // range forwards concurrently in parallel!
-                let mut local_batches: Vec<(Vec<u8>, RangeId, OwnershipEpoch, String)> = Vec::new();
-                let mut remote_batches: Vec<(String, RangeId, OwnershipEpoch, String)> = Vec::new();
-                for ((owner, range_id, epoch), row_indices) in grouped {
-                    let sub_sql = build_sub_insert_sql(&collection, &columns, &rows, &row_indices);
-                    if owner == self.local_identity {
-                        let key = shard_keys[row_indices[0]].clone();
-                        local_batches.push((key, range_id, epoch, sub_sql));
-                    } else {
-                        let owner_id = node_id_from_identity(&owner);
-                        remote_batches.push((owner_id, range_id, epoch, sub_sql));
-                    }
-                }
-
-                let commit_policy_str = requested_commit_policy
-                    .map(CommitPolicy::detail_label)
-                    .unwrap_or_default();
-                let total_affected = self.block_on_cluster(async {
-                    let mut set = JoinSet::new();
-                    for (key, range_id, epoch, sub_sql) in local_batches {
-                        let coord = Arc::clone(self);
-                        let cid = coll_id.clone();
-                        set.spawn_blocking(move || {
-                            let res = coord.execute_local_single_key(
-                                &cid,
-                                &key,
-                                range_id,
-                                epoch,
-                                &sub_sql,
-                                &[],
-                                None,
-                                true,
-                                requested_commit_policy,
-                            )?;
-                            Ok::<u64, RedDBError>(res.affected_rows)
-                        });
-                    }
-                    for (owner_id, range_id, epoch, sub_sql) in remote_batches {
-                        let coord = Arc::clone(self);
-                        let coll = collection.clone();
-                        let cp = commit_policy_str.clone();
-                        set.spawn(async move {
-                            let peer = coord.peer_info(&owner_id).ok_or_else(|| {
-                                RedDBError::Internal(format!(
-                                    "unknown cluster peer `{owner_id}`"
-                                ))
-                            })?;
-                            let reply = coord
-                                .supervisor
-                                .send_forward_query_rpc(
-                                    &peer.grpc_addr,
-                                    ClusterForwardRequest {
-                                        sql: sub_sql,
-                                        params_json: Vec::new(),
-                                        commit_policy: cp,
-                                        hop: u32::from(incoming_hops.saturating_add(1)),
-                                        collection: coll,
-                                        expected_range_id: range_id.value(),
-                                        expected_epoch: epoch.value(),
-                                        local_only: false,
-                                        principal: String::new(),
-                                        tenant: String::new(),
-                                    },
-                                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
-                                )
-                                .await
-                                .map_err(|error| {
-                                    // Sibling ranges can already be durable, even if
-                                    // this owner never accepted its connection.
-                                    tracing::warn!(%owner_id, %error, "range batch forward failed");
-                                    RedDBError::Query(FORWARD_UNCERTAIN.into())
-                                })?;
-                            if !reply.ok {
-                                return Err(RedDBError::Query(reply.error));
-                            }
-                            Ok::<u64, RedDBError>(reply.affected)
-                        });
-                    }
-                    let mut sum = 0u64;
-                    while let Some(joined) = set.join_next().await {
-                        let n = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
-                        sum = sum.saturating_add(n);
-                    }
-                    Ok::<u64, RedDBError>(sum)
-                })??;
-
+                let conflict = batch_insert::retry_key(
+                    parsed_expr.as_ref(),
+                    &self.shard_column_for(&collection),
+                    &rows,
+                )?;
+                let total_affected = self.insert_groups(
+                    &coll_id,
+                    &shard_keys,
+                    &columns,
+                    &rows,
+                    grouped,
+                    conflict,
+                    requested_commit_policy,
+                    incoming_hops,
+                    deadline,
+                )?;
                 Ok(Some(RuntimeQueryResult::dml_result(
                     sql.to_string(),
                     total_affected,
@@ -5639,15 +5557,53 @@ impl LiveClusterCoordinator {
             requested_commit_policy,
             || {
                 let before = runtime.cdc_current_lsn();
-                let result = match parsed_expr {
-                    Some(expr) => runtime.execute_prepared_query(sql, expr)?,
-                    None => runtime.execute_query_with_params(sql, params)?,
+                let capture = runtime.current_xid().is_none()
+                    && match &parsed_expr {
+                        Some(QueryExpr::Insert(query)) => query.on_conflict.is_some(),
+                        // Local fragments are parsed inside the mutation engine.
+                        None => true,
+                        _ => false,
+                    };
+                let write = || match parsed_expr {
+                    Some(expr) => runtime.execute_prepared_query(sql, expr),
+                    None => runtime.execute_query_with_params(sql, params),
                 };
-                let changes = runtime
-                    .cdc_poll(before, 4096)
+                let (result, captured) = if capture {
+                    batch_insert::capture_insert(
+                        coll_id.as_str(),
+                        &self.shard_column_for(coll_id.as_str()),
+                        write,
+                    )?
+                } else {
+                    (write()?, None)
+                };
+                // A global CDC poll can truncate a large batch or include concurrent writers.
+                // For keyed replays use the exact mutation outputs instead.
+                let cdc = if let Some(batch) = &captured {
+                    if result.affected_rows != batch.inserted.len() as u64 {
+                        return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+                    }
+                    Vec::new()
+                } else {
+                    runtime.cdc_poll(before, 4096)
+                };
+                let batch = captured.unwrap_or_default();
+                let changes = cdc
                     .into_iter()
                     .filter(|event| event.collection == coll_id.as_str())
-                    .map(|event| (event.operation, event.entity_id, event.entity_kind));
+                    .map(|event| (event.operation, event.entity_id, event.entity_kind))
+                    .chain(
+                        batch
+                            .inserted
+                            .into_iter()
+                            .map(|id| (ChangeOperation::Insert, id, "row".into())),
+                    )
+                    .chain(
+                        batch
+                            .skipped
+                            .into_iter()
+                            .map(|id| (ChangeOperation::Update, id, "row".into())),
+                    );
                 Ok((result, changes))
             },
         )
@@ -9650,6 +9606,7 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
 // signal used by the HTTP handler without changing the wire format.
 fn forward_error(err: &RedDBError) -> String {
     match err {
+        RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => msg.clone(),
         RedDBError::Query(msg)
             if matches!(
                 msg.as_str(),
