@@ -15,7 +15,8 @@ export async function renderDocsHero(props) {
     const { default: Hero } = await server.ssrLoadModule('/src/DocsHero.svelte')
     const { render } = await server.ssrLoadModule('svelte/server')
     const { default: css } = await server.ssrLoadModule('/src/docs-hero.css?inline')
-    return { html: render(Hero, { props }).body, css }
+    const { default: appearance } = await server.ssrLoadModule('/src/docs-appearance.css?inline')
+    return { html: render(Hero, { props }).body, css, appearance }
   } finally {
     await server.close()
   }

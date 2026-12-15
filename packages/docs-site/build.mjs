@@ -112,6 +112,7 @@ for (const page of pages) {
       article = article.replace('{{hero}}', () => hero.html)
       await mkdir(output, { recursive: true })
       await writeFile(resolve(output, 'hero.css'), hero.css)
+      await writeFile(resolve(output, 'appearance.css'), hero.appearance)
     }
     if (page.file === 'drivers') {
       const { drivers } = JSON.parse(await readFile(resolve(docs, 'legacy/conformance/deployment-mode-matrix.json'), 'utf8'))
@@ -211,7 +212,7 @@ await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browse
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
-const assets = ['docs.css', 'workspace.js', 'search.js', 'webmcp.js',
+const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
   'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],

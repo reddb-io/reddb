@@ -8,13 +8,8 @@ import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
 import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal-inverse.svg?url'
 import QuickPreferences from './QuickPreferences.svelte'
-import appearance from './docs-appearance.css?inline'
 import styles from './docs-tools.css?inline'
 
-// Popover content is portalled to the document. Keep the reader free of Tailwind preflight.
-const application = new CSSStyleSheet()
-application.replaceSync(appearance)
-document.adoptedStyleSheets = [...document.adoptedStyleSheets, application]
 const surfaces = new Map<HTMLElement, string>()
 
 const sheet = new CSSStyleSheet()
@@ -25,7 +20,7 @@ function surface(host: HTMLElement, density: string) {
   const target = document.createElement('div')
   target.dataset.theme = 'application'
   target.dataset.density = density
-  target.dataset.colorScheme = 'light'
+  target.dataset.colorScheme = document.body.dataset.colorScheme
   if (host.id === 'docs-tools') target.className = 'tools-root'
   if (host.id === 'sidebar') target.className = 'h-full'
   surfaces.set(target, density)
@@ -108,15 +103,20 @@ const preferences = document.querySelector('#docs-preferences')
 if (preferences) {
   const logo = document.querySelector<HTMLImageElement>('.brand img')!
   const lightLogo = logo.src
-  const initialDensity = document.body.dataset.density
+  const pageDefault = document.body.classList.contains('landing') ? 'spacious' : 'comfortable'
   mount(QuickPreferences, { target: preferences, props: {
     target: document.body,
-    density: initialDensity,
+    theme: document.body.dataset.themeChoice,
+    density: document.body.dataset.density,
+    onchoice(key, value) {
+      try { localStorage.setItem('reddb-docs-' + key, value) }
+      catch { /* Preferences still work on this page if storage is disabled. */ }
+    },
     onchange(scheme, density) {
       logo.src = scheme === 'dark' ? inverseLogo : lightLogo
       for (const [surface, defaultDensity] of surfaces) {
         surface.dataset.colorScheme = scheme
-        surface.dataset.density = density === initialDensity ? defaultDensity : density
+        surface.dataset.density = density === pageDefault ? defaultDensity : density
       }
     },
   } })

@@ -1537,6 +1537,48 @@ test('previous Guide bookmarks retain their query and heading under the section 
   } finally { await page.close() }
 })
 
+test('documentation preferences survive links and reloads and keep the landing title readable', async () => {
+  const page = await browser.newPage({ colorScheme: 'light' })
+  try {
+    const trigger = page.getByRole('button', { name: 'Quick preferences' })
+    const popup = page.getByRole('dialog', { name: 'Quick preferences' })
+    const choose = name => popup.getByText(name, { exact: true }).click()
+    const appearance = () => page.locator('body').evaluate(({ dataset }) => [dataset.colorScheme, dataset.density])
+    const titleColor = () => page.locator('.landing-hero h1').evaluate(el => getComputedStyle(el).color)
+    await page.goto(url)
+    await trigger.click()
+    const light = await titleColor()
+    await choose('Dark')
+    await choose('Compact')
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await appearance(), ['dark', 'compact'])
+    const dark = await titleColor()
+    const start = page.locator('.landing-hero').getByRole('link', { name: /Get started/ })
+    const labelColor = () => start.evaluate(el => getComputedStyle(el).color)
+    const idle = await labelColor()
+    await start.hover()
+    await start.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
+    assert.equal(await labelColor(), idle)
+    await start.click()
+    await page.locator('[data-sidebar-rail]').waitFor()
+    assert.deepEqual(await appearance(), ['dark', 'compact'])
+    assert.equal(await page.locator('.rail').evaluate(el => el.shadowRoot.firstElementChild.dataset.density), 'compact')
+    await page.locator('.brand').click()
+    await trigger.waitFor()
+    assert.deepEqual(await appearance(), ['dark', 'compact'])
+    assert.notEqual(dark, light)
+    assert.equal(await titleColor(), await page.locator('body').evaluate(el => getComputedStyle(el).color))
+    await trigger.click()
+    await choose('System')
+    await page.reload()
+    await trigger.waitFor()
+    assert.deepEqual(await appearance(), ['light', 'compact'])
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.locator('body[data-color-scheme="dark"]').waitFor()
+    assert.equal(await titleColor(), dark)
+  } finally { await page.close() }
+})
+
 test('reader uses the native panel disclosure, resize keys and quick preferences', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   try {
