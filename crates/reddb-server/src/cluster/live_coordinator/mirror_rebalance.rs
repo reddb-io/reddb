@@ -13,6 +13,8 @@ fn same_grpc_authority(left: &str, right: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct RangeWriteState {
+    // Serialize snapshot streams for the same range, not unrelated vacancies.
+    replacement: Arc<tokio::sync::Mutex<()>>,
     // Keep shipping to both sets if a proposal's outcome is unknown. A
     // committed version change resolves the ambiguity, including after a retry.
     pending: Option<(u64, String)>,
@@ -275,15 +277,6 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
     ) -> RedDBResult<(u64, u64)> {
-        let _move = if req.replace_mirror_id.is_empty() {
-            // Two vacant ranges in one repair pass can share an owner.
-            // Serialize their cutovers and revalidate placement after waiting.
-            self.mirror_rebalance.lock().await
-        } else {
-            self.mirror_rebalance.try_lock().map_err(|_| {
-                RedDBError::InvalidOperation("mirror replacement already running".into())
-            })?
-        };
         self.sync_from_supervisor_log();
         let coll = CollectionId::new(&req.collection)
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
@@ -322,6 +315,14 @@ impl LiveClusterCoordinator {
         })
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let lock = self.range_write_lock(&req.collection, req.range_id);
+        let replacement = Arc::clone(&lock.lock().replacement);
+        let _transfer = if req.replace_mirror_id.is_empty() {
+            replacement.lock().await
+        } else {
+            replacement.try_lock().map_err(|_| {
+                RedDBError::InvalidOperation("mirror replacement already running".into())
+            })?
+        };
         let term = self.supervisor.current_term();
         let pending = lock.lock().pending.clone();
         let snapshot = match pending {
@@ -341,6 +342,7 @@ impl LiveClusterCoordinator {
                     .await?
             }
         };
+        let _proposal = self.mirror_rebalance.lock().await;
         {
             let mut state = lock.lock();
             self.sync_from_supervisor_log();
@@ -519,6 +521,7 @@ mod tests {
         for (old_needed, joint_needed) in [(0, 0), (1, 2), (2, 3)] {
             let mut state = RangeWriteState {
                 pending: Some((7, "d".to_owned())),
+                ..Default::default()
             };
             let mut targets = vec!["b".to_string(), "c".to_string()];
             let mut needed = old_needed;

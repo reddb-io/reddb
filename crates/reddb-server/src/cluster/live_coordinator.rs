@@ -1027,7 +1027,7 @@ pub struct LiveClusterCoordinator {
     /// CDC delta capture and monotonic per-range LSN assignment never race on
     /// the same range while different ranges run 100% concurrently.
     range_write_locks: Mutex<HashMap<(String, u64), Arc<Mutex<RangeWriteState>>>>,
-    /// Serialize replacement snapshots on an owner without blocking writers.
+    /// Serialize placement proposals after per-range snapshot transfers.
     mirror_rebalance: tokio::sync::Mutex<()>,
     /// Monotonic per-range LSN generator for ranges owned by this node.
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
@@ -1439,6 +1439,8 @@ impl LiveClusterCoordinator {
             }
             ClusterCatalogEvent::FailoverRanges { ranges } => {
                 self.apply_range_updates_batch(ranges, evictions);
+                // The previous page was planned against a different set of owners.
+                self.repair_cursor.store(0, Ordering::Relaxed);
             }
             ClusterCatalogEvent::RegisterPeers { peers } => {
                 if self.supervisor.inventory_id().is_some() {
@@ -2968,15 +2970,8 @@ impl LiveClusterCoordinator {
             },
         }
         const MAX_REPAIRS_PER_PASS: usize = 8;
-        // Fill vacant slots before refreshing existing mirrors. Otherwise a
-        // second failure can leave no destination for quorum writes at all.
-        ranges.sort_by_key(|range| {
-            let target = range
-                .placement()
-                .replication_factor()
-                .min(live_data_ids.len());
-            range.hot_mirror_replicas().len() + 1 >= target
-        });
+        // A registered mirror that is down cannot acknowledge writes.
+        ranges.sort_by_cached_key(|range| repair_priority(range, &live_set));
         // A permanently failing first page must not starve later ranges.
         // Only one reconciliation runs at a time. This cursor is a scheduling
         // hint, never evidence of ownership or a completed transfer.
@@ -10603,6 +10598,18 @@ fn apply_scatter_order_offset_limit(
     }
 }
 
+// Place ranges without a live majority ahead of other missing copies,
+// then fill vacancies before refreshing the remaining live mirrors.
+fn repair_priority(range: &RangeOwnership, live: &BTreeSet<String>) -> (bool, bool) {
+    let mirrors = range
+        .hot_mirror_replicas()
+        .iter()
+        .filter(|id| live.contains(&node_id_from_identity(id)))
+        .count();
+    let rf = range.placement().replication_factor();
+    (mirrors >= rf / 2, mirrors + 1 >= rf.min(live.len()))
+}
+
 fn active_mirror_stall_grace(rep_lsn: u64, failover_unreachable_ms: u64) -> Duration {
     if rep_lsn == 0 {
         // Freshly restarted or empty mirror has no live watermark yet and needs
@@ -11631,6 +11638,19 @@ mod tests {
         assert!(image(&lower).is_empty());
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
+    fn repair_counts_live_destinations_before_catalog_vacancies() {
+        let (_, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let live = BTreeSet::from(["node-1".to_owned(), "node-2".to_owned()]);
+        let lost = range.update_replicas([node_identity_for_id("node-3")]);
+        let vacant = range.update_replicas([node_identity_for_id("node-1")]);
+        assert!(repair_priority(&lost, &live) < repair_priority(&vacant, &live));
+
+        let mut restored = live;
+        restored.insert("node-3".to_owned());
+        assert!(repair_priority(&vacant, &restored) < repair_priority(&range, &restored));
     }
 
     #[test]
