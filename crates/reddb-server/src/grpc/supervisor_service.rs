@@ -134,18 +134,37 @@ impl RedDbSupervisor for GrpcSupervisorService {
         }
         let observe = request.metadata().get("x-reddb-observe").is_some()
             && self.node.inventory_id().is_some();
-        let node = Arc::clone(&self.node);
-        let status = tokio::task::spawn_blocking(move || {
-            let mut status = node.handle_status();
-            if observe {
-                if let Some(coord) = node.cluster_coordinator() {
-                    coord.describe_health(&mut status);
-                }
+        // The live replication cursor takes the publication lock. A managed
+        // owner identity check must still answer while a checkpoint holds it.
+        let status = if !observe
+            && self.node.inventory_id().is_some()
+            && request.metadata().get("x-reddb-identity-only").is_some()
+        {
+            self.ensure_running()?;
+            let profile = if self.node.boots_data_plane() {
+                "data"
+            } else {
+                "witness"
+            };
+            SupervisorStatusReply {
+                node_id: self.node.node_id().to_owned(),
+                profile: profile.to_owned(),
+                ..Default::default()
             }
-            status
-        })
-        .await
-        .map_err(|_| Status::internal("supervisor status unavailable"))?;
+        } else {
+            let node = Arc::clone(&self.node);
+            tokio::task::spawn_blocking(move || {
+                let mut status = node.handle_status();
+                if observe {
+                    if let Some(coord) = node.cluster_coordinator() {
+                        coord.describe_health(&mut status);
+                    }
+                }
+                status
+            })
+            .await
+            .map_err(|_| Status::internal("supervisor status unavailable"))?
+        };
         let mut response = Response::new(status);
         if let Some(id) = self.node.inventory_id() {
             response.metadata_mut().insert("x-reddb-inventory", id.parse().expect("hex digest"));
