@@ -1511,6 +1511,8 @@ test('the consent banner gates Google measurement and reopens from Cookie settin
     await page.goto(production + 'guide/getting-started/')
     const banner = page.getByRole('region', { name: 'Cookies' })
     await banner.waitFor()
+    const bounds = await banner.boundingBox()
+    assert.ok(bounds.width >= 300 && bounds.x >= 0 && bounds.x + bounds.width <= 375)
     assert.equal(tags, 0)
     await banner.getByRole('button', { name: 'Essential only' }).click()
     await page.reload()
@@ -1915,6 +1917,16 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))
   await context.close()
+})
+
+test('mobile menu starts closed even before the navigation module loads', async () => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
+  try {
+    await page.route('**/workspace.js', route => route.abort())
+    await page.goto(url + 'guide/getting-started/')
+    await page.locator('#sidebar').waitFor({ state: 'attached' })
+    assert.equal(await page.locator('#sidebar').isVisible(), false)
+  } finally { await page.close() }
 })
 
 test('mobile dock, menu and console support a narrow viewport', async () => {
