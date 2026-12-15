@@ -1397,7 +1397,7 @@ mod tests {
         let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
             .with_http_execution_workers(1);
         let pool = server.buffered_pool.runtime(1).as_ref().unwrap();
-        let mut releases = Vec::new();
+        let mut releases: Vec<oneshot::Sender<()>> = Vec::new();
         for _ in 0..2 {
             let (ready, started) = oneshot::channel();
             let (release, wait) = oneshot::channel();
