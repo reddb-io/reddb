@@ -1035,6 +1035,12 @@ mod tests {
         let trunk = pager.header().unwrap().freelist_head;
         assert_ne!(trunk, 0);
 
+        // A checkpoint has staged a header but its native pages are not durable yet.
+        let published = pager.physical_header().unwrap();
+        let mut staged = published;
+        staged.sequence += 1;
+        pager.update_physical_header(staged).unwrap();
+
         // A real write error after the trunk has been read must not turn a
         // subsequent allocation into an unfenced fast-path reuse.
         let writable = pager
@@ -1055,7 +1061,16 @@ mod tests {
                 header.freelist_head, trunk,
                 "copy {copy} still owns consumed trunk"
             );
+            assert_eq!(
+                header.physical, published,
+                "copy {copy} leaked a checkpoint"
+            );
         }
+        assert_eq!(pager.physical_header().unwrap(), staged);
+        pager.sync().unwrap();
+        let (_, image) = pager.newest_superblock().unwrap();
+        let header = reddb_file::decode_database_header(&image).unwrap();
+        assert_eq!(header.physical, staged);
         drop(pager);
         cleanup(&path);
     }
