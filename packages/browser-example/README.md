@@ -19,7 +19,9 @@ public OAuth client. Keep credentials and private addresses out of the site.
   "issuer": "https://login.example.com",
   "clientId": "example-docs",
   "scope": "inference",
+  "resource": "https://api.example.com",
   "credentialUrl": "https://api.example.com/temporary-access",
+  "credentialBody": {},
   "baseUrl": "https://ai.example.com/v1",
   "model": "example"
 }
@@ -28,10 +30,12 @@ public OAuth client. Keep credentials and private addresses out of the site.
 Register the exact URL of the `reference/` page, including the trailing slash.
 The issuer must publish OpenID discovery metadata with same-origin authorization
 and token endpoints and allow authorization code exchange with PKCE (S256).
-The client posts the account bearer to `credentialUrl` in the Authorization
-header. The expected JSON response contains a separate, inference-only `token`
-and a positive integer `expires_in` in seconds. The service must enforce its
-scope, expiry and usage limits. Enable CORS for the docs origin on discovery,
+Set `resource` to the OAuth audience of the credential API. The client sends
+the account bearer only to `credentialUrl` in the Authorization header. The
+POST body combines the deployment's public `credentialBody` fields with a
+display name and an ISO 8601 `expiresAt` one hour ahead. The service must
+authorize the signed-in user, enforce expiry, and return an inference-only
+key in `data.key`. Enable CORS for the docs origin on discovery,
 token exchange, credential issuance and chat. The chat endpoint must support
 OpenAI-compatible tool calls without redirects.
 

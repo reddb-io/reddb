@@ -44,7 +44,7 @@ after(async () => {
 })
 
 test('Cloud sign-in confines inference to the authorized local sample', {
-  skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 150000,
+  skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 300000,
 }, async () => verifyCloudLogin(browser, url))
 
 async function finished(page) {

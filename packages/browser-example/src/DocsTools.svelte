@@ -447,10 +447,10 @@
             {:else}
               <div class="tools-row">
                 <Button size="sm" disabled={busy} onclick={login}>Sign in to RedDB Cloud</Button>
-                <span>Creates the local sample if needed. Commit pending changes before leaving to sign in.</span>
+                <span>Sign-in requests a one-hour AI key and creates the local sample if needed. Commit pending changes before leaving.</span>
               </div>
             {/if}
-            <p>ASK sends your question, relevant schema and selected rows to Cloud AI. Usage may consume credits.</p>
+            <p>ASK sends your question, relevant schema and selected rows to Cloud AI.</p>
             {#if cloudNote}<p role="status">{cloudNote}</p>{/if}
             {#if cloudError}<p class="tool-error" role="alert">{cloudError}</p>{/if}
             {#if answer}

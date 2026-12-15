@@ -33,10 +33,12 @@ function encode(bytes: Uint8Array) {
 
 async function settings() {
   const raw = await request(new URL('cloud.json', root).href)
-  const { clientId, scope, model } = raw
+  const { clientId, scope, model, credentialBody } = raw
   if (![clientId, scope, model].every(v => typeof v === 'string' && v.trim())) throw new Error()
+  if (!credentialBody || typeof credentialBody !== 'object' || Array.isArray(credentialBody)) throw new Error()
   const issuer = endpoint(raw.issuer)
-  const config = { issuer, clientId, scope, model, credentialUrl: endpoint(raw.credentialUrl),
+  const config = { issuer, clientId, scope, model, resource: endpoint(raw.resource),
+    credentialUrl: endpoint(raw.credentialUrl), credentialBody,
     baseUrl: endpoint(raw.baseUrl).replace(/\/$/, '') }
   const metadata = await request(issuer.replace(/\/$/, '') + '/.well-known/openid-configuration')
   if (metadata.issuer !== issuer) throw new Error()
@@ -55,7 +57,8 @@ export async function signIn(database: string, release: () => Promise<void>) {
   const url = new URL(config.authorize)
   url.search = new URLSearchParams({
     client_id: config.clientId, response_type: 'code', redirect_uri: callback.href, scope: config.scope,
-    state, code_challenge: encode(new Uint8Array(hash)), code_challenge_method: 'S256',
+    state, resource: config.resource, nonce: encode(crypto.getRandomValues(new Uint8Array(32))),
+    code_challenge: encode(new Uint8Array(hash)), code_challenge_method: 'S256',
   }).toString()
   await release()
   location.assign(url)
@@ -76,17 +79,18 @@ export async function finishSignIn(database: string, report: (message: string) =
   const grant = await request(config.token, {
     method: 'POST', body: new URLSearchParams({
       grant_type: 'authorization_code', client_id: config.clientId, code_verifier: login.verifier,
-      redirect_uri: callback.href, code,
+      redirect_uri: callback.href, resource: config.resource, code,
     }),
   })
   if (typeof grant.access_token !== 'string' || !grant.access_token ||
       grant.token_type?.toLowerCase() !== 'bearer') throw new Error()
   report('Requesting temporary AI access…')
-  const issued = Date.now()
-  const { token, expires_in } = await request(config.credentialUrl, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + grant.access_token },
+  const expiresAt = Date.now() + 3600000
+  const result = await request(config.credentialUrl, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + grant.access_token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...config.credentialBody, name: 'RedDB Docs', expiresAt: new Date(expiresAt).toISOString() }),
   })
-  if (typeof token !== 'string' || !/^\S+$/.test(token) || token === grant.access_token ||
-      !Number.isSafeInteger(expires_in) || expires_in <= 0) throw new Error()
-  return { token, expiresAt: issued + Math.min(expires_in, 3600) * 1000, baseUrl: config.baseUrl, model: config.model as string }
+  const token = result.data?.key
+  if (typeof token !== 'string' || !/^\S+$/.test(token) || token === grant.access_token) throw new Error()
+  return { token, expiresAt, baseUrl: config.baseUrl, model: config.model as string }
 }

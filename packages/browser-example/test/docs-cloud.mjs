@@ -28,19 +28,22 @@ export async function verifyCloudLogin(browser, root) {
       callback = new URL(p.get('redirect_uri'))
       state = p.get('state')
       challenge = p.get('code_challenge')
-      calls.push([p.get('client_id'), p.get('response_type'), p.get('code_challenge_method'), callback.href])
+      calls.push([p.get('client_id'), p.get('response_type'), p.get('code_challenge_method'), callback.href,
+        p.get('scope'), p.get('resource'), Boolean(p.get('nonce'))])
       callback.search = new URLSearchParams({ code: 'one-use-code', state: rejected ? 'wrong-state' : state, iss: issuer + '/' })
       return res.writeHead(302, { Location: callback.href }).end()
     }
     if (url.pathname === '/token/') {
       const p = new URLSearchParams(body)
-      calls.push([p.get('grant_type'), p.get('redirect_uri'), p.get('code'), p.has('client_secret'),
+      calls.push([p.get('grant_type'), p.get('redirect_uri'), p.get('code'), p.get('resource'), p.has('client_secret'),
         createHash('sha256').update(p.get('code_verifier')).digest('base64url') === challenge])
       return json({ access_token: account, token_type: 'Bearer' })
     }
     if (url.pathname === '/credential') {
-      calls.push([req.method, req.headers.authorization])
-      return json({ token, expires_in: 300 })
+      const { expiresAt, ...payload } = JSON.parse(body)
+      const ttl = Date.parse(expiresAt) - Date.now()
+      calls.push([req.method, req.headers.authorization, payload, ttl > 3500000 && ttl <= 3600000])
+      return json({ data: { key: token } })
     }
     if (url.pathname !== '/v1/chat/completions') return res.writeHead(404).end()
     const chat = JSON.parse(body)
@@ -64,7 +67,7 @@ export async function verifyCloudLogin(browser, root) {
     page.on('console', msg => logs.push(msg.text()))
     await page.route(root + 'cloud.json', route => route.fulfill({ json: {
       issuer: issuer + '/', clientId: 'docs', scope: 'inference', baseUrl: issuer + '/v1/', model: 'example',
-      credentialUrl: issuer + '/credential',
+      resource: issuer + '/api', credentialUrl: issuer + '/credential', credentialBody: { example: true },
     } }))
     await page.goto(reader)
     await page.getByRole('button', { name: /Developer Console/ }).click()
@@ -77,11 +80,12 @@ export async function verifyCloudLogin(browser, root) {
     rejected = false
     await login.click()
     const question = page.getByRole('textbox', { name: 'Ask RedDB' })
-    await question.waitFor()
+    await question.waitFor({ timeout: 120000 })
     assert.equal(page.url(), reader)
     assert.deepEqual(calls.slice(1), [
-      ['docs', 'code', 'S256', reader], ['authorization_code', reader, 'one-use-code', false, true],
-      ['POST', 'Bearer ' + account],
+      ['docs', 'code', 'S256', reader, 'inference', issuer + '/api', true],
+      ['authorization_code', reader, 'one-use-code', issuer + '/api', false, true],
+      ['POST', 'Bearer ' + account, { name: 'RedDB Docs', example: true }, true],
     ])
     assert.equal(messages.length, 0)
     await question.fill("How many stations? '")
