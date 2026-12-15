@@ -2942,7 +2942,7 @@ impl LiveClusterCoordinator {
         let peer_wms = self.supervisor.peer_range_watermarks();
         let local_wms = self.range_watermarks.read().clone();
 
-        let mut ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
+        let ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
         if ranges.is_empty() {
             if self.supervisor.inventory_id().is_some() {
                 self.reconcile_membership(&live_set).await;
@@ -2979,17 +2979,13 @@ impl LiveClusterCoordinator {
                 not_before: Instant,
             },
         }
-        const MAX_REPAIRS_PER_PASS: usize = 8;
-        // A registered mirror that is down cannot acknowledge writes.
-        ranges.sort_by_cached_key(|range| repair_priority(range, &live_set));
-        // A permanently failing first page must not starve later ranges.
-        // Only one reconciliation runs at a time. This cursor is a scheduling
-        // hint, never evidence of ownership or a completed transfer.
+        // Plan ahead so the grace periods for missing watermarks overlap the
+        // first copies. Only two transfers can hold snapshot data at a time.
+        const MAX_REPAIRS_PER_PASS: usize = 16;
         let cursor = self.repair_cursor.swap(0, Ordering::Relaxed) as usize;
-        let start = if cursor < ranges.len() { cursor } else { 0 };
         let mut repairs = Vec::new();
         let term = self.supervisor.current_term();
-        for (index, range) in ranges.into_iter().enumerate().skip(start) {
+        for (index, range) in repair_order(ranges, &live_set, cursor) {
             if repairs.len() >= MAX_REPAIRS_PER_PASS {
                 self.repair_cursor.store(index as u64, Ordering::Relaxed);
                 break;
@@ -3117,7 +3113,7 @@ impl LiveClusterCoordinator {
         // and discard a plan if the leader or placement changed during I/O.
         let repairs_this_pass = repairs.len();
         let catalog_writer = tokio::sync::Mutex::new(());
-        let mut transfers = repairs.into_iter().map(|(key, range, repair)| {
+        let transfers = repairs.into_iter().map(|(key, range, repair)| {
             let writer = &catalog_writer;
             async move {
                 let (replica, collection, rid) = &key;
@@ -3213,13 +3209,7 @@ impl LiveClusterCoordinator {
                 self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
             }
         });
-        while let Some(first) = transfers.next() {
-            if let Some(second) = transfers.next() {
-                tokio::join!(first, second);
-            } else {
-                first.await;
-            }
-        }
+        run_range_repairs(transfers).await;
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
@@ -10610,6 +10600,33 @@ fn apply_scatter_order_offset_limit(
     }
 }
 
+// A repair may move a range ahead of the cursor by changing the priority
+// of its neighbours. Wrap once, preserving the index for the next pass.
+fn repair_order(
+    mut ranges: Vec<RangeOwnership>,
+    live: &BTreeSet<String>,
+    cursor: usize,
+) -> impl Iterator<Item = (usize, RangeOwnership)> {
+    ranges.sort_by_cached_key(|range| repair_priority(range, live));
+    let start = cursor.min(ranges.len());
+    ranges.rotate_left(start);
+    (start..ranges.len()).chain(0..start).zip(ranges)
+}
+
+// Refill either slot as soon as it becomes free. Both workers are owned
+// by this pass, so cancelling reconciliation also drops in-flight copies.
+async fn run_range_repairs<F: Future<Output = ()>>(transfers: impl Iterator<Item = F>) {
+    let queue = Mutex::new(transfers);
+    let worker = || async {
+        loop {
+            let next = queue.lock().next();
+            let Some(transfer) = next else { return };
+            transfer.await;
+        }
+    };
+    tokio::join!(worker(), worker());
+}
+
 // Place ranges without a live majority ahead of other missing copies,
 // then fill vacancies before refreshing the remaining live mirrors.
 fn repair_priority(range: &RangeOwnership, live: &BTreeSet<String>) -> (bool, bool) {
@@ -11660,6 +11677,46 @@ mod tests {
         assert!(image(&lower).is_empty());
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
+    fn repair_cursor_wraps_when_filling_a_vacancy_reorders_ranges() {
+        let (_, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().expect("runtime"));
+        let live = BTreeSet::from(["node-1".into(), "node-2".into(), "node-3".into()]);
+        let order = |upper, cursor| {
+            repair_order(vec![lower.clone(), upper], &live, cursor)
+                .map(|(index, range)| (index, range.range_id().value()))
+                .collect::<Vec<_>>()
+        };
+        let vacant = upper.update_replicas([node_identity_for_id("node-1")]);
+        assert_eq!(order(vacant, 0), [(0, 1), (1, 0)]);
+        // After the first repair, range 0 moves before the saved index.
+        assert_eq!(order(upper.clone(), 1), [(1, 1), (0, 0)]);
+        assert_eq!(order(upper, 3), [(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn repair_window_refills_before_the_slow_copy_and_cancels_with_the_pass() {
+        use tokio::sync::oneshot::channel;
+
+        let (first, slow) = channel::<()>();
+        let (second, fast) = channel();
+        let (third, waiting) = channel();
+        let started = &AtomicU64::new(0);
+        let transfers = [slow, fast, waiting].into_iter().map(|gate| async move {
+            started.fetch_add(1, Ordering::Relaxed);
+            gate.await.expect("the test controls each transfer");
+        });
+        let mut pass = Box::pin(run_range_repairs(transfers));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pass.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+        second.send(()).expect("second repair is running");
+        assert!(pass.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(started.load(Ordering::Relaxed), 3);
+        assert!(!first.is_closed() && !third.is_closed());
+        drop(pass);
+        assert!(first.is_closed() && third.is_closed());
     }
 
     #[test]
