@@ -25,13 +25,13 @@ const STDIO_SOURCE: &str = include_str!("../rpc_stdio.rs");
 const REDWIRE_SESSION_SOURCE: &str = include_str!("../wire/redwire/session.rs");
 
 const REDWIRE_DISPATCH_KINDS: [MessageKind; 21] = [
-    MessageKind::Topology,
-    MessageKind::Bye,
-    MessageKind::Ping,
     MessageKind::Query,
     MessageKind::QueryWithParams,
     MessageKind::QueryBinary,
     MessageKind::ExecutePrepared,
+    MessageKind::Topology,
+    MessageKind::Bye,
+    MessageKind::Ping,
     MessageKind::BulkInsert,
     MessageKind::TypedInsert,
     MessageKind::BulkInsertBinary,
@@ -82,17 +82,30 @@ pub(crate) fn redwire_command_ids() -> BTreeSet<&'static str> {
 
 /// RedWire `MessageKind`s with a real dispatch arm in `handle_session`.
 fn redwire_frame_kinds() -> Vec<&'static str> {
-    section(
+    // Queries run on a blocking worker before the main session dispatcher.
+    // Inspect both matches, excluding the command map and nested matches.
+    let queries = section(
         REDWIRE_SESSION_SOURCE,
         "match frame.kind {",
+        "\n                            _ => {",
+    );
+    let session = section(
+        REDWIRE_SESSION_SOURCE,
+        "\n        match frame.kind {",
         "\n            other => {",
-    )
-    .lines()
-    .filter_map(|line| line.strip_prefix("            "))
-    .map(|rest| rest.strip_prefix("| ").unwrap_or(rest))
-    .filter_map(|rest| rest.strip_prefix("MessageKind::"))
-    .filter_map(|rest| rest.split_whitespace().next())
-    .collect()
+    );
+    queries
+        .lines()
+        .filter_map(|line| line.strip_prefix("                            "))
+        .chain(
+            session
+                .lines()
+                .filter_map(|line| line.strip_prefix("            ")),
+        )
+        .map(|rest| rest.strip_prefix("| ").unwrap_or(rest))
+        .filter_map(|rest| rest.strip_prefix("MessageKind::"))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .collect()
 }
 
 /// Catalog commands with an explicit stdio disposition.

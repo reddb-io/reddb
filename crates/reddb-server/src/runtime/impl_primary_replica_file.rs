@@ -55,50 +55,6 @@ impl PendingReplicaRelay {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn pending_replica_relay_distinguishes_pruned_and_missing_segments() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("relay.rdb"))).unwrap();
-    let replica = "replica-pending";
-    let plan = runtime.primary_replica_file_plan().unwrap();
-    runtime
-        .record_replica_relay_batch(replica, &[(2, b"retained".to_vec())], 2)
-        .unwrap();
-    let store = runtime.db().store();
-    let set_pending = |lsn, data: &[u8]| {
-        let segment = reddb_file::ReplicaRelayLogSegment::from_records(
-            plan.timeline,
-            vec![reddb_file::ReplicaRelayLogRecord::new(lsn, data)],
-        )
-        .unwrap();
-        crate::replication::metadata::write(
-            &store,
-            &replica_relay_wal_key(replica),
-            &segment.encode().unwrap(),
-        )
-        .unwrap();
-    };
-    set_pending(1, b"retired");
-    runtime.validate_replica_relay_history(replica).unwrap();
-    assert!(!plan
-        .relay_dir(replica)
-        .join(reddb_file::layout::relay_segment_relative_path(1, 1))
-        .exists());
-    set_pending(2, b"wrong bytes");
-    assert!(runtime.validate_replica_relay_history(replica).is_err());
-    set_pending(3, b"not published");
-    assert!(runtime.validate_replica_relay_history(replica).is_err());
-    set_pending(2, b"retained");
-    let path = plan
-        .relay_dir(replica)
-        .join(reddb_file::layout::relay_segment_relative_path(2, 2));
-    std::fs::remove_file(&path).unwrap();
-    runtime.validate_replica_relay_history(replica).unwrap();
-    assert!(path.is_file());
-}
-
 impl RedDBRuntime {
     pub fn replica_relay_manifest_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
         let plan = self.primary_replica_file_plan()?;
@@ -1114,6 +1070,50 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(false)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_replica_relay_distinguishes_pruned_and_missing_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime =
+        RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("relay.rdb"))).unwrap();
+    let replica = "replica-pending";
+    let plan = runtime.primary_replica_file_plan().unwrap();
+    runtime
+        .record_replica_relay_batch(replica, &[(2, b"retained".to_vec())], 2)
+        .unwrap();
+    let store = runtime.db().store();
+    let set_pending = |lsn, data: &[u8]| {
+        let segment = reddb_file::ReplicaRelayLogSegment::from_records(
+            plan.timeline,
+            vec![reddb_file::ReplicaRelayLogRecord::new(lsn, data)],
+        )
+        .unwrap();
+        crate::replication::metadata::write(
+            &store,
+            &replica_relay_wal_key(replica),
+            &segment.encode().unwrap(),
+        )
+        .unwrap();
+    };
+    set_pending(1, b"retired");
+    runtime.validate_replica_relay_history(replica).unwrap();
+    assert!(!plan
+        .relay_dir(replica)
+        .join(reddb_file::layout::relay_segment_relative_path(1, 1))
+        .exists());
+    set_pending(2, b"wrong bytes");
+    assert!(runtime.validate_replica_relay_history(replica).is_err());
+    set_pending(3, b"not published");
+    assert!(runtime.validate_replica_relay_history(replica).is_err());
+    set_pending(2, b"retained");
+    let path = plan
+        .relay_dir(replica)
+        .join(reddb_file::layout::relay_segment_relative_path(2, 2));
+    std::fs::remove_file(&path).unwrap();
+    runtime.validate_replica_relay_history(replica).unwrap();
+    assert!(path.is_file());
 }
 
 #[cfg(test)]

@@ -153,7 +153,7 @@ impl RedDBRuntime {
         }
 
         // Batch all logical WAL records for this statement into a single
-        // outbox + `.redwal` + `LogicalWalSpool` commit instead of paying
+        // outbox + primary WAL segment + `LogicalWalSpool` commit instead of paying
         // per-row fsyncs across multi-row INSERT / DELETE / COPY statements.
         let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();

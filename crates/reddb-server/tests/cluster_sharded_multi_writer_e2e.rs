@@ -727,13 +727,13 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             features: 0,
             client_name: Some("cluster-e2e".into()),
         };
-        let hello_frame = reddb_wire::FrameBuilder::request(1)
-            .kind(reddb_wire::redwire::MessageKind::Hello)
-            .payload(hello.to_payload())
-            .build()
-            .expect("build hello");
-        rw_stream
-            .write_all(&reddb_wire::redwire::encode_frame(&hello_frame))
+        let hello_frame = reddb_wire::redwire::build_request_frame(
+            1,
+            reddb_wire::redwire::MessageKind::Hello,
+            hello.to_payload(),
+        )
+        .expect("build hello");
+        reddb_wire::redwire::write_frame_async(&mut rw_stream, &hello_frame)
             .await
             .expect("send hello");
         let hello_ack = reddb_wire::redwire::read_frame_async(&mut rw_stream)
@@ -742,13 +742,13 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         assert_eq!(hello_ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
 
         // Send anonymous AuthResponse (`{}`) if server requests Auth, or read AuthOk.
-        let auth_resp = reddb_wire::FrameBuilder::request(2)
-            .kind(reddb_wire::redwire::MessageKind::AuthResponse)
-            .payload(b"{}".to_vec())
-            .build()
-            .expect("build auth resp");
-        rw_stream
-            .write_all(&reddb_wire::redwire::encode_frame(&auth_resp))
+        let auth_resp = reddb_wire::redwire::build_request_frame(
+            2,
+            reddb_wire::redwire::MessageKind::AuthResponse,
+            b"{}".to_vec(),
+        )
+        .expect("build auth resp");
+        reddb_wire::redwire::write_frame_async(&mut rw_stream, &auth_resp)
             .await
             .expect("send auth resp");
         let auth_ok = reddb_wire::redwire::read_frame_async(&mut rw_stream)
@@ -756,13 +756,13 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             .expect("read auth_ok");
         assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
 
-        let query_frame = reddb_wire::FrameBuilder::request(42)
-            .kind(reddb_wire::redwire::MessageKind::Query)
-            .payload(redirect_sql.as_bytes().to_vec())
-            .build()
-            .expect("build query");
-        rw_stream
-            .write_all(&reddb_wire::redwire::encode_frame(&query_frame))
+        let query_frame = reddb_wire::redwire::build_request_frame(
+            42,
+            reddb_wire::redwire::MessageKind::Query,
+            redirect_sql.as_bytes().to_vec(),
+        )
+        .expect("build query");
+        reddb_wire::redwire::write_frame_async(&mut rw_stream, &query_frame)
             .await
             .expect("send query");
         let moved_frame = reddb_wire::redwire::read_frame_async(&mut rw_stream)
@@ -1640,13 +1640,13 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             features: 0,
             client_name: Some("phase-d-prep-e2e".into()),
         };
-        let hello_f = reddb_wire::FrameBuilder::request(1)
-            .kind(reddb_wire::redwire::MessageKind::Hello)
-            .payload(hello.to_payload())
-            .build()
-            .expect("hello");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&hello_f))
+        let hello_f = reddb_wire::redwire::build_request_frame(
+            1,
+            reddb_wire::redwire::MessageKind::Hello,
+            hello.to_payload(),
+        )
+        .expect("hello");
+        reddb_wire::redwire::write_frame_async(&mut stream, &hello_f)
             .await
             .expect("send hello");
         let ack = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1654,13 +1654,13 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             .expect("hello ack");
         assert_eq!(ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
 
-        let auth_f = reddb_wire::FrameBuilder::request(2)
-            .kind(reddb_wire::redwire::MessageKind::AuthResponse)
-            .payload(b"{}".to_vec())
-            .build()
-            .expect("auth");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&auth_f))
+        let auth_f = reddb_wire::redwire::build_request_frame(
+            2,
+            reddb_wire::redwire::MessageKind::AuthResponse,
+            b"{}".to_vec(),
+        )
+        .expect("auth");
+        reddb_wire::redwire::write_frame_async(&mut stream, &auth_f)
             .await
             .expect("send auth");
         let auth_ok = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1669,19 +1669,17 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
         assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
 
         // Prepare INSERT ($1, $2) and SELECT ($1) on node-1!
-        let prep_ins = reddb_wire::FrameBuilder::request(10)
-            .kind(reddb_wire::redwire::MessageKind::Prepare)
-            .payload(
-                reddb_wire::redwire::encode_prepare_payload(
-                    1,
-                    "INSERT INTO prep_tbl (id, val) VALUES ($1, $2)",
-                )
-                .expect("prep ins"),
+        let prep_ins = reddb_wire::redwire::build_request_frame(
+            10,
+            reddb_wire::redwire::MessageKind::Prepare,
+            reddb_wire::redwire::encode_prepare_payload(
+                1,
+                "INSERT INTO prep_tbl (id, val) VALUES ($1, $2)",
             )
-            .build()
-            .expect("prep ins frame");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&prep_ins))
+            .expect("prep ins"),
+        )
+        .expect("prep ins frame");
+        reddb_wire::redwire::write_frame_async(&mut stream, &prep_ins)
             .await
             .expect("send prep ins");
         let prep_ins_ok = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1689,19 +1687,17 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             .expect("prep ins ok");
         assert_eq!(prep_ins_ok.kind, reddb_wire::redwire::MessageKind::PreparedOk);
 
-        let prep_sel = reddb_wire::FrameBuilder::request(11)
-            .kind(reddb_wire::redwire::MessageKind::Prepare)
-            .payload(
-                reddb_wire::redwire::encode_prepare_payload(
-                    2,
-                    "SELECT id, val FROM prep_tbl WHERE id = $1",
-                )
-                .expect("prep sel"),
+        let prep_sel = reddb_wire::redwire::build_request_frame(
+            11,
+            reddb_wire::redwire::MessageKind::Prepare,
+            reddb_wire::redwire::encode_prepare_payload(
+                2,
+                "SELECT id, val FROM prep_tbl WHERE id = $1",
             )
-            .build()
-            .expect("prep sel frame");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&prep_sel))
+            .expect("prep sel"),
+        )
+        .expect("prep sel frame");
+        reddb_wire::redwire::write_frame_async(&mut stream, &prep_sel)
             .await
             .expect("send prep sel");
         let prep_sel_ok = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1711,22 +1707,20 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
 
         // Execute prepared INSERT for BOTH local node-1 key AND remote node-2 key!
         for (corr, k, v) in [(20, k_n1, 111i64), (21, k_n2, 222i64)] {
-            let exec_f = reddb_wire::FrameBuilder::request(corr)
-                .kind(reddb_wire::redwire::MessageKind::ExecutePrepared)
-                .payload(
-                    reddb_wire::redwire::encode_execute_prepared_payload(
-                        1,
-                        &[
-                            reddb_wire::legacy::WireValue::I64(k),
-                            reddb_wire::legacy::WireValue::I64(v),
-                        ],
-                    )
-                    .expect("exec ins"),
+            let exec_f = reddb_wire::redwire::build_request_frame(
+                corr,
+                reddb_wire::redwire::MessageKind::ExecutePrepared,
+                reddb_wire::redwire::encode_execute_prepared_payload(
+                    1,
+                    &[
+                        reddb_wire::legacy::WireValue::I64(k),
+                        reddb_wire::legacy::WireValue::I64(v),
+                    ],
                 )
-                .build()
-                .expect("exec ins frame");
-            stream
-                .write_all(&reddb_wire::redwire::encode_frame(&exec_f))
+                .expect("exec ins"),
+            )
+            .expect("exec ins frame");
+            reddb_wire::redwire::write_frame_async(&mut stream, &exec_f)
                 .await
                 .expect("send exec ins");
             let reply = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1746,19 +1740,17 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
         nodes[0]
             .coordinator
             .set_routing_policy(RoutingPolicy::redirect_only());
-        let exec_sel_remote = reddb_wire::FrameBuilder::request(30)
-            .kind(reddb_wire::redwire::MessageKind::ExecutePrepared)
-            .payload(
-                reddb_wire::redwire::encode_execute_prepared_payload(
-                    2,
-                    &[reddb_wire::legacy::WireValue::I64(k_n2)],
-                )
-                .expect("exec sel"),
+        let exec_sel_remote = reddb_wire::redwire::build_request_frame(
+            30,
+            reddb_wire::redwire::MessageKind::ExecutePrepared,
+            reddb_wire::redwire::encode_execute_prepared_payload(
+                2,
+                &[reddb_wire::legacy::WireValue::I64(k_n2)],
             )
-            .build()
-            .expect("exec sel frame");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&exec_sel_remote))
+            .expect("exec sel"),
+        )
+        .expect("exec sel frame");
+        reddb_wire::redwire::write_frame_async(&mut stream, &exec_sel_remote)
             .await
             .expect("send exec sel remote");
         let moved_reply = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1806,13 +1798,13 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
         features: 0,
         client_name: Some("phase-e-e2e".into()),
     };
-    let hello_frame = reddb_wire::FrameBuilder::request(1)
-        .kind(reddb_wire::redwire::MessageKind::Hello)
-        .payload(hello.to_payload())
-        .build()
-        .expect("build hello");
-    stream
-        .write_all(&reddb_wire::redwire::encode_frame(&hello_frame))
+    let hello_frame = reddb_wire::redwire::build_request_frame(
+        1,
+        reddb_wire::redwire::MessageKind::Hello,
+        hello.to_payload(),
+    )
+    .expect("build hello");
+    reddb_wire::redwire::write_frame_async(&mut stream, &hello_frame)
         .await
         .expect("send hello");
     let ack = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1820,13 +1812,13 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
         .expect("read hello_ack");
     assert_eq!(ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
 
-    let auth_frame = reddb_wire::FrameBuilder::request(2)
-        .kind(reddb_wire::redwire::MessageKind::AuthResponse)
-        .payload(b"{}".to_vec())
-        .build()
-        .expect("build auth");
-    stream
-        .write_all(&reddb_wire::redwire::encode_frame(&auth_frame))
+    let auth_frame = reddb_wire::redwire::build_request_frame(
+        2,
+        reddb_wire::redwire::MessageKind::AuthResponse,
+        b"{}".to_vec(),
+    )
+    .expect("build auth");
+    reddb_wire::redwire::write_frame_async(&mut stream, &auth_frame)
         .await
         .expect("send auth");
     let auth_ok = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1842,8 +1834,6 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
 /// columnar bulk, and converge all RF=3 hot-mirrors under `QUORUM`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes() {
-    use tokio::io::AsyncWriteExt;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 12).await;
 
@@ -1898,13 +1888,13 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
             &rows1,
         )
         .expect("encode bulk1");
-        let f1 = reddb_wire::FrameBuilder::request(10)
-            .kind(reddb_wire::redwire::MessageKind::BulkInsertBinary)
-            .payload(payload1)
-            .build()
-            .expect("frame1");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&f1))
+        let f1 = reddb_wire::redwire::build_request_frame(
+            10,
+            reddb_wire::redwire::MessageKind::BulkInsertBinary,
+            payload1,
+        )
+        .expect("frame1");
+        reddb_wire::redwire::write_frame_async(&mut stream, &f1)
             .await
             .expect("send bulk1");
         let r1 = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -1936,13 +1926,13 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
             &rows2,
         )
         .expect("encode bulk2");
-        let f2 = reddb_wire::FrameBuilder::request(11)
-            .kind(reddb_wire::redwire::MessageKind::BulkInsertPrevalidated)
-            .payload(payload2)
-            .build()
-            .expect("frame2");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&f2))
+        let f2 = reddb_wire::redwire::build_request_frame(
+            11,
+            reddb_wire::redwire::MessageKind::BulkInsertPrevalidated,
+            payload2,
+        )
+        .expect("frame2");
+        reddb_wire::redwire::write_frame_async(&mut stream, &f2)
             .await
             .expect("send bulk2");
         let r2 = reddb_wire::redwire::read_frame_async(&mut stream)
@@ -2273,9 +2263,8 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
 /// 7. Hard-killing `node-2` auto-fails over ranges while preserving 100% of
 ///    telemetry rows and chunk metadata!
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sealing_and_failover() {
-    use tokio::io::AsyncWriteExt;
-
+async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sealing_and_failover()
+{
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
 
@@ -2379,13 +2368,13 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
             &bulk_rows,
         )
         .expect("encode ht bulk");
-        let frame = reddb_wire::FrameBuilder::request(7)
-            .kind(reddb_wire::redwire::MessageKind::BulkInsertBinary)
-            .payload(payload)
-            .build()
-            .expect("ht bulk frame");
-        stream
-            .write_all(&reddb_wire::redwire::encode_frame(&frame))
+        let frame = reddb_wire::redwire::build_request_frame(
+            7,
+            reddb_wire::redwire::MessageKind::BulkInsertBinary,
+            payload,
+        )
+        .expect("ht bulk frame");
+        reddb_wire::redwire::write_frame_async(&mut stream, &frame)
             .await
             .expect("send ht bulk");
         let reply = reddb_wire::redwire::read_frame_async(&mut stream)

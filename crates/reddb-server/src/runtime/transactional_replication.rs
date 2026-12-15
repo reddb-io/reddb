@@ -159,7 +159,7 @@ impl RedDBRuntime {
     }
 
     /// Stage or publish a batch of logical replication records in a single
-    /// outbox commit and a single `.redwal` / `LogicalWalSpool` durability
+    /// outbox commit and a single primary WAL segment / `LogicalWalSpool` durability
     /// barrier instead of paying N per-row outbox + WAL syncs.
     pub(super) fn stage_or_publish_logical_records(
         &self,
