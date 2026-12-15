@@ -1234,22 +1234,23 @@ jobs:
         run: |
           platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
           bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
-          # npm can exit successfully while omitting an optional package during registry propagation.
-          for install_attempt in 1 2 3; do
+          # Metadata may precede the tarballs. Share ten minutes with the metadata
+          # check above, leaving two minutes for the final install and native query.
+          for ((install_attempt = 1; ; install_attempt++)); do
             consumer="$(mktemp -d)"
             install_cache="$(mktemp -d)"
-            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
+            if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --fetch-retries=0 --fetch-timeout=60000 --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
               [[ -f "$consumer/node_modules/$platform_package/reddb.node" ]]; then
               rm -rf "$install_cache"
               break
             fi
-            rm -rf "$install_cache"
-            if (( install_attempt == 3 )); then
-              echo "Failed to install @reddb-io/sdk@$VERSION with $platform_package after 3 attempts" >&2
+            rm -rf "$install_cache" "$consumer"
+            if (( SECONDS >= 600 )); then
+              echo "Failed to install @reddb-io/sdk@$VERSION with $platform_package after $install_attempt attempts" >&2
               exit 1
             fi
-            echo "Retrying npm install after transient registry propagation lag (attempt ${install_attempt}/3)"
-            sleep 10
+            echo "SDK tarball or $platform_package unavailable on attempt $install_attempt; retrying in 15s"
+            sleep 15
           done
           cp scripts/test-published-sdk.mjs "$consumer/"
           node "$consumer/test-published-sdk.mjs" "$VERSION"

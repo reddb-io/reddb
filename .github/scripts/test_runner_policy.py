@@ -139,17 +139,22 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
 
-    def test_sdk_retries_an_incomplete_optional_dependency_install(self):
+    def test_sdk_retries_unavailable_tarballs_and_incomplete_optional_installs(self):
         step = RELEASE['jobs']['verify-published-sdk']['steps'][-1]['run']
-        install = step[step.index('for install_attempt'):step.index('cp scripts/test-published-sdk')]
+        install = step[step.index('for ((install_attempt'):step.index('cp scripts/test-published-sdk')]
         fake_npm = r"""
 set -eu
 VERSION=1.2.3
 platform_package=@reddb-io/red-win32-x64
-sleep() { :; }
+sleep() { SECONDS=$((SECONDS + $1)); }
 npm() {
   echo "$consumer" >> attempts
-  if [[ "$install_attempt" == 2 ]]; then
+  if (( install_attempt <= 3 )); then
+    echo "npm error 404 Not Found - GET sdk-$VERSION.tgz" >&2
+    return 1
+  fi
+  # npm can report success while omitting the optional addon.
+  if (( install_attempt == 5 )); then
     mkdir -p "$consumer/node_modules/$platform_package"
     touch "$consumer/node_modules/$platform_package/reddb.node"
   fi
@@ -159,8 +164,15 @@ npm() {
             result = subprocess.run(['bash', '-c', fake_npm + install], cwd=directory,
                                     env={**os.environ, 'TMPDIR': '.'}, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            first, second = (Path(directory) / 'attempts').read_text().splitlines()
-            self.assertNotEqual(first, second)
+            attempts = (Path(directory) / 'attempts').read_text().splitlines()
+            self.assertEqual(len(attempts), 5)
+            self.assertEqual(len(set(attempts)), 5)
+
+            expired = subprocess.run(['bash', '-c', fake_npm + 'SECONDS=600\n' + install],
+                                     cwd=directory, env={**os.environ, 'TMPDIR': '.'},
+                                     text=True, capture_output=True)
+            self.assertNotEqual(expired.returncode, 0)
+            self.assertIn('Failed to install @reddb-io/sdk@1.2.3', expired.stderr)
 
     def test_pages_accepts_only_the_verified_latest_site(self):
         docs = yaml.safe_load((ROOT / '.github/workflows/docs.yml').read_text())
@@ -174,17 +186,30 @@ npm() {
             digest = hashlib.sha256((root / archive).read_bytes()).hexdigest()
             (root / 'SHA256SUMS').write_bytes(f'{digest}  {archive}\n'.encode())
 
-            def prepare(tag):
-                return subprocess.run(['bash', '-ec', 'gh() { echo v1.2.3; }\n' + step['run']],
+            def prepare(tag, sha='release'):
+                mock = 'gh() { if [[ "$2" == */commits/* ]]; then echo release; else echo v1.2.3; fi; }\n'
+                return subprocess.run(['bash', '-ec', mock + step['run']],
                                       cwd=root, text=True, capture_output=True,
-                                      env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag})
+                                      env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag,
+                                           'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
 
+            result = prepare('')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('rebuild=true', (root / 'outputs').read_text())
+            (root / 'outputs').unlink()
+            (root / 'env').unlink()
             result = prepare('v1.2.3')
             self.assertEqual(result.returncode, 0, result.stderr)
             page = root / 'dist/docs/index.html'
             self.assertEqual(page.read_text(), 'release site')
             page.unlink()
-            self.assertNotEqual(prepare('v1.2.2').returncode, 0)
+            # A delayed release retry must not overwrite newer docs from main.
+            result = prepare('v1.2.3', sha='newer-main')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(page.exists())
+            self.assertIn('rebuild=true', (root / 'outputs').read_text())
+            self.assertIn('REDDB_SERVER_VERSION=1.2.3', (root / 'env').read_text())
+            self.assertNotEqual(prepare('v1.2.2', sha='newer-main').returncode, 0)
             (root / 'SHA256SUMS').write_text('0' * 64 + '  ' + archive + '\n')
             self.assertNotEqual(prepare('v1.2.3').returncode, 0)
             self.assertFalse(page.exists())
