@@ -161,7 +161,16 @@ impl RedDBServer {
             "get" => {
                 let key = cache_segment(key, KEY_BYTES_MAX)?;
                 match cache.get(&namespace, &key) {
-                    Some(hit) => cache_hit_json(&key, &hit),
+                    Some(hit) => {
+                        let body =
+                            cache::cache_hit_body(&key, &hit, crate::utils::now_unix_millis());
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: body.into(),
+                            content_type: "application/json",
+                            extra_headers: Vec::new(),
+                        });
+                    }
                     None => cache_miss_json(&key),
                 }
             }

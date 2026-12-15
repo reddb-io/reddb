@@ -2,6 +2,7 @@
 use crate::json::Value as JsonValue;
 use crate::serde_json::JsonDecode;
 use crate::storage::cache::blob::{BlobCachePolicy, L1Admission};
+use crate::storage::cache::BlobCacheHit;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 pub(crate) const VALUE_BYTES_MAX: usize = 1024 * 1024;
@@ -129,23 +130,26 @@ pub(crate) fn validate_tags(tags: &[String]) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn cache_hit_json(key: &str, hit: &crate::storage::cache::BlobCacheHit) -> JsonValue {
-    let now_ms = crate::utils::now_unix_millis();
-    let expires_at = hit
-        .expires_at_unix_ms()
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    let ttl_ms = hit
-        .remaining_ttl_ms_at(now_ms)
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
-    let version = hit
-        .version()
-        .and_then(|value| i64::try_from(value).ok())
-        .map(JsonValue::Integer)
-        .unwrap_or(JsonValue::Null);
+fn cache_hit_numbers(hit: &BlobCacheHit, now_ms: u64) -> [JsonValue; 3] {
+    [
+        hit.expires_at_unix_ms(),
+        hit.remaining_ttl_ms_at(now_ms),
+        hit.version(),
+    ]
+    .map(|value| {
+        value
+            .and_then(|v| i64::try_from(v).ok())
+            .map(JsonValue::Integer)
+            .unwrap_or(JsonValue::Null)
+    })
+}
+
+pub(crate) fn cache_hit_json(key: &str, hit: &BlobCacheHit) -> JsonValue {
+    cache_hit_json_at(key, hit, crate::utils::now_unix_millis())
+}
+
+fn cache_hit_json_at(key: &str, hit: &BlobCacheHit, now_ms: u64) -> JsonValue {
+    let [expires_at, ttl_ms, version] = cache_hit_numbers(hit, now_ms);
     crate::json!({
         "key": key,
         "value": STANDARD.encode(hit.value()),
@@ -155,6 +159,44 @@ pub(crate) fn cache_hit_json(key: &str, hit: &crate::storage::cache::BlobCacheHi
         "version": version,
         "stale": hit.is_stale()
     })
+}
+
+/// Single HTTP GETs can encode directly into the final compact JSON buffer.
+pub(crate) fn cache_hit_body(key: &str, hit: &BlobCacheHit, now_ms: u64) -> String {
+    // Reserve space for the field names, punctuation and four decimal integers.
+    let encoded_len = hit.value().len().div_ceil(3) * 4;
+    let mut out = String::with_capacity(encoded_len + key.len() + 192);
+    write_cache_hit(&mut out, key, hit, now_ms).expect("writing JSON to a String cannot fail");
+    out
+}
+
+fn write_cache_hit(
+    out: &mut String,
+    key: &str,
+    hit: &BlobCacheHit,
+    now_ms: u64,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::{write_quoted_string, write_u64};
+
+    // Match the BTreeMap order used by the batch and RPC encoders.
+    let [expires_at, ttl_ms, version] = cache_hit_numbers(hit, now_ms);
+    out.push_str(r#"{"expires_at_unix_ms":"#);
+    expires_at.write_compact_to(out)?;
+    out.push_str(r#","key":"#);
+    write_quoted_string(out, key)?;
+    out.push_str(r#","size_bytes":"#);
+    write_u64(out, hit.value().len() as u64)?;
+    out.push_str(r#","stale":"#);
+    out.push_str(if hit.is_stale() { "true" } else { "false" });
+    out.push_str(r#","ttl_ms":"#);
+    ttl_ms.write_compact_to(out)?;
+    out.push_str(r#","value":""#);
+    // The standard Base64 alphabet contains no JSON escape characters.
+    STANDARD.encode_string(hit.value(), out);
+    out.push_str(r#"","version":"#);
+    version.write_compact_to(out)?;
+    out.push('}');
+    Ok(())
 }
 
 pub(crate) fn cache_miss_json(key: &str) -> JsonValue {
@@ -214,4 +256,39 @@ pub(crate) fn decode_blob(value: &str) -> Result<Vec<u8>, (u16, &'static str)> {
         return Err((413, "cache value is too large"));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn http_hit_matches_compact_rpc_json_byte_for_byte() {
+        let now = 1_000;
+        for len in [0, 1, 2, 3, 4, 4096, VALUE_BYTES_MAX] {
+            let bytes: Arc<[u8]> = (0..len).map(|i| i as u8).collect();
+            for hit in [
+                BlobCacheHit::new(bytes.clone(), None, None, None),
+                BlobCacheHit::new(bytes.clone(), None, Some(7), Some(now + 123)),
+                BlobCacheHit::new_stale(bytes.clone(), None, Some(0), Some(now - 1), 500),
+                BlobCacheHit::new(bytes, None, Some(u64::MAX), Some(u64::MAX)),
+            ] {
+                let key = "a/\"ação\\\n東京";
+                let expected = cache_hit_json_at(key, &hit, now).to_string_compact();
+                let body = cache_hit_body(key, &hit, now);
+                assert!(body == expected, "cache response differs at {len} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn http_hit_allocates_only_the_response_buffer() {
+        use crate::storage::no_malloc_hot_paths::measure_allocations;
+
+        let hit = BlobCacheHit::new(Arc::from([7u8; 4096]), None, Some(1), Some(1234));
+        let (body, count) = measure_allocations(|| cache_hit_body("key", &hit, 1000));
+        assert_eq!(count.allocs, 1);
+        assert_eq!(count.allocated_bytes, body.capacity());
+    }
 }
