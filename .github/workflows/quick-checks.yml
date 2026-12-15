@@ -49,6 +49,8 @@ jobs:
           python .github/scripts/dead-code-ratchet.py
       - name: Verify performance gate contract
         run: python -m unittest discover -s scripts -p test_perf_gate.py -v
+      - name: Check benchmark comparisons and pod cleanup offline
+        run: python -B -m unittest discover -s bench/lab -p test_lab.py -v
       - name: Verify normalized line counting on fixture trees
         run: |
           python -m pip install --disable-pip-version-check tree-sitter==0.26.1 tree-sitter-rust==0.24.2

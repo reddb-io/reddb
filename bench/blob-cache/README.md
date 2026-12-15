@@ -1,5 +1,8 @@
 # Blob Cache benchmark suite
 
+For paired HTTP GET measurements against two releases or local builds on a
+Kubernetes worker, see the [performance lab](../lab).
+
 This directory holds the benchmark suite that compares RedDB's
 [`BlobCache`](../../crates/reddb-server/src/storage/cache/blob.rs)
 against:
