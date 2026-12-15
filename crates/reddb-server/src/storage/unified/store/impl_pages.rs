@@ -3565,8 +3565,11 @@ impl UnifiedStore {
                 has_unprojected_rows: false,
                 publication_deferral: None,
             };
+            // An empty declared projection still needs a source generation
+            // so reopen can distinguish a proven empty result from a miss.
             if manager.count() == 0
                 && !manager.has_backing()
+                && !self.secondary_index_specs.read().contains_key(name)
                 && btree_indices
                     .get(name)
                     .is_none_or(|tree| tree.root_page_id() == 0)

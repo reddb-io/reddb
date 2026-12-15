@@ -154,6 +154,33 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
         "quarantine-pending row must be hidden from normal reads"
     );
 
+    // The ordinary mutation API cannot stand in for the review worker.
+    use reddb_server::application::entity::{DeleteEntityInput, PatchEntityInput};
+    use reddb_server::application::ports::RuntimeEntityPort;
+    let store = rt.db().store();
+    let pending = store.get_collection("msgs").unwrap().query_all(|_| true);
+    assert_eq!(pending.len(), 1);
+    let id = pending[0].logical_id();
+    assert!(rt.get_collection_entity("msgs", id).unwrap().is_none());
+    let patch = PatchEntityInput {
+        collection: "msgs".into(),
+        id,
+        payload: reddb_server::serde_json::from_str(r#"{"fields":{"__moderation_status":""}}"#)
+            .unwrap(),
+        operations: Vec::new(),
+    };
+    assert!(matches!(
+        rt.patch_entity(patch),
+        Err(reddb_server::RedDBError::NotFound(_))
+    ));
+    let deleted = rt
+        .delete_entity(DeleteEntityInput {
+            collection: "msgs".into(),
+            id,
+        })
+        .unwrap();
+    assert!(!deleted.deleted);
+
     // Provider recovers; CDC re-moderation runs and clears the quarantine.
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
@@ -176,6 +203,7 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
         "cleared row must surface after a clean re-moderation"
     );
 
+    assert!(rt.get_collection_entity("msgs", id).unwrap().is_some());
     // Re-ticking must not re-enqueue the now-cleared row (the clear write-
     // back touches only the reserved marker, never a declared field).
     let again = consumer.tick(&rt, 2_000).expect("second tick");
@@ -224,6 +252,17 @@ fn quarantine_then_remoderation_reject_tombstones() {
         0,
         "rejected-tombstone row must remain hidden"
     );
+    let notes = rt.db().store().get_collection("notes").unwrap();
+    let retained = notes.query_all(|entity| entity.xmax == 0);
+    assert_eq!(retained.len(), 1, "rejected row is retained for audit");
+    assert_eq!(
+        retained[0]
+            .data
+            .as_row()
+            .unwrap()
+            .get_field("__moderation_status"),
+        Some(&reddb_types::Value::text("rejected"))
+    );
     // Re-ticking must not re-enqueue the tombstoned row.
     let again = consumer.tick(&rt, 2_000).expect("second tick");
     assert_eq!(again.ingested, 0, "tombstoned row must not re-enqueue");
@@ -257,6 +296,8 @@ fn quarantine_reject_hard_delete_removes_row() {
 
     // Hard-deleted → hidden, and a second tick finds nothing to do.
     assert_eq!(row_count(&rt, "SELECT * FROM ephemeral"), 0);
+    let ephemeral = rt.db().store().get_collection("ephemeral").unwrap();
+    assert_eq!(ephemeral.count(), 0, "hard delete must remove the row");
     let again = consumer.tick(&rt, 2_000).expect("second tick");
     assert_eq!(again.ingested, 0);
 }

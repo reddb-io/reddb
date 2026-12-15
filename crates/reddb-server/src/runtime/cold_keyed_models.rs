@@ -985,12 +985,20 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     drop(legacy);
 
     let runtime = open();
+    // Optional projections must not serve stale misses while waiting for
+    // their first checkpoint. Exercise both paths on either side of it.
+    for query in [LITERAL_QUERY, L2_QUERY] {
+        let result = runtime.execute_query(query).expect("read before rebuild");
+        assert_eq!(result.result.records.len(), 1, "{query}");
+    }
+    runtime.checkpoint().expect("publish optional indexes");
+    runtime.invalidate_result_cache();
     assert!(
         runtime
             .verify_persisted_indexes("database_engine_rollouts")
             .expect("verify rebuilt indexes")
             .is_empty(),
-        "cold open must rebuild both ordered and equality artifacts"
+        "first checkpoint must rebuild both ordered and equality artifacts"
     );
     let range = runtime
         .execute_query(

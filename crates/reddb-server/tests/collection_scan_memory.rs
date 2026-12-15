@@ -409,10 +409,44 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
             })
         },
     );
-    assert!(runtime.scan_collection("skip_scan", None, 1).is_err());
+    let manager = runtime.db().store().get_collection("skip_scan").unwrap();
+    assert!(manager.try_page_in_id_order(0, 1, 64 * 1024).is_err());
+    let (total, items) = manager
+        .try_page_in_id_order(1, 1, 64 * 1024)
+        .expect("skip encoded physical prefix without allocating it");
+    assert_eq!(total, 2);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].data.as_row().unwrap().get_field("value"),
+        Some(&Value::text("small"))
+    );
+
+    // A logical cursor counts only rows admitted by MVCC, moderation and
+    // RLS. A physical skip cannot prove that an unreadable row was visible.
+    for cursor in [None, Some(ScanCursor { offset: 1 })] {
+        let error = runtime.scan_collection("skip_scan", cursor, 1).unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+    }
+    runtime
+        .execute_query(r#"CREATE TABLE visible_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#)
+        .unwrap();
+    install_native_history(
+        &runtime,
+        "visible_scan",
+        "wide-prefix",
+        2,
+        512 * 1024,
+        |version| {
+            Value::text(if version == 1 {
+                "x".repeat(128 * 1024)
+            } else {
+                "small".into()
+            })
+        },
+    );
     let page = runtime
-        .scan_collection("skip_scan", Some(ScanCursor { offset: 1 }), 1)
-        .expect("skip encoded prefix without allocating it");
+        .scan_collection("visible_scan", Some(ScanCursor { offset: 1 }), 1)
+        .expect("page after a visible wide row");
     assert_eq!(page.total, 2);
     assert_eq!(page.items.len(), 1);
     let EntityData::Row(row) = &page.items[0].data else {

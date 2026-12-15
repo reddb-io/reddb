@@ -1,4 +1,7 @@
 //! Detect damaged trees in closed fixtures; recover only verified source rows.
+#[path = "support/fixture_tree_proof.rs"]
+mod fixture_tree_proof;
+use fixture_tree_proof::publish_fixture_tree_proof;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -99,6 +102,9 @@ fn verify_rows(path: &Path, method: &str) {
             indexed.result.records[0].get("payload"),
             Some(&Value::text("current"))
         );
+        // The first query must be correct before optional indexes are
+        // rebuilt. The next checkpoint must actually publish them.
+        runtime.checkpoint().expect("publish optional indexes");
         let findings = runtime
             .verify_persisted_indexes("records")
             .expect("restored index must be complete, not just a scan fallback");
@@ -220,7 +226,14 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
                 )
                 .expect("fault pager"),
             );
-            let tree = BTree::with_root(Arc::clone(&pager), root);
+            let catalog = pager.read_manifest_page().expect("fixture catalog");
+            let proof = reddb_file::native_store::decode_native_paged_catalog_tree_proofs(
+                catalog.content(),
+            )
+            .expect("fixture proofs")
+            .expect("verified generation")[&root];
+            let tree = BTree::with_verified_root(Arc::clone(&pager), root, proof)
+                .expect("verified posting tree");
             let mut cursor = tree.cursor_first().expect("posting cursor");
             let (key, _) = cursor
                 .next_with_budget(64 * 1024)
@@ -229,7 +242,9 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
             drop(cursor);
             assert!(tree.delete(&key).expect("remove one posting"));
             assert_eq!(tree.root_page_id(), root, "keep the catalog root valid");
-            pager.sync().expect("persist valid checksums");
+            // Make the physical generation consistent so only the logical
+            // posting audit can detect the deliberately missing key.
+            publish_fixture_tree_proof(&pager, catalog, &tree);
         }
         // A structurally sound tree can be logically incomplete.
         assert!(scrub_paged(&source)
