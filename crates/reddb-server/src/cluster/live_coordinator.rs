@@ -12099,6 +12099,38 @@ mod tests {
     }
 
     #[test]
+    fn live_wal_prioritizes_only_its_blocking_mirror_until_the_base_is_ready() {
+        let peer = mirror_replica();
+        peer.snapshot_installs.begin(None, "kv", 0, 8192).unwrap();
+        let local = ("node-1".to_owned(), "kv".to_owned(), 0);
+        assert!(!peer.blocks_live_wal(&local));
+        let receiver = Arc::clone(&peer);
+        let waiter = std::thread::spawn(move || {
+            receiver.handle_replicate_range_batch(mirror_batch(&[mirror_row(2, 1)], 1))
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !peer.blocks_live_wal(&local) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!peer.blocks_live_wal(&("node-3".to_owned(), "kv".to_owned(), 0)));
+        assert!(!peer.blocks_live_wal(&("node-1".to_owned(), "kv".to_owned(), 1)));
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+        let snapshot = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 1,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        });
+        assert!(snapshot.accepted, "{}", snapshot.error);
+        let ack = waiter.join().unwrap();
+        assert!(ack.accepted, "{}", ack.error);
+        assert_eq!(ack.range_applied_lsn, 2);
+        assert!(!peer.blocks_live_wal(&local));
+    }
+
+    #[test]
     fn restarting_mirror_waits_for_its_snapshot_before_acknowledging_live_wal() {
         let peer = mirror_replica();
         let ack = wait_for_missing_predecessor(&peer);
