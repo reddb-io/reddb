@@ -10,7 +10,11 @@ const CODECS: [(Base64, GeneralPurpose); 2] = [
 
 // A fixed stream makes a failing case reproducible across machines.
 fn samples() -> impl Iterator<Item = u64> {
-    std::iter::successors(Some(0x4d59_5df4_d0f3_3173u64), |&n| {
+    samples_from(0x4d59_5df4_d0f3_3173)
+}
+
+fn samples_from(seed: u64) -> impl Iterator<Item = u64> {
+    std::iter::successors(Some(seed), |&n| {
         Some(n.wrapping_mul(6364136223846793005).wrapping_add(1))
     })
 }
@@ -205,6 +209,64 @@ fn edit_distance_matches_strsim_across_utf8_boundaries() {
             text::levenshtein(&a, &b),
             strsim::levenshtein(&a, &b),
             "{a:?}, {b:?}"
+        );
+    }
+}
+
+#[test]
+fn differential_mutations() {
+    let seed = std::env::var("PRIMITIVE_FUZZ_SEED")
+        .map(|value| value.parse::<u64>().expect("numeric seed"))
+        .unwrap_or(3408);
+    eprintln!("PRIMITIVE_FUZZ_SEED={seed}");
+    let mut stream = samples_from(seed);
+    for _ in 0..4096 {
+        let bits = stream.next().unwrap();
+        let mut buf = [0; 20];
+        let mut oracle = itoa::Buffer::new();
+        assert_eq!(
+            numeric::format_u64(&mut buf, bits),
+            oracle.format(bits).as_bytes()
+        );
+        assert_eq!(
+            numeric::format_i64(&mut buf, bits as i64),
+            oracle.format(bits as i64).as_bytes()
+        );
+
+        let len = (bits >> 56) as usize;
+        let bytes: Vec<_> = stream.by_ref().take(len).map(|n| (n >> 56) as u8).collect();
+        let mut mutate = |mut encoded: Vec<u8>| {
+            let n = stream.next().unwrap();
+            let i = n as usize % (encoded.len() + 1);
+            encoded.splice(i..(i + 1).min(encoded.len()), [(n >> 56) as u8]);
+            encoded
+        };
+        for (codec, original) in CODECS {
+            let encoded = original.encode(&bytes);
+            assert_eq!(codec.encode(&bytes), encoded);
+            let damaged = mutate(encoded.into_bytes());
+            assert_eq!(
+                codec.decode(&damaged),
+                original.decode(&damaged).ok(),
+                "{damaged:?}"
+            );
+        }
+        let encoded = hex::encode(&bytes);
+        assert_eq!(hexadecimal::encode(&bytes), encoded);
+        let damaged = mutate(encoded.into_bytes());
+        assert_eq!(
+            hexadecimal::decode(&damaged).ok(),
+            hex::decode(&damaged).ok(),
+            "{damaged:?}"
+        );
+
+        let (a, b) = bytes.split_at(len / 2);
+        let a = String::from_utf8_lossy(a);
+        let b = String::from_utf8_lossy(b);
+        assert_eq!(
+            text::levenshtein(&a, &b),
+            strsim::levenshtein(&a, &b),
+            "{a:?} {b:?}"
         );
     }
 }

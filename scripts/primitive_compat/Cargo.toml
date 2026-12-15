@@ -33,6 +33,10 @@ path = "../../crates/reddb-types/src/encoding/base64.rs"
 name = "regressions"
 path = "regressions.rs"
 
+[[example]]
+name = "json_probe"
+path = "json_probe.rs"
+
 [dev-dependencies]
 base64 = "=0.22.1"
 hex = "=0.4.3"

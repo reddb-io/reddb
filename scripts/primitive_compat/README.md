@@ -15,6 +15,21 @@ Quick checks run this command on changes to these tests, the lockfile and the co
 - [Upstream regression tests](upstream/README.md) exercise the production routines with fixed expectations from the releases we replaced. Their cases remain fixed even when Dependabot updates the reference crates.
 - `make test-fast` also runs two database targets. Run `cargo test --locked -p reddb-io-types --test legacy_row` for byte compatibility with a 63-column row written by the pre-change codec. Run `cargo test --locked -p reddb-io-server --test primitive_wire_compat` for PostgreSQL, RedWire, replication, a database from 1.46.0 and checkpoint/reopen tests.
 
+## Replaying differential fuzzing
+
+Every Quick checks run uses its GitHub run ID as a new seed. Replay a run locally by replacing 3408 in both commands. The original fixed vectors and exhaustive comparisons still run independently.
+
+```sh
+python scripts/primitive_compat/fuzz_json.py --seed 3408 --cases 5000
+PRIMITIVE_FUZZ_SEED=3408 cargo test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
+```
+
+Python generates nested JSON, Unicode escapes, malformed bytes and decimal boundaries, then mutates each document. Both production parsers must agree with Python's standard JSON decoder on acceptance and preserve values through serialization. The reference rejects duplicate keys, non-finite literals and lone surrogates. It compares numbers with Decimal and requires unchanged text for exponents outside Decimal's range. RQL literals and time-series tags have separate compatibility rules. Promote a failing input to a fixed regression before changing production code.
+
+The Rust test compares randomized bytes, mutated encodings, integer widths and Unicode distances with the four pinned upstream libraries. The fuzzing jobs use the independent test workspace and introduce no server dependencies.
+
+For storage compatibility, `primitive_wire_compat` opens copies of a 1.46.0 database and terminates a child after one committed and one pending transaction. It verifies the legacy UUID text, native UUID, wide integer, Unicode and NULL after recovery and after another checkpoint under strict and grouped WAL durability. The `legacy_pager_v117` target verifies that the unsupported 1.17.0 format is refused without any file changes.
+
 ## Coverage and bug fixes
 
 Run the same checks as CI with Python 3.10+ and the pinned Rust toolchain.

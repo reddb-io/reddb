@@ -39,6 +39,13 @@ jobs:
             rustc +stable --edition=2021 --test "$source" -o "$RUNNER_TEMP/primitive-tests"
             "$RUNNER_TEMP/primitive-tests"
           done
+      - name: Differential fuzzing of the six shared modules
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          python scripts/primitive_compat/fuzz_json.py --seed "$GITHUB_RUN_ID"
+          PRIMITIVE_FUZZ_SEED="$GITHUB_RUN_ID" cargo test --release --locked \
+            --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
       - name: Compare shared primitives and enforce coverage per source file
         run: |
           if ! git diff --quiet HEAD^ HEAD -- scripts/primitive_compat .github/workflows/quick-checks.yml \
