@@ -5,6 +5,18 @@ representation: signed 64-bit `minor_units`, an explicit decimal `scale` from 0
 through 18, and a unit carried by the value (`C`, `F`, or `K`). RedDB uses one
 temperature type rather than separate Celsius, Fahrenheit, and Kelvin types.
 
+## Temperature
+
+A cold-room sensor reports Kelvin while the monitor shows Celsius. At 273.15 K the monitor should display <mark>0</mark> degrees Celsius. Increase the reading by one kelvin to see a one-degree change.
+
+```sql run Calibrate a cold-room monitor
+SELECT TEMPERATURE_VALUE(
+  CAST('273.15 K' AS TEMPERATURE), 'C'
+) AS celsius
+```
+
+### Store readings in their original units
+
 ```sql
 CREATE TABLE readings (id INTEGER, value TEMPERATURE);
 INSERT INTO readings (id, value) VALUES (1, CAST('20 C' AS TEMPERATURE));

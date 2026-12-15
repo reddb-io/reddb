@@ -2,6 +2,7 @@
 <p class="lead">What should a value mean when you read it back? A gate marked <strong>0012</strong> needs all four characters. A count of <strong>12</strong> seats needs arithmetic. <a href="{{page:types/overview}}#in-practice">Try both with the same input</a>.</p>
 <p>Choose a <a href="{{page:collection-models}}">collection model</a> to organize records. Choose a <strong>column type</strong> to decide which values fit a field and how RedDB represents them.</p>
 <h2 id="type-reference">Column types by category</h2>
+<p>Choose a type to jump to its example. Select <strong>Run example</strong> and compare the output with the highlighted value. Try another input in the console. Examples that create collections or use a server include separate instructions.</p>
 {{typeIndex}}
 <h2 id="airport-country-codes">Country codes and local currencies</h2>
 <p>Galeão (<code>GIG</code>) and Guarulhos (<code>GRU</code>) serve different cities in Brazil. Both airports have the same <code>COUNTRY2</code> value (<code>BR</code>), <code>COUNTRY3</code> value (<code>BRA</code>) and local <code>CURRENCY</code> (<code>BRL</code>). Run the query to compare them with Heathrow and Orlando. The fare lab quotes all routes in EUR.</p>
@@ -9,7 +10,7 @@
 <details><summary>Try a typed insert for Galeão</summary>
 <p>Run each statement separately in the SQL editor. RedDB stores the codes in uppercase. Try changing the first country value to <code>'BRA'</code> to see the two-letter column reject it.</p>
 <pre><code class="language-sql">CREATE TABLE demo_airport_codes (airport TEXT, alpha2 COUNTRY2, alpha3 COUNTRY3, local_currency CURRENCY);
-INSERT INTO demo_airport_codes VALUES ('GIG', 'br', 'bra', 'brl');
+INSERT INTO demo_airport_codes (airport, alpha2, alpha3, local_currency) VALUES ('GIG', 'br', 'bra', 'brl');
 SELECT airport, alpha2, alpha3, local_currency FROM demo_airport_codes;</code></pre>
 </details>
 <p>The country types check the number of ASCII letters. Supply both values from the <a href="https://unstats.un.org/unsd/methodology/m49/overview/">ISO country-code list published by the UN</a>. See the <a href="{{page:types/locale}}#country2">locale type reference</a> for each column type.</p>

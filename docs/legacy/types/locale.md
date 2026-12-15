@@ -4,90 +4,62 @@ Types for internationalization, country codes, languages, and currencies.
 
 ## Country2
 
-ISO 3166-1 alpha-2 country code (2 bytes). Examples: `US`, `BR`, `DE`, `JP`.
+Normalize `br` from a booking form to <mark>BR</mark>. Store the two-byte country key on the booking and look up translated names separately. Try `bra` to see the length check.
 
-Use `BR` as a short **country key** and keep translated names in a shared catalog so translations can change independently.
-
-```sql
-CREATE TABLE users (country Country2)
-```
-
-```rust
-Value::Country2("BR")
+```sql run Normalize a booking country
+SELECT CAST('br' AS COUNTRY2) AS country
 ```
 
 ## Country3
 
-ISO 3166-1 alpha-3 country code (3 bytes). Examples: `USA`, `BRA`, `DEU`, `JPN`.
+A partner sends the three-letter code for Austria. The normalized result is <mark>AUT</mark>. Use a mapping table to get `AT`. Truncating the code would give `AU`, the code for Australia.
 
-Use a **mapping table** to convert a three-letter feed to two letters. Truncating `BRA` works by chance, but `AUT` maps to `AT`. The truncated value `AU` identifies Australia.
-
-```rust
-Value::Country3("BRA")
+```sql run Read a partner country code
+SELECT CAST('aut' AS COUNTRY3) AS partner_code
 ```
 
 ## Lang2
 
-ISO 639-1 language code (2 bytes). Examples: `en`, `pt`, `de`, `ja`.
+A generic Portuguese guide can serve multiple regions. Normalize the language preference to <mark>pt</mark> and use that two-letter key when the regional guide is missing.
 
-Use `pt` as the **fallback language** for Portuguese speakers when a regional translation is missing.
-
-```sql
-CREATE TABLE content (language Lang2 NOT NULL)
-```
-
-```rust
-Value::Lang2("pt")
+```sql run Choose a fallback translation
+SELECT CAST('PT' AS LANG2) AS fallback_language
 ```
 
 ## Lang5
 
-IETF language tag (5 bytes). Examples: `en-US`, `pt-BR`, `de-DE`, `ja-JP`.
+Try the regional translation <mark>pt-BR</mark> first. A five-byte tag keeps the lowercase language and uppercase region together. Change `BR` to `br` to see the casing check.
 
-Try `pt-BR` for a **regional guide** before falling back to `pt`.
-
-```rust
-Value::Lang5("pt-BR")
+```sql run Request the Brazilian guide
+SELECT CAST('pt-BR' AS LANG5) AS guide_language
 ```
 
 ## Currency
 
-ISO 4217 currency code (3 bytes). Examples: `USD`, `BRL`, `EUR`, `JPY`.
+An airport shop labels its entire price list in euros. A three-letter code gives every row the same unit, <mark>EUR</mark>. Changing the label alone would leave the amounts unchanged.
 
-Label a **fare column** with `EUR` when the amounts share a common scale. The code alone carries no amount or exchange rate.
-
-```sql
-CREATE TABLE prices (currency Currency NOT NULL)
+```sql run Label a price list
+SELECT CAST('eur' AS CURRENCY) AS price_currency
 ```
-
-```rust
-Value::Currency("BRL")
-```
-
-Use `Currency` when the domain is strictly fiat ISO 4217. For crypto or mixed-asset ledgers, use
-`AssetCode` or `Money`.
 
 ## AssetCode
 
-Validated uppercase asset identifier for fiat or crypto symbols. Examples: `USD`, `BTC`, `ETH`,
-`USDT`, `STETH`.
+A wallet catalog lists assets even before a passenger deposits funds. The four-letter symbol becomes <mark>USDT</mark>. Compare with `CURRENCY`, which expects exactly three letters.
 
-A **balance catalog** can name both EUR and BTC. Keep the asset identifier on its own when there is no amount yet.
-
-```sql
-CREATE TABLE balances (asset AssetCode NOT NULL)
+```sql run Register a wallet asset
+SELECT CAST('usdt' AS ASSETCODE) AS asset
 ```
-
-```rust
-Value::AssetCode("BTC")
-```
-
-`AssetCode` is more general than `Currency`: it accepts normalized asset symbols beyond 3-letter
-ISO 4217 codes.
 
 ## Money
 
-Store the **amount and asset** together when a quote travels between services. RedDB represents `BRL 10.99` with three fields.
+A luggage quote arrives as an amount followed by its currency. Reading the typed value back as text gives <mark>BRL 10.99</mark>. Keep the asset with the amount when quotes cross service boundaries.
+
+```sql run Read a baggage quote
+SELECT CAST(CAST('10.99 BRL' AS MONEY)
+       AS TEXT) AS luggage_quote
+```
+
+The exact representation has three fields.
 
 - `asset_code` identifies the asset, here `BRL`.
 - `minor_units` holds the signed integer `1099`.

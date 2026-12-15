@@ -31,7 +31,7 @@ VAULT PUT planner_secrets.provider_token = 'example-only';</code></pre>
 INSERT INTO routes NODE (label) VALUES ('LIS'), ('FCO');
 INSERT INTO routes EDGE (label, from, to, weight) VALUES ('flight', 'LIS', 'FCO', 16000);</code></pre>
 <h2 id="vectors">Vectors</h2>
-<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Here a guide has two illustrative coordinates and text to return with the match. For semantic retrieval, generate the query vector and stored embeddings with the same model and dimension. The <a href="{{page:algorithms/vectors/hnsw}}">HNSW reference</a> describes approximate nearest-neighbor lookup.</p>
+<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Here a guide has two illustrative coordinates and text to return with the match. For semantic retrieval, generate the query vector and stored embeddings with the <strong data-emphasis="underline">same model and dimension</strong>. The <a href="{{page:algorithms/vectors/hnsw}}">HNSW reference</a> describes approximate nearest-neighbor lookup.</p>
 <pre><code class="language-sql">CREATE VECTOR guide_embeddings DIM 2 METRIC cosine;
 INSERT INTO guide_embeddings VECTOR (dense, content) VALUES ([0.8,0.2], 'Lisbon arrivals');
 VECTOR SEARCH guide_embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 1;</code></pre>

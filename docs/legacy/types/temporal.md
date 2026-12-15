@@ -4,68 +4,56 @@ Types for dates, times, timestamps, and durations.
 
 ## Timestamp
 
-Unix timestamp in seconds since epoch (i64, 8 bytes).
+A departure feed records whole **seconds since the Unix epoch** in eight bytes. Format this instant in UTC to see <mark>09:50:00</mark>. Add 60 to the input and watch the minute change.
 
-A **departure instant** can be displayed in each airport’s time zone. Use seconds when that is all the source records.
-
-```sql
-CREATE TABLE events (occurred_at Timestamp NOT NULL)
-```
-
-```rust
-Value::Timestamp(1705312200)  // 2024-01-15T10:30:00Z
+```sql run Read a departure in UTC
+SELECT CAST(CAST(1705312200 AS TIMESTAMP)
+       AS TEXT) AS departure
 ```
 
 ## TimestampMs
 
-Timestamp with millisecond precision (i64, 8 bytes).
+A boarding scanner records milliseconds. Printing the eight-byte timestamp reveals <mark>09:50:00.125</mark> in UTC. Increase the input by one to advance a millisecond. Keep an event ID to break ties between simultaneous scans.
 
-For **boarding scans** in quick succession, keep an event ID as a tie breaker if two scans can share a millisecond.
-
-```rust
-Value::TimestampMs(1705312200000)  // 2024-01-15T10:30:00.000Z
+```sql run Read a scanner timestamp
+SELECT CAST(CAST(1705312200125 AS TIMESTAMPMS)
+       AS TEXT) AS scan
 ```
 
 ## Date
 
-Date only, stored as i32 days since Unix epoch (4 bytes). No time component.
+A **service day** stays on the same calendar date for every reader. The four-byte value counts days since the Unix epoch. Round-trip leap day to see <mark>2024-02-29</mark> without a time zone shift.
 
-A **service day** such as `2026-12-15` stays on the same calendar day for every reader. There is no midnight instant to shift between time zones.
-
-```sql
-CREATE TABLE logs (date Date NOT NULL)
-```
-
-```rust
-Value::Date(19738)  // 2024-01-15
+```sql run Check a leap-day ticket
+SELECT CAST(CAST('2024-02-29' AS DATE)
+       AS TEXT) AS service_day
 ```
 
 ## Time
 
-Time only, stored as u32 milliseconds since midnight (4 bytes). No date component.
+Store the lounge opening time once in four bytes as milliseconds since midnight. The display shows <mark>10:30:00</mark> every day. Keep the airport time zone with the location to plan a specific visit.
 
-Store a **daily opening time** once per lounge and keep its time zone with the location. Add a date when planning a specific visit.
-
-```sql
-CREATE TABLE schedules (start_time Time NOT NULL)
-```
-
-```rust
-Value::Time(37800000)  // 10:30:00.000
+```sql run Display the lounge opening time
+SELECT CAST(CAST('10:30:00' AS TIME)
+       AS TEXT) AS opens_at
 ```
 
 ## Duration
 
-Duration in milliseconds (i64, 8 bytes).
+A **90-minute layover** can cross midnight. Convert minutes to an elapsed interval and inspect the eight-byte duration as text. Expect <mark>5400000ms</mark>. Change `90` to `45` to halve the interval.
 
-A **90-minute layover** is 5,400,000 milliseconds. With an elapsed interval, crossing midnight requires no special case.
-
-```sql
-CREATE TABLE performance (response_time Duration)
+```sql run Measure a layover
+SELECT CAST(CAST(90 * 60000 AS DURATION)
+       AS TEXT) AS layover
 ```
 
-```rust
-Value::Duration(1500)  // 1.5 seconds
+## Cron
+
+The operations team needs a report at 06:00 every weekday. The last field `1-5` selects Monday through Friday. The result includes <mark>[UTC]</mark>, the default zone. Casting validates the schedule without starting a job.
+
+```sql run Schedule a weekday report
+SELECT CAST('0 6 * * 1-5' AS CRON)
+       AS report_schedule
 ```
 
 ## Example: Event Log

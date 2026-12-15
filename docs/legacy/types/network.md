@@ -4,91 +4,66 @@ Purpose-built types for storing network-related data with validation and efficie
 
 ## IpAddr
 
-IPv4 or IPv6 address. Automatically detects version from string input.
+A **mixed fleet** sends both address families. Convert a legacy terminal and a new terminal with the same type. The second address contracts to <mark>2001:db8::7</mark>. The address payload uses four bytes for IPv4 or sixteen for IPv6.
 
-Use one **peer address** column for a mixed fleet. Readers can recover each address family without parsing punctuation.
-
-```sql
-CREATE TABLE hosts (ip IpAddr NOT NULL)
+```sql run Import two generations of terminals
+SELECT CAST('192.0.2.7' AS IPADDR) AS older,
+       CAST('2001:db8:0:0:0:0:0:7' AS IPADDR)
+       AS newer
 ```
-
-```rust
-Value::IpAddr("10.0.0.1".parse()?)      // IPv4
-Value::IpAddr("::1".parse()?)            // IPv6
-```
-
-Storage: 4 bytes (IPv4) or 16 bytes (IPv6).
 
 ## Ipv4
 
-IPv4 address specifically (4 bytes).
+The legacy display controller accepts only four-byte addresses. Its inventory entry reads <mark>192.0.2.15</mark>. Replace it with `2001:db8::7` to catch a device that needs the dual-stack inventory.
 
-Use four address bytes for an **IPv4-only inventory**. An IPv6 value signals that the inventory contract needs to change.
-
-```rust
-Value::Ipv4("192.168.1.1".parse()?)
+```sql run Check a legacy controller
+SELECT CAST('192.0.2.15' AS IPV4) AS display_ip
 ```
 
 ## Ipv6
 
-IPv6 address specifically (16 bytes).
+Normalize expanded addresses before comparing **gateway inventories**. Eight hex groups become <mark>2001:db8::1</mark>. Both spellings identify the same sixteen address bytes.
 
-A **gateway address** can have compressed or expanded zero groups. Storing its bytes avoids using a particular spelling as identity.
-
-```rust
-Value::Ipv6("2001:db8::1".parse()?)
+```sql run Shorten a gateway address
+SELECT CAST(
+  '2001:0db8:0000:0000:0000:0000:0000:0001'
+  AS IPV6) AS gateway
 ```
 
 ## MacAddr
 
-6-byte MAC address.
+A kiosk can obtain a new IP lease while its network interface stays the same. Record the six interface bytes separately. The mixed-case inventory value prints as <mark>02:ab:cd:00:01:02</mark>.
 
-Keep an **interface address** separate from its current IP lease so a lease change leaves the link-layer value intact.
-
-```sql
-CREATE TABLE devices (mac MacAddr NOT NULL)
-```
-
-```rust
-Value::MacAddr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+```sql run Identify a kiosk interface
+SELECT CAST('02:AB:CD:00:01:02' AS MACADDR)
+       AS interface_id
 ```
 
 ## Cidr
 
-CIDR notation combining an IPv4 address with a prefix length. Stored as 5 bytes (4 for IP + 1 for prefix).
+Reserve a **network prefix** for terminal displays. In <mark>192.0.2.0/24</mark>, one byte records the 24 prefix bits alongside the four IPv4 bytes. Try `/33` to see the IPv4 limit.
 
-A **network prefix** such as `192.0.2.0/24` needs one prefix byte alongside the address. That saves three payload bytes compared with a four-byte mask.
-
-```sql
-CREATE TABLE subnets (network Cidr NOT NULL)
-```
-
-```rust
-Value::Cidr("10.0.0.0", 24)  // 10.0.0.0/24
+```sql run Validate a display network
+SELECT CAST('192.0.2.0/24' AS CIDR)
+       AS display_network
 ```
 
 ## Subnet
 
-Network subnet with IP and mask (8 bytes total).
+An older inventory sends the address and a four-byte mask. The eight-byte subnet displays as <mark>192.0.2.0/24</mark>. Replace the final `255.0` with `0.0` and check how many prefix bits remain.
 
-Use an explicit mask when an inventory feed supplies `255.255.255.0` and readers need that mask directly.
-
-```rust
-Value::Subnet("10.0.0.0", "255.255.255.0")
+```sql run Read a dotted mask
+SELECT CAST('192.0.2.0/255.255.255.0' AS SUBNET)
+       AS imported_network
 ```
 
 ## Port
 
-TCP/UDP port number (u16, 2 bytes). Range: 0-65535.
+TCP and UDP listeners can share a **port number**. Keep the protocol alongside the two-byte port. The two spellings below both produce <mark>53</mark>. Values outside 0 through 65535 fail conversion.
 
-Keep the **transport protocol** alongside the port if the inventory includes TCP and UDP listeners with the same number.
-
-```sql
-CREATE TABLE services (port Port NOT NULL)
-```
-
-```rust
-Value::Port(443)
+```sql run Compare two DNS listeners
+SELECT CAST('00053' AS PORT) AS tcp_port,
+       CAST(53 AS PORT) AS udp_port
 ```
 
 ## Example: Network Inventory
