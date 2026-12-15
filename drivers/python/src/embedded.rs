@@ -44,8 +44,8 @@ pub enum ScalarOut {
 
 impl EmbeddedRuntime {
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-            .map_err(|e| e.to_string())?;
+        let options = RedDBOptions::embedded_single_file(path).map_err(|e| e.to_string())?;
+        let rt = RedDBRuntime::with_options(options).map_err(|e| e.to_string())?;
         Ok(Self {
             runtime: Arc::new(rt),
         })

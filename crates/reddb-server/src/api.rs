@@ -445,6 +445,17 @@ impl RedDBOptions {
         }
     }
 
+    /// Embedded drivers promise one self-contained file on creation. Existing
+    /// native stores still select paging from the locked header during open.
+    pub fn embedded_single_file(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let automatic_disk_residency = path.try_exists()?;
+        Ok(Self {
+            automatic_disk_residency,
+            ..Self::persistent(path)
+        })
+    }
+
     /// Open options for a database whose contents only live in process memory.
     pub fn memory_only() -> Self {
         Self {

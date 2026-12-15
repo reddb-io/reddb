@@ -139,7 +139,8 @@ fn open_session(path: Option<&str>) -> Result<SessionState, String> {
         Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
             .map_err(|error| error.to_string())?,
         Some(path) => {
-            let options = RedDBOptions::persistent(path);
+            let options = RedDBOptions::embedded_single_file(path)
+                .map_err(|error| format!("open {path}: {error}"))?;
             // A browser worker is the sole writer. Strict uses the same WAL
             // and syncs it inline without spawning a group-commit thread.
             #[cfg(target_os = "wasi")]
@@ -694,6 +695,20 @@ mod tests {
             assert!(result.is_null());
             let error = take(error);
             assert!(error.contains("QUERY_ERROR"), "{error}");
+            close(handle);
+        }
+    }
+
+    #[test]
+    fn opens_an_existing_paged_database() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("paged.rdb");
+        let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
+        drop(RedDBRuntime::with_options(options).expect("create paged store"));
+
+        // SAFETY: the handle is closed once and never used after close.
+        unsafe {
+            let handle = open(Some(path.to_str().expect("UTF-8 path")));
             close(handle);
         }
     }
