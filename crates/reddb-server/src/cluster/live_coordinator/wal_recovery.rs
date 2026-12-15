@@ -967,9 +967,14 @@ mod tests {
                 if corrupt { 0 } else { 2 }
             );
             assert!(!peer.handle_recover_range_wal(req.clone()).applied);
-            peer.supervisor
-                .persist_self_vote_and_term(epoch + 1)
-                .unwrap();
+            // A different leader wins the next term. A second immediate
+            // self-vote would (correctly) violate the managed ballot guard.
+            let heartbeat = reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
+                leader_id: "node-2".into(),
+                term: epoch + 1,
+                ..Default::default()
+            };
+            assert!(peer.supervisor.handle_heartbeat(heartbeat).accepted);
             let check = ClusterRangeWalRequest {
                 term: epoch + 1,
                 ..probe()
