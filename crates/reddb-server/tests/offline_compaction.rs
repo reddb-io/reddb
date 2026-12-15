@@ -952,7 +952,7 @@ fn physical_wal_recovery_keeps_secondary_index_consistent_with_changed_data() {
     if row.columns.len() > 1 {
         row.columns[1] = Value::text("after");
     }
-    let encoded = reddb_engine::storage::metadata_codec::serialize_entity_record(
+    let encoded = reddb_engine::storage::metadata_codec::serialize_paged_entity_record(
         &entity,
         metadata.as_ref(),
         format,

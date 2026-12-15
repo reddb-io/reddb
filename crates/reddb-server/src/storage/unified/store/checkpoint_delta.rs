@@ -1203,6 +1203,14 @@ impl UnifiedStore {
                 .get(&key, usize::MAX)
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             let metadata = manager.get_metadata(id);
+            let cached = retained.rows.get(&(collection.to_owned(), id));
+            let reference = retained.references.get(collection, id);
+            // A plain WAL action (RER1) and the paged image (RER2) can encode
+            // the same row differently. Prove the exact WAL bytes first.
+            let plain_record = reference.map_or_else(
+                || cached.is_some_and(|bytes| bytes.starts_with(reddb_file::ENTITY_RECORD_MAGIC)),
+                |proof| proof.plain_record,
+            );
             let mut defer = false;
             let row = manager.get_with(id, |entity| {
                 if current.pending_vault.contains(&id)
@@ -1211,8 +1219,15 @@ impl UnifiedStore {
                     defer = true;
                     return None;
                 }
-                let raw =
-                    Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version());
+                let raw = if plain_record {
+                    reddb_engine::storage::metadata_codec::serialize_entity_record(
+                        entity,
+                        metadata.as_ref(),
+                        self.format_version(),
+                    )
+                } else {
+                    Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version())
+                };
                 let normalize_branch = entity.branch_version().is_some_and(|branch| {
                     branch
                         .deletions
@@ -1236,7 +1251,7 @@ impl UnifiedStore {
                         self.format_version(),
                         compression,
                     ))
-                } else if compression.is_some() {
+                } else if plain_record || compression.is_some() {
                     let encoded = serialize_paged_entity_record_with_compression(
                         entity,
                         metadata.as_ref(),
@@ -1267,11 +1282,9 @@ impl UnifiedStore {
             if existing.as_ref() == Some(projected.as_ref().unwrap_or(&raw)) {
                 continue;
             }
-            let source = if retained.rows.get(&(collection.to_owned(), id)) == Some(&raw) {
+            let source = if cached == Some(&raw) {
                 SparseCheckpointValue::Cached
-            } else if let (Some(commit), Some(reference)) =
-                (&self.commit, retained.references.get(collection, id))
-            {
+            } else if let (Some(commit), Some(reference)) = (&self.commit, reference) {
                 if !commit
                     .checkpoint_row_matches(reference, &raw)
                     .map_err(StoreError::Io)?
