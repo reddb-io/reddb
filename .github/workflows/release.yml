@@ -1295,7 +1295,8 @@ jobs:
     needs: [plan, publish-browser, publish-npm, verify-published-sdk, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
     if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A newer main triggers a full browser build and site tests before deployment.
+    timeout-minutes: 45
     permissions:
       actions: write
       contents: read
