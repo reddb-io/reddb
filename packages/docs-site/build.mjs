@@ -8,7 +8,8 @@ import { Marked } from 'marked'
 import { decodeHTML } from 'entities'
 import { highlightSql } from '../browser-example/src/sql-grammar.ts'
 import { writeSearchIndex } from './search.mjs'
-import { sections, families, examples, exampleFor, graphActions } from './catalog.mjs'
+import { typeGuides } from './type-guides.mjs'
+import { sections, typeGroups, families, examples, exampleFor, graphActions } from './catalog.mjs'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const docs = resolve(repo, 'docs')
@@ -53,8 +54,30 @@ for (const [family, slugs] of Object.entries(families)) {
     const [, title, body] = /^# ([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source)
     const path = (family === 'types' ? 'types/' : 'algorithms/' + family + '/') + slug
     referencePaths.set('/' + family + '/' + slug + '.md', path)
-    pages.push({ path, section: family === 'types' ? 'types' : 'engine', title, summary: title + ' reference for RedDB.', family, slug, body })
+    pages.push({ path, section: family === 'types' ? 'types' : 'engine', title, summary: family === 'types' ? typeGuides[slug].task : title + ' reference for RedDB.', family, slug, body })
   }
+}
+
+function headingId(text) {
+  return text.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim().replace(/\s+/g, '-')
+}
+
+const typePages = new Map(pages.filter(page => page.family === 'types').map(page => [page.slug, page]))
+
+function typeIndex(href) {
+  const groups = Object.entries(typeGroups).map(([label, slugs]) => {
+    const rows = slugs.map(slug => {
+      const { title, path, body } = typePages.get(slug)
+      const types = [...body.matchAll(/^## ([A-Z]\w*(?: \/ \w+)?)\r?$/gm)]
+        .map(([, name]) => name)
+        .filter(name => slug !== 'primitives' || !['Secret', 'Password'].includes(name))
+        .map(name => '<a href="' + href(path) + '#' + headingId(name) + '">' + escape(name) + '</a>')
+      return '<li><a href="' + href(path) + '"><strong>' + escape(title) + '</strong></a>'
+        + '<p>' + escape(typeGuides[slug].task) + '</p>' + types.join(' \u00b7 ') + '</li>'
+    })
+    return '<section><h3>' + label + '</h3><ul>' + rows.join('') + '</ul></section>'
+  })
+  return '<div class="type-index">' + groups.join('') + '</div>'
 }
 
 const routeById = new Map(pages.map(page => [page.file ?? page.path, page.path]))
@@ -93,9 +116,13 @@ for (const page of pages) {
   const list = family => pages.filter(item => item.family === family).map(link).join('')
   const peers = pages.filter(item => item.file && item.section === page.section && item.path)
   let nav = section ? '<div class="nav-group"><h3>' + section.label + '</h3>' + peers.map(link).join('') + '</div>' : ''
-  for (const family of Object.keys(families)) {
-    if (page.section === (family === 'types' ? 'types' : 'engine')) {
-      nav += '<div class="nav-group"><h3>' + ({ types: 'Column types', graph: 'Graph', vectors: 'Vectors' })[family] + '</h3>' + list(family) + '</div>'
+  if (page.section === 'types') {
+    for (const [label, slugs] of Object.entries(typeGroups)) {
+      nav += '<div class="nav-group"><h3>' + label + '</h3>' + slugs.map(slug => link(typePages.get(slug))).join('') + '</div>'
+    }
+  } else if (page.section === 'engine') {
+    for (const [family, title] of Object.entries({ graph: 'Graph', vectors: 'Vectors' })) {
+      nav += '<div class="nav-group"><h3>' + title + '</h3>' + list(family) + '</div>'
     }
   }
   let article
@@ -105,6 +132,7 @@ for (const page of pages) {
       .replaceAll('{{serverVersion}}', serverVersion)
       .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
       .replace('{{footerNotices}}', footerNotices)
+      .replace('{{typeIndex}}', () => typeIndex(href))
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.id === path).icon))
@@ -131,7 +159,7 @@ for (const page of pages) {
     const slugs = new Set()
     const md = new Marked({ renderer: {
       heading({ tokens, depth, text }) {
-        const base = text.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim().replace(/\s+/g, '-')
+        const base = headingId(text)
         let id = base
         for (let i = 1; slugs.has(id); i++) id = base + '-' + i
         slugs.add(id)
@@ -148,16 +176,14 @@ for (const page of pages) {
     const introduction = start < 0 ? '' : page.body.slice(0, start)
     const reference = start < 0 ? page.body : page.body.slice(start)
     const id = exampleFor(page.family, page.slug)
-    const note = id === 'topology' ? 'Sort the first six outbound flight legs. This directed subgraph admits a topological order. The full flight network contains return flights and cycles.'
+    const guide = page.family === 'types' ? typeGuides[page.slug] : undefined
+    const practice = guide ? '<h2 id="in-practice">' + escape(guide.task) + '</h2><p>' + guide.why + '</p>' : ''
+    const note = guide ? guide.try
+      : id === 'topology' ? 'Sort the first six outbound flight legs. This directed subgraph admits a topological order. The full flight network contains return flights and cycles.'
       : Object.hasOwn(graphActions, id) ? 'The query reads directed edges from the local flight_network graph. The explorer computes this visualization from those edges.'
       : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
-      : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
-      : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
-      : id === 'locale' ? 'Compare the COUNTRY2, COUNTRY3 and CURRENCY columns for four airports. <a href="../#airport-country-codes">Try the typed insert</a> to see how RedDB stores lowercase input.'
-      : id === 'coordinates' ? 'Load the airport map and select a marker to read its native GEOPOINT in the drawer. The first coordinate is latitude and the second is longitude.'
-      : id === 'temperature' ? 'Cast 20 °C to a TEMPERATURE and read its value in Fahrenheit. The query returns 68.'
-      : 'Try this SQL alongside the type reference.'
-    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'
+      : 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
+    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + practice + '<p class="companion">' + note + '</p>'
       + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
