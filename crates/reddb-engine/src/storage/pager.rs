@@ -2275,7 +2275,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// decide when to kick in aggressive flushing.
     pub fn dirty_fraction(&self) -> f64 {
         let capacity = self.cache.target().max(1) as f64;
-        self.cache.dirty_count() as f64 / capacity
+        (self.cache.dirty_count() as f64 / capacity).min(1.0)
     }
 
     /// Flush up to `max` dirty pages from the cache. Returns the

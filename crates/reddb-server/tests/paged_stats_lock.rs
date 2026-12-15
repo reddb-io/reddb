@@ -17,6 +17,11 @@ fn embedded_options_on_a_paged_store_keep_stats_available() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
         .expect("open existing paged store with embedded options");
     assert!(runtime.db().is_paged());
+    assert_eq!(
+        runtime.db().store().config().resident_memory_bytes_max,
+        None,
+        "automatic selection must not upgrade an unprepared native file"
+    );
     let (sender, receiver) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let pending = runtime.db().embedded_pending_wal_records();

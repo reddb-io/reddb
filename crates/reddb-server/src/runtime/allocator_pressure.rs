@@ -153,12 +153,15 @@ fn usage_at(root: &std::path::Path, membership: &str) -> Option<(u64, u64)> {
     {
         return None;
     }
-    let own = root.join(relative);
-    read_usage(&own).or_else(|| {
-        // A container's cgroup namespace may expose its controller at the
-        // mount root rather than the host membership path.
-        (own != root).then(|| read_usage(root)).flatten()
-    })
+    // A service may inherit its actual ceiling from a parent slice. Compare
+    // each controller's own usage with its own limit, including the mount root.
+    root.join(relative)
+        .ancestors()
+        .take_while(|directory| directory.starts_with(root))
+        .filter_map(read_usage)
+        .max_by(|&(a, limit_a), &(b, limit_b)| {
+            (u128::from(a) * u128::from(limit_b)).cmp(&(u128::from(b) * u128::from(limit_a)))
+        })
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -306,6 +309,12 @@ mod tests {
         );
         fs::write(root.join("memory.max"), "400\n").expect("namespace limit");
         fs::write(root.join("memory.current"), "300\n").expect("namespace usage");
+        fs::write(root.join("user.slice/memory.max"), "500").expect("parent limit");
+        fs::write(root.join("user.slice/memory.current"), "490").expect("parent usage");
+        assert_eq!(
+            usage_at(root, "0::/user.slice/engine.service\n"),
+            Some((490, 500))
+        );
         assert_eq!(usage_at(root, "0::/missing/host/path\n"), Some((300, 400)));
         assert_eq!(usage_at(root, "0::/\n"), Some((300, 400)));
         assert_eq!(usage_at(root, "0::/../../outside\n"), None);
