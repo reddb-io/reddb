@@ -117,23 +117,36 @@ impl ResidentStore {
                 &mut self,
                 cross_ref: reddb_file::NativeDumpCrossRef,
             ) -> Result<(), String> {
-                let source_collection = self
-                    .store
-                    .get_any(EntityId::new(cross_ref.source_id))
-                    .map(|(name, _)| name)
-                    .unwrap_or_else(|| {
-                        super::system_collection_names::canonical_owned(
-                            cross_ref.target_collection.clone(),
-                        )
-                    });
+                let source = EntityId::new(cross_ref.source_id);
+                let target = EntityId::new(cross_ref.target_id);
+                let kind = RefType::from_byte(cross_ref.ref_type);
                 let target_collection =
                     super::system_collection_names::canonical_or_self(&cross_ref.target_collection);
+                // The dump also lists references stored on individual entities. Only skip
+                // replay when restoring that same source has already indexed this link.
+                let source_collection = match self.store.get_any(source) {
+                    Some((name, entity)) => {
+                        if self.auto_index_refs
+                            && !target_collection.is_empty()
+                            && entity.cross_refs().iter().any(|link| {
+                                link.source == source
+                                    && link.target == target
+                                    && link.ref_type == kind
+                                    && link.target_collection == target_collection
+                            })
+                        {
+                            return Ok(());
+                        }
+                        name
+                    }
+                    None => target_collection.to_owned(),
+                };
                 let _ = self.store.add_cross_ref_in_memory(
                     &source_collection,
-                    EntityId::new(cross_ref.source_id),
+                    source,
                     target_collection,
-                    EntityId::new(cross_ref.target_id),
-                    RefType::from_byte(cross_ref.ref_type),
+                    target,
+                    kind,
                     1.0,
                     self.max_cross_refs,
                     |_| Ok(()),
@@ -193,7 +206,7 @@ impl ResidentStore {
         entity.ensure_table_logical_id();
         self.context_index.index_entity(collection, &entity);
         if auto_index_refs {
-            self.index_cross_refs(&entity, collection)?;
+            self.index_entity_refs(&entity, collection, true)?;
         }
         let graph_label = match &entity.kind {
             EntityKind::GraphNode(node) => Some(node.label.clone()),
@@ -386,6 +399,49 @@ impl ResidentStore {
 mod tests {
     use super::*;
     use reddb_types::Value;
+
+    #[test]
+    fn restore_merges_inline_and_trailing_references_without_duplicating_reverse_links() {
+        use super::super::entity::CrossRef;
+
+        let store = ResidentStore::new();
+        let config = ManagerConfig::default();
+        let source = EntityId::new(1);
+        let target = EntityId::new(2);
+        let mut row = UnifiedEntity::table_row(source, "routes", 1, vec![]);
+        for name in ["a", "b"] {
+            store
+                .get_or_create_collection(name, &config)
+                .insert(UnifiedEntity::table_row(target, name, 1, vec![]))
+                .expect("target");
+            row.add_cross_ref(CrossRef::new(source, target, name, RefType::RelatedTo));
+        }
+        store
+            .get_or_create_collection("routes", &config)
+            .insert(row)
+            .expect("source");
+        store.cross_refs.write().insert(
+            source,
+            vec![
+                (target, RefType::RelatedTo, "a".to_owned()),
+                (target, RefType::RelatedTo, "b".to_owned()),
+                (target, RefType::Mentions, "a".to_owned()),
+            ],
+        );
+        let bytes = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
+        for auto_index in [true, false] {
+            let (restored, _) = ResidentStore::from_snapshot(&bytes, &config, auto_index, 8)
+                .expect("restore snapshot");
+            assert_eq!(restored.get_refs_from(source), store.get_refs_from(source));
+            assert_eq!(
+                restored.get_refs_to(target),
+                vec![
+                    (source, RefType::RelatedTo, "routes".to_owned()),
+                    (source, RefType::Mentions, "routes".to_owned()),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn snapshot_is_stable_after_restoring_collections_and_sealed_rows() {
