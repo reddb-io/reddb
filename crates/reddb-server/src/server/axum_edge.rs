@@ -1338,6 +1338,11 @@ pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
 pub(crate) fn build_background_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        // Buffered workers wake response tasks through the global queue.
+        // Check it regularly even when both local queues stay busy, and
+        // service sockets and deadlines between bursts of replies.
+        .global_queue_interval(8)
+        .event_interval(32)
         .enable_all()
         .build()
 }
@@ -1351,6 +1356,55 @@ pub(crate) fn tls_acceptor(config: Arc<rustls::ServerConfig>) -> tokio_rustls::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_reply_is_polled_before_the_local_backlog_drains() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let runtime = build_background_edge_runtime().unwrap();
+        // Keep one of the two I/O workers occupied so it cannot steal local work.
+        let (started, occupied) = mpsc::channel();
+        let (release, hold) = mpsc::channel::<()>();
+        runtime.spawn(async move {
+            started.send(()).unwrap();
+            let _ = hold.recv();
+        });
+        occupied.recv().unwrap();
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&completed);
+        let (ready, listening) = mpsc::channel();
+        let (send, reply) = oneshot::channel::<()>();
+        let receiver = runtime.spawn(async move {
+            ready.send(()).unwrap();
+            reply.await.unwrap();
+            seen.load(Ordering::Relaxed)
+        });
+        listening.recv().unwrap();
+
+        // The only free worker has now polled the receiver. Fill its local queue
+        // before notifying it from outside the runtime, as a buffered worker does.
+        let (filled, queued) = mpsc::channel();
+        let (resume, paused) = mpsc::channel::<()>();
+        runtime.spawn(async move {
+            for _ in 0..64 {
+                let count = Arc::clone(&completed);
+                tokio::spawn(async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            filled.send(()).unwrap();
+            let _ = paused.recv();
+        });
+        queued.recv().unwrap();
+        send.send(()).unwrap();
+        resume.send(()).unwrap();
+        let ahead = runtime.block_on(receiver).unwrap();
+        release.send(()).unwrap();
+        // Allow two global checks, independent of the worker's starting tick.
+        assert!(ahead < 16, "{ahead} local tasks ran before the reply");
+    }
 
     #[test]
     fn query_trace_correlates_waits_with_engine_time_without_sql_text() {
