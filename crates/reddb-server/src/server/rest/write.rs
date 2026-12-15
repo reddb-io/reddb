@@ -23,7 +23,13 @@ fn return_preference(headers: &Args) -> Result<Option<&str>> {
 
 // A mutable item route must identify at most one engine row even when an
 // operator publishes a non-unique field or changes the collection schema.
-fn mutation_key<'a>(rt: &RedDBRuntime, name: &str, spec: &'a Resource) -> Result<&'a str> {
+fn mutation_key<'a>(
+    rt: &RedDBRuntime,
+    name: &str,
+    spec: &'a Resource,
+    id: &str,
+) -> Result<(&'a str, JsonValue)> {
+    use reddb_types::DataType;
     let key = spec.key.as_deref().ok_or_else(config_error)?;
     let db = rt.db();
     let contract = db.collection_contract_arc(name).ok_or_else(missing)?;
@@ -33,7 +39,20 @@ fn mutation_key<'a>(rt: &RedDBRuntime, name: &str, spec: &'a Resource) -> Result
     if !unique {
         return Err(config_error());
     }
-    Ok(key)
+    // Mutation predicates compare typed values. Keep numeric-looking text keys
+    // intact, but bind integer path segments as integers on integer columns.
+    let kind = contract
+        .declared_columns
+        .iter()
+        .find(|column| column.name == *key)
+        .and_then(|column| DataType::from_sql_name(&column.data_type));
+    let value = match kind {
+        Some(DataType::Integer | DataType::BigInt) => {
+            JsonValue::Integer(id.parse().map_err(|_| missing())?)
+        }
+        _ => JsonValue::String(id.into()),
+    };
+    Ok((key, value))
 }
 
 pub(super) fn mutate(
@@ -63,7 +82,7 @@ pub(super) fn mutate(
             insert_row(rt, name, spec, input, None)
         }
         ("PATCH", [id]) if !spec.update.is_empty() => {
-            let key = mutation_key(rt, name, spec)?;
+            let (key, value) = mutation_key(rt, name, spec, id)?;
             if input.is_empty() || input.keys().any(|k| !spec.update.contains(k)) {
                 return Err(invalid());
             }
@@ -73,7 +92,7 @@ pub(super) fn mutate(
                 .enumerate()
                 .map(|(i, k)| format!("{k}=${}", i + 1))
                 .collect::<Vec<_>>();
-            vals.push(JsonValue::String((*id).into()));
+            vals.push(value);
             let sql = format!(
                 "UPDATE {name} SET {} WHERE {key}=${}",
                 assignments.join(","),
@@ -85,7 +104,7 @@ pub(super) fn mutate(
             Ok(empty(204))
         }
         ("DELETE", [id]) if spec.delete => {
-            let key = mutation_key(rt, name, spec)?;
+            let (key, value) = mutation_key(rt, name, spec, id)?;
             if !input.is_empty() {
                 return Err(invalid());
             }
@@ -95,15 +114,19 @@ pub(super) fn mutate(
                 item(rt, name, spec, id)?;
                 // DELETE RETURNING uses the original SQL for its pre-image read.
                 // The path parser admits only bounded ASCII application keys.
+                let literal = match value {
+                    JsonValue::Integer(n) => n.to_string(),
+                    _ => format!("'{id}'"),
+                };
                 let sql = format!(
-                    "DELETE FROM {name} WHERE {key}='{id}' RETURNING {}",
+                    "DELETE FROM {name} WHERE {key}={literal} RETURNING {}",
                     spec.fields.join(",")
                 );
                 let row = run(rt, sql, &[])?.pop().ok_or_else(missing)?;
                 json_response(200, JsonValue::Object(row))
             } else {
                 let sql = format!("DELETE FROM {name} WHERE {key}=$1");
-                if execute(rt, sql, &[JsonValue::String((*id).into())])?.affected_rows == 0 {
+                if execute(rt, sql, &[value])?.affected_rows == 0 {
                     return Err(missing());
                 }
                 empty(204)
