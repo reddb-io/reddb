@@ -1039,6 +1039,8 @@ pub struct LiveClusterCoordinator {
     txn_targets: Mutex<HashMap<u64, Vec<KeyTarget>>>,
     /// Guard preventing concurrent failover storms on the same dead peer.
     failover_in_progress: Mutex<BTreeSet<String>>,
+    /// Do not promote from a cached heartbeat during a coordinator-initiated reset.
+    active_backfills: Mutex<BTreeSet<(String, String, u64)>>,
     /// Guard preventing overlapping background self-healing reconciliation passes.
     reconcile_in_progress: AtomicBool,
     /// Timestamp (ms since `booted_at`) of the last reconciliation pass.
@@ -1115,6 +1117,7 @@ impl LiveClusterCoordinator {
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
             failover_in_progress: Mutex::new(BTreeSet::new()),
+            active_backfills: Mutex::new(BTreeSet::new()),
             reconcile_in_progress: AtomicBool::new(false),
             last_reconcile_ms: AtomicU64::new(0),
             lag_first_seen: Mutex::new(HashMap::new()),
@@ -1499,17 +1502,51 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// A complete range can have LSN zero (including a new split). Missing
+    /// evidence instead means the node must not take ownership.
+    fn promotion_watermark(&self, range: &RangeOwnership, node_id: &str) -> Option<(u64, u64)> {
+        let collection = range.collection().as_str();
+        let rid = range.range_id().value();
+        let active = self.active_backfills.lock();
+        if !active.is_empty() && active.contains(&(node_id.to_owned(), collection.to_owned(), rid))
+        {
+            return None;
+        }
+        if node_id != self.config.node_id {
+            return self.supervisor.peer_promotion_watermark(
+                node_id,
+                collection,
+                rid,
+                range.epoch().value(),
+                Duration::from_millis(self.config.failover_unreachable_ms),
+            );
+        }
+        if range.role_of(&self.local_identity) == RangeRole::NoCopy {
+            return None;
+        }
+        let watermark = self
+            .range_watermarks
+            .read()
+            .get(&(collection.to_owned(), rid))
+            .map(|&(term, lsn, _)| (term.max(1), lsn))
+            .unwrap_or((1, 0));
+        (!self.range_install_incomplete(collection, rid)).then_some(watermark)
+    }
+
     /// Snapshot of all local range watermarks to advertise on heartbeats.
     pub fn local_range_watermarks_proto(&self) -> Vec<RangeWatermark> {
-        self.range_watermarks
+        self.catalog
             .read()
-            .iter()
-            .map(|((collection, range_id), &(term, lsn, epoch))| RangeWatermark {
-                collection: collection.clone(),
-                range_id: *range_id,
-                applied_term: term,
-                applied_lsn: lsn,
-                applied_epoch: epoch,
+            .entries()
+            .filter_map(|range| {
+                let (term, lsn) = self.promotion_watermark(range, &self.config.node_id)?;
+                Some(RangeWatermark {
+                    collection: range.collection().as_str().to_owned(),
+                    range_id: range.range_id().value(),
+                    applied_term: term,
+                    applied_lsn: lsn,
+                    applied_epoch: range.epoch().value(),
+                })
             })
             .collect()
     }
@@ -2090,8 +2127,6 @@ impl LiveClusterCoordinator {
         if live_peers.contains(dead_node_id) {
             return 0;
         }
-        let peer_wms = self.supervisor.peer_range_watermarks();
-        let local_wms = self.range_watermarks.read().clone();
         let mut owner_load = BTreeMap::<NodeIdentity, usize>::new();
         let mut owned_ranges = Vec::new();
         for range in scratch.entries() {
@@ -2128,16 +2163,8 @@ impl LiveClusterCoordinator {
                 if !is_alive {
                     continue;
                 }
-                let (term, lsn) = if rep_name == self.config.node_id {
-                    local_wms
-                        .get(&(coll_name.clone(), rid))
-                        .map(|&(t, l, _)| (t.max(1), l))
-                        .unwrap_or((1, 0))
-                } else {
-                    peer_wms
-                        .get(&(rep_name.clone(), coll_name.clone(), rid))
-                        .map(|&(t, l)| (t.max(1), l))
-                        .unwrap_or((1, 0))
+                let Some((term, lsn)) = self.promotion_watermark(&range, &rep_name) else {
+                    continue;
                 };
                 if (term, lsn) > (max_term, max_lsn) {
                     max_term = term;
@@ -2686,6 +2713,25 @@ impl LiveClusterCoordinator {
         let target_peer = self.peer_info(target_node_id).ok_or_else(|| {
             RedDBError::InvalidOperation(format!("unknown backfill target `{target_node_id}`"))
         })?;
+        struct Backfill<'a> {
+            active: &'a Mutex<BTreeSet<(String, String, u64)>>,
+            key: (String, String, u64),
+        }
+        impl Drop for Backfill<'_> {
+            fn drop(&mut self) {
+                self.active.lock().remove(&self.key);
+            }
+        }
+        let key = (target_node_id.to_owned(), collection.to_owned(), range_id);
+        if !self.active_backfills.lock().insert(key.clone()) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "backfill already active for {collection}/{range_id} on {target_node_id}"
+            )));
+        }
+        let _guard = Backfill {
+            active: &self.active_backfills,
+            key,
+        };
         if source_node_id == self.config.node_id {
             return self
                 .stream_range_snapshot_to_peer(
@@ -2939,7 +2985,9 @@ impl LiveClusterCoordinator {
             }
 
             // 2. Lagging / freshly-restarted hot-mirror catch-up.
-            if owner_lsn == 0 {
+            // A restarted owner may have a complete base but no new writes.
+            // Only an explicit owner watermark can repair a missing mirror.
+            if owner_lsn == 0 && self.promotion_watermark(&range, &owner_id).is_none() {
                 continue;
             }
             let now = Instant::now();
@@ -2949,22 +2997,20 @@ impl LiveClusterCoordinator {
                     break;
                 }
                 let rep_id = node_id_from_identity(rep);
-                let rep_lsn = if rep_id == self.config.node_id {
-                    local_wms
-                        .get(&(coll_name.clone(), rid))
-                        .map(|&(_, lsn, _)| lsn)
-                        .unwrap_or(0)
+                let reported = if rep_id == self.config.node_id {
+                    self.promotion_watermark(&range, &rep_id)
+                        .map(|(_, lsn)| lsn)
                 } else {
                     peer_wms
                         .get(&(rep_id.clone(), coll_name.clone(), rid))
                         .map(|&(_, lsn)| lsn)
-                        .unwrap_or(0)
                 };
+                let rep_lsn = reported.unwrap_or(0);
                 if rep_lsn > 0 && active_lag_heals_this_pass >= 1 {
                     continue;
                 }
                 let lag_key = (rep_id.clone(), coll_name.clone(), rid);
-                if rep_lsn >= owner_lsn {
+                if reported.is_some_and(|lsn| lsn >= owner_lsn) {
                     self.lag_first_seen.lock().remove(&lag_key);
                     continue;
                 }
@@ -4780,34 +4826,14 @@ impl LiveClusterCoordinator {
         // Backfill directly from `old_owner_id` (never a potentially lagging
         // mirror) whenever catch-up is not proven so zero committed rows can
         // ever be lost across an online ownership transfer.
-        let (owner_lsn, target_lsn) = {
-            let local_wms = self.range_watermarks.read();
-            let peer_wms = self.supervisor.peer_range_watermarks();
-            let o_lsn = if old_owner_id == self.config.node_id {
-                local_wms
-                    .get(&(collection.to_string(), range_id))
-                    .map(|&(_, lsn, _)| lsn)
-                    .unwrap_or(0)
-            } else {
-                peer_wms
-                    .get(&(old_owner_id.clone(), collection.to_string(), range_id))
-                    .map(|&(_, lsn)| lsn)
-                    .unwrap_or(0)
-            };
-            let t_lsn = if new_owner_id == self.config.node_id {
-                local_wms
-                    .get(&(collection.to_string(), range_id))
-                    .map(|&(_, lsn, _)| lsn)
-                    .unwrap_or(0)
-            } else {
-                peer_wms
-                    .get(&(new_owner_id.to_string(), collection.to_string(), range_id))
-                    .map(|&(_, lsn)| lsn)
-                    .unwrap_or(0)
-            };
-            (o_lsn, t_lsn)
-        };
-        if !rebalance_target_proven_caught_up(already_replica, owner_lsn, target_lsn) {
+        let proven = self
+            .promotion_watermark(&range, &old_owner_id)
+            .zip(self.promotion_watermark(&range, new_owner_id))
+            .is_some_and(|((owner_term, owner_lsn), (target_term, target_lsn))| {
+                target_term >= owner_term
+                    && rebalance_target_proven_caught_up(already_replica, owner_lsn, target_lsn)
+            });
+        if !proven {
             let _ = self
                 .backfill_range_from_source(collection, range_id, &old_owner_id, new_owner_id)
                 .await?;
@@ -11571,6 +11597,46 @@ mod tests {
         assert!(!peer.handle_replicate_range_batch(continuation).accepted);
         assert!(peer.handle_replicate_range_batch(snapshot(row)).accepted);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 1);
+    }
+
+    #[test]
+    fn partial_snapshot_withdraws_even_zero_lsn_promotion_evidence() {
+        let peer = mirror_replica();
+        let range = peer
+            .catalog
+            .read()
+            .range(&CollectionId::new("kv").unwrap(), RangeId::new(0))
+            .unwrap()
+            .clone();
+        let advertised = || {
+            peer.local_range_watermarks_proto()
+                .into_iter()
+                .find(|wm| wm.collection == "kv" && wm.range_id == 0)
+                .map(|wm| wm.applied_lsn)
+        };
+        assert_eq!(peer.promotion_watermark(&range, "node-3"), None);
+        assert_eq!(advertised(), Some(0));
+        let key = ("node-1".to_string(), "kv".to_string(), 0);
+        peer.active_backfills.lock().insert(key.clone());
+        assert_eq!(advertised(), None);
+        peer.active_backfills.lock().remove(&key);
+        let reset = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        };
+        assert!(peer.handle_replicate_range_batch(reset).accepted);
+        assert_eq!(advertised(), None);
+        assert_eq!(peer.promotion_watermark(&range, "node-1"), None);
+        let finish = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(2, 1)], 1)
+        };
+        assert!(peer.handle_replicate_range_batch(finish).accepted);
+        assert_eq!(advertised(), Some(2));
     }
 
     #[tokio::test]

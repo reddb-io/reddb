@@ -355,11 +355,44 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
-    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64)>,
+    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64)>,
+    peer_watermark_requested_at: HashMap<String, Instant>,
     election_round: u64,
     commit_watermark_cache: u64,
     ownership_epoch: u64,
     received_signals: VecDeque<ReceivedSignal>,
+}
+
+impl SupervisorTracker {
+    fn record_peer_watermarks(
+        &mut self,
+        peer: &str,
+        requested_at: Instant,
+        term: u64,
+        reply: &SupervisorHeartbeatReply,
+    ) {
+        // Heartbeats can finish out of order. A late pre-reset reply must not
+        // restore promotion evidence withdrawn by a newer heartbeat.
+        if self
+            .peer_watermark_requested_at
+            .get(peer)
+            .is_some_and(|t| *t > requested_at)
+        {
+            return;
+        }
+        self.peer_watermark_requested_at
+            .insert(peer.to_owned(), requested_at);
+        self.peer_range_watermarks
+            .retain(|(id, _, _), _| id != peer);
+        if reply.accepted && reply.peer_id == peer && reply.peer_term == term {
+            for wm in &reply.peer_range_watermarks {
+                self.peer_range_watermarks.insert(
+                    (peer.to_owned(), wm.collection.clone(), wm.range_id),
+                    (wm.applied_term, wm.applied_lsn, wm.applied_epoch),
+                );
+            }
+        }
+    }
 }
 
 /// Thread-safe live supervisor backing both the `RedDbSupervisor` gRPC server
@@ -529,6 +562,7 @@ impl SupervisorNode {
                 peers_reachable: 0,
                 peer_last_seen: initial_peer_seen,
                 peer_range_watermarks: HashMap::new(),
+                peer_watermark_requested_at: HashMap::new(),
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 1,
@@ -601,6 +635,7 @@ impl SupervisorNode {
                 peers_reachable: 0,
                 peer_last_seen: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
+                peer_watermark_requested_at: HashMap::new(),
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 0,
@@ -731,7 +766,32 @@ impl SupervisorNode {
     }
 
     pub fn peer_range_watermarks(&self) -> HashMap<(String, String, u64), (u64, u64)> {
-        self.tracker.lock().peer_range_watermarks.clone()
+        self.tracker
+            .lock()
+            .peer_range_watermarks
+            .iter()
+            .map(|(key, &(term, lsn, _))| (key.clone(), (term, lsn)))
+            .collect()
+    }
+
+    pub(crate) fn peer_promotion_watermark(
+        &self,
+        peer: &str,
+        collection: &str,
+        range_id: u64,
+        epoch: u64,
+        max_age: Duration,
+    ) -> Option<(u64, u64)> {
+        let tracker = self.tracker.lock();
+        if tracker.peer_watermark_requested_at.get(peer)?.elapsed() > max_age {
+            return None;
+        }
+        let &(term, lsn, applied_epoch) = tracker.peer_range_watermarks.get(&(
+            peer.to_owned(),
+            collection.to_owned(),
+            range_id,
+        ))?;
+        (applied_epoch == epoch).then_some((term.max(1), lsn))
     }
 
     pub fn recently_seen_peers(&self, max_age: Duration) -> HashSet<String> {
@@ -2179,6 +2239,7 @@ impl SupervisorNode {
         let quorum_grace = Duration::from_millis(self.config.heartbeat_interval_ms.clamp(25, 100));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let spawned = peers.len();
+        let requested_at = Instant::now();
         for peer in peers {
             let node = Arc::clone(self);
             let req = request.clone();
@@ -2190,26 +2251,20 @@ impl SupervisorNode {
                 if let Ok(ref reply) = res {
                     // Always record liveness and range watermarks even if
                     // `broadcast_heartbeat_once` already returned after quorum_grace!
+                    let mut tracker = node.tracker.lock();
+                    if node.config.mode == SupervisorMode::ShardedCluster {
+                        tracker.record_peer_watermarks(&peer.id, requested_at, term, reply);
+                    }
                     if node.inventory_id.is_some() && (!reply.accepted || reply.peer_id != peer.id) {
                         let _ = tx_peer.send((peer, res));
                         return;
                     }
-                    let mut tracker = node.tracker.lock();
                     let responder_id = if reply.peer_id.is_empty() {
                         peer.id.clone()
                     } else {
                         reply.peer_id.clone()
                     };
                     tracker.peer_last_seen.insert(responder_id.clone(), Instant::now());
-                    tracker
-                        .peer_range_watermarks
-                        .retain(|(pid, _, _), _| pid != &responder_id);
-                    for wm in &reply.peer_range_watermarks {
-                        tracker.peer_range_watermarks.insert(
-                            (responder_id.clone(), wm.collection.clone(), wm.range_id),
-                            (wm.applied_term, wm.applied_lsn),
-                        );
-                    }
                 }
                 let _ = tx_peer.send((peer, res));
             });
@@ -2974,7 +3029,11 @@ impl ElectionTransport for GrpcElectionTransport {
             tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
             // Only the leader polls all peers. Time spent as a follower must
             // not count towards the new leader's unreachable-peer deadline.
+            tracker.peer_range_watermarks.clear();
             for peer in self.node.remote_peers() {
+                tracker
+                    .peer_watermark_requested_at
+                    .insert(peer.id.clone(), now);
                 tracker.peer_last_seen.insert(peer.id, now);
             }
             return;
@@ -3372,6 +3431,50 @@ mod tests {
         node.tracker.lock().peer_last_seen.insert("b".into(), poll);
         assert!(node.retain_leader_contact("b", contact, poll));
         assert_eq!(node.tracker.lock().peer_last_seen["b"], poll);
+    }
+
+    #[test]
+    fn withdrawn_promotion_evidence_survives_late_heartbeat_replies() {
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            vec![],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let sup = SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg);
+        let mut reply = SupervisorHeartbeatReply {
+            accepted: true,
+            peer_id: "b".into(),
+            peer_term: 7,
+            peer_range_watermarks: vec![reddb_grpc_proto::supervisor::RangeWatermark {
+                collection: "kv".into(),
+                range_id: 3,
+                applied_epoch: 2,
+                applied_term: 7,
+                applied_lsn: 20,
+            }],
+            ..Default::default()
+        };
+        let observe = |when, reply: &SupervisorHeartbeatReply| {
+            sup.tracker
+                .lock()
+                .record_peer_watermarks("b", when, 7, reply);
+        };
+        let proof =
+            |epoch| sup.peer_promotion_watermark("b", "kv", 3, epoch, Duration::from_secs(10));
+        let now = Instant::now();
+        observe(now - Duration::from_secs(11), &reply);
+        assert_eq!(proof(2), None);
+        observe(now - Duration::from_secs(1), &reply);
+        assert_eq!(proof(2), Some((7, 20)));
+        assert_eq!(proof(3), None);
+        let old = reply.clone();
+        reply.peer_range_watermarks.clear();
+        observe(now, &reply);
+        observe(now - Duration::from_millis(1), &old);
+        assert_eq!(proof(2), None);
+        assert!(sup.peer_range_watermarks().is_empty());
     }
 
     #[tokio::test]
