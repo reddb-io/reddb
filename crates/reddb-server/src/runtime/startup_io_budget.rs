@@ -338,15 +338,12 @@ fn embedded_startup_bounds_snapshot_reads() {
         runtime
             .execute_query("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
-        // Repeated text collapses to a single payload in a compressed snapshot.
         for id in 0..32 {
+            let payload = Value::text(embedded_fixture_payload(id));
             runtime
                 .execute_query_with_params(
                     "INSERT INTO startup_rows (id, payload) VALUES ($1, $2)",
-                    &[
-                        Value::Integer(id),
-                        Value::text(embedded_fixture_payload(id)),
-                    ],
+                    &[Value::Integer(id), payload],
                 )
                 .unwrap();
         }
