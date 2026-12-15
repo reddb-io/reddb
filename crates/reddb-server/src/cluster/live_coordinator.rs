@@ -1047,6 +1047,7 @@ pub struct LiveClusterCoordinator {
     reconcile_in_progress: AtomicBool,
     /// Timestamp (ms since `booted_at`) of the last reconciliation pass.
     last_reconcile_ms: AtomicU64,
+    repair_cursor: AtomicU64,
     /// Tracks when a live hot-mirror first fell behind its owner so transient
     /// in-flight writes never trigger unnecessary snapshot backfills while
     /// stalled/rejoined replicas are healed promptly.
@@ -1122,6 +1123,7 @@ impl LiveClusterCoordinator {
             active_backfills: Mutex::new(BTreeSet::new()),
             reconcile_in_progress: AtomicBool::new(false),
             last_reconcile_ms: AtomicU64::new(0),
+            repair_cursor: AtomicU64::new(0),
             lag_first_seen: Mutex::new(HashMap::new()),
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
             healed_ranges_total: AtomicU64::new(0),
@@ -2856,7 +2858,7 @@ impl LiveClusterCoordinator {
         let peer_wms = self.supervisor.peer_range_watermarks();
         let local_wms = self.range_watermarks.read().clone();
 
-        let ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
+        let mut ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
         if ranges.is_empty() {
             if self.supervisor.inventory_id().is_some() {
                 self.reconcile_membership(&live_set).await;
@@ -2894,10 +2896,28 @@ impl LiveClusterCoordinator {
             },
         }
         const MAX_REPAIRS_PER_PASS: usize = 8;
+        // Fill vacant slots before refreshing existing mirrors. Otherwise a
+        // second failure can leave no destination for quorum writes at all.
+        ranges.sort_by_key(|range| {
+            let target = range
+                .placement()
+                .replication_factor()
+                .min(live_data_ids.len());
+            range.hot_mirror_replicas().len() + 1 >= target
+        });
+        // A permanently failing first page must not starve later ranges.
+        // Only one reconciliation runs at a time. This cursor is a scheduling
+        // hint, never evidence of ownership or a completed transfer.
+        let cursor = self.repair_cursor.swap(0, Ordering::Relaxed) as usize;
+        let start = if cursor < ranges.len() { cursor } else { 0 };
         let mut repairs = Vec::new();
         let term = self.supervisor.current_term();
-        for range in ranges {
-            if repairs.len() >= MAX_REPAIRS_PER_PASS || !self.supervisor.is_control_leader() {
+        for (index, range) in ranges.into_iter().enumerate().skip(start) {
+            if repairs.len() >= MAX_REPAIRS_PER_PASS {
+                self.repair_cursor.store(index as u64, Ordering::Relaxed);
+                break;
+            }
+            if !self.supervisor.is_control_leader() {
                 break;
             }
             let coll_name = range.collection().as_str().to_string();
