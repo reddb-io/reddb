@@ -4,9 +4,6 @@
 @import url("./vendor/design-system/density-spacious.css");
 
 :root {
-  --ink: var(--reddb-color-ink);
-  --muted: var(--reddb-color-neutral-600);
-  --line: var(--reddb-color-border-subtle);
   --accent: var(--reddb-color-red-700);
   --mono: var(--reddb-font-family-mono);
   --rail: 4.75rem;
@@ -17,16 +14,16 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
-  --ink: var(--reddb-color-foreground, var(--reddb-color-ink));
-  --muted: var(--reddb-color-ink-muted, var(--reddb-color-neutral-600));
-  --line: var(--reddb-color-elevation-base-border, var(--reddb-color-border-subtle));
-  --page: var(--reddb-color-elevation-base-surface, white);
-  --subtle: var(--reddb-color-elevation-sunken-surface, var(--reddb-color-paper));
+  --ink: var(--reddb-color-foreground);
+  --muted: var(--reddb-color-ink-muted);
+  --line: var(--reddb-color-elevation-base-border);
+  --page: var(--reddb-color-elevation-base-surface);
+  --subtle: var(--reddb-color-elevation-sunken-surface);
   margin: 0; color: var(--ink); background: var(--page); font: 1rem/1.55 var(--reddb-font-family-sans); }
 body[data-color-scheme="dark"] { color-scheme: dark; --accent: var(--reddb-color-red-300); }
 a { color: inherit; text-underline-offset: .2em; }
 a:hover { color: var(--accent); }
-:focus-visible { outline: 3px solid var(--reddb-color-blue-600); outline-offset: 2px; }
+:focus-visible { outline: 3px solid var(--reddb-color-focus); outline-offset: 2px; }
 button, textarea, input { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: .65; cursor: wait; }
@@ -42,15 +39,15 @@ button { background: transparent; border: 0; }
 .brand img { display: block; }
 .top-actions { justify-self: end; gap: 1rem; white-space: nowrap; font-size: .88rem; }
 .repo-link { display: inline-grid; place-items: center; min-width: 2.75rem; min-height: 2.75rem; }
-.console-toggle { border-radius: .4rem; background: var(--reddb-color-neutral-900); color: white; padding: .45rem .85rem; gap: .65rem; font-weight: 600; }
+.console-toggle { border-radius: .4rem; background: var(--ink); color: var(--page); padding: .45rem .85rem; gap: .65rem; font-weight: 600; }
 .console-toggle:hover { background: var(--accent); }
 .rail { position: sticky; z-index: 4; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); }
 nav.rail { width: var(--rail); display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--subtle); border-right: 1px solid var(--line); }
 .rail a { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: .3rem; min-height: 3.8rem; border-radius: .45rem; color: var(--muted); font-size: .7rem; text-decoration: none; font-weight: 600; }
 /* Let the native rail size the column and stretch its shadow wrapper to the available height. */
 div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content; }
-.rail a:hover, .nav-group a:hover { background: var(--reddb-color-neutral-100); }
-.rail .selected { color: var(--accent); background: var(--reddb-color-red-100); }
+.rail a:hover, .nav-group a:hover { background: var(--reddb-color-state-hover); }
+.rail .selected { color: var(--accent); background: var(--reddb-color-state-selected); }
 .workspace { min-height: calc(100dvh - var(--top)); padding-bottom: var(--bar); display: grid; grid-template-columns: max-content max-content minmax(0,1fr); align-items: start; }
 .sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); overflow-y: auto; overscroll-behavior: contain; }
 .sidebar:not(.native-panel) { grid-column: 2; width: var(--sidebar); border-right: 1px solid var(--line); padding: 1.25rem 1rem; background: var(--subtle); }
@@ -58,7 +55,7 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .nav-group { margin-top: 1.3rem; }
 .nav-group h3 { margin: 0 0 .4rem; font: 600 .69rem var(--mono); text-transform: uppercase; color: var(--muted); letter-spacing: .045em; }
 .nav-group a { display: block; padding: .36rem .6rem; border-radius: .25rem; font-size: .87rem; text-decoration: none; }
-.nav-group a[aria-current] { color: var(--accent); background: var(--reddb-color-red-100); font-weight: 600; }
+.nav-group a[aria-current] { color: var(--accent); background: var(--reddb-color-state-selected); font-weight: 600; }
 .reader.guide { --sidebar: 16rem; }
 main { grid-column: 3; min-width: 0; }
 .reading { max-width: 52rem; margin: 0 auto; padding: var(--reddb-spatial-inset-lg) clamp(1.25rem, 3.5vw, var(--reddb-spatial-section-inset)) 2rem; }
@@ -112,7 +109,7 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
 :is([data-route-lab], [data-fare-transaction]) :is(select, input) { color: var(--ink); background: var(--subtle); border: 1px solid var(--line); border-radius: .25rem; padding: .4rem; font: inherit; }
 [data-fare-transaction] fieldset { align-items: end; }
 [data-fare-transaction] button { border: 1px solid var(--line); border-radius: .35rem; padding: .4rem .65rem; font-size: .85rem; font-weight: 600; }
-[data-fare-transaction] button:enabled:hover { background: var(--reddb-color-red-100); }
+[data-fare-transaction] button:enabled:hover { background: var(--reddb-color-state-hover); }
 [data-fare-transaction] button:disabled { cursor: default; }
 table { border-collapse: collapse; font-size: .85rem; text-align: left; }
 th, td { padding: .45rem .65rem; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -156,7 +153,7 @@ th { background: var(--subtle); }
   .sidebar { position: fixed; z-index: 3; height: calc(100dvh - var(--top) - var(--dock)); }
   .section-picker { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .25rem; margin-block: 1rem; }
   .section-picker a { display: flex; align-items: center; gap: .4rem; min-height: 2.75rem; padding-inline: .4rem; font-size: .84rem; text-decoration: none; }
-  .section-picker .selected { background: var(--reddb-color-red-100); }
+  .section-picker .selected { background: var(--reddb-color-state-selected); }
   nav.rail { overflow-x: auto; }
   nav.rail a { min-width: 4.5rem; }
   .sidebar { width: min(23rem,100%); box-shadow: 1rem 0 2rem #07080a18; }

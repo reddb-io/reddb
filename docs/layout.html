@@ -7,6 +7,7 @@
   <title>{{title}}</title>
   <link rel="icon" href="{{root}}vendor/design-system/reddb-symbol-color.svg" type="image/svg+xml">
   <link rel="stylesheet" href="{{root}}docs.css">
+  <link rel="stylesheet" href="{{root}}appearance.css">
   {{pageStyles}}
   {{legacy}}
   <script type="module" src="{{root}}workspace.js"></script>
@@ -15,6 +16,21 @@
   <script type="module" src="{{root}}browser/docs-ui.js"></script>
 </head>
 <body data-theme="application" data-color-scheme="light" class="{{pageClass}}" data-density="{{density}}" data-root="{{root}}">
+  <script>
+    // Restore explicit choices before the first paint, including on offline pages.
+    try {
+      const body = document.body.dataset
+      const theme = localStorage.getItem('reddb-docs-theme')
+      const density = localStorage.getItem('reddb-docs-density')
+      if (['system', 'light', 'dark'].includes(theme)) {
+        body.themeChoice = theme
+        body.colorScheme = theme === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme
+      }
+      if (['tiny', 'compact', 'comfortable', 'spacious'].includes(density)) {
+        body.density = density
+      }
+    } catch { /* Storage may be disabled. Keep the page defaults. */ }
+  </script>
   <a class="skip" href="#content">Skip to content</a>
   <header class="topbar" data-density="comfortable">
     <a class="brand" href="{{root}}" aria-label="RedDB documentation home"><img src="{{root}}vendor/design-system/reddb-horizontal-color.svg" alt="RedDB" width="98"><span>Docs</span></a>
