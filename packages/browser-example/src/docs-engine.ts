@@ -34,10 +34,29 @@ function databaseWorker() {
   return new RedDBWorker()
 }
 
-async function openFile(name: string, backup?: Uint8Array) {
+async function openFile(name: string, backup?: Uint8Array, report?: Progress) {
   const worker = databaseWorker()
-  try { return await openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes }) }
-  catch (error) { worker.terminate(); throw error }
+  let slow: number | undefined
+  let timeout: number | undefined
+  try {
+    const opening = openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes })
+    if (!name.startsWith('reddb-docs-samples-')) return await opening
+    slow = window.setTimeout(() => {
+      report?.('Opening the airport database… This can take up to two minutes.')
+    }, 5000)
+    const stalled = new Promise<never>((_, reject) => {
+      timeout = window.setTimeout(() => {
+        reject(new Error('The local database did not respond within two minutes. Try again.'))
+      }, 120000)
+    })
+    return await Promise.race([opening, stalled])
+  } catch (error) {
+    worker.terminate()
+    throw error
+  } finally {
+    window.clearTimeout(slow)
+    window.clearTimeout(timeout)
+  }
 }
 
 async function prepareFile(db: Database, name: string, report?: Progress) {
@@ -92,21 +111,36 @@ async function downloadSample(report?: Progress) {
   throw new Error('Could not download the airport sample. Check your connection and try again.')
 }
 
+async function prepareExample(db: Database, name: string, report?: Progress) {
+  try {
+    report?.('Preparing local collections…')
+    await prepareFile(db, name, report)
+    remember(name)
+    return db
+  } catch (error) { await db.close(); throw error }
+}
+
 async function installSample(names: string[], report?: Progress) {
   const backup = await downloadSample(report)
   report?.('Creating your local database…')
-  for (let slot = 1; ; slot++) {
+  // Other tabs can claim an unused name after we list the existing files.
+  const existing = new Set(names)
+  let conflicts = 0
+  for (let slot = 1; conflicts < 3; slot++) {
     const name = 'reddb-docs-samples-v1-' + slot
-    if (names.includes(name)) continue
-    try {
-      const db = await openFile(name, backup)
-      try { await prepareFile(db, name, report) } catch (error) { await db.close(); throw error }
-      remember(name)
-      return db
-    } catch (error) {
-      if (!(error instanceof BrowserError && ['DATABASE_EXISTS', 'FILE_BUSY'].includes(error.code))) throw error
+    if (existing.has(name)) continue
+    let db: Database
+    try { db = await openFile(name, backup, report) }
+    catch (error) {
+      if (error instanceof BrowserError && ['DATABASE_EXISTS', 'FILE_BUSY'].includes(error.code)) {
+        conflicts++
+        continue
+      }
+      throw error
     }
+    return prepareExample(db, name, report)
   }
+  throw new Error('Could not create a local database. Check whether another tab is creating a database and try again.')
 }
 
 async function openExample(report?: Progress, create = false) {
@@ -118,7 +152,7 @@ async function openExample(report?: Progress, create = false) {
   for (const name of candidates) {
     report?.('Connecting to your local database…')
     let db: Database
-    try { db = await openFile(name) }
+    try { db = await openFile(name, undefined, report) }
     catch (error) {
       if (!(error instanceof BrowserError)) throw error
       if (error.code === 'DATABASE_NOT_FOUND') continue
@@ -134,14 +168,9 @@ async function openExample(report?: Progress, create = false) {
         throw new Error('This database is open in another tab. Close that tab and reconnect.')
       }
       report?.('Connecting to your local database…')
-      db = await openFile(name)
+      db = await openFile(name, undefined, report)
     }
-    try {
-      report?.('Preparing local collections…')
-      await prepareFile(db, name, report)
-      remember(name)
-      return db
-    } catch (error) { await db.close(); throw error }
+    return prepareExample(db, name, report)
   }
   if (create) return installSample(names, report)
   throw new SampleRequired(busyFile ? 'Your other local database is open in another tab.' : '')
