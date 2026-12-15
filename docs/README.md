@@ -20,6 +20,8 @@ The reader renders each text column with `Prose` at build time. Use ordinary bol
 
 Use `<blockquote cite="..." data-source="...">` for a sourced quotation. For a standalone note, use `<aside data-note="warning" title="..."><p>...</p></aside>` or a Markdown quote starting with `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`. These render as `Callout`. Keep warnings visible. Only optional material such as the REST request snippet should collapse. Use `Alert` for feedback after a user action.
 
+For a runnable type example, put a fenced block with the info string `sql run Read a departure in UTC` under the type's level-two heading. Put one read-only scalar query in the block and wrap the expected result in `<mark>` in the preceding paragraph. The reader test runs each query, checks the result against that text and watches for unexpected sample downloads. Use ordinary SQL fences and explicit setup instructions for examples that write data or require a server.
+
 ## Flight directory
 
 The documentation sample opens a browser-owned RedDB file with the full flight network. The itinerary and graph guides read directed edges from the local `flight_network` graph. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)

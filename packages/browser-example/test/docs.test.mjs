@@ -502,16 +502,48 @@ test('collection tour and type index lead to the corresponding examples', async 
     const index = page.locator('.type-index')
     assert.equal(await index.locator('h3').count(), 4)
     const links = await index.locator('a').evaluateAll(anchors => anchors.map(a => a.href))
+    const typeLinks = links.filter(href => new URL(href).hash)
+    assert.equal(new Set(typeLinks).size, 54)
     for (const slug of families.types) {
       const path = url + 'types/' + slug + '/'
       assert.ok(links.includes(path), path)
       await page.goto(path)
       await page.locator('#in-practice').waitFor()
       for (const link of links.filter(href => href.startsWith(path + '#'))) {
-        assert.equal(await page.locator(new URL(link).hash).count(), 1, link)
+        const heading = page.locator(new URL(link).hash)
+        const pair = page.locator('.reader-pair').filter({ has: heading })
+        assert.equal(await pair.count(), 1, link)
+        assert.ok(await pair.locator('mark[data-highlight]').count(), link)
+        assert.ok(await pair.locator('code.language-sql').count(), link)
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), path)
     }
+  } finally { await page.close() }
+})
+
+test('individual type examples return the highlighted results without the airport sample', async () => {
+  const page = await browser.newPage()
+  const downloads = []
+  page.on('request', request => {
+    if (/flight-sample|flight-directory-/.test(request.url())) downloads.push(request.url())
+  })
+  try {
+    const examples = new Set()
+    for (const slug of families.types) {
+      await page.goto(url + 'types/' + slug + '/')
+      for (const pair of await page.locator('.reader-pair:has([data-example^="type-"])').all()) {
+        const type = await pair.locator('h2').innerText()
+        const expected = await pair.locator('mark[data-highlight]').innerText()
+        await pair.locator('[data-run]').click()
+        await finished(page)
+        const values = await cells(page)
+        assert.ok(values.some(value => value.includes(expected)), type + ' expected ' + expected + ' in ' + JSON.stringify(values))
+        await page.keyboard.press('Escape')
+        examples.add(type)
+      }
+    }
+    assert.equal(examples.size, 50)
+    assert.deepEqual(downloads, [])
   } finally { await page.close() }
 })
 
@@ -530,7 +562,7 @@ test('published reference pages execute their own examples, including stored and
     assert.equal(await page.locator('#sidebar').count(), path ? 1 : 0, path)
     assert.equal(await page.locator('[data-explore]').count(), path ? 1 : 0, path)
     assert.equal(await page.locator('#docs-tools').count(), path ? 1 : 0, path)
-    for (const button of await page.locator('[data-run]').all()) {
+    for (const button of await page.locator('[data-example]:not([data-example^="type-"]) [data-run]').all()) {
       await button.click()
       await finished(page)
       const values = await cells(page)
@@ -1973,7 +2005,7 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   await rail.getByRole('button', { name: 'Contents' }).click()
   await page.locator('.section-picker').getByRole('link', { name: 'Types' }).click()
   await page.getByRole('navigation', { name: 'Documentation menu' }).getByRole('link', { name: 'Geo Types' }).click()
-  await page.locator('[data-run]').click()
+  await page.locator('[data-example=coordinates] [data-run]').click()
   await finished(page)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
   await closeExplorer(page)

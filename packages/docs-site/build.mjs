@@ -86,14 +86,13 @@ function pagePath(id) {
   return routeById.get(id)
 }
 
-function example(id) {
-  const [name, sql, trips] = examples[id]
+function example(id, [name, sql, trips] = examples[id]) {
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
   const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
   const buttons = trips ? trips.map(([label, from, to]) =>
     `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
     : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div>${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${escape(name)}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div>${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
@@ -166,7 +165,12 @@ for (const page of pages) {
     }
   } else {
     const slugs = new Set()
+    let sectionId
     const md = new Marked({ renderer: {
+      code({ lang, text }) {
+        if (!lang?.startsWith('sql run ')) return false
+        return example('type-' + sectionId, [lang.slice(8), text])
+      },
       blockquote({ tokens }) {
         const body = this.parser.parse(tokens)
         const alert = /^<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s+/.exec(body)
@@ -178,6 +182,7 @@ for (const page of pages) {
         let id = base
         for (let i = 1; slugs.has(id); i++) id = base + '-' + i
         slugs.add(id)
+        if (depth === 2) sectionId = id
         return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>`
       },
     }, walkTokens(token) {
@@ -200,10 +205,11 @@ for (const page of pages) {
       : 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
     const companion = guide ? editorial({
       kind: 'callout', tone: 'info', title: 'Try it',
-      html: '<p>' + note.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html })) + '</p>',
+      html: '<p>' + note + '</p>',
     }) : '<p class="companion">' + note + '</p>'
     article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + practice + companion
       + example(id) + md.parse(reference)
+    article = article.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html }))
     article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
