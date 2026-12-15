@@ -19,6 +19,21 @@ pub(super) struct RangeWriteState {
 }
 
 impl RangeWriteState {
+    pub(super) fn required_acks(
+        range: &RangeOwnership,
+        policy: CommitPolicy,
+        destinations: usize,
+    ) -> usize {
+        // The owner contributes one vote. Losing a mirror during failover
+        // must not shrink the configured majority. Archives cannot vote.
+        match policy {
+            CommitPolicy::Local => 0,
+            CommitPolicy::AckN(n) => n as usize,
+            CommitPolicy::Quorum => range.placement().replication_factor() / 2,
+            CommitPolicy::RemoteWal => destinations,
+        }
+    }
+
     pub(super) fn targets(
         &mut self,
         coord: &LiveClusterCoordinator,
@@ -40,14 +55,7 @@ impl RangeWriteState {
                 addrs.push(peer.grpc_addr.clone());
             }
         }
-        // The owner contributes one vote. Losing a mirror during failover
-        // must not shrink the configured majority. Archives cannot vote.
-        let mut needed = match policy {
-            CommitPolicy::Local => 0,
-            CommitPolicy::AckN(n) => n as usize,
-            CommitPolicy::Quorum => range.placement().replication_factor() / 2,
-            CommitPolicy::RemoteWal => addrs.len(),
-        };
+        let mut needed = Self::required_acks(range, policy, addrs.len());
         self.include_pending(range.version().value(), &mut addrs, &mut needed);
         addrs.retain(|addr| !same_grpc_authority(addr, &coord.config.grpc_advertise_addr));
         if needed > addrs.len() {

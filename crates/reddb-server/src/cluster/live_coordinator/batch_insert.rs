@@ -159,19 +159,42 @@ impl LiveClusterCoordinator {
         Ok(groups)
     }
 
-    // A connection failure after dispatch is ambiguous. Keep the first attempt
-    // together during a known outage, even for DO NOTHING: a failed mirror wait
-    // after local execution would otherwise lose the affected count on retry.
-    fn owners_reachable(&self, groups: &BatchGroups, deadline: Instant) -> RedDBResult<bool> {
+    // Only the owner can test its path to the required mirrors. An ingress
+    // may be unable to contact a mirror even when the owner can still commit.
+    pub(super) fn degraded_write_peers(
+        &self,
+        coll: &CollectionId,
+        id: RangeId,
+        epoch: OwnershipEpoch,
+        policy: CommitPolicy,
+    ) -> Vec<NodeIdentity> {
+        let catalog = self.catalog.read();
+        let Some(range) = catalog.range(coll, id) else {
+            return Vec::new();
+        };
+        let mirrors = range.hot_mirror_replicas();
+        if range.owner() != &self.local_identity
+            || range.epoch() != epoch
+            || mirrors.len() + 1 >= range.placement().replication_factor()
+            || RangeWriteState::required_acks(range, policy, mirrors.len()) != mirrors.len()
+        {
+            return Vec::new();
+        }
+        mirrors.to_vec()
+    }
+
+    pub(super) fn peers_reachable(
+        &self,
+        peers: impl IntoIterator<Item = NodeIdentity>,
+        deadline: Instant,
+    ) -> RedDBResult<bool> {
         self.block_on_cluster(async {
             let mut set = JoinSet::new();
-            let mut previous = None;
-            for (owner, _, _) in groups.keys() {
-                if owner == &self.local_identity || previous == Some(owner) {
+            for id in peers {
+                if id == self.local_identity {
                     continue;
                 }
-                previous = Some(owner);
-                let Some(peer) = self.peer_info(&node_id_from_identity(owner)) else {
+                let Some(peer) = self.peer_info(&node_id_from_identity(&id)) else {
                     return false;
                 };
                 let supervisor = Arc::clone(&self.supervisor);
@@ -220,11 +243,23 @@ impl LiveClusterCoordinator {
                     };
                     return Err(RedDBError::Query(reason.into()));
                 }
-                if !uncertain && !self.owners_reachable(&groups, end)? {
+                // Keep a known outage from splitting a first attempt. A retry
+                // only probes the owners of the remaining fragments.
+                let owners: BTreeSet<_> =
+                    groups.keys().map(|(owner, _, _)| owner.clone()).collect();
+                if !self.peers_reachable(owners, end)? {
                     std::thread::sleep(Duration::from_millis(40));
                     self.sync_from_supervisor_log();
-                    self.wait_for_admission(deadline)?;
-                    groups = self.group_insert(coll, keys, 0..keys.len())?;
+                    self.wait_for_admission(deadline).map_err(|err| {
+                        if uncertain {
+                            RedDBError::Query(FORWARD_UNCERTAIN.into())
+                        } else {
+                            err
+                        }
+                    })?;
+                    let mut pending: Vec<_> = groups.into_values().flatten().collect();
+                    pending.sort_unstable();
+                    groups = self.group_insert(coll, keys, pending)?;
                     continue;
                 }
             }

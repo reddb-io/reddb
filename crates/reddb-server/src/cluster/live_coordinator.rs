@@ -5537,6 +5537,23 @@ impl LiveClusterCoordinator {
             return Ok(result);
         }
 
+        // Replaying a keyed fragment while its only quorum partner is
+        // offline advances the owner LSN on each attempt and can outrun a
+        // replacement snapshot. Probe before taking any write lock. Actual
+        // admission and mirror ACKs are still required under the owner fence.
+        if self.supervisor.inventory_id().is_some() {
+            let policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
+            let peers = self.degraded_write_peers(coll_id, range_id, epoch, policy);
+            if !peers.is_empty()
+                && !self.peers_reachable(
+                    peers,
+                    Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                )?
+            {
+                return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
+            }
+        }
+
         self.execute_local_range_write(
             coll_id,
             shard_key,
@@ -11435,6 +11452,31 @@ mod tests {
         });
 
         (coord, r0, r1)
+    }
+
+    #[test]
+    fn only_the_owner_probes_required_mirrors_during_recovery() {
+        let (coord, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let mirror = node_identity_for_id("node-3");
+        let peers = |r: &RangeOwnership, policy| {
+            coord.degraded_write_peers(r.collection(), r.range_id(), r.epoch(), policy)
+        };
+        let apply = |r: &RangeOwnership| {
+            coord.apply_range_updates_batch(vec![WireRangeOwnership::from_range(r)]);
+        };
+        let remote = range.update_replicas(vec![mirror.clone()]);
+        apply(&remote);
+        assert!(peers(&remote, CommitPolicy::Quorum).is_empty());
+
+        let local = remote.transfer_to(coord.local_identity.clone(), [mirror.clone()]);
+        apply(&local);
+        assert_eq!(peers(&local, CommitPolicy::Quorum), [mirror.clone()]);
+        assert!(peers(&local, CommitPolicy::Local).is_empty());
+        assert!(peers(&remote, CommitPolicy::Quorum).is_empty());
+
+        let restored = local.update_replicas([mirror, node_identity_for_id("node-2")]);
+        apply(&restored);
+        assert!(peers(&restored, CommitPolicy::Quorum).is_empty());
     }
 
     #[tokio::test]
