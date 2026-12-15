@@ -14,6 +14,11 @@ Serve `cloud.json` separately at the documentation root, over HTTPS. Every
 value in this file is visible to visitors. Use only public endpoints and a
 public OAuth client. Keep credentials and private addresses out of the site.
 
+For GitHub Pages, set the repository variable `REDDB_DOCS_CLOUD_PUBLIC_JSON`
+to the public JSON below with the deployment's values, then run **Deploy
+Documentation** on `main` without a release tag. Clear the variable and
+rebuild to disable sign-in. Only the Pages artifact receives the JSON.
+
 ```json
 {
   "issuer": "https://login.example.com",
