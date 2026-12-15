@@ -62,7 +62,7 @@ async function ready(page) {
 }
 
 async function response(page) {
-  return JSON.parse(await page.locator('#query-result code').textContent())
+  return JSON.parse(await page.locator('#query-result code').filter({ hasText: /^\s*\{/ }).textContent())
 }
 
 async function execute(page, sql, fails = false, parameters = []) {

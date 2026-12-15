@@ -22,8 +22,10 @@ async function localRest(event, url) {
   if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) return fail(405, 'Unsupported method')
   if (url.href.length > 4608) return fail(414, 'URL too long')
   let text = ''
-  if (body) {
-    const reader = body.getReader()
+  // Firefox exposes the uploaded bytes through blob() but can omit Request.body.
+  if (method !== 'GET') {
+    const stream = body ?? (await event.request.blob()).stream()
+    const reader = stream.getReader()
     const decoder = new TextDecoder('utf-8', { fatal: true })
     let bytes = 0
     try {
