@@ -64,7 +64,7 @@ on
 # --- ADR 0066: a nested SET may not introduce a reserved envelope name ----
 
 statement error reserved
-UPDATE events SET kind = 'nope' WHERE name = 'login'
+UPDATE events SET rkind = 'nope' WHERE name = 'login'
 
 # --- Setting a path through a scalar fails with a clear error --------------
 

@@ -360,9 +360,7 @@ pub(super) fn graph_insert_returning_snapshots(
         .filter_map(|id| manager.get(*id))
         .filter_map(|entity| {
             let mut record = runtime_any_record_from_entity_ref(&entity)?;
-            let col_val = Value::text(collection.to_string());
-            record.set_arc(sys_key_rcollection(), col_val.clone());
-            record.set_arc_if_absent(sys_key_collection(), col_val);
+            super::record_search::set_source_collection(&mut record, collection);
             Some(record)
         })
         .map(|record| {
@@ -389,7 +387,8 @@ pub(super) fn graph_update_returning_snapshots(
         .into_iter()
         .flatten()
         .filter_map(|entity| runtime_any_record_from_entity_ref(&entity))
-        .map(|record| {
+        .map(|mut record| {
+            super::record_search::set_source_collection(&mut record, collection);
             record
                 .iter_fields()
                 .map(|(key, value)| (key.as_ref().to_string(), value.clone()))
