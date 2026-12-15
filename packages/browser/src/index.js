@@ -395,6 +395,7 @@ function databaseMethods(client) {
       delete: (name) => client.call('vaultDelete', { name }),
     },
     ...runtimeMethods(client),
+    inTransaction: () => client.call('inTransaction'),
     catalog: () => client.call('catalog'),
     readQuery(sql, params, scopes) {
       if (typeof sql !== 'string' || !Array.isArray(params) || params.length > MAX_QUERY_PARAMETERS || !Array.isArray(scopes) || scopes.length > 64) return Promise.reject(new BrowserError('INVALID_ARGUMENT', 'Expected SQL, parameters and at most 64 inspection scopes'))

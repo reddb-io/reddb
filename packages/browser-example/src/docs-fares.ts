@@ -31,8 +31,8 @@ export function serveFareRequests(event: MessageEvent) {
     .finally(() => port.close())
 }
 
-export async function prepareFareWorker() {
-  if (!navigator.serviceWorker) throw new Error('This browser requires service workers on HTTPS or localhost for the fare API.')
+export async function prepareLabWorker() {
+  if (!navigator.serviceWorker) throw new Error('This browser requires service workers on HTTPS or localhost for the local API.')
   const worker = new URL('./fare-api-worker.js', document.baseURI).href
   if (navigator.serviceWorker.controller?.scriptURL === worker) return
   const registration = await navigator.serviceWorker.register(worker, { scope: './' })
@@ -46,7 +46,7 @@ export async function prepareFareWorker() {
       }
       const check = () => {
         if (navigator.serviceWorker.controller?.scriptURL === worker) { clean(); resolve() }
-        else if (installing?.state === 'redundant') { clean(); reject(new Error('Could not download the offline fare lab.')) }
+        else if (installing?.state === 'redundant') { clean(); reject(new Error('Could not download the offline lab.')) }
       }
       const timer = setTimeout(() => { clean(); reject(new Error('The local API could not take control of this page.')) }, 120000)
       installing?.addEventListener('statechange', check)
@@ -57,7 +57,7 @@ export async function prepareFareWorker() {
 }
 
 export async function fetchFare(refresh: boolean) {
-  await prepareFareWorker()
+  await prepareLabWorker()
   // Firefox bypasses the service worker for no-store/reload requests while offline.
   return fetch(new URL('./api/latest-fare', document.baseURI), {
     headers: refresh ? { 'X-Fare-Refresh': '1' } : undefined,

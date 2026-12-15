@@ -62,7 +62,7 @@ async function ready(page) {
 }
 
 async function response(page) {
-  return JSON.parse(await page.locator('#query-result code').textContent())
+  return JSON.parse(await page.locator('#query-result code').filter({ hasText: /^\s*\{/ }).textContent())
 }
 
 async function execute(page, sql, fails = false, parameters = []) {
@@ -87,6 +87,42 @@ async function transaction(page, command, fails = false) {
 }
 
 for (const [name, browser] of Object.entries({ chromium, firefox })) {
+  test(`${name}: local REST shares the SQL file and protects active transactions`, { timeout: 180000 }, async () => {
+    const instance = await browser.launch()
+    try {
+      const page = await instance.newPage()
+      await ready(page)
+      const tab = label => page.getByRole('tab', { name: label, exact: true }).click()
+      const publish = page.getByRole('button', { name: 'Publicar localmente', exact: true })
+      await transaction(page, 'BEGIN')
+      await preset(page, 'Inserir')
+      await tab('REST')
+      await publish.click()
+      await page.getByText(/Use COMMIT ou ROLLBACK antes de publicar/).waitFor()
+      await tab('JSON')
+      await transaction(page, 'COMMIT')
+      await tab('REST')
+      await publish.click()
+      await page.locator('[data-rest-response]').filter({ hasText: 'Minha nota offline' }).waitFor()
+      await page.getByText('PATCH', { exact: true }).click()
+      await page.locator('#rest-body').fill('{"body":"REST edit"}')
+      await page.getByRole('button', { name: 'Enviar PATCH' }).click()
+      await page.locator('[data-rest-response]').filter({ hasText: /^(200|204) PATCH/ }).waitFor()
+      await tab('JSON')
+      assert.deepEqual((await preset(page, 'Ler')).rows, [[1, 'REST edit']])
+      await execute(page, "UPDATE notes SET body = 'SQL edit' WHERE id = 1")
+      assert.deepEqual(await page.evaluate(async () => (await fetch('/rest/v1/notes/1')).json()), { id: 1, body: 'SQL edit' })
+      await transaction(page, 'BEGIN')
+      assert.equal(await page.evaluate(async () => (await fetch('/rest/v1/notes')).status), 409)
+      await transaction(page, 'ROLLBACK')
+      await page.reload()
+      await page.waitForFunction(() => !document.querySelector('#execute').disabled)
+      await tab('JSON')
+      assert.deepEqual((await response(page)).rows, [[1, 'SQL edit']])
+      assert.equal(await page.evaluate(async () => (await fetch('/rest/v1/notes')).status), 404)
+    } finally { await instance.close() }
+  })
+
   test(`${name}: local SQL CRUD, transactions, ownership and two full offline restarts`, async () => {
     const profile = resolve(temporary, `${name}-profile`)
     let context = await browser.launchPersistentContext(profile, { headless: true })

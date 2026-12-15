@@ -63,6 +63,9 @@ pub mod runtime;
 pub mod serde_json;
 #[cfg(not(target_family = "wasm"))]
 pub mod server;
+#[cfg(target_os = "wasi")]
+#[path = "server/browser.rs"]
+mod browser_rest;
 #[cfg(not(target_family = "wasm"))]
 pub mod service_cli;
 #[cfg(not(target_family = "wasm"))]

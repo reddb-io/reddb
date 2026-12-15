@@ -4,18 +4,21 @@ import RedDBWorker from '@reddb-io/browser/worker?worker'
 import { populateFlights, seedStations } from './flight-directory'
 import { flightSampleMemoryBytes, migrateFlightModels } from './flight-models'
 import { migrateFareSeries, timestampNs } from './fare-series'
+import { stopRest } from './local-rest'
 import { explorerCollections } from './docs-collections'
 
 type Database = Awaited<ReturnType<typeof openEmbedded>>
 
-const selectionKey = 'reddb-docs-selected-database'
+const restLab = Boolean(document.querySelector('[data-rest-lab]'))
+const restName = 'reddb-docs-rest-lab'
+const selectionKey = restLab ? 'reddb-docs-rest-selected' : 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
 let database: Database | undefined
 let scalar: Runtime | undefined
 let selected = ''
 try {
   const saved = sessionStorage.getItem(selectionKey) ?? ''
-  if (docsName.test(saved)) selected = saved
+  if (allowedFile(saved)) selected = saved
 } catch {}
 
 export function databaseName() { return selected }
@@ -27,8 +30,12 @@ function remember(name: string) {
   try { sessionStorage.setItem(selectionKey, name) } catch {}
 }
 
+function allowedFile(name: string) {
+  return docsName.test(name) || (restLab && name === restName)
+}
+
 function offlineLab() {
-  return document.querySelector('[data-fare-request], [data-example=itinerary]')
+  return restLab || document.querySelector('[data-fare-request], [data-example=itinerary]')
 }
 
 function databaseWorker() {
@@ -43,7 +50,9 @@ async function openFile(name: string, backup?: Uint8Array, report?: Progress) {
   let slow: number | undefined
   let timeout: number | undefined
   try {
-    const opening = openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes })
+    const opening = name === restName
+      ? openEmbedded({ name, worker, create: true, initialSql: ['CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)'] })
+      : openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes })
     if (!name.startsWith('reddb-docs-samples-')) return await opening
     slow = window.setTimeout(() => {
       report?.('Opening the airport database… This can take up to two minutes.')
@@ -64,6 +73,7 @@ async function openFile(name: string, backup?: Uint8Array, report?: Progress) {
 }
 
 async function prepareFile(db: Database, name: string, report?: Progress) {
+  if (name === restName) return
   const names = new Set((await db.query('SHOW COLLECTIONS')).rows.map(row => row[0]))
   const hadPrices = names.has('flight_prices')
   if (hadPrices) await migrateFareSeries(db, names)
@@ -155,6 +165,7 @@ async function openExample(report?: Progress, create = false) {
   report?.('Checking for a local database…')
   const names = await files()
   if (selected && !names.includes(selected)) remember('')
+  if (restLab && !selected) return prepareExample(await openFile(restName), restName, report)
   const candidates = selected ? [selected] : names
   let busyFile = false
   for (const name of candidates) {
@@ -256,7 +267,7 @@ export async function files(): Promise<string[]> {
   const names: string[] = []
   for await (const key of (directory as FileSystemDirectoryHandle & { keys(): AsyncIterable<string> }).keys()) {
     const name = key.replace(/\.rdb$/, '')
-    if (key === name + '.rdb' && docsName.test(name)) names.push(name)
+    if (key === name + '.rdb' && allowedFile(name)) names.push(name)
   }
   return names.sort()
 }
@@ -272,12 +283,13 @@ export async function databaseStats(name: string) {
 async function useFile(db: Database, name: string) {
   try { await prepareFile(db, name); await pendingFare; await database?.close() }
   catch (error) { await db.close(); throw error }
+  stopRest()
   database = db
   remember(name)
 }
 
 export async function selectFile(name: string) {
-  if (!docsName.test(name)) throw new Error('Unknown documentation database.')
+  if (!allowedFile(name)) throw new Error('Unknown documentation database.')
   if (selected !== name || !database) await useFile(await openFile(name), name)
 }
 
@@ -294,9 +306,10 @@ export async function restore(file: File) {
 }
 
 export async function deleteFile(name: string) {
-  if (!docsName.test(name) || name !== selected) throw new Error('Select the database to delete.')
+  if (!allowedFile(name) || name !== selected) throw new Error('Select the database to delete.')
   await pendingFare
   await database?.close()
+  stopRest()
   database = undefined
   // Hold the same exclusive file lock as the SDK across the removal.
   await navigator.locks.request('reddb-browser:' + name, { ifAvailable: true }, async lock => {

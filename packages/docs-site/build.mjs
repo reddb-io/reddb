@@ -27,6 +27,7 @@ const pages = [
   { path: 'reference/transactions', file: 'transactions', section: 'queries', title: 'Transactions', summary: 'Open a table transaction, read pending writes and finish with COMMIT or ROLLBACK.' },
   { path: 'reference/directed-path-edges', file: 'directed-path-edges', section: 'queries', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
   { path: 'lab', file: 'lab', section: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
+  { path: 'lab/rest', file: 'rest-lab', section: 'lab', title: 'Local REST API', summary: 'Publish a table in this tab and query it with fetch, even offline.' },
   { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
   { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
@@ -230,14 +231,16 @@ for (const [source, prefix] of [
 }
 const sharedRevision = createHash('sha256').update(template)
 for (const file of assets.sort()) sharedRevision.update(file).update(await readFile(resolve(output, file)))
-for (const scope of [lab, 'algorithms/']) {
+const restWorker = await readFile(resolve(repo, 'packages/browser-example/src/rest-worker.js'), 'utf8')
+for (const scope of [lab, 'algorithms/', 'lab/rest/']) {
   const root = relative(resolve(output, scope), output).split(sep).join('/') + '/'
   const entry = scope + 'fare-db-worker.js'
   if (scope !== lab) await writeFile(resolve(output, entry), `import '${root}browser/fare-db-worker.js'\n`)
-  const revision = sharedRevision.copy()
+  const localApi = scope === 'lab/rest/' ? restWorker : ''
+  const revision = sharedRevision.copy().update(localApi)
   const pageFiles = [scope + 'index.html', entry]
   for (const file of pageFiles) revision.update(file).update(await readFile(resolve(output, file)))
-  await writeFile(resolve(output, scope, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+  await writeFile(resolve(output, scope, worker), localApi + '\n' + template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
     .replace('__FARE_ASSETS__', JSON.stringify([...pageFiles, ...assets].map(file => root + file)))
     .replace('__SERVE_FARES__', JSON.stringify(scope === lab)))
 }
