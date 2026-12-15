@@ -2146,8 +2146,7 @@ impl LiveClusterCoordinator {
         // proposal + 1 `fsync` + 1 immediate heartbeat push (instead of N
         // sequential proposals and waiting for the next heartbeat tick).
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
-        let mut promoted_logs: Vec<(String, u64, String, String, u64, u64)> =
-            Vec::with_capacity(owned_ranges.len());
+        let mut promoted_logs = Vec::with_capacity(owned_ranges.len());
 
         for range in owned_ranges {
             let coll_name = range.collection().as_str().to_string();
@@ -2230,14 +2229,7 @@ impl LiveClusterCoordinator {
                     };
                     promoted_wire.push(WireRangeOwnership::from_range(&updated));
                     *owner_load.entry(chosen.clone()).or_default() += 1;
-                    promoted_logs.push((
-                        coll_name,
-                        rid,
-                        evidence.previous_owner.to_string(),
-                        evidence.promoted_owner.to_string(),
-                        evidence.epoch.previous.value(),
-                        evidence.epoch.new.value(),
-                    ));
+                    promoted_logs.push(evidence);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -2254,7 +2246,6 @@ impl LiveClusterCoordinator {
         if promoted_wire.is_empty() {
             return 0;
         }
-        let promoted_count = promoted_wire.len();
         let event = ClusterCatalogEvent::FailoverRanges {
             ranges: promoted_wire,
         };
@@ -2269,15 +2260,22 @@ impl LiveClusterCoordinator {
             // The supervisor already broadcasts the committed index before
             // replying. A third round would wait on the same unavailable peer.
             self.sync_from_supervisor_log();
-            for (coll_name, rid, prev, next, old_ep, new_ep) in promoted_logs {
+            // Committing the proposal does not mean every range changed.
+            // A mirror update may have consumed the same catalog version.
+            {
+                let catalog = self.catalog.read();
+                promoted_logs.retain(|entry| entry.is_current(&catalog));
+            }
+            let promoted_count = promoted_logs.len();
+            for entry in promoted_logs {
                 tracing::info!(
                     target: "reddb::cluster",
-                    collection = %coll_name,
-                    range_id = rid,
-                    previous_owner = %prev,
-                    promoted_owner = %next,
-                    old_epoch = old_ep,
-                    new_epoch = new_ep,
+                    collection = %entry.range.collection,
+                    range_id = entry.range.range_id.value(),
+                    previous_owner = %entry.previous_owner,
+                    promoted_owner = %entry.promoted_owner,
+                    old_epoch = entry.epoch.previous.value(),
+                    new_epoch = entry.epoch.new.value(),
                     batched_ranges = promoted_count,
                     "automatic hot-mirror range failover committed"
                 );
