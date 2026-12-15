@@ -27,8 +27,12 @@ function remember(name: string) {
   try { sessionStorage.setItem(selectionKey, name) } catch {}
 }
 
+function offlineLab() {
+  return document.querySelector('[data-fare-request], [data-example=itinerary]')
+}
+
 function databaseWorker() {
-  if (document.querySelector('[data-fare-request], [data-example=itinerary]')) {
+  if (offlineLab()) {
     return new Worker(new URL('./fare-db-worker.js', document.baseURI), { type: 'module' })
   }
   return new RedDBWorker()
@@ -83,6 +87,10 @@ async function prepareFile(db: Database, name: string, report?: Progress) {
   if (!hadPrices) await migrateFareSeries(db, names)
   if (names.has('fare_ticks') || names.has('flight_prices') || names.has('flight_fare_quotes')) {
     await db.cache('flight-fares').invalidate('GIG-LHR')
+  }
+  // Install offline assets only once the reader has opened a local database.
+  if (offlineLab() && !navigator.serviceWorker?.controller) {
+    void navigator.serviceWorker?.register('./fare-api-worker.js', { scope: './' }).catch(() => {})
   }
 }
 

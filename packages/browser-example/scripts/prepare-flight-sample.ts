@@ -15,7 +15,7 @@ type Seed = (db: Pick<Database, 'query'>) => Promise<void>
 export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Seed) {
   const require = createRequire(join(root, 'package.json'))
   const wasm = new URL('./src/wasm/reddb_wasm.js', pathToFileURL(require.resolve('@reddb-io/browser/package.json')))
-  const { BrowserDatabase, initSync } = await import(wasm.href)
+  const { BrowserArtifact, BrowserDatabase, initSync } = await import(wasm.href)
   initSync({ module: await readFile(new URL('reddb_wasm_bg.wasm', wasm)) })
   const temporary = await mkdtemp(join(tmpdir(), 'reddb-flight-sample-'))
   const path = join(temporary, 'sample.rdb'), fd = openSync(path, 'wx+')
@@ -50,6 +50,20 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
           })
         } finally { native.close() }
       } finally { URL.revokeObjectURL(binary) }
+
+      // The build file still contains older import checkpoints. Repack only the
+      // published snapshot, and never discard committed WAL entries.
+      const source = BrowserArtifact.open(handle, 'flight-sample')
+      let snapshot: Uint8Array | undefined
+      try {
+        if (source.readWal().length) throw new Error('The flight sample still has uncheckpointed writes')
+        snapshot = source.readSnapshot()
+      } finally { source.free() }
+      if (!snapshot) throw new Error('The flight sample has no checkpoint')
+      handle.truncate(0)
+      const compact = BrowserArtifact.create(handle, 'flight-sample', 0)
+      try { compact.checkpoint(snapshot, 0) }
+      finally { compact.free() }
     }
     return await readFile(path)
   } finally {

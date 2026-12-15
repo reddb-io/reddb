@@ -9,7 +9,7 @@
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result, type NativeType } from './docs-graph'
-  import { fetchFare, prepareFareWorker, priceHistory, serveFareRequests } from './docs-fares'
+  import { fetchFare, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
   import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
@@ -328,9 +328,6 @@
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
     if (fareLab) navigator.serviceWorker?.addEventListener('message', serveFareRequests)
-    if (fareLab || document.querySelector('[data-example=itinerary]')) {
-      void prepareFareWorker().catch(() => {})
-    }
     const examples = (event: MouseEvent) => {
       const api = (event.target as Element).closest<HTMLButtonElement>('[data-fare-request]')
       if (api) { void requestFare(api.dataset.fareRequest === 'refresh'); return }

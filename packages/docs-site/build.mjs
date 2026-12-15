@@ -218,7 +218,8 @@ for (const [source, prefix] of [
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
 ]) {
   for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue
+    // Download the sample only after confirmation. Offline labs reopen the user's OPFS file.
+    if (!entry.isFile() || entry.name.startsWith('flight-sample.rdb-')) continue
     const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
     // The Pages artifact excludes hidden files and directories.
     if (parts.every(part => !part.startsWith('.'))) assets.push(prefix + parts.join('/'))
