@@ -425,7 +425,7 @@ impl LiveClusterCoordinator {
         self.sync_from_supervisor_log();
         let collection = CollectionId::new(&req.collection).ok()?;
         let range_id = RangeId::new(req.range_id);
-        let current = |catalog: &ShardOwnershipCatalog| {
+        let current = |catalog: &ShardOwnershipCatalog, recheck: bool| {
             if req.term == 0
                 || req.target_lsn == 0
                 || self.supervisor.is_stopped()
@@ -436,9 +436,11 @@ impl LiveClusterCoordinator {
             let range = catalog.range(&collection, range_id)?;
             let wire = WireRangeOwnership::from_range(range);
             let eligible = match range.role_of(&self.local_identity) {
-                RangeRole::Replica => true,
+                RangeRole::Replica => !recheck,
                 RangeRole::NoCopy => {
-                    range.hot_mirror_replicas().len() + 2 == range.placement().replication_factor()
+                    let copies = range.hot_mirror_replicas().len() + 1;
+                    let rf = range.placement().replication_factor();
+                    (copies + 1 == rf || (recheck && copies < rf))
                         && range.compressed_archive_replicas().is_empty()
                 }
                 _ => false,
@@ -450,7 +452,11 @@ impl LiveClusterCoordinator {
                 && u32::from(wire.slot_end) == req.slot_end)
                 .then_some(wire)
         };
-        let wire = current(&self.catalog.read())?;
+        {
+            // Reject unknown ranges before allocating a range lock.
+            let catalog = self.catalog.read();
+            current(&catalog, false).or_else(|| current(&catalog, true))?;
+        }
         let start = Instant::now();
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let _guard = lock.lock();
@@ -461,14 +467,30 @@ impl LiveClusterCoordinator {
             .get(&(req.collection.clone(), req.range_id))
             .cloned()?;
         let mut state = mirror.state.lock();
-        if state.resume_epoch != Some(req.ownership_epoch)
-            || !state.pending.is_empty()
-            || state.applier.last_applied_lsn() != 0
+        // An election can interrupt the owner after a durable copy but before
+        // admission. Re-prove that exact image only outside the replica set.
+        let recheck = state.applier.last_applied_lsn() != 0;
+        let wire = current(&self.catalog.read(), recheck)?;
+        let incomplete = self.range_install_incomplete(&req.collection, req.range_id);
+        if !state.pending.is_empty() {
+            return None;
+        }
+        if recheck {
+            if incomplete
+                || state.resume_epoch.is_some()
+                || !matches!(state.snapshot, SnapshotInstall::Idle)
+                || state.last_term >= req.term
+                || state.last_epoch > req.ownership_epoch
+                || state.applier.last_applied_lsn() != req.target_lsn
+            {
+                return None;
+            }
+        } else if state.resume_epoch != Some(req.ownership_epoch)
+            || !incomplete
             || !matches!(
                 state.snapshot,
                 SnapshotInstall::Idle | SnapshotInstall::NeedsReset
             )
-            || !self.range_install_incomplete(&req.collection, req.range_id)
         {
             return None;
         }
@@ -496,6 +518,9 @@ impl LiveClusterCoordinator {
             return None;
         }
         let (records, inserted) = decode_suffix(req)?;
+        if recheck && (!records.is_empty() || req.target_digest != base) {
+            return None;
+        }
         let shard = self.shard_column_for(&req.collection);
         let bucket = self.time_bucket_ns_for(&req.collection);
         for r in &records {
@@ -531,7 +556,7 @@ impl LiveClusterCoordinator {
             min_ownership_epoch: req.ownership_epoch,
         };
         let catalog = self.catalog.read();
-        current(&catalog)?;
+        current(&catalog, recheck)?;
         state.resume_epoch = None;
         state.snapshot = SnapshotInstall::NeedsReset;
         self.snapshot_installs
@@ -556,7 +581,7 @@ impl LiveClusterCoordinator {
         let verified = Instant::now();
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
-        current(&catalog)?;
+        current(&catalog, recheck)?;
         self.snapshot_installs
             .finish(Some(path), &req.collection, req.range_id, wire.slot_end)
             .ok()?;
@@ -941,7 +966,32 @@ mod tests {
                 peer.local_range_applied_lsn("kv", 0),
                 if corrupt { 0 } else { 2 }
             );
-            assert!(!peer.handle_recover_range_wal(req).applied);
+            assert!(!peer.handle_recover_range_wal(req.clone()).applied);
+            peer.supervisor
+                .persist_self_vote_and_term(epoch + 1)
+                .unwrap();
+            let check = ClusterRangeWalRequest {
+                term: epoch + 1,
+                ..probe()
+            };
+            let proof = peer.handle_recover_range_wal(check.clone());
+            if displaced && !corrupt {
+                assert_eq!(proof.digest, req.target_digest);
+                let mut retry = ClusterRangeWalRequest {
+                    base_lsn: check.target_lsn,
+                    base_digest: proof.digest.clone(),
+                    target_digest: vec![0; 32],
+                    wal: encode_change_batch_binary(&[]),
+                    ..check
+                };
+                assert!(!peer.handle_recover_range_wal(retry.clone()).applied);
+                retry.target_digest = proof.digest;
+                assert!(peer.handle_recover_range_wal(retry.clone()).applied);
+                assert!(!peer.handle_recover_range_wal(retry).applied);
+                assert!(peer.promotion_watermark(&lower, "node-1").is_none());
+            } else {
+                assert!(proof.digest.is_empty());
+            }
             let pending = reddb_file::control_store::load_range_installs(&path).unwrap();
             assert_eq!(
                 pending.get("kv").is_some_and(|m| m.contains_key(&0)),
