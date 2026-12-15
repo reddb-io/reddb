@@ -5,11 +5,13 @@
 //! a bounded FIFO queue. The embedded API does not use this component: it is a
 //! server-transport boundary, not an engine primitive.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use parking_lot::Mutex;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecutionAdmissionError {
@@ -17,23 +19,41 @@ pub(crate) enum ExecutionAdmissionError {
     Closed,
 }
 
-#[derive(Debug)]
 struct Inner {
     active_max: usize,
     queued_max: usize,
-    queued: AtomicUsize,
-    semaphore: Arc<Semaphore>,
-    bulk_semaphore: Option<Arc<Semaphore>>,
+    state: Mutex<State>,
 }
 
-/// One active synchronous-engine slot.
-///
-/// The Tokio semaphore permit is owned so it can move into `spawn_blocking`
-/// and remain held until the synchronous call really returns.
+#[derive(Default)]
+struct State {
+    active: usize,
+    bulk_active: usize,
+    bulk_waiting: usize,
+    next_id: u64,
+    waiting: VecDeque<Waiter>,
+    // Workers starting or returning for another job. They hold no execution permit.
+    picking: usize,
+}
+
+struct Waiter {
+    id: u64,
+    latency: bool,
+    started: Instant,
+    target: Target,
+}
+
+enum Target {
+    Async(oneshot::Sender<ExecutionPermit>),
+    Blocking(Handle, Box<dyn FnOnce(ExecutionPermit) + Send>),
+}
+
+/// One active synchronous-engine slot. The permit follows the work until return.
 #[derive(Debug)]
 pub(crate) struct ExecutionPermit {
-    _permit: OwnedSemaphorePermit,
-    _bulk_permit: Option<OwnedSemaphorePermit>,
+    admission: ExecutionAdmission,
+    latency: bool,
+    blocking: bool,
     wait: Duration,
 }
 
@@ -43,10 +63,76 @@ impl ExecutionPermit {
     }
 }
 
-/// Shared execution slots plus a bounded FIFO wait queue.
-#[derive(Debug, Clone)]
+impl Drop for ExecutionPermit {
+    fn drop(&mut self) {
+        let mut state = self.admission.inner.state.lock();
+        state.active -= 1;
+        if !self.latency {
+            state.bulk_active -= 1;
+        }
+        if self.blocking {
+            state.picking += 1;
+        }
+        self.admission.progress(state);
+    }
+}
+
+/// Removes a waiter synchronously on timeout or disconnect. Once a worker
+/// has taken it, only dropping the execution permit can release the slot.
+pub(crate) struct Registration {
+    admission: ExecutionAdmission,
+    id: Option<u64>,
+}
+
+impl Registration {
+    pub(crate) fn cancel(&mut self) -> bool {
+        let Some(id) = self.id.take() else {
+            return false;
+        };
+        let mut state = self.admission.inner.state.lock();
+        let Some(index) = state.waiting.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let removed = state.remove(index);
+        self.admission.progress(state);
+        // Captures can own a server and its executor. Never drop them under the lock.
+        drop(removed);
+        true
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl State {
+    fn remove(&mut self, index: usize) -> Waiter {
+        let waiter = self.waiting.remove(index).expect("registered waiter");
+        if !waiter.latency {
+            self.bulk_waiting -= 1;
+        }
+        waiter
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct ExecutionAdmission {
     inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for ExecutionAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionAdmission")
+            .field("active_max", &self.active_max())
+            .field("queued_max", &self.queued_max())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ExecutionAdmission {
@@ -69,9 +155,7 @@ impl ExecutionAdmission {
             inner: Arc::new(Inner {
                 active_max,
                 queued_max,
-                queued: AtomicUsize::new(0),
-                semaphore: Arc::new(Semaphore::new(active_max)),
-                bulk_semaphore: (active_max > 1).then(|| Arc::new(Semaphore::new(active_max - 1))),
+                state: Mutex::default(),
             }),
         }
     }
@@ -81,9 +165,7 @@ impl ExecutionAdmission {
     }
 
     pub(crate) fn active(&self) -> usize {
-        self.inner
-            .active_max
-            .saturating_sub(self.inner.semaphore.available_permits())
+        self.inner.state.lock().active
     }
 
     pub(crate) fn queued_max(&self) -> usize {
@@ -91,123 +173,314 @@ impl ExecutionAdmission {
     }
 
     pub(crate) fn queued(&self) -> usize {
-        self.inner.queued.load(Ordering::Acquire)
+        self.inner.state.lock().waiting.len().min(self.queued_max())
     }
 
-    /// Acquire an execution slot. Tokio's semaphore preserves FIFO order among
-    /// registered waiters. Cancellation is safe: dropping this future releases
-    /// its queue accounting through [`QueueGuard`].
-    pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
-        self.acquire_inner(false).await
+    fn bulk_limit(&self) -> usize {
+        (self.active_max() - 1).max(1)
     }
 
-    /// Acquire the worker reserved for small latency-sensitive probes. Bulk
-    /// work cannot occupy the final host slot when at least two slots exist.
-    pub(crate) async fn acquire_latency(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
-        self.acquire_inner(true).await
-    }
-
-    pub(crate) fn try_acquire_classified(
-        &self,
-        latency_sensitive: bool,
-    ) -> Option<ExecutionPermit> {
-        let bulk_permit = if latency_sensitive {
+    // The only exception to FIFO is the existing last-slot reserve. A
+    // single-worker host has one queue and no reserve.
+    fn next(&self, state: &State) -> Option<usize> {
+        if state.active == self.active_max() || state.waiting.is_empty() {
             None
-        } else if let Some(semaphore) = &self.inner.bulk_semaphore {
-            Some(Arc::clone(semaphore).try_acquire_owned().ok()?)
+        } else if state.bulk_active < self.bulk_limit() {
+            Some(0)
+        } else if state.bulk_waiting == state.waiting.len() {
+            None
         } else {
-            None
-        };
-        let permit = Arc::clone(&self.inner.semaphore).try_acquire_owned().ok()?;
-        Some(ExecutionPermit {
-            _permit: permit,
-            _bulk_permit: bulk_permit,
-            wait: Duration::ZERO,
-        })
+            state.waiting.iter().position(|w| w.latency)
+        }
+    }
+
+    fn take(
+        &self,
+        state: &mut State,
+        latency: bool,
+        blocking: bool,
+        wait: Duration,
+    ) -> ExecutionPermit {
+        state.active += 1;
+        if !latency {
+            state.bulk_active += 1;
+        }
+        ExecutionPermit {
+            admission: self.clone(),
+            latency,
+            blocking,
+            wait,
+        }
+    }
+
+    pub(crate) fn try_acquire_classified(&self, latency: bool) -> Option<ExecutionPermit> {
+        let mut state = self.inner.state.lock();
+        if state.active == self.active_max()
+            || (!latency && state.bulk_active == self.bulk_limit())
+            || self.next(&state).is_some()
+        {
+            return None;
+        }
+        Some(self.take(&mut state, latency, false, Duration::ZERO))
+    }
+
+    pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
+        self.acquire_classified(false).await
+    }
+
+    pub(crate) async fn acquire_latency(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
+        self.acquire_classified(true).await
     }
 
     pub(crate) async fn acquire_classified(
         &self,
-        latency_sensitive: bool,
+        latency: bool,
     ) -> Result<ExecutionPermit, ExecutionAdmissionError> {
-        self.acquire_inner(latency_sensitive).await
+        if let Some(permit) = self.try_acquire_classified(latency) {
+            return Ok(permit);
+        }
+        let (tx, mut rx) = oneshot::channel();
+        let mut registration = self.enqueue(latency, Target::Async(tx))?;
+        let result = (&mut rx).await;
+        registration.disarm();
+        result.map_err(|_| ExecutionAdmissionError::Closed)
     }
 
-    async fn acquire_inner(
+    /// Register before dispatch, exactly where other transports queue.
+    pub(crate) fn submit(
         &self,
-        latency_sensitive: bool,
-    ) -> Result<ExecutionPermit, ExecutionAdmissionError> {
+        latency: bool,
+        pool: &Handle,
+        run: impl FnOnce(ExecutionPermit) + Send + 'static,
+    ) -> Result<Registration, ExecutionAdmissionError> {
+        self.enqueue(latency, Target::Blocking(pool.clone(), Box::new(run)))
+    }
+
+    fn enqueue(
+        &self,
+        latency: bool,
+        target: Target,
+    ) -> Result<Registration, ExecutionAdmissionError> {
         let started = Instant::now();
-
-        let bulk_permit = if latency_sensitive {
-            None
-        } else if let Some(semaphore) = &self.inner.bulk_semaphore {
-            match Arc::clone(semaphore).try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    let queue_guard = QueueGuard::enter(Arc::clone(&self.inner))?;
-                    let permit = Arc::clone(semaphore)
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| ExecutionAdmissionError::Closed)?;
-                    drop(queue_guard);
-                    Some(permit)
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Ok(permit) = Arc::clone(&self.inner.semaphore).try_acquire_owned() {
-            return Ok(ExecutionPermit {
-                _permit: permit,
-                _bulk_permit: bulk_permit,
-                wait: started.elapsed(),
-            });
+        let mut state = self.inner.state.lock();
+        // Include jobs whose thread has not started, even when the operator
+        // has configured zero overflow slots. They are not active calls.
+        if state.active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
+            || (!latency
+                && state.bulk_active + state.bulk_waiting
+                    >= self.bulk_limit().saturating_add(self.queued_max()))
+        {
+            return Err(ExecutionAdmissionError::QueueFull);
         }
-
-        let queue_guard = QueueGuard::enter(Arc::clone(&self.inner))?;
-        let permit = Arc::clone(&self.inner.semaphore)
-            .acquire_owned()
-            .await
-            .map_err(|_| ExecutionAdmissionError::Closed)?;
-        drop(queue_guard);
-
-        Ok(ExecutionPermit {
-            _permit: permit,
-            _bulk_permit: bulk_permit,
-            wait: started.elapsed(),
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.waiting.push_back(Waiter {
+            id,
+            latency,
+            started,
+            target,
+        });
+        if !latency {
+            state.bulk_waiting += 1;
+        }
+        self.progress(state);
+        Ok(Registration {
+            admission: self.clone(),
+            id: Some(id),
         })
     }
-}
 
-struct QueueGuard {
-    inner: Arc<Inner>,
-}
-
-impl QueueGuard {
-    fn enter(inner: Arc<Inner>) -> Result<Self, ExecutionAdmissionError> {
-        inner
-            .queued
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |queued| {
-                (queued < inner.queued_max).then_some(queued + 1)
-            })
-            .map_err(|_| ExecutionAdmissionError::QueueFull)?;
-        Ok(Self { inner })
+    // Move only async permits here. A blocking head stays visible to every
+    // transport until a worker is actually running and takes it under the lock.
+    fn progress<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, State>) {
+        while let Some(index) = self.next(&state) {
+            if let Target::Blocking(pool, ..) = &state.waiting[index].target {
+                if state.picking == 0 {
+                    let pool = pool.clone();
+                    state.picking += 1;
+                    drop(state);
+                    let admission = self.clone();
+                    pool.spawn_blocking(move || admission.drain());
+                }
+                return;
+            }
+            let waiter = state.remove(index);
+            let Target::Async(tx) = waiter.target else {
+                unreachable!()
+            };
+            let permit = self.take(&mut state, waiter.latency, false, waiter.started.elapsed());
+            drop(state);
+            let _ = tx.send(permit);
+            state = self.inner.state.lock();
+        }
     }
-}
 
-impl Drop for QueueGuard {
-    fn drop(&mut self) {
-        self.inner.queued.fetch_sub(1, Ordering::Release);
+    fn drain(&self) {
+        loop {
+            let mut state = self.inner.state.lock();
+            state.picking -= 1;
+            let Some(index) = self.next(&state) else {
+                return;
+            };
+            if !matches!(state.waiting[index].target, Target::Blocking(..)) {
+                self.progress(state);
+                return;
+            }
+            let waiter = state.remove(index);
+            let Target::Blocking(_, run) = waiter.target else {
+                unreachable!()
+            };
+            let permit = self.take(&mut state, waiter.latency, true, waiter.started.elapsed());
+            self.progress(state);
+            // Isolate unwinding jobs as spawn_blocking does. The permit's
+            // destructor makes this worker available for the next iteration.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(permit)));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn direct_pull_alternates_with_async_waiters_in_registration_order() {
+        let gate = ExecutionAdmission::new(1, 3);
+        let handle = Handle::current();
+        let busy = gate.acquire().await.unwrap();
+        let (first, mut first_rx) = oneshot::channel();
+        let _first = gate
+            .submit(false, &handle, move |slot| {
+                drop(slot);
+                first.send(()).unwrap();
+            })
+            .unwrap();
+        let peer = gate.clone();
+        let mut middle = std::pin::pin!(peer.acquire_latency());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(middle.as_mut().poll(&mut cx).is_pending());
+        let (last, mut last_rx) = oneshot::channel();
+        let _last = gate
+            .submit(false, &handle, move |slot| {
+                drop(slot);
+                last.send(()).unwrap();
+            })
+            .unwrap();
+        assert_eq!(gate.queued(), 3);
+        assert!(matches!(
+            gate.acquire().await,
+            Err(ExecutionAdmissionError::QueueFull)
+        ));
+        assert!(first_rx.try_recv().is_err());
+        drop(busy);
+        first_rx.await.unwrap();
+        let middle = middle.await.unwrap();
+        assert_eq!((gate.active(), gate.queued()), (1, 1));
+        assert!(last_rx.try_recv().is_err());
+        drop(middle);
+        last_rx.await.unwrap();
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_job_drops_captures_and_preserves_the_next_waiter() {
+        let gate = ExecutionAdmission::new(1, 2);
+        let busy = gate.acquire().await.unwrap();
+        let (called, rx) = oneshot::channel();
+        let mut job = gate
+            .submit(false, &Handle::current(), move |_| {
+                called.send(()).unwrap();
+            })
+            .unwrap();
+        let mut next = std::pin::pin!(gate.acquire());
+        assert!(next
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(job.cancel());
+        assert!(!job.cancel());
+        assert!(rx.await.is_err());
+        assert_eq!(gate.queued(), 1);
+        drop(busy);
+        drop(next.await.unwrap());
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn direct_pull_reuses_the_worker_and_recovers_from_unwind() {
+        let gate = ExecutionAdmission::new(1, 3);
+        let busy = gate.acquire().await.unwrap();
+        let (first, rx) = oneshot::channel();
+        let _first = gate
+            .submit(false, &Handle::current(), move |_slot| {
+                first.send(std::thread::current().id()).unwrap();
+                panic!("test job unwind");
+            })
+            .unwrap();
+        let (second, ry) = oneshot::channel();
+        let _second = gate
+            .submit(false, &Handle::current(), move |slot| {
+                drop(slot);
+                second.send(std::thread::current().id()).unwrap();
+            })
+            .unwrap();
+        drop(busy);
+        assert_eq!(rx.await.unwrap(), ry.await.unwrap());
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn bulk_queue_cannot_consume_the_reserved_latency_slot() {
+        let gate = ExecutionAdmission::new(2, 1);
+        let busy = gate.acquire().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let _bulk = gate
+            .submit(false, &Handle::current(), move |slot| {
+                drop(slot);
+                tx.send(()).unwrap();
+            })
+            .unwrap();
+        assert!(matches!(
+            gate.submit(false, &Handle::current(), |_| {}),
+            Err(ExecutionAdmissionError::QueueFull)
+        ));
+        let fast = gate.try_acquire_classified(true).expect("probe reserve");
+        assert_eq!((gate.active(), gate.queued()), (2, 1));
+        drop(busy);
+        rx.await.unwrap();
+        drop(fast);
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn zero_overflow_still_accepts_a_direct_call_when_idle() {
+        let gate = ExecutionAdmission::new(1, 0);
+        let (started, rx) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let mut guard = gate
+            .submit(false, &Handle::current(), move |slot| {
+                started.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+                drop(slot);
+                done.send(()).unwrap();
+            })
+            .unwrap();
+        rx.await.unwrap();
+        assert!(!guard.cancel());
+        assert_eq!((gate.active(), gate.queued()), (1, 0));
+        assert!(matches!(
+            gate.acquire().await,
+            Err(ExecutionAdmissionError::QueueFull)
+        ));
+        release.send(()).unwrap();
+        finished.await.unwrap();
+        assert_eq!(gate.active(), 0);
+    }
 
     #[tokio::test]
     async fn waiter_acquires_after_active_permit_releases() {
@@ -215,16 +488,15 @@ mod tests {
         let first = admission.acquire().await.expect("first execution slot");
         assert_eq!(admission.active(), 1);
 
-        let waiter_admission = admission.clone();
-        let waiter = tokio::spawn(async move { waiter_admission.acquire().await });
-        tokio::task::yield_now().await;
+        let mut waiter = std::pin::pin!(admission.acquire());
+        assert!(waiter
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         assert_eq!(admission.queued(), 1);
 
         drop(first);
-        let second = waiter
-            .await
-            .expect("waiter task")
-            .expect("queued execution slot");
+        let second = waiter.await.expect("queued execution slot");
         assert_eq!(admission.queued(), 0);
         assert_eq!(admission.active(), 1);
         drop(second);
@@ -236,17 +508,18 @@ mod tests {
         let admission = ExecutionAdmission::new(1, 1);
         let active = admission.acquire().await.expect("active slot");
 
-        let waiter_admission = admission.clone();
-        let waiter = tokio::spawn(async move { waiter_admission.acquire().await });
-        tokio::task::yield_now().await;
+        let mut waiter = Box::pin(admission.acquire());
+        assert!(waiter
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         assert_eq!(admission.queued(), 1);
         assert!(matches!(
             admission.acquire().await,
             Err(ExecutionAdmissionError::QueueFull)
         ));
 
-        waiter.abort();
-        let _ = waiter.await;
+        drop(waiter);
         assert_eq!(admission.queued(), 0);
         drop(active);
     }
@@ -256,8 +529,17 @@ mod tests {
         let admission = ExecutionAdmission::new(1, 1);
         let active = admission.acquire().await.expect("active slot");
         let waiter_admission = admission.clone();
-        let waiter = tokio::spawn(async move { waiter_admission.acquire().await });
-        tokio::task::yield_now().await;
+        let (registered, ready) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let mut pending = std::pin::pin!(waiter_admission.acquire());
+            assert!(pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            registered.send(()).unwrap();
+            pending.await
+        });
+        ready.await.unwrap();
         assert_eq!(admission.queued(), 1);
 
         waiter.abort();
@@ -270,6 +552,7 @@ mod tests {
     async fn active_work_never_exceeds_configured_workers() {
         let admission = ExecutionAdmission::new(2, 6);
         let barrier = Arc::new(Barrier::new(9));
+        let pair = Arc::new(Barrier::new(2));
         let active = Arc::new(AtomicUsize::new(0));
         let active_high_water = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
@@ -277,6 +560,7 @@ mod tests {
         for _ in 0..8 {
             let admission = admission.clone();
             let barrier = Arc::clone(&barrier);
+            let pair = Arc::clone(&pair);
             let active = Arc::clone(&active);
             let active_high_water = Arc::clone(&active_high_water);
             tasks.push(tokio::spawn(async move {
@@ -284,7 +568,7 @@ mod tests {
                 let _permit = admission.acquire_latency().await.expect("execution slot");
                 let now = active.fetch_add(1, Ordering::AcqRel) + 1;
                 active_high_water.fetch_max(now, Ordering::Relaxed);
-                tokio::task::yield_now().await;
+                pair.wait().await;
                 active.fetch_sub(1, Ordering::Release);
             }));
         }
@@ -300,9 +584,6 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_waiters_share_fifo_order_without_occupying_latency_reserve() {
-        use std::future::Future;
-        use std::task::{Context, Waker};
-
         let admission = ExecutionAdmission::new(3, 3);
         let first = admission.acquire().await.expect("first bulk slot");
         let second = admission.acquire().await.expect("second bulk slot");

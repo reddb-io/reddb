@@ -46,7 +46,9 @@ use super::transport::{
 };
 use super::RedDBServer;
 use crate::runtime::node_load_telemetry::ConnectionTransport;
-use crate::transport::execution_admission::ExecutionAdmissionError;
+use crate::transport::execution_admission::{
+    ExecutionAdmissionError, ExecutionPermit, Registration,
+};
 use crate::transport::ingress_connection::IngressConnection;
 use crate::transport::overload::{problem_json, OverloadReason, OverloadSnapshot};
 
@@ -158,6 +160,7 @@ const MAX_CONCURRENT_HTTP2_STREAMS: u32 = 256;
 struct BufferedExecutionCancellation<'a> {
     cancellation: &'a crate::runtime::query_budget::RequestCancellation,
     ticket: Option<&'a Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
+    queued: Option<Registration>,
     armed: bool,
 }
 
@@ -169,6 +172,7 @@ impl<'a> BufferedExecutionCancellation<'a> {
         Self {
             cancellation,
             ticket,
+            queued: None,
             armed: true,
         }
     }
@@ -178,13 +182,23 @@ impl<'a> BufferedExecutionCancellation<'a> {
             return;
         }
         self.armed = false;
+        if self.cancel_queued() {
+            return;
+        }
         if let Some(ticket) = self.ticket.filter(|ticket| ticket.mark_timed_out()) {
             ticket.report_until_settled();
             self.cancellation.cancel();
         }
     }
 
+    fn cancel_queued(&mut self) -> bool {
+        self.queued.take().is_some_and(|mut queued| queued.cancel())
+    }
+
     fn disarm(&mut self) {
+        if let Some(queued) = &mut self.queued {
+            queued.disarm();
+        }
         self.armed = false;
     }
 }
@@ -481,59 +495,6 @@ impl RedDBServer {
         started: Instant,
     ) -> Response {
         let latency_sensitive = self.request_uses_latency_reserve(&request);
-        let execution_permit = if is_health_request {
-            None
-        } else {
-            let remaining = self.handler_timeout.saturating_sub(started.elapsed());
-            let acquire = self
-                .execution_admission
-                .acquire_classified(latency_sensitive);
-            match tokio::time::timeout(remaining, acquire).await {
-                Ok(Ok(execution_permit)) => {
-                    self.http_metrics
-                        .record_queue_wait(transport, execution_permit.wait().as_secs_f64());
-                    Some(execution_permit)
-                }
-                Ok(Err(ExecutionAdmissionError::QueueFull)) => {
-                    self.http_metrics
-                        .record_reject(transport, HttpRejectReason::ExecutionQueueFull);
-                    let limit = self
-                        .execution_admission
-                        .active_max()
-                        .saturating_add(self.execution_admission.queued_max());
-                    let current = self
-                        .execution_admission
-                        .active()
-                        .saturating_add(self.execution_admission.queued());
-                    return self.reject_capacity_response(
-                        OverloadReason::ExecutionQueueFull,
-                        limit,
-                        current,
-                    );
-                }
-                Ok(Err(ExecutionAdmissionError::Closed)) => {
-                    return internal_error_response();
-                }
-                Err(_elapsed) => {
-                    self.http_metrics
-                        .record_reject(transport, HttpRejectReason::ExecutionQueueTimeout);
-                    let limit = self
-                        .execution_admission
-                        .active_max()
-                        .saturating_add(self.execution_admission.queued_max());
-                    let current = self
-                        .execution_admission
-                        .active()
-                        .saturating_add(self.execution_admission.queued());
-                    return self.reject_capacity_response(
-                        OverloadReason::ExecutionQueueTimeout,
-                        limit,
-                        current,
-                    );
-                }
-            }
-        };
-
         let pool = if is_health_request {
             None
         } else {
@@ -549,6 +510,9 @@ impl RedDBServer {
             ticket.set_origin(format!("HTTP {} {}", request.method, request.path));
         }
         let worker_ticket = execution_ticket.clone();
+        // Also settle the ticket when the queued closure is discarded before
+        // entering the router (disconnect or an elapsed queue deadline).
+        let completion = worker_ticket.as_ref().map(|ticket| ticket.completion());
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let worker_cancellation = cancellation.clone();
         let mut execution_cancellation =
@@ -557,11 +521,18 @@ impl RedDBServer {
             && request.path == "/query"
             && tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE))
         .then(Instant::now);
-        let execute = move || {
+        let execute = move |execution_permit: Option<ExecutionPermit>| {
+            if let Some(permit) = &execution_permit {
+                server
+                    .http_metrics
+                    .record_queue_wait(transport, permit.wait().as_secs_f64());
+            }
             let _query_span = submitted
                 .zip(execution_permit.as_ref())
-                .map(|(at, permit)| query_worker_span(permit.wait(), at.elapsed()));
-            let _execution_completion = worker_ticket.as_ref().map(|ticket| ticket.completion());
+                .map(|(at, permit)| {
+                    query_worker_span(permit.wait(), at.elapsed().saturating_sub(permit.wait()))
+                });
+            let _execution_completion = completion;
             let _label_scope = worker_ticket.as_ref().map(|ticket| ticket.label_scope());
             let _cancellation_scope = worker_cancellation.install();
             // Both the global and per-principal permits are held for the
@@ -585,20 +556,46 @@ impl RedDBServer {
             }
             server.route(request)
         };
-        let join = if let Some(pool) = pool {
-            // Nested async work must still see the listener's I/O and timer
-            // drivers and must not queue behind its own execution slot.
+        let (reply, join) = oneshot::channel();
+        if let Some(pool) = pool {
+            // Keep nested async operations on the listener's I/O and timer drivers.
             let listener = tokio::runtime::Handle::current();
-            pool.spawn_blocking(move || {
-                let _context = listener.enter();
-                execute()
-            })
+            let timeout = self.handler_timeout;
+            let queued =
+                self.execution_admission
+                    .submit(latency_sensitive, pool.handle(), move |slot| {
+                        let _context = listener.enter();
+                        if started.elapsed() >= timeout {
+                            drop(slot);
+                            let _ = reply.send(None);
+                            return;
+                        }
+                        let _ = reply.send(Some(execute(Some(slot))));
+                    });
+            match queued {
+                Ok(registered) => execution_cancellation.queued = Some(registered),
+                Err(err) => {
+                    execution_cancellation.disarm();
+                    return match err {
+                        ExecutionAdmissionError::QueueFull => {
+                            self.reject_buffered_queue(transport, false)
+                        }
+                        ExecutionAdmissionError::Closed => internal_error_response(),
+                    };
+                }
+            }
         } else {
-            tokio::task::spawn_blocking(execute)
-        };
+            tokio::task::spawn_blocking(move || {
+                let _ = reply.send(Some(execute(None)));
+            });
+        }
         let remaining = self.handler_timeout.saturating_sub(started.elapsed());
         match tokio::time::timeout(remaining, join).await {
-            Ok(Ok(response)) => {
+            Ok(Ok(None)) => {
+                execution_cancellation.disarm();
+                self.reject_buffered_queue(transport, true)
+            }
+            Ok(Ok(Some(response))) => {
                 execution_cancellation.disarm();
                 buffered_response_to_axum(response)
             }
@@ -607,7 +604,11 @@ impl RedDBServer {
                 internal_error_response()
             }
             Err(_elapsed) => {
-                // Dropping a JoinHandle does not stop spawn_blocking work.
+                if execution_cancellation.cancel_queued() {
+                    execution_cancellation.disarm();
+                    return self.reject_buffered_queue(transport, true);
+                }
+                // Dropping the reply receiver does not stop running work.
                 // Signal the transport-neutral query budget so cooperative
                 // engine checkpoints unwind the worker and release both
                 // admission permits instead of leaving capacity stranded.
@@ -621,6 +622,27 @@ impl RedDBServer {
                 )
             }
         }
+    }
+
+    fn reject_buffered_queue(&self, transport: HttpTransport, timed_out: bool) -> Response {
+        let (metric, reason) = if timed_out {
+            (
+                HttpRejectReason::ExecutionQueueTimeout,
+                OverloadReason::ExecutionQueueTimeout,
+            )
+        } else {
+            (
+                HttpRejectReason::ExecutionQueueFull,
+                OverloadReason::ExecutionQueueFull,
+            )
+        };
+        self.http_metrics.record_reject(transport, metric);
+        let gate = &self.execution_admission;
+        self.reject_capacity_response(
+            reason,
+            gate.active_max().saturating_add(gate.queued_max()),
+            gate.active().saturating_add(gate.queued()),
+        )
     }
 
     /// Streaming path (NDJSON / SSE): the synchronous streaming handler
@@ -1365,6 +1387,74 @@ mod tests {
         assert!(log.contains(r#""dispatch_us":41"#));
         assert!(log.contains(r#""engine_us":"#));
         assert!(!log.contains("timing_marker"));
+    }
+
+    #[tokio::test]
+    async fn blocked_http_head_cannot_be_overtaken_by_a_runtime_peer() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+            .with_http_execution_workers(1);
+        let pool = server.buffered_pool.runtime(1).as_ref().unwrap();
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let (ready, started) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            pool.spawn_blocking(move || {
+                ready.send(()).unwrap();
+                let _ = wait.blocking_recv();
+            });
+            started.await.unwrap();
+            releases.push(release);
+        }
+        let request = axum::http::Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let mut first = std::pin::pin!(server.handle_edge_request(request, HttpTransport::Http));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        // PostgreSQL tries immediate admission. RedWire and gRPC wait on
+        // this same runtime gate. Neither may bypass the buffered request.
+        let peer = server.runtime.execution_admission();
+        assert_eq!((peer.active(), peer.queued()), (0, 1));
+        assert!(peer.try_acquire_classified(false).is_none());
+        assert!(peer.try_acquire_classified(true).is_none());
+        let mut second = std::pin::pin!(peer.acquire());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!((peer.active(), peer.queued()), (0, 2));
+        drop(releases);
+        assert!(first.await.status().is_success());
+        drop(second.await.unwrap());
+        assert_eq!((peer.active(), peer.queued()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn dropping_queued_http_unblocks_the_next_protocol_without_degrading_health() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+            .with_http_execution_workers(1);
+        let peer = server.runtime.execution_admission();
+        let busy = peer.acquire().await.unwrap();
+        let request = axum::http::Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let mut http = Box::pin(server.handle_edge_request(request, HttpTransport::Http));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(http.as_mut().poll(&mut cx).is_pending());
+        let mut next = std::pin::pin!(peer.acquire_classified(false));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(peer.queued(), 2);
+        drop(http);
+        assert_eq!(peer.queued(), 1);
+        assert!(server.runtime.execution_watchdog().is_ready());
+        drop(busy);
+        drop(next.await.unwrap());
+        assert_eq!((peer.active(), peer.queued()), (0, 0));
     }
 
     #[tokio::test]
