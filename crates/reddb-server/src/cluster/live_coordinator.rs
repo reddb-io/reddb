@@ -922,6 +922,7 @@ impl RangeMirrorState {
 struct RangeMirror {
     state: Mutex<RangeMirrorState>,
     applied_cv: Condvar,
+    waiting_for_base: AtomicU64,
 }
 
 impl RangeMirror {
@@ -929,6 +930,7 @@ impl RangeMirror {
         Self {
             state: Mutex::new(RangeMirrorState::new()),
             applied_cv: Condvar::new(),
+            waiting_for_base: AtomicU64::new(0),
         }
     }
 }
@@ -3038,8 +3040,7 @@ impl LiveClusterCoordinator {
                 not_before: Instant,
             },
         }
-        // Keep both workers fed across a returning member's ranges. Planning
-        // more ranges never increases the two concurrent transfers below.
+        // Bound the plan independently of the number of active transfers.
         const MAX_REPAIRS_PER_PASS: usize = 16;
         let cursor = self.repair_cursor.swap(0, Ordering::Relaxed) as usize;
         let mut repairs = Vec::new();
@@ -3180,11 +3181,11 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Overlap at most two distinct ranges. Serialize membership proposals,
-        // and discard a plan if the leader or placement changed during I/O.
+        // Serialize membership proposals, and discard a plan if the leader
+        // or placement changed during I/O.
         let repairs_this_pass = repairs.len();
         let catalog_writer = tokio::sync::Mutex::new(());
-        let transfers = repairs.into_iter().map(|(key, range, repair)| {
+        let transfer = |(key, range, repair): ((String, String, u64), RangeOwnership, Repair)| {
             let writer = &catalog_writer;
             async move {
                 let (replica, collection, rid) = &key;
@@ -3279,17 +3280,30 @@ impl LiveClusterCoordinator {
                 }
                 self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
             }
-        });
-        // Refill a free slot immediately, even if the other range needs a full copy.
-        let transfers = Mutex::new(transfers);
+        };
+        // A returning replica can become control leader before it has all
+        // bases. Prioritize ranges blocking live WAL each time a slot frees.
+        let queue = Mutex::new(repairs);
         let worker = || async {
             loop {
-                let next = transfers.lock().next();
-                let Some(transfer) = next else { break };
-                transfer.await;
+                let next = {
+                    let mut queue = queue.lock();
+                    if queue.is_empty() {
+                        break;
+                    }
+                    let index = queue.iter().position(|(key, _, _)| self.blocks_live_wal(key));
+                    queue.remove(index.unwrap_or(0))
+                };
+                transfer(next).await;
             }
         };
-        tokio::join!(worker(), worker());
+        // Overlap WAL round trips while every data node is available. Leave
+        // capacity for foreground replication once a member is missing.
+        if live_data_ids.len() == all_data_peers.len() && live_data_ids.len() >= 3 {
+            tokio::join!(worker(), worker(), worker(), worker());
+        } else {
+            tokio::join!(worker(), worker());
+        }
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
@@ -8174,12 +8188,10 @@ impl LiveClusterCoordinator {
         // An interrupted reset has no complete base for live WAL. Bound the wait
         // without growing the reorder buffer while a replacement is offline.
         while !req.is_range_snapshot && !matches!(state.snapshot, SnapshotInstall::Idle) {
-            if mirror
-                .applied_cv
-                .wait_until(&mut state, wait_deadline)
-                .timed_out()
-                || !still_current(&state)
-            {
+            mirror.waiting_for_base.fetch_add(1, Ordering::Relaxed);
+            let wait = mirror.applied_cv.wait_until(&mut state, wait_deadline);
+            mirror.waiting_for_base.fetch_sub(1, Ordering::Relaxed);
+            if wait.timed_out() || !still_current(&state) {
                 return ClusterRangeBatchReply {
                     error: "waiting for range snapshot to finish".into(),
                     ..Default::default()
@@ -8598,6 +8610,12 @@ impl LiveClusterCoordinator {
         }
         *entry += 1;
         *entry
+    }
+
+    fn blocks_live_wal(&self, (peer, collection, range): &(String, String, u64)) -> bool {
+        peer == &self.config.node_id
+            && self.range_mirrors.lock().get(&(collection.clone(), *range))
+                .is_some_and(|m| m.waiting_for_base.load(Ordering::Relaxed) != 0)
     }
 
     fn range_mirror_state(&self, collection: &str, range_id: u64) -> Arc<RangeMirror> {

@@ -305,6 +305,7 @@ impl LiveClusterCoordinator {
                     Arc::new(RangeMirror {
                         state: Mutex::new(state),
                         applied_cv: Condvar::new(),
+                        waiting_for_base: AtomicU64::new(0),
                     })
                 });
         }
