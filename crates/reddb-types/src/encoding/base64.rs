@@ -42,41 +42,68 @@ impl Base64 {
     #[inline]
     pub fn encode(self, input: impl AsRef<[u8]>) -> String {
         let input = input.as_ref();
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        self.append(input, &mut out);
-        out
+        let mut bytes = vec![0; input.len().div_ceil(3) * 4];
+        let len = self.encode_into(input, &mut bytes);
+        bytes.truncate(len);
+        String::from_utf8(bytes).expect("base64 alphabet is ASCII")
     }
 
     pub fn append(self, input: &[u8], out: &mut String) {
-        let (alphabet, table) = match self {
-            Self::Standard => (STANDARD, &const { pairs(STANDARD) }),
-            Self::UrlSafeNoPad => (URL_SAFE, &const { pairs(URL_SAFE) }),
-        };
         out.reserve(input.len().div_ceil(3) * 4);
-        let (triples, tail) = input.as_chunks::<3>();
-        // Batch the ASCII check and append into the caller's buffer.
-        const TRIPLES_PER_BLOCK: usize = 48;
-        let mut block = [0; TRIPLES_PER_BLOCK * 4];
-        for batch in triples.chunks(TRIPLES_PER_BLOCK) {
-            let encoded = &mut block[..batch.len() * 4];
-            for (&[a, b, c], dst) in batch.iter().zip(encoded.chunks_exact_mut(4)) {
-                let high = usize::from(a) << 4 | usize::from(b >> 4);
-                let low = usize::from(b & 15) << 8 | usize::from(c);
-                dst[..2].copy_from_slice(&table[high]);
-                dst[2..].copy_from_slice(&table[low]);
-            }
-            out.push_str(std::str::from_utf8(encoded).expect("base64 alphabet is ASCII"));
+        // Only the final block can require padding. Bound temporary storage
+        // even when appending large payloads to an existing string.
+        const GROUPS: usize = 128;
+        let mut block = [0; GROUPS * 4];
+        for chunk in input.chunks(GROUPS * 3) {
+            let len = self.encode_into(chunk, &mut block);
+            out.push_str(std::str::from_utf8(&block[..len]).expect("base64 alphabet is ASCII"));
         }
-        if let &[a, ..] = tail {
-            let b = tail.get(1).copied().unwrap_or(0);
-            out.push(alphabet[usize::from(a >> 2)] as char);
-            out.push(alphabet[usize::from((a & 3) << 4 | b >> 4)] as char);
-            if tail.len() == 2 {
-                out.push(alphabet[usize::from((b & 15) << 2)] as char);
-            }
-            if matches!(self, Self::Standard) {
-                out.push_str(if tail.len() == 1 { "==" } else { "=" });
-            }
+    }
+
+    /// Requires space for padded output. Returns the number of bytes to keep.
+    #[inline]
+    fn encode_into(self, mut input: &[u8], mut out: &mut [u8]) -> usize {
+        let table = match self {
+            Self::Standard => &const { pairs(STANDARD) },
+            Self::UrlSafeNoPad => &const { pairs(URL_SAFE) },
+        };
+        let size = out.len();
+        // Read eight bytes only when available. The top 48 bits encode
+        // six bytes as four pairs. Leave the other two for the next read.
+        while let Some(bytes) = input.first_chunk::<8>() {
+            let bits = u64::from_be_bytes(*bytes);
+            let (dst, next) = out.split_at_mut(8);
+            dst[..2].copy_from_slice(&table[(bits >> 52) as usize]);
+            dst[2..4].copy_from_slice(&table[((bits >> 40) & 4095) as usize]);
+            dst[4..6].copy_from_slice(&table[((bits >> 28) & 4095) as usize]);
+            dst[6..].copy_from_slice(&table[((bits >> 16) & 4095) as usize]);
+            input = &input[6..];
+            out = next;
+        }
+        // At most seven bytes remain.
+        while let Some(&[a, b, c]) = input.first_chunk::<3>() {
+            let (dst, next) = out.split_at_mut(4);
+            dst[..2].copy_from_slice(&table[usize::from(a) << 4 | usize::from(b >> 4)]);
+            dst[2..].copy_from_slice(&table[usize::from(b & 15) << 8 | usize::from(c)]);
+            out = next;
+            input = &input[3..];
+        }
+        let written = size - out.len();
+        let &[a, ..] = input else {
+            return written;
+        };
+        let b = input.get(1).copied().unwrap_or(0);
+        let dst = &mut out[..4];
+        dst[..2].copy_from_slice(&table[usize::from(a) << 4 | usize::from(b >> 4)]);
+        dst[2] = if input.len() == 2 {
+            table[usize::from(b & 15) << 8][0]
+        } else {
+            b'='
+        };
+        dst[3] = b'=';
+        match self {
+            Self::Standard => written + 4,
+            Self::UrlSafeNoPad => written + input.len() + 1,
         }
     }
 
@@ -130,7 +157,7 @@ impl Base64 {
 
 #[cfg(test)]
 mod tests {
-    use super::Base64::*;
+    use super::Base64::{self, *};
 
     #[test]
     fn canonical_padding_and_alphabets() {
@@ -146,14 +173,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn round_trip_across_block_boundaries() {
-        let data: Vec<_> = (0..=255).cycle().take(1540).collect();
+    // Independent scalar reference. Consume a stream of bits, six at a time,
+    // without using the encoder's tables, word loads or tail handling.
+    fn reference(input: &[u8], codec: Base64) -> String {
+        let alphabet = match codec {
+            Standard => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+            UrlSafeNoPad => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+        };
+        let mut output = String::new();
+        let mut bits = 0u16;
+        let mut count = 0;
+        for &byte in input {
+            bits = (bits << 8) | u16::from(byte);
+            count += 8;
+            while count >= 6 {
+                count -= 6;
+                output.push(alphabet[usize::from((bits >> count) & 63)] as char);
+            }
+        }
+        if count != 0 {
+            output.push(alphabet[usize::from((bits << (6 - count)) & 63)] as char);
+        }
+        if matches!(codec, Standard) {
+            while !output.len().is_multiple_of(4) {
+                output.push('=');
+            }
+        }
+        output
+    }
+
+    fn check(input: &[u8]) {
         for codec in [Standard, UrlSafeNoPad] {
-            for n in [0, 1, 2, 3, 4, 143, 144, 145, 146, 147, 1539, 1540] {
-                let mut out = String::from("prefix");
-                codec.append(&data[..n], &mut out);
-                assert_eq!(codec.decode(&out[6..]).unwrap(), &data[..n]);
+            let expected = reference(input, codec);
+            assert_eq!(codec.encode(input), expected);
+            assert_eq!(codec.decode(&expected).as_deref(), Some(input));
+            let mut out = String::from("pré:");
+            codec.append(input, &mut out);
+            assert_eq!(out.strip_prefix("pré:"), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn rfc_4648_vectors() {
+        for (n, expected) in [
+            "", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = &b"foobar"[..n];
+            assert_eq!(Standard.encode(bytes), expected);
+            assert_eq!(UrlSafeNoPad.encode(bytes), expected.trim_end_matches('='));
+            check(bytes);
+        }
+    }
+
+    #[test]
+    fn every_one_and_two_byte_tail() {
+        for byte in 0..=u8::MAX {
+            check(&[byte]);
+        }
+        for pair in 0..=u16::MAX {
+            check(&pair.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn every_pair_index_in_each_word_position() {
+        for index in 0..4096u64 {
+            // Distinct consecutive indices catch swapped or repeated lanes.
+            let mut word = 0;
+            for offset in 0..4 {
+                word = (word << 12) | ((index + offset) & 4095);
+            }
+            check(&((word << 16) | 0xabcd).to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn unaligned_inputs_and_append_block_boundaries() {
+        let data: Vec<_> = (0..=255).cycle().take(65544).collect();
+        for len in (0..=780).chain([4095, 4096, 4097, 65535, 65536]) {
+            let start = len % 8;
+            check(&data[start..start + len]);
+        }
+    }
+
+    #[test]
+    fn invalid_symbols_and_noncanonical_trailing_bits() {
+        for codec in [Standard, UrlSafeNoPad] {
+            for byte in 0..=u8::MAX {
+                let valid = byte.is_ascii_alphanumeric()
+                    || match codec {
+                        Standard => b"+/".contains(&byte),
+                        UrlSafeNoPad => b"-_".contains(&byte),
+                    };
+                for index in 0..4 {
+                    let mut input = *b"AAAAAAAA";
+                    input[index] = byte;
+                    assert_eq!(codec.decode(input).is_some(), valid, "{input:?}");
+                }
+            }
+            for sextet in 0..64u8 {
+                let symbol = reference(&[sextet << 2], codec).as_bytes()[0];
+                for (prefix, padding, mask) in [("A", "==", 15), ("AA", "=", 3)] {
+                    let mut input = prefix.as_bytes().to_vec();
+                    input.push(symbol);
+                    if matches!(codec, Standard) {
+                        input.extend_from_slice(padding.as_bytes());
+                    }
+                    assert_eq!(
+                        codec.decode(&input).is_some(),
+                        sextet & mask == 0,
+                        "{input:?}"
+                    );
+                }
             }
         }
     }

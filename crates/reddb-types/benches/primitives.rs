@@ -20,6 +20,17 @@ fn codecs(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("base64_encode", size), |b| {
             b.iter(|| Base64::Standard.encode(black_box(&bytes)));
         });
+        group.bench_function(BenchmarkId::new("base64_url_encode", size), |b| {
+            b.iter(|| Base64::UrlSafeNoPad.encode(black_box(&bytes)));
+        });
+        group.bench_function(BenchmarkId::new("base64_append", size), |b| {
+            let mut out = String::with_capacity(b64_text.len());
+            b.iter(|| {
+                out.clear();
+                Base64::Standard.append(black_box(&bytes), &mut out);
+                black_box(&out);
+            });
+        });
         group.bench_function(BenchmarkId::new("base64_decode", size), |b| {
             b.iter(|| {
                 Base64::Standard
@@ -40,6 +51,30 @@ fn numbers_and_suggestions(c: &mut Criterion) {
             });
         });
     }
+    // Mix digit counts, signs and table indices in the JSON/wire append path.
+    let mut values: Vec<_> = (0..1024u64)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    values.extend([i64::MIN as u64, i64::MAX as u64, u64::MAX, 0]);
+    let mut out = Vec::with_capacity(values.len() * 20);
+    c.bench_function("decimal/unsigned_batch", |b| {
+        b.iter(|| {
+            out.clear();
+            for &n in black_box(&values) {
+                out.extend_from_slice(numeric::format_u64(&mut [0; 20], n));
+            }
+            black_box(&out);
+        });
+    });
+    c.bench_function("decimal/signed_batch", |b| {
+        b.iter(|| {
+            out.clear();
+            for &n in black_box(&values) {
+                out.extend_from_slice(numeric::format_i64(&mut [0; 20], n as i64));
+            }
+            black_box(&out);
+        });
+    });
     c.bench_function("suggestion/ascii", |b| {
         b.iter(|| text::levenshtein(black_box("generic_webhock"), black_box("generic_webhook")));
     });

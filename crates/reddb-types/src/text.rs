@@ -53,4 +53,39 @@ mod tests {
             assert_eq!(levenshtein(b, a), expected);
         }
     }
+
+    #[test]
+    fn short_unicode_strings_match_exhaustive_edits() {
+        // Try all possible first edits. No prefix optimization, byte indexing
+        // or row reuse from the production implementation.
+        fn edits(a: &[char], b: &[char]) -> usize {
+            match (a, b) {
+                ([], _) => b.len(),
+                (_, []) => a.len(),
+                ([x, xs @ ..], [y, ys @ ..]) => {
+                    let replace = usize::from(x != y) + edits(xs, ys);
+                    replace.min(1 + edits(xs, b)).min(1 + edits(a, ys))
+                }
+            }
+        }
+        let mut words = vec![String::new()];
+        // Include characters with shared leading bytes and combining marks.
+        let mut start = 0;
+        for _ in 0..3 {
+            let end = words.len();
+            for index in start..end {
+                for c in ['a', 'é', 'ê', '🍎', '🍏', '\u{301}'] {
+                    words.push(format!("{}{c}", words[index]));
+                }
+            }
+            start = end;
+        }
+        for a in &words {
+            let left = a.chars().collect::<Vec<_>>();
+            for b in &words {
+                let right = b.chars().collect::<Vec<_>>();
+                assert_eq!(levenshtein(a, b), edits(&left, &right), "{a:?}, {b:?}");
+            }
+        }
+    }
 }

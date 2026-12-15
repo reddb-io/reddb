@@ -32,6 +32,13 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
+      - name: Test shared Rust primitives without workspace dependencies
+        working-directory: crates/reddb-types/src
+        run: |
+          for source in encoding/base64.rs encoding/hex.rs numeric.rs text.rs; do
+            rustc +stable --edition=2021 --test "$source" -o "$RUNNER_TEMP/primitive-tests"
+            "$RUNNER_TEMP/primitive-tests"
+          done
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder

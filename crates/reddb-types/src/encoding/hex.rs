@@ -126,4 +126,42 @@ mod tests {
             assert_eq!(decode(s), Err(DecodeError::InvalidDigit { byte, index }));
         }
     }
+
+    #[test]
+    fn every_pair_matches_independent_digit_parsing() {
+        for pair in 0..=u16::MAX {
+            let [a, b] = pair.to_be_bytes();
+            let expected = match (char::from(a).to_digit(16), char::from(b).to_digit(16)) {
+                (Some(high), Some(low)) => Ok([(high * 16 + low) as u8]),
+                (None, _) => Err(DecodeError::InvalidDigit { byte: a, index: 0 }),
+                (_, None) => Err(DecodeError::InvalidDigit { byte: b, index: 1 }),
+            };
+            let mut buf = [0xff];
+            assert_eq!(decode_to_slice([a, b], &mut buf).map(|()| buf), expected);
+            assert_eq!(decode([a, b]), expected.map(Vec::from));
+        }
+    }
+
+    #[test]
+    fn output_size_and_offsets_are_checked() {
+        let mut buf = [0xff; 2];
+        for input in ["", "00", "001122"] {
+            assert_eq!(
+                decode_to_slice(input, &mut buf),
+                Err(DecodeError::InvalidLength)
+            );
+        }
+        assert_eq!(
+            decode_to_slice("001", &mut buf),
+            Err(DecodeError::OddLength)
+        );
+        assert_eq!(buf, [0xff; 2]);
+        assert_eq!(
+            decode_to_slice("00a!", &mut buf),
+            Err(DecodeError::InvalidDigit {
+                byte: b'!',
+                index: 3
+            })
+        );
+    }
 }
