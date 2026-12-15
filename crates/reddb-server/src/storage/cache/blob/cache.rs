@@ -1035,7 +1035,7 @@ impl BlobCache {
                     if let Some(l2) = self.l2_handle() {
                         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
                             let hit = entry.hit();
-                            if self.should_promote_l2_hit(&cache_key, shard_idx) {
+                            if self.should_promote_l2_hit(&cache_key, shard_idx, &entry) {
                                 // Drop the freshly-fetched Entry — the worker will
                                 // re-fetch it. Cost: one extra L2 metadata read +
                                 // blob read per promoted L2 hit while async mode is on.
@@ -1729,13 +1729,25 @@ impl BlobCache {
         let epoch = l2.publication_epoch();
         let entry = l2.get(key, now_ms, namespace_generation)?;
         let hit = entry.hit();
-        if self.should_promote_l2_hit(key, shard_idx) {
+        if self.should_promote_l2_hit(key, shard_idx, &entry) {
             self.do_l1_promotion_sync(key, entry, shard_idx, &l2, epoch);
         }
         Some(hit)
     }
 
-    fn should_promote_l2_hit(&self, key: &BlobCacheKey, shard_idx: usize) -> bool {
+    fn fits_l1(&self, entry: &Entry) -> bool {
+        entry.l1_charge_bytes
+            <= self
+                .config
+                .l1_bytes_max
+                .min(self.config.namespace_bytes_max)
+    }
+
+    fn should_promote_l2_hit(&self, key: &BlobCacheKey, shard_idx: usize, entry: &Entry) -> bool {
+        // An entry that cannot fit even in an empty L1 would only cause evictions.
+        if !self.fits_l1(entry) {
+            return false;
+        }
         match self.config.l2_promotion_policy {
             L2PromotionPolicy::Immediate => true,
             L2PromotionPolicy::OnSecondHit => self.shards[shard_idx]
@@ -1816,6 +1828,10 @@ impl BlobCache {
         let namespace_generation = self.current_generation(req.namespace.as_str());
         let epoch = l2.publication_epoch();
         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
+            // A queued key may have been replaced with a larger value.
+            if !self.fits_l1(&entry) {
+                return Ok(());
+            }
             let shard_idx = self.shard_index(&cache_key);
             self.do_l1_promotion_sync(&cache_key, entry, shard_idx, &l2, epoch);
         }

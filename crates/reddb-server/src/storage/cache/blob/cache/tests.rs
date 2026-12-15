@@ -354,6 +354,88 @@ fn l1_budget_accounts_for_tiny_keys_instead_of_only_payloads() {
 }
 
 #[test]
+fn oversized_l2_reads_do_not_evict_resident_keys() {
+    for (global, namespace) in [(2048, 8192), (8192, 2048)] {
+        for policy in [L2PromotionPolicy::Immediate, L2PromotionPolicy::OnSecondHit] {
+            let config = BlobCacheConfig::default()
+                .with_l1_bytes_max(global)
+                .with_namespace_bytes_max(namespace)
+                .with_l2_promotion_policy(policy)
+                .with_shard_count(1);
+            let cache = BlobCache::open_with_internal_l2(
+                config,
+                Arc::new(crate::storage::UnifiedStore::new()),
+            )
+            .unwrap();
+            cache
+                .put("ns", "small", BlobCachePut::new(vec![1]))
+                .unwrap();
+            let put = BlobCachePut::new(vec![7; 2048])
+                .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never));
+            cache.put("ns", "large", put).unwrap();
+            let before = cache.stats();
+            for _ in 0..4 {
+                assert_eq!(cache.get("ns", "large").unwrap().value(), &[7; 2048]);
+            }
+            let after = cache.stats();
+            assert_eq!(after.evictions(), before.evictions());
+            assert_eq!(after.bytes_in_use(), before.bytes_in_use());
+            assert_eq!(cache.exists("ns", "small"), CachePresence::Present);
+            assert_eq!(cache.exists("ns", "large"), CachePresence::MaybePresent);
+        }
+    }
+}
+
+#[test]
+fn queued_promotion_rechecks_the_current_entry_charge() {
+    let config = BlobCacheConfig::default().with_namespace_bytes_max(2048);
+    let cache =
+        BlobCache::open_with_internal_l2(config, Arc::new(crate::storage::UnifiedStore::new()))
+            .unwrap();
+    let policy = BlobCachePolicy::default().l1_admission(L1Admission::Never);
+    let request = PromotionRequest {
+        namespace: "ns".into(),
+        key: "key".into(),
+        bytes: Arc::from([1u8]),
+        policy,
+    };
+    cache
+        .put(
+            "ns",
+            "key",
+            BlobCachePut::new(vec![2; 4096]).with_policy(policy),
+        )
+        .unwrap();
+    cache.promote_from_l2(&request).unwrap();
+    assert_eq!(cache.stats().evictions(), 0);
+    assert_eq!(cache.exists("ns", "key"), CachePresence::MaybePresent);
+}
+
+#[test]
+fn exact_l1_charge_still_allows_l2_promotion() {
+    let charge = Entry::estimate_l1_charge_bytes(
+        4,
+        "ns",
+        "key",
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    );
+    let config = BlobCacheConfig::default()
+        .with_l1_bytes_max(charge)
+        .with_namespace_bytes_max(charge)
+        .with_l2_promotion_policy(L2PromotionPolicy::Immediate);
+    let cache =
+        BlobCache::open_with_internal_l2(config, Arc::new(crate::storage::UnifiedStore::new()))
+            .unwrap();
+    let put = BlobCachePut::new(vec![7; 4])
+        .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never));
+    cache.put("ns", "key", put).unwrap();
+    assert_eq!(cache.get("ns", "key").unwrap().value(), &[7; 4]);
+    assert_eq!(cache.exists("ns", "key"), CachePresence::Present);
+}
+
+#[test]
 fn namespace_budget_prevents_one_tenant_from_consuming_global_l1() {
     let entry_charge = Entry::estimate_l1_charge_bytes(
         1,
