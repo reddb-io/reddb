@@ -554,7 +554,7 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let text = combine_moderate_text_named(&entity.data, &policy.fields);
+        let text = combine_moderate_text_from_row(&entity.data, &policy.fields);
         if text.is_empty() {
             // Nothing to screen — clear the quarantine so the row surfaces.
             return self.clear_row_moderation_marker(collection, entity.id);
@@ -763,8 +763,7 @@ fn row_text_field(data: &EntityData, field: &str) -> Option<String> {
     let EntityData::Row(row) = data else {
         return None;
     };
-    let named = row.named.as_ref()?;
-    match named.get(field) {
+    match row.get_field(field) {
         Some(Value::Text(text)) => Some(text.to_string()),
         Some(Value::Url(url)) => Some(url.clone()),
         _ => None,
@@ -828,16 +827,13 @@ fn combine_moderate_text(fields: &[(String, Value)], declared: &[String]) -> Str
 /// Concatenate the declared moderated fields' text from a committed row's
 /// `EntityData`. Empty when the entity is not a row or no declared field
 /// holds non-empty text.
-fn combine_moderate_text_named(data: &EntityData, declared: &[String]) -> String {
+fn combine_moderate_text_from_row(data: &EntityData, declared: &[String]) -> String {
     let EntityData::Row(row) = data else {
-        return String::new();
-    };
-    let Some(named) = row.named.as_ref() else {
         return String::new();
     };
     let parts: Vec<String> = declared
         .iter()
-        .filter_map(|field| match named.get(field) {
+        .filter_map(|field| match row.get_field(field) {
             Some(Value::Text(t)) if !t.is_empty() => Some(t.to_string()),
             _ => None,
         })
@@ -884,10 +880,9 @@ fn combine_embed_text(data: &EntityData, fields: &[String]) -> Option<String> {
     let EntityData::Row(row) = data else {
         return None;
     };
-    let named = row.named.as_ref()?;
     let texts: Vec<String> = fields
         .iter()
-        .filter_map(|field| match named.get(field) {
+        .filter_map(|field| match row.get_field(field) {
             Some(Value::Text(t)) if !t.is_empty() => Some(t.to_string()),
             _ => None,
         })

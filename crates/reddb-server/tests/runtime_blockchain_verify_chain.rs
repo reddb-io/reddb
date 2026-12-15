@@ -51,12 +51,15 @@ fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_acto
             let EntityData::Row(r) = &e.data else {
                 return false;
             };
-            let Some(named) = &r.named else { return false };
-            matches!(named.get("block_height"), Some(Value::UnsignedInteger(h)) if *h == height)
+            matches!(r.get_field("block_height"), Some(Value::UnsignedInteger(h)) if *h == height)
         })
         .expect("target block exists");
     let mut new_named = match &target.data {
-        EntityData::Row(r) => r.named.clone().unwrap_or_default(),
+        EntityData::Row(r) => Box::new(
+            r.iter_fields()
+                .map(|(k, v)| (k.to_owned(), v.clone()))
+                .collect::<std::collections::HashMap<_, _>>(),
+        ),
         _ => panic!("not a row"),
     };
     new_named.insert("actor".to_string(), Value::text(new_actor));

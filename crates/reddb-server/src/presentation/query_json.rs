@@ -333,10 +333,10 @@ where
 fn entity_capability_profile(entity: &UnifiedEntity) -> (String, String) {
     match (&entity.kind, &entity.data) {
         (crate::storage::EntityKind::TableRow { .. }, crate::storage::EntityData::Row(row)) => {
-            let entity_type = if row_is_kv(row) { "kv" } else { "table" };
+            let entity_type = if row.has_kv_shape() { "kv" } else { "table" };
             let mut capabilities = vec!["table".to_string(), "structured".to_string()];
 
-            if row_is_kv(row) {
+            if row.has_kv_shape() {
                 capabilities.push("kv".to_string());
             }
             if row_has_document_capability(row) {
@@ -356,20 +356,6 @@ fn entity_capability_profile(entity: &UnifiedEntity) -> (String, String) {
             "vector,similarity,embedding".to_string(),
         ),
         _ => ("unknown".to_string(), "unknown".to_string()),
-    }
-}
-
-fn row_is_kv(row: &crate::storage::RowData) -> bool {
-    let Some(named) = row.named.as_ref() else {
-        return false;
-    };
-
-    if named.len() == 2 {
-        named.contains_key("key") && named.contains_key("value")
-    } else if named.len() == 1 {
-        named.contains_key("key") || named.contains_key("value")
-    } else {
-        false
     }
 }
 

@@ -179,7 +179,7 @@ fn graph_endpoint_rid_value(endpoint: &str) -> Value {
 }
 
 fn public_row_kind(row: &crate::storage::entity::RowData) -> &'static str {
-    if runtime_row_is_kv(row) {
+    if row.has_kv_shape() {
         "kv"
     } else if runtime_row_has_document_capability(row) {
         "document"
@@ -1115,7 +1115,7 @@ pub fn runtime_record_capability_list<const N: usize>(values: [&str; N]) -> BTre
 
 pub fn runtime_row_capabilities(row: &crate::storage::entity::RowData) -> BTreeSet<String> {
     let mut capabilities = runtime_record_capability_list(["table", "structured"]);
-    if runtime_row_is_kv(row) {
+    if row.has_kv_shape() {
         capabilities.insert("kv".to_string());
     }
     if runtime_row_has_document_capability(row) {
@@ -1127,7 +1127,7 @@ pub fn runtime_row_capabilities(row: &crate::storage::entity::RowData) -> BTreeS
 /// Fast capability string for table rows — avoids BTreeSet allocation.
 /// Returns a pre-computed comma-separated capabilities string.
 pub fn runtime_row_capabilities_str(row: &crate::storage::entity::RowData) -> &'static str {
-    let is_kv = runtime_row_is_kv(row);
+    let is_kv = row.has_kv_shape();
     let is_doc = runtime_row_has_document_capability(row);
     match (is_kv, is_doc) {
         (false, false) => "structured,table",
@@ -1138,7 +1138,7 @@ pub fn runtime_row_capabilities_str(row: &crate::storage::entity::RowData) -> &'
 }
 
 pub fn runtime_row_entity_type(row: &crate::storage::entity::RowData) -> &'static str {
-    if runtime_row_is_kv(row) {
+    if row.has_kv_shape() {
         return "kv";
     }
 
@@ -1146,20 +1146,6 @@ pub fn runtime_row_entity_type(row: &crate::storage::entity::RowData) -> &'stati
         "document"
     } else {
         "table"
-    }
-}
-
-fn runtime_row_is_kv(row: &crate::storage::entity::RowData) -> bool {
-    let Some(named) = row.named.as_ref() else {
-        return false;
-    };
-
-    if named.len() == 2 {
-        named.contains_key("key") && named.contains_key("value")
-    } else if named.len() == 1 {
-        named.contains_key("key") || named.contains_key("value")
-    } else {
-        false
     }
 }
 
