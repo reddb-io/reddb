@@ -1102,6 +1102,7 @@ impl RedDBRuntime {
                                     query.table
                                 )));
                             }
+                            #[cfg(not(target_family = "wasm"))]
                             if matches!(clause.action, OnConflictAction::DoNothing) {
                                 crate::cluster::live_coordinator::record_skipped_row(
                                     query,
@@ -1446,8 +1447,11 @@ impl RedDBRuntime {
                 rows,
                 suppress_events: query.suppress_events,
             };
+            #[cfg(not(target_family = "wasm"))]
             let capture_ids = query.on_conflict.is_some()
                 && crate::cluster::live_coordinator::capture_insert_ids(query);
+            #[cfg(target_family = "wasm")]
+            let capture_ids = false;
             let needs_outputs = returning.is_some() || query.auto_embed.is_some() || capture_ids;
             let outputs = if select_conflict.is_some()
                 || query
@@ -1481,6 +1485,7 @@ impl RedDBRuntime {
                 inserted_count += self.create_rows_batch_count(batch)? as u64;
                 None
             };
+            #[cfg(not(target_family = "wasm"))]
             if capture_ids {
                 if let Some(outputs) = &outputs {
                     crate::cluster::live_coordinator::record_insert_ids(outputs.iter().map(|o| o.id));
