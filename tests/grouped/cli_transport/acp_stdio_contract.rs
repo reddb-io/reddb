@@ -127,6 +127,12 @@ fn red_acp_v1_process_matches_the_official_schema() {
     let prompt_error = acp.receive();
     assert_eq!(prompt_error["id"], 3);
     assert_eq!(prompt_error["error"]["code"], -32603);
+    assert!(
+        prompt_error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no usable tokens")),
+        "{prompt_error}"
+    );
 
     acp.send(request(
         4,

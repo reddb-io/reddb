@@ -1934,12 +1934,15 @@ mod tests {
         // Storage holds only the first row, proving the replay did
         // not re-execute.
         let scan = server.handle_scan("events", &Default::default());
-        let scan_text = String::from_utf8_lossy(&scan.body);
-        assert!(scan_text.contains("\"name\":\"first\""), "{scan_text}");
-        assert!(
-            !scan_text.contains("\"name\":\"second\""),
-            "replay re-executed: {scan_text}"
-        );
+        assert_eq!(scan.status, 200);
+        let page = crate::json::parse_json(std::str::from_utf8(&scan.body).unwrap()).unwrap();
+        assert_eq!(page.get("total").and_then(|value| value.as_f64()), Some(1.0));
+        // Resolve the fields by name for both named and positional storage.
+        let stored = server.runtime.scan_collection("events", None, 2).unwrap();
+        assert_eq!(stored.items.len(), 1);
+        let row = stored.items[0].data.as_row().unwrap();
+        assert_eq!(row.get_field("id"), Some(&Value::Integer(1)));
+        assert_eq!(row.get_field("name"), Some(&Value::text("first")));
     }
 
     #[test]
