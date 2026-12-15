@@ -129,18 +129,22 @@ fn redwire_v1_hello_ack_emits_padding_and_reads_legacy_unpadded_topology() {
     );
 }
 
+fn copy_released_database(path: &std::path::Path) {
+    let fixture = include_bytes!("fixtures/uuid-index-1.46.0.rdb.gz");
+    std::io::copy(
+        &mut flate2::read::GzDecoder::new(&fixture[..]),
+        &mut std::fs::File::create(path).unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.rdb");
-    let fixture = include_bytes!("fixtures/uuid-index-1.46.0.rdb.gz");
-    std::io::copy(
-        &mut flate2::read::GzDecoder::new(&fixture[..]),
-        &mut std::fs::File::create(&path).unwrap(),
-    )
-    .unwrap();
+    copy_released_database(&path);
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     let read = |db: &RedDBRuntime| {
         let result = db.execute_query(
@@ -174,6 +178,104 @@ fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
     db.flush().unwrap();
     drop(db);
     assert_eq!(read(&open()), mixed);
+}
+
+#[test]
+fn released_database_recovers_commits_but_not_open_transactions() {
+    use reddb_server::api::DurabilityMode;
+    use reddb_server::{RedDBOptions, RedDBRuntime};
+    use std::process::Command;
+
+    const CHILD: &str = "REDDB_PRIMITIVE_RECOVERY_CHILD";
+    const COMMITTED: &str =
+        "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')";
+    const PENDING: &str =
+        "INSERT INTO events (id,uid) VALUES (9,'00112233-4455-6677-8899-aabbccddeeff')";
+    const LOOKUP: &str =
+        "SELECT id,uid FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' ORDER BY id";
+
+    if let Ok(mode) = std::env::var(CHILD) {
+        let durability = match mode.as_str() {
+            "strict" => DurabilityMode::Strict,
+            "grouped" => DurabilityMode::WalDurableGrouped,
+            _ => panic!("unexpected child mode"),
+        };
+        let path = std::env::current_dir().unwrap().join("events.rdb");
+        let options = RedDBOptions::persistent(path).with_durability_mode(durability);
+        let db = RedDBRuntime::with_options(options).unwrap();
+        assert_eq!(db.execute_query(LOOKUP).unwrap().result.records.len(), 1);
+        db.execute_query("CREATE TABLE boundaries (id INTEGER, label TEXT, opt TEXT)")
+            .unwrap();
+        db.checkpoint().unwrap();
+        db.execute_query("BEGIN").unwrap();
+        db.execute_query(COMMITTED).unwrap();
+        db.execute_query(
+            "INSERT INTO boundaries (id,label,opt) VALUES (9007199254740993,'北京𠮷👩‍💻',NULL)",
+        )
+        .unwrap();
+        db.execute_query("COMMIT").unwrap();
+        db.execute_query("BEGIN").unwrap();
+        db.execute_query(PENDING).unwrap();
+        assert_eq!(db.execute_query(LOOKUP).unwrap().result.records.len(), 3);
+        // Skip all database destructors. A child that ran zero tests must not pass.
+        std::process::exit(77);
+    }
+
+    for mode in ["strict", "grouped"] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.rdb");
+        copy_released_database(&path);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .current_dir(directory.path())
+            .args([
+                "--exact",
+                "released_database_recovers_commits_but_not_open_transactions",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(77),
+            "{mode}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        // First recover without a clean close, then reopen the checkpointed result.
+        for _ in 0..2 {
+            let db = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            let rows = db.execute_query(LOOKUP).unwrap().result.records;
+            assert_eq!(rows.len(), 2, "{mode}");
+            assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
+            assert_eq!(rows[1].get("id"), Some(&Value::Integer(8)));
+            // 1.46 stored uppercase hex text. New inserts use a native UUID.
+            // The index must find both without rewriting the old column.
+            assert_eq!(
+                rows[0].get("uid"),
+                Some(&Value::text("00112233445566778899AABBCCDDEEFF"))
+            );
+            assert_eq!(
+                rows[1].get("uid"),
+                Some(&Value::Uuid(
+                    0x00112233445566778899aabbccddeeff_u128.to_be_bytes()
+                ))
+            );
+            let all = db
+                .execute_query("SELECT id FROM events ORDER BY id")
+                .unwrap();
+            assert_eq!(all.result.records.len(), 2, "uncommitted row leaked");
+            let written = db
+                .execute_query("SELECT id,label,opt FROM boundaries")
+                .unwrap();
+            assert_eq!(written.result.records.len(), 1);
+            let row = &written.result.records[0];
+            assert_eq!(row.get("id"), Some(&Value::Integer(9_007_199_254_740_993)));
+            assert_eq!(row.get("label"), Some(&Value::text("北京𠮷👩‍💻")));
+            assert_eq!(row.get("opt"), Some(&Value::Null));
+            db.checkpoint().unwrap();
+        }
+    }
 }
 
 #[test]
