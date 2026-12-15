@@ -299,16 +299,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bulk_work_cannot_occupy_latency_reserve() {
+    async fn bulk_waiters_share_fifo_order_without_occupying_latency_reserve() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
         let admission = ExecutionAdmission::new(3, 3);
         let first = admission.acquire().await.expect("first bulk slot");
         let second = admission.acquire().await.expect("second bulk slot");
         assert_eq!(admission.active(), 2);
 
-        let waiting_admission = admission.clone();
-        let waiting = tokio::spawn(async move { waiting_admission.acquire().await });
-        tokio::task::yield_now().await;
-        assert_eq!(admission.queued(), 1);
+        // Register both waiters in a known order, independently of task scheduling.
+        let peer = admission.clone();
+        let mut earlier = std::pin::pin!(peer.acquire());
+        let mut later = std::pin::pin!(admission.acquire());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(earlier.as_mut().poll(&mut cx).is_pending());
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(admission.queued(), 2);
 
         let latency = admission
             .acquire_latency()
@@ -317,14 +324,18 @@ mod tests {
         assert_eq!(admission.active(), 3);
         drop(latency);
         assert_eq!(admission.active(), 2);
+        assert!(earlier.as_mut().poll(&mut cx).is_pending());
 
         drop(first);
-        let third = waiting
-            .await
-            .expect("bulk waiter")
-            .expect("third bulk slot");
+        // Poll the later waiter first. It cannot steal the earlier waiter's slot.
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        let third = earlier.await.expect("third bulk slot");
+        assert_eq!(peer.queued(), 1);
         drop(second);
+        let fourth = later.await.expect("fourth bulk slot");
+        assert_eq!(admission.queued(), 0);
         drop(third);
+        drop(fourth);
         assert_eq!(admission.active(), 0);
     }
 }
