@@ -25,7 +25,7 @@
   --reddb-theme-elevation-overlay-foreground-light: var(--reddb-color-ink);
   --reddb-theme-elevation-overlay-shadow-dark: var(--reddb-shadow-xl);
   --reddb-theme-elevation-overlay-shadow-light: var(--reddb-shadow-xl);
-  --reddb-theme-elevation-overlay-surface-dark: var(--reddb-color-neutral-700);
+  --reddb-theme-elevation-overlay-surface-dark: color-mix(in srgb, var(--reddb-color-neutral-50) 10%, var(--reddb-color-neutral-950));
   --reddb-theme-elevation-overlay-surface-light: var(--reddb-color-neutral-0);
   --reddb-theme-elevation-raised-border-dark: var(--reddb-color-neutral-600);
   --reddb-theme-elevation-raised-border-light: var(--reddb-color-neutral-200);
@@ -33,7 +33,7 @@
   --reddb-theme-elevation-raised-foreground-light: var(--reddb-color-ink);
   --reddb-theme-elevation-raised-shadow-dark: var(--reddb-shadow-lg);
   --reddb-theme-elevation-raised-shadow-light: var(--reddb-shadow-lg);
-  --reddb-theme-elevation-raised-surface-dark: var(--reddb-color-neutral-800);
+  --reddb-theme-elevation-raised-surface-dark: color-mix(in srgb, var(--reddb-color-neutral-800) 70%, var(--reddb-color-neutral-950));
   --reddb-theme-elevation-raised-surface-light: var(--reddb-color-neutral-0);
   --reddb-theme-elevation-sunken-border-dark: var(--reddb-color-neutral-800);
   --reddb-theme-elevation-sunken-border-light: var(--reddb-color-neutral-200);

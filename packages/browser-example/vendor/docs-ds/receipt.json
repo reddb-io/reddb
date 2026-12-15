@@ -1,6 +1,6 @@
 {
-  "release": "v2026.12.36",
-  "bundleSha256": "cbe782333ed9d60ac69edded4d5a2bb0264804227e051e7d01ae38ad434e260c",
+  "release": "v2026.12.37",
+  "bundleSha256": "09a3850eff14eed335445f07c70593ac390773c8033d601fdaa6017a64136ca1",
   "files": {
     "kits/app/dist/src/composites/BottomNavigation.svelte": "dc120f9b3367ac5785cb4b7d6ae58f93d7852749f12ee5b4299dab6113101439",
     "kits/app/dist/src/composites/SidebarNavigation.svelte": "0831ad81350dc59c74f1f9006ae959a081f178ce6daa4e0fb947321ace8b4f6e",
@@ -167,7 +167,7 @@
     "kits/marketing/dist/src/core/models/hero.ts": "1a71960b3506942652a8e91acda843cd5177fd0d12d23a9117b28afdd6af4e6f",
     "packages/theme/dist/scheme-light.css": "c265b7e40feec5e5a2103136fea65fcd711063171a99afb245104cd053284d9d",
     "packages/theme/dist/theme-application.css": "ede79b250f1b42a3a1302f9177ebbfe25fe05e8988b50fafeb4148fd61a68548",
-    "packages/theme/dist/theme-base.css": "0bf46ca4436372e91b01af2fe6d4a4ce24efa6d135c65f3bdedcf56a42d85648",
+    "packages/theme/dist/theme-base.css": "b72cb4bf730f170e51c503ff069677f48b5e2cb7a829a06e0a1ed970d0d85677",
     "packages/theme/dist/theme-marketing.css": "5baa3080c4a3adf7b3159603c908f000e8c0de82d417e4e15c5b77c05175280a",
     "packages/theme/dist/theme.css": "030e1cc4adf204eccefbbb28e730c2b1fa0a383ec0c8ee8640b3e0814c3fa86e",
     "packages/tokens/dist/density-comfortable.css": "84a6890f62f7e602507fce49e61c1856649f5586255e5c60f1bb7a50280fc241",
