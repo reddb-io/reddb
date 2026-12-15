@@ -5,6 +5,21 @@ use std::cell::RefCell;
 
 type BatchGroups = BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>>;
 
+// No remaining fragment is in flight during its inventory probe. Stop waiting
+// for an unreachable former owner as soon as its routing plan is stale.
+// Never apply this cancellation to a write RPC: its original ACK matters.
+async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() -> bool) -> bool {
+    tokio::pin!(checks);
+    loop {
+        if let Ok(ok) = tokio::time::timeout(Duration::from_millis(25), &mut checks).await {
+            return ok && !stale();
+        }
+        if stale() {
+            return false;
+        }
+    }
+}
+
 // An earlier attempt may have committed locally but failed its mirror wait.
 // DO NOTHING emits no CDC for a conflict. Remember exactly which rows the
 // mutation engine skipped, then require a new mirror ACK for their row images.
@@ -134,6 +149,18 @@ pub(super) fn retry_key<'a>(
 }
 
 impl LiveClusterCoordinator {
+    fn batch_route_changed(&self, coll: &CollectionId, groups: &BatchGroups) -> bool {
+        // A missed hint is harmless. Owners still fence every write by epoch.
+        let Some(catalog) = self.catalog.try_read() else {
+            return false;
+        };
+        groups.keys().any(|(owner, id, epoch)| {
+            catalog
+                .range(coll, *id)
+                .is_none_or(|range| range.owner() != owner || range.epoch() != *epoch)
+        })
+    }
+
     pub(super) fn group_insert(
         &self,
         collection: &CollectionId,
@@ -188,6 +215,15 @@ impl LiveClusterCoordinator {
         peers: impl IntoIterator<Item = NodeIdentity>,
         deadline: Instant,
     ) -> RedDBResult<bool> {
+        self.probe_inventory(peers, deadline, || false)
+    }
+
+    fn probe_inventory(
+        &self,
+        peers: impl IntoIterator<Item = NodeIdentity>,
+        deadline: Instant,
+        stale: impl Fn() -> bool,
+    ) -> RedDBResult<bool> {
         self.block_on_cluster(async {
             let mut set = JoinSet::new();
             for id in peers {
@@ -212,9 +248,12 @@ impl LiveClusterCoordinator {
                 }
                 true
             };
-            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), checks)
-                .await
-                .unwrap_or(false)
+            tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                await_inventory(checks, stale),
+            )
+            .await
+            .unwrap_or(false)
         })
     }
 
@@ -247,8 +286,11 @@ impl LiveClusterCoordinator {
                 // only probes the owners of the remaining fragments.
                 let owners: BTreeSet<_> =
                     groups.keys().map(|(owner, _, _)| owner.clone()).collect();
-                if !self.peers_reachable(owners, end)? {
-                    std::thread::sleep(Duration::from_millis(40));
+                let stale = || self.batch_route_changed(coll, &groups);
+                if !self.probe_inventory(owners, end, stale)? {
+                    if !stale() {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
                     self.sync_from_supervisor_log();
                     self.wait_for_admission(deadline).map_err(|err| {
                         if uncertain {
@@ -386,5 +428,34 @@ fn retryable(err: &RedDBError) -> bool {
                 || is_transient_epoch_transition_error(err)
         }
         _ => is_transient_epoch_transition_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn obsolete_owner_probe_cannot_admit_a_batch_or_consume_the_write_budget() {
+        let (peer, lower, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let coll = CollectionId::new("kv").unwrap();
+        let groups = BatchGroups::from([(
+            (lower.owner().clone(), lower.range_id(), lower.epoch()),
+            vec![0],
+        )]);
+        let stale = || peer.batch_route_changed(&coll, &groups);
+        assert!(await_inventory(std::future::ready(true), stale).await);
+        assert!(!await_inventory(std::future::ready(false), stale).await);
+        // The old endpoint is still live, but it is no longer the owner.
+        let promoted = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&promoted),
+        });
+        assert!(!await_inventory(std::future::ready(true), stale).await);
+        let probe = await_inventory(std::future::pending(), stale);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .expect("regroup before a dead owner's inventory RPC completes"));
     }
 }
