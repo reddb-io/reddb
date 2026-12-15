@@ -308,6 +308,8 @@ pub struct RedDBServer {
     /// `http_limiter` bounds admitted requests; this gate keeps only a CPU-sized
     /// subset active and parks the remainder on a bounded async FIFO queue.
     execution_admission: ExecutionAdmission,
+    /// Shared by all listeners and clones using this execution limit.
+    buffered_pool: Arc<axum_edge::BufferedPool>,
     /// Small, independently bounded admission reserve for Kubernetes health
     /// probes. A saturated query pool must not make a healthy process fail
     /// readiness and disappear from its EndpointSlice. Only the four exact
@@ -491,6 +493,7 @@ impl RedDBServer {
             replication: None,
             http_limiter: HttpConnectionLimiter::new(http_limits.max_handlers),
             execution_admission,
+            buffered_pool: Arc::default(),
             rest_meter: Arc::default(),
             rest_publications: Arc::default(),
             health_limiter: HttpConnectionLimiter::new(HEALTH_HANDLER_CAP),
@@ -544,6 +547,7 @@ impl RedDBServer {
     pub fn with_http_limiter_cap(mut self, cap: usize) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(cap);
         let execution_workers = self.execution_admission.active_max().min(cap);
+        self.buffered_pool = Arc::default();
         self.execution_admission = self.runtime.configure_execution_admission(
             execution_workers,
             cap.saturating_sub(execution_workers),
@@ -558,6 +562,7 @@ impl RedDBServer {
     /// values are assumed validated by [`http_limits::resolve_http_limits`].
     pub fn with_http_limits(mut self, limits: HttpLimitsResolved) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(limits.max_handlers);
+        self.buffered_pool = Arc::default();
         self.execution_admission = self.runtime.configure_execution_admission(
             limits.execution_workers,
             limits.max_handlers.saturating_sub(limits.execution_workers),
@@ -618,6 +623,7 @@ impl RedDBServer {
     pub fn with_http_execution_workers(mut self, workers: usize) -> Self {
         assert!(workers > 0, "HTTP execution workers must be positive");
         let workers = workers.min(self.http_limiter.cap());
+        self.buffered_pool = Arc::default();
         self.execution_admission = self.runtime.configure_execution_admission(
             workers,
             self.http_limiter.cap().saturating_sub(workers),
