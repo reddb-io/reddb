@@ -104,6 +104,7 @@ pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skip
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
+mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
 mod wal_recovery;
@@ -1059,6 +1060,7 @@ pub struct LiveClusterCoordinator {
     /// Timestamp (ms since `booted_at`) of the last reconciliation pass.
     last_reconcile_ms: AtomicU64,
     repair_cursor: AtomicU64,
+    repair_slots: repair_slots::RepairSlots,
     /// Tracks when a live hot-mirror first fell behind its owner so transient
     /// in-flight writes never trigger unnecessary snapshot backfills while
     /// stalled/rejoined replicas are healed promptly.
@@ -1137,6 +1139,7 @@ impl LiveClusterCoordinator {
             reconcile_in_progress: AtomicBool::new(false),
             last_reconcile_ms: AtomicU64::new(0),
             repair_cursor: AtomicU64::new(0),
+            repair_slots: Default::default(),
             lag_first_seen: Mutex::new(HashMap::new()),
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
             healed_ranges_total: AtomicU64::new(0),
@@ -3292,31 +3295,14 @@ impl LiveClusterCoordinator {
                 self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
             }
         };
-        // A returning replica can become control leader before it has all
-        // bases. Prioritize ranges blocking live WAL each time a slot frees.
-        let queue = Mutex::new(repairs);
-        let worker = || async {
-            loop {
-                let next = {
-                    let mut queue = queue.lock();
-                    if queue.is_empty() {
-                        break;
-                    }
-                    let index = queue
-                        .iter()
-                        .position(|(key, _, _)| self.blocks_live_wal(key));
-                    queue.remove(index.unwrap_or(0))
-                };
-                transfer(next).await;
-            }
-        };
-        // Overlap WAL round trips while every data node is available. Leave
-        // capacity for foreground replication once a member is missing.
-        if live_data_ids.len() == all_data_peers.len() && live_data_ids.len() >= 3 {
-            tokio::join!(worker(), worker(), worker(), worker());
-        } else {
-            tokio::join!(worker(), worker());
-        }
+        self.repair_slots
+            .run(
+                repairs,
+                live_data_ids.len() == all_data_peers.len() && live_data_ids.len() >= 3,
+                |(key, _, _)| self.blocks_live_wal(key),
+                transfer,
+            )
+            .await;
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
@@ -8623,6 +8609,16 @@ impl LiveClusterCoordinator {
         }
         *entry += 1;
         *entry
+    }
+
+    pub(crate) async fn yield_background_repair(&self, collection: &str, range: u64) {
+        if !self.reconcile_in_progress.load(Ordering::Acquire) {
+            return;
+        }
+        let key = (self.config.node_id.clone(), collection.to_owned(), range);
+        if self.active_backfills.lock().contains(&key) && !self.blocks_live_wal(&key) {
+            self.repair_slots.yield_block().await;
+        }
     }
 
     fn blocks_live_wal(&self, (peer, collection, range): &(String, String, u64)) -> bool {

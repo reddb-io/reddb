@@ -223,6 +223,11 @@ impl RedDbSupervisor for GrpcSupervisorService {
             ));
         };
         let req = request.into_inner();
+        if req.is_range_snapshot {
+            coord
+                .yield_background_repair(&req.collection, req.range_id)
+                .await;
+        }
         let reply = tokio::task::spawn_blocking(move || coord.handle_replicate_range_batch(req))
             .await
             .map_err(|err| Status::internal(format!("replicate_range_batch task failed: {err}")))?;
@@ -243,6 +248,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
             ));
         };
         let req = request.into_inner();
+        coord
+            .yield_background_repair(&req.collection, req.range_id)
+            .await;
         let reply = tokio::task::spawn_blocking(move || coord.handle_recover_range_wal(req))
             .await
             .map_err(|err| Status::internal(format!("recover_range_wal task failed: {err}")))?;
