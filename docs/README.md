@@ -4,6 +4,10 @@ Edit the landing page and reader content in [pages/](pages/). The [site builder]
 
 The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
 
+The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. The Kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
+
+The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/v2026.12.38/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. Settings apply to the current page.
+
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
 Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for images and tagged links. Both use the version of the Browser package in the build. A manual documentation rebuild sets `REDDB_SERVER_VERSION` to the latest published server version when `main` is ahead.

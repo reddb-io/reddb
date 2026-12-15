@@ -6,17 +6,29 @@ import DocsTools from './DocsTools.svelte'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
+import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal-inverse.svg?url'
+import QuickPreferences from './QuickPreferences.svelte'
+import appearance from './docs-appearance.css?inline'
 import styles from './docs-tools.css?inline'
+
+// Popover content is portalled to the document. Keep the reader free of Tailwind preflight.
+const application = new CSSStyleSheet()
+application.replaceSync(appearance)
+document.adoptedStyleSheets = [...document.adoptedStyleSheets, application]
+const surfaces = new Map<HTMLElement, string>()
 
 const sheet = new CSSStyleSheet()
 sheet.replaceSync(styles)
-function surface(host: HTMLElement, density: 'tiny' | 'comfortable') {
+function surface(host: HTMLElement, density: string) {
   const shadow = host.attachShadow({ mode: 'open' })
   shadow.adoptedStyleSheets = [sheet]
   const target = document.createElement('div')
   target.dataset.theme = 'application'
   target.dataset.density = density
   target.dataset.colorScheme = 'light'
+  if (host.id === 'docs-tools') target.className = 'tools-root'
+  if (host.id === 'sidebar') target.className = 'h-full'
+  surfaces.set(target, density)
   shadow.append(target)
   return target
 }
@@ -24,7 +36,7 @@ const icons: Record<string, typeof BookOpen> = { Introduction: BookOpen, Collect
 let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.
-for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-group')) {
+function readNavigation(nav: HTMLElement) {
   const anchors = [...nav.querySelectorAll('a')]
   const rail = nav.classList.contains('rail')
   const items = anchors.map(a => {
@@ -35,12 +47,21 @@ for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-g
   })
   const currentId = anchors.find(a => a.matches('.selected, [aria-current="page"]'))?.href ?? ''
   const label = rail ? nav.getAttribute('aria-label')! : nav.querySelector('h3')!.textContent!
+  return { items, currentId, label }
+}
+const rail = document.querySelector<HTMLElement>('.rail')
+const sidebar = document.querySelector<HTMLElement>('#sidebar')
+if (rail && sidebar) {
+  const sections = readNavigation(rail)
+  navigation = sections
+  const groups = [...sidebar.querySelectorAll<HTMLElement>('.nav-group')].map(readNavigation)
   const host = document.createElement('div')
-  host.className = nav.className
-  const props = { items, currentId, label, rail }
-  if (rail) navigation = props
-  mount(DocsNavigation, { target: surface(host, 'comfortable'), props })
-  nav.replaceWith(host)
+  host.className = 'rail'
+  rail.replaceWith(host)
+  mount(DocsNavigation, { target: surface(host, 'comfortable'), props: { sections } })
+  sidebar.replaceChildren()
+  sidebar.classList.add('native-panel')
+  mount(DocsNavigation, { target: surface(sidebar, 'comfortable'), props: { sections, groups } })
 }
 // Size the drawer to the visible example track, including the outer page gutter.
 const track = document.querySelector<HTMLElement>('.reader-examples')
@@ -81,4 +102,22 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
   const settings = document.querySelector<HTMLButtonElement>('[data-cookie-settings]')!
   settings.hidden = false
   settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
+}
+
+const preferences = document.querySelector('#docs-preferences')
+if (preferences) {
+  const logo = document.querySelector<HTMLImageElement>('.brand img')!
+  const lightLogo = logo.src
+  const initialDensity = document.body.dataset.density
+  mount(QuickPreferences, { target: preferences, props: {
+    target: document.body,
+    density: initialDensity,
+    onchange(scheme, density) {
+      logo.src = scheme === 'dark' ? inverseLogo : lightLogo
+      for (const [surface, defaultDensity] of surfaces) {
+        surface.dataset.colorScheme = scheme
+        surface.dataset.density = density === initialDensity ? defaultDensity : density
+      }
+    },
+  } })
 }

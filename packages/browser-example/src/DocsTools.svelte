@@ -32,6 +32,20 @@
   })
   let contentsOpen = $state(false)
   let toolsEdge: HTMLDivElement
+  // Reserve the space the native controls actually use at the active density.
+  $effect(() => {
+    const dock = toolsEdge.querySelector<HTMLElement>('.docs-dock')
+    const panel = toolsEdge.querySelector<HTMLElement>('[data-developer-panel]')
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const height = entry.borderBoxSize[0].blockSize
+        if (height) document.body.style.setProperty(entry.target === dock ? '--dock' : '--bar', height + 'px')
+      }
+    })
+    if (dock) observer.observe(dock, { box: 'border-box' })
+    if (!consoleOpen && panel) observer.observe(panel, { box: 'border-box' })
+    return () => observer.disconnect()
+  })
   async function toggleConsole() {
     consoleOpen = !consoleOpen
     if (consoleOpen) {
@@ -337,7 +351,7 @@
     }
     trigger.addEventListener('click', open)
     trigger.disabled = false
-    const syncContents = () => { contentsOpen = document.querySelector('[data-menu][aria-expanded]')?.getAttribute('aria-expanded') === 'true' }
+    const syncContents = () => { contentsOpen = !document.body.classList.contains('menu-closed') }
     syncContents()
     document.addEventListener('reddb:contents-state', syncContents)
     const closeConsole = () => { consoleOpen = false }

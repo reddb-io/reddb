@@ -50,6 +50,9 @@ export { default as Divider } from "./Divider.svelte";
 export { default as Drawer } from "./Drawer.svelte";
 export { default as DropdownMenu } from "./DropdownMenu.svelte";
 export { default as EmptyState } from "./EmptyState.svelte";
+export { default as ExpandableToolbar } from "./ExpandableToolbar.svelte";
+export { expandableToolbar } from "./expandable-toolbar.variants";
+export type { ExpandableToolbarContract, ToolbarAction, ToolbarSide } from "./core/expandable-toolbar";
 export { default as Eyebrow } from "./Eyebrow.svelte";
 export { default as Field } from "./Field.svelte";
 export { default as Fieldset } from "./Fieldset.svelte";
@@ -237,6 +240,7 @@ export const BASE_COMPONENTS = [
   "Drawer",
   "DropdownMenu",
   "EmptyState",
+  "ExpandableToolbar",
   "Eyebrow",
   "Field",
   "Fieldset",
@@ -395,6 +399,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Drawer: "Layout",
   DropdownMenu: "Actions",
   EmptyState: "Feedback",
+  ExpandableToolbar: "Actions",
   StateIllustration: "Feedback",
   Eyebrow: "Data display",
   Field: "Data input",
@@ -530,6 +535,7 @@ export const BASE_COMPOSITES = [
   "Drawer",
   "DropdownMenu",
   "Disclosure",
+  "ExpandableToolbar",
   "Field",
   "FigureSlide",
   "FileInput",

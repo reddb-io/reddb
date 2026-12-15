@@ -1,10 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { MediaQuery } from 'svelte/reactivity'
-  import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal'
+  import QuickPreferences from './QuickPreferences.svelte'
   import {
     Accordion, Alert, Badge, Button, CodeBlock, DescriptionList, Divider, Field, FileInput, Heading, Icon,
-    Kbd, Link, LoadingIndicator, Logo, Navbar, Popover, Prose, Stack, StatusIndicator, Tabs, Text, Textarea, ToggleGroup,
+    Kbd, Link, LoadingIndicator, Logo, Navbar, Prose, Stack, StatusIndicator, Tabs, Text, Textarea,
   } from '@reddb-io/design-system/base'
   import { ApplicationShell, SidebarPanel, Toolbar } from '@reddb-io/design-system/app'
   import CodeField from '@reddb-io/design-system/data/CodeField'
@@ -14,15 +13,9 @@
   import RedDBWorker from '@reddb-io/browser/worker?worker'
   import { version as browserVersion } from '@reddb-io/browser/package.json'
 
-  const prefersDark = new MediaQuery('(prefers-color-scheme: dark)')
+  // The desktop and mobile Navbar actions share the same selection.
   let theme = $state(document.documentElement.dataset.colorScheme ?? 'dark')
   let density = $state(document.documentElement.dataset.density ?? 'compact')
-  $effect(() => {
-    document.documentElement.dataset.colorScheme = theme === 'system'
-      ? (prefersDark.current ? 'dark' : 'light') : theme
-    document.documentElement.dataset.density = density
-  })
-
   const defaultDatabaseName = 'reddb-browser-sql-playground-v1'
   let databaseName = $state(defaultDatabaseName)
   let backupFiles = $state<FileList | null>(null)
@@ -302,25 +295,7 @@
       {/snippet}
       {#snippet actions()}
         <Badge>{browserVersion}</Badge>
-        <Popover triggerLabel="Preferências rápidas" contentLabel="Preferências rápidas" variant="ghost" size="sm" align="end"
-          triggerClass="rounded-full aspect-square px-0" class="w-[17rem] max-h-[var(--bits-floating-available-height)] overflow-y-auto">
-          {#snippet trigger()}<Icon icon={SlidersHorizontal} size="sm" />{/snippet}
-          <Stack gap="layout-sm" class="[&_legend]:mb-[var(--reddb-spatial-gap-sm)] [&_legend]:text-caption [&_legend]:text-ink-muted">
-            <ToggleGroup legend="Tema" size="sm" listClass="w-full" optionClass="flex-1" bind:value={theme}
-              options={[
-                { value: 'system', label: 'Sistema' },
-                { value: 'light', label: 'Claro' },
-                { value: 'dark', label: 'Escuro' },
-              ]} />
-            <ToggleGroup legend="Densidade" size="sm" overflow="wrap" listClass="grid w-full grid-cols-2" bind:value={density}
-              options={[
-                { value: 'tiny', label: 'Mínima' },
-                { value: 'compact', label: 'Compacta' },
-                { value: 'comfortable', label: 'Confortável' },
-                { value: 'spacious', label: 'Espaçosa' },
-              ]} />
-          </Stack>
-        </Popover>
+        <QuickPreferences portuguese bind:theme bind:density/>
       {/snippet}
     </Navbar>
   {/snippet}

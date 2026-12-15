@@ -24,7 +24,7 @@ followMovedSection()
 window.addEventListener('hashchange', followMovedSection)
 const sidebar = document.querySelector('#sidebar')
 const main = document.querySelector('main')
-const menuToggle = main.querySelector('[data-menu]')
+const disclosure = () => sidebar?.shadowRoot?.querySelector('[data-sidebar-toggle]')
 let desktopMenu = true
 let mobileMenu = false
 let openOnArrival = false
@@ -38,7 +38,9 @@ function syncPanels() {
   const showMenu = mobile.matches ? mobileMenu : desktopMenu
   if (sidebar) {
     document.body.classList.toggle('menu-closed', !showMenu)
-    for (const button of document.querySelectorAll('[data-menu]')) button.setAttribute('aria-expanded', String(showMenu))
+    // SidebarPanel owns its disclosure. Restore it through the same action as a click.
+    const toggle = disclosure()
+    if (!mobile.matches && toggle && toggle.getAttribute('aria-expanded') !== String(showMenu)) toggle.click()
   }
   document.dispatchEvent(new Event('reddb:contents-state'))
   main.inert = mobile.matches && showMenu
@@ -53,17 +55,27 @@ function setMenu(open) {
     try { sessionStorage.setItem('reddb-docs-contents', desktopMenu ? 'open' : 'closed') } catch {}
   }
   syncPanels()
-  const focusTarget = open ? sidebar.querySelector('button') : menuToggle
-  focusTarget.focus({ preventScroll: true })
+  const focusTarget = mobile.matches
+    ? open ? sidebar.shadowRoot?.querySelector('button') : document.querySelector('#docs-tools').shadowRoot?.querySelector('[data-navigation-item="contents"]')
+    : disclosure()
+  focusTarget?.focus({ preventScroll: true })
 }
 
 function toggleMenu() { setMenu(!(mobile.matches ? mobileMenu : desktopMenu)) }
 
 document.addEventListener('reddb:toggle-contents', toggleMenu)
-for (const b of document.querySelectorAll('[data-menu]')) b.addEventListener('click', toggleMenu)
+document.addEventListener('reddb:sidebar-ready', syncPanels)
 document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
   const path = event.composedPath()
+  const toggle = disclosure()
+  if (toggle && path.includes(toggle)) {
+    queueMicrotask(() => {
+      const open = toggle.getAttribute('aria-expanded') === 'true'
+      if (open !== desktopMenu) setMenu(open)
+    })
+    return
+  }
   const link = path.find(node => node instanceof HTMLAnchorElement)
   if (!link || link.origin !== location.origin) return
   if (path.some(node => node instanceof Element && node.matches('.rail, .section-picker, [data-bottom-navigation]'))) {
