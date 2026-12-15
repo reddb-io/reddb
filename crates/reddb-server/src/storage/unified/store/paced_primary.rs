@@ -181,6 +181,15 @@ impl UnifiedStore {
                         Some(reason) => reason,
                     },
                 };
+                // Avoid compressing a large prefix under the publication lock
+                // only to discard it when the staging buffer fills up.
+                if self
+                    .checkpoint_durable_rows
+                    .read()
+                    .exceeds_staging_budget(&name, limit)
+                {
+                    continue;
+                }
                 let Some(input) = Input::capture(self, &name, &manager, &excluded, &pending, limit)
                 else {
                     continue;

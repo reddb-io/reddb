@@ -171,6 +171,20 @@ impl WalRowReferences {
         self.rows.len()
     }
 
+    /// A hint for speculative staging only. The latest WAL images may differ
+    /// from the visible projection, which still has to enforce its own budget.
+    pub(super) fn exceeds_staging_budget(&self, collection: &str, mut remaining: usize) -> bool {
+        for ((name, _), record) in &self.rows {
+            if name == collection {
+                let Some(left) = remaining.checked_sub(record.length as usize) else {
+                    return true;
+                };
+                remaining = left;
+            }
+        }
+        false
+    }
+
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }
@@ -251,6 +265,36 @@ mod tests {
             },
             record,
         )
+    }
+
+    #[test]
+    fn staging_budget_counts_only_latest_images_of_the_target_collection() {
+        let mut refs = WalRowReferences::default();
+        let mut remember = |name: &str, id, length| {
+            refs.remember(
+                CheckpointWalBatch {
+                    rows: vec![CheckpointWalRow {
+                        collection: name.into(),
+                        id: EntityId::new(id),
+                        reference: WalRowReference {
+                            generation: 1,
+                            offset: 0,
+                            length,
+                            checksum: 0,
+                        },
+                    }],
+                    ..Default::default()
+                },
+                4096,
+            );
+        };
+        remember("other", 1, 900);
+        remember("rows", 1, 800);
+        remember("rows", 1, 200);
+        remember("rows", 2, 300);
+        assert!(!refs.exceeds_staging_budget("rows", 500));
+        assert!(refs.exceeds_staging_budget("rows", 499));
+        assert!(!refs.exceeds_staging_budget("unknown", 0));
     }
 
     #[test]
