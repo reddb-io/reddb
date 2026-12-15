@@ -2695,7 +2695,10 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         req: ClusterBackfillRangeRequest,
     ) -> ClusterBackfillRangeReply {
-        let replace = !req.replace_mirror_id.is_empty();
+        // A versioned request without a legacy address asks the owner to
+        // commit the mirror change. An empty previous ID fills a vacant slot.
+        let replace = !req.replace_mirror_id.is_empty()
+            || (req.expected_catalog_version != 0 && req.target_grpc_addr.is_empty());
         let result = if replace {
             self.replace_hot_mirror(&req).await
         } else {
@@ -2730,6 +2733,7 @@ impl LiveClusterCoordinator {
         range_id: u64,
         source_node_id: &str,
         target_node_id: &str,
+        fill_version: Option<u64>,
     ) -> RedDBResult<(u64, u64)> {
         let target_peer = self.peer_info(target_node_id).ok_or_else(|| {
             RedDBError::InvalidOperation(format!("unknown backfill target `{target_node_id}`"))
@@ -2753,13 +2757,28 @@ impl LiveClusterCoordinator {
             active: &self.active_backfills,
             key,
         };
+        let req = ClusterBackfillRangeRequest {
+            collection: collection.to_string(),
+            range_id,
+            target_node_id: target_node_id.to_string(),
+            target_grpc_addr: if fill_version.is_some() {
+                String::new()
+            } else {
+                target_peer.grpc_addr
+            },
+            expected_catalog_version: fill_version.unwrap_or_default(),
+            ..Default::default()
+        };
         if source_node_id == self.config.node_id {
+            if fill_version.is_some() {
+                return self.replace_hot_mirror(&req).await;
+            }
             return self
                 .stream_range_snapshot_to_peer(
                     collection,
                     range_id,
                     target_node_id,
-                    &target_peer.grpc_addr,
+                    &req.target_grpc_addr,
                 )
                 .await;
         }
@@ -2770,13 +2789,7 @@ impl LiveClusterCoordinator {
             .supervisor
             .send_backfill_range_rpc(
                 &source_peer.grpc_addr,
-                ClusterBackfillRangeRequest {
-                    collection: collection.to_string(),
-                    range_id,
-                    target_node_id: target_node_id.to_string(),
-                    target_grpc_addr: target_peer.grpc_addr,
-                    ..Default::default()
-                },
+                req,
                 Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
             )
             .await
@@ -2785,7 +2798,9 @@ impl LiveClusterCoordinator {
                     "remote BackfillRange {collection}/{range_id} from {source_node_id} -> {target_node_id}: {err}"
                 ))
             })?;
-        if !reply.ok {
+        // A legacy source can only perform the copy. Never publish that
+        // snapshot as a mirror without the owner's joint-write barrier.
+        if !reply.ok || (fill_version.is_some() && !reply.mirror_replaced) {
             return Err(RedDBError::Internal(format!(
                 "remote BackfillRange {collection}/{range_id} failed: {}",
                 reply.error
@@ -3068,8 +3083,16 @@ impl LiveClusterCoordinator {
                 }
                 let owner = node_id_from_identity(range.owner());
                 let start = Instant::now();
+                // A vacancy created by failover is filled on the owner.
+                // Only the owner can compare the snapshot with its current
+                // LSN and start joint writes under the same range lock.
+                let fill_version = (matches!(&repair, Repair::Add(_))
+                    && range.compressed_archive_replicas().is_empty()
+                    && range.hot_mirror_replicas().len() + 1
+                        < range.placement().replication_factor())
+                    .then(|| range.version().value());
                 let result = self
-                    .backfill_range_from_source(collection, *rid, &owner, replica)
+                    .backfill_range_from_source(collection, *rid, &owner, replica, fill_version)
                     .await;
                 self.lag_first_seen.lock().remove(&key);
                 if let Err(error) = result {
@@ -3081,6 +3104,13 @@ impl LiveClusterCoordinator {
                 }
                 let copy_ms = start.elapsed().as_millis() as u64;
                 match repair {
+                    Repair::Add(_) if fill_version.is_some() => {
+                        self.sync_from_supervisor_log();
+                        tracing::info!(
+                            target: "reddb::cluster", %collection, range_id = *rid, %owner,
+                            added_replica = %replica, copy_ms, "self-healing restored hot-mirror replica"
+                        );
+                    }
                     Repair::Add(mut mirrors) => {
                         let _guard = writer.lock().await;
                         if !valid() {
@@ -4877,7 +4907,7 @@ impl LiveClusterCoordinator {
             });
         if !proven {
             let _ = self
-                .backfill_range_from_source(collection, range_id, &old_owner_id, new_owner_id)
+                .backfill_range_from_source(collection, range_id, &old_owner_id, new_owner_id, None)
                 .await?;
         }
 

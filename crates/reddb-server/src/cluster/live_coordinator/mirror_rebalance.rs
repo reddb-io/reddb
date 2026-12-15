@@ -82,6 +82,18 @@ impl RangeWriteState {
     }
 }
 
+fn vacant_slot(range: &RangeOwnership, to: &NodeIdentity) -> Option<RangeOwnership> {
+    let mut replicas = range.hot_mirror_replicas().to_vec();
+    if !range.compressed_archive_replicas().is_empty()
+        || replicas.len() + 1 >= range.placement().replication_factor()
+        || range.role_of(to) != RangeRole::NoCopy
+    {
+        return None;
+    }
+    replicas.push(to.clone());
+    Some(range.update_replicas(replicas))
+}
+
 fn replacement(
     range: &RangeOwnership,
     from: &NodeIdentity,
@@ -289,11 +301,15 @@ impl LiveClusterCoordinator {
         {
             return Err(stale());
         }
-        let updated = replacement(
-            &range,
-            &node_identity_for_id(&req.replace_mirror_id),
-            &target.identity(),
-        )
+        let updated = if req.replace_mirror_id.is_empty() {
+            vacant_slot(&range, &target.identity())
+        } else {
+            replacement(
+                &range,
+                &node_identity_for_id(&req.replace_mirror_id),
+                &target.identity(),
+            )
+        }
         .ok_or_else(stale)?;
         let payload = serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
             range: WireRangeOwnership::from_range(&updated),
@@ -381,6 +397,21 @@ mod tests {
             mirrors.iter().copied().map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(rf),
         )
+    }
+
+    #[test]
+    fn filling_a_vacancy_keeps_existing_voters_and_never_overfills() {
+        let current = range(3, &["b"]);
+        let c = node_identity_for_id("c");
+        assert!(vacant_slot(&current, current.owner()).is_none());
+        assert!(vacant_slot(&current, &node_identity_for_id("b")).is_none());
+        let updated = vacant_slot(&current, &c).unwrap();
+        assert_eq!(updated.hot_mirror_replicas(), &[node_identity_for_id("b"), c]);
+        assert_eq!(updated.epoch(), current.epoch());
+        assert!(updated.version() > current.version());
+        assert!(vacant_slot(&updated, &node_identity_for_id("d")).is_none());
+        let archived = current.with_compressed_archive_replicas([node_identity_for_id("e")]);
+        assert!(vacant_slot(&archived, &node_identity_for_id("d")).is_none());
     }
 
     #[test]
