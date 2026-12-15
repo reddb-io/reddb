@@ -123,8 +123,11 @@ mod tests {
     #[test]
     fn contended_increments_keep_each_result_and_watch_event_and_rollback_together() {
         let dir = tempfile::tempdir().expect("database directory");
-        let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"));
+        // The counter queue groups requests only on the embedded WAL path.
+        let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"))
+            .with_bounded_disk_residency(false);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+        assert!(runtime.db().store().config().embedded_wal_path.is_some());
         runtime
             .execute_query("CREATE KV rate")
             .expect("create rate");
