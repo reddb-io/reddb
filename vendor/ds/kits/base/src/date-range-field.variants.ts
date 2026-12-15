@@ -1,7 +1,7 @@
 // DateRangeField composes Fieldset and DateField; this seam only owns the
 // relationship between the two fields and the group's supporting text.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { fieldset } from "./fieldset.variants";
 
 export const dateRangeField = tv({

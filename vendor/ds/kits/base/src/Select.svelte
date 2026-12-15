@@ -7,10 +7,12 @@
 </script>
 
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { getContext, tick, untrack } from "svelte";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { afterFormReset } from "./core/native-controls";
-  import { commitSelectValue, focusSelectTrigger, isFirstInvalidSelect, readSelectOptions, readSelectValue, selectLabel, writeSelectValue, type SelectOption } from "./core/choices";
+  import { commitSelectValue, emptySelectOptions, focusSelectTrigger, isFirstInvalidSelect, readSelectOptions, readSelectValue, selectLabel, writeSelectValue, type SelectOption } from "./core/choices";
   import type { SearchOptions } from "./core/choice-search";
+  import type { SearchSelectContract } from "./core/contracts/searchselect";
   import SearchSelect from "./SearchSelect.svelte";
   import { checkFieldName, getFieldContext } from "./a11y";
   import type { Snippet } from "svelte";
@@ -18,7 +20,10 @@
   import type { FieldControlProps } from "./core/field";
   import { select, type SelectSize } from "./select.variants";
 
-  interface Props extends Omit<HTMLSelectAttributes, "children" | "class" | "value" | "size"> {
+  interface Props extends Omit<HTMLSelectAttributes, "children" | "class" | "value" | "size" | "placeholder">,
+    Pick<SearchSelectContract, "searchPlaceholder" | "emptyText"> {
+    /** Hint for the empty trigger. Null uses the empty option label or the default hint. */
+    placeholder?: string | null;
     /** The native option and optgroup content. */
     children?: Snippet;
     /** Flat caller-owned choices for compositions that do not need custom option markup. */
@@ -48,16 +53,22 @@
     onvaluechange,
     onchange,
     searchOptions,
+    placeholder,
+    searchPlaceholder,
+    emptyText,
     children,
-    options = [],
+    options = emptySelectOptions,
     size,
     htmlSize,
     class: className,
     ...rest
   }: Props = $props();
 
-  const initial = untrack(() => value ?? defaultValue);
-  let local = $state(initial);
+  // The server-rendered native select and the hydrated reset target share one snapshot.
+  const defaults = untrack(() => {
+    const initial = value ?? defaultValue;
+    return initial === undefined ? undefined : new Set((Array.isArray(initial) ? initial : [initial]).map(String));
+  });
   let element = $state<HTMLSelectElement>();
   let choices = $state<readonly SelectOption[]>();
   let added = $state<readonly SelectOption[]>([]);
@@ -76,24 +87,27 @@
   $effect(() => { if (ref !== element) ref = element; });
   $effect(() => {
     options; children;
-    if (!element || initial === undefined) return;
-    const selected = new Set((Array.isArray(initial) ? initial : [initial]).map(String));
+    if (!element || !defaults) return;
     // Native reset uses defaultSelected, including for caller-owned optgroups.
-    for (const option of element.options) option.defaultSelected = selected.has(option.value);
+    for (const option of element.options) option.defaultSelected = defaults.has(option.value);
   });
   $effect(() => {
     rest.form;
     return afterFormReset(element?.form, () => {
-      if (element) { local = readSelectValue(element); value = local; current = local; invalid = false; }
+      if (element) { current = readSelectValue(element); value = current; invalid = false; }
     });
   });
   $effect(() => {
     const native = element;
     if (!native) return;
+    // Keep the browser's default option when no value is supplied. Svelte's
+    // bind:value reset handler can run before a later listener cancels reset.
+    rest.disabled; rest.required; rest.multiple;
     const refresh = () => {
       if (value !== undefined) writeSelectValue(native, value);
       choices = readSelectOptions(native, [...added, ...options]);
       current = readSelectValue(native);
+      if (native.validity.valid || !native.willValidate) invalid = false;
     };
     refresh();
     const observer = new MutationObserver(refresh);
@@ -132,20 +146,21 @@
   $effect(() => {
     if (!insideField) checkFieldName("Select", ref);
   });
+
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const resolvedSize = $derived(resolveControlSize(size ?? undefined, groupSize));
 </script>
 
 <select
   {...rest}
   size={htmlSize}
   bind:this={element}
-  bind:value={() => value ?? local, next => { local = next; value = next; }}
   tabindex={enhanced ? -1 : rest.tabindex}
   aria-hidden={enhanced ? true : rest["aria-hidden"]}
   onfocus={(event) => { rest.onfocus?.(event); if (enhanced) focusSelectTrigger(event.currentTarget); }}
   oninvalid={(event) => {
     rest.oninvalid?.(event);
     if (enhanced && !event.defaultPrevented) {
-      event.preventDefault();
       invalid = true;
       if (isFirstInvalidSelect(event.currentTarget)) focusSelectTrigger(event.currentTarget);
     }
@@ -153,26 +168,27 @@
   onchange={(event) => {
     const next = event.currentTarget.value;
     current = readSelectValue(event.currentTarget);
+    value = current;
     invalid = false;
     onchange?.(event);
     onvaluechange?.(next);
   }}
-  class={enhanced ? "sr-only" : select({ size: size ?? "md", class: className })}>
+  class={enhanced ? "sr-only" : select({ size: resolvedSize, class: className })}>
   {#each options as option (option.value)}
-    <option value={option.value} disabled={option.disabled}>{option.label}</option>
+    <option value={option.value} disabled={option.disabled} selected={defaults?.has(option.value)}>{option.label}</option>
   {/each}
   {@render children?.()}
   {#each added.filter(option => !options.some(choice => choice.value === option.value)) as option (option.value)}<option value={option.value} disabled={option.disabled}>{option.label}</option>{/each}
 </select>
 {#if choices}
   {@const common = {
-    label, options: choices, searchOptions: search, size: size ?? "md", disabled: rest.disabled ?? false,
+    label, placeholder: placeholder ?? undefined, searchPlaceholder, emptyText, options: choices, searchOptions: search, size: resolvedSize, disabled: rest.disabled ?? false,
     required: rest.required ?? false, clearable: false, triggerClass: className, form: false as const,
     error: invalid ? "Choose an option." : undefined, fieldControl,
   }}
   {#if rest.multiple}
     <SearchSelect {...common} multiple value={Array.isArray(current) ? current : []} onvaluechange={choose} />
   {:else}
-    <SearchSelect {...common} multiple={false} value={typeof current === "string" ? current : ""} placeholder={choices.find(option => option.value === "")?.label} onvaluechange={choose} />
+    <SearchSelect {...common} multiple={false} value={typeof current === "string" ? current : ""} placeholder={placeholder ?? choices.find(option => option.value === "")?.label} onvaluechange={choose} />
   {/if}
 {/if}

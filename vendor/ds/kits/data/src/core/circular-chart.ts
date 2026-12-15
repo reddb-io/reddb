@@ -1,3 +1,4 @@
+import { setVizCategory, type VizSyncStore } from "./viz-sync";
 import { arc } from "d3-shape";
 import { ringThickness } from "@reddb-io/design-system/base/recipes";
 import { automaticChartPalette, chartColor, type ColorToken, type ChartPalette } from "./chart-color";
@@ -44,6 +45,13 @@ export function circularModel(data: readonly PieSlice[], thickness: number | und
   const active = data.find(item => item.id === selected);
   const reading: DonutReading = { total, selected: active, value: active?.value ?? total, percent: total ? (active ? active.value / total : 1) * 100 : 0 };
   return { slices, reading };
+}
+
+/** Marks and legend buttons publish one transition using the selection actually displayed. */
+export function chooseSlice(store: VizSyncStore | null, selected: string | null, id: string) {
+  const next = selected === id ? null : id;
+  if (store) setVizCategory(store, next);
+  return next;
 }
 
 /** Move focus between actual graphical marks, without conflating focus and selection. */

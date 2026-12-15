@@ -55,3 +55,26 @@ export function paginationSteps(pages: readonly PaginationPage[], pageCount?: nu
     next: current < last ? current + 1 : null,
   };
 }
+
+/** Semantic `rel` token for an adjacent pagination link (`prev` or `next`). */
+export function paginationPageRel(
+  page: number,
+  steps: PaginationSteps,
+): "prev" | "next" | undefined {
+  if (steps.previous !== null && page === steps.previous) return "prev";
+  if (steps.next !== null && page === steps.next) return "next";
+  return undefined;
+}
+
+/** Resolves the Previous and Next anchor URLs for crawlable link pagination. */
+export function paginationStepHrefs(
+  pages: readonly PaginationPage[],
+  steps: PaginationSteps,
+  explicit?: { previousHref?: string; nextHref?: string },
+): { previousHref?: string; nextHref?: string } {
+  const byPage = new Map(pages.map((item) => [item.page, item.href]));
+  return {
+    previousHref: explicit?.previousHref ?? (steps.previous !== null ? byPage.get(steps.previous) : undefined),
+    nextHref: explicit?.nextHref ?? (steps.next !== null ? byPage.get(steps.next) : undefined),
+  };
+}

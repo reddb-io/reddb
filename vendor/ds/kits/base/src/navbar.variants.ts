@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import type { NavbarAlign, NavbarCollapse } from "./core/navbar";
 import { typeRoleMerge } from "./type-roles";
 
@@ -65,11 +65,13 @@ export const navbar = tv({
     link: [
       "inline-flex h-auto min-h-[var(--reddb-spatial-control-height-lg)] w-auto items-center rounded-none border-b-2 border-transparent",
       "px-[var(--reddb-spatial-inset-md)] text-body font-medium leading-tight text-ink-muted no-underline",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
       "aria-[current]:border-foreground aria-[current]:bg-state-selected aria-[current]:font-medium aria-[current]:text-foreground",
     ].join(" "),
     panelLink: [
       "flex min-h-[var(--reddb-spatial-control-height-md)] w-full items-center justify-start rounded-s-none border-s-2 border-transparent",
       "px-[var(--reddb-spatial-inset-md)] text-body font-medium text-ink-muted no-underline",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
       "aria-[current]:border-foreground aria-[current]:bg-state-selected aria-[current]:font-medium aria-[current]:text-foreground",
     ].join(" "),
     toggle: "ms-auto shrink-0",

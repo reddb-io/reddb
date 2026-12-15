@@ -3,7 +3,7 @@
 // Body is the reading role; caption is the smaller, supporting one. Size, line
 // height, tracking and weight are the role's, so Application reads at 14px,
 // Marketing at 18px and a document at 16px with no prop changing.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 const ROLE = {

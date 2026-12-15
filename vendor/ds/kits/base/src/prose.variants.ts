@@ -28,7 +28,7 @@
 //
 // The measure is the reading width, on DS-named container widths (ADR 0021):
 // `prose` (65ch of the current body size, the default), `content` or `full`.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 const FLOW = [
@@ -80,12 +80,12 @@ const INLINE = [
   "[:where(&)_abbr[title]]:decoration-dotted",
   // Inline code and key caps: the mono family on a quiet surface, at the
   // size of the copy around them.
-  "[:where(&)_code]:font-mono",
+  "[:where(&)_code]:font-code",
   "[:where(&)_code]:rounded-sm",
   "[:where(&)_code]:bg-muted",
   "[:where(&)_code]:px-[0.3em]",
   "[:where(&)_code]:py-[0.1em]",
-  "[:where(&)_kbd]:font-mono",
+  "[:where(&)_kbd]:font-code",
   "[:where(&)_kbd]:rounded-sm",
   "[:where(&)_kbd]:border",
   "[:where(&)_kbd]:border-b-2",
@@ -135,7 +135,7 @@ const BLOCKS = [
   "[:where(&)_pre]:border-muted",
   "[:where(&)_pre]:bg-elevation-sunken-surface",
   "[:where(&)_pre]:p-[var(--reddb-spatial-inset-md)]",
-  "[:where(&)_pre]:font-mono",
+  "[:where(&)_pre]:font-code",
   "[:where(&)_pre]:text-caption",
   "[:where(&)_pre]:text-elevation-sunken-foreground",
   "[:where(&)_pre_code]:rounded-none",
@@ -188,7 +188,7 @@ const TABLES = [
   "[:where(&)_th]:border-muted",
   "[:where(&)_td]:border-b",
   "[:where(&)_td]:border-muted",
-  "[:where(&)_td]:tabular-nums",
+  "[:where(&)_td]:numeric",
   // GFM column alignment arrives as `align`; a cell without one reads from
   // the start edge, so a right-to-left document stays right.
   "[:where(&)_:is(th,td):not([align])]:text-start",

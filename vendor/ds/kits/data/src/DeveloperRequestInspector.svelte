@@ -58,7 +58,7 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex: scrollable request details are keyboard accessible -->
       <div class={styles.detail} role="region" aria-label="Request details" tabindex="0">
         {#if active}<div data-developer-request-summary class={styles.summary}><span>{active.method}</span><span class={styles.summaryTarget} title={active.target}>{active.target}</span><Badge tone={developerRequestStatusTone(active.status)}>{active.status}</Badge><span class={styles.muted}>{formatRequestDuration(active.durationMs)}</span>{#if requestActions}<div class={styles.requestActions}>{@render requestActions(active)}</div>{/if}</div>{/if}
-        <Tabs label="Request views" items={tabItems} size="sm" triggerClass="text-caption" value={tab} onvaluechange={selectTab} class={styles.tabs} contentClass={styles.detailBody}>
+        <Tabs label="Request views" items={tabItems} size="sm" triggerClass="text-caption" value={tab} onvaluechange={selectTab} class={styles.tabs} innerClass={styles.tabsInner} headerClass={styles.tabsHeader} contentClass={styles.detailBody}>
           {#snippet actions()}
             {#if active && tab !== "tools"}<Toolbar label="Request actions" size="sm" class={styles.tabActions} items={[{ id: "copy", label: "Copy details", onselect: copyDetails }]} />{/if}
             <span class="sr-only" role="status">{copyMessage}</span>

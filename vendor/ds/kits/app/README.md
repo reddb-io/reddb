@@ -217,7 +217,7 @@ neither surface selects Theme, Color Scheme, or Density.
 
 ```svelte
 <Filter legend="Availability" {filters} bind:value={availability} />
-<CategoryFilter legend="Categories" {categories} bind:value={selectedCategories} />
+<CategoryFilter legend="Categories" options={categories} bind:value={selectedCategories} />
 ```
 
 `Diff` presents caller-computed comparison rows without taking ownership of
@@ -529,6 +529,21 @@ contextual row, so custom actions never duplicate built-in Back or Close control
 SidebarNavigation also accepts a toolbar for a simpler destination-only panel.
 The `/kit/sidebar-panel` specimen exercises both forms and a rich grouped list.
 
+For a filter menu, give `SidebarPanel` a bounded height and set `titleHidden`.
+Use `controls` for search, one `CategoryFilter collapsible` per facet in the
+scrolling body and `footer` for persistent actions. Use `defaultCollapsed`
+for secondary facets. The native fieldset retains its selections while closed.
+Start with empty arrays and show every result. Combine checked values within
+each group with OR and combine active groups with AND. Unchecking the last
+choice clears just that group. Clear filters resets search and all groups.
+For tables, pass the selected arrays keyed by facet to `filterByFacets` from
+`@reddb-io/design-system/data/DataTable`. Keep explicit settings such as
+column visibility bound to their actual checked values.
+Provide each option's `count` after applying search and every other facet.
+Keep zeroes visible and checked choices reversible. On phones, place the same
+search, groups and actions in the Drawer header, body and actions slots.
+See [Host Explorer](../../apps/showcase/src/routes/examples/host-explorer/+page.svelte).
+
 SidebarRail keeps its compact icon column free of native scrollbars; wheel, touch
 and roving keyboard focus continue to scroll its collection. Content panels keep
 their ordinary native scrollbar. This prevents a narrow horizontal scrollbar
@@ -772,3 +787,22 @@ markdown.
 It adds an illustration, guidance (`description`, `note`) and caller-owned
 `actions`. By default it fills the viewport for a standalone result. Set
 `fullPage={false}` to place it inside a layout.
+
+## ConfigPicker
+
+Use `ConfigPicker` for a named choice with searchable items and optional
+`subOptions`. Supply stable IDs, a `label` and the selected `value`. Keep the
+selected item and sub-option together in the owner. React reports the pair
+through `onSelect`. Svelte supports `bind:value`, `bind:subValue` and `onselect`.
+Escape closes the active picker and returns focus to its trigger. An outside
+click leaves focus with the clicked control.
+
+## Settings and inspection
+
+Use SettingsOverview for the scroll area and bulk disclosure toolbar. Store closed IDs in the owner. Pass the visible IDs as sections and the full list of closed IDs as collapsed. For each SettingsSection pass open and update the closed IDs with toggleSections(closed, [id]). Use matchesSetting(query, values) for search. Keep a separate set of closed keys during searches. The section keeps its children mounted when hidden so drafts and checked rows survive disclosure. Place local commands in actions.
+
+Svelte supports bind:collapsed, bind:open and bind:value. React uses onCollapsedChange, onOpenChange and onValueChange with the corresponding values. The settings-overview example combines these controls with Data Kit SummaryTable and a locked editor.
+
+FilterPanel places search and footer outside the scrolling groups. Start with an empty value object. Each key maps to checked values. An empty group imposes no restriction, choices within it are alternatives and separate groups must all match. Compute counts with the other groups applied. Keep the selected ID outside the filter results. Use resizable for the floating collapse control beside SidebarRail.
+
+InspectorPanel takes heading, actions and views above independently scrolling details. Label the section and the scroll region separately. The host-explorer example keeps the selection, synchronized chart window and view in the owner.

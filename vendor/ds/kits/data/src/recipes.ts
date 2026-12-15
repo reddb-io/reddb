@@ -18,3 +18,4 @@ export * from "./activity-timeline.variants";
 export * from "./projection-chart.variants";
 
 export * from "./dashboard-period.variants";
+export * from "./viz-frame.variants";

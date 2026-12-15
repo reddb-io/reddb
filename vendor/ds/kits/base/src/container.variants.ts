@@ -7,7 +7,7 @@
 // It declares no size container itself: containment would make it the
 // containing block of every fixed-position descendant a page places in it.
 // Components that step with width declare their own (ADR 0021).
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 const SIZE = {
   prose: "max-w-prose",

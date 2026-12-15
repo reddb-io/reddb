@@ -1,8 +1,10 @@
-import type { GridListColumn } from "@reddb-io/design-system/base";
+import type { CollectionStateContract, GridListColumn } from "@reddb-io/design-system/base";
 import type { ProductListItem } from "../product-list";
 
 /** Portable ProductList properties shared by native adapters. */
-export interface ProductListContract {
+export interface ProductListContract extends CollectionStateContract {
+/** Status announced while previously loaded items remain visible. Defaults to Refreshing. */
+    refreshingLabel?: string;
 /** Required accessible name for the product collection. */
     label: string;
 /** Product content remains consumer-owned and is rendered in the given order. */

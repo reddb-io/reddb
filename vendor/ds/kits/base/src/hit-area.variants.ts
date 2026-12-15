@@ -4,7 +4,7 @@
 // positioned pseudo-element centred on the visible control, so the control
 // keeps its look and a finger or cursor still finds it. Never size a hit area
 // from `control-height-*`.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const hitArea = tv({
   base: "relative before:absolute before:left-1/2 before:top-1/2 before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']",

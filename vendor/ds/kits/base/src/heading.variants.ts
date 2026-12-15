@@ -5,7 +5,7 @@
 // comes from the role's own text utility, so a Marketing island renders
 // larger type than the Application page around it without the Heading
 // knowing either direction exists.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 const ROLE = {

@@ -35,7 +35,7 @@
               <Mark id={node.data.id} label={`${node.data.label}: ${format(node.value??0)}`} {selected} onselect={interactive?select:undefined}>
                 <rect x={node.x0} y={node.y0} width={nw} height={nh} fill={node.children?"none":tint(color,selected===node.data.id?36:14)} stroke={selected===node.data.id?ink:edge} stroke-width={selected===node.data.id?2:1}/>
                 {#if nw>65&&nh>25}<text x={node.x0+8} y={node.y0+18} fill={ink} class="text-caption">{short(node.data.label,Math.floor((nw-16)/7))}</text>{/if}
-                {#if !node.children&&nw>80&&nh>55}<text x={node.x0+8} y={node.y0+38} fill={mutedInk} class="font-mono text-caption">{format(node.value??0)}</text>{/if}
+                {#if !node.children&&nw>80&&nh>55}<text x={node.x0+8} y={node.y0+38} fill={mutedInk} class="font-code text-caption">{format(node.value??0)}</text>{/if}
               </Mark>
             {/each}
           {/snippet}

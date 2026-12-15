@@ -6,7 +6,24 @@
 export const ICON_SIZES = ["sm", "md", "lg", "text"] as const;
 export type IconSize = (typeof ICON_SIZES)[number];
 /** Glyphs available by name without installing an icon package. */
-export type BuiltinIconName = "menu" | "chevron-down" | "x" | "maximize" | "restore" | "mic" | "eye";
+export const BUILTIN_ICON_NAMES = [
+  "menu",
+  "chevron-down",
+  "arrow-left-from-line",
+  "x",
+  "maximize",
+  "restore",
+  "mic",
+  "eye",
+  "pencil",
+  "check",
+  "copy",
+  "trash",
+  "plus",
+  "refresh",
+  "external-link",
+] as const;
+export type BuiltinIconName = (typeof BUILTIN_ICON_NAMES)[number];
 /** Semantic ink roles accepted by Icon. */
 export const ICON_COLORS = ["current", "foreground", "ink-muted", "primary", "on-primary", "feedback-danger-foreground", "feedback-success-foreground", "feedback-warning-foreground", "feedback-info-foreground"] as const;
 export type IconColor = (typeof ICON_COLORS)[number];

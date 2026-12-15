@@ -4,7 +4,7 @@ export function modalPortalContainer(source: HTMLElement): HTMLElement | undefin
 }
 /** The portal retains its source's independent appearance axes and native modal boundary. */
 export function observePortalAppearance(source: HTMLElement, changed: (state: { attributes: Record<string, string>; container: HTMLElement | undefined }) => void) {
-  const keys = ["data-theme", "data-color-scheme", "data-density"];
+  const keys = ["data-theme", "data-color-scheme", "data-density", "data-motion"];
   const read = () => changed({
     attributes: Object.fromEntries(keys.flatMap(key => { const value = source.closest(`[${key}]`)?.getAttribute(key); return value == null ? [] : [[key, value]]; })),
     container: modalPortalContainer(source),

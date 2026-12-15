@@ -1,7 +1,8 @@
 <!-- A universal bounded surface whose section spacing follows local Density. -->
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { setContext, type Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
+  import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
   import Icon, { type IconGlyph } from "./Icon.svelte";
   import Image, { type ImageAsset } from "./Image.svelte";
   import LoadingIndicator from "./LoadingIndicator.svelte";
@@ -38,7 +39,7 @@
     tone?: CardTone;
     /** Density-owned inset applied to every section. Defaults to `md`. */
     padding?: CardPadding;
-    /** Main-axis alignment for footer actions. Defaults to `start`. */
+    /** Main-axis alignment for footer actions. Defaults to `end`. */
     actionsAlign?: CardActionsAlign;
     /** Media/content arrangement. Defaults to `vertical`. */
     orientation?: CardOrientation;
@@ -56,8 +57,10 @@
     icon?: IconGlyph;
     /** Supporting line under the title. */
     description?: string;
-    /** Full control over the header. Replaces `icon`, `title`, and `description`. */
+    /** Full control over the header. Replaces `icon`, `title`, `description`, and `headerActions`. */
     header?: Snippet;
+    /** Optional action controls rendered at the trailing edge of the standard Card header. */
+    headerActions?: Snippet;
     /** Caller-owned media rendered as a vertical band, horizontal lead, or background. */
     media?: Snippet;
     /**
@@ -83,7 +86,7 @@
     busyLabelHidden = false,
     tone = "neutral",
     padding = "md",
-    actionsAlign = "start",
+    actionsAlign = "end",
     orientation = "vertical",
     fit = "cover",
     position = "center",
@@ -93,6 +96,7 @@
     icon,
     description,
     header,
+    headerActions,
     media,
     image,
     priority = false,
@@ -102,12 +106,14 @@
     ...rest
   }: Props = $props();
 
+  setContext(CONTROL_SIZE_CONTEXT, "sm");
+
   const slots = $derived(
     card({ variant, raised, tone, padding, actionsAlign, orientation, fit, position, ratio, span }),
   );
   // The media region's ratio as a number, so an `image` reserves the same box.
   const hasMedia = $derived(Boolean(media ?? image));
-  const hasHeader = $derived(Boolean(header ?? icon ?? title ?? description));
+  const hasHeader = $derived(Boolean(header ?? headerActions ?? icon ?? title ?? description));
 </script>
 
 {#snippet sections()}
@@ -115,6 +121,21 @@
     <div data-card-header class={slots.header()}>
       {#if header}
         {@render header()}
+      {:else if headerActions}
+        <div class={slots.headerRow()}>
+          <div class={slots.headerMeta()}>
+            {#if icon}
+              <div data-card-title-row class={slots.titleRow()}>
+                <Icon {icon} size="text" aria-hidden="true" class={slots.icon()} />
+                {#if title}<p data-card-title class={slots.title()}>{title}</p>{/if}
+              </div>
+            {:else if title}
+              <p data-card-title class={slots.title()}>{title}</p>
+            {/if}
+            {#if description}<p data-card-description class={slots.description()}>{description}</p>{/if}
+          </div>
+          <div data-card-header-actions class={slots.headerActions()}>{@render headerActions()}</div>
+        </div>
       {:else}
         {#if icon}
           <div data-card-title-row class={slots.titleRow()}>
@@ -184,7 +205,7 @@
   data-raised={raised || undefined}
   data-tone={tone}
   data-card-orientation={orientation}
-  aria-busy={busy || undefined}
+  aria-busy={busy || rest["aria-busy"]}
   class={slots.root({ class: className })}
 >
   {#if hasMedia && span === "background"}

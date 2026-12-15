@@ -86,6 +86,30 @@ export function timeSeriesDateTicks(samples: readonly (number | Date)[], capacit
   return Array.from({ length: count }, (_, index) => +samples[Math.round(index * (samples.length - 1) / Math.max(1, count - 1))]!);
 }
 
+/** Fit date labels to the plot itself, independently of the value-axis gutter.
+ * Observations need not be equally spaced, so check actual projected positions.
+ */
+export function timeSeriesAxisTicks(
+  samples: readonly (number | Date)[],
+  domain: readonly [number, number],
+  width: number,
+  formatX?: (value: number | Date) => string,
+): number[] | undefined {
+  const ticks = timeSeriesDateTicks(samples, 12);
+  if (!ticks || ticks.length < 2) return ticks;
+  const span = domain[1] - domain[0];
+  if (!(span > 0 && width > 0)) return [];
+  for (let count = ticks.length; count >= 2; count--) {
+    const candidates = count === ticks.length ? ticks : timeSeriesDateTicks(samples, count)!;
+    const labels = candidates.map(value => formatX ? formatX(new Date(value)) : formatTimeTick(value, candidates));
+    const gap = axisLabelWidth(labels) + VALUE_TICK_GAP_PX;
+    if (candidates.every((value, i) => i === 0 || (value - candidates[i - 1]!) * width / span >= gap)) {
+      return candidates;
+    }
+  }
+  return ticks.slice(-1);
+}
+
 /** Compact UTC labels follow the observed time span; the readout retains its exact timestamp. */
 export function formatTimeTick(value: number | Date, samples: readonly (number | Date)[]): string {
   const stamp = new Date(+value).toISOString();
@@ -152,6 +176,11 @@ export function timeSeriesAreas(datasets: readonly ResolvedTimeSeries[], timesta
 /** Shared temporal mark vocabulary. */
 export type TimeSeriesVariant = "line" | "area" | "stacked-area" | "bar";
 
+// Both renderers center tick text on these offsets. Leave room for an 18px
+// caption line below the lowest value tick and inside the 28px bottom gutter.
+export const TIME_TICK_CENTER_PX = CATEGORY_AXIS_GUTTER_PX - 9;
+export const VALUE_TICK_GAP_PX = 6;
+
 /** Reserve typography space at both timeline edges, including exact caller-owned bounds. */
 export function timeSeriesPadding(samples: readonly (number | Date)[], domain: readonly [number, number], valueLabels: readonly string[], formatX: ((value: number | Date) => string) | undefined, inset: number, minimal: boolean) {
   if (minimal) return { top: inset, right: inset, bottom: 0, left: 0 };
@@ -160,5 +189,5 @@ export function timeSeriesPadding(samples: readonly (number | Date)[], domain: r
   const candidates = formatX ? [boundary(domain[0]), ...samples, boundary(domain[1])] : [boundary(domain[0]), boundary(domain[1])];
   const labels = candidates.map(value => formatX ? formatX(value) : dateAxis ? formatTimeTick(value, samples) : String(Number((+value).toPrecision(6))));
   const edge = Math.ceil(axisLabelWidth(labels) / 2) + 6;
-  return { top: Math.max(inset, CATEGORY_AXIS_GUTTER_PX / 2), right: Math.max(inset, edge), bottom: CATEGORY_AXIS_GUTTER_PX, left: Math.max(valueAxisGutter(valueLabels) + 6, edge) };
+  return { top: Math.max(inset, CATEGORY_AXIS_GUTTER_PX / 2), right: Math.max(inset, edge), bottom: CATEGORY_AXIS_GUTTER_PX, left: Math.max(valueAxisGutter(valueLabels) + VALUE_TICK_GAP_PX, edge) };
 }

@@ -5,6 +5,7 @@
   form submission, events and focus all stay under the platform contract.
 -->
 <script lang="ts">
+  import { afterFormReset, associatedForm } from "./core/native-controls";
   import { checkFieldName, getFieldContext } from "./a11y";
   import { untrack } from "svelte";
   import type { HTMLTextareaAttributes } from "svelte/elements";
@@ -33,6 +34,13 @@
   // As Input: the element owns what was typed; `value` follows it and is written
   // back only when a caller supplies one.
   const initial = untrack(() => value);
+
+  $effect(() => {
+    if (ref && initial != null) ref.defaultValue = String(initial);
+  });
+  $effect(() => afterFormReset(associatedForm(ref, rest.form), () => {
+    if (ref) value = ref.value;
+  }));
 
   function handleInput(event: Event & { currentTarget: EventTarget & HTMLTextAreaElement }): void {
     value = event.currentTarget.value;

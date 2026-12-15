@@ -19,11 +19,8 @@ export interface AppearanceSwitchContract {
   persistKey?: string;
 }
 
-/** Only enabled caller-owned options can change an appearance axis. */
-export function appearanceValue(options: readonly AppearanceOption[], ...candidates: (string | null | undefined)[]): string | undefined {
-  for (const value of candidates) if (options.some(option => !option.disabled && option.value === value)) return value!;
-  return options.find(option => !option.disabled)?.value;
-}
+export { enabledChoiceValue as appearanceValue } from "./choices";
+
 export function appearancePersistence(storage?: AppearanceStorage): AppearanceStorage | undefined {
   if (storage) return storage;
   try { return globalThis.localStorage; } catch { return undefined; }

@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const navigationMenu = tv({
@@ -18,7 +18,7 @@ export const navigationMenu = tv({
     ].join(" "),
     content: "min-w-64",
     links: "grid list-none gap-[var(--reddb-spatial-gap-sm)]",
-    link: "block rounded-md p-[var(--reddb-spatial-inset-sm)] text-foreground",
+    link: "block rounded-md p-[var(--reddb-spatial-inset-sm)] text-foreground transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
     description: "mt-1 block text-body text-ink-muted",
   },
   variants: {
@@ -27,9 +27,9 @@ export const navigationMenu = tv({
       vertical: { list: "flex-col items-stretch", control: "rounded-s-none border-s-2" },
     },
     size: {
-      sm: { control: "h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-body" },
-      md: { control: "h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-body" },
-      lg: { control: "h-[var(--reddb-spatial-control-height-lg)] px-[var(--reddb-spatial-inset-lg)] text-base" },
+      sm: { control: "h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-caption font-medium leading-tight" },
+      md: { control: "h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-label leading-tight" },
+      lg: { control: "h-[var(--reddb-spatial-control-height-lg)] px-[var(--reddb-spatial-inset-lg)] text-label leading-tight" },
     },
   },
   defaultVariants: { orientation: "horizontal", size: "md" },

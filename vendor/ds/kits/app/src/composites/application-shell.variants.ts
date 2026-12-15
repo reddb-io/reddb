@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 /**
  * The application frame's structural appearance. Every inset names a live

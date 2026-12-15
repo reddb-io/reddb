@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { rowOverflow } from "./overflow.variants";
 import { typeRoleMerge } from "./type-roles";
 

@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 export const workspaceTabsAppearance = tv(
   {
@@ -9,7 +9,7 @@ export const workspaceTabsAppearance = tv(
       frame: "grid min-w-0 max-w-full overflow-x-auto",
       list: "col-span-full row-start-1 grid min-w-0 grid-cols-subgrid",
       trigger:
-        "relative flex min-h-[var(--reddb-spatial-control-height-md)] max-w-[calc(var(--reddb-spatial-control-height-md)*8)] min-w-[var(--reddb-spatial-target-min)] items-center justify-start gap-[var(--reddb-spatial-gap-sm)] rounded-t-[var(--reddb-radius-sm)] border-e border-e-elevation-base-border border-b-2 border-b-transparent px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-start whitespace-nowrap aria-selected:border-foreground aria-selected:bg-state-selected aria-selected:font-medium disabled:opacity-50",
+        "relative flex min-h-[var(--reddb-spatial-control-height-md)] max-w-[calc(var(--reddb-spatial-control-height-md)*8)] min-w-[var(--reddb-spatial-target-min)] items-center justify-start gap-[var(--reddb-spatial-gap-sm)] rounded-t-[var(--reddb-radius-sm)] border-e border-e-elevation-base-border border-b-2 border-b-transparent px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-start whitespace-nowrap transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] aria-selected:border-foreground aria-selected:bg-state-selected aria-selected:font-medium disabled:opacity-50",
       status: "inline-flex shrink-0 items-center text-caption text-ink-muted",
       // A closable tab is two neighbouring grid cells, the trigger and its
       // close cell, so the two targets never share a hit area. The close cell

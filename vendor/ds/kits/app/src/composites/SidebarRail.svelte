@@ -33,7 +33,7 @@
     top,
     bottom,
     showLabels = false,
-    itemSize, iconSize, itemGap, labelGap, railWidth, railPadding, labelSize, style,
+    itemSize, itemAspect, iconSize, itemGap, labelGap, railWidth, railPadding, labelSize, style,
     class: className,
     ...rest
   }: Props = $props();
@@ -46,7 +46,7 @@
   }
 
   let focusIndex = $state(initialFocusIndex());
-  const sizing = $derived(sidebarRailSizing({ itemSize, iconSize, itemGap, labelGap, railWidth, railPadding, labelSize }, showLabels));
+  const sizing = $derived(sidebarRailSizing({ itemSize, itemAspect, iconSize, itemGap, labelGap, railWidth, railPadding, labelSize }, showLabels));
   const styles = $derived(sidebarRail({ labelled: showLabels }));
 
   $effect(() => {
@@ -108,7 +108,7 @@
         <li class="w-full">
           {#if item.separatorBefore && index > 0}<Divider data-sidebar-rail-divider class={styles.divider()} />{/if}
           {#snippet itemFace()}
-            {#if item.icon}<Icon icon={item.icon} size="md" aria-hidden="true" data-sidebar-rail-glyph style={sidebarRailStyle(sizing.glyph)} />
+            {#if item.icon}<Icon icon={item.icon} size="lg" aria-hidden="true" data-sidebar-rail-glyph style={sidebarRailStyle(sizing.glyph)} />
             {:else}<span aria-hidden="true" data-sidebar-rail-glyph class={styles.fallback()} style={sidebarRailStyle(sizing.label)}>{face(item)}</span>{/if}
           {/snippet}
           <Tooltip content={navigationMarkerLabel(item, item.label)} disabled={item.disabled}>

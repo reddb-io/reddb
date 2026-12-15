@@ -30,7 +30,9 @@
   --reddb-theme-type-eyebrow-glyph-gap: var(--reddb-spacing-1);
   --reddb-theme-type-eyebrow-glyph-size: var(--reddb-spacing-3);
   --reddb-theme-type-heading-font-size: var(--reddb-fluid-text-base-lg);
+  --reddb-theme-type-heading-font-weight: var(--reddb-font-weight-bold);
   --reddb-theme-type-heading-glyph-size: var(--reddb-spacing-5);
+  --reddb-theme-type-heading-letter-spacing: var(--reddb-letter-spacing-tight);
   --reddb-theme-type-title-font-size: var(--reddb-fluid-text-xl-2xl);
   --reddb-theme-type-title-line-height: var(--reddb-line-height-snug);
 }

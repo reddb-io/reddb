@@ -2,7 +2,7 @@
 // and forwarding behavior; this function is where a consumer composes or
 // extends the canonical appearance without copying that behavior.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const input = tv({

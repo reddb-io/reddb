@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 export const actionPanel = tv({
   slots: {

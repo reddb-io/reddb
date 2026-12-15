@@ -1,7 +1,7 @@
 // Notification owns only the relationship between the canonical Alert and its
 // canonical dismissal control. Alert continues to own Feedback Role colour;
 // Button continues to own focus and control appearance.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const notification = tv({
   slots: {

@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import type { Tone } from "./tone";
 

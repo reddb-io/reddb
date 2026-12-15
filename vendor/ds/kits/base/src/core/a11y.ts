@@ -73,7 +73,7 @@ export const FIELD_NAME_FIX =
  */
 export function checkFieldName(component: string, element: Element | undefined): void {
   if (!a11yDevelopment() || !element) return;
-  if (hasAccessibleName(element)) return;
+  if (element.closest("[inert]") || hasAccessibleName(element)) return;
   warnA11y(component, "renders a form control with no accessible name", `${FIELD_NAME_FIX}.`);
 }
 

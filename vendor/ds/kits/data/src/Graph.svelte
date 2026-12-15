@@ -539,7 +539,8 @@
     }
     let active = true;
     void import("./graph-engine")
-      .then(({ mountGraphEngine }) => {
+      .then(({ loadGraphEngine }) => loadGraphEngine())
+      .then((mountGraphEngine) => {
         if (!active) return;
         controller = mountGraphEngine(
           engineHost,

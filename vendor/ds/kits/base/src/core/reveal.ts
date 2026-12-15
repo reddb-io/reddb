@@ -1,3 +1,5 @@
+import { watchMotion } from "./motion-preference";
+
 export const REVEAL_DIRECTIONS = ["up", "down", "left", "right", "none"] as const;
 export type RevealDirection = typeof REVEAL_DIRECTIONS[number];
 export interface RevealState { path: "css" | "js"; entered: boolean; reducedMotion: boolean }
@@ -19,13 +21,11 @@ const offsets: Record<RevealDirection, readonly [string, string]> = {
 export function mountReveal(element: HTMLElement, direction: RevealDirection, delay: number, changed: (state: RevealState) => void): () => void {
   // Millisecond delays belong to a timed entry transition, not a progress timeline.
   const path = delay === 0 && typeof CSS !== "undefined" && CSS.supports("animation-timeline: view()") ? "css" : "js";
-  const preference = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : undefined;
   let animation: Animation | undefined, observer: IntersectionObserver | undefined;
   let disposed = false, settled = false;
   function stop() { animation?.cancel(); animation = undefined; observer?.disconnect(); observer = undefined; }
-  function sync() {
+  function sync(reducedMotion: boolean) {
     stop();
-    const reducedMotion = preference?.matches ?? false;
     if (reducedMotion || settled) { settled = true; changed({ path, entered: true, reducedMotion }); return; }
     if (path === "css") {
       const ViewTimeline = (globalThis as typeof globalThis & { ViewTimeline?: new (options: { subject: Element }) => AnimationTimeline }).ViewTimeline;
@@ -44,17 +44,15 @@ export function mountReveal(element: HTMLElement, direction: RevealDirection, de
     observer = new IntersectionObserver(entries => {
       if (disposed || !entries.some(entry => entry.isIntersecting)) return;
       settled = true;
-      changed({ path, entered: true, reducedMotion: preference?.matches ?? false });
+      changed({ path, entered: true, reducedMotion });
       observer?.disconnect(); observer = undefined;
     });
     observer.observe(element);
   }
-  sync();
-  if (preference?.addEventListener) preference.addEventListener("change", sync);
-  else preference?.addListener(sync);
+  const stopMotion = watchMotion(element, sync);
   return () => {
-    disposed = true; stop();
-    if (preference?.removeEventListener) preference.removeEventListener("change", sync);
-    else preference?.removeListener(sync);
+    disposed = true;
+    stop();
+    stopMotion();
   };
 }

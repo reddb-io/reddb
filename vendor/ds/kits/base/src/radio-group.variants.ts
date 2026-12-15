@@ -5,7 +5,7 @@
 // glyph-sized round box and dot after it follow its state through `peer-*`.
 // A disabled option dims its control and steps its label to secondary ink.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { checkbox, choiceBox } from "./checkbox.variants";
 import { fieldset } from "./fieldset.variants";
@@ -35,7 +35,8 @@ export const radioGroup = tv({
     control: choice.control(),
     box: [choiceBox, "rounded-full"].join(" "),
     dot: [
-      "pointer-events-none invisible col-start-1 row-start-1 peer-checked:visible",
+      "pointer-events-none invisible scale-0 col-start-1 row-start-1 peer-checked:visible peer-checked:scale-100",
+      "transition-[transform,scale,opacity] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",
       "size-[calc(var(--reddb-spatial-icon-size-md)*0.4)] rounded-full bg-on-primary",
       "forced-colors:hidden",
     ].join(" "),
@@ -49,7 +50,7 @@ export const radioGroup = tv({
       cards: {
         root: "@container/radio-cards",
         list: "grid-cols-1 @lg/radio-cards:grid-cols-2",
-        option: "items-start rounded-md border border-control-edge p-[var(--reddb-spatial-inset-md)] has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
+        option: "items-start rounded-md border border-control-edge p-[var(--reddb-spatial-inset-md)] transition-[transform,translate,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)] has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
         label: "text-body font-medium",
       },
     },

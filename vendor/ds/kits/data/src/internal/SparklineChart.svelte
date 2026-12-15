@@ -35,6 +35,7 @@
   y="y"
   xDomain={variant === "bar" ? [-0.5, Math.max(0.5, data.length - 0.5)] : undefined}
   xNice={false}
+  yNice={false}
   yDomain={variant === "line" && observations.length ? undefined : zeroDomain}
   {width}
   {height}

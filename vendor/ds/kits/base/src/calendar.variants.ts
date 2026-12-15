@@ -1,5 +1,5 @@
 // Calendar appearance is token-only; Bits UI owns date state, focus, and announcements.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const calendar = tv({
@@ -22,7 +22,7 @@ export const calendar = tv({
       // grid is narrower than seven squares, neighbouring days shrink side by
       // side instead of overlapping each other's targets.
       "relative mx-auto flex h-[var(--reddb-spatial-control-height-sm)] w-[var(--reddb-spatial-control-height-sm)] max-w-full items-center justify-center rounded-md",
-      "text-label font-regular tabular-nums",
+      "text-label font-regular numeric",
       // Rest, hover, pressed and focus are the quiet-control contract the
       // component wraps this slot in (wave 6A); a chosen day keeps the accent.
       "[&[data-selected]:not([data-range-middle])]:bg-primary data-[selected]:font-medium [&[data-selected]:not([data-range-middle])]:text-on-primary",

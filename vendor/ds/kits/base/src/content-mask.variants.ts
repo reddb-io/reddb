@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 /** The complete daisyUI Mask shape and half-mask vocabulary. */
 export const CONTENT_MASK_SHAPES = [

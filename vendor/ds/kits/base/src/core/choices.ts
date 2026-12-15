@@ -12,6 +12,24 @@ export interface SelectOption {
   keywords?: readonly string[];
 }
 
+/**
+ * Single-choice controls that require an enabled choice prefer the first usable
+ * candidate, then the first enabled option. An empty string is a real key.
+ * Optional selections (radios, clearable selects) keep their own empty state.
+ */
+export function enabledChoiceValue(
+  options: readonly { value: string; disabled?: boolean }[],
+  ...candidates: (string | null | undefined)[]
+): string | undefined {
+  for (const value of candidates) {
+    if (value != null && options.some(option => !option.disabled && option.value === value)) return value;
+  }
+  return options.find(option => !option.disabled)?.value;
+}
+
+/** Stable empty list so the native option observer survives unrelated renders. */
+export const emptySelectOptions: readonly SelectOption[] = Object.freeze([]);
+
 /** Native selected values; multiple selections preserve option order. */
 export type SelectValue = string | number | readonly string[];
 
@@ -76,7 +94,11 @@ export function focusSelectTrigger(element: HTMLSelectElement): void {
   element.nextElementSibling?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
 }
 
-/** Respect native validation order, including controls associated by a form ID. */
+/**
+ * Forward only the first invalid control, including controls associated by form ID.
+ * Leave the invalid event uncanceled. Canceling would make browsers skip ahead to
+ * a later invalid text field after our trigger receives focus.
+ */
 export function isFirstInvalidSelect(element: HTMLSelectElement): boolean {
   const form = element.form;
   if (!form) return true;

@@ -1,20 +1,23 @@
 <!-- Native tabular relationships over caller-owned labels and data. -->
 <script module lang="ts">
   export type { TableCellValue, TableColumn, TableRow, TableCellContext } from "./core/table";
+  export type { TableDividers } from "./table.variants";
 </script>
 
 <script lang="ts">
   import type { TableCellValue, TableColumn, TableRow, TableCellContext } from "./core/table";
   import type { Snippet } from "svelte";
   import type { HTMLTableAttributes } from "svelte/elements";
-  import { table as tableAppearance } from "./table.variants";
+  import { table as tableAppearance, type TableDividers } from "./table.variants";
 
   const uid = $props.id();
 
   interface Props extends Omit<HTMLTableAttributes, "children" | "class"> {
     /** Required visible name for the table. */
     caption: string;
-    /** Alternates the background of displayed body rows. Defaults to false. */
+    /** Row and column border treatment (`"none"` negative-space lines, `"horizontal"` clean rows, or `"grid"`). Defaults to `"horizontal"`. */
+    dividers?: TableDividers;
+    /** Alternates the background of displayed body rows with a subtle tint. Defaults to false. */
     striped?: boolean;
     /** Columns rendered in this order with native column-header scope. */
     columns: readonly TableColumn[];
@@ -42,6 +45,7 @@
 
   let {
     caption,
+    dividers = "horizontal",
     striped = false,
     columns,
     rows,
@@ -57,7 +61,7 @@
     ...rest
   }: Props = $props();
   const captionId = `${uid}-caption`;
-  const styles = $derived(tableAppearance({ striped }));
+  const styles = $derived(tableAppearance({ dividers, striped }));
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (wide tables need a keyboard-scrollable region.) -->
@@ -68,7 +72,7 @@
   tabindex="0"
   class={styles.root({ class: containerClass })}
 >
-  <table {...rest} data-table class={styles.table({ class: className })}>
+  <table {...rest} data-table data-dividers={dividers} class={styles.table({ class: className })}>
     <caption id={captionId} class={styles.caption({ class: captionClass })}>{caption}</caption>
     <thead class={styles.header({ class: headerClass })}>
       <tr class={styles.row({ class: rowClass })}>
@@ -79,7 +83,7 @@
     </thead>
     <tbody>
       {#each rows as row, rowIndex}
-        <tr class={styles.row({ class: rowClass })}>
+        <tr class={styles.bodyRow({ class: rowClass })}>
           {#each columns as column (column.key)}
             {@const value = row[column.key]}
             {#if column.key === rowHeader}

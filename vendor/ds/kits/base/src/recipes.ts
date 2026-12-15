@@ -8,6 +8,8 @@ export * from "./badge.variants";
 export * from "./breadcrumbs.variants";
 export * from "./browser-mockup.variants";
 export * from "./button.variants";
+export * from "./core/icon";
+export * from "./core/builtin-glyphs";
 export * from "./calendar.variants";
 export * from "./card.variants";
 export * from "./carousel.variants";
@@ -98,6 +100,7 @@ export * from "./window-mockup.variants";
 export * from "./tone";
 export { fieldAssociation } from "./core/field";
 export { typeRoleMerge, TYPE_ROLE_UTILITIES } from "./type-roles";
+export { tv, type VariantProps } from "./tv";
 
 export * from "./phone-input.variants";
 
@@ -116,6 +119,8 @@ export * from "./glyph.variants";
 export * from "./hit-area.variants";
 export * from "./core/overflow";
 export * from "./core/control-size";
+export * from "./core/composition";
+export * from "./composition.variants";
 export * from "./core/collection-state";
 export * from "./core/pagination";
 export * from "./toaster.variants";

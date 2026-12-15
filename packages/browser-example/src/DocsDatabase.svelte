@@ -1,6 +1,7 @@
 <script lang="ts">
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
   import AlertDialog from '../vendor/docs-ds/kits/base/dist/src/AlertDialog.svelte'
+  import { version as browserVersion } from '@reddb-io/browser/package.json'
   import * as engine from './docs-engine'
   let { busy = $bindable(false), changed, openExplorer }: {
     busy: boolean; changed: (deleted?: string, lastFile?: boolean) => void; openExplorer: () => void
@@ -39,6 +40,7 @@
 </script>
 <div class="db-tools">
   <dl class="db-stats">
+    <div><dt>RedDB Browser</dt><dd>{browserVersion}</dd></div>
     <div><dt>Local files</dt><dd>{names.length}</dd></div>
     {#if name && stats}
       {#await stats}<div><dt>Database statistics</dt><dd>Reading…</dd></div>
@@ -54,7 +56,7 @@
       <option value="" disabled>Select a file</option>{#each names as file}<option value={file}>{file}</option>{/each}
     </select></label>{/if}
     <Button variant="secondary" disabled={busy || !name} onclick={() => action(download, 'Backup downloaded.')}>Download backup</Button>
-    <Button variant="secondary" disabled={busy || !name} onclick={() => deleting = true}>Delete database</Button>
+    <Button variant="secondary" icon="trash" disabled={busy || !name} onclick={() => deleting = true}>Delete database</Button>
   </div>
   <label>Restore backup as a new database
     <input type="file" accept=".rdb" bind:this={upload} disabled={busy} onchange={() => {

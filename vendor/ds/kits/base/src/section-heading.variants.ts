@@ -1,9 +1,9 @@
 // SectionHeading keeps outline depth independent from visual size.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 const SIZE = {
-  sm: { title: "text-base font-medium leading-tight" },
+  sm: { title: "text-heading leading-tight", description: "text-caption" },
   md: { title: "text-heading leading-tight" },
   lg: { title: "text-title font-medium leading-tight" },
   // The Theme's display role (ADR 0025): 5xl in Base and Application, and in

@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 export const taskList = tv({
@@ -12,7 +12,7 @@ export const taskList = tv({
     context: "flex min-w-0 wrap-break-word [&>span]:min-w-0 [&>span]:max-w-full flex-wrap gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)] text-caption text-ink-muted",
     reason: "m-0 wrap-break-word text-caption text-foreground",
     progress: "flex min-w-0 items-center gap-[var(--reddb-spatial-gap-md)]",
-    reading: "shrink-0 text-caption tabular-nums text-ink-muted",
+    reading: "shrink-0 text-caption numeric text-ink-muted",
     actions: "flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
   },
 }, typeRoleMerge);

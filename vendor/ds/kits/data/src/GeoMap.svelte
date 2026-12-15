@@ -34,7 +34,7 @@
     <p id={`${id}-title`} class={styles.title()}>{label}</p>
     {#if description}<p class={styles.description()}>{description}</p>{/if}
   </figcaption>
-  <span class="pointer-events-none invisible absolute font-mono text-caption" aria-hidden="true" bind:clientWidth={glyphWidth} bind:clientHeight={lineHeight}>M</span>
+  <span class="pointer-events-none invisible absolute font-code text-caption" aria-hidden="true" bind:clientWidth={glyphWidth} bind:clientHeight={lineHeight}>M</span>
   <PanZoomViewport label={`${label} map`} contentWidth={MAP_WIDTH} contentHeight={MAP_HEIGHT} aspectRatio={MAP_WIDTH/MAP_HEIGHT} {size} bind:view>
     <svg xmlns="http://www.w3.org/2000/svg" viewBox={`0 0 ${MAP_WIDTH} ${MAP_HEIGHT}`} class={styles.svg()} role="group" aria-label={label}>
       <defs><clipPath id={`${id}-clip`}><rect width={MAP_WIDTH} height={MAP_HEIGHT}/></clipPath></defs>
@@ -55,7 +55,7 @@
               stroke={selected===point.id?ink:surface} stroke-width={2/scale}/>
             {#if labels.has(point.id)}<text x={point.position[0]+(point.position[0]>800?-12:12)/scale} y={point.position[1]-10/scale}
               text-anchor={point.position[0]>800?"end":"start"} fill={selected===point.id?ink:mutedInk}
-              style:font-size={`calc(var(--reddb-type-caption-font-size) / ${scale})`} class="font-mono">{point.label}</text>{/if}
+              style:font-size={`calc(var(--reddb-type-caption-font-size) / ${scale})`} class="font-code">{point.label}</text>{/if}
           </Mark>
         {/each}
       </g>

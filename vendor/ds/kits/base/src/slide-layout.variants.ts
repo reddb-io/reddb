@@ -7,7 +7,7 @@
 // Rhythm comes from the layout tier (ADR 0024), which the SlideFrame pins to
 // the frame, so a layout keeps its proportions at every Density and scales
 // with the frame like everything else on the canvas.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const slideLayout = tv(

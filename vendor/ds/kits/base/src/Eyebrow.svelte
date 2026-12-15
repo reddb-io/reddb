@@ -16,6 +16,7 @@
   const { as = "p", class: className, children, ...rest }: Props = $props();
 </script>
 
-<svelte:element this={as} {...rest} data-eyebrow data-type-role="eyebrow" class={eyebrow({ class: className })}
-  >{@render children()}</svelte:element
->
+<!-- Static branches rather than `<svelte:element>` avoid hydration detach on above-the-fold eyebrows. -->
+{#if as === "span"}<span {...rest} data-eyebrow data-type-role="eyebrow" class={eyebrow({ class: className })}>{@render children()}</span>
+{:else if as === "div"}<div {...rest} data-eyebrow data-type-role="eyebrow" class={eyebrow({ class: className })}>{@render children()}</div>
+{:else}<p {...rest} data-eyebrow data-type-role="eyebrow" class={eyebrow({ class: className })}>{@render children()}</p>{/if}

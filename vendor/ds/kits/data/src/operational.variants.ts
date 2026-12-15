@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 const cellItem = "row-span-3 grid min-w-0 grid-rows-subgrid";
 
@@ -16,7 +16,7 @@ export const operationalView = tv({
     nodeTitle: "text-body font-medium",
     nodeText: "text-caption",
     srOnly: "sr-only",
-    count: "tabular-nums",
+    count: "numeric",
     queue:
       "m-0 grid list-none grid-cols-[repeat(auto-fit,minmax(min(100%,12ch),1fr))] gap-[var(--reddb-spatial-gap-md)] p-0",
     queueSlot: cellItem,

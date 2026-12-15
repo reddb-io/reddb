@@ -54,7 +54,12 @@
 <div {...rest} data-section-heading class={slots.root({ class: className })}>
   {#snippet headingText()}
     <div class={slots.text()}>
-      <svelte:element this={`h${level}`} id={titleId} data-section-heading-title class={slots.title()}>{title}</svelte:element>
+      {#if level === 1}<h1 id={titleId} data-section-heading-title class={slots.title()}>{title}</h1>
+      {:else if level === 2}<h2 id={titleId} data-section-heading-title class={slots.title()}>{title}</h2>
+      {:else if level === 3}<h3 id={titleId} data-section-heading-title class={slots.title()}>{title}</h3>
+      {:else if level === 4}<h4 id={titleId} data-section-heading-title class={slots.title()}>{title}</h4>
+      {:else if level === 5}<h5 id={titleId} data-section-heading-title class={slots.title()}>{title}</h5>
+      {:else}<h6 id={titleId} data-section-heading-title class={slots.title()}>{title}</h6>{/if}
       {#if description}<p data-section-heading-description class={slots.description()}>{description}</p>{/if}
     </div>
   {/snippet}

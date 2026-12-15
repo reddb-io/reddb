@@ -38,7 +38,7 @@
               <Mark id={node.id} label={`${node.label}: ${format(node.value)}`} {selected} onselect={interactive?select:undefined}>
                 <rect x={node.x0} y={node.y0} width={node.x1-node.x0} height={node.y1-node.y0} rx={2} fill={seriesColor(node.series, node.color)}/>
                 <text x={node.x0<1?node.x0-10:node.x1+10} y={(node.y0+node.y1)/2-3} text-anchor={node.x0<1?"end":"start"} fill={ink} class="text-caption">{short(node.label,15)}</text>
-                <text x={node.x0<1?node.x0-10:node.x1+10} y={(node.y0+node.y1)/2+13} text-anchor={node.x0<1?"end":"start"} fill={mutedInk} class="font-mono text-caption">{format(node.value)}</text>
+                <text x={node.x0<1?node.x0-10:node.x1+10} y={(node.y0+node.y1)/2+13} text-anchor={node.x0<1?"end":"start"} fill={mutedInk} class="font-code text-caption">{format(node.value)}</text>
               </Mark>
             {/each}
 

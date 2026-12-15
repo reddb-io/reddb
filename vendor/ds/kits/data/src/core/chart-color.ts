@@ -33,3 +33,69 @@ export function automaticChartColors<T extends { id: string; color?: ColorToken;
   const automatic = automaticChartPalette(items);
   return items.map(item => ({ ...item, color: chartColorToken(item, undefined, automatic) }));
 }
+
+/** Named palette presets that re-theme every chart inside a dashboard scope via CSS cascade. */
+export type ChartColorPreset = "series" | "brand" | "theme" | "monochrome";
+
+/** Canonical semantic tokens for primary, brand, and secondary chart accents. */
+export const BRAND_COLOR_TOKEN: ColorToken = "--reddb-color-brand-primary";
+export const PRIMARY_COLOR_TOKEN: ColorToken = "--reddb-color-primary";
+export const SECONDARY_COLOR_TOKEN: ColorToken = "--reddb-color-series-2";
+
+/**
+ * Resolves either a CSS custom property (`ColorToken`, e.g. `"--reddb-color-brand-primary"`)
+ * or an already-resolved CSS color expression (`"var(...)"`), falling back to a DS series token.
+ */
+export function resolveChartColor(color: string | undefined, fallback: string): string {
+  if (!color) return fallback;
+  if (color.startsWith("--")) {
+    return tokenColor(color as ColorToken, fallback);
+  }
+  return color;
+}
+
+/**
+ * Returns scoped CSS custom-property overrides (`--reddb-color-series-1..6`) for a
+ * {@link ChartColorPreset}. Apply to a `DashboardGrid` or wrapper so all descendant
+ * charts inherit Brand, Theme (primary/feedback), or Monochrome palettes automatically.
+ */
+export function chartPresetStyleObject(preset: ChartColorPreset = "series"): Readonly<Record<string, string>> {
+  switch (preset) {
+    case "brand":
+      return {
+        "--reddb-color-series-1": "var(--reddb-color-brand-primary)",
+        "--reddb-color-series-2": "color-mix(in srgb, var(--reddb-color-brand-primary) 72%, var(--reddb-color-foreground))",
+        "--reddb-color-series-3": "var(--reddb-color-brand-hover, var(--reddb-color-brand-primary))",
+        "--reddb-color-series-4": "color-mix(in srgb, var(--reddb-color-brand-primary) 58%, var(--reddb-color-feedback-warning-fill))",
+        "--reddb-color-series-5": "color-mix(in srgb, var(--reddb-color-brand-primary) 46%, var(--reddb-color-ink-muted))",
+        "--reddb-color-series-6": "color-mix(in srgb, var(--reddb-color-brand-primary) 34%, var(--reddb-color-foreground))",
+      };
+    case "theme":
+      return {
+        "--reddb-color-series-1": "var(--reddb-color-primary)",
+        "--reddb-color-series-2": "var(--reddb-color-feedback-info-fill)",
+        "--reddb-color-series-3": "var(--reddb-color-feedback-success-fill)",
+        "--reddb-color-series-4": "var(--reddb-color-feedback-warning-fill)",
+        "--reddb-color-series-5": "var(--reddb-color-feedback-danger-fill)",
+        "--reddb-color-series-6": "var(--reddb-color-ink-muted)",
+      };
+    case "monochrome":
+      return {
+        "--reddb-color-series-1": "var(--reddb-color-foreground)",
+        "--reddb-color-series-2": "color-mix(in srgb, var(--reddb-color-foreground) 78%, var(--reddb-color-background))",
+        "--reddb-color-series-3": "color-mix(in srgb, var(--reddb-color-foreground) 62%, var(--reddb-color-background))",
+        "--reddb-color-series-4": "var(--reddb-color-ink-muted)",
+        "--reddb-color-series-5": "color-mix(in srgb, var(--reddb-color-ink-muted) 72%, var(--reddb-color-background))",
+        "--reddb-color-series-6": "color-mix(in srgb, var(--reddb-color-ink-muted) 52%, var(--reddb-color-background))",
+      };
+    default:
+      return {};
+  }
+}
+
+/** Serializes {@link chartPresetStyleObject} as an inline style string for Svelte templates. */
+export function chartPresetStyleVars(preset: ChartColorPreset = "series"): string | undefined {
+  const entries = Object.entries(chartPresetStyleObject(preset));
+  if (entries.length === 0) return undefined;
+  return entries.map(([k, v]) => `${k}:${v}`).join(";");
+}

@@ -3,7 +3,7 @@ import type { SidebarRailSizing } from "./contracts/sidebarrail";
 type Style = Record<string, string>;
 /** Runtime geometry belongs to explicit caller values; default classes keep their Density roles. */
 export function sidebarRailSizing(sizing: SidebarRailSizing, labelled = false): { root: Style; item: Style; face: Style; glyph: Style; label: Style; list: Style } {
-  for (const prop of ["itemSize", "iconSize", "itemGap", "labelGap", "railWidth", "railPadding", "labelSize"] as const) {
+  for (const prop of ["itemSize", "itemAspect", "iconSize", "itemGap", "labelGap", "railWidth", "railPadding", "labelSize"] as const) {
     const value = sizing[prop], zero = prop === "itemGap" || prop === "labelGap" || prop === "railPadding";
     if (value !== undefined && (!Number.isFinite(value) || value < 0 || (!zero && value === 0))) {
       throw new Error(`SidebarRail ${prop} must be a finite ${zero ? "non-negative" : "positive"} CSS-pixel value`);
@@ -15,19 +15,19 @@ export function sidebarRailSizing(sizing: SidebarRailSizing, labelled = false): 
   const padding = sizing.railPadding === undefined ? (labelled ? "var(--reddb-spatial-gap-sm)" : "var(--reddb-spatial-inset-sm)") : px(sizing.railPadding);
   const root: Style = {}, item: Style = {}, face: Style = {}, glyph: Style = {}, label: Style = {}, list: Style = {};
   const customLabel = labelled && (sizing.labelSize !== undefined || sizing.labelGap !== undefined || sizing.iconSize !== undefined);
+  if (labelled && sizing.itemAspect !== undefined) {
+    root["--rail-tile-aspect"] = String(sizing.itemAspect);
+  }
   if (sizing.itemSize !== undefined || sizing.railWidth !== undefined || sizing.railPadding !== undefined || customLabel) {
-    const natural = `calc(${labelled ? `max(8em,${hit} * 2)` : hit} + 2 * ${padding})`;
-    // Fit the face, two caption lines and vertical insets at the labelled tile's 10:9 width-to-height ratio.
-    let minWidth = hit;
-    if (labelled) {
-      const caption = sizing.labelSize === undefined ? "var(--reddb-type-caption-font-size)" : px(sizing.labelSize);
-      const gap = sizing.labelGap === undefined ? "var(--reddb-spatial-gap-sm)" : px(sizing.labelGap);
-      const glyphSize = sizing.iconSize === undefined ? "var(--reddb-spatial-icon-size-md)" : px(sizing.iconSize);
-      const faceHeight = sizing.itemSize === undefined ? `max(${glyphSize},${caption} * var(--reddb-type-caption-line-height))` : hit;
-      minWidth = `calc(10 / 9 * max(${hit},${faceHeight} + ${gap} + 2 * ${caption} * var(--reddb-type-caption-line-height) + 2 * var(--reddb-spatial-gap-md)))`;
-    }
+    const natural = `calc(${labelled ? `${hit} * 2` : hit} + 2 * ${padding})`;
+    // Keep the rail wide enough for the item hit box; labelled tiles use `--rail-tile-aspect` (default 4:3) for uniform rectangular height.
+    const minWidth = labelled ? `max(${hit},calc(var(--reddb-spatial-control-height-md) * 2))` : hit;
     root.minWidth = `calc(${minWidth} + 2 * ${padding} + 1px)`;
     root.width = `max(${sizing.railWidth === undefined ? natural : px(sizing.railWidth)},${root.minWidth})`;
+    if (labelled) {
+      root["--rail-width"] = root.width;
+      root["--rail-tile-width"] = `calc(${root.width} - 2 * ${padding})`;
+    }
   }
   if (sizing.railPadding !== undefined) root.padding = px(sizing.railPadding);
   if (sizing.itemSize !== undefined) {

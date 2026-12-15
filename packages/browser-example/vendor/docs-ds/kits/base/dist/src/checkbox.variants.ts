@@ -18,7 +18,7 @@
 // is no outline at all until forced colors, where it becomes a system-coloured
 // one.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 /**
  * The drawn box every native choice shares: Checkbox squares it and adds the
@@ -28,7 +28,9 @@ import { tv, type VariantProps } from "tailwind-variants";
 export const choiceBox = [
   "pointer-events-none col-start-1 row-start-1 size-[var(--reddb-spatial-icon-size-md)]",
   "border border-control-edge bg-background",
+  "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] peer-active:scale-[var(--reddb-motion-press-scale)]",
   "peer-checked:border-primary peer-checked:bg-primary",
+  "peer-[:enabled:hover:not([aria-invalid=true])]:border-foreground peer-[:enabled:hover:checked]:bg-primary-active",
   "peer-aria-invalid:border-feedback-danger-border",
   "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
   "forced-colors:hidden",
@@ -49,11 +51,12 @@ export const checkbox = tv({
     // sits a tenth of the glyph below the check's, so it rises by as much.
     // Mixed, the long stroke alone lies flat across the middle: a dash.
     mark: [
-      "pointer-events-none invisible col-start-1 row-start-1 peer-checked:visible",
+      "pointer-events-none invisible scale-0 col-start-1 row-start-1 peer-checked:visible peer-checked:scale-100",
+      "transition-[transform,scale,opacity] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",
       "aspect-[1/2] w-[calc(var(--reddb-spatial-icon-size-md)*0.3)]",
       "-translate-y-[calc(var(--reddb-spatial-icon-size-md)*0.1)] rotate-45",
       "border-r-2 border-b-2 border-on-primary",
-      "peer-indeterminate:visible peer-indeterminate:aspect-auto peer-indeterminate:h-0",
+      "peer-indeterminate:visible peer-indeterminate:scale-100 peer-indeterminate:aspect-auto peer-indeterminate:h-0",
       "peer-indeterminate:w-[calc(var(--reddb-spatial-icon-size-md)*0.5)]",
       "peer-indeterminate:translate-y-0 peer-indeterminate:rotate-0 peer-indeterminate:border-r-0",
       "forced-colors:hidden",

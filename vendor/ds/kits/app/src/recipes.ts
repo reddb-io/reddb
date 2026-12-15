@@ -17,6 +17,7 @@ export * from "./composites/menubar.variants";
 export * from "./composites/multi-column-layout.variants";
 export * from "./composites/order-history.variants";
 export * from "./composites/order-summary.variants";
+export * from "./composites/page-frame.variants";
 export * from "./composites/page-heading.variants";
 export * from "./composites/product-feature.variants";
 export * from "./composites/product-list.variants";
@@ -50,3 +51,4 @@ export * from "./change-review.variants";
 export * from "./error-boundary.variants";
 
 export * from "./shortcut-help.variants";
+export * from "./composites/settings.variants";

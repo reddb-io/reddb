@@ -1,6 +1,6 @@
 // Carousel's token-only appearance seam; Button owns control appearance and
 // the component owns rotation and slide semantics.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const carousel = tv({

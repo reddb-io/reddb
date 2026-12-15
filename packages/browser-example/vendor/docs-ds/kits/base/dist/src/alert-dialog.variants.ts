@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { dialog } from "./dialog.variants";
 
 /** Dialog appearance narrowed for a focused destructive decision. */

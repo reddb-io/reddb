@@ -42,7 +42,7 @@ export interface ChartStream<T extends ChartStreamPoint> {
   /** Receive the current snapshot synchronously, then coalesced publications. Last unsubscribe cancels scheduled work. */
   subscribe(listener: (snapshot: ChartStreamSnapshot<T>) => void): () => void;
   /** Read receiver counters without publishing or changing the paused view. */
-  stats(): { readonly buffered: number; readonly received: number };
+  stats(): { readonly buffered: number; readonly received: number; readonly pendingWhilePaused: number };
   /** Cancel scheduled work and release subscriptions/buffer. Late writes are ignored; disposal is idempotent. */
   dispose(): void;
 }
@@ -54,7 +54,7 @@ export function createChartStream<T extends ChartStreamPoint>(options: ChartStre
   if (windowMs !== undefined && (!Number.isFinite(windowMs) || windowMs <= 0)) throw new Error("ChartStream: windowMs must be finite and positive.");
   if (!Number.isFinite(intervalMs) || intervalMs < 0) throw new Error("ChartStream: intervalMs must be finite and nonnegative.");
   const points = new Map<number, T>(), keys: number[] = [], listeners = new Set<(snapshot: ChartStreamSnapshot<T>) => void>();
-  let latest = -Infinity, received = 0, dirty = false, paused = false, disposed = false;
+  let latest = -Infinity, received = 0, pendingCount = 0, dirty = false, paused = false, disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   function validate(batch: readonly T[]) {
     for (const point of batch) if (!Number.isFinite(+point.x)) throw new Error("ChartStream: observation timestamps must be finite.");
@@ -62,6 +62,7 @@ export function createChartStream<T extends ChartStreamPoint>(options: ChartStre
   function receive(batch: readonly T[]) {
     for (const point of batch) {
       received++;
+      if (paused) pendingCount++;
       const x = +point.x;
       latest = Math.max(latest, x);
       if (windowMs !== undefined && x < latest - windowMs) continue;
@@ -95,8 +96,8 @@ export function createChartStream<T extends ChartStreamPoint>(options: ChartStre
   return {
     upsert(input) { if (disposed) return; const batch = (Array.isArray(input) ? input : [input]) as readonly T[]; validate(batch); receive(batch); schedule(); },
     reset(batch) { if (disposed) return; validate(batch); points.clear(); keys.length = 0; latest = -Infinity; receive(batch); dirty = true; schedule(); },
-    pause() { if (disposed || paused) return; paused = true; cancel(); snapshot = Object.freeze({ ...snapshot, paused, revision: snapshot.revision + 1 }); notify(); },
-    resume() { if (disposed || !paused && !dirty) return; paused = false; publish(); },
+    pause() { if (disposed || paused) return; paused = true; pendingCount = 0; cancel(); snapshot = Object.freeze({ ...snapshot, paused, revision: snapshot.revision + 1 }); notify(); },
+    resume() { if (disposed || !paused && !dirty) return; paused = false; pendingCount = 0; publish(); },
     flush() { if (!disposed && !paused && dirty) publish(); },
     getSnapshot: () => snapshot,
     getServerSnapshot: () => serverSnapshot,
@@ -105,7 +106,7 @@ export function createChartStream<T extends ChartStreamPoint>(options: ChartStre
       listeners.add(listener); listener(snapshot); schedule();
       return () => { listeners.delete(listener); if (!listeners.size) cancel(); };
     },
-    stats: () => ({ buffered: points.size, received }),
+    stats: () => ({ buffered: points.size, received, pendingWhilePaused: paused ? pendingCount : 0 }),
     dispose() { if (disposed) return; disposed = true; cancel(); listeners.clear(); points.clear(); keys.length = 0; },
   };
 }

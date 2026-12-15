@@ -428,6 +428,10 @@ test('the guides and route lab identify the bundled browser engine', async () =>
       await page.goto(url + path)
       assert.ok((await page.locator('body').innerText()).includes('RedDB ' + version), path)
     }
+    await page.getByRole('button', { name: /Developer Console/ }).click()
+    await page.getByRole('tab', { name: 'Local database' }).click()
+    const engine = page.locator('.db-stats div').filter({ hasText: 'RedDB Browser' })
+    assert.equal(await engine.locator('dd').innerText(), version)
     const serverVersion = process.env.REDDB_SERVER_VERSION || version
     await page.goto(url + 'guide/server/')
     assert.ok((await page.locator('body').innerText()).includes('ghcr.io/reddb-io/reddb:' + serverVersion))
@@ -849,6 +853,11 @@ test('clicking a quote or airport in the article reads its current native value 
     assert.deepEqual(JSON.parse(await money.innerText()), { metric: 'GIG-LHR', timestamp: { $uint: '1780272000000000000' }, value: 108025, tags: null })
     await closeExplorer(page)
     const slider = quotes.getByRole('slider')
+    await slider.hover()
+    const tooltip = quotes.locator('[data-chart-hover-tooltip]')
+    await tooltip.waitFor()
+    assert.match(await tooltip.innerText(), /€/)
+    assert.equal(await tooltip.evaluate(node => getComputedStyle(node).pointerEvents), 'none')
     await slider.focus()
     await slider.press('Home')
     await slider.press('Enter')

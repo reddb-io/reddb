@@ -15,7 +15,7 @@
 // red: red on a status is danger (ADR 0023).
 
 import { TONES, hitArea, type Tone, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 /** How strongly a Pill's tone is drawn — its emphasis axis. */
 export const PILL_VARIANTS = ["tinted", "filled", "outline"] as const;

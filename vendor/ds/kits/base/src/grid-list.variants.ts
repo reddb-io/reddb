@@ -17,7 +17,7 @@
 //
 // Each term subtracts the gutters at the largest component gap and a pixel of
 // slack, so the count is exact at every List gap and never rounds down.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const GRID_LIST_COLUMNS = [1, 2, 3, 4] as const;
 export type GridListColumn = (typeof GRID_LIST_COLUMNS)[number];

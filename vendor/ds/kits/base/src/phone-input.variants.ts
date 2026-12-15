@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 export const phoneInput = tv({
   slots: {
@@ -7,7 +7,7 @@ export const phoneInput = tv({
     // summary truncates; the number takes the rest.
     row: "grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-[var(--reddb-spatial-gap-sm)]",
     country: "min-w-0 max-w-[14ch] [&>label]:sr-only",
-    input: "min-w-0 w-full tabular-nums",
+    input: "min-w-0 w-full numeric",
     popup: "min-w-[min(32ch,calc(100vw-var(--reddb-spatial-inset-lg)*2))]",
     read: "grid min-w-0 gap-[var(--reddb-spatial-gap-sm)]",
     label: "text-label text-foreground",

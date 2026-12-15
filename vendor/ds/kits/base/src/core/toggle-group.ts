@@ -30,9 +30,7 @@ export interface ToggleGroupContract {
   optionClass?: string;
 }
 
-export function toggleGroupValue(options: readonly ToggleGroupOption[], value?: string): string {
-  return options.find(option => !option.disabled && option.value === value)?.value ?? options.find(option => !option.disabled)?.value ?? "";
-}
+export { enabledChoiceValue as toggleGroupValue } from "./choices";
 
 /** Roving selection skips disabled options, wraps, and respects inline direction. */
 export function toggleGroupTarget(options: readonly ToggleGroupOption[], current: number, key: string, rtl = false): number | undefined {

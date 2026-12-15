@@ -4,9 +4,13 @@ import type { CategoryFilterOption } from "../../composites/category-filter.vari
 export interface CategoryFilterContract {
 /** Visible name for the category choices. */
     legend: string;
+    /** Give the choices a compact disclosure header. Closing keeps selections in the native form. */
+    collapsible?: boolean;
+    /** Start a collapsible group closed. Defaults to expanded. */
+    defaultCollapsed?: boolean;
 /** Caller-owned categories rendered as native checkbox choices. */
     options: readonly CategoryFilterOption[];
-/** Active category values: `bind:value` (ADR 0026). */
+/** Checked values (`bind:value`). Start filters empty to include all results. Match any checked value within a group and intersect active groups. */
     value?: string[];
 /** Optional native form name shared by every category. */
     name?: string;

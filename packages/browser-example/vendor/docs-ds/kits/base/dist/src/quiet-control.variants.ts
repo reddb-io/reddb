@@ -29,7 +29,7 @@
 // slot only adds geometry and the states stay here. kit-lint's rule 8 checks
 // that every raw interactive element in a Kit does one or the other.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 /** The quiet fill under the pointer. */
@@ -66,18 +66,26 @@ const SELECTED = {
   false: "",
 } as const;
 
-export const quietControl = tv({
-  base: [
-    // No colour transition: a state lands at full contrast the moment it
-    // starts. Easing colours faded the focus ring in from the text colour, and
-    // made a Color Scheme switch repaint every control through intermediate
-    // colours that fail AA for 150ms.
-    "bg-transparent",
-    QUIET_HOVER,
-    QUIET_PRESSED,
-    QUIET_OPEN,
-    QUIET_DISABLED,
-  ].join(" "),
+const quietBase = [
+  // No colour transition: a state lands at full contrast the moment it
+  // starts. Easing colours faded the focus ring in from the text colour, and
+  // made a Color Scheme switch repaint every control through intermediate
+  // colours that fail AA for 150ms.
+  "bg-transparent",
+  "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
+  QUIET_HOVER,
+  QUIET_PRESSED,
+  QUIET_OPEN,
+  QUIET_DISABLED,
+].join(" ");
+
+/** Fixed controls need no runtime class merging. Use quietControl for overrides. */
+export function quietControlPreset(ink: keyof typeof INK = "muted"): string {
+  return [quietBase, INK[ink], FOCUS.offset].filter(Boolean).join(" ");
+}
+
+export const quietControl = /* @__PURE__ */ tv({
+  base: quietBase,
   variants: { ink: INK, focus: FOCUS, selected: SELECTED },
   defaultVariants: { ink: "muted", focus: "offset", selected: false },
 }, typeRoleMerge);

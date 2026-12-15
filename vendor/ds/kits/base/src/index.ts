@@ -26,6 +26,10 @@ export { default as BulletsSlide } from "./BulletsSlide.svelte";
 export { default as Calendar } from "./Calendar.svelte";
 export { default as Card } from "./Card.svelte";
 export { default as Carousel } from "./Carousel.svelte";
+export { default as Celebration } from "./Celebration.svelte";
+export { CELEBRATION_INTENSITIES, MOTION_LEVELS, computeSparks, type CelebrationIntensity, type MotionLevel, type SparkParticle } from "./core/celebration";
+export type { CelebrationContract } from "./core/contracts/celebration";
+export { celebration, type CelebrationVariants } from "./celebration.variants";
 export { default as Checkbox } from "./Checkbox.svelte";
 export { default as MathExpression } from "./MathExpression.svelte";
 export { default as CodeBlock } from "./CodeBlock.svelte";
@@ -52,6 +56,7 @@ export { default as Fieldset } from "./Fieldset.svelte";
 export { default as FigureSlide } from "./FigureSlide.svelte";
 export { default as FileInput } from "./FileInput.svelte";
 export { default as Form } from "./Form.svelte";
+export type { FormActionsAlign, FormEditContract, FormEditMode, FormMeasure } from "./core/form-edit";
 export { default as GridList } from "./GridList.svelte";
 export { default as Heading } from "./Heading.svelte";
 export { default as Icon } from "./Icon.svelte";
@@ -59,6 +64,14 @@ export { default as Image } from "./Image.svelte";
 export { default as Indicator } from "./Indicator.svelte";
 export { default as InlineEdit } from "./InlineEdit.svelte";
 export { inlineEdit } from "./inline-edit.variants";
+export type {
+  InlineEditActionStyle,
+  InlineEditContract,
+  InlineEditControl,
+  InlineEditLayout,
+  InlineEditOption,
+  InlineEditPresentation,
+} from "./core/inline-edit";
 export { default as Input } from "./Input.svelte";
 export { default as Kbd } from "./Kbd.svelte";
 export { default as Label } from "./Label.svelte";
@@ -164,6 +177,7 @@ export {
   type JsonLdDocument,
   type JsonLdNode,
 } from "./structured-data";
+export { safeRel } from "./core/link";
 
 export {
   REDUCED_MOTION_QUERY,
@@ -202,6 +216,7 @@ export const BASE_COMPONENTS = [
   "Calendar",
   "Card",
   "Carousel",
+  "Celebration",
   "Checkbox",
   "CodeBlock",
   "Combobox",
@@ -358,6 +373,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Calendar: "Data input",
   Card: "Data display",
   Carousel: "Data display",
+  Celebration: "Feedback",
   Checkbox: "Data input",
   CodeBlock: "Mockup",
   MathExpression: "Data display",
@@ -469,7 +485,7 @@ export {
 } from "./Navbar.svelte";
 export { navbar, type NavbarVariants } from "./navbar.variants";
 export type { PaginationPage } from "./Pagination.svelte";
-export { paginationSteps, paginationWindow, validatePagination, type PaginationSteps } from "./core/pagination";
+export { paginationPageRel, paginationStepHrefs, paginationSteps, paginationWindow, validatePagination, type PaginationSteps } from "./core/pagination";
 export { pagination, type PaginationVariants } from "./pagination.variants";
 export {
   DEFAULT_PHONE_MOCKUP_RATIO,
@@ -517,6 +533,7 @@ export const BASE_COMPOSITES = [
   "Field",
   "FigureSlide",
   "FileInput",
+  "Form",
   "GridList",
   "InlineEdit",
   "ListContainer",
@@ -804,6 +821,7 @@ export {
   QUIET_OPEN,
   QUIET_PRESSED,
   quietControl,
+  quietControlPreset,
   type QuietControlFocus,
   type QuietControlInk,
   type QuietControlVariants,
@@ -1079,3 +1097,4 @@ export type { StateIllustrationAsset } from "./core/state-illustration";
 
 export { default as ContentState } from "./ContentState.svelte";
 export { CONTENT_STATES, type ContentLoadState } from "./core/contracts/contentstate";
+export { CONTROL_SIZES, CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";

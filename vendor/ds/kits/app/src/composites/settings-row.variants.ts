@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 /** One Density-responsive composition for field associations and independently named actions. */
@@ -12,7 +12,7 @@ export const settingsRow = tv({
     control: "min-w-0",
     end: "grid min-w-0 content-start gap-[var(--reddb-spatial-gap-sm)]",
     actions: "flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)] @sm/settings-row:justify-end",
-    hint: "font-mono text-caption text-ink-muted",
+    hint: "font-code text-caption text-ink-muted",
     heading: "flex min-w-0 flex-wrap items-baseline gap-[var(--reddb-spatial-gap-md)]",
     wideActions: "flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)] pt-[var(--reddb-spatial-layout-gap-sm)]",
     required: "ms-[var(--reddb-spatial-gap-sm)]",

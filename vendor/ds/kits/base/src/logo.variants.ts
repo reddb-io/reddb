@@ -16,7 +16,7 @@
 // Density instead owns the separation outside that licensed box, so a compact
 // masthead and a spacious one can place the same unmodified Logo honestly.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { hitArea } from "./hit-area.variants";
 
 const INTERACTIVE = {

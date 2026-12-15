@@ -3,8 +3,7 @@ import {
   graphPath,
   type GraphOverlayOptions,
 } from "./graph-overlays";
-import Graphology from "graphology";
-import Sigma from "sigma";
+import type Graphology from "graphology";
 import {
   GRAPH_EDGE_COLOR_TOKEN,
   GRAPH_ENGINE_STAGE_PADDING,
@@ -94,8 +93,18 @@ function replaceGraphData(
   };
 }
 
-/** Create the canvas renderer. This module is reached only by Graph's on-mount import. */
-export function mountGraphEngine(
+/** Keep the optional engines lazy even when a bundler inlines this module into the SSR entry. */
+export async function loadGraphEngine() {
+  const [{ default: Graph }, { default: Sigma }] = await Promise.all([
+    import("graphology"),
+    import("sigma"),
+  ]);
+  return mountGraphEngine.bind(null, Graph, Sigma);
+}
+
+function mountGraphEngine(
+  Graph: typeof Graphology,
+  Sigma: typeof import("sigma").default,
   host: HTMLElement,
   initialData: ShapedGraphData,
   interact?: (kind: "node" | "edge", id: string) => void,
@@ -104,7 +113,7 @@ export function mountGraphEngine(
   let colors = resolveColors(host);
   let options = initialOptions;
   let overlays = graphOverlays(initialData, options);
-  const graph = new Graphology({ type: "undirected", multi: true });
+  const graph = new Graph({ type: "undirected", multi: true });
   let data = initialData;
   let focusedNode: string | null = null;
   let focusedNodes = new Map<string, FocusedGraphNode>();

@@ -1,7 +1,7 @@
 // Rating's option shape and token-only appearance seam. The radios are visually
 // hidden, so the marks carry their state: focus, disabled, and the danger
 // foreground while the group has an error.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const rating = tv({
@@ -13,10 +13,11 @@ export const rating = tv({
     mark: [
       "inline-flex h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-control-height-sm)]",
       "items-center justify-center text-foreground peer-aria-invalid:text-feedback-danger-foreground",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:scale-110 active:scale-[var(--reddb-motion-press-scale)]",
       "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
       "peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
     ].join(" "),
-    output: "text-label font-regular tabular-nums text-ink-muted",
+    output: "text-label font-regular numeric text-ink-muted",
   },
 }, typeRoleMerge);
 

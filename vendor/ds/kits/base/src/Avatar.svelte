@@ -41,7 +41,9 @@
   let requestedSrc = untrack(() => src);
   $effect(() => { if (src !== requestedSrc) { requestedSrc = src; failedSrc = undefined; } });
   $effect(() => { if (avatarImageFailed(image)) failedSrc = src; });
+  const AVATAR_PX = { sm: 28, md: 36, lg: 44 } as const;
   const styles = $derived(avatar({ size }));
+  const pixelSize = $derived(AVATAR_PX[size]);
 </script>
 
 <span
@@ -66,6 +68,10 @@
       src={src}
       alt=""
       aria-hidden="true"
+      width={pixelSize}
+      height={pixelSize}
+      loading="lazy"
+      decoding="async"
       style="aspect-ratio: 1 / 1;"
       class={styles.image({ class: imageClass })}
       onerror={() => (failedSrc = src)}

@@ -57,7 +57,7 @@
   <div class="flex min-w-0 items-start justify-between gap-[var(--reddb-spatial-gap-md)]">
     <div class="min-w-0">
       <p class="m-0 text-caption text-ink-muted">{label}</p>
-      <p data-metric-value class="m-0 text-title tabular-nums">{reading(headline)}</p>
+      <p data-metric-value class="m-0 text-title numeric">{reading(headline)}</p>
       {#if description}<p class="m-0 text-caption text-ink-muted">{description}</p>{/if}
     </div>
     <div class="flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]">
@@ -76,7 +76,7 @@
           onclick={() => toggle(row.id)}>
           <span aria-hidden="true" class={`size-[var(--reddb-spatial-gap-md)] shrink-0 rounded-full border border-current ${hiddenSeries.includes(row.id) ? "bg-transparent" : "bg-current"}`} style:color={row.paint}></span>
           <span class={`min-w-0 flex-1 text-start ${hiddenSeries.includes(row.id) ? "text-ink-muted" : ""}`}>{row.label}</span>
-          <span class="shrink-0 text-ink-muted tabular-nums">{reading(row[aggregate])}</span>
+          <span class="shrink-0 text-ink-muted numeric">{reading(row[aggregate])}</span>
         </button>
       {/each}
       {#if statistics.length === 0}<p class="m-0 text-caption text-ink-muted">No samples in this period.</p>{/if}

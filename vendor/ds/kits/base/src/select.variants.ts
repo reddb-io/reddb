@@ -1,13 +1,13 @@
 // Appearance of the native Select before hydration and without JavaScript.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const select = tv({
   base: [
     "flex w-full cursor-pointer [&[multiple]]:h-auto",
     "rounded-md border border-control-edge bg-background",
-    "text-foreground",
+    "text-foreground transition-none hover:bg-state-hover",
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
     "aria-invalid:border-feedback-danger-border",
     "disabled:cursor-not-allowed disabled:opacity-50",

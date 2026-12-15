@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 // Container-first (ADR 0021): the layout is a named size container, and its
 // columns step against the width it was given, never the window's — so a

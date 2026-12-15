@@ -38,7 +38,7 @@
     thickness?: number;
     /** Color custom-property name; omitted, uses tone. */
     color?: ColorToken;
-    /** Explicit diameter in pixels; omitted, follows size and Density. */
+    /** Explicit diameter in pixels. The default follows Density and reserves room for the percentage. */
     diameter?: number;
     /** Noninteractive content replacing the default centered percentage. */
     center?: Snippet<[RadialReading]>;

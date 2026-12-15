@@ -38,7 +38,7 @@
         class={quietControl({ ink: "foreground", class: "inline-flex min-h-[var(--reddb-spatial-control-height-sm)] items-center gap-[var(--reddb-spatial-gap-sm)] border-b-2 border-transparent text-caption aria-pressed:border-foreground" })}
         onclick={() => choose(item.id)}>
         <span aria-hidden="true" class="size-[var(--reddb-spatial-gap-md)] shrink-0 rounded-full" style:background={item.paint}></span>
-        {item.label}<span class="text-ink-muted tabular-nums">{format(item.value)}</span>
+        {item.label}<span class="text-ink-muted numeric">{format(item.value)}</span>
       </button>
     {/each}
     {#if active}<button type="button" class={quietControl({ class: "min-h-[var(--reddb-spatial-control-height-sm)] text-caption underline" })} onclick={() => choose(null)}>Show all groups</button>{/if}

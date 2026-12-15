@@ -7,3 +7,5 @@ export { slider } from "./kits/base/dist/src/slider.variants";
 export { tokenColor } from "./kits/base/dist/src/core/color-token";
 export { type ColorToken } from "./kits/base/dist/src/core/color-token";
 export { typeRoleMerge } from "./kits/base/dist/src/type-roles";
+export { tv, type VariantProps } from "./kits/base/dist/src/tv";
+export { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./kits/base/dist/src/core/control-size";

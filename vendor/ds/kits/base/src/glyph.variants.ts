@@ -7,7 +7,7 @@
 // Every class is written out in full: Tailwind generates only the classes it
 // finds as literal text in the source, so an interpolated name would never
 // reach the stylesheet.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const glyphLabel = tv({
   base: "inline-flex min-w-0 items-center gap-[var(--reddb-glyph-gap)]",

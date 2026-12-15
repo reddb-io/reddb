@@ -42,7 +42,7 @@
 // placed on a slide still follows the surrounding Density, scaled with the
 // canvas. The frame never selects an axis — it sets no `data-density`, and a
 // caller's own Density island inside a slide still re-resolves.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 /** The canvas a slide is composed on, in rem: 60rem × 33.75rem (16:9). */
@@ -81,7 +81,7 @@ export const slideFrame = tv(
       // The safe title area: everything a layout places stays inside it.
       safeArea: "relative flex min-h-0 min-w-0 flex-1 flex-col",
       // The slide number sits in the bottom margin, outside the safe area.
-      number: "absolute inset-x-0 bottom-0 flex h-[var(--reddb-spatial-section-inset)] items-center justify-end px-[var(--reddb-spatial-section-inset)] text-caption tabular-nums text-ink-muted",
+      number: "absolute inset-x-0 bottom-0 flex h-[var(--reddb-spatial-section-inset)] items-center justify-end px-[var(--reddb-spatial-section-inset)] text-caption numeric text-ink-muted",
     },
     variants: { surface: SURFACE },
     defaultVariants: { surface: "background" },

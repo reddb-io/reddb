@@ -3,7 +3,7 @@
 // component contract (ADR 0009). Meaning is `tone`, the shared vocabulary
 // (ADR 0026): each Feedback Role draws its copy on its tinted surface (ADR
 // 0023), and neutral is ink on the muted surface.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { TONES, type Tone } from "./tone";
 

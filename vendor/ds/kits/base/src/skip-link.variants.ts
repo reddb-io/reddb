@@ -1,6 +1,6 @@
 // The bypass is visually absent until focus, then becomes a token-painted
 // fixed control above ordinary page content. Motion has an explicit off-ramp.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const skipLink = tv({
   base: [

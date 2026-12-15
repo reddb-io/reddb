@@ -1,5 +1,6 @@
 // ToggleGroup's public option contract and token-only group appearance seam.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
+import { typeRoleMerge } from "./type-roles";
 
 export interface ToggleGroupOption {
   value: string;
@@ -16,7 +17,7 @@ export const toggleGroup = tv({
     // dividers. This deliberately drops the inset the group carried since
     // issue 423.
     list: [
-      "box-border inline-flex max-w-full flex-nowrap items-stretch gap-0 rounded-md",
+      "box-border inline-flex w-fit max-w-full flex-nowrap items-stretch gap-0 rounded-md",
       "border border-control-edge",
     ].join(" "),
     // Every option carries the 2px bottom edge the pressed indicator paints,
@@ -46,7 +47,7 @@ export const toggleGroup = tv({
     size: {
       sm: {
         list: "min-h-[var(--reddb-spatial-control-height-sm)]",
-        option: "px-[var(--reddb-spatial-inset-sm)] text-label leading-tight",
+        option: "px-[var(--reddb-spatial-inset-sm)] text-caption font-medium leading-tight",
       },
       md: {
         list: "min-h-[var(--reddb-spatial-control-height-md)]",
@@ -54,7 +55,7 @@ export const toggleGroup = tv({
       },
       lg: {
         list: "min-h-[var(--reddb-spatial-control-height-lg)]",
-        option: "px-[var(--reddb-spatial-inset-lg)] text-base leading-tight",
+        option: "px-[var(--reddb-spatial-inset-lg)] text-label leading-tight",
       },
     },
     // An error edges the whole group in the danger role, as an invalid Input
@@ -81,7 +82,7 @@ export const toggleGroup = tv({
     { overflow: "wrap", size: "lg", class: { option: "min-h-[var(--reddb-spatial-control-height-lg)]" } },
   ],
   defaultVariants: { size: "md", overflow: "scroll" },
-});
+}, typeRoleMerge);
 
 export const TOGGLE_GROUP_OVERFLOWS = ["scroll", "wrap"] as const;
 export type ToggleGroupOverflow = (typeof TOGGLE_GROUP_OVERFLOWS)[number];

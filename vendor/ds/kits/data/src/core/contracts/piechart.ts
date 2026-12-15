@@ -11,7 +11,7 @@ export interface PieChartContract {
   description?: string;
   /** Entity-id color token map, overridden by each item's color. */
   palette?: ChartPalette;
-  /** Selected slice id, or null for the total. Bindable. */
+  /** Selected slice id, or null for the total. Omit to follow the nearest VizSyncGroup or local selection. Bindable. */
   selected?: string | null;
   /** Enables pointer and keyboard selection; defaults to true. */
   interactive?: boolean;

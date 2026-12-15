@@ -1,16 +1,21 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
-const role = (name: string) =>
-  `[--reddb-glyph-size:var(--reddb-type-${name}-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-${name}-glyph-gap)]`;
-
-// Beside its sentence the spinner is a glyph paired with a label, so it
-// follows the sentence's type role (ADR 0054): a caption's 12px glyph at 4px,
-// running text's 16px at 8px, the same at every Density.
+// Keep the pair literal so Tailwind sees every class in a standalone build.
+// A visible spinner follows its adjacent text even in a nested Theme (ADR 0054).
 const SIZE = {
-  sm: { root: role("caption"), label: "text-caption" },
-  md: { root: role("label"), label: "text-body" },
-  lg: { root: role("body"), label: "text-base" },
+  sm: {
+    root: "[--reddb-glyph-size:var(--reddb-type-caption-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-caption-glyph-gap)]",
+    label: "text-caption leading-tight",
+  },
+  md: {
+    root: "[--reddb-glyph-size:var(--reddb-type-label-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-label-glyph-gap)]",
+    label: "text-label font-regular leading-tight",
+  },
+  lg: {
+    root: "[--reddb-glyph-size:var(--reddb-type-body-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-body-glyph-gap)]",
+    label: "text-body leading-tight",
+  },
 } as const;
 
 // With its sentence hidden the spinner stands alone, so it keeps the Icon's
@@ -24,10 +29,10 @@ const LONE = {
 export const loadingIndicator = tv({
   slots: {
     root: "inline-flex items-center justify-center gap-[var(--reddb-glyph-gap)] text-ink-muted",
-    spinner: "shrink-0 motion-safe:animate-spin motion-reduce:animate-pulse text-primary-text",
+    spinner: "shrink-0 motion-safe:animate-spin reddb-motion-loop motion-reduce:animate-pulse text-primary-text",
     track: "fill-none stroke-current opacity-25 motion-reduce:opacity-50",
     head: "fill-none stroke-current",
-    label: "leading-tight",
+    label: "",
   },
   variants: {
     size: SIZE,

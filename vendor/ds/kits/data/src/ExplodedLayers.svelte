@@ -45,7 +45,7 @@
           <g data-layer-callout>
             <line x1={layer.right + 8} x2={layer.labelX - 16} y1={layer.cy + layer.thickness / 2} y2={layer.cy + layer.thickness / 2} stroke={tint(ink, 24)}/>
             <circle cx={layer.right} cy={layer.cy + layer.thickness / 2} r={2.5} fill={mutedInk}/>
-            <text aria-hidden="true" x={layer.labelX} y={layer.cy - 2} fill={mutedInk} class="font-mono text-caption">{String(layer.index + 1).padStart(2, "0")}</text>
+            <text aria-hidden="true" x={layer.labelX} y={layer.cy - 2} fill={mutedInk} class="font-code text-caption">{String(layer.index + 1).padStart(2, "0")}</text>
             <text x={layer.labelX + 28} y={layer.cy - 2} fill={ink} class="text-label">
               {#each titleLines as line, index}<tspan x={layer.labelX + 28} dy={index ? 18 : 0}>{line}</tspan>{/each}
             </text>

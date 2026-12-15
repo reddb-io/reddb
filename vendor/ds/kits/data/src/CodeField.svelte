@@ -198,7 +198,7 @@
 
   <div class="relative">
     <div
-      class={`relative overflow-visible rounded-md ${gutter ? "border border-control-edge" : ""} bg-background font-mono text-editable-md text-foreground focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus ${controlClass}`}
+      class={`relative overflow-visible rounded-md ${gutter ? "border border-control-edge" : ""} bg-background font-code text-editable-md text-foreground focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus ${controlClass}`}
     >
       {#if gutter}
         <div

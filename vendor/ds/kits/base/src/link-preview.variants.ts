@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { popover } from "./popover.variants";
 
 /** Link previews reuse the canonical anchored surface instead of restating it. */

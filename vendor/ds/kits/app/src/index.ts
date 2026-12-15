@@ -37,6 +37,22 @@ export { default as CategoryFilter } from "./composites/CategoryFilter.svelte";
 export { default as CategoryPreview } from "./composites/CategoryPreview.svelte";
 export { default as ChatMessage } from "./composites/ChatMessage.svelte";
 export { default as PromptComposer } from "./composites/PromptComposer.svelte";
+export { default as ConfigPicker } from "./composites/ConfigPicker.svelte";
+export { configPicker, type ConfigPickerVariants } from "./composites/config-picker.variants";
+export {
+  filterConfigPickerItems,
+  resolveConfigPickerDetail,
+  type ConfigPickerAccent,
+  type ConfigPickerContract,
+  type ConfigPickerFooterPanel,
+  type ConfigPickerItem,
+  type ConfigPickerMetric,
+  type ConfigPickerMetricGroup,
+  type ConfigPickerMetricTone,
+  type ConfigPickerSide,
+  type ConfigPickerSubOption,
+  type FilteredConfigPickerItem,
+} from "./core/contracts/configpicker";
 export { default as ToolActivity } from "./composites/ToolActivity.svelte";
 export { default as ApprovalPrompt } from "./composites/ApprovalPrompt.svelte";
 export { default as UsageMeter } from "./composites/UsageMeter.svelte";
@@ -54,6 +70,9 @@ export { default as SidebarPanel } from "./composites/SidebarPanel.svelte";
 export { sidebarPanel } from "./composites/sidebar-panel.variants";
 export { default as SidebarRail } from "./composites/SidebarRail.svelte";
 export { default as StoreNavigation } from "./composites/StoreNavigation.svelte";
+export { default as PageFrame } from "./composites/PageFrame.svelte";
+export { pageFrame, type PageFrameVariants } from "./composites/page-frame.variants";
+export { PAGE_FRAME_LAYOUTS, type PageFrameContract, type PageFrameLayout } from "./core/contracts/pageframe";
 export { default as PageHeading } from "./composites/PageHeading.svelte";
 export { default as Review } from "./composites/Review.svelte";
 export { default as ProductFeature } from "./composites/ProductFeature.svelte";
@@ -326,6 +345,10 @@ export const COMPOSITES = [
   "ShortcutHelp",
   "EntityInspector",
   "EntityJourney",
+  "SettingsSection",
+  "SettingsOverview",
+  "FilterPanel",
+  "InspectorPanel",
   "SettingsRow",
   "TaskCard",
   "TelemetryRow",
@@ -342,6 +365,7 @@ export const COMPOSITES = [
   "ChatMessage",
   "CheckoutForm",
   "CommandPalette",
+  "ConfigPicker",
   "ContextMenu",
   "Diff",
   "Filter",
@@ -350,6 +374,7 @@ export const COMPOSITES = [
   "MultiColumnLayout",
   "OrderHistory",
   "OrderSummary",
+  "PageFrame",
   "PageHeading",
   "Review",
   "ProductFeature",
@@ -388,6 +413,10 @@ export const COMPONENT_PURPOSES = {
   ShortcutHelp: "Navigation",
   EntityInspector: "Data display",
   EntityJourney: "Data display",
+  SettingsSection: "Data display",
+  SettingsOverview: "Layout",
+  FilterPanel: "Data input",
+  InspectorPanel: "Data display",
   SettingsRow: "Data input",
   TaskCard: "Data display",
   TelemetryRow: "Data display",
@@ -414,6 +443,7 @@ export const COMPONENT_PURPOSES = {
   UsageMeter: "Data display",
   CheckoutForm: "Data input",
   CommandPalette: "Navigation",
+  ConfigPicker: "Data input",
   ContextMenu: "Actions",
   Diff: "Data display",
   Filter: "Data input",
@@ -422,6 +452,7 @@ export const COMPONENT_PURPOSES = {
   MultiColumnLayout: "Layout",
   OrderHistory: "Data display",
   OrderSummary: "Data display",
+  PageFrame: "Layout",
   PageHeading: "Data display",
   Review: "Data display",
   ProductFeature: "Data display",
@@ -476,3 +507,10 @@ export { createWorkspaceSession, type WorkspaceSession } from "./core/workspace-
 
 export { default as OutcomeScreen } from "./composites/OutcomeScreen.svelte";
 export { outcomeScreen } from "./outcome-screen.variants";
+
+export { default as SettingsSection } from "./composites/SettingsSection.svelte";
+export { default as SettingsOverview } from "./composites/SettingsOverview.svelte";
+export { default as FilterPanel } from "./composites/FilterPanel.svelte";
+export { default as InspectorPanel } from "./composites/InspectorPanel.svelte";
+export { matchesSetting, toggleSections } from "./core/settings";
+export type { FilterGroup } from "./core/contracts/filterpanel";

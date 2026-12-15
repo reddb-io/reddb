@@ -3,7 +3,8 @@
   import type { Snippet } from "svelte";
   import { Button, Dialog, quietControl } from "@reddb-io/design-system/base";
   import type { DonutReading } from "./core/circular-chart";
-  import { circularModel } from "./core/circular-chart";
+  import { useVizSync } from "./viz-sync";
+  import { chooseSlice, circularModel } from "./core/circular-chart";
   import { number } from "./visualization";
   import { compositeChart } from "./composite-chart.variants";
   import { circularChart } from "./circular-chart.variants";
@@ -20,20 +21,26 @@
     /** Extra classes on the figure. */
     class?: string;
   }
-  let { data, label, description, palette, selected = $bindable(null), interactive = true, format = number, legend = "compact", labels = "none", layout = "roomy", size, height, expandable = true, expanded = $bindable(false), thickness = 0.25, center, onselectedchange, onexpandedchange, class: className }: Props = $props();
+  let { data, label, description, palette, selected = $bindable(), interactive = true, format = number, legend = "compact", labels = "none", layout = "roomy", size, height, expandable = true, expanded = $bindable(false), thickness = 0.25, center, onselectedchange, onexpandedchange, class: className }: Props = $props();
+  const sync = useVizSync();
+  const selection = $derived(selected !== undefined ? selected : $sync?.selectedCategory ?? null);
   const styles = circularChart();
-  const model = $derived(circularModel(data, thickness, selected, palette));
-  function choose(id: string) { selected = selected === id ? null : id; onselectedchange?.(selected); }
+  const model = $derived(circularModel(data, thickness, selection, palette));
+  function choose(id: string) {
+    const next = chooseSlice(sync, selection, id);
+    if (!sync || selected !== undefined) selected = next;
+    onselectedchange?.(next);
+  }
   function expand() { expanded = true; onexpandedchange?.(true); }
 </script>
 {#snippet plot(fill = false)}
-  <Plot {data} {label} {selected} {palette} {labels} {format} {thickness} {center} height={fill ? "100%" : chartHeightStyle(layout, 10, size, height) ?? "100%"} onselect={interactive ? choose : undefined} />
+  <Plot {data} {label} selected={model.reading.selected?.id} {palette} {labels} {format} {thickness} {center} height={fill ? "100%" : chartHeightStyle(layout, 10, size, height) ?? "100%"} onselect={interactive ? choose : undefined} />
 {/snippet}
 {#snippet legendContent()}
   {#if legend === "compact"}<div aria-label={`${label} groups`} class={styles.legend()}>
     {#each model.slices as slice (slice.id)}
-      <button type="button" disabled={!interactive} aria-pressed={selected === slice.id} data-circular-legend={slice.id} class={quietControl({ ink: "foreground", class: styles.item() })} onclick={() => choose(slice.id)}>
-        <span aria-hidden="true" class={styles.swatch()} style:background={slice.paint}></span>{slice.label} <span class="tabular-nums">{format(slice.value)}</span>
+      <button type="button" disabled={!interactive} aria-pressed={selection === slice.id} data-circular-legend={slice.id} class={quietControl({ ink: "foreground", class: styles.item() })} onclick={() => choose(slice.id)}>
+        <span aria-hidden="true" class={styles.swatch()} style:background={slice.paint}></span>{slice.label} <span class="numeric">{format(slice.value)}</span>
       </button>
     {/each}
   </div>{/if}

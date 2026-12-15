@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 /**
  * Token-only anchored surface appearance; positioning and focus remain in Popover.svelte.

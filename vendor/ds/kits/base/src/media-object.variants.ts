@@ -1,6 +1,6 @@
 // MediaObject owns only the stable media/content relationship; both regions
 // remain caller-owned.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 const ALIGN = {
   start: { root: "items-start" },

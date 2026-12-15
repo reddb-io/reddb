@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "./tv";
 
 /** Appearance for already-rendered, accessible mathematical content. */
 export const mathExpression = tv({

@@ -35,7 +35,7 @@ export function afterFormReset(form: HTMLFormElement | null | undefined, reconci
 }
 
 /** Resolve explicit form ownership before a child snippet has patched its native attribute. */
-export function associatedForm(control: HTMLInputElement | HTMLFieldSetElement | null | undefined, formId?: string | null): HTMLFormElement | null {
+export function associatedForm(control: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLFieldSetElement | null | undefined, formId?: string | null): HTMLFormElement | null {
   if (!control) return null;
   if (formId == null) return control.form;
   const owner = control.ownerDocument.getElementById(formId);

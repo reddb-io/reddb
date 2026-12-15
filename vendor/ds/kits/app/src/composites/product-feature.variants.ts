@@ -1,5 +1,5 @@
 import { mediaObject } from "@reddb-io/design-system/base/recipes";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 // Container-first (ADR 0021): the feature is a named size container, and its
 // media and content share one line from the DS's `3xl` container step (48rem)

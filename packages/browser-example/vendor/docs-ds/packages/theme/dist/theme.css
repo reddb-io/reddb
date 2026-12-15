@@ -341,13 +341,79 @@
 }
 /* Type role properties a theme namespace cannot carry (ADR 0055). */
 @utility text-code {
-  font-family: var(--reddb-font-family-mono);
+  font-family: var(--reddb-type-code-font-family);
+}
+@utility font-code {
+  font-family: var(--reddb-type-code-font-family);
 }
 @utility numeric {
-  font-variant-numeric: tabular-nums lining-nums;
+  font-variant-numeric: var(--reddb-type-numeric-variant);
+}
+[data-density], :host([data-density]) {
+  --_reddb-table-row: auto;
+  --_reddb-table-inset: var(--reddb-spatial-inset-sm);
+}
+[data-density="tiny"], [data-density="compact"], :host([data-density="tiny"]), :host([data-density="compact"]) {
+  --_reddb-table-row: min(var(--reddb-spatial-control-height-lg), calc(var(--reddb-spatial-control-height-md) + var(--reddb-spatial-gap-md)));
+  --_reddb-table-inset: var(--reddb-spatial-gap-sm);
+}
+@utility table-cell-rhythm {
+  height: var(--_reddb-table-row, auto);
+  padding-block: var(--_reddb-table-inset, var(--reddb-spatial-inset-sm));
 }
 @property --reddb-snackbar-travel {
   syntax: "<length>";
   inherits: false;
   initial-value: 0px;
+}
+[data-sidebar-rail] [data-sidebar-rail-glyph] {
+  width: calc(var(--reddb-spatial-icon-size-lg) * 1.2);
+  height: calc(var(--reddb-spatial-icon-size-lg) * 1.2);
+}
+:is([data-density="tiny"], :host([data-density="tiny"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="tiny"] [data-density]:not([data-density="tiny"]) *) {
+  width: calc(var(--reddb-spatial-control-height-lg) + 2 * var(--reddb-spatial-inset-sm));
+  min-width: calc(var(--reddb-spatial-control-height-lg) + 2 * var(--reddb-spatial-inset-sm) + 1px);
+  padding-inline: var(--reddb-spatial-gap-sm);
+  padding-block: var(--reddb-spatial-inset-sm);
+}
+:is([data-density="tiny"], :host([data-density="tiny"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="tiny"] [data-density]:not([data-density="tiny"]) *) [data-sidebar-rail-label] {
+  display: none;
+}
+:is([data-density="tiny"], :host([data-density="tiny"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="tiny"] [data-density]:not([data-density="tiny"]) *) [data-sidebar-rail-item] {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  gap: 0;
+  padding: 0;
+}
+:is([data-density="tiny"], :host([data-density="tiny"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="tiny"] [data-density]:not([data-density="tiny"]) *) [data-sidebar-rail-face] {
+  width: 100%;
+  height: 100%;
+}
+:is([data-density="tiny"], :host([data-density="tiny"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="tiny"] [data-density]:not([data-density="tiny"]) *) [data-sidebar-rail-glyph] {
+  width: calc(var(--reddb-spatial-icon-size-lg) * 1.25);
+  height: calc(var(--reddb-spatial-icon-size-lg) * 1.25);
+}
+:is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) {
+  width: calc(var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-gap-md));
+  min-width: calc(var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-gap-md) + 1px);
+  padding-inline: var(--reddb-spatial-gap-sm);
+  padding-block: var(--reddb-spatial-gap-md);
+}
+:is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) [data-sidebar-rail-item] {
+  height: calc((var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-gap-md) - 2 * var(--reddb-spatial-gap-sm)) / 1.08);
+  gap: var(--reddb-spatial-gap-sm);
+  padding: var(--reddb-spatial-gap-sm);
+}
+:is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) [data-sidebar-rail-label] {
+  font-size: calc(var(--reddb-type-caption-font-size) * 0.85);
+  line-height: 1.15;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) [data-sidebar-rail-glyph] {
+  width: calc(var(--reddb-spatial-icon-size-lg) * 1.15);
+  height: calc(var(--reddb-spatial-icon-size-lg) * 1.15);
 }

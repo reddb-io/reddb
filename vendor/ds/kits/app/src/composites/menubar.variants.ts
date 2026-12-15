@@ -1,5 +1,5 @@
 import { dropdownMenu, popover, type DropdownMenuSize } from "@reddb-io/design-system/base/recipes";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 // Rows, headings, separators, icons and their three sizes are the Base
 // DropdownMenu's: one menu vocabulary, extended rather than copied, so the

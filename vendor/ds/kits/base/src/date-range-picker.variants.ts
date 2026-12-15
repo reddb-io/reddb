@@ -1,7 +1,7 @@
 // DateRangePicker composes DateRangeField, Popover, and RangeCalendar. This
 // seam owns only their arrangement and removes the redundant calendar frame.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const dateRangePicker = tv({
   slots: {

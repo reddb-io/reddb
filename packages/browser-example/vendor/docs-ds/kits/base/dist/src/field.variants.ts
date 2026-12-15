@@ -4,7 +4,7 @@
 // accessible contract for the canonical Input or for a consumer's explicitly
 // named local control without either implementation reaching into the other.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import type { FieldLayout } from "./core/field";
 

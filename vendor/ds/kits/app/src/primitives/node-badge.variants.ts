@@ -16,7 +16,7 @@
 // the control edge around secondary ink.
 
 import type { Tone } from "@reddb-io/design-system/base/recipes";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 /** What each reachability reading means, as a tone (ADR 0026). */
@@ -61,7 +61,7 @@ export const nodeBadge = tv({
   slots: {
     root: "inline-flex items-center gap-[var(--reddb-spatial-gap-md)] rounded-full border border-muted px-2.5 py-1 text-caption leading-tight whitespace-nowrap",
     dot: "size-2 shrink-0 rounded-full border",
-    name: "font-mono text-foreground",
+    name: "font-code text-foreground",
     status: "",
   },
   variants: { status: STATUS, labelled: LABELLED },

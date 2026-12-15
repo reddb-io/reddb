@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 /** Shared visual hierarchy for compact activity tracks. */
@@ -9,7 +9,7 @@ export const activityTimeline = tv({ slots: {
   row: "min-w-0",
   header: "flex flex-wrap items-baseline justify-between gap-x-[var(--reddb-spatial-layout-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)]",
   title: "m-0 min-w-0 text-body font-medium",
-  meta: "m-0 text-caption text-ink-muted tabular-nums",
+  meta: "m-0 text-caption text-ink-muted numeric",
   track: "relative mt-[var(--reddb-spatial-gap-sm)] overflow-hidden",
   event: "absolute",
   action: "mt-[var(--reddb-spatial-gap-sm)] flex items-center justify-end gap-[var(--reddb-spatial-gap-sm)]",

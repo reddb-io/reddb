@@ -28,6 +28,16 @@ export function createDashboardFilters<T>(initial: T) {
     edit: (draft: T) => publish(draft, snapshot.applied),
     /** Commit the draft, or an explicit query for an immediate dashboard action. */
     apply: (query: T = snapshot.draft) => publish(query, query),
+    /**
+     * Change one dimension immediately without committing or losing other draft edits.
+     * Use a pure immutable update. A pending draft and the applied query are updated
+     * independently, then published together. Return the input for a no-op.
+     */
+    refine(update: (query: T) => T) {
+      const { draft, applied } = snapshot;
+      const next = update(applied);
+      publish(Object.is(draft, applied) ? next : update(draft), next);
+    },
     /** Restore this provider's initial query. */
     clear: () => publish(initial, initial),
   };
