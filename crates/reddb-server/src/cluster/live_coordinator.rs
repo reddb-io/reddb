@@ -1234,10 +1234,28 @@ impl LiveClusterCoordinator {
         ClusterWrite(&self.active_writes)
     }
 
-    pub(crate) fn repair_in_progress(&self) -> bool {
-        self.active_backfills
+    pub(crate) fn checkpoint_recovery_pending(&self) -> bool {
+        if self
+            .active_backfills
             .try_lock()
             .is_none_or(|jobs| !jobs.is_empty())
+        {
+            return true;
+        }
+        // A down member cannot start a backfill yet. Only the managed leader
+        // polls every admitted peer. Witnesses never need range repairs.
+        if self.supervisor.inventory_id().is_none() || !self.supervisor.is_control_leader() {
+            return false;
+        }
+        let threshold = Duration::from_millis(self.config.failover_unreachable_ms);
+        let seen = self.supervisor.recently_seen_peers(threshold);
+        self.peers.try_read().is_none_or(|peers| {
+            peers.values().any(|peer| {
+                !peer.is_witness
+                    && peer.node_id != self.config.node_id
+                    && !seen.contains(&peer.node_id)
+            })
+        })
     }
 
     // An unchanged WAL can mean the cluster is waiting to fence a failed
@@ -1246,24 +1264,11 @@ impl LiveClusterCoordinator {
     pub(crate) fn checkpoint_quiet_period(&self) -> Option<Duration> {
         if self.active_writes.load(Ordering::Relaxed) != 0
             || !self.supervisor.has_valid_cluster_lease()
-            || self.repair_in_progress()
+            || self.checkpoint_recovery_pending()
         {
             return None;
         }
-        let threshold = Duration::from_millis(self.config.failover_unreachable_ms);
-        // A down member cannot start a backfill yet. Only the managed leader
-        // polls every admitted peer. The maintenance window still caps deferral.
-        if self.supervisor.inventory_id().is_some() && self.supervisor.is_control_leader() {
-            let seen = self.supervisor.recently_seen_peers(threshold);
-            if self.peers.try_read()?.values().any(|peer| {
-                !peer.is_witness
-                    && peer.node_id != self.config.node_id
-                    && !seen.contains(&peer.node_id)
-            }) {
-                return None;
-            }
-        }
-        Some(threshold + Duration::from_secs(1))
+        Some(Duration::from_millis(self.config.failover_unreachable_ms) + Duration::from_secs(1))
     }
 
     /// Snapshot placement once per collection. Never hold catalog locks while
@@ -11246,13 +11251,16 @@ mod tests {
         let _ = coord.supervisor.run_election_round().await;
         assert!(coord.supervisor.is_control_leader());
         // Configured but not yet admitted workers do not block a checkpoint.
+        assert!(!coord.checkpoint_recovery_pending());
         assert!(coord.checkpoint_quiet_period().is_some());
         coord.peers.write().insert(worker.node_id.clone(), worker);
+        assert!(coord.checkpoint_recovery_pending());
         assert_eq!(coord.checkpoint_quiet_period(), None);
         coord
             .peers
             .write()
             .insert("b".into(), ClusterPeerInfo::witness("b", "b:5001"));
+        assert!(!coord.checkpoint_recovery_pending());
         assert!(coord.checkpoint_quiet_period().is_some());
     }
 

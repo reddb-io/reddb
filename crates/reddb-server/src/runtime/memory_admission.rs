@@ -37,11 +37,9 @@ impl ClusterCheckpointWindow {
             repair_deferred: false,
         });
         let age = now.duration_since(window.first);
-        if repairing && age >= Duration::from_secs(30) {
-            // Give an in-flight transfer one bounded extension. Keep the quiet
-            // period after it drains so the next tick cannot stall the handoff.
-            window.repair_deferred = true;
-        }
+        // The first heartbeat can precede the first backfill. Remember the
+        // outage until this window drains, even if the age cap falls in that gap.
+        window.repair_deferred |= repairing;
         if window.wal != wal || quiet.is_none() || repairing {
             window.changed = now;
             window.wal = wal;
@@ -498,7 +496,7 @@ impl crate::RedDBRuntime {
         let repairing = quiet.is_none()
             && self
                 .cluster_coordinator()
-                .is_some_and(|coord| coord.repair_in_progress());
+                .is_some_and(|coord| coord.checkpoint_recovery_pending());
         #[cfg(target_family = "wasm")]
         let repairing = false;
         if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet, repairing)
@@ -774,6 +772,31 @@ mod tests {
         assert!(!ready(4349, quiet));
         assert!(ready(4350, quiet));
         assert!(ready(30000, None));
+    }
+
+    #[test]
+    fn returning_peer_does_not_open_a_checkpoint_gap_before_the_first_transfer() {
+        use super::ClusterCheckpointWindow;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let mut ready = |ms, recovering: bool| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(ms),
+                1024,
+                1100,
+                80 * 1024 * 1024,
+                (!recovering).then_some(Duration::from_millis(2250)),
+                recovering,
+            )
+        };
+        assert!(!ready(0, false));
+        assert!(!ready(29900, true)); // Member still missing.
+        assert!(!ready(30060, false)); // Heartbeat, no transfer yet.
+        assert!(!ready(30180, true)); // First transfer.
+        assert!(!ready(32429, false));
+        assert!(ready(32430, false));
     }
 
     #[test]
