@@ -190,6 +190,22 @@ impl<'a> VaultImportReader<'a> {
             self.variable(64)?; // xmin
             self.variable(64)?; // xmax
         }
+        if format_version >= reddb_file::STORE_VERSION_V14 {
+            // A versioned dump must carry the provenance flag even when
+            // the row does not belong to a branch. The entity decoder
+            // checks the ordering and validity of the deletion stamps.
+            match self.byte()? {
+                0 => {}
+                1 => {
+                    self.variable(64)?; // origin
+                    for _ in 0..self.count_variable()? {
+                        self.variable(64)?; // epoch
+                        self.variable(64)?; // xid
+                    }
+                }
+                _ => return Err(vault_import_error("invalid branch provenance flag")),
+            }
+        }
         self.finish()
     }
 
@@ -412,12 +428,23 @@ mod tests {
                 MetadataValue::String("backup".into()),
             )]))]),
         )]));
-        for format_version in [STORE_VERSION_V8, STORE_VERSION_V9, STORE_VERSION_CURRENT] {
+        for (format_version, branched) in [
+            (STORE_VERSION_V8, false),
+            (STORE_VERSION_V9, false),
+            (STORE_VERSION_CURRENT, false),
+            (STORE_VERSION_CURRENT, true),
+        ] {
+            if branched {
+                entity.set_branch_origin(3);
+                entity.set_branch_xmax(4, 101);
+                entity.set_branch_xmax(5, 102);
+            }
             let bytes =
                 UnifiedStore::serialize_entity_record(&entity, Some(&metadata), format_version);
             let (decoded, metadata) =
                 UnifiedStore::deserialize_vault_entity_record(&bytes, format_version)
                     .expect("valid versioned native record");
+            assert_eq!(decoded.branch_version(), entity.branch_version());
             assert_eq!(
                 UnifiedStore::serialize_entity_record(&decoded, metadata.as_ref(), format_version),
                 bytes,
@@ -426,9 +453,10 @@ mod tests {
                 .expect("frame")
                 .expect("native frame");
             for size in 0..frame.entity.len() {
-                let truncated = reddb_file::encode_native_entity_record_frame(
+                let truncated = reddb_file::native_store::encode_native_record_with_names(
                     &frame.entity[..size],
                     Some(frame.metadata),
+                    frame.reference_names,
                 );
                 assert!(
                     UnifiedStore::deserialize_vault_entity_record(&truncated, format_version)

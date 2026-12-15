@@ -54,7 +54,7 @@ fn catalog_state(path: &Path) -> reddb_file::native_resume::CollectionResume {
         },
     )
     .expect("read catalog");
-    let catalog = pager.read_page(1).expect("catalog page");
+    let catalog = pager.read_manifest_page().expect("catalog page");
     let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
         .expect("decode catalog")
         .expect("resume catalog");

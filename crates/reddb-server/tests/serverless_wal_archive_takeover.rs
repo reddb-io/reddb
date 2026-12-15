@@ -51,7 +51,9 @@ fn wait_archived(runtime: &RedDBRuntime) {
 
 #[test]
 fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
-    let root = tempfile::tempdir().expect("root");
+    // LocalBackend uses filesystem paths as object keys. A key is
+    // appended to the lease prefix and cannot contain a Windows drive.
+    let root = tempfile::tempdir_in(".").expect("root");
     // This binary holds only this test, so process-wide env is safe.
     unsafe {
         std::env::set_var("RED_LEASE_REQUIRED", "true");
@@ -63,7 +65,9 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
             format!("{}/leases/", root.path().display()),
         );
     }
-    let remote_key = root.path().join("remote").join("main.rdb");
+    let remote_key = Path::new(root.path().file_name().expect("temporary directory"))
+        .join("remote")
+        .join("main.rdb");
     let remote_key = remote_key.to_string_lossy().to_string();
 
     let (a, plan) = boot(&root.path().join("a"), &remote_key);
