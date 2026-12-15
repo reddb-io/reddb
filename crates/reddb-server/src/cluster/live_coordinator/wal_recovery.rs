@@ -151,6 +151,49 @@ fn digests(
 }
 
 fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
+    let (rows, ids) = checked_suffix(req)?;
+    rows.iter()
+        .all(|r| r.term == req.term)
+        .then_some((rows, ids))
+}
+
+// Only the current owner can reissue its *local* retained inserts after a
+// control election. Require the same placement epoch and an exact match to
+// the captured image. Incoming RPCs always use strict decode_suffix above.
+fn owner_suffix(
+    req: &mut ClusterRangeWalRequest,
+    snapshot: &[ChangeRecord],
+) -> Option<BTreeSet<u64>> {
+    let (mut rows, ids) = checked_suffix(req)?;
+    if rows.iter().all(|r| r.term == req.term) {
+        return Some(ids);
+    }
+    if rows.len() != ids.len() {
+        return None;
+    }
+    let images: BTreeMap<_, _> = snapshot
+        .iter()
+        .filter(|r| ids.contains(&r.entity_id))
+        .map(|r| (r.entity_id, r))
+        .collect();
+    for row in &mut rows {
+        let image = images.get(&row.entity_id)?;
+        if row.term == 0
+            || row.term > req.term
+            || image.term != req.term
+            || image.entity_kind != row.entity_kind
+            || image.entity_bytes != row.entity_bytes
+            || image.metadata != row.metadata
+        {
+            return None;
+        }
+        row.term = req.term;
+    }
+    req.wal = encode_change_batch_binary(&rows);
+    decode_suffix(req).map(|(_, ids)| ids)
+}
+
+fn checked_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
     let count = req.target_lsn.checked_sub(req.base_lsn)?;
     // Check the RDCB envelope before allowing allocation/decompression.
     if count > MAX_RECORDS
@@ -167,7 +210,6 @@ fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTr
         if r.collection != req.collection
             || r.range_id != Some(req.range_id)
             || r.ownership_epoch != Some(req.ownership_epoch)
-            || r.term != req.term
             || r.lsn != req.base_lsn + offset as u64 + 1
             || r.entity_bytes.is_none()
             || r.old_key.is_some()
@@ -309,7 +351,7 @@ impl LiveClusterCoordinator {
             &parts,
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
-        let (_, ids) = decode_suffix(&req).or_else(|| {
+        let ids = owner_suffix(&mut req, snapshot).or_else(|| {
             tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix ineligible");
             None
         })?;
@@ -320,7 +362,16 @@ impl LiveClusterCoordinator {
         }
         req.base_digest = probe.digest;
         req.target_digest = expected.clone();
+        let collection = CollectionId::new(&wire.collection).ok()?;
         if req.encoded_len() > crate::transport::grpc_max_message_bytes()
+            || self
+                .catalog
+                .read()
+                .range(&collection, RangeId::new(wire.range_id))
+                .is_none_or(|range| {
+                    range.owner() != &self.local_identity
+                        || WireRangeOwnership::from_range(range) != *wire
+                })
             || !self.supervisor.has_valid_cluster_lease()
             || self.supervisor.current_term() != term
         {
@@ -603,6 +654,55 @@ mod tests {
         }
         assert_eq!(wal.batches.len(), CACHE_BATCHES);
         assert!(wal.suffix(&mut req, 1).is_none());
+    }
+
+    #[test]
+    fn only_the_owner_can_reissue_exact_inserts_across_a_control_election() {
+        let old = mirror_row(1, 1);
+        let current = |id| ChangeRecord {
+            term: 2,
+            ..mirror_row(id, 1)
+        };
+        let images = [current(2), current(1)];
+        let request = |row| ClusterRangeWalRequest {
+            term: 2,
+            wal: encode_change_batch_binary(&[row, current(2)]),
+            ..probe()
+        };
+        let mut req = request(old.clone());
+        assert!(decode_suffix(&req).is_none());
+        assert_eq!(
+            owner_suffix(&mut req, &images).unwrap(),
+            BTreeSet::from([1, 2])
+        );
+        let (rows, _) = decode_suffix(&req).unwrap();
+        assert!(rows.iter().all(|row| row.term == 2));
+        assert_eq!(rows[0].entity_bytes, old.entity_bytes);
+        for invalid in [
+            ChangeRecord {
+                term: 0,
+                ..old.clone()
+            },
+            ChangeRecord {
+                term: 3,
+                ..old.clone()
+            },
+            ChangeRecord {
+                ownership_epoch: Some(2),
+                ..old.clone()
+            },
+            ChangeRecord {
+                lsn: 3,
+                ..old.clone()
+            },
+            ChangeRecord {
+                entity_bytes: current(2).entity_bytes,
+                ..old.clone()
+            },
+        ] {
+            assert!(owner_suffix(&mut request(invalid), &images).is_none());
+        }
+        assert!(owner_suffix(&mut request(old), &images[..1]).is_none());
     }
 
     #[test]
