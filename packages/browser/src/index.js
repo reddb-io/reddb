@@ -229,6 +229,7 @@ export async function openEmbedded({ name, create = false, worker, backup, initi
     invoke,
     cache: new RedDB({ call: invoke, close: client.closeFile }, { transport: 'embedded' }).cache,
     exportBackup: () => client.call('exportBackup'),
+    clearAskSession: () => client.call('clearAskSession'),
     query: (sql, params = []) => invoke('query', { sql, params, result_format: 'table' }),
     close: client.closeFile,
   }

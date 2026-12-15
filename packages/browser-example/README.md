@@ -6,6 +6,54 @@ This Svelte 5/TypeScript/Vite application bundles the workspace build of
 `@reddb-io/browser`, including its Worker and both WASM engines.
 No Rust build, RedDB server, CDN, account or external API is required at runtime.
 
+## Optional Cloud AI in the documentation console
+
+The documentation build leaves sign-in off by default. To enable it, build the
+browser example with `REDDB_DOCS_CLOUD=1` and assemble the documentation site.
+Serve `cloud.json` separately at the documentation root, over HTTPS. Every
+value in this file is visible to visitors. Use only public endpoints and a
+public OAuth client. Keep credentials and private addresses out of the site.
+
+For GitHub Pages, set the repository variable `REDDB_DOCS_CLOUD_PUBLIC_JSON`
+to the public JSON below with the deployment's values, then run **Deploy
+Documentation** on `main` without a release tag. Clear the variable and
+rebuild to disable sign-in. Only the Pages artifact receives the JSON.
+
+```json
+{
+  "issuer": "https://login.example.com",
+  "clientId": "example-docs",
+  "scope": "inference",
+  "resource": "https://api.example.com",
+  "credentialUrl": "https://api.example.com/temporary-access",
+  "credentialBody": {},
+  "baseUrl": "https://ai.example.com/v1",
+  "model": "example"
+}
+```
+
+Register the exact URL of the `reference/` page, including the trailing slash.
+The issuer must publish OpenID discovery metadata with same-origin authorization
+and token endpoints and allow authorization code exchange with PKCE (S256).
+Set `resource` to the OAuth audience of the credential API. The client sends
+the account bearer only to `credentialUrl` in the Authorization header. The
+POST body combines the deployment's public `credentialBody` fields with a
+display name and an ISO 8601 `expiresAt` one hour ahead. The service must
+authorize the signed-in user, enforce expiry, and return an inference-only
+key in `data.key`. Enable CORS for the docs origin on discovery,
+token exchange, credential issuance and chat. The chat endpoint must support
+OpenAI-compatible tool calls without redirects.
+
+Open **Developer Console → Queries** to sign in. Only the local documentation
+sample can use Cloud AI. The worker keeps the credential in memory for at most
+one hour. Disconnecting AI clears local access. Navigation requires signing in
+again. To run the local OAuth and inference fixtures against a Cloud-enabled
+build, set `REDDB_DOCS_CLOUD=1` and run
+`node --test --test-name-pattern="Cloud sign-in" packages/browser-example/test/docs.test.mjs`
+from the repository root.
+
+## Offline playground
+
 The interface opens a local SQL database with `openDatabase`, creates an empty
 `notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)` table if missing, and executes
 CREATE TABLE, INSERT, UPDATE, DELETE and SELECT through the published `query` API.

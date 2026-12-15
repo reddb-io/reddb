@@ -1,5 +1,6 @@
 import { BrowserError, createRuntime, openEmbedded, type Runtime } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
+import type { finishSignIn } from './docs-cloud'
 
 import { populateFlights, seedStations } from './flight-directory'
 import { flightSampleMemoryBytes, migrateFlightModels } from './flight-models'
@@ -45,14 +46,16 @@ function databaseWorker() {
   return new RedDBWorker()
 }
 
-async function openFile(name: string, backup?: Uint8Array, report?: Progress) {
+type AskSession = Awaited<ReturnType<typeof finishSignIn>>
+async function openFile(name: string, backup?: Uint8Array, report?: Progress, ask?: AskSession) {
   const worker = databaseWorker()
   let slow: number | undefined
   let timeout: number | undefined
   try {
     const opening = name === restName
       ? openEmbedded({ name, worker, create: true, initialSql: ['CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)'] })
-      : openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes })
+      : openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes,
+        allowProviderRequests: ask ? { ask } : false })
     if (!name.startsWith('reddb-docs-samples-')) return await opening
     slow = window.setTimeout(() => {
       report?.('Opening the airport database… This can take up to two minutes.')
@@ -70,6 +73,42 @@ async function openFile(name: string, backup?: Uint8Array, report?: Progress) {
     window.clearTimeout(slow)
     window.clearTimeout(timeout)
   }
+}
+
+let connected: Database | undefined
+export function cloudConnected() { return Boolean(database && database === connected) }
+
+export async function releaseForLogin() {
+  // The browser may freeze this document before pagehide can release OPFS.
+  await pendingFare
+  await database?.close()
+  database = undefined
+}
+
+export async function connectCloud(ask: AskSession) {
+  // Never enable outbound requests for a file imported from a backup.
+  if (!selected.startsWith('reddb-docs-samples-') || database || opening) throw new Error()
+  const name = selected
+  opening = openFile(name, undefined, undefined, ask)
+  try { connected = database = await opening }
+  finally { opening = undefined }
+}
+
+export async function disconnectCloud() {
+  const current = connected
+  connected = undefined
+  if (current && current === database) await current.clearAskSession()
+}
+
+export async function askCloud(question: string) {
+  if (!cloudConnected()) throw new Error()
+  const { columns, rows } = await database!.query('ASK $1', [question])
+  const value = (name: string) => rows[0]?.[columns.indexOf(name)]
+  const answer = value('answer')
+  if (typeof answer !== 'string' || !answer.trim()) throw new Error()
+  return { answer, trace: JSON.stringify({
+    steps: value('reasoning'), sources: value('sources_flat'), validation: value('validation'),
+  }, null, 2) }
 }
 
 async function prepareFile(db: Database, name: string, report?: Progress) {

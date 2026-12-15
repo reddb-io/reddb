@@ -67,6 +67,16 @@ credentials through the regular embedded API. The worker uses browser HTTP
 rules, including CORS, redirects, same-origin cookies and the site's
 `connect-src` policy. The default session keeps provider requests disabled.
 
+For a temporary OpenAI-compatible chat credential, use
+`openEmbedded({ allowProviderRequests: { ask: { baseUrl, model, token, expiresAt } } })`.
+The worker permits only `db.query('ASK $1', [question])` to send chat requests to
+the specified model at `baseUrl + '/chat/completions'`. Use a trusted HTTPS
+endpoint without redirects or a trailing slash. Loopback HTTP is for tests.
+`expiresAt` is a Unix timestamp in milliseconds. Call `await db.clearAskSession()`
+to disable further requests without closing the database. The token stays out
+of the database file and its backups. Questions, schema and selected data may
+be sent to the provider.
+
 For a persisted time series use `connect('file:///fares.rdb')`. Bind timestamps
 as `bigint`. An integer millisecond timestamp converts exactly with
 `BigInt(timestampMs) * 1_000_000n`. The database accepts metric, value, tags

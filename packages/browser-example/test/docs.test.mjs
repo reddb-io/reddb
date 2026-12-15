@@ -15,6 +15,7 @@ import { populateFlights } from '../src/flight-directory.ts'
 import { flightDetailsQuery, flightLegs, flightQuery, flightResult } from '../src/docs-flights.ts'
 import { families } from '../../docs-site/catalog.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
+import { verifyCloudLogin } from './docs-cloud.mjs'
 
 const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
 let browser, server, url = process.env.REDDB_DOCS_TEST_URL
@@ -41,6 +42,10 @@ after(async () => {
   await browser?.close()
   if (server) await new Promise(resolve => server.close(resolve))
 })
+
+test('Cloud sign-in confines inference to the authorized local sample', {
+  skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 300000,
+}, async () => verifyCloudLogin(browser, url))
 
 async function finished(page) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
