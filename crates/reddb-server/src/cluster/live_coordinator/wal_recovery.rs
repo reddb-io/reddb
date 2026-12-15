@@ -557,17 +557,23 @@ impl LiveClusterCoordinator {
         };
         let catalog = self.catalog.read();
         current(&catalog, recheck)?;
-        state.resume_epoch = None;
-        state.snapshot = SnapshotInstall::NeedsReset;
-        self.snapshot_installs
-            .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
-            .ok()?;
+        // A proof of an identical, already durable image must not reopen
+        // the snapshot fence or invalidate concurrent collection reads.
+        if !recheck {
+            state.resume_epoch = None;
+            state.snapshot = SnapshotInstall::NeedsReset;
+            self.snapshot_installs
+                .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
+                .ok()?;
+        }
         drop(catalog);
         let applying = Instant::now();
-        let applier = LogicalChangeApplier::new(req.base_lsn);
-        applier
-            .apply_fenced_batch(&db, &records, ApplyMode::Replica, Some(&authority))
-            .ok()?;
+        if !recheck {
+            let applier = LogicalChangeApplier::new(req.base_lsn);
+            applier
+                .apply_fenced_batch(&db, &records, ApplyMode::Replica, Some(&authority))
+                .ok()?;
+        }
         let applied = Instant::now();
         let (final_rows, final_digest) = if records.is_empty() {
             (rows, base)
@@ -582,9 +588,13 @@ impl LiveClusterCoordinator {
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
         current(&catalog, recheck)?;
-        self.snapshot_installs
-            .finish(Some(path), &req.collection, req.range_id, wire.slot_end)
-            .ok()?;
+        if !recheck {
+            self.snapshot_installs
+                .finish(Some(path), &req.collection, req.range_id, wire.slot_end)
+                .ok()?;
+        } else if self.range_install_incomplete(&req.collection, req.range_id) {
+            return None;
+        }
         state
             .applier
             .set_snapshot_watermark(req.term, req.target_lsn);
@@ -979,6 +989,7 @@ mod tests {
                 term: epoch + 1,
                 ..probe()
             };
+            let generation = peer.collection_read_generation("kv");
             let proof = peer.handle_recover_range_wal(check.clone());
             if displaced && !corrupt {
                 assert_eq!(proof.digest, req.target_digest);
@@ -997,6 +1008,7 @@ mod tests {
             } else {
                 assert!(proof.digest.is_empty());
             }
+            assert!(generation == peer.collection_read_generation("kv"));
             let pending = reddb_file::control_store::load_range_installs(&path).unwrap();
             assert_eq!(
                 pending.get("kv").is_some_and(|m| m.contains_key(&0)),
