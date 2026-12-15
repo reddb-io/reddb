@@ -1,4 +1,5 @@
 use super::*;
+use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
 

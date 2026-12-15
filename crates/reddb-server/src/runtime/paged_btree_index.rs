@@ -9,6 +9,7 @@ use crate::storage::unified::store::secondary_index::{
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
 use reddb_engine::storage::ordered_secondary_key::encode_ordered_key;
 use reddb_rql::ast::{CompareOp, FieldRef, Filter, OrderByClause};
+use reddb_types::encoding::hex;
 use reddb_types::{value_to_canonical_key, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

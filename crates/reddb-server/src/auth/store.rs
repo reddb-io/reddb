@@ -5,6 +5,7 @@
 //! OS CSPRNG (`crate::crypto::os_random`) plus SHA-256.
 #![deny(clippy::disallowed_methods)]
 
+use reddb_types::encoding::hex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

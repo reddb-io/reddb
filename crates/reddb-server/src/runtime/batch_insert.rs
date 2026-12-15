@@ -16,6 +16,7 @@
 //! module only owns the pieces that need to be unit-testable without
 //! booting a full HTTP server.
 
+use reddb_types::encoding::hex;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

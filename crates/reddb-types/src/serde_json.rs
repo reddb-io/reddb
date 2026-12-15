@@ -227,41 +227,16 @@ impl fmt::Write for BoundedJsonString {
 
 /// Write a signed 64-bit integer without `core::fmt` overhead.
 pub fn write_i64<W: fmt::Write + ?Sized>(out: &mut W, value: i64) -> fmt::Result {
-    let mut buf = [0u8; 24];
-    let neg = value < 0;
-    let mut n = value.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    // SAFETY: `buf[pos..]` contains only ASCII digits and optional leading '-'.
-    let s = std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits");
-    out.write_str(s)
+    let mut buf = [0; 20];
+    let digits = crate::numeric::format_i64(&mut buf, value);
+    out.write_str(std::str::from_utf8(digits).expect("ASCII decimal digits"))
 }
 
 /// Write an unsigned 64-bit integer without `core::fmt` overhead.
-pub fn write_u64<W: fmt::Write + ?Sized>(out: &mut W, mut value: u64) -> fmt::Result {
-    let mut buf = [0u8; 24];
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    let s = std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits");
-    out.write_str(s)
+pub fn write_u64<W: fmt::Write + ?Sized>(out: &mut W, value: u64) -> fmt::Result {
+    let mut buf = [0; 20];
+    let digits = crate::numeric::format_u64(&mut buf, value);
+    out.write_str(std::str::from_utf8(digits).expect("ASCII decimal digits"))
 }
 
 /// Write a RFC 8259 JSON-quoted string, flushing contiguous unescaped UTF-8

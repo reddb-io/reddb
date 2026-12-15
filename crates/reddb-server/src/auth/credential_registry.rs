@@ -6,6 +6,7 @@ use crate::storage::backend::{
     local::local_control_record_stamp, AtomicRemoteBackend, BackendError, ConditionalPut,
     LocalBackend,
 };
+use reddb_types::encoding::hex;
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};

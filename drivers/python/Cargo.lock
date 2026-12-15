@@ -1063,12 +1063,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
 name = "hmac"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2209,7 +2203,6 @@ name = "reddb-io-engine"
 version = "1.60.4"
 dependencies = [
  "crc32fast",
- "hex",
  "parking_lot",
  "portable-atomic",
  "rayon",
@@ -2230,7 +2223,6 @@ dependencies = [
  "crc32fast",
  "fs2",
  "getrandom 0.4.3",
- "hex",
  "libc",
  "lz4_flex",
  "portable-atomic",
@@ -2289,7 +2281,6 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "axum",
- "base64",
  "blake3",
  "bytes",
  "crc32fast",
@@ -2299,12 +2290,10 @@ dependencies = [
  "fs2",
  "geo",
  "h3o",
- "hex",
  "hmac",
  "http",
  "hyper-util",
  "indexmap",
- "itoa",
  "jiff",
  "jsonwebtoken",
  "libc",
@@ -2329,7 +2318,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "snap",
- "strsim",
  "tar",
  "tempfile",
  "tokio",
@@ -2781,12 +2769,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "strsim"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subtle"

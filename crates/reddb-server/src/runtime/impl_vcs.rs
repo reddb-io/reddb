@@ -8,6 +8,7 @@
 //! Commits reuse the MVCC snapshot xid as their immutable root, and
 //! pin that xid so VACUUM cannot reclaim historical row versions.
 
+use reddb_types::encoding::hex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

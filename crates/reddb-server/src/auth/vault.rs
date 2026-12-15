@@ -70,6 +70,7 @@ use crate::storage::encryption::argon2id::{derive_key, Argon2Params};
 use crate::storage::encryption::key::SecureKey;
 use crate::storage::engine::page::{Page, PageType, CONTENT_SIZE, HEADER_SIZE};
 use crate::storage::engine::pager::Pager;
+use reddb_types::encoding::hex;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{ApiKey, AuthError, Role, User, UserId};

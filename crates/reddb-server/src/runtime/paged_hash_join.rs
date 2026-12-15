@@ -1,6 +1,7 @@
 //! Fixed-width keys of a document HASH projection for indexed joins.
 use super::*;
 use reddb_engine::query::runtime::values::{runtime_value_number, runtime_value_text_cow};
+use reddb_types::encoding::hex;
 use reddb_types::Value;
 
 const UNCOVERED: [u8; 1] = [0];

@@ -2,6 +2,7 @@
 
 use super::*;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use reddb_types::encoding::hex;
 
 #[path = "vcs_probabilistic.rs"]
 mod vcs;

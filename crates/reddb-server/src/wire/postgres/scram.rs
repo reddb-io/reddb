@@ -5,7 +5,7 @@ use crate::auth::{
     AuthStore, UserId,
 };
 use crate::crypto::{const_time::constant_time_eq, os_random};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use reddb_types::encoding::base64::Base64;
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -147,10 +147,10 @@ async fn proof<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     let random = random_secret().map_err(|e| PgWireError::Io(std::io::Error::other(e)))?;
-    let nonce = format!("{client_nonce}{}", STANDARD.encode(random));
+    let nonce = format!("{client_nonce}{}", Base64::Standard.encode(random));
     let challenge = format!(
         "r={nonce},s={},i={}",
-        STANDARD.encode(&verifier.salt),
+        Base64::Standard.encode(&verifier.salt),
         verifier.iter
     );
     write_frame(
@@ -171,7 +171,7 @@ async fn proof<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(channel) = attrs
         .next()
         .and_then(|v| v.strip_prefix("c="))
-        .and_then(|s| STANDARD.decode(s).ok())
+        .and_then(|s| Base64::Standard.decode(s))
     else {
         return Ok(None);
     };
@@ -184,7 +184,7 @@ async fn proof<S: AsyncRead + AsyncWrite + Unpin>(
     {
         return Ok(None);
     }
-    let Ok(proof) = STANDARD.decode(encoded) else {
+    let Some(proof) = Base64::Standard.decode(encoded) else {
         return Ok(None);
     };
     let transcript = scram::auth_message(bare, &challenge, without_proof);
@@ -193,7 +193,7 @@ async fn proof<S: AsyncRead + AsyncWrite + Unpin>(
     }
     Ok(Some(format!(
         "v={}",
-        STANDARD.encode(scram::server_signature(&verifier.server_key, &transcript))
+        Base64::Standard.encode(scram::server_signature(&verifier.server_key, &transcript))
     )))
 }
 

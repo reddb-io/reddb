@@ -4,6 +4,7 @@
 //! authorization ([`super::projection`]); they moved together with their
 //! consumers because the gates depend on them. Behaviour-preserving move.
 use super::super::*;
+use reddb_types::encoding::hex;
 
 /// Translate a parsed GRANT into a synthetic IAM policy whose id
 /// starts with `_grant_<unique>`. PUBLIC is represented as an
