@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.60.6
+
+### Patch Changes
+
+- [#3421](https://github.com/reddb-io/reddb/pull/3421) [`1272234`](https://github.com/reddb-io/reddb/commit/1272234b9489deef6220298d39ee06796393101e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep new C ABI and embedded Python databases self-contained after close. These drivers can still open databases created with disk paging. The engine default for new standalone local stores remains automatic paging.
+
 ## 1.60.5
 
 ### Patch Changes

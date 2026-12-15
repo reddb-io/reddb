@@ -1,5 +1,7 @@
 # @reddb-io/browser
 
+## 1.60.6
+
 ## 1.60.5
 
 ### Patch Changes
