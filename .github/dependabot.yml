@@ -24,7 +24,7 @@ updates:
   # Only the comparison suite uses these upstream crates. Its lockfile
   # update triggers Quick checks without changing the database workspace.
   - package-ecosystem: cargo
-    directory: /tests/primitive_compat
+    directory: /scripts/primitive_compat
     schedule: { interval: weekly }
     open-pull-requests-limit: 1
     groups:

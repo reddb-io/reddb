@@ -128,3 +128,82 @@ fn redwire_v1_hello_ack_emits_padding_and_reads_legacy_unpadded_topology() {
         None
     );
 }
+
+#[test]
+fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
+    use reddb_server::{RedDBOptions, RedDBRuntime};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.rdb");
+    let fixture = include_bytes!("fixtures/uuid-index-1.46.0.rdb.gz");
+    std::io::copy(
+        &mut flate2::read::GzDecoder::new(&fixture[..]),
+        &mut std::fs::File::create(&path).unwrap(),
+    )
+    .unwrap();
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let read = |db: &RedDBRuntime| {
+        let result = db.execute_query(
+            "SELECT id,uid FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' ORDER BY id"
+        ).unwrap();
+        result
+            .result
+            .records
+            .iter()
+            .map(|record| {
+                let Value::Integer(id) = record.get("id").unwrap() else {
+                    panic!("id changed type")
+                };
+                (*id, record.get("uid").unwrap().to_bytes())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let db = open();
+    let prior = read(&db);
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].0, 7);
+    db.execute_query(
+        "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
+    )
+    .unwrap();
+    let mixed = read(&db);
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0], prior[0]);
+    assert_eq!(mixed[1].0, 8);
+    db.flush().unwrap();
+    drop(db);
+    assert_eq!(read(&open()), mixed);
+}
+
+#[test]
+fn wide_integer_and_multilingual_columns_survive_reopen() {
+    use reddb_server::{RedDBOptions, RedDBRuntime};
+
+    let directory = tempfile::tempdir().unwrap();
+    let options = RedDBOptions::persistent(directory.path().join("values.rdb"));
+    let db = RedDBRuntime::with_options(options.clone()).unwrap();
+    db.execute_query("CREATE TABLE boundary_rows (id INTEGER, label TEXT, optional TEXT)")
+        .unwrap();
+    db.execute_query(
+        "INSERT INTO boundary_rows (id,label,optional) VALUES (9007199254740993,'北京𠮷👩‍💻',NULL)",
+    )
+    .unwrap();
+    let check = |db: &RedDBRuntime| {
+        let query = db
+            .execute_query("SELECT id,label,optional FROM boundary_rows WHERE id=9007199254740993")
+            .unwrap();
+        assert_eq!(query.result.records.len(), 1);
+        let row = &query.result.records[0];
+        assert!(matches!(
+            row.get("id"),
+            Some(Value::Integer(9_007_199_254_740_993))
+        ));
+        assert_eq!(row.get("label"), Some(&Value::text("北京𠮷👩‍💻")));
+        assert_eq!(row.get("optional"), Some(&Value::Null));
+    };
+    check(&db);
+    db.flush().unwrap();
+    drop(db);
+    check(&RedDBRuntime::with_options(options).unwrap());
+}

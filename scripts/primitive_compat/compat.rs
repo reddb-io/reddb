@@ -1,4 +1,4 @@
-//! Run with cargo test --release --locked --manifest-path tests/primitive_compat/Cargo.toml.
+//! Run with cargo test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml.
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use primitive_compat::{b64::Base64, hexadecimal, numeric, serde_json, text};

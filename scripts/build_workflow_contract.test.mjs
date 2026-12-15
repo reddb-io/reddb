@@ -96,6 +96,7 @@ test("fast lane reuses its target, includes engine unit tests and builds the smo
   assert(calls[0].args.includes("--workspace"));
   assert(calls[0].args.includes("--lib"));
   assert(calls[0].args.includes("--bins"));
+  assert.deepEqual(calls[0].args.slice(-4), ["--test", "legacy_row", "--test", "primitive_wire_compat"]);
   assert.deepEqual(calls[1].args, ["build", "--quiet", "--locked", "-p", "reddb-io-client", "--no-default-features", "--bin", "red_client"]);
   for (const call of calls.slice(2)) {
     const index = call.args.indexOf("--test");

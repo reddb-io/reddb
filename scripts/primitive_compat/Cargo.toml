@@ -21,6 +21,10 @@ path = "compat.rs"
 name = "limits"
 path = "limits.rs"
 
+[[test]]
+name = "upstream"
+path = "upstream/main.rs"
+
 [dev-dependencies]
 base64 = "=0.22.1"
 hex = "=0.4.3"
