@@ -331,6 +331,14 @@ test('Nano installer keeps USB disabled without a release or Web Serial', async 
     await page.goto(url + 'guide/nano-esp32/')
     await page.getByText(/No verified Nano/).waitFor()
     assert.ok(await page.locator('#nano-install').isDisabled())
+    await page.getByRole('button', { name: 'Quick preferences' }).click()
+    await page.getByRole('dialog', { name: 'Quick preferences' }).getByText('Dark', { exact: true }).click()
+    await page.keyboard.press('Escape')
+    const colors = selector => page.locator(selector).evaluate(el => {
+      const style = getComputedStyle(el)
+      return [style.color, style.backgroundColor]
+    })
+    assert.deepEqual(await colors('#nano-version'), await colors('body'))
     images = [{ version: '1.2.3', sha256: 'a'.repeat(64), md5: 'b'.repeat(32) }]
     await page.reload()
     await page.getByText(/Use Chrome or Edge/).waitFor()
