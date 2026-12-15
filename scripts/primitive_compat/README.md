@@ -38,7 +38,8 @@ For each fix, first reproduce the failure with a fixed expected result, then kee
 | Nonzero tiny numbers read as integer zero | regressions.rs distinguishes exponent underflow from true zero. |
 | Raw control characters accepted inside keys or strings | regressions.rs rejects all 32 control bytes. limits.rs checks the escaped forms for every Unicode scalar. |
 | Scientific integer rounding and subnormal decimal drift | regressions.rs checks both writers and typed reads against exact decimal strings. |
-| Duplicate keys with different spellings | regressions.rs rejects equal decoded keys, including surrogate pairs, and preserves distinct Unicode sequences. |
+| Duplicate keys with different spellings | regressions.rs rejects equal decoded keys in external JSON, including surrogate pairs, and preserves distinct Unicode sequences. |
+| Existing RQL literals and series tags rejected by stricter parsing | json_literal_table.rs checks exact bytes after normalization. integration_queue_timeseries.rs checks last-write-wins series identity. regressions.rs confines these exceptions to the intended inputs. |
 | Non-finite output and malformed decimal strings | regressions.rs checks error returns for compact, pretty, byte and bounded output. |
 | Narrowing a vector coordinate to infinity or zero | regressions.rs and primitive_wire_compat.rs check float boundaries and valid subnormals. |
 | Invalid Base64 in query parameters | primitive_wire_compat.rs distinguishes strict typed parameters from the legacy document fallback. |

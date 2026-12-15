@@ -1286,7 +1286,7 @@ impl<'a> Parser<'a> {
                 // canonical JsonValue then re-encode via `to_vec` so
                 // the on-disk bytes match the quoted form.
                 self.advance()?;
-                let json_value = reddb_types::utils::json::parse_json(&raw).map_err(|err| {
+                let json_value = reddb_types::utils::json::parse_rql_literal(&raw).map_err(|err| {
                     ParseError::new(
                         // F-05: render the underlying parse-error string
                         // via `{:?}` so any user fragment serde echoed

@@ -437,3 +437,16 @@ fn only_the_outer_timeseries_tag_map_keeps_the_last_write() {
         assert!(json::from_timeseries_tags_slice(bad).is_err());
     }
 }
+
+#[test]
+fn only_rql_literals_allow_unescaped_line_breaks() {
+    use primitive_compat::utils::json::parse_rql_literal;
+    let raw = "{\"tag\":1,\"tag\":2,\"v\":\"a\r\nb\"}";
+    assert_eq!(
+        Value::from(parse_rql_literal(raw).unwrap()).to_string(),
+        r#"{"tag":2,"v":"a\r\nb"}"#
+    );
+    assert!(parse_json(raw).is_err());
+    assert!(json::from_timeseries_tags_slice(raw.as_bytes()).is_err());
+    assert!(parse_rql_literal("{\"k\":\"\0\"}").is_err());
+}
