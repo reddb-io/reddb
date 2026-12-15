@@ -566,6 +566,7 @@ test('Algorithms opens the current rail online with a previous reader in its off
   try {
     const scope = new URL('algorithms/', url).href
     await page.goto(scope)
+    await page.evaluate(() => navigator.serviceWorker.register('./fare-api-worker.js').then(() => undefined))
     await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/algorithms/fare-api-worker.js'), undefined, { timeout: 120000 })
     await page.evaluate(async scope => {
       const name = (await caches.keys()).find(key => key.startsWith('reddb-fare-lab:' + scope + ':'))
@@ -997,6 +998,33 @@ test('collection picker opens graph, document, key–value, table, map and time 
   } finally { await page.close() }
 })
 
+test('reading the docs and previewing setup do not install the labs or download database files', async () => {
+  for (const path of ['guide/getting-started/', 'algorithms/', 'types/flight-fares/']) {
+    const page = await browser.newPage()
+    const downloads = []
+    page.context().on('request', request => {
+      if (/flight-sample|flight-directory-|\.wasm$|fare-api-worker/.test(request.url())) downloads.push(request.url())
+    })
+    try {
+      await page.goto(url + path)
+      await page.getByRole('button', { name: 'Explore data' }).click()
+      await page.getByRole('button', { name: 'Create local database' }).waitFor()
+      assert.deepEqual(downloads, [], path)
+      assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length), 0)
+    } finally { await page.close() }
+  }
+})
+
+test('offline installers leave the airport sample for explicit database setup', async () => {
+  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js']) {
+    const response = await fetch(new URL(path, url))
+    assert.ok(response.ok, path)
+    const script = await response.text()
+    assert.ok(!script.includes('flight-sample.rdb'), path)
+    if (path === 'browser/service-worker.js') assert.ok(!script.includes('flight-directory-'), path)
+  }
+})
+
 test('confirmed setup installs the complete flight database before a city or graph is selected', async () => {
   const page = await browser.newPage()
   try {
@@ -1004,6 +1032,9 @@ test('confirmed setup installs the complete flight database before a city or gra
     await page.getByRole('button', { name: 'Explore data' }).click()
     await page.getByRole('button', { name: 'Create local database' }).click()
     await page.getByLabel('Collection', { exact: true }).waitFor()
+    const bytes = await page.evaluate(() => performance.getEntriesByType('resource')
+      .find(entry => entry.name.includes('flight-sample.rdb-'))?.decodedBodySize)
+    assert.ok(bytes > 0 && bytes < 10_000_000, 'expected a compact flight sample, received ' + bytes + ' bytes')
     const counts = root => page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       const counts = []
