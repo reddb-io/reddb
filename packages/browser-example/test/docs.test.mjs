@@ -1021,6 +1021,54 @@ test('confirmed setup installs the complete flight database before a city or gra
   } finally { await page.close() }
 })
 
+test('a silent database worker times out and the same explorer can retry setup', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.clock.install()
+    await page.goto(url + 'guide/getting-started/')
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    const create = page.getByRole('button', { name: 'Create local database' })
+    await create.waitFor()
+    await page.evaluate(() => {
+      const post = Worker.prototype.postMessage
+      Worker.prototype.postMessage = function (message, ...args) {
+        if (message.method !== 'openEmbedded') return post.call(this, message, ...args)
+        Worker.prototype.postMessage = post
+        const terminate = this.terminate.bind(this)
+        this.terminate = () => { window.stalledWorkerStopped = true; terminate() }
+        window.stalledWorkerStarted = true
+      }
+    })
+    await create.click()
+    await page.waitForFunction(() => window.stalledWorkerStarted)
+    await page.clock.fastForward(10000)
+    await page.getByText(/Opening the airport database/).waitFor({ timeout: 3000 })
+    await page.clock.fastForward(120000)
+    await page.getByRole('alert').filter({ hasText: 'did not respond' }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.stalledWorkerStopped), true)
+    await create.click()
+    await page.getByLabel('Collection', { exact: true }).waitFor({ timeout: 120000 })
+    assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), ['reddb-docs-samples-v1-1'])
+  } finally { await page.close() }
+})
+
+test('setup stops retrying when consecutive new database names are locked', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'guide/getting-started/')
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    await page.evaluate(() => Promise.all([1, 2, 3].map(slot => new Promise(held => {
+      void navigator.locks.request('reddb-browser:reddb-docs-samples-v1-' + slot, () => {
+        held()
+        return new Promise(() => {})
+      })
+    }))))
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    await page.getByRole('alert').filter({ hasText: 'another tab' }).waitFor({ timeout: 10000 })
+    assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), [])
+  } finally { await page.close() }
+})
+
 test('a first-time itinerary recovers from an interrupted sample download after one confirmation', async () => {
   const page = await browser.newPage()
   try {
