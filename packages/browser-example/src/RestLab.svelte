@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Alert, Button, CodeBlock, Field, Input, Stack, Text, Textarea, ToggleGroup } from '@reddb-io/design-system/base'
+  import { get } from 'svelte/store'
   import { publication, publish, send, stopRest, type LocalDB } from './local-rest'
 
   let { open, portuguese = false, disabled = false }: {
@@ -8,10 +9,9 @@
     disabled?: boolean
   } = $props()
   const t = (en: string, pt: string) => portuguese ? pt : en
-  const current = publication()
+  const current = get(publication)
   let table = $state(current?.table ?? 'notes')
   let fields = $state(current?.fields.join(', ') ?? 'id, body')
-  let published = $state(Boolean(current))
   let busy = $state(false)
   let method = $state('GET')
   let path = $state('/rest/v1/' + (current?.table ?? 'notes'))
@@ -26,7 +26,8 @@
     method = next
     path = '/rest/v1/' + table + (next === 'PATCH' || next === 'DELETE' ? '/1' : '')
     const keys = fields.split(',').map(key => key.trim())
-    const values = keys.map((key, index) => [key, index === 0 ? 1 : t('Hello', 'Olá')])
+    const value = next === 'PATCH' ? t('Updated', 'Atualizada') : t('Hello', 'Olá')
+    const values = keys.map((key, index) => [key, index === 0 ? 1 : value])
     body = JSON.stringify(Object.fromEntries(next === 'PATCH' ? values.slice(1, 2) : values))
     result = error = ''
   }
@@ -37,7 +38,7 @@
     result = error = ''
     try {
       let response: Response
-      if (!published) {
+      if (!$publication) {
         table = table.trim()
         const columns = fields.split(',').map(field => field.trim())
         if (![table, ...columns].every(name => /^[A-Za-z][A-Za-z_0-9]{0,99}$/.test(name))) {
@@ -45,7 +46,6 @@
         }
         response = await publish(await open(), table, columns)
         preset('GET')
-        published = true
       } else {
         response = await send(method, path, hasBody ? body : '')
       }
@@ -59,7 +59,7 @@
 
 <Stack gap="layout-sm">
   <Text role="caption">{t('Local to this tab. Writes change the open database. Reloading unpublishes the table and keeps committed rows.', 'Somente nesta aba. As alterações afetam o banco aberto. Recarregar encerra a API e mantém os dados confirmados.')}</Text>
-  {#if !published}
+  {#if !$publication}
     <Field id="rest-table" label={t('Table', 'Tabela')}>
       {#snippet children(control)}<Input {...control} bind:value={table} disabled={busy} />{/snippet}
     </Field>
@@ -70,7 +70,7 @@
   {:else}
     <Stack direction="row" gap="sm" justify="between" align="center" wrap>
       <Text>{table} · {fields}</Text>
-      <Button size="sm" disabled={busy} onclick={() => { stopRest(); published = false; result = error = '' }}>{t('Unpublish', 'Despublicar')}</Button>
+      <Button size="sm" disabled={busy} onclick={() => { stopRest(); result = error = '' }}>{t('Unpublish', 'Despublicar')}</Button>
     </Stack>
     <ToggleGroup legend={t('Method', 'Método')} size="sm" overflow="wrap" value={method} disabled={busy}
       onvaluechange={preset} options={['GET', 'POST', 'PATCH', 'DELETE'].map(value => ({ value, label: value }))} />

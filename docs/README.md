@@ -20,6 +20,12 @@ The documentation sample opens a browser-owned RedDB file with the full flight n
 
 To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the workspace Browser build writes a compressed native database image. The Data Explorer asks before downloading and restoring the sample into OPFS. After reload it reconnects to the local file. Deleting a database clears its queries from the current tab, and deleting the last file clears the session history. Existing documentation files import missing records in resumable transactions. The explorer reads collection models from `red.collections`. Countries use the `country_names` key–value collection and arrival guides use the `airport_guides` document collection. Opening an older sample copies its current rows into these collections once, including local edits. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Route edges store fares in euro cents and durations in minutes.
 
+### Local REST lab
+
+Open [Local REST API](pages/rest-lab.html) over HTTPS or localhost and click **Publish locally**. Send the POST example, then run the SQL example to see the same note. This lab creates a small local file on demand without downloading the flight sample. The playground's **REST** tab uses its open file. Finish any SQL transaction before using REST.
+
+The service worker routes `fetch('/rest/v1/notes')` back to the requesting tab. Reloading unpublishes the table and keeps committed rows. No HTTP server or public endpoint is created.
+
 ### Flight fare lab
 
 The [flight fare lab](pages/flight-fares.html) stores GIG–LHR quotes in the native `fare_ticks` time series. It migrates the saved rows from `flight_prices` or the older `flight_fare_quotes` once, preserving euro cents and converting UTC milliseconds to nanoseconds. The local GET reads the selected file and keeps successful responses in its native Blob Cache for 30 seconds.
