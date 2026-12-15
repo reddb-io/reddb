@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecutionAdmissionError {
@@ -22,10 +22,6 @@ struct Inner {
     active_max: usize,
     queued_max: usize,
     queued: AtomicUsize,
-    // Order the handoff, not engine execution. A late worker must not let
-    // another adapter jump the queue or occupy the latency reserve.
-    bulk_turn: Mutex<()>,
-    latency_turn: Mutex<()>,
     semaphore: Arc<Semaphore>,
     bulk_semaphore: Option<Arc<Semaphore>>,
 }
@@ -74,8 +70,6 @@ impl ExecutionAdmission {
                 active_max,
                 queued_max,
                 queued: AtomicUsize::new(0),
-                bulk_turn: Mutex::new(()),
-                latency_turn: Mutex::new(()),
                 semaphore: Arc::new(Semaphore::new(active_max)),
                 bulk_semaphore: (active_max > 1).then(|| Arc::new(Semaphore::new(active_max - 1))),
             }),
@@ -117,7 +111,6 @@ impl ExecutionAdmission {
         &self,
         latency_sensitive: bool,
     ) -> Option<ExecutionPermit> {
-        let _turn = self.turn(latency_sensitive).try_lock().ok()?;
         let bulk_permit = if latency_sensitive {
             None
         } else if let Some(semaphore) = &self.inner.bulk_semaphore {
@@ -144,81 +137,47 @@ impl ExecutionAdmission {
         &self,
         latency_sensitive: bool,
     ) -> Result<ExecutionPermit, ExecutionAdmissionError> {
-        self.acquire_when_ready(latency_sensitive, std::future::ready(Ok(())))
-            .await
-            .map(|(permit, ())| permit)
-    }
-
-    fn turn(&self, latency_sensitive: bool) -> &Mutex<()> {
-        if latency_sensitive && self.inner.bulk_semaphore.is_some() {
-            &self.inner.latency_turn
-        } else {
-            &self.inner.bulk_turn
-        }
-    }
-
-    /// Only the head of a class waits for a worker. The worker is ready
-    /// before either execution semaphore can be touched. Dropping this
-    /// future releases both the turn and any queue charge synchronously.
-    pub(crate) async fn acquire_when_ready<T>(
-        &self,
-        latency_sensitive: bool,
-        ready: impl std::future::Future<Output = Result<T, ExecutionAdmissionError>>,
-    ) -> Result<(ExecutionPermit, T), ExecutionAdmissionError> {
         let started = Instant::now();
-        let turn = self.turn(latency_sensitive);
-        let mut queued = None;
-        let _turn = match turn.try_lock() {
-            Ok(turn) => turn,
-            Err(_) => {
-                queued = Some(QueueGuard::enter(Arc::clone(&self.inner))?);
-                turn.lock().await
-            }
-        };
-        let bulk = self
-            .inner
-            .bulk_semaphore
-            .as_ref()
-            .filter(|_| !latency_sensitive);
-        if queued.is_none()
-            && (self.inner.semaphore.available_permits() == 0
-                || bulk.is_some_and(|s| s.available_permits() == 0))
-        {
-            queued = Some(QueueGuard::enter(Arc::clone(&self.inner))?);
-        }
-        let worker = ready.await?;
 
-        let bulk_permit = if let Some(semaphore) = bulk {
-            Some(Self::take(&self.inner, semaphore, &mut queued).await?)
+        let bulk_permit = if latency_sensitive {
+            None
+        } else if let Some(semaphore) = &self.inner.bulk_semaphore {
+            match Arc::clone(semaphore).try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let queue_guard = QueueGuard::enter(Arc::clone(&self.inner))?;
+                    let permit = Arc::clone(semaphore)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| ExecutionAdmissionError::Closed)?;
+                    drop(queue_guard);
+                    Some(permit)
+                }
+            }
         } else {
             None
         };
-        let permit = Self::take(&self.inner, &self.inner.semaphore, &mut queued).await?;
-        Ok((
-            ExecutionPermit {
+
+        if let Ok(permit) = Arc::clone(&self.inner.semaphore).try_acquire_owned() {
+            return Ok(ExecutionPermit {
                 _permit: permit,
                 _bulk_permit: bulk_permit,
                 wait: started.elapsed(),
-            },
-            worker,
-        ))
-    }
+            });
+        }
 
-    async fn take(
-        inner: &Arc<Inner>,
-        semaphore: &Arc<Semaphore>,
-        queued: &mut Option<QueueGuard>,
-    ) -> Result<OwnedSemaphorePermit, ExecutionAdmissionError> {
-        if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
-            return Ok(permit);
-        }
-        if queued.is_none() {
-            *queued = Some(QueueGuard::enter(Arc::clone(inner))?);
-        }
-        Arc::clone(semaphore)
+        let queue_guard = QueueGuard::enter(Arc::clone(&self.inner))?;
+        let permit = Arc::clone(&self.inner.semaphore)
             .acquire_owned()
             .await
-            .map_err(|_| ExecutionAdmissionError::Closed)
+            .map_err(|_| ExecutionAdmissionError::Closed)?;
+        drop(queue_guard);
+
+        Ok(ExecutionPermit {
+            _permit: permit,
+            _bulk_permit: bulk_permit,
+            wait: started.elapsed(),
+        })
     }
 }
 
@@ -249,83 +208,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Barrier;
-
-    #[tokio::test]
-    async fn worker_readiness_precedes_admission_without_reordering_peers() {
-        use std::future::Future;
-        use std::task::{Context, Waker};
-
-        let admission = ExecutionAdmission::new(3, 1);
-        let (ready, worker) = tokio::sync::oneshot::channel();
-        let mut first = std::pin::pin!(admission.acquire_when_ready(false, async {
-            worker.await.map_err(|_| ExecutionAdmissionError::Closed)
-        }));
-        let mut second = std::pin::pin!(admission.acquire());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(second.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(admission.active(), 0);
-        assert_eq!(admission.queued(), 1);
-        assert!(admission.try_acquire_classified(false).is_none());
-        assert!(matches!(
-            admission.acquire().await,
-            Err(ExecutionAdmissionError::QueueFull)
-        ));
-        let latency = admission
-            .try_acquire_classified(true)
-            .expect("latency reserve");
-        ready.send(42).unwrap();
-        assert!(second.as_mut().poll(&mut cx).is_pending());
-        let (first, id) = first.await.unwrap();
-        assert_eq!(id, 42);
-        let second = second.await.unwrap();
-        assert_eq!(admission.active(), 3);
-        assert_eq!(admission.queued(), 0);
-        drop((first, second, latency));
-        assert_eq!(admission.active(), 0);
-    }
-
-    #[tokio::test]
-    async fn cancelling_worker_wait_advances_the_single_fifo() {
-        use std::future::Future;
-        use std::task::{Context, Waker};
-
-        let admission = ExecutionAdmission::new(1, 2);
-        let active = admission.acquire().await.unwrap();
-        let mut first = Box::pin(admission.acquire_when_ready::<()>(false, std::future::pending()));
-        let mut next = std::pin::pin!(admission.acquire_latency());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(admission.queued(), 2);
-        drop(active);
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(admission.active(), 0);
-        assert!(admission.try_acquire_classified(true).is_none());
-        drop(first);
-        assert_eq!(admission.queued(), 1);
-        let permit = next.await.unwrap();
-        assert_eq!(admission.queued(), 0);
-        drop(permit);
-        assert_eq!(admission.active(), 0);
-    }
-
-    #[tokio::test]
-    async fn failed_worker_does_not_strand_a_turn_or_a_permit() {
-        let admission = ExecutionAdmission::new(1, 0);
-        let failed = std::future::ready(Err::<(), _>(ExecutionAdmissionError::Closed));
-        assert!(matches!(
-            admission.acquire_when_ready(true, failed).await,
-            Err(ExecutionAdmissionError::Closed)
-        ));
-        assert_eq!((admission.active(), admission.queued()), (0, 0));
-        let permit = admission.try_acquire_classified(false).unwrap();
-        assert!(matches!(
-            admission.acquire_latency().await,
-            Err(ExecutionAdmissionError::QueueFull)
-        ));
-        drop(permit);
-    }
 
     #[tokio::test]
     async fn waiter_acquires_after_active_permit_releases() {

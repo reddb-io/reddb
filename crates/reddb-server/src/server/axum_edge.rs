@@ -68,15 +68,6 @@ fn query_worker_span(wait: Duration, dispatch: Duration) -> tracing::span::Enter
     .entered()
 }
 
-type BufferedJob = Box<dyn FnOnce() + Send>;
-type ReadyWorker = oneshot::Sender<BufferedJob>;
-
-struct Workers {
-    offers: mpsc::Sender<ReadyWorker>,
-    ready: mpsc::Receiver<ReadyWorker>,
-    started: usize,
-}
-
 /// The admission gate limits running calls, but a blocking worker can hand its
 /// permit to another request before Tokio counts that thread as idle. Bursts of
 /// short calls can therefore grow the default pool to hundreds of threads.
@@ -85,12 +76,7 @@ struct Workers {
 /// Streams can outlive their execution permits and health checks bypass the
 /// gate entirely, so neither can take a thread reserved for buffered calls.
 #[derive(Default)]
-pub(super) struct BufferedPool(
-    std::sync::OnceLock<io::Result<tokio::runtime::Runtime>>,
-    std::sync::OnceLock<tokio::sync::Mutex<Workers>>,
-);
-
-const TOKIO_BLOCKING_CEILING: usize = 512;
+pub(super) struct BufferedPool(std::sync::OnceLock<io::Result<tokio::runtime::Runtime>>);
 
 impl BufferedPool {
     fn runtime(&self, workers: usize) -> &io::Result<tokio::runtime::Runtime> {
@@ -98,6 +84,7 @@ impl BufferedPool {
         // the next wave receives its permits. Allow one handoff per slot.
         // Admission still limits simultaneous engine calls to `workers`.
         // Preserve Tokio's existing ceiling even with a larger operator limit.
+        const TOKIO_BLOCKING_CEILING: usize = 512;
         self.0.get_or_init(|| {
             let limit = workers.saturating_mul(2).min(TOKIO_BLOCKING_CEILING);
             tokio::runtime::Builder::new_current_thread()
@@ -105,46 +92,6 @@ impl BufferedPool {
                 .thread_name("red-http-buffer")
                 .build()
         })
-    }
-
-    // Each offer is published by an actual blocking thread between calls.
-    // Cancelling admission drops the offer and the same worker offers again.
-    async fn ready(&self, workers: usize) -> Result<ReadyWorker, ExecutionAdmissionError> {
-        let runtime = self
-            .runtime(workers)
-            .as_ref()
-            .map_err(|_| ExecutionAdmissionError::Closed)?;
-        let limit = workers.saturating_mul(2).min(TOKIO_BLOCKING_CEILING);
-        let pool = self.1.get_or_init(|| {
-            let (offers, ready) = mpsc::channel(limit);
-            tokio::sync::Mutex::new(Workers {
-                offers,
-                ready,
-                started: 0,
-            })
-        });
-        let mut pool = pool.lock().await;
-        if let Ok(worker) = pool.ready.try_recv() {
-            return Ok(worker);
-        }
-        if pool.started < limit {
-            pool.started += 1;
-            let offers = pool.offers.clone();
-            runtime.spawn_blocking(move || loop {
-                let (offer, job) = oneshot::channel();
-                if offers.try_send(offer).is_err() {
-                    break;
-                }
-                if let Ok(run) = job.blocking_recv() {
-                    // As with spawn_blocking, isolate a panicking request.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-                }
-            });
-        }
-        pool.ready
-            .recv()
-            .await
-            .ok_or(ExecutionAdmissionError::Closed)
     }
 }
 
@@ -534,19 +481,18 @@ impl RedDBServer {
         started: Instant,
     ) -> Response {
         let latency_sensitive = self.request_uses_latency_reserve(&request);
-        let (execution_permit, worker) = if is_health_request {
-            (None, None)
+        let execution_permit = if is_health_request {
+            None
         } else {
             let remaining = self.handler_timeout.saturating_sub(started.elapsed());
-            let acquire = self.execution_admission.acquire_when_ready(
-                latency_sensitive,
-                self.buffered_pool.ready(self.http_execution_workers()),
-            );
+            let acquire = self
+                .execution_admission
+                .acquire_classified(latency_sensitive);
             match tokio::time::timeout(remaining, acquire).await {
-                Ok(Ok((execution_permit, worker))) => {
+                Ok(Ok(execution_permit)) => {
                     self.http_metrics
                         .record_queue_wait(transport, execution_permit.wait().as_secs_f64());
-                    (Some(execution_permit), Some(worker))
+                    Some(execution_permit)
                 }
                 Ok(Err(ExecutionAdmissionError::QueueFull)) => {
                     self.http_metrics
@@ -588,6 +534,14 @@ impl RedDBServer {
             }
         };
 
+        let pool = if is_health_request {
+            None
+        } else {
+            match self.buffered_pool.runtime(self.http_execution_workers()) {
+                Ok(pool) => Some(pool),
+                Err(_) => return internal_error_response(),
+            }
+        };
         let server = self.clone();
         let execution_ticket =
             (!is_health_request).then(|| self.runtime.execution_watchdog().start());
@@ -631,26 +585,17 @@ impl RedDBServer {
             }
             server.route(request)
         };
-        let (reply, join) = oneshot::channel();
-        if let Some(worker) = worker {
+        let join = if let Some(pool) = pool {
             // Nested async work must still see the listener's I/O and timer
             // drivers and must not queue behind its own execution slot.
             let listener = tokio::runtime::Handle::current();
-            if worker
-                .send(Box::new(move || {
-                    let _context = listener.enter();
-                    let _ = reply.send(execute());
-                }))
-                .is_err()
-            {
-                execution_cancellation.disarm();
-                return internal_error_response();
-            }
+            pool.spawn_blocking(move || {
+                let _context = listener.enter();
+                execute()
+            })
         } else {
-            tokio::task::spawn_blocking(move || {
-                let _ = reply.send(execute());
-            });
-        }
+            tokio::task::spawn_blocking(execute)
+        };
         let remaining = self.handler_timeout.saturating_sub(started.elapsed());
         match tokio::time::timeout(remaining, join).await {
             Ok(Ok(response)) => {
@@ -662,7 +607,7 @@ impl RedDBServer {
                 internal_error_response()
             }
             Err(_elapsed) => {
-                // Dropping the reply receiver does not stop blocking work.
+                // Dropping a JoinHandle does not stop spawn_blocking work.
                 // Signal the transport-neutral query budget so cooperative
                 // engine checkpoints unwind the worker and release both
                 // admission permits instead of leaving capacity stranded.
@@ -1420,74 +1365,6 @@ mod tests {
         assert!(log.contains(r#""dispatch_us":41"#));
         assert!(log.contains(r#""engine_us":"#));
         assert!(!log.contains("timing_marker"));
-    }
-
-    #[tokio::test]
-    async fn blocked_http_threads_do_not_claim_execution_slots() {
-        use std::future::Future;
-        use std::task::{Context, Waker};
-
-        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
-            .with_http_execution_workers(1);
-        let pool = server.buffered_pool.runtime(1).as_ref().unwrap();
-        let mut releases = Vec::new();
-        for _ in 0..2 {
-            let (ready, started) = oneshot::channel();
-            let (release, wait) = oneshot::channel();
-            releases.push(release);
-            pool.spawn_blocking(move || {
-                ready.send(()).unwrap();
-                let _ = wait.blocking_recv();
-            });
-            started.await.unwrap();
-        }
-        let request = axum::http::Request::builder()
-            .uri("/metrics")
-            .body(Body::empty())
-            .unwrap();
-        let mut pending = std::pin::pin!(server.handle_edge_request(request, HttpTransport::Http));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(server.http_execution_active(), 0);
-        assert!(server
-            .execution_admission
-            .try_acquire_classified(false)
-            .is_none());
-
-        for release in releases {
-            release.send(()).unwrap();
-        }
-        assert!(pending.await.status().is_success());
-        assert_eq!(server.http_execution_active(), 0);
-        assert!(server
-            .execution_admission
-            .try_acquire_classified(false)
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn cancelled_offer_and_panicking_job_return_the_worker() {
-        let pool = BufferedPool::default();
-        // Hold the other worker so the sole available one must be reused.
-        let _held = pool.ready(1).await.unwrap();
-        drop(pool.ready(1).await.unwrap());
-        let (tx, rx) = oneshot::channel();
-        let worker = pool.ready(1).await.unwrap();
-        assert!(worker
-            .send(Box::new(move || {
-                tx.send(std::thread::current().id()).unwrap();
-                panic!("test worker recovery");
-            }))
-            .is_ok());
-        let before = rx.await.unwrap();
-        let (tx, rx) = oneshot::channel();
-        let worker = pool.ready(1).await.unwrap();
-        assert!(worker
-            .send(Box::new(move || {
-                tx.send(std::thread::current().id()).unwrap();
-            }))
-            .is_ok());
-        assert_eq!(rx.await.unwrap(), before);
     }
 
     #[tokio::test]
