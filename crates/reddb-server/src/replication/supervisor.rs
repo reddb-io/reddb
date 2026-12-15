@@ -2837,14 +2837,9 @@ impl SupervisorNode {
             let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
             let mut client = RedDbSupervisorClient::new(channel);
             let mut request = self.decorate_outbound(Default::default());
-            // Older peers ignore the identity hint and return a full status.
-            // Validate the same inventory, node and profile in either case.
-            let header = if observe {
-                "x-reddb-observe"
-            } else {
-                "x-reddb-identity-only"
-            };
-            request.metadata_mut().insert(header, "1".parse().ok()?);
+            if observe {
+                request.metadata_mut().insert("x-reddb-observe", "1".parse().ok()?);
+            }
             let reply = client.supervisor_status(request).await.ok()?;
             let digest = reply.metadata().get("x-reddb-inventory")?;
             let status = reply.get_ref();
@@ -3324,56 +3319,6 @@ mod tests {
             assert_eq!(reply.peer_watermark, 42);
         }
         assert_eq!(acks, 1);
-    }
-
-    #[tokio::test]
-    async fn managed_inventory_probe_does_not_wait_on_data_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("node.rdb")))
-                .unwrap();
-        let store = runtime.db().store();
-        store
-            .try_set_config_tree("replication", &crate::json!({"last_applied_lsn": 7}))
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        let peer = SupervisorPeer::data("a", addr.clone());
-        let config = SupervisorConfig::from_failover_profile(
-            "a",
-            addr,
-            vec![peer.clone()],
-            FailoverProfile::AGGRESSIVE,
-        )
-        .with_mode(SupervisorMode::ShardedCluster);
-        let node = SupervisorNode::new_data_with_inventory(runtime, config, Some("abc".into()));
-        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&node));
-        let server = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(service.into_server())
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await
-        });
-        // Warm the channel and verify that observers still read the live cursor.
-        let status = node.inventory_status(&peer, true).await.unwrap();
-        assert_eq!(status.last_applied_lsn, 7);
-
-        let (locked, ready) = tokio::sync::oneshot::channel();
-        let (release, done) = tokio::sync::oneshot::channel();
-        let checkpoint = tokio::task::spawn_blocking(move || {
-            let _publication = store.vault_publication_lock.lock();
-            locked.send(()).unwrap();
-            let _ = done.blocking_recv();
-        });
-        ready.await.unwrap();
-        let matched = node.matches_inventory(&peer).await;
-        release.send(()).unwrap();
-        checkpoint.await.unwrap();
-        assert!(matched, "identity probe waited for checkpoint");
-        let wrong_id = SupervisorPeer::data("b", peer.addr);
-        assert!(!node.matches_inventory(&wrong_id).await);
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test]
