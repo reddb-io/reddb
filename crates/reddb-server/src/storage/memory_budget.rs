@@ -315,6 +315,11 @@ fn physical_ram_bytes() -> u64 {
 
 #[cfg(target_os = "windows")]
 fn physical_ram_bytes() -> u64 {
+    windows_memory_usage().map_or(0, |(_, total)| total)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_memory_usage() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
         dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>())
@@ -324,9 +329,12 @@ fn physical_ram_bytes() -> u64 {
     // SAFETY: status is initialized, correctly sized, and exclusively borrowed
     // for the synchronous Windows call. The API does not retain the pointer.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return 0;
+        return None;
     }
-    status.ullTotalPhys
+    Some((
+        status.ullTotalPhys.saturating_sub(status.ullAvailPhys),
+        status.ullTotalPhys,
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]

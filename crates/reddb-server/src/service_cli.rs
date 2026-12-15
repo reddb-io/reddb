@@ -471,7 +471,9 @@ impl ServerCommandConfig {
             // Explicit disk residency already creates a native pager. Keep its
             // single-file selection instead of routing it through the legacy
             // snapshot factory's operational-directory bootstrap workaround.
-            if !options.bounded_disk_residency {
+            if !options.bounded_disk_residency
+                && !(options.automatic_disk_residency && options.supports_disk_residency())
+            {
                 options.storage_profile.packaging =
                     crate::storage::StoragePackaging::OperationalDirectory;
             }
@@ -1982,10 +1984,10 @@ fn build_runtime_with_bootstrap(
         &runtime,
     );
     let telemetry_guard = crate::telemetry::init(merged);
-    if db_options.bounded_disk_residency {
+    if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(
             target: "reddb::storage::residency",
-            resident_memory_bytes_max = runtime.db().store().config().resident_memory_bytes_max,
+            resident_memory_bytes_max = limit,
             "bounded disk residency enabled"
         );
     }

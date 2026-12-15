@@ -182,8 +182,10 @@ impl RedDBRuntime {
             self.inner.checkpoint_columnar_emission_budget_chunks,
         )?;
         let store = self.inner.db.snapshot().store();
-        let staging_budget =
-            (self.memory_accounting().budget().resolved_bytes / 16).min(32 * 1024 * 1024) as usize;
+        let accounting = self.memory_accounting();
+        let staging_budget = accounting
+            .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
+            as usize;
         // A copy is staged in durable batches so that other statements commit
         // between them. A caller that already holds the publication lock (a
         // checkpoint taken at the start of a statement) leaves them no gap:
@@ -924,11 +926,8 @@ mod checkpoint_cut_test {
                     assert!(!worker
                         .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut pending, || None)
                         .unwrap());
-                    // The same number of rows reaches the hard bound of the
-                    // first replica's staggered window even under load.
-                    assert!(worker
-                        .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS / 2, &mut pending, || None)
-                        .unwrap());
+                    // Pressure must still publish at the original threshold.
+                    assert!(worker.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
                     let copies = take_republished_collections();
                     assert!(
                         !copies.iter().any(|s| s.starts_with("changes:")),

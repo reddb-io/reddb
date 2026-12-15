@@ -260,11 +260,14 @@ pub struct RedDBOptions {
     /// of physical RAM. There is no "unlimited" value: `Some(0)` is rejected
     /// at boot, exactly like an unparseable env var.
     pub memory_budget_bytes: Option<u64>,
-    /// Opt into bounded resident segments and generation-bound disk indexes.
+    /// Require bounded resident segments and generation-bound disk indexes.
     /// Currently supported only for standalone, single-file databases. Preparing
     /// the file upgrades its writer format; retain an unconverted downgrade copy.
     /// This is not a guarantee that every server workspace is memory-bounded.
     pub bounded_disk_residency: bool,
+    /// Select the native pager for fresh local stores and follow the published
+    /// capability on reopen. Explicit selection overrides this policy.
+    pub automatic_disk_residency: bool,
     /// Directory this runtime owns for transient files (aggregate spill,
     /// backup and lease staging). Claimed exclusively and emptied at open.
     /// `None` uses `REDDB_TEMP_DIR`, else the system temp dir. A server sets
@@ -316,6 +319,7 @@ impl fmt::Debug for RedDBOptions {
             .field("storage_profile", &self.storage_profile)
             .field("memory_budget_bytes", &self.memory_budget_bytes)
             .field("bounded_disk_residency", &self.bounded_disk_residency)
+            .field("automatic_disk_residency", &self.automatic_disk_residency)
             .field("scratch_dir", &self.scratch_dir)
             .field("cdc_buffer_capacity", &self.cdc_buffer_capacity)
             .finish()
@@ -358,6 +362,7 @@ impl Clone for RedDBOptions {
             layout_explicit: self.layout_explicit,
             memory_budget_bytes: self.memory_budget_bytes,
             bounded_disk_residency: self.bounded_disk_residency,
+            automatic_disk_residency: self.automatic_disk_residency,
             scratch_dir: self.scratch_dir.clone(),
             cdc_buffer_capacity: self.cdc_buffer_capacity,
         }
@@ -408,6 +413,7 @@ impl Default for RedDBOptions {
             layout_explicit: false,
             memory_budget_bytes: None,
             bounded_disk_residency: false,
+            automatic_disk_residency: true,
             scratch_dir: None,
             cdc_buffer_capacity: None,
         }
@@ -492,6 +498,7 @@ impl RedDBOptions {
         Self {
             mode: StorageMode::Persistent,
             data_path: Some(path),
+            automatic_disk_residency: false,
             auto_checkpoint_pages: 0,
             checkpoint_columnar_emission_budget_chunks: usize::MAX,
             columnar_projection_size_floor_rows: 4,
@@ -731,8 +738,18 @@ impl RedDBOptions {
     /// Select disk-backed residency explicitly, using the segment share of the
     /// resolved memory budget. Opening an unsupported profile fails before I/O.
     pub fn with_bounded_disk_residency(mut self, enabled: bool) -> Self {
+        self.automatic_disk_residency = false;
         self.bounded_disk_residency = enabled;
         self
+    }
+
+    pub(crate) fn supports_disk_residency(&self) -> bool {
+        self.mode == StorageMode::Persistent
+            && self.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
+            && self.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile
+            && self.replication.role == crate::replication::ReplicationRole::Standalone
+            && self.remote_backend.is_none()
+            && self.remote_backend_atomic.is_none()
     }
 
     pub fn with_storage_profile(

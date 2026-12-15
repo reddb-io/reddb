@@ -6,6 +6,8 @@ Types for internationalization, country codes, languages, and currencies.
 
 ISO 3166-1 alpha-2 country code (2 bytes). Examples: `US`, `BR`, `DE`, `JP`.
 
+Use `BR` as a short **country key** and keep translated names in a shared catalog so translations can change independently.
+
 ```sql
 CREATE TABLE users (country Country2)
 ```
@@ -18,6 +20,8 @@ Value::Country2("BR")
 
 ISO 3166-1 alpha-3 country code (3 bytes). Examples: `USA`, `BRA`, `DEU`, `JPN`.
 
+Use a **mapping table** to convert a three-letter feed to two letters. Truncating `BRA` works by chance, but `AUT` maps to `AT`. The truncated value `AU` identifies Australia.
+
 ```rust
 Value::Country3("BRA")
 ```
@@ -25,6 +29,8 @@ Value::Country3("BRA")
 ## Lang2
 
 ISO 639-1 language code (2 bytes). Examples: `en`, `pt`, `de`, `ja`.
+
+Use `pt` as the **fallback language** for Portuguese speakers when a regional translation is missing.
 
 ```sql
 CREATE TABLE content (language Lang2 NOT NULL)
@@ -38,6 +44,8 @@ Value::Lang2("pt")
 
 IETF language tag (5 bytes). Examples: `en-US`, `pt-BR`, `de-DE`, `ja-JP`.
 
+Try `pt-BR` for a **regional guide** before falling back to `pt`.
+
 ```rust
 Value::Lang5("pt-BR")
 ```
@@ -45,6 +53,8 @@ Value::Lang5("pt-BR")
 ## Currency
 
 ISO 4217 currency code (3 bytes). Examples: `USD`, `BRL`, `EUR`, `JPY`.
+
+Label a **fare column** with `EUR` when the amounts share a common scale. The code alone carries no amount or exchange rate.
 
 ```sql
 CREATE TABLE prices (currency Currency NOT NULL)
@@ -62,6 +72,8 @@ Use `Currency` when the domain is strictly fiat ISO 4217. For crypto or mixed-as
 Validated uppercase asset identifier for fiat or crypto symbols. Examples: `USD`, `BTC`, `ETH`,
 `USDT`, `STETH`.
 
+A **balance catalog** can name both EUR and BTC. Keep the asset identifier on its own when there is no amount yet.
+
 ```sql
 CREATE TABLE balances (asset AssetCode NOT NULL)
 ```
@@ -75,11 +87,11 @@ ISO 4217 codes.
 
 ## Money
 
-Exact monetary value stored as:
+Store the **amount and asset** together when a quote travels between services. RedDB represents `BRL 10.99` with three fields.
 
-- `asset_code`
-- `minor_units` as signed integer
-- `scale` as explicit decimal places
+- `asset_code` identifies the asset, here `BRL`.
+- `minor_units` holds the signed integer `1099`.
+- `scale` sets the number of decimal places, here `2`.
 
 This avoids float rounding in storage and supports both fiat and crypto.
 

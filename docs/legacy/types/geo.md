@@ -6,6 +6,8 @@ Types for geographic coordinates and locations.
 
 Geographic latitude stored as i32 microdegrees (4 bytes). Range: -90,000,000 to 90,000,000.
 
+Group airports by **hemisphere** with one coordinate. South of the equator the value is negative. A latitude of 91 degrees is outside the domain.
+
 ```rust
 Value::Latitude(40689247)  // 40.689247 (Statue of Liberty)
 ```
@@ -14,6 +16,8 @@ Value::Latitude(40689247)  // 40.689247 (Statue of Liberty)
 
 Geographic longitude stored as i32 microdegrees (4 bytes). Range: -180,000,000 to 180,000,000.
 
+Across the **date line**, 179 degrees east and 179 degrees west are two degrees apart. Account for wraparound when comparing longitudes.
+
 ```rust
 Value::Longitude(-74044502)  // -74.044502 (Statue of Liberty)
 ```
@@ -21,6 +25,8 @@ Value::Longitude(-74044502)  // -74.044502 (Statue of Liberty)
 ## GeoPoint
 
 Combined latitude and longitude (8 bytes total).
+
+Read the **airport position** as one value when drawing a pin. A single field keeps the coordinates together on updates.
 
 ```sql
 CREATE TABLE locations (position GeoPoint NOT NULL)

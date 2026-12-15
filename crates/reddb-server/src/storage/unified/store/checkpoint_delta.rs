@@ -818,8 +818,12 @@ impl UnifiedStore {
     /// Cluster mirrors apply outside foreground statement admission. Count distinct
     /// WAL-backed rows across all ranges, including those applied by mirrors.
     /// This is only a scheduling hint. Publication still checks every WAL image.
-    pub(crate) fn cluster_delta_progress(&self, threshold: usize) -> Option<(usize, u64)> {
-        let rows = self.checkpoint_durable_rows.try_read()?.references.row_count();
+    pub(crate) fn checkpoint_delta_progress(&self, threshold: usize) -> Option<(usize, u64)> {
+        let rows = self
+            .checkpoint_durable_rows
+            .try_read()?
+            .references
+            .row_count();
         if rows < threshold {
             return None;
         }
