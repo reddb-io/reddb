@@ -1599,7 +1599,7 @@ impl SupervisorNode {
         let needed = quorum_threshold(&self.voting_members());
         let mut acks = 0usize;
         for attempt in 0..3 {
-            acks = self.broadcast_heartbeat_once().await;
+            acks = self.broadcast_heartbeat(Some(&entry)).await;
             if acks >= needed {
                 break;
             }
@@ -1607,13 +1607,22 @@ impl SupervisorNode {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
-        if acks >= needed {
-            if self.control_log().advance_commit_index(entry.index).is_ok() {
-                self.cached_cp_commit_index
-                    .fetch_max(entry.index, Ordering::AcqRel);
-            }
+        if acks >= needed && self.current_term() == term && self.is_control_leader() {
+            let state = match self.control_log().commit_entry(&entry) {
+                Ok(state) => state,
+                Err(err) => {
+                    return SupervisorControlPlaneReply {
+                        index: entry.index,
+                        term,
+                        error: format!("persist control-plane commit: {err}"),
+                        ..Default::default()
+                    };
+                }
+            };
+            self.cached_cp_commit_index
+                .fetch_max(state.commit_index, Ordering::AcqRel);
             if let Some(coord) = self.cluster_coordinator() {
-                coord.sync_from_control_log(self.control_log());
+                coord.apply_committed_entries(state.commit_index, &state.entries);
             }
             // Send one follow-up heartbeat so followers observe the committed index promptly.
             let _ = self.broadcast_heartbeat_once().await;
@@ -1630,7 +1639,11 @@ impl SupervisorNode {
                 committed: false,
                 index: entry.index,
                 term,
-                error: format!("quorum unavailable (acks={acks} needed={needed})"),
+                error: if acks < needed {
+                    format!("quorum unavailable (acks={acks} needed={needed})")
+                } else {
+                    "leadership changed during control-plane proposal".into()
+                },
                 leader_id: self.config.node_id.clone(),
                 leader_addr: self.config.advertise_addr.clone(),
             }
@@ -2209,10 +2222,22 @@ impl SupervisorNode {
     /// Broadcast a `Heartbeat` RPC concurrently to all remote peers and return
     /// total acknowledgments including self (`1 + accepted_peers`).
     pub async fn broadcast_heartbeat_once(self: &Arc<Self>) -> usize {
+        self.broadcast_heartbeat(None).await
+    }
+
+    async fn broadcast_heartbeat(
+        self: &Arc<Self>,
+        proposal: Option<&DurableControlPlaneEntry>,
+    ) -> usize {
         let term = self.current_term();
         let watermark = self.advance_watermark(self.heartbeat_watermark());
         let head_lsn = self.heartbeat_applied_lsn();
         let cp_state = self.control_log().load_state().unwrap_or_default();
+        if proposal.is_some_and(|entry| {
+            entry.term != term || !self.is_control_leader() || !cp_state.entries.contains(entry)
+        }) {
+            return 0;
+        }
         let cp_entries: Vec<SupervisorControlPlaneEntry> = cp_state
             .entries
             .into_iter()
@@ -2312,7 +2337,7 @@ impl SupervisorNode {
                     continue;
                 }
                 reachable += 1;
-                if reply.accepted && self.is_voter(&peer.id) {
+                if self.is_voter(&peer.id) && acknowledges(&reply, proposal) {
                     acks += 1;
                     // Renew the primary/cluster lease the instant majority acks
                     // arrive — never wait for a dead peer's TCP connect timeout
@@ -3255,6 +3280,18 @@ pub fn decode_signal_message(msg: &SupervisorSignalMessage) -> Option<SignalPlan
     }
 }
 
+// A heartbeat can establish liveness even when the peer could not persist
+// the catalog. Only credit a proposal covered by its durable log in this term.
+fn acknowledges(
+    reply: &SupervisorHeartbeatReply,
+    proposal: Option<&DurableControlPlaneEntry>,
+) -> bool {
+    reply.accepted
+        && proposal.is_none_or(|entry| {
+            reply.peer_term == entry.term && reply.peer_control_plane_last_index >= entry.index
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3638,6 +3675,45 @@ mod tests {
         });
         assert!(granted.granted);
         assert_eq!(granted.voted_for, "replica-b");
+    }
+
+    #[test]
+    fn heartbeat_without_persisted_proposal_cannot_supply_catalog_quorum() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "witness-1",
+            "http://127.0.0.1:5003",
+            vec![],
+            FailoverProfile::AGGRESSIVE,
+        );
+        let witness = SupervisorNode::new_witness(dir.path(), cfg).unwrap();
+        let entry = DurableControlPlaneEntry {
+            term: 1,
+            index: 1,
+            kind: DurableControlPlaneKind::OwnershipTransition,
+            payload: vec![42],
+        };
+        let req = SupervisorHeartbeatRequest {
+            leader_id: "primary-1".into(),
+            term: entry.term,
+            control_plane_entries: vec![SupervisorControlPlaneEntry {
+                term: entry.term,
+                index: entry.index,
+                kind: entry.kind.as_u8().into(),
+                payload: entry.payload.clone(),
+            }],
+            ..Default::default()
+        };
+        let path = witness.control_log().path();
+        std::fs::create_dir(path).unwrap();
+        let failed = witness.handle_heartbeat(req.clone());
+        assert!(acknowledges(&failed, None));
+        assert!(!acknowledges(&failed, Some(&entry)));
+        std::fs::remove_dir(path).unwrap();
+        let mut reply = witness.handle_heartbeat(req);
+        assert!(acknowledges(&reply, Some(&entry)));
+        reply.peer_term += 1;
+        assert!(!acknowledges(&reply, Some(&entry)));
     }
 
     #[test]

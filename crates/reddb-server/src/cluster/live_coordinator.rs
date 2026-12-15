@@ -1405,7 +1405,7 @@ impl LiveClusterCoordinator {
         }
     }
 
-    fn apply_committed_entries(
+    pub(crate) fn apply_committed_entries(
         &self,
         commit_index: u64,
         entries: &[reddb_file::DurableControlPlaneEntry],
