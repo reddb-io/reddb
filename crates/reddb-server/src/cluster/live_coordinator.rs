@@ -106,6 +106,7 @@ mod managed;
 mod mirror_rebalance;
 mod snapshot_batches;
 mod snapshot_installs;
+mod wal_recovery;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
@@ -834,6 +835,8 @@ struct RangeMirrorState {
     snapshot: SnapshotInstall,
     /// Small, already applied suffix available if this mirror becomes owner.
     applied_tail: VecDeque<ChangeRecord>,
+    /// Only a restarted mirror with no interrupted durable install may resume.
+    resume_epoch: Option<u64>,
     last_epoch: u64,
     last_term: u64,
 }
@@ -906,6 +909,7 @@ impl RangeMirrorState {
             pending: BTreeMap::new(),
             snapshot: SnapshotInstall::Idle,
             applied_tail: VecDeque::new(),
+            resume_epoch: None,
             last_epoch: 0,
             last_term: 0,
         }
@@ -1029,6 +1033,7 @@ pub struct LiveClusterCoordinator {
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
     range_mirrors: Mutex<HashMap<(String, u64), Arc<RangeMirror>>>,
     snapshot_installs: snapshot_installs::SnapshotInstalls,
+    recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
     /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
     mirror_shippers:
@@ -1116,6 +1121,7 @@ impl LiveClusterCoordinator {
             range_lsn_counters: Mutex::new(HashMap::new()),
             range_mirrors: Mutex::new(HashMap::new()),
             snapshot_installs: Default::default(),
+            recovery_wal: Default::default(),
             mirror_shippers: Mutex::new(HashMap::new()),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
@@ -1160,17 +1166,24 @@ impl LiveClusterCoordinator {
         {
             // A returning mirror has no durable proof of what happened while
             // it was down. Use only the final placement, never historical roles.
-            let catalog = self.catalog.read();
-            for range in catalog.entries() {
-                if range.role_of(&self.local_identity) == RangeRole::Replica {
-                    let wire = WireRangeOwnership::from_range(range);
-                    self.snapshot_installs.begin(
-                        None,
-                        &wire.collection,
-                        wire.range_id,
-                        wire.slot_end,
-                    )?;
+            let mirrors: Vec<_> = self
+                .catalog
+                .read()
+                .entries()
+                .filter(|range| range.role_of(&self.local_identity) == RangeRole::Replica)
+                .map(WireRangeOwnership::from_range)
+                .collect();
+            for wire in mirrors {
+                if !self.range_install_incomplete(&wire.collection, wire.range_id) {
+                    let mirror = self.range_mirror_state(&wire.collection, wire.range_id);
+                    mirror.state.lock().resume_epoch = Some(wire.ownership_epoch);
                 }
+                self.snapshot_installs.begin(
+                    None,
+                    &wire.collection,
+                    wire.range_id,
+                    wire.slot_end,
+                )?;
             }
         }
         runtime.attach_cluster_coordinator(Arc::clone(self));
@@ -2653,6 +2666,20 @@ impl LiveClusterCoordinator {
         };
 
         let total_sent = snapshot_records.len() as u64;
+        if range.owner() == &self.local_identity
+            && range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica
+            && snapshot_lsn > 0
+            && self.supervisor.has_valid_cluster_lease()
+        {
+            if let Some(sent) = self
+                .try_range_wal(&wire_cur, target_grpc_addr, term, snapshot_lsn, &snapshot_records)
+                .await
+            {
+                tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
+                    snapshot_lsn, sent, total_sent, "mirror resumed from logical WAL");
+                return Ok((sent, snapshot_lsn));
+            }
+        }
         let batches = snapshot_batches::prepare(
             snapshot_records,
             ClusterRangeBatchRequest {
@@ -5835,7 +5862,7 @@ impl LiveClusterCoordinator {
             let mut waiters = Vec::new();
             if !records.is_empty() && !replica_addrs.is_empty() {
                 let record_count = records.len() as u32;
-                let encoded_fragments = Arc::new(encode_change_record_fragments(&records));
+                let encoded_fragments = self.encode_for_mirrors(&records);
                 for addr in &replica_addrs {
                     if let Some(rx) = self.enqueue_mirror_batch(
                         &coll_name,
@@ -7572,7 +7599,7 @@ impl LiveClusterCoordinator {
                     continue;
                 }
                 let record_count = records.len() as u32;
-                let encoded_fragments = Arc::new(encode_change_record_fragments(records));
+                let encoded_fragments = self.encode_for_mirrors(records);
                 let mut waiters = Vec::with_capacity(rinfo.replica_addrs.len());
                 for addr in &rinfo.replica_addrs {
                     if let Some(rx) = self.enqueue_mirror_batch(
@@ -8138,6 +8165,7 @@ impl LiveClusterCoordinator {
             state.snapshot = SnapshotInstall::NeedsReset;
             let (_, slot_end) = range_slots.expect("validated range bounds");
             if req.reset_range_before_apply {
+                state.resume_epoch = None;
                 if let Err(error) = self.snapshot_installs.begin(
                     db.options().data_path.as_deref(),
                     &req.collection,
@@ -11433,7 +11461,7 @@ mod tests {
         }
     }
 
-    fn two_mirrored_ranges(
+    pub(super) fn two_mirrored_ranges(
         runtime: RedDBRuntime,
     ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
         let peers = vec![
@@ -11653,7 +11681,7 @@ mod tests {
         coord
     }
 
-    fn mirror_row(lsn: u64, epoch: u64) -> ChangeRecord {
+    pub(super) fn mirror_row(lsn: u64, epoch: u64) -> ChangeRecord {
         use crate::replication::cdc::change_record_from_entity;
         use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 

@@ -28,10 +28,11 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
-    ClusterTopologyRequest, SupervisorControlPlaneEntry, SupervisorControlPlaneProposal,
-    SupervisorControlPlaneReply, SupervisorHeartbeatReply, SupervisorHeartbeatRequest,
-    SupervisorSignalFrame, SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeWalReply,
+    ClusterRangeWalRequest, ClusterTopologyReply, ClusterTopologyRequest,
+    SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
+    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
+    SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
     SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
     SupervisorVoteRequest,
 };
@@ -2620,6 +2621,35 @@ impl SupervisorNode {
             Err(_) => {
                 self.evict_peer_channel(addr);
                 Err("replicate_range_batch timeout".to_string())
+            }
+        }
+    }
+
+    pub(crate) async fn send_recover_range_wal_rpc(
+        &self,
+        addr: &str,
+        req: ClusterRangeWalRequest,
+        timeout: Duration,
+    ) -> Result<ClusterRangeWalReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.recover_range_wal(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                // Older peers still serve replication on the same channel.
+                if err.code() != tonic::Code::Unimplemented {
+                    self.evict_peer_channel(addr);
+                }
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("recover_range_wal timeout".to_string())
             }
         }
     }

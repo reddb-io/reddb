@@ -13,12 +13,12 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply,
-    ClusterTopologyRequest, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
-    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
-    SupervisorSignalReply, SupervisorStatusReply, SupervisorStatusRequest,
-    SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
-    SupervisorVoteRequest,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeWalReply,
+    ClusterRangeWalRequest, ClusterTopologyReply, ClusterTopologyRequest,
+    SupervisorControlPlaneProposal, SupervisorControlPlaneReply, SupervisorHeartbeatReply,
+    SupervisorHeartbeatRequest, SupervisorSignalFrame, SupervisorSignalReply,
+    SupervisorStatusReply, SupervisorStatusRequest, SupervisorSwitchoverReply,
+    SupervisorSwitchoverRequest, SupervisorVoteReply, SupervisorVoteRequest,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -226,6 +226,26 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let reply = tokio::task::spawn_blocking(move || coord.handle_replicate_range_batch(req))
             .await
             .map_err(|err| Status::internal(format!("replicate_range_batch task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn recover_range_wal(
+        &self,
+        request: Request<ClusterRangeWalRequest>,
+    ) -> Result<Response<ClusterRangeWalReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_recover_range_wal(req))
+            .await
+            .map_err(|err| Status::internal(format!("recover_range_wal task failed: {err}")))?;
         Ok(Response::new(reply))
     }
 

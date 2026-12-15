@@ -46,6 +46,9 @@ service RedDbSupervisor {
   // term + ownership_epoch fencing at the apply boundary).
   rpc ReplicateRangeBatch(ClusterRangeBatchRequest) returns (ClusterRangeBatchReply);
 
+  // Probe a recovering mirror's range or apply a WAL suffix to a verified base.
+  rpc RecoverRangeWal(ClusterRangeWalRequest) returns (ClusterRangeWalReply);
+
   // Idempotent DDL schema synchronization across cluster data members so every
   // range owner and hot-mirror has the collection schema contract installed.
   rpc ReplicateRangeDdl(ClusterDdlSyncRequest) returns (ClusterDdlSyncReply);
@@ -313,6 +316,29 @@ message ClusterRangeBatchReply {
   uint64 range_applied_lsn = 2;
   bool fenced = 3;
   string error = 4;
+}
+
+message ClusterRangeWalRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 term = 3;
+  uint64 ownership_epoch = 4;
+  string owner_id = 5;
+  uint32 slot_start = 6;
+  uint32 slot_end = 7;
+  uint64 base_lsn = 8;
+  uint64 target_lsn = 9;
+  // An empty base digest requests a probe. Apply requires 32-byte digests.
+  bytes base_digest = 10;
+  bytes target_digest = 11;
+  // Framed RDCB batch for the WAL suffix.
+  bytes wal = 12;
+}
+
+message ClusterRangeWalReply {
+  uint64 rows = 1;
+  bytes digest = 2;
+  bool applied = 3;
 }
 
 message ClusterDdlSyncRequest {
