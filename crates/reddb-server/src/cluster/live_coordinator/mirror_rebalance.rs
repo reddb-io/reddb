@@ -275,9 +275,15 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
     ) -> RedDBResult<(u64, u64)> {
-        let _move = self.mirror_rebalance.try_lock().map_err(|_| {
-            RedDBError::InvalidOperation("mirror replacement already running".into())
-        })?;
+        let _move = if req.replace_mirror_id.is_empty() {
+            // Two vacant ranges in one repair pass can share an owner.
+            // Serialize their cutovers and revalidate placement after waiting.
+            self.mirror_rebalance.lock().await
+        } else {
+            self.mirror_rebalance.try_lock().map_err(|_| {
+                RedDBError::InvalidOperation("mirror replacement already running".into())
+            })?
+        };
         self.sync_from_supervisor_log();
         let coll = CollectionId::new(&req.collection)
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
