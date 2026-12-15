@@ -2785,6 +2785,8 @@ impl LiveClusterCoordinator {
     ///    missed writes while down), stream a fenced binary snapshot from the
     ///    owner to bring it to 100% exact row parity.
     pub async fn reconcile_cluster_health(self: &Arc<Self>) {
+        use futures_util::{stream, StreamExt};
+
         if !self.supervisor.is_control_leader() || self.supervisor.is_stopped() {
             return;
         }
@@ -2866,6 +2868,7 @@ impl LiveClusterCoordinator {
 
         let mut repairs_this_pass = 0usize;
         const MAX_REPAIRS_PER_PASS: usize = 8;
+        let mut catchups = Vec::new();
 
         for range in ranges {
             if repairs_this_pass >= MAX_REPAIRS_PER_PASS || !self.supervisor.is_control_leader() {
@@ -2991,11 +2994,7 @@ impl LiveClusterCoordinator {
                 continue;
             }
             let now = Instant::now();
-            let mut active_lag_heals_this_pass = 0usize;
             for rep in &live_mirrors {
-                if repairs_this_pass >= MAX_REPAIRS_PER_PASS {
-                    break;
-                }
                 let rep_id = node_id_from_identity(rep);
                 let reported = if rep_id == self.config.node_id {
                     self.promotion_watermark(&range, &rep_id)
@@ -3006,9 +3005,6 @@ impl LiveClusterCoordinator {
                         .map(|&(_, lsn)| lsn)
                 };
                 let rep_lsn = reported.unwrap_or(0);
-                if rep_lsn > 0 && active_lag_heals_this_pass >= 1 {
-                    continue;
-                }
                 let lag_key = (rep_id.clone(), coll_name.clone(), rid);
                 if reported.is_some_and(|lsn| lsn >= owner_lsn) {
                     self.lag_first_seen.lock().remove(&lag_key);
@@ -3037,31 +3033,48 @@ impl LiveClusterCoordinator {
                     }
                 };
                 if should_heal {
-                    if self
-                        .backfill_range_from_source(&coll_name, rid, &owner_id, &rep_id)
-                        .await
-                        .is_ok()
-                    {
-                        self.lag_first_seen.lock().remove(&lag_key);
-                        self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
-                        repairs_this_pass += 1;
-                        if rep_lsn > 0 {
-                            active_lag_heals_this_pass += 1;
-                        }
-                        tracing::info!(
-                            target: "reddb::cluster",
-                            collection = %coll_name,
-                            range_id = rid,
-                            owner = %owner_id,
-                            replica = %rep_id,
-                            owner_lsn,
-                            replica_lsn = rep_lsn,
-                            "self-healing caught up lagging hot-mirror replica"
-                        );
-                    }
+                    // Reserve one attempt per range. Never reset two mirrors of
+                    // the same range in parallel, even when both report zero.
+                    catchups.push((lag_key, range, owner_lsn, rep_lsn));
+                    repairs_this_pass += 1;
+                    break;
                 }
             }
         }
+
+        // A returning mirror can be the only quorum partner after a second
+        // failure. Overlap two independent transfers, bounding snapshot memory.
+        stream::iter(catchups)
+            .for_each_concurrent(2, |(key, range, owner_lsn, replica_lsn)| async move {
+                let (replica, collection, rid) = &key;
+                if !self.supervisor.is_control_leader()
+                    || self.supervisor.is_stopped()
+                    || self.catalog.read().range(range.collection(), range.range_id()) != Some(&range)
+                {
+                    return;
+                }
+                let owner = node_id_from_identity(range.owner());
+                let result = self
+                    .backfill_range_from_source(collection, *rid, &owner, replica)
+                    .await;
+                // Reapply the stall grace on failure so a broken target cannot
+                // starve other ranges or the other mirror on the next pass.
+                self.lag_first_seen.lock().remove(&key);
+                if result.is_ok() {
+                    self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        target: "reddb::cluster",
+                        collection = %collection,
+                        range_id = *rid,
+                        owner = %owner,
+                        replica = %replica,
+                        owner_lsn,
+                        replica_lsn,
+                        "self-healing caught up lagging hot-mirror replica"
+                    );
+                }
+            })
+            .await;
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
